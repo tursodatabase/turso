@@ -1,9 +1,11 @@
 use super::*;
 use crate::ast::NullsOrder;
+use crate::translate::code::{index_key_reached, rowid_reached, Code, Rows, SeekFrom};
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
 use compact_str::CompactString;
+use turso_macros::vdbe;
 
 fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> CompactString {
     // Apply the constraint's resolved comparison affinity to the seek key,
@@ -24,28 +26,6 @@ fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> CompactStrin
         .collect()
 }
 
-/// Seek-based loop setup.
-///
-/// A seek loop has a real two-phase contract:
-/// 1. Emit and position using the start bound.
-/// 2. Emit the termination bound and anchor `loop_start`.
-pub(super) struct SeekEmitter<'a, 'plan> {
-    program: &'a mut ProgramBuilder,
-    tables: &'a TableReferences,
-    seek_def: &'a SeekDef,
-    t_ctx: &'a mut TranslateCtx<'plan>,
-    seek_cursor_id: usize,
-    start_reg: usize,
-    loop_end: BranchOffset,
-    seek_index: Option<&'a Arc<Index>>,
-    is_index: bool,
-    /// The cursor of the IN values, when the key has an IN column. Then
-    /// `loop_end` is the label that reads the next IN value.
-    in_values_cursor_id: Option<CursorID>,
-    /// How a seek that misses skips the IN values that cannot match.
-    in_values_skip: Option<InValuesSkip>,
-}
-
 /// The loop of the IN values of a seek key, when the IN column is the last
 /// column of the key and the scan reads the values in ascending order. A
 /// seek that misses, or a `Next` after the rows of one value, stops on the
@@ -63,491 +43,409 @@ pub(super) struct InValuesSkip {
     pub(super) next_value: BranchOffset,
     /// The label to go to when no value is left.
     pub(super) values_end: BranchOffset,
+    /// A new label, for the code that skips the values.
+    pub(super) skip_rows: BranchOffset,
 }
 
-impl<'a, 'plan> SeekEmitter<'a, 'plan> {
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn new(
-        program: &'a mut ProgramBuilder,
-        tables: &'a TableReferences,
-        seek_def: &'a SeekDef,
-        t_ctx: &'a mut TranslateCtx<'plan>,
-        seek_cursor_id: usize,
-        start_reg: usize,
-        loop_end: BranchOffset,
-        seek_index: Option<&'a Arc<Index>>,
-    ) -> Self {
-        Self {
-            program,
-            tables,
-            seek_def,
-            t_ctx,
-            seek_cursor_id,
-            start_reg,
-            loop_end,
-            seek_index,
-            is_index: seek_index.is_some(),
-            in_values_cursor_id: None,
-            in_values_skip: None,
-        }
-    }
-
-    pub(super) fn with_in_values_skip(mut self, skip: InValuesSkip) -> Self {
-        self.in_values_skip = Some(skip);
-        self
-    }
-
-    /// Read the IN column of the key from `cursor_id`, which is positioned on
+/// The loop over the rows of a range of keys of an index, or of rowids of a
+/// table.
+#[derive(Clone, Copy)]
+pub(super) struct SeekLoop<'a> {
+    pub(super) tables: &'a TableReferences,
+    pub(super) seek_def: &'a SeekDef,
+    pub(super) seek_cursor_id: CursorID,
+    /// The first register of the keys. The first key and the last key use
+    /// the same registers.
+    pub(super) start_reg: usize,
+    /// The label to go to when a key has a value that no row can match.
+    /// With IN values, it is the label that reads the next IN value.
+    pub(super) no_row: BranchOffset,
+    /// The index that the loop reads. `None` is a loop over rowids.
+    pub(super) seek_index: Option<&'a Arc<Index>>,
+    /// The cursor of the IN values, when the key has an IN column. It is on
     /// the current IN value.
-    pub(super) fn with_in_values(mut self, cursor_id: CursorID) -> Self {
-        self.in_values_cursor_id = Some(cursor_id);
-        self
-    }
+    pub(super) in_values_cursor_id: Option<CursorID>,
+    /// Probe the bloom filter of the index before the seek.
+    pub(super) use_bloom_filter: bool,
+    /// The labels of the loop over the rows.
+    pub(super) labels: LoopLabels,
+}
 
-    /// Emit the start bound and position the cursor at the first candidate row.
-    fn emit_start_bound(&mut self, use_bloom_filter: bool) -> Result<()> {
-        if self.seek_def.prefix.is_empty()
-            && matches!(self.seek_def.start.last_component, SeekKeyComponent::None)
-        {
-            match self.seek_def.iter_dir {
-                IterationDirection::Forwards => {
-                    if self.seek_index.is_some_and(|index| {
-                        index.columns[0].effective_nulls_order() == NullsOrder::First
-                    }) {
-                        self.program.emit_null(self.start_reg, None);
-                        self.program.emit_insn(Insn::SeekGT {
-                            is_index: self.is_index,
-                            cursor_id: self.seek_cursor_id,
-                            start_reg: self.start_reg,
-                            num_regs: 1,
-                            target_pc: self.loop_end,
-                        });
-                    } else {
-                        self.program.emit_insn(Insn::Rewind {
-                            cursor_id: self.seek_cursor_id,
-                            pc_if_empty: self.loop_end,
-                        });
-                    }
-                }
-                IterationDirection::Backwards => {
-                    if self.seek_index.is_some_and(|index| {
-                        index.columns[0].effective_nulls_order() == NullsOrder::Last
-                    }) {
-                        self.program.emit_null(self.start_reg, None);
-                        self.program.emit_insn(Insn::SeekLT {
-                            is_index: self.is_index,
-                            cursor_id: self.seek_cursor_id,
-                            start_reg: self.start_reg,
-                            num_regs: 1,
-                            target_pc: self.loop_end,
-                        });
-                    } else {
-                        self.program.emit_insn(Insn::Last {
-                            cursor_id: self.seek_cursor_id,
-                            pc_if_empty: self.loop_end,
-                        });
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
-            let reg = self.start_reg + i;
-            if self
-                .seek_def
-                .prefix
-                .get(i)
-                .is_some_and(|component| component.in_values.is_some())
-            {
-                let cursor_id = self
-                    .in_values_cursor_id
-                    .expect("a seek key with an IN column needs the cursor of the IN values");
-                emit_in_seek_key(self.program, cursor_id, self.loop_end, reg);
-                continue;
-            }
-            match key {
-                SeekKeyComponent::Expr(expr) => {
-                    translate_expr_no_constant_opt(
-                        self.program,
-                        Some(self.tables),
-                        expr,
-                        reg,
-                        &self.t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    // A NULL key can never satisfy `=`, so the loop is done as
-                    // soon as one shows up. `IS` matches NULL instead: keep the
-                    // NULL in the seek register and let the index comparison
-                    // find the rows whose key component is NULL.
-                    if !expr.is_nonnull(&TableMetadata::new(Some(self.tables)))
-                        && !self.seek_def.is_null_matching_key_component(i)
-                    {
-                        self.program.emit_insn(Insn::IsNull {
-                            reg,
-                            target_pc: self.loop_end,
-                        });
-                    }
-                }
-                SeekKeyComponent::Null => self.program.emit_null(reg, None),
-                SeekKeyComponent::None => {
-                    unreachable!("None component is not possible in iterator")
-                }
-            }
-        }
-        let num_regs = self.seek_def.size(&self.seek_def.start);
-        // Which key components match NULL rather than comparing with `=`; the
-        // seek and the bloom-filter probe keep their "NULL key cannot match"
-        // shortcut for the rest.
-        let mut null_matching_bits = BitSet::default();
-        for i in 0..num_regs {
-            if self.seek_def.is_null_matching_key_component(i) {
-                null_matching_bits.set(i)?;
-            }
-        }
-        let null_matching_mask = NullMatchingMask::from(null_matching_bits);
-
-        if let Some(idx) = self.seek_index {
-            let affinities = index_seek_affinities(self.seek_def, &self.seek_def.start);
-            if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
-                self.program.emit_insn(Insn::Affinity {
-                    start_reg: self.start_reg,
-                    count: std::num::NonZeroUsize::new(num_regs).unwrap(),
-                    affinities,
-                });
-            }
-            if use_bloom_filter {
-                turso_assert!(
-                    idx.ephemeral,
-                    "bloom filter can only be used with ephemeral indexes"
-                );
-                // The probe treats a NULL key as "definitely absent", which
-                // would skip rows whose key IS NULL. `emit_autoindex` never
-                // builds a filter for a NULL-matching seek, so probing one
-                // here means the build and probe decisions have diverged.
-                turso_assert!(
-                    null_matching_mask.is_empty(),
-                    "a NULL-matching seek must not probe a bloom filter"
-                );
-                self.program.emit_insn(Insn::Filter {
-                    cursor_id: self.seek_cursor_id,
-                    key_reg: self.start_reg,
-                    num_keys: num_regs,
-                    target_pc: self.loop_end,
-                });
-            }
-        }
-
-        // To skip IN values, a seek that misses must stop on the row after
-        // the key, so it is not an `=` seek. When no row comes after the key,
-        // no value that is left can match.
-        let (seek_end, eq_only_allowed) = match &self.in_values_skip {
-            Some(skip) => (skip.values_end, false),
-            None => (self.loop_end, true),
-        };
-        match self.seek_def.start.op {
-            SeekOp::GE { eq_only } => self.program.emit_insn(Insn::SeekGE {
-                is_index: self.is_index,
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: seek_end,
-                eq_only: eq_only && eq_only_allowed,
-                null_matching_mask,
-            }),
-            SeekOp::GT => self.program.emit_insn(Insn::SeekGT {
-                is_index: self.is_index,
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: self.loop_end,
-            }),
-            SeekOp::LE { eq_only } => self.program.emit_insn(Insn::SeekLE {
-                is_index: self.is_index,
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: seek_end,
-                eq_only: eq_only && eq_only_allowed,
-                null_matching_mask,
-            }),
-            SeekOp::LT => self.program.emit_insn(Insn::SeekLT {
-                is_index: self.is_index,
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: self.loop_end,
-            }),
+impl<'a> SeekLoop<'a> {
+    /// The code of the loop, with `yield` at the place of the code for each
+    /// row:
+    ///
+    /// 1. Compute the first key, and move the cursor to its first row.
+    /// 2. Compute the last key in the same registers.
+    /// 3. For each row, leave the loop when the row is past the last key.
+    ///
+    /// `in_values_skip` says how a seek that misses skips the IN values that
+    /// cannot match.
+    pub(super) fn code(self, in_values_skip: Option<InValuesSkip>) -> Result<Code<'a>> {
+        let seek = self;
+        let seek_def = seek.seek_def;
+        let (cursor_id, start_reg) = (seek.seek_cursor_id, seek.start_reg);
+        let is_index = seek.seek_index.is_some();
+        let backwards = seek_def.iter_dir == IterationDirection::Backwards;
+        let LoopLabels {
+            loop_start,
+            loop_end,
+            next,
+        } = seek.labels;
+        // The order of NULL in the first column of the index, for a range
+        // with no key on one side: the rows with NULL are not in the range.
+        let first_column_nulls = seek
+            .seek_index
+            .map(|index| index.columns[0].effective_nulls_order());
+        let (nulls_at_start, nulls_at_end) = if backwards {
+            (NullsOrder::Last, NullsOrder::First)
+        } else {
+            (NullsOrder::First, NullsOrder::Last)
         };
 
-        Ok(())
-    }
+        let no_first_key = seek_def.prefix.is_empty()
+            && matches!(seek_def.start.last_component, SeekKeyComponent::None);
+        let skips_nulls_at_start = no_first_key && first_column_nulls == Some(nulls_at_start);
+        let first_key = if no_first_key {
+            // The loop starts after the rows with NULL.
+            skips_nulls_at_start.then(|| SeekFrom {
+                op: if backwards { SeekOp::LT } else { SeekOp::GT },
+                start_reg,
+                num_regs: 1,
+                null_matching_mask: NullMatchingMask::default(),
+                if_no_row: None,
+                is_index,
+            })
+        } else {
+            // To skip IN values, a seek that misses must stop on the row after
+            // the key, so it is not an `=` seek. When no row comes after the key,
+            // no value that is left can match.
+            let op = match (seek_def.start.op, &in_values_skip) {
+                (SeekOp::GE { .. }, Some(_)) => SeekOp::GE { eq_only: false },
+                (SeekOp::LE { .. }, Some(_)) => SeekOp::LE { eq_only: false },
+                (op, _) => op,
+            };
+            Some(SeekFrom {
+                op,
+                start_reg,
+                num_regs: seek_def.size(&seek_def.start),
+                null_matching_mask: null_matching_mask(seek_def)?,
+                if_no_row: in_values_skip.as_ref().map(|skip| skip.values_end),
+                is_index,
+            })
+        };
 
-    /// Emit the end bound check. `start_loop` emits the start of the loop
-    /// over the rows, which puts the label `loop_start` at its place: after
-    /// the code that runs one time, and before the check of each row.
-    fn emit_termination<T>(
-        &mut self,
-        loop_start: BranchOffset,
-        start_loop: impl FnOnce(&mut ProgramBuilder) -> Result<T>,
-    ) -> Result<T> {
-        if self.seek_def.prefix.is_empty()
-            && matches!(self.seek_def.end.last_component, SeekKeyComponent::None)
-        {
-            let started = start_loop(self.program)?;
-            match self.seek_def.iter_dir {
-                IterationDirection::Forwards => {
-                    if self.seek_index.is_some_and(|index| {
-                        index.columns[0].effective_nulls_order() == NullsOrder::Last
-                    }) {
-                        self.program.emit_null(self.start_reg, None);
-                        self.program.emit_insn(Insn::IdxGE {
-                            cursor_id: self.seek_cursor_id,
-                            start_reg: self.start_reg,
-                            num_regs: 1,
-                            target_pc: self.loop_end,
-                        });
-                    }
-                }
-                IterationDirection::Backwards => {
-                    if self.seek_index.is_some_and(|index| {
-                        index.columns[0].effective_nulls_order() == NullsOrder::First
-                    }) {
-                        self.program.emit_null(self.start_reg, None);
-                        self.program.emit_insn(Insn::IdxLE {
-                            cursor_id: self.seek_cursor_id,
-                            start_reg: self.start_reg,
-                            num_regs: 1,
-                            target_pc: self.loop_end,
-                        });
-                    }
-                }
-            }
-            return Ok(started);
-        }
-
-        let num_regs = self.seek_def.size(&self.seek_def.end);
-        let last_reg = self.start_reg + self.seek_def.prefix.len();
-        match &self.seek_def.end.last_component {
-            SeekKeyComponent::Expr(expr) => {
-                translate_expr_no_constant_opt(
-                    self.program,
-                    Some(self.tables),
-                    expr,
-                    last_reg,
-                    &self.t_ctx.resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-                if self.seek_index.is_some() {
-                    let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);
-                    if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
-                        self.program.emit_insn(Insn::Affinity {
-                            start_reg: self.start_reg,
-                            count: std::num::NonZeroUsize::new(num_regs).unwrap(),
-                            affinities,
-                        });
-                    }
-                }
-                if !expr.is_nonnull(&TableMetadata::new(Some(self.tables))) {
-                    self.program.emit_insn(Insn::IsNull {
-                        reg: last_reg,
-                        target_pc: self.loop_end,
+        let no_last_key = seek_def.prefix.is_empty()
+            && matches!(seek_def.end.last_component, SeekKeyComponent::None);
+        let skips_nulls_at_end = no_last_key && first_column_nulls == Some(nulls_at_end);
+        let nulls_end_op = if backwards {
+            SeekOp::LE { eq_only: false }
+        } else {
+            SeekOp::GE { eq_only: false }
+        };
+        let end_op = seek_def.end.op;
+        let end_num_regs = seek_def.size(&seek_def.end);
+        let rowid_affinity = rowid_affinity(seek.tables);
+        // With a skip of IN values, a row past the last key goes to the code
+        // that skips the values, and not to the next value.
+        let skip_rows = in_values_skip.as_ref().map(|skip| skip.skip_rows);
+        let skip_collation = in_values_skip.as_ref().map(|skip| {
+            seek.seek_index
+                .map(|index| index.columns[skip.key_pos].collation.clone())
+                .expect("an IN values skip needs an index")
+        });
+        let last_key: Code = vdbe! {
+            if {!no_last_key} {
+                emit(|program, resolver| emit_last_key(program, resolver, seek));
+                if let Some(skip) = in_values_skip {
+                    emit(|program| {
+                        let collation = skip_collation.expect("the skip has a collation");
+                        emit_in_values_skip(program, &skip, cursor_id, start_reg, collation, loop_start);
+                        Ok(())
                     });
                 }
             }
-            SeekKeyComponent::Null => self.program.emit_null(last_reg, None),
-            SeekKeyComponent::None => {}
-        }
+        };
 
-        let mut end_target = self.loop_end;
-        if let Some(skip) = self.in_values_skip.take() {
-            end_target = self.emit_in_values_skip(&skip, loop_start);
+        let mut rows = cursor_id
+            .scan()
+            .rev_if(backwards)
+            .before_rows(last_key)
+            .labeled(loop_start, next, loop_end);
+        if let Some(first_key) = first_key {
+            rows = rows.starting_at(first_key);
         }
-        let started = start_loop(self.program)?;
-        let mut rowid_reg = None;
-        let mut affinity = None;
-        if !self.is_index {
-            rowid_reg = Some(self.program.alloc_register());
-            self.program.emit_insn(Insn::RowId {
-                cursor_id: self.seek_cursor_id,
-                dest: rowid_reg.unwrap(),
-            });
-
-            affinity = if let Some(table_ref) = self
-                .tables
-                .joined_tables()
-                .iter()
-                .find(|t| t.columns().iter().any(|c| c.is_rowid_alias()))
-            {
-                if let Some(rowid_col_idx) =
-                    table_ref.columns().iter().position(|c| c.is_rowid_alias())
-                {
-                    Some(table_ref.columns()[rowid_col_idx].affinity())
-                } else {
-                    Some(Affinity::Numeric)
+        Ok(vdbe! {
+            if {skips_nulls_at_start} {
+                reg(start_reg) = null;
+            }
+            if {!no_first_key} {
+                emit(|program, resolver| emit_first_key(program, resolver, seek));
+            }
+            for _row in rows {
+                if {skips_nulls_at_end} {
+                    reg(start_reg) = null;
+                    if index_key_reached(cursor_id, nulls_end_op, start_reg, 1) {
+                        break;
+                    }
                 }
-            } else {
-                Some(Affinity::Numeric)
-            };
-        }
-
-        match (self.is_index, self.seek_def.end.op) {
-            (true, SeekOp::GE { .. }) => self.program.emit_insn(Insn::IdxGE {
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: end_target,
-            }),
-            (true, SeekOp::GT) => self.program.emit_insn(Insn::IdxGT {
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: end_target,
-            }),
-            (true, SeekOp::LE { .. }) => self.program.emit_insn(Insn::IdxLE {
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: end_target,
-            }),
-            (true, SeekOp::LT) => self.program.emit_insn(Insn::IdxLT {
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs,
-                target_pc: end_target,
-            }),
-            (false, SeekOp::GE { .. }) => self.program.emit_insn(Insn::Ge {
-                lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
-                target_pc: self.loop_end,
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(affinity.unwrap()),
-                collation: CollationSeq::for_internal_values(),
-            }),
-            (false, SeekOp::GT) => self.program.emit_insn(Insn::Gt {
-                lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
-                target_pc: self.loop_end,
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(affinity.unwrap()),
-                collation: CollationSeq::for_internal_values(),
-            }),
-            (false, SeekOp::LE { .. }) => self.program.emit_insn(Insn::Le {
-                lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
-                target_pc: self.loop_end,
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(affinity.unwrap()),
-                collation: CollationSeq::for_internal_values(),
-            }),
-            (false, SeekOp::LT) => self.program.emit_insn(Insn::Lt {
-                lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
-                target_pc: self.loop_end,
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(affinity.unwrap()),
-                collation: CollationSeq::for_internal_values(),
-            }),
-        }
-        Ok(started)
+                if {!no_last_key} {
+                    if {is_index} {
+                        if let Some(skip_rows) = skip_rows {
+                            if index_key_reached(cursor_id, end_op, start_reg, end_num_regs) {
+                                goto label(skip_rows);
+                            }
+                        } else {
+                            if index_key_reached(cursor_id, end_op, start_reg, end_num_regs) {
+                                break;
+                            }
+                        }
+                    } else {
+                        if rowid_reached(cursor_id, end_op, start_reg, rowid_affinity) {
+                            break;
+                        }
+                    }
+                }
+                yield;
+            }
+        })
     }
+}
 
-    /// Emit the code that skips the IN values that cannot match, out of the
-    /// way of the loop, and return its label. The cursor is on the row after
-    /// the key.
-    fn emit_in_values_skip(
-        &mut self,
-        skip: &InValuesSkip,
-        loop_start: BranchOffset,
-    ) -> BranchOffset {
-        let skip_label = self.program.allocate_label();
-        self.program.emit_insn(Insn::Goto {
-            target_pc: loop_start,
-        });
-        self.program.preassign_label_to_next_insn(skip_label);
-        // The row has other values in the key columns before the IN column.
-        if skip.key_pos > 0 {
-            self.program.emit_insn(Insn::IdxGT {
-                cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
-                num_regs: skip.key_pos,
-                target_pc: skip.values_end,
+/// Which key components match NULL rather than comparing with `=`; the
+/// seek and the bloom-filter probe keep their "NULL key cannot match"
+/// shortcut for the rest.
+fn null_matching_mask(seek_def: &SeekDef) -> Result<NullMatchingMask> {
+    let mut null_matching_bits = BitSet::default();
+    for i in 0..seek_def.size(&seek_def.start) {
+        if seek_def.is_null_matching_key_component(i) {
+            null_matching_bits.set(i)?;
+        }
+    }
+    Ok(NullMatchingMask::from(null_matching_bits))
+}
+
+/// The affinity of the rowid, for the comparison of a rowid with the last
+/// key.
+fn rowid_affinity(tables: &TableReferences) -> Affinity {
+    tables
+        .joined_tables()
+        .iter()
+        .find_map(|table| {
+            table
+                .columns()
+                .iter()
+                .find(|column| column.is_rowid_alias())
+                .map(|column| column.affinity())
+        })
+        .unwrap_or(Affinity::Numeric)
+}
+
+/// Emits the values of the first key into its registers, and the checks of
+/// the key that run before the seek.
+fn emit_first_key(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    seek: SeekLoop<'_>,
+) -> Result<()> {
+    for (i, key) in seek.seek_def.iter(&seek.seek_def.start).enumerate() {
+        let reg = seek.start_reg + i;
+        if seek
+            .seek_def
+            .prefix
+            .get(i)
+            .is_some_and(|component| component.in_values.is_some())
+        {
+            let cursor_id = seek
+                .in_values_cursor_id
+                .expect("a seek key with an IN column needs the cursor of the IN values");
+            emit_in_seek_key(program, cursor_id, seek.no_row, reg);
+            continue;
+        }
+        match key {
+            SeekKeyComponent::Expr(expr) => {
+                translate_expr_no_constant_opt(
+                    program,
+                    Some(seek.tables),
+                    expr,
+                    reg,
+                    resolver,
+                    NoConstantOptReason::RegisterReuse,
+                )?;
+                // A NULL key can never satisfy `=`, so the loop is done as
+                // soon as one shows up. `IS` matches NULL instead: keep the
+                // NULL in the seek register and let the index comparison
+                // find the rows whose key component is NULL.
+                if !expr.is_nonnull(&TableMetadata::new(Some(seek.tables)))
+                    && !seek.seek_def.is_null_matching_key_component(i)
+                {
+                    program.emit_insn(Insn::IsNull {
+                        reg,
+                        target_pc: seek.no_row,
+                    });
+                }
+            }
+            SeekKeyComponent::Null => program.emit_null(reg, None),
+            SeekKeyComponent::None => {
+                unreachable!("None component is not possible in iterator")
+            }
+        }
+    }
+    let num_regs = seek.seek_def.size(&seek.seek_def.start);
+    let null_matching_mask = null_matching_mask(seek.seek_def)?;
+
+    if let Some(idx) = seek.seek_index {
+        let affinities = index_seek_affinities(seek.seek_def, &seek.seek_def.start);
+        if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
+            program.emit_insn(Insn::Affinity {
+                start_reg: seek.start_reg,
+                count: std::num::NonZeroUsize::new(num_regs).unwrap(),
+                affinities,
             });
         }
-        let row_value_reg = self.program.alloc_register();
-        self.program.emit_insn(Insn::Column {
-            cursor_id: self.seek_cursor_id,
-            column: skip.key_pos,
-            dest: row_value_reg,
-            default: None,
-        });
-        // The seek with a value comes before a NULL only when NULLs come
-        // after all values in the index.
-        self.program.emit_insn(Insn::IsNull {
-            reg: row_value_reg,
-            target_pc: skip.values_end,
-        });
-        // When the rows of the key are close together, the next value is
-        // often the one to seek. A Next and a compare cost less than a seek
-        // in the values, so try the next value first.
-        let compare_label = self.program.allocate_label();
-        self.program.emit_insn(Insn::Next {
-            cursor_id: skip.cursor_id,
-            pc_if_next: compare_label,
-            fullscan: false,
-            is_index: true,
-        });
-        self.program.emit_insn(Insn::Goto {
-            target_pc: skip.values_end,
-        });
-        self.program.preassign_label_to_next_insn(compare_label);
-        let next_value_reg = self.program.alloc_register();
-        self.program.emit_insn(Insn::Column {
-            cursor_id: skip.cursor_id,
-            column: 0,
-            dest: next_value_reg,
-            default: None,
-        });
-        let collation = self
-            .seek_index
-            .map(|index| index.columns[skip.key_pos].collation.clone())
-            .expect("an IN values skip needs an index");
-        self.program.emit_insn(Insn::Ge {
-            lhs: next_value_reg,
-            rhs: row_value_reg,
-            target_pc: skip.next_value,
-            flags: CmpInsFlags::default().with_affinity(Affinity::Blob),
-            collation,
-        });
-        self.program.emit_insn(Insn::SeekGE {
-            is_index: true,
-            cursor_id: skip.cursor_id,
-            start_reg: row_value_reg,
-            num_regs: 1,
-            target_pc: skip.values_end,
-            eq_only: false,
-            null_matching_mask: Default::default(),
-        });
-        self.program.emit_insn(Insn::Goto {
-            target_pc: skip.next_value,
-        });
-        skip_label
+        if seek.use_bloom_filter {
+            turso_assert!(
+                idx.ephemeral,
+                "bloom filter can only be used with ephemeral indexes"
+            );
+            // The probe treats a NULL key as "definitely absent", which
+            // would skip rows whose key IS NULL. `emit_autoindex` never
+            // builds a filter for a NULL-matching seek, so probing one
+            // here means the build and probe decisions have diverged.
+            turso_assert!(
+                null_matching_mask.is_empty(),
+                "a NULL-matching seek must not probe a bloom filter"
+            );
+            program.emit_insn(Insn::Filter {
+                cursor_id: seek.seek_cursor_id,
+                key_reg: seek.start_reg,
+                num_keys: num_regs,
+                target_pc: seek.no_row,
+            });
+        }
     }
 
-    /// Emits the seek to the first row and the check that ends the loop.
-    /// `start_loop` emits the start of the loop over the rows, with the
-    /// label `loop_start`, and this function returns its result.
-    pub(super) fn emit<T>(
-        mut self,
-        loop_start: BranchOffset,
-        use_bloom_filter: bool,
-        start_loop: impl FnOnce(&mut ProgramBuilder) -> Result<T>,
-    ) -> Result<T> {
-        self.emit_start_bound(use_bloom_filter)?;
-        self.emit_termination(loop_start, start_loop)
+    Ok(())
+}
+
+/// Emits the last column of the last key into its register. The columns
+/// before it have the values of the first key.
+fn emit_last_key(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    seek: SeekLoop<'_>,
+) -> Result<()> {
+    let num_regs = seek.seek_def.size(&seek.seek_def.end);
+    let last_reg = seek.start_reg + seek.seek_def.prefix.len();
+    match &seek.seek_def.end.last_component {
+        SeekKeyComponent::Expr(expr) => {
+            translate_expr_no_constant_opt(
+                program,
+                Some(seek.tables),
+                expr,
+                last_reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            if seek.seek_index.is_some() {
+                let affinities = index_seek_affinities(seek.seek_def, &seek.seek_def.end);
+                if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
+                    program.emit_insn(Insn::Affinity {
+                        start_reg: seek.start_reg,
+                        count: std::num::NonZeroUsize::new(num_regs).unwrap(),
+                        affinities,
+                    });
+                }
+            }
+            if !expr.is_nonnull(&TableMetadata::new(Some(seek.tables))) {
+                program.emit_insn(Insn::IsNull {
+                    reg: last_reg,
+                    target_pc: seek.no_row,
+                });
+            }
+        }
+        SeekKeyComponent::Null => program.emit_null(last_reg, None),
+        SeekKeyComponent::None => {}
     }
+
+    Ok(())
+}
+
+/// Emit the code that skips the IN values that cannot match, out of the
+/// way of the loop, at the label `skip.skip_rows`. The cursor is on the row
+/// after the key.
+fn emit_in_values_skip(
+    program: &mut ProgramBuilder,
+    skip: &InValuesSkip,
+    seek_cursor_id: CursorID,
+    start_reg: usize,
+    collation: CollationSeq,
+    loop_start: BranchOffset,
+) {
+    program.emit_insn(Insn::Goto {
+        target_pc: loop_start,
+    });
+    program.preassign_label_to_next_insn(skip.skip_rows);
+    // The row has other values in the key columns before the IN column.
+    if skip.key_pos > 0 {
+        program.emit_insn(Insn::IdxGT {
+            cursor_id: seek_cursor_id,
+            start_reg,
+            num_regs: skip.key_pos,
+            target_pc: skip.values_end,
+        });
+    }
+    let row_value_reg = program.alloc_register();
+    program.emit_insn(Insn::Column {
+        cursor_id: seek_cursor_id,
+        column: skip.key_pos,
+        dest: row_value_reg,
+        default: None,
+    });
+    // The seek with a value comes before a NULL only when NULLs come
+    // after all values in the index.
+    program.emit_insn(Insn::IsNull {
+        reg: row_value_reg,
+        target_pc: skip.values_end,
+    });
+    // When the rows of the key are close together, the next value is
+    // often the one to seek. A Next and a compare cost less than a seek
+    // in the values, so try the next value first.
+    let compare_label = program.allocate_label();
+    program.emit_insn(Insn::Next {
+        cursor_id: skip.cursor_id,
+        pc_if_next: compare_label,
+        fullscan: false,
+        is_index: true,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: skip.values_end,
+    });
+    program.preassign_label_to_next_insn(compare_label);
+    let next_value_reg = program.alloc_register();
+    program.emit_insn(Insn::Column {
+        cursor_id: skip.cursor_id,
+        column: 0,
+        dest: next_value_reg,
+        default: None,
+    });
+    program.emit_insn(Insn::Ge {
+        lhs: next_value_reg,
+        rhs: row_value_reg,
+        target_pc: skip.next_value,
+        flags: CmpInsFlags::default().with_affinity(Affinity::Blob),
+        collation,
+    });
+    program.emit_insn(Insn::SeekGE {
+        is_index: true,
+        cursor_id: skip.cursor_id,
+        start_reg: row_value_reg,
+        num_regs: 1,
+        target_pc: skip.values_end,
+        eq_only: false,
+        null_matching_mask: Default::default(),
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: skip.next_value,
+    });
 }

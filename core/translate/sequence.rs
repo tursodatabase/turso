@@ -190,7 +190,7 @@ fn open_backing_table_cursor(
 /// The row that holds the state of `seq`, which is the last row of an
 /// ascending sequence and the first of a descending one. It is no row when
 /// the backing table is empty.
-fn state_row(cursor_id: usize, seq: &Sequence) -> Scan {
+fn state_row(cursor_id: usize, seq: &Sequence) -> Scan<'static> {
     cursor_id.scan().rev_if(seq.increment_by >= 0).first()
 }
 
