@@ -845,6 +845,74 @@ fn insert_or_replace_expr_index_error_restores_row(tmp_db: TempDatabase) -> anyh
     Ok(())
 }
 
+/// A statement that writes one row has no statement journal, except with RETURNING or ON CONFLICT.
+/// The key of an index and the condition of a partial index can give an error, so they must run
+/// before the first write, also if the statement writes the entry of another index first.
+#[turso_macros::test(mvcc)]
+fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    for index in ["t(abs(b))", "t(a) WHERE abs(b) > 0"] {
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")?;
+        conn.execute(format!("CREATE INDEX t_expr ON {index}"))?;
+        conn.execute("CREATE INDEX t_a ON t(a)")?;
+        conn.execute("INSERT INTO t VALUES (1, 1, 1)")?;
+        conn.execute("BEGIN")?;
+        conn.execute("INSERT INTO t VALUES (2, 2, 2)")?;
+        for sql in [
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808)",
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808) RETURNING id",
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808) ON CONFLICT DO NOTHING",
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808) ON CONFLICT(id) DO UPDATE SET a = 5",
+            "INSERT INTO t VALUES (1, 3, 3) ON CONFLICT(id) DO UPDATE SET a = 5, b = -9223372036854775808",
+            "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1",
+            "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1 RETURNING id",
+        ] {
+            let has_journal = sql.contains("RETURNING") || sql.contains("ON CONFLICT");
+            assert_eq!(needs_stmt_journal(&conn, sql), has_journal, "{sql}");
+            let err = conn.execute(sql).expect_err(sql);
+            assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
+            assert_eq!(
+                query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+                vec!["1|1|1", "2|2|2"],
+                "{index}: {sql}"
+            );
+            assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+        }
+        conn.execute("COMMIT")?;
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+            vec!["1|1|1", "2|2|2"]
+        );
+        conn.execute("DROP TABLE t")?;
+    }
+    Ok(())
+}
+
+/// An INSERT of one row makes its index entries before it counts the violation of a deferred
+/// foreign key. A failed INSERT must not leave a violation for the COMMIT.
+#[turso_macros::test(mvcc)]
+fn failed_index_expression_of_one_row_leaves_no_foreign_key_violation(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")?;
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, p_id REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    )?;
+    conn.execute("CREATE INDEX t_expr ON t(abs(a))")?;
+    for clause in ["", " RETURNING id", " ON CONFLICT DO NOTHING"] {
+        conn.execute("BEGIN")?;
+        let sql = format!("INSERT INTO t VALUES (1, -9223372036854775808, 9){clause}");
+        assert_eq!(needs_stmt_journal(&conn, &sql), !clause.is_empty(), "{sql}");
+        let err = conn.execute(&sql).expect_err(&sql);
+        assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
+        conn.execute("COMMIT")?;
+    }
+    assert!(query_rows(&conn, "SELECT * FROM t").is_empty());
+    Ok(())
+}
+
 /// A throwing function in the statement's own expressions (not an index)
 /// must also force the journal: SQLite emits usesStmtJournal=1 for this
 /// statement because any OP_Function taints mayAbort (sqlite3VdbeAddFunctionCall).

@@ -45,8 +45,8 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   27  Copy            6  15   0           0  r[15]=r[6]
   28  Copy            2  16   0           0  r[16]=r[2]
   29  MakeRecord     15   2  17           0  r[17]=mkrec(r[15..16]); for tc
-  30  IdxInsert       0  17  15           2  key=r[17]
-  31  MakeRecord     13   2  18           0  r[18]=mkrec(r[13..14]); for sqlite_autoindex_t_1
+  30  MakeRecord     13   2  18           0  r[18]=mkrec(r[13..14]); for sqlite_autoindex_t_1
+  31  IdxInsert       0  17  15           2  key=r[17]
   32  IdxInsert       1  18  13           2  key=r[18]
   33  Insert          2   8   2  t        8  intkey=r[2] data=r[8]
   34  Goto            0  73   0           0
