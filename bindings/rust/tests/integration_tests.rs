@@ -2605,6 +2605,220 @@ async fn test_batch_executes_parameterized_statements_in_order() {
 }
 
 #[tokio::test]
+async fn test_batch_reports_only_the_rowids_inserted_by_each_statement() {
+    let conn = memory_connection().await;
+    let results = conn
+        .batch([
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+            "CREATE TABLE tags(id INTEGER PRIMARY KEY)",
+            "INSERT INTO notes VALUES (0, 'zero')",
+            "INSERT INTO tags VALUES (0)",
+            "INSERT INTO tags VALUES (9)",
+            "INSERT INTO notes VALUES (0, 'updated') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            "INSERT INTO notes VALUES (2, 'new'), (0, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            "CREATE TABLE copied AS SELECT * FROM notes",
+            "INSERT OR IGNORE INTO notes VALUES (2, 'ignored')",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.last_insert_rowid())
+            .collect::<Vec<_>>(),
+        [
+            None,
+            None,
+            Some(0),
+            Some(0),
+            Some(9),
+            None,
+            Some(2),
+            None,
+            None
+        ],
+    );
+}
+
+#[tokio::test]
+async fn test_returning_rows_report_insert_rowid_after_completion() {
+    let conn = memory_connection().await;
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)", ())
+        .await
+        .unwrap();
+    let mut stmt = conn.prepare(
+        "INSERT INTO notes VALUES (0, ?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING body",
+    ).await.unwrap();
+
+    let mut inserted = stmt.query(["inserted"]).await.unwrap();
+    assert!(inserted.next().await.unwrap().is_some());
+    assert_eq!(inserted.last_insert_rowid(), None);
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(0));
+
+    let mut updated = stmt.query(["updated"]).await.unwrap();
+    assert!(updated.next().await.unwrap().is_some());
+    assert!(updated.next().await.unwrap().is_none());
+    assert_eq!(updated.last_insert_rowid(), None);
+    assert_eq!(inserted.last_insert_rowid(), Some(0));
+    assert!(inserted.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_stale_rows_cannot_take_a_later_insert_rowid() -> turso::Result<()> {
+    let conn = memory_connection().await;
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let mut stmt = conn
+        .prepare("INSERT INTO notes VALUES (?1) RETURNING id")
+        .await?;
+    let mut first = stmt.query([1]).await?;
+    stmt.clone().execute([2]).await?;
+    let stale = first.next().await;
+    assert_eq!(first.last_insert_rowid(), None);
+    assert!(matches!(stale, Err(turso::Error::Misuse(_))));
+
+    let mut second = stmt.query([3]).await?;
+    let mut third = stmt.query([4]).await?;
+    assert!(matches!(second.next().await, Err(turso::Error::Misuse(_))));
+    assert_eq!(second.last_insert_rowid(), None);
+    assert_eq!(third.next().await?.unwrap().get::<i64>(0)?, 4);
+    assert!(third.next().await?.is_none());
+    assert_eq!(third.last_insert_rowid(), Some(4));
+
+    let mut reset = stmt.query([5]).await?;
+    stmt.reset()?;
+    assert!(matches!(reset.next().await, Err(turso::Error::Misuse(_))));
+    assert_eq!(reset.last_insert_rowid(), None);
+    assert_eq!(third.last_insert_rowid(), Some(4));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_failed_returning_cursor_stays_finished_after_statement_reuse() {
+    let conn = memory_connection().await;
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO parent VALUES (2)",
+    ] {
+        conn.execute(sql, ()).await.unwrap();
+    }
+
+    let mut stmt = conn
+        .prepare("INSERT INTO child VALUES (?1, ?1) RETURNING id")
+        .await
+        .unwrap();
+    let mut failed = stmt.query([1]).await.unwrap();
+    assert_eq!(
+        failed.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
+    let error = failed.next().await.unwrap_err();
+    assert!(
+        error.to_string().contains("FOREIGN KEY constraint failed"),
+        "{error}"
+    );
+    assert_eq!(failed.last_insert_rowid(), None);
+
+    let mut inserted = stmt.query([2]).await.unwrap();
+    assert!(failed.next().await.unwrap().is_none());
+    assert_eq!(
+        inserted
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap(),
+        2
+    );
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(2));
+    assert_eq!(failed.last_insert_rowid(), None);
+}
+
+#[tokio::test]
+async fn test_busy_retry_preserves_pending_insert_rowid() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("busy-rowid.db");
+    let db = Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let writer = db.connect().unwrap();
+    let reader = db.connect().unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)", ())
+        .await
+        .unwrap();
+    writer.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (1, 'writer')", ())
+        .await
+        .unwrap();
+
+    let mut stmt = reader
+        .prepare("INSERT INTO t (id, value) VALUES (?1, ?2) RETURNING id")
+        .await
+        .unwrap();
+    let mut rows = stmt.query((2, "reader")).await.unwrap();
+    let error = rows.next().await.unwrap_err();
+    assert!(matches!(error, Error::Busy(_)), "{error:?}");
+    assert_eq!(rows.last_insert_rowid(), None);
+
+    writer.execute("COMMIT", ()).await.unwrap();
+    let row = rows.next().await.unwrap().expect("row after retry");
+    assert_eq!(row.get::<i64>(0).unwrap(), 2);
+    assert!(rows.next().await.unwrap().is_none());
+    assert_eq!(rows.last_insert_rowid(), Some(2));
+
+    writer.execute("DROP TABLE t", ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_mvcc_batch_and_returning_report_statement_insert_rowid() {
+    let (db, _dir) = setup_mvcc_db("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)").await;
+    let conn = db.connect().unwrap();
+    let results = conn
+        .batch([
+            "INSERT INTO notes VALUES (0, 'zero')",
+            "INSERT INTO notes VALUES (0, 'updated') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            "INSERT INTO notes VALUES (2, 'new'), (0, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            "INSERT INTO notes VALUES (3, 'three')",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.last_insert_rowid())
+            .collect::<Vec<_>>(),
+        [Some(0), None, Some(2), Some(3)],
+    );
+
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO notes VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING body",
+        )
+        .await
+        .unwrap();
+    let mut inserted = stmt.query((4, "four")).await.unwrap();
+    assert!(inserted.next().await.unwrap().is_some());
+    assert_eq!(inserted.last_insert_rowid(), None);
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(4));
+
+    let mut updated = stmt.query((4, "updated")).await.unwrap();
+    assert!(updated.next().await.unwrap().is_some());
+    assert!(updated.next().await.unwrap().is_none());
+    assert_eq!(updated.last_insert_rowid(), None);
+    assert_eq!(inserted.last_insert_rowid(), Some(4));
+    assert_eq!(conn.last_insert_rowid(), 4);
+}
+
+#[tokio::test]
 async fn test_batch_accepts_strings_and_pairs() {
     let conn = memory_connection().await;
     conn.execute("CREATE TABLE t (x INTEGER)", ())

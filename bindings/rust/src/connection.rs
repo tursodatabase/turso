@@ -12,7 +12,6 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::Waker;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -322,7 +321,6 @@ impl Connection {
 
     /// Execute one statement of a batch, buffering its rows.
     async fn execute_batch_statement(&self, stmt: BatchStatement) -> Result<BatchResult> {
-        let rowid_before = self.last_insert_rowid();
         let mut prepared = self.prepare(&stmt.sql).await?;
         let mut rows = prepared.query_without_operation_guard(stmt.params).await?;
         let columns = rows.columns();
@@ -330,10 +328,6 @@ impl Connection {
         while let Some(row) = rows.next().await? {
             buffered.push(row);
         }
-        let rowid_after = self.last_insert_rowid();
-        // The engine tracks the inserted rowid per connection, not per
-        // statement; a change across this statement means it inserted.
-        let last_insert_rowid = (rowid_after != rowid_before).then_some(rowid_after);
         // n_change reports the connection's last change count, which a
         // row-returning statement does not update; report 0 for those
         // rather than the previous statement's count, matching the server.
@@ -346,7 +340,7 @@ impl Connection {
             columns,
             buffered,
             rows_affected,
-            last_insert_rowid,
+            rows.last_insert_rowid(),
         ))
     }
 
@@ -355,12 +349,7 @@ impl Connection {
         let conn = self.get_inner_connection()?;
         let stmt = conn.prepare_single(sql)?;
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        Ok(Statement::new(self, stmt))
     }
 
     /// Prepare a SQL statement for later execution, caching it in the connection.
@@ -368,22 +357,14 @@ impl Connection {
         let conn = self.get_inner_connection()?;
         let stmt = conn.prepare_cached(sql)?;
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        Ok(Statement::new(self, stmt))
     }
 
     async fn prepare_execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
         let conn = self.get_inner_connection()?;
         let mut sql = sql.as_ref();
         while let Some((stmt, offset)) = conn.prepare_first(sql)? {
-            let mut stmt = Statement {
-                conn: self.clone(),
-                inner: Arc::new(Mutex::new(stmt)),
-            };
+            let mut stmt = Statement::new(self, stmt);
             let _ = stmt.execute_without_operation_guard(()).await?;
             sql = &sql[offset..];
         }
