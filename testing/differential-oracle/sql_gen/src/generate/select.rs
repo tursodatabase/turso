@@ -19,6 +19,7 @@ use crate::generate::literal::{PgValueLimit, generate_literal, generate_pg_liter
 use crate::generate::typed::{
     generate_typed_expr, is_pg_type, tables_with_column_of, typed_column_ref, typed_literal_expr,
 };
+use crate::known_gap::KnownGap;
 use crate::policy::{Dialect, SelectConfig, WindowFramePolicy};
 use crate::schema::{ColumnDef, DataType, Table};
 use crate::trace::Origin;
@@ -785,7 +786,13 @@ fn generate_aggregate_call<C: Capabilities>(
 
     let mut arg = Expr::column_ref(ctx, qualifier, col_name);
     let distinct = ordered && ctx.gen_bool_with_prob(config.aggregate_distinct_probability);
-    if func.name == "JSON_GROUP_ARRAY" {
+    let is_json = func.name == "JSON_GROUP_ARRAY";
+    let gap = KnownGap::CastToTextReplacesInvalidUtf8;
+    let avoids_cast = distinct && !is_json && generator.policy().avoids(gap);
+    if avoids_cast {
+        ctx.record_avoided_gap(gap);
+    }
+    if is_json || avoids_cast {
         let storage_type = Expr::function_call(ctx, "TYPEOF".into(), vec![arg.clone()]);
         let blob_type = Expr::literal(ctx, Literal::Text("blob".into()));
         let is_blob = Expr::binary_op(ctx, storage_type, BinOp::Eq, blob_type);

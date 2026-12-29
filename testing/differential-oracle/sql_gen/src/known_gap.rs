@@ -659,6 +659,21 @@ pub enum KnownGap {
     /// in Turso. A subquery in the body of a trigger that the statement fires
     /// is not accepted.
     SubqueryRunsWhereSqliteSkipsIt,
+    /// #13006: Turso stores the parent columns of a foreign key in lower
+    /// case, so `PRAGMA foreign_key_list` does not report them as the
+    /// statement writes them: after `CREATE TABLE p (Id INTEGER PRIMARY KEY);
+    /// CREATE TABLE c (x REFERENCES p (Id));` it reports `id` for `c`.
+    /// Avoided by running the PRAGMA only on tables whose foreign keys name
+    /// lower-case parent columns. Accepted: the schema comparison takes the
+    /// case from SQLite when the names differ only in this way.
+    ForeignKeyLosesParentColumnCase,
+    /// #6483: a CAST of a BLOB to TEXT in Turso replaces bytes that
+    /// are not valid UTF-8, and SQLite keeps them. So the text has another
+    /// length and another sort position: `SELECT LENGTH(CAST(X'FF80' AS
+    /// TEXT));` returns 2 in Turso and 1 in SQLite. Avoided by giving a
+    /// DISTINCT aggregate, which casts its argument to TEXT, the HEX() of a
+    /// BLOB value.
+    CastToTextReplacesInvalidUtf8,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
     /// continues from the largest rowid that the table ever had, also after
@@ -699,6 +714,8 @@ impl KnownGap {
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
+            | KnownGap::ForeignKeyLosesParentColumnCase
+            | KnownGap::CastToTextReplacesInvalidUtf8
             | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
@@ -747,7 +764,9 @@ impl KnownGap {
             | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
-            | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,
+            | KnownGap::SubqueryRunsWhereSqliteSkipsIt
+            | KnownGap::ForeignKeyLosesParentColumnCase
+            | KnownGap::CastToTextReplacesInvalidUtf8 => false,
         }
     }
 }

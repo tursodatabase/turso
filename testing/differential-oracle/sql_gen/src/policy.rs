@@ -2255,6 +2255,13 @@ pub struct IdentifierConfig {
 
     /// Range for generated name suffix numbers (e.g., trg_users_0 to trg_users_9999 with range 10000).
     pub(crate) name_suffix_range: usize,
+
+    /// Probability that a new table, column or index name has letters in both cases. The PostgreSQL
+    /// dialect does not use it, because PostgreSQL stores a name without quotes in lower case.
+    pub(crate) mixed_case_probability: f64,
+
+    /// Probability that a statement writes some names in a different case than the schema does.
+    pub(crate) other_case_statement_probability: f64,
 }
 
 impl Default for IdentifierConfig {
@@ -2268,6 +2275,8 @@ impl Default for IdentifierConfig {
             max_identifier_length: 64,
             alias_suffix_range: 1000,
             name_suffix_range: 10000,
+            mixed_case_probability: 0.3,
+            other_case_statement_probability: 0.3,
         }
     }
 }

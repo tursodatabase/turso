@@ -254,9 +254,9 @@ fn build_mutual_reference<C: Capabilities>(
     taken.insert(table.name.to_string());
     let parent = ParentKey {
         database: table.database.map(str::to_string),
-        table: ctx.gen_unique_name("tbl", &taken),
+        table: ctx.gen_unique_name(generator.policy(), "tbl", &taken),
         columns: vec![(
-            ctx.gen_unique_name("col", &HashSet::new()),
+            ctx.gen_unique_name(generator.policy(), "col", &HashSet::new()),
             DataType::Integer,
         )],
         is_primary_key: false,
@@ -460,7 +460,7 @@ fn add_integer_column<C: Capabilities>(
     table: &mut NewTable,
 ) {
     let policy = generator.policy();
-    let name = ctx.gen_unique_name("col", &table.col_names);
+    let name = ctx.gen_unique_name(policy, "col", &table.col_names);
     table.col_names.insert(name.clone());
     let type_name = match policy.dialect {
         Dialect::Sqlite => None,

@@ -38,6 +38,39 @@ pub(crate) fn foreign_key_mismatch(turso: &Schema, sqlite: &Schema) -> Option<St
     None
 }
 
+/// Gives the parent columns of Turso's foreign keys the case that they have
+/// in `sqlite`, where Turso reports them in lower case
+/// (`KnownGap::ForeignKeyLosesParentColumnCase`). Returns whether a foreign
+/// key changed.
+pub(crate) fn restore_parent_column_case(turso: &mut Schema, sqlite: &Schema) -> bool {
+    let mut changed = false;
+    for turso_table in &mut turso.tables {
+        let Some(sqlite_table) =
+            sqlite.table_in_database(&turso_table.name, turso_table.database.as_deref())
+        else {
+            continue;
+        };
+        for turso_key in &mut turso_table.foreign_keys {
+            let written = sqlite_table.foreign_keys.iter().find(|key| {
+                let lowered = ForeignKey {
+                    parent_columns: key
+                        .parent_columns
+                        .iter()
+                        .map(|column| column.to_ascii_lowercase())
+                        .collect(),
+                    ..(*key).clone()
+                };
+                lowered == *turso_key
+            });
+            if let Some(written) = written {
+                changed |= written != turso_key;
+                *turso_key = written.clone();
+            }
+        }
+    }
+    changed
+}
+
 /// Whether introspection reads the foreign keys and unique keys of each
 /// table. Reading them costs several pragmas per table, and only foreign
 /// key mode uses them.
@@ -1167,6 +1200,39 @@ mod tests {
                     "{shape:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_the_lost_case_of_parent_columns_is_restored() {
+        let key = |parent_column: &str| ForeignKey {
+            columns: vec!["x".to_string()],
+            parent_database: None,
+            parent_table: "p".to_string(),
+            parent_columns: vec![parent_column.to_string()],
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
+            deferred: false,
+        };
+        let schema = |parent_column: &str| Schema {
+            tables: vec![
+                Table::new("c", vec![ColumnDef::new("x", DataType::Integer)])
+                    .with_foreign_key(key(parent_column)),
+            ],
+            ..Default::default()
+        };
+        let sqlite = schema("Code");
+
+        let mut turso = schema("code");
+        assert!(foreign_key_mismatch(&turso, &sqlite).is_some());
+        assert!(restore_parent_column_case(&mut turso, &sqlite));
+        assert_eq!(turso.tables[0].foreign_keys, [key("Code")]);
+        assert!(!restore_parent_column_case(&mut turso, &sqlite));
+
+        for other in ["CODE", "id"] {
+            let mut turso = schema(other);
+            assert!(!restore_parent_column_case(&mut turso, &sqlite));
+            assert!(foreign_key_mismatch(&turso, &sqlite).is_some());
         }
     }
 

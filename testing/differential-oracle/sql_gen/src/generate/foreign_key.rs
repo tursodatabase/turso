@@ -159,6 +159,7 @@ fn has_deferred_cascade_from_checked_type(
 /// column, which is the INTEGER PRIMARY KEY, and new columns of the types
 /// of the other child columns.
 pub(super) fn add_recreated_parent_keys(
+    policy: &Policy,
     ctx: &mut Context,
     table: &mut NewTable,
     parent: &DroppedParent,
@@ -205,7 +206,7 @@ pub(super) fn add_recreated_parent_keys(
         columns[first].primary_key = false;
         let mut key = vec![columns[first].name.clone()];
         for data_type in &parent.primary_key[1..] {
-            let name = ctx.gen_unique_name("col", col_names);
+            let name = ctx.gen_unique_name(policy, "col", col_names);
             col_names.insert(name.clone());
             columns.push(key_column(name.clone(), *data_type));
             key.push(name);
@@ -460,7 +461,7 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
         } else {
             data_type
         };
-        let name = ctx.gen_unique_name("col", &table.col_names);
+        let name = ctx.gen_unique_name(policy, "col", &table.col_names);
         table.col_names.insert(name.clone());
         let default = if sets_default {
             let lit = generate_set_default_value(
