@@ -9,6 +9,7 @@ use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
 use crate::functions::bool::parse_bool;
+use crate::functions::pseudorandomfuncs::BackendPrng;
 use crate::functions::session::Attribute;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub(crate) struct PgSessionState {
     checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
     backend_pid: BackendPid,
     record_types: Mutex<RecordTypes>,
+    prng: Mutex<BackendPrng>,
 }
 
 /// The PostgreSQL backend process ID, as `pg_backend_pid()` returns it. tursopg runs all sessions
@@ -68,6 +70,11 @@ impl PgSessionState {
     /// See [`crate::PgConnection::backend_pid`].
     pub(crate) fn backend_pid(&self) -> i32 {
         self.backend_pid.0
+    }
+
+    /// See [`crate::functions::session::SessionState::backend_prng`].
+    pub(crate) fn prng(&self) -> &Mutex<BackendPrng> {
+        &self.prng
     }
 
     /// Runs `check` with `domain` on the stack of domains being checked. None when it is already on

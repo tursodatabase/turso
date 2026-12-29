@@ -1191,3 +1191,17 @@ fn test_pg_percentile_fraction_is_a_parameter(db: TempDatabase) {
         "{error}"
     );
 }
+
+/// Two sessions on one thread each have their own random generator.
+#[turso_macros::test(mvcc)]
+fn setseed_does_not_change_random_of_another_session(db: TempDatabase) {
+    let random = |conn: &PgConnection| {
+        let mut stmt = conn.prepare("SELECT random()").unwrap();
+        stmt.run_collect_rows().unwrap()
+    };
+    let [a, b] = [db.connect_postgres(), db.connect_postgres()];
+    a.execute("SELECT setseed(0.5)").unwrap();
+    random(&b);
+    // PostgreSQL gives this number first after setseed(0.5).
+    assert_eq!(random(&a), [[Value::from_f64(0.9851677175347999)]]);
+}

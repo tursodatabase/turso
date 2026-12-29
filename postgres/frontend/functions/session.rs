@@ -2,7 +2,7 @@
 //! (GUC variables), the clock of the transaction and the catalog.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::typing::{AggregateRow, Builtins, Catalog, ProcRow, TypeRow};
 use turso_core::{LimboError, Result, Value};
@@ -11,6 +11,7 @@ use turso_pg_tz::FoundZone;
 
 use crate::functions::error::{ereport, SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED};
 use crate::functions::lsyscache::TypeLookup;
+use crate::functions::pseudorandomfuncs::BackendPrng;
 
 #[cfg(test)]
 mod fixed_catalog;
@@ -45,6 +46,9 @@ pub(crate) trait SessionState {
 
     /// `GetCurrentTimestamp`: the time of the clock at the call.
     fn clock_timestamp(&self) -> i64;
+
+    /// The generator of `random()`, which `setseed` seeds.
+    fn backend_prng(&self) -> &Mutex<BackendPrng>;
 
     /// The part of `domain_check_input` of `domains.c` that evaluates the CHECK constraints: fails
     /// with 23514 when `value` violates a constraint of `domain` or of a domain that it is based
@@ -269,6 +273,7 @@ pub(crate) struct FixedSession {
     settings: HashMap<String, String>,
     time_zone: Arc<FoundZone>,
     enums: Vec<Arc<EnumType>>,
+    prng: Mutex<BackendPrng>,
     /// The three timestamps of [Session].
     pub(super) now: i64,
 }
@@ -403,6 +408,7 @@ impl Default for FixedSession {
                 .collect(),
             time_zone: Arc::new(turso_pg_tz::lookup("Etc/UTC").expect("UTC is a zone")),
             enums: Vec::new(),
+            prng: Mutex::default(),
             now: 0,
         }
     }
@@ -448,6 +454,10 @@ impl SessionState for FixedSession {
 
     fn clock_timestamp(&self) -> i64 {
         self.now
+    }
+
+    fn backend_prng(&self) -> &Mutex<BackendPrng> {
+        &self.prng
     }
 
     // FIXME(pg-stored-text): PostgreSQL folds `DEFAULT '{1}'::pos[]` to an array constant at CREATE
