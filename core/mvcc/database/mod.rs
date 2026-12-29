@@ -7,8 +7,7 @@ use crate::connection::DeferredFkViolations;
 use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
-use crate::mvcc::index_layouts::IndexLayouts;
-use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
+use crate::mvcc::sqlite_schema_row::SqliteSchemaRow;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -77,6 +76,7 @@ mod version_chain;
 pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointStateMachine};
 
 mod group_commit;
+mod replayed_schema;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
 #[cfg(feature = "conn_raw_api")]
@@ -4601,13 +4601,8 @@ pub struct RecoverCtx {
     persistent_tx_ts_max: u64,
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
-    schema_rows: HashMap<i64, ImmutableRecord>,
-    /// The table ids of [`crate::dialect::Catalog::state_tables`]. None before the first
-    /// frame reads them.
-    state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
+    schema: replayed_schema::ReplayedSchema,
     dropped_root_pages: HashSet<i64>,
-    current_schema: Arc<Schema>,
-    index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>>,
 }
 
 /// WAL position `(checkpoint_seq, frame)`. Ordered lexicographically for physical reachability.
@@ -9848,7 +9843,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     else {
                         unreachable!("state is QuerySchema");
                     };
-                    let current_schema = connection.schema.read().clone();
+                    let schema = self.schema_before_replay(connection, schema_rows)?;
                     *st = RecoverLogicalLogState::Replay {
                         ctx: Box::new(RecoverCtx {
                             reader,
@@ -9857,11 +9852,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             persistent_tx_ts_max,
                             replay_cutoff_ts: persistent_tx_ts_max,
                             max_commit_ts_seen: persistent_tx_ts_max,
-                            schema_rows,
-                            state_table_ids: None,
+                            schema,
                             dropped_root_pages: HashSet::default(),
-                            current_schema,
-                            index_infos: HashMap::default(),
                         }),
                     };
                 }
@@ -9886,6 +9878,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         max_commit_ts_seen >= persistent_tx_ts_max,
                         "replay clock would rewind below metadata boundary: max_commit_ts_seen={max_commit_ts_seen} persistent_tx_ts_max={persistent_tx_ts_max}"
                     );
+                    let schema_cookie = self.global_schema_cookie().unwrap_or(ctx.cookie);
+                    if let Some(schema) = self.schema_after_replay(
+                        connection,
+                        &mut ctx.schema,
+                        schema_cookie,
+                        &ctx.preserved_table_valued_functions,
+                    )? {
+                        *connection.schema.write() = schema;
+                    }
                     connection.with_schema_mut(|schema| {
                         schema.dropped_root_pages = dropped_root_pages;
                     })?;
@@ -9970,22 +9971,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<()> {
         let mut max_commit_ts_seen = ctx.max_commit_ts_seen;
         let replay_cutoff_ts = ctx.replay_cutoff_ts;
-        let cookie = ctx.cookie;
-        let mut schema_rows = std::mem::take(&mut ctx.schema_rows);
         let mut dropped_root_pages = std::mem::take(&mut ctx.dropped_root_pages);
-        let mut current_schema = ctx.current_schema.clone();
-        let mut index_infos = std::mem::take(&mut ctx.index_infos);
-
-        let install_schema = |schema: Arc<Schema>| {
-            *connection.schema.write() = schema.clone();
-            *connection.db.schema.lock() = schema;
-        };
-
-        let root_page_for_index = |index_id: MVTableId| -> i64 {
-            self.current_root_page(&index_id)
-                .map(|value| value as i64)
-                .unwrap_or_else(|| i64::from(index_id))
-        };
 
         let parsed_op_commit_ts = |op: &ParsedOp| match op {
             ParsedOp::UpsertTable { commit_ts, .. }
@@ -10005,203 +9991,54 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 break 'frame;
             }
 
-            // Work out what sqlite_schema will look like after this transaction,
-            // before applying any row/index changes from the transaction.
+            // The log stores an index entry as the bytes of its key, and says whether the
+            // transaction inserts or deletes the entry. The definition of the index gives
+            // the order of the keys, and the transaction can change it:
+            // - An inserted entry is in the database after the transaction, so its index
+            //   is as the transaction leaves it. CREATE INDEX writes the index and its
+            //   entries in one transaction.
+            // - A deleted entry was in the database before the transaction, so its index
+            //   is as the transaction finds it. DROP INDEX deletes the index and can
+            //   delete its entries in one transaction.
             //
-            // Why this is necessary:
-            // - CREATE INDEX can log index-entry inserts in the same frame as the
-            //   sqlite_schema insert for the new index. Those index-entry inserts
-            //   need the post-frame schema.
-            // - DROP INDEX can log DELETE_INDEX entries for b-tree index entries
-            //   that existed before the transaction. Those deletes still need the
-            //   pre-frame schema, because the final schema no longer has idx.
-            // - ALTER TABLE can delete and reinsert the same table's sqlite_schema
-            //   row while also logging table/index DML. Installing the schema after
-            //   only the delete would create an impossible in-between schema:
-            //   sqlite_schema may still contain idx while the table row for t is
-            //   temporarily absent.
-            //
-            // So recovery stages sqlite_schema into `schema_rows_after`, builds a
-            // post-frame Schema from that staged map, and keeps the installed
-            // `current_schema` unchanged until every op in the frame has replayed.
-            // Most transaction frames do not change sqlite_schema, so clone the
-            // schema row map only if this frame actually writes sqlite_schema.
-            let mut schema_rows_after: Option<HashMap<i64, ImmutableRecord>> = None;
-            for parsed_op in &frame {
-                match parsed_op {
-                    ParsedOp::UpsertTable {
-                        rowid,
-                        record_bytes,
-                        ..
-                    } if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID => {
-                        let schema_rows_after =
-                            schema_rows_after.get_or_insert_with(|| schema_rows.clone());
-                        // Reject a malformed row before staging it.
-                        SqliteSchemaRow::from_record_bytes(record_bytes)?;
-                        crate::with_mv_store_allocation_site!(SchemaRowPayload, {
-                            schema_rows_after.insert(
-                                rowid.row_id.to_int_or_panic(),
-                                ImmutableRecord::from_bin_record(
-                                    crate::types::value_blob_from_slice(record_bytes)?,
-                                ),
-                            );
-                        });
-                    }
-                    ParsedOp::DeleteTable { rowid, .. }
-                        if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID =>
-                    {
-                        let schema_rows_after =
-                            schema_rows_after.get_or_insert_with(|| schema_rows.clone());
-                        schema_rows_after.remove(&rowid.row_id.to_int_or_panic());
-                    }
-                    _ => {}
-                }
-            }
-            // A frame can write a `CREATE TYPE` and a table with a column of that type, so
-            // the frame's schema gets the state rows that the frame writes.
-            let state_tables = connection.dialect().catalog().state_tables();
-            let mut state_rows = Vec::new();
-            if !state_tables.is_empty() {
-                if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {
-                    let records = schema_rows_after
-                        .as_ref()
-                        .unwrap_or(&schema_rows)
-                        .values()
-                        .map(|record| record.get_payload());
-                    let ids = state_table_root_pages(state_tables, records)?
-                        .into_iter()
-                        .map(|(table, root_page)| {
-                            (self.get_table_id_from_root_page(root_page), table)
-                        })
-                        .collect();
-                    ctx.state_table_ids = Some(ids);
-                }
-                let ids = ctx
-                    .state_table_ids
-                    .as_deref()
-                    .expect("the ids of the state tables are set before this");
-                for parsed_op in &frame {
-                    let (rowid, record) = match parsed_op {
-                        ParsedOp::UpsertTable {
-                            rowid,
-                            record_bytes,
-                            ..
-                        } => (rowid, Some(record_bytes)),
-                        ParsedOp::DeleteTable { rowid, .. } => (rowid, None),
-                        _ => continue,
-                    };
-                    let Some((_, table)) = ids.iter().find(|(id, _)| *id == rowid.table_id) else {
-                        continue;
-                    };
-                    state_rows.push(crate::dialect::SchemaStateRow {
-                        table,
-                        rowid: rowid.row_id.to_int_or_panic(),
-                        values: record
-                            .map(|record| {
-                                ImmutableRecordRef::from_bin_record(record).get_values_owned()
-                            })
-                            .transpose()?
-                            // The dialect API takes a std Vec and the record gives a Vec of
-                            // core's allocator. On stable they are the same type.
-                            .map(|values| values.into_iter().collect()),
-                    });
-                }
-                if !state_rows.is_empty() && schema_rows_after.is_none() {
-                    schema_rows_after = Some(schema_rows.clone());
-                }
-            }
-            // schema_rows_after is Some if the frame changes the schema
-            let schema_rows_after = schema_rows_after;
-
-            let schema_after = match schema_rows_after.as_ref() {
-                Some(schema_rows_after) => Some(
-                    self.build_schema_from_rows(
-                        connection,
-                        schema_rows_after
-                            .iter()
-                            .map(|(rowid, record)| (*rowid, record.get_payload())),
-                        StateRows::Changes(&state_rows),
-                        self.global_schema_cookie().unwrap_or(cookie),
-                        &ctx.preserved_table_valued_functions,
-                    )?,
-                ),
-                None => None,
+            // The schema between two operations of the transaction is not used, because it
+            // can be impossible. Example: ALTER TABLE deletes the sqlite_schema row of a
+            // table and inserts it again, while the rows of its indexes stay.
+            let infos_of_deletes = self.replayed_index_infos(
+                connection,
+                &mut ctx.schema,
+                &frame,
+                IndexOpKind::Delete,
+            )?;
+            let mut schema_change =
+                self.replay_schema_change(connection, &mut ctx.schema, &frame)?;
+            let infos_of_upserts = self.replayed_index_infos(
+                connection,
+                &mut ctx.schema,
+                &frame,
+                IndexOpKind::Upsert,
+            )?;
+            let info_of = |index_id: MVTableId, op_kind: IndexOpKind| match op_kind {
+                IndexOpKind::Delete => infos_of_deletes[&index_id].clone(),
+                IndexOpKind::Upsert => infos_of_upserts[&index_id].clone(),
             };
-
-            if schema_rows_after.is_some() {
-                // Cached IndexInfo values are tied to a specific schema. Clear
-                // before decoding a schema-changing frame so this frame chooses
-                // from its own before/after schema pair.
-                index_infos.clear();
-            }
 
             {
                 let should_skip_index_op = |parsed_op: &ParsedOp| -> bool {
-                    let Some(schema_after) = schema_after.as_ref() else {
-                        return false;
-                    };
-
-                    match parsed_op {
-                        ParsedOp::UpsertIndex { table_id, .. } => {
-                            !schema_after.has_index(root_page_for_index(*table_id))
-                        }
-                        ParsedOp::DeleteIndex { table_id, .. } => {
-                            !current_schema.has_index(root_page_for_index(*table_id))
-                        }
-                        _ => false,
-                    }
+                    schema_change.changes_schema
+                        && parsed_op
+                            .index_write()
+                            .is_some_and(|(index_id, op_kind)| info_of(index_id, op_kind).is_none())
                 };
 
                 let mut get_index_info = |index_id: MVTableId,
                                           op_kind: IndexOpKind|
                  -> Result<Arc<IndexInfo>> {
-                    if let Some(index_info) = index_infos.get(&(index_id, op_kind)) {
-                        return Ok(index_info.clone());
-                    }
-
-                    let root_page = root_page_for_index(index_id);
-                    let before =
-                        current_schema.index_key_layout_in(root_page, self.alloc.clone())?;
-                    let after = schema_after
-                        .as_ref()
-                        .map(|schema| schema.index_key_layout_in(root_page, self.alloc.clone()))
-                        .transpose()?
-                        .flatten();
-
-                    // The logical log tells us whether an index entry is being
-                    // inserted or deleted, but it stores only encoded key bytes
-                    // plus the index root page. The recovery loop below skips
-                    // index ops that cannot affect the final state of this
-                    // frame before those bytes are decoded. For the remaining
-                    // ops, pick the schema view that owns the entry at the
-                    // frame boundary:
-                    //
-                    // - UPSERT_INDEX writes an entry that survives after the
-                    //   transaction. In a schema-changing frame, the index must
-                    //   exist in the post-frame schema.
-                    // - DELETE_INDEX removes an entry that existed before the
-                    //   transaction. In a schema-changing frame, the index must
-                    //   exist in the pre-frame schema.
-                    // - If the frame does not change schema, `current_schema` is
-                    //   both the before and after schema.
-                    let index_info = match op_kind {
-                        IndexOpKind::Upsert if schema_after.is_some() => after,
-                        IndexOpKind::Delete if schema_after.is_some() => before,
-                        IndexOpKind::Upsert | IndexOpKind::Delete => before,
-                    }
-                    .ok_or_else(|| {
-                        let expected_schema = match op_kind {
-                            IndexOpKind::Upsert if schema_after.is_some() => "post-frame",
-                            IndexOpKind::Delete if schema_after.is_some() => "pre-frame",
-                            IndexOpKind::Upsert | IndexOpKind::Delete => "current",
-                        };
+                    info_of(index_id, op_kind).ok_or_else(|| {
                         LimboError::InternalError(format!(
-                            "Index with root page {root_page} not found in {expected_schema} schema while recovering logical log",
+                            "Index with id {index_id:?} not found in the schema while recovering logical log",
                         ))
-                    })?;
-                    let index_info = Arc::new(index_info);
-                    index_infos.insert((index_id, op_kind), index_info.clone());
-                    Ok(index_info)
+                    })
                 };
 
                 for parsed_op in frame {
@@ -10255,8 +10092,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 // A table or an index that has a B-tree has a root page
                                 // that is not 0. A virtual table has the root page 0, and so
                                 // has an index of an index method that keeps no B-tree. The
-                                // schema of this frame is built before this point, and that
-                                // build checks the text of the row against its root page.
+                                // build of the schema after the last transaction checks the
+                                // text of the row against its root page.
                                 let has_btree =
                                     matches!(row_type, "table" | "index") && root_page != 0;
                                 if has_btree {
@@ -10293,15 +10130,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                         "sqlite_schema root_page must be 0 for {row_type}, got {root_page}"
                                     )));
                                 }
-                                let rowid_int = rowid.row_id.to_int_or_panic();
-                                crate::with_mv_store_allocation_site!(SchemaRowPayload, {
-                                    schema_rows.insert(
-                                        rowid_int,
-                                        ImmutableRecord::from_bin_record(
-                                            crate::types::value_blob_from_slice(row.payload())?,
-                                        ),
-                                    );
-                                });
                             } else if self.table_id_to_rootpage.get(&rowid.table_id).is_none() {
                                 // Data row references a table_id not yet in the map. This can happen
                                 // with logs written before the schema-first serialization fix: in a
@@ -10343,28 +10171,26 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 // serialized before the schema INSERT that registers the table_id.
                                 self.insert_table_id_to_rootpage(rowid.table_id, None);
                             }
+                            let deleted_schema_row =
+                                if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
+                                    schema_change
+                                        .deleted_rows
+                                        .pop_front()
+                                        .expect("each delete of a sqlite_schema row has an entry")
+                                } else {
+                                    None
+                                };
                             let tombstone_row = crate::with_mv_store_allocation_site!(
                                 RowPayload,
-                                if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
-                                    let rowid_int = rowid.row_id.to_int_or_panic();
-                                    if let Some(record) = schema_rows.get(&rowid_int) {
-                                        // Preserve the pre-delete sqlite_schema record in recovered
-                                        // tombstones so checkpoint can still recover B-tree identity.
-                                        Row::new_table_row_in(
-                                            rowid.clone(),
-                                            record.as_blob(),
-                                            self.alloc.clone(),
-                                        )?
-                                    } else {
-                                        Row::new_table_row_in(
-                                            rowid.clone(),
-                                            &[],
-                                            self.alloc.clone(),
-                                        )?
-                                    }
-                                } else {
-                                    Row::new_table_row_in(rowid.clone(), &[], self.alloc.clone())?
-                                }
+                                Row::new_table_row_in(
+                                    rowid.clone(),
+                                    // Preserve the pre-delete sqlite_schema record in recovered
+                                    // tombstones so checkpoint can still recover B-tree identity.
+                                    deleted_schema_row
+                                        .as_ref()
+                                        .map_or(&[][..], |record| record.as_blob()),
+                                    self.alloc.clone(),
+                                )?
                             );
                             if let Some(versions) = self.rows.get(&rowid) {
                                 // Row exists in memory — try to find the current (non-ended) version
@@ -10414,13 +10240,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 let mut versions = entry.value().write();
                                 self.insert_version_raw(&mut versions, row_version)?;
                             }
-                            if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
-                                let rowid_int = rowid.row_id.to_int_or_panic();
-                                let Some(record) = schema_rows.get(&rowid_int) else {
-                                    // this can happen if a row in sqlite_schema was inserted and then
-                                    // deleted in the same transaction (ex: a CREATE TABLE followed by a DROP TABLE)
-                                    continue;
-                                };
+                            if let Some(record) = deleted_schema_row {
                                 let SqliteSchemaRow {
                                     row_type,
                                     root_page,
@@ -10429,7 +10249,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 if (row_type == "table" || row_type == "index") && root_page > 0 {
                                     dropped_root_pages.insert(root_page);
                                 }
-                                schema_rows.remove(&rowid_int);
                             }
                         }
                         StreamingResult::UpsertIndexRow {
@@ -10516,30 +10335,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
                 }
             }
-
-            if schema_rows_after.is_some() {
-                // Now that all table and index ops from this transaction have
-                // been replayed, publish the frame's final schema. No later index
-                // op from this frame can observe a half-applied sqlite_schema.
-                let schema_rows_after =
-                    schema_rows_after.expect("schema_rows_after must exist when schema changed");
-                let schema_after = schema_after
-                    .expect("schema_after must exist when frame_changes_schema is true");
-                schema_rows = schema_rows_after;
-                install_schema(schema_after.clone());
-                current_schema = schema_after;
-                // The frame may have decoded DROP INDEX entries using the
-                // pre-frame schema. Do not carry those IndexInfo values into
-                // later frames after current_schema has changed.
-                index_infos.clear();
-            }
         }
 
         ctx.max_commit_ts_seen = max_commit_ts_seen;
-        ctx.schema_rows = schema_rows;
         ctx.dropped_root_pages = dropped_root_pages;
-        ctx.current_schema = current_schema;
-        ctx.index_infos = index_infos;
         Ok(())
     }
 

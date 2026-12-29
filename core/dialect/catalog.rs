@@ -115,8 +115,9 @@ pub trait Catalog: Send + Sync {
     fn apply_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
     /// Builds the schema that `stored` describes, for `connection`. MVCC calls it for
-    /// each transaction of the logical log that changes the schema, and for each passive
-    /// checkpoint. It must not run SQL, because neither caller can run a statement.
+    /// each passive checkpoint and for the schema after log recovery. Log recovery also
+    /// calls it with the rows of one table and its indexes, to get the order of the keys
+    /// of an index. It must not run SQL, because no caller can run a statement.
     // FIXME: the catalog must also put `stored.schema_cookie` and
     // `stored.table_valued_functions` into the schema. No stored row describes them,
     // and they are not decisions of a catalog. A catalog that does not add the functions
@@ -138,7 +139,8 @@ pub trait Catalog: Send + Sync {
 /// describes. [`Catalog::build_schema`] builds the schema from them.
 #[derive(Clone, Copy, turso_macros::KeepVisibility)]
 pub struct StoredSchema<'a> {
-    /// The rows of `sqlite_schema`, in the order of their rowids.
+    /// The rows of `sqlite_schema`, in the order of their rowids: all rows, or the rows
+    /// of one table and its indexes.
     pub rows: &'a [StoredSchemaRow<'a>],
     /// The rows of the state tables of the catalog ([`Catalog::state_tables`]).
     #[keep_visibility("a catalog outside core reads it to build the schema")]
@@ -170,9 +172,8 @@ pub struct StoredSchemaRow<'a> {
 /// The rows of [`Catalog::state_tables`] that [`Catalog::build_schema`] gets.
 #[derive(Debug, Clone, Copy)]
 pub enum StateRows<'a> {
-    /// The rows that one transaction of the logical log changes. The schema of the
-    /// connection has the state of the rows of the file and of earlier transactions.
-    Changes(&'a [SchemaStateRow]),
+    /// No rows. This is the [`Schema::dialect_schema`] that has the rows already.
+    Applied(Option<&'a crate::sync::Arc<dyn std::any::Any + Send + Sync>>),
     /// All rows at a snapshot.
     All(&'a [SchemaStateRow]),
 }

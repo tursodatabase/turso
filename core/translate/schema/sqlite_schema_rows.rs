@@ -152,14 +152,7 @@ impl Catalog for SqliteCatalog {
         // calls this function to build its tables from their text.
         let catalog = dialect.catalog();
         match stored.state_rows {
-            StateRows::Changes(rows) => {
-                fresh
-                    .dialect_schema
-                    .clone_from(&connection.schema.read().dialect_schema);
-                if !rows.is_empty() {
-                    catalog.apply_state_rows(&mut fresh, rows)?;
-                }
-            }
+            StateRows::Applied(dialect_schema) => fresh.dialect_schema = dialect_schema.cloned(),
             // A dialect without state tables has no state that rows give.
             StateRows::All(rows) if catalog.state_tables().is_empty() => {
                 turso_assert!(

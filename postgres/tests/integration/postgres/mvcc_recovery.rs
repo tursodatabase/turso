@@ -198,6 +198,41 @@ fn recovery_reads_an_index_on_an_enum_column_of_the_log() {
     );
 }
 
+/// The log adds labels to an enum between writes to an index on it. A label that sorts
+/// before an older one is refused while an index uses the enum, so the test drops the table
+/// first and creates it again after.
+#[test]
+fn recovery_reads_an_index_on_an_enum_that_the_log_adds_labels_to() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (id int, m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'ok')",
+        ],
+        &[
+            "INSERT INTO t VALUES (2, 'sad')",
+            "ALTER TYPE mood ADD VALUE 'happy'",
+            "INSERT INTO t VALUES (3, 'happy')",
+            "DELETE FROM t WHERE m = 'ok'",
+            "DROP TABLE t",
+            "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+            "CREATE TABLE t (id int, m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'happy'), (2, 'ok'), (3, 'meh'), (4, 'sad')",
+            "CREATE TABLE u (a int)",
+            "DELETE FROM t WHERE m = 'ok'",
+        ],
+        &[
+            ("SELECT id FROM t ORDER BY m", "4 ; 3 ; 1"),
+            ("SELECT id FROM t WHERE m > 'sad' ORDER BY m", "3 ; 1"),
+        ],
+        &[(
+            "INSERT INTO t VALUES (9, 'meh')",
+            "23505",
+            "duplicate key value violates unique constraint \"t_m_key\"",
+        )],
+    );
+}
+
 const ENUM_INDEX_QUERIES: &[(&str, &str)] = &[
     (
         "SELECT id, m::text AS label FROM t WHERE m > 'sad' ORDER BY m, id",

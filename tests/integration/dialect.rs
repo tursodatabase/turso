@@ -419,6 +419,49 @@ fn dialect_catalog_survives_mvcc_recovery() {
     conn.close().unwrap();
 }
 
+/// The replay of the logical log parses each stored table a fixed number of times, however
+/// many transactions of the log change the schema.
+#[test]
+fn log_replay_does_not_parse_every_table_for_each_schema_change() {
+    const TABLES: usize = 30;
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "dialect-replay-parses.db";
+    {
+        let db = open_db(&io, path, Arc::new(TestDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        for i in 0..TABLES {
+            conn.execute(format!("CREATE TABLE t{i} (x UNIQUE)"))
+                .unwrap();
+            conn.execute(format!("INSERT INTO t{i} VALUES (1), (2)"))
+                .unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let dialect = Arc::new(TestDialect::default());
+    let db = open_db(&io, path, dialect.clone()).unwrap();
+    let parses = dialect.parse_calls.load(Ordering::SeqCst);
+    // One parse for the order of the keys of the table's index, and one for the schema of
+    // the database. The 10 more are for the internal tables that the engine makes.
+    assert!(
+        parses <= 2 * TABLES + 10,
+        "the open parsed {parses} stored tables"
+    );
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let rows = conn
+        .prepare("SELECT x FROM t7 WHERE x = 2")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(2)]]);
+    conn.close().unwrap();
+}
+
 #[test]
 fn dialect_catalog_available_in_initialized_temp_schema() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -1474,11 +1517,11 @@ fn mvcc_recovery_gives_each_stored_row_to_the_catalog_of_the_dialect() {
         .filter(|note| !note.contains("__turso_internal_"))
         .collect();
     // The database file has only internal rows, and the open reads it two times. Recovery
-    // adds the last five notes: the log has a transaction with the table, and then a
-    // transaction with the table and the index.
+    // adds the last six notes: it builds the table of the index for the order of the keys,
+    // and then the schema after the last transaction.
     assert_eq!(
         notes,
-        ["build", "build", "table t", "build", "table t", "index i", "build"]
+        ["build", "build", "table t", "index i", "build", "table t", "index i", "build"]
     );
     let mut stmt = conn
         .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
@@ -1514,9 +1557,9 @@ impl turso_core::Catalog for NotesSchemaBuilds {
     }
 }
 
-/// MVCC log recovery does not build a schema itself. For each transaction of the log
-/// that changes the schema, it gives the rows to the catalog of the dialect, and reads
-/// the keys of the index entries with the schema that the catalog builds.
+/// MVCC log recovery does not build a schema itself. The catalog of the dialect builds the
+/// table of an index that the log writes, for the order of the keys, and the schema of the
+/// database after the last transaction.
 #[test]
 fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -1542,6 +1585,7 @@ fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
         conn.execute("CREATE TABLE t (x)").unwrap();
         conn.execute("CREATE INDEX i ON t (x)").unwrap();
         conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.execute("CREATE TABLE u (y)").unwrap();
         conn.close().unwrap();
     }
     // A statement builds its objects with `ParseSchema`, not with the catalog.
@@ -1550,7 +1594,10 @@ fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
     let (_db, conn) = open(&builds);
     assert_eq!(
         *builds.lock().unwrap(),
-        [vec!["table t"], vec!["table t", "index i"]]
+        [
+            vec!["table t", "index i"],
+            vec!["table t", "index i", "table u"]
+        ]
     );
     let mut stmt = conn
         .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
