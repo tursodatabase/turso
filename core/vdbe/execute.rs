@@ -4790,6 +4790,10 @@ pub(super) fn op_auto_commit(
         }
     };
 
+    if matches!(tx_op, TxOp::Commit) {
+        check_commit_allowed(&conn)?;
+    }
+
     // BEGIN disables autocommit; COMMIT/ROLLBACK enables it. Anything else (BEGIN within a txn,
     // or COMMIT/ROLLBACK without one) is invalid.
     let valid_transition = matches!(
@@ -4798,13 +4802,8 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
-            return Err(LimboError::StatementsInProgress(match tx_op {
-                TxOp::Commit => "cannot commit transaction",
-                TxOp::Rollback => "cannot rollback transaction",
-                TxOp::Begin => unreachable!("guard only matches Commit | Rollback"),
-            })
-            .into());
+        if matches!(tx_op, TxOp::Rollback) && conn.is_writing() {
+            return Err(LimboError::StatementsInProgress("cannot rollback transaction").into());
         }
 
         match tx_op {
@@ -4844,8 +4843,6 @@ pub(super) fn op_auto_commit(
                     )
                     .into());
                 }
-                // Pre-check deferred FKs; leave tx open and do NOT clear violations
-                check_deferred_fk_on_commit(&conn)?;
                 vtab_commit_all(&conn)?;
                 conn.auto_commit.store(true, Ordering::SeqCst);
                 conn.set_tx_read_only(false);
@@ -4889,7 +4886,7 @@ pub(super) fn op_auto_commit(
     } else {
         return match &tx_op {
             TxOp::Begin => Err(LimboError::TransactionAlreadyActive.into()),
-            TxOp::Commit => Err(LimboError::NoActiveTransaction { op: "commit" }.into()),
+            TxOp::Commit => unreachable!("check_commit_allowed refuses this COMMIT"),
             TxOp::Rollback => Err(LimboError::NoActiveTransaction { op: "rollback" }.into()),
         };
     }
@@ -5217,8 +5214,20 @@ fn release_commit_insn() -> Insn {
     }
 }
 
-fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
-    if !conn.foreign_keys_enabled() {
+/// Returns the error of a COMMIT that leaves the transaction as it is: no
+/// transaction is open, a write statement is in progress, or a deferred foreign
+/// key violation remains.
+fn check_commit_allowed(conn: &Connection) -> Result<()> {
+    if conn.auto_commit.load(Ordering::SeqCst) {
+        return Err(LimboError::NoActiveTransaction { op: "commit" });
+    }
+    if conn.is_writing() {
+        return Err(LimboError::StatementsInProgress(
+            "cannot commit transaction",
+        ));
+    }
+    // COMMIT rolls back a poisoned transaction, so its violations do not matter.
+    if conn.tx_is_poisoned() || !conn.foreign_keys_enabled() {
         return Ok(());
     }
     if conn.deferred_fk_violations().total() > 0 {
