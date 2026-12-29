@@ -17,8 +17,9 @@
 //!   its first write: the constraint checks, the key expressions and the
 //!   conditions of the indexes, and the records of the indexes and of the table.
 //!   If the database is full, the write itself fails. Then the transaction rolls
-//!   back, as in SQLite. A statement with RETURNING is always multi-write,
-//!   because SQLite implements RETURNING as an internal trigger.
+//!   back, as in SQLite. For the decision above, a statement with RETURNING also
+//!   counts as multi-write, because SQLite implements RETURNING as an internal
+//!   trigger. The program builder adds this rule.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
@@ -243,7 +244,7 @@ pub(super) fn set_insert_stmt_journal_flags(
         && !any_replace
         && !upsert_is_multi_write
         && !has_autoincrement;
-    if writes_one_row && returning.is_empty() {
+    if writes_one_row {
         program.set_multi_write(false);
     }
 
@@ -334,7 +335,7 @@ pub(super) fn set_update_stmt_journal_flags(
         && !has_index_method
         && !any_replace
         && !has_fks;
-    if writes_one_row && returning.is_empty() {
+    if writes_one_row {
         program.set_multi_write(false);
     }
 
@@ -430,7 +431,7 @@ pub(super) fn set_delete_stmt_journal_flags(
     let is_single_row = target_table.op.affects_max_1_row();
     let writes_one_row =
         is_single_row && !has_triggers && !has_materialized_views && !has_index_method && !has_fks;
-    if writes_one_row && returning.is_empty() {
+    if writes_one_row {
         program.set_multi_write(false);
     }
 
