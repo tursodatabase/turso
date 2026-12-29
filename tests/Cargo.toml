@@ -65,6 +65,7 @@ rustc-hash = "2.0"
 sorted-vec = "0.8.6"
 
 [features]
+live-queries = ["turso_core/live-queries", "test_helper"]
 default = [
     "test_helper",
     "fts",

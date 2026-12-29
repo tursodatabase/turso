@@ -2242,7 +2242,7 @@ fn visit_result_columns<V: AstVisitor>(
 }
 
 /// Walk all expressions in a SELECT statement, including subqueries.
-fn walk_select_expressions<F>(select: &ast::Select, func: &mut F) -> Result<()>
+pub(crate) fn walk_select_expressions<F>(select: &ast::Select, func: &mut F) -> Result<()>
 where
     F: FnMut(&ast::Expr) -> Result<WalkControl>,
 {

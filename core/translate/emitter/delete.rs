@@ -421,6 +421,12 @@ fn emit_clear_btree_delete(
             .get_dependent_materialized_views(table_ref.namespace.id, &table_name)
             .is_empty()
     });
+    #[cfg(feature = "live-queries")]
+    if table_ref.namespace.database_id == crate::MAIN_DB_ID
+        && connection.db.live.watched(table.root_page)
+    {
+        return Ok(false);
+    }
     if has_dependent_views {
         return Ok(false);
     }

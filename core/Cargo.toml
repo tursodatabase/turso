@@ -17,6 +17,8 @@ name = "turso_core"
 path = "lib.rs"
 
 [features]
+# Experimental process-local DBSP result streams.
+live-queries = []
 default = ["baseline", "simd"]
 # Everything a normal build needs, without the SimSIMD C library. Crates that
 # must build without SimSIMD use `default-features = false, features = ["baseline"]`.

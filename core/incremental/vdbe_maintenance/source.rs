@@ -1,4 +1,6 @@
-use super::output::{DeltaSource, EmittedNodeOutput, NodeOutput, NodeOutputContract};
+use super::output::{
+    DeltaSource, EmittedNodeOutput, MaintenanceNode, NodeOutput, NodeOutputContract,
+};
 use super::stream::{base_arrangement, open_ephemeral_delta, DeltaIdentity, EphemeralDelta};
 use super::MaintenanceInput;
 use crate::incremental::dag;
@@ -11,10 +13,10 @@ use crate::{LimboError, Result};
 
 pub(super) fn scan_node_output(
     dag: &dag::MaintenanceDag,
-    node_id: dag::NodeId,
-    contract: &NodeOutputContract,
+    node: MaintenanceNode,
     schema: &Schema,
 ) -> Result<EmittedNodeOutput> {
+    let node_id = node.id();
     let dag::OpNode::Scan { table, .. } = &dag.nodes[node_id] else {
         return Err(LimboError::InternalError(format!(
             "maintenance DAG node {node_id} is not a scan"
@@ -29,8 +31,11 @@ pub(super) fn scan_node_output(
             table: table.clone(),
             stored_weight_column,
         },
-        Some(base_arrangement(table.clone(), stored_weight_column)),
-        contract,
+        node.state
+            .arrangement_table
+            .is_none()
+            .then(|| base_arrangement(table.clone(), stored_weight_column)),
+        node.output(),
     )
 }
 
