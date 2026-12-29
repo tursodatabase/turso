@@ -1476,28 +1476,21 @@ impl PostgreSQLTranslator {
                     "ALTER TABLE ... ALTER COLUMN ... TYPE",
                 ));
             }
-            // FIXME(pg-alter-column): SET/DROP DEFAULT and SET/DROP NOT NULL change one column.
-            // Core refuses ALTER COLUMN of a table whose text the dialect stores, and the
-            // translator does not have the old column definition. Core ALTER COLUMN for such a
-            // table and the stored definition in the translator replace these refusals.
-            AlterTableType::AtColumnDefault => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET/DROP DEFAULT is not supported",
-                ));
-            }
-            AlterTableType::AtDropNotNull => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN DROP NOT NULL is not supported",
-                ));
-            }
-            AlterTableType::AtSetNotNull => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET NOT NULL is not supported",
-                ));
-            }
+            AlterTableType::AtColumnDefault
+            | AlterTableType::AtSetNotNull
+            | AlterTableType::AtDropNotNull => ast::AlterTableBody::ChangeColumn {
+                column: exact_name(&cmd.name),
+                change: match subtype {
+                    AlterTableType::AtColumnDefault => match cmd.def.as_deref() {
+                        Some(default) => ast::ColumnChange::SetDefault(Box::new(
+                            self.translate_default_expr(default)?,
+                        )),
+                        None => ast::ColumnChange::DropDefault,
+                    },
+                    AlterTableType::AtSetNotNull => ast::ColumnChange::SetNotNull,
+                    _ => ast::ColumnChange::DropNotNull,
+                },
+            },
             AlterTableType::AtAddConstraint => {
                 let Some(Node::Constraint(constraint)) =
                     cmd.def.as_ref().and_then(|def| def.node.as_ref())

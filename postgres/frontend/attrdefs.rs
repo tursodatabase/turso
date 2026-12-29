@@ -329,8 +329,8 @@ pub(crate) fn emit_dropped_column_default(
 /// that has a row in `pg_attrdef`, and that the new definition does not
 /// give the column one. The command does not write the rows of
 /// `pg_attrdef`. No statement of the PostgreSQL frontend gets here with
-/// such a change: the translator refuses `ALTER COLUMN ... SET DEFAULT`,
-/// `DROP DEFAULT` and `TYPE`, and builds no other `ALTER COLUMN`.
+/// such a change: the translator refuses `ALTER COLUMN ... TYPE`, and
+/// `SET/DROP DEFAULT` is a [`turso_core::ChangeColumn`].
 pub(crate) fn assert_default_is_not_altered(
     schema: &Schema,
     namespace: NamespaceId,
@@ -491,7 +491,7 @@ enum DefaultsChange {
     Created { column_number: AttrNumber },
     /// The rows of the defaults of a dropped table are gone.
     TableDropped { table_oid: i64 },
-    /// The row of the default `oid` of a dropped column is gone.
+    /// The row of the default `oid` is gone.
     Dropped { oid: i64 },
 }
 
