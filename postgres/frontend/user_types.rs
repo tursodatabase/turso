@@ -155,8 +155,12 @@ impl TypeCatalog {
         for stored in types.into_values() {
             catalog.add_type(stored)?;
         }
+        let mut labels_by_type = BTreeMap::<Oid, Vec<EnumLabel>>::new();
         for (type_oid, label) in labels.into_values() {
-            catalog.add_label(type_oid, label)?;
+            labels_by_type.entry(type_oid).or_default().push(label);
+        }
+        for (type_oid, labels) in labels_by_type {
+            catalog.add_labels(type_oid, labels)?;
         }
         for (domain, constraint) in constraints.into_values() {
             catalog.add_domain_constraint(domain, constraint)?;
@@ -291,26 +295,33 @@ impl TypeCatalog {
         Ok(())
     }
 
-    fn add_label(&mut self, type_oid: Oid, label: EnumLabel) -> turso_core::Result<()> {
+    /// Adds `new_labels` to an enum.
+    fn add_labels(
+        &mut self,
+        type_oid: Oid,
+        new_labels: impl IntoIterator<Item = EnumLabel>,
+    ) -> turso_core::Result<()> {
         let is_enum = self
             .by_oid
             .get(&type_oid)
             .is_some_and(|stored| stored.typtype == 'e');
         let labels = self.labels.entry(type_oid).or_default();
-        if !is_enum
-            || self.label_types.contains_key(&label.oid)
-            || labels
-                .iter()
-                .any(|other| other.label == label.label || other.sort_order == label.sort_order)
-        {
-            return Err(LimboError::Corrupt(format!(
-                "{} has an invalid row for type {type_oid}: {label:?}",
-                PgEnum::NAME
-            )));
+        for label in new_labels {
+            if !is_enum
+                || self.label_types.contains_key(&label.oid)
+                || labels
+                    .iter()
+                    .any(|other| other.label == label.label || other.sort_order == label.sort_order)
+            {
+                return Err(LimboError::Corrupt(format!(
+                    "{} has an invalid row for type {type_oid}: {label:?}",
+                    PgEnum::NAME
+                )));
+            }
+            self.label_types.insert(label.oid, type_oid);
+            let position = labels.partition_point(|other| other.sort_order < label.sort_order);
+            labels.insert(position, label);
         }
-        self.label_types.insert(label.oid, type_oid);
-        let position = labels.partition_point(|other| other.sort_order < label.sort_order);
-        labels.insert(position, label);
         Ok(())
     }
 
@@ -2370,17 +2381,15 @@ impl CatalogApply for EnumCreated {
             let types = Arc::make_mut(&mut state.types);
             types.add_type(enum_type)?;
             types.add_type(array_type)?;
-            for (position, (label, &oid)) in self.labels.iter().zip(&oids[2..]).enumerate() {
-                types.add_label(
-                    type_oid,
-                    EnumLabel {
-                        oid,
-                        sort_order: sort_order(position),
-                        label: label.clone(),
-                    },
-                )?;
-            }
-            Ok(())
+            let labels = self.labels.iter().zip(&oids[2..]).enumerate();
+            types.add_labels(
+                type_oid,
+                labels.map(|(position, (label, &oid))| EnumLabel {
+                    oid,
+                    sort_order: sort_order(position),
+                    label: label.clone(),
+                }),
+            )
         })
     }
 }
@@ -2532,13 +2541,13 @@ impl CatalogApply for EnumLabelAdded {
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
-            Arc::make_mut(&mut state.types).add_label(
+            Arc::make_mut(&mut state.types).add_labels(
                 self.type_oid,
-                EnumLabel {
+                [EnumLabel {
                     oid,
                     sort_order: self.sort_order,
                     label: self.label.clone(),
-                },
+                }],
             )
         })
     }
