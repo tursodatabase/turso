@@ -17063,14 +17063,14 @@ fn select_from_view_sql(
     )
 }
 
-pub(super) fn op_add_column(
+pub(super) fn op_set_column(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(AddColumn { data }, insn);
+    load_insn!(SetColumn { data }, insn);
 
     let conn = connection.clone();
     let new_check_constraints = data.check_constraints.try_to_vec()?;
@@ -17085,7 +17085,13 @@ pub(super) fn op_add_column(
             &conn.syms.read(),
             |btree, _| {
                 btree.dialect_sql.clone_from(&data.dialect_sql);
-                btree.columns_mut().try_push(data.column.clone())?;
+                let mut columns = btree.columns_mut();
+                if data.column_index == columns.len() {
+                    columns.try_push(data.column.clone())?;
+                } else {
+                    columns[data.column_index] = data.column.clone();
+                }
+                drop(columns);
                 // Update CHECK constraints to include any constraints from the new column
                 btree.check_constraints = new_check_constraints;
                 // Update foreign keys to include any FK constraints from the new column

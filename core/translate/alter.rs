@@ -53,8 +53,8 @@ use crate::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, ProgramBuilder},
         insn::{
-            to_u32, AddColumnData, AddConstraintData, Cookie, DropColumnData, Insn,
-            RegisterOrLiteral,
+            to_u32, AddConstraintData, Cookie, DropColumnData, Insn, RegisterOrLiteral,
+            SetColumnData,
         },
     },
     vtab::VirtualTable,
@@ -1223,11 +1223,12 @@ pub(super) fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 p5: 0,
             });
-            program.emit_insn(Insn::AddColumn {
-                data: Box::new(AddColumnData {
+            program.emit_insn(Insn::SetColumn {
+                data: Box::new(SetColumnData {
                     db: database_id,
                     namespace: namespace.id,
                     table: table_name.to_owned(),
+                    column_index: btree.columns().len() - 1,
                     column,
                     check_constraints: btree.check_constraints.to_vec(),
                     foreign_keys: btree.foreign_keys.to_vec(),
