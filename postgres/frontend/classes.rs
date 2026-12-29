@@ -81,6 +81,7 @@ use crate::function_catalog;
 use crate::indexes::{IndexKey, KeyType, NewIndex, NewIndexColumn};
 use crate::namespace::acl::emit_grant_schemas;
 use crate::namespace::{namespace_of_oid, namespace_oid};
+use crate::node_tree::NodeTree;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, PolicyDetails, TablePolicies};
 use crate::roles::predefined::privileges_on_all_relations;
@@ -2085,18 +2086,16 @@ fn index_uses(
         .map(|predicate| (AnalyzedExpression::IndexPredicate(&table), predicate));
     let mut uses = Vec::new();
     let mut keys_uses = ExpressionUses::default();
+    let stored = |what, expr| {
+        let analyzed = ctx.analyze_new_expression(index.namespace, what, expr)?;
+        NodeTree::of_analyzed(analyzed, table.columns(), table_columns)
+    };
     for (what, expr) in keys {
-        keys_uses.extend(ExpressionUses::of(
-            ctx.analyze_new_expression(index.namespace, what, expr)?,
-            table_columns,
-        )?);
+        keys_uses.extend(ExpressionUses::of(&stored(what, expr)?));
     }
     uses.push(keys_uses);
     if let Some((what, expr)) = predicate {
-        uses.push(ExpressionUses::of(
-            ctx.analyze_new_expression(index.namespace, what, expr)?,
-            table_columns,
-        )?);
+        uses.push(ExpressionUses::of(&stored(what, expr)?));
     }
     Ok(uses)
 }

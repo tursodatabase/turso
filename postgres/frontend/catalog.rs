@@ -5,6 +5,7 @@ use crate::depends::ExpressionUses;
 use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
+use crate::node_tree::NodeTree;
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use crate::typing::Oid;
@@ -2996,7 +2997,9 @@ pub(crate) fn default_uses(
     } else {
         AnalyzedExpression::Default(column)
     };
-    ExpressionUses::of(ctx.analyze_new_expression(namespace, what, expr)?, columns)
+    let analyzed = ctx.analyze_new_expression(namespace, what, expr)?;
+    let stored = NodeTree::of_analyzed(analyzed, table.columns(), columns)?;
+    Ok(ExpressionUses::of(&stored))
 }
 
 /// What the CHECK expression `expr` of `table` uses. `table` can be the
@@ -3012,7 +3015,8 @@ pub(crate) fn check_uses(
     let table = named_as_in_schema(table);
     let analyzed =
         ctx.analyze_new_expression(namespace, AnalyzedExpression::Check(&table), expr)?;
-    ExpressionUses::of(analyzed, columns)
+    let stored = NodeTree::of_analyzed(analyzed, table.columns(), columns)?;
+    Ok(ExpressionUses::of(&stored))
 }
 
 /// `table` with the name that the schema has for it. A table being created
