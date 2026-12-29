@@ -2999,3 +2999,52 @@ fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
         "the allocation reads the hidden rows more than once: {work:?}"
     );
 }
+
+/// An index scan must not seek the MvStore again when its own transaction writes only table
+/// rows between its steps, also when another transaction writes an index.
+#[test]
+fn test_index_scan_does_not_seek_again_after_table_writes() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let writer = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(
+        &conn,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)",
+    );
+    run(&conn, "CREATE INDEX t_a ON t(a)");
+    run(
+        &conn,
+        "CREATE TABLE other(id INTEGER PRIMARY KEY, v INT UNIQUE)",
+    );
+    run(
+        &conn,
+        "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)",
+    );
+    run(&conn, "BEGIN CONCURRENT");
+    let mut scan = conn.prepare("SELECT a FROM t WHERE a > 0").unwrap();
+    let mut rows = Vec::new();
+    loop {
+        match scan.step().unwrap() {
+            StepResult::IO => scan._io().step().unwrap(),
+            StepResult::Row => {
+                rows.push(
+                    scan.row()
+                        .unwrap()
+                        .get_values()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                run(&conn, "UPDATE t SET b = b + 1 WHERE id = 3");
+                run(
+                    &writer,
+                    &format!("INSERT INTO other(v) VALUES ({})", rows.len()),
+                );
+            }
+            StepResult::Done => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(rows, [[int(1)], [int(2)], [int(3)]]);
+    assert_eq!(scan.metrics().cursor_work.mvcc_seeks, 1);
+}
