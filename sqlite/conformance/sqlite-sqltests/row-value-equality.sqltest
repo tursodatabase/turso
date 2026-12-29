@@ -1,0 +1,83 @@
+@database :memory:
+
+# In a condition, `(a, b) = (x, y)` is the same as `a = x AND b = y`, so an index can search it.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c TEXT COLLATE NOCASE);
+    CREATE INDEX t_ab ON t(a, b);
+    INSERT INTO t VALUES (1, 1, 'x', 'A'), (2, 1, 'y', 'b'), (3, 2, 'x', 'c'), (4, 1, NULL, 'a'), (5, NULL, 'x', 'a');
+    CREATE TABLE u(k INTEGER, v TEXT, w INTEGER);
+    INSERT INTO u VALUES (1, 'x', 10), (1, 'z', 20), (2, 'x', 30), (NULL, 'x', 40);
+}
+
+@setup rows
+@skip-if sqlite "SQLite numbers the plan nodes in another way"
+test row-value-equality-uses-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE (a, b) = (1, 'x');
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX t_ab (a=? AND b=?)
+}
+
+@setup rows
+test row-value-equality {
+    SELECT id FROM t WHERE (a, b) = (1, 'x');
+    SELECT id FROM t WHERE (b, a, c) = ('x', 1, 'a');
+    SELECT id FROM t WHERE (a, b) = (1, NULL);
+    SELECT id FROM t WHERE (a, b) = ('1', 'y') AND id > 1;
+}
+expect {
+    1
+    1
+    2
+}
+
+@setup rows
+test row-value-equality-nested-in-or-and-not {
+    SELECT id FROM t WHERE (a, b) = (1, 'x') OR (a, b) = (2, 'x') ORDER BY id;
+    SELECT id FROM t WHERE NOT (a, b) = (1, 'x') ORDER BY id;
+}
+expect {
+    1
+    3
+    2
+    3
+}
+
+@setup rows
+test row-value-equality-in-a-join {
+    SELECT t.id, u.w FROM t JOIN u ON (t.a, t.b) = (u.k, u.v) ORDER BY 1, 2;
+}
+expect {
+    1|10
+    3|30
+}
+
+@setup rows
+test row-value-equality-in-a-left-join {
+    SELECT t.id, u.w FROM t LEFT JOIN u ON (u.k, u.v) = (t.a, t.b) ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|
+    3|30
+    4|
+    5|
+}
+
+@setup rows
+test row-value-equality-in-an-update {
+    UPDATE t SET c = 'new' WHERE (a, b) = (1, 'y');
+    SELECT id FROM t WHERE c = 'NEW';
+}
+expect {
+    2
+}
+
+@setup rows
+test row-value-equality-of-other-lengths {
+    SELECT id FROM t WHERE (a, b) = (1, 'x', 2);
+}
+expect error {
+    row value misused
+}

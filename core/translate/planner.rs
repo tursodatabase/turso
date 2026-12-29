@@ -1309,6 +1309,7 @@ fn count_and_parts(predicate: &Expr) -> usize {
             count_and_parts(left) + count_and_parts(right)
         }
         Expr::Parenthesized(exprs) if exprs.len() == 1 => count_and_parts(&exprs[0]),
+        Expr::Binary(left, ast::Operator::Equals, right) => row_value_len(left, right).unwrap_or(1),
         _ => 1,
     }
 }
@@ -1327,9 +1328,39 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
             let inner = exprs.pop().expect("one expression in the parentheses");
             push_and_parts(*inner, out_predicates);
         }
+        // `(a, b) = (x, y)` is true when `a = x AND b = y` is true. As in SQLite,
+        // the parts replace the row values, so that an index can search them.
+        Expr::Binary(mut left, ast::Operator::Equals, mut right)
+            if row_value_len(&left, &right).is_some() =>
+        {
+            let (Expr::Parenthesized(left), Expr::Parenthesized(right)) =
+                (left.as_mut(), right.as_mut())
+            else {
+                unreachable!("row_value_len accepts only lists of expressions");
+            };
+            for (left, right) in left.drain(..).zip(right.drain(..)) {
+                push_and_parts(
+                    Expr::Binary(left, ast::Operator::Equals, right),
+                    out_predicates,
+                );
+            }
+        }
         predicate => {
             out_predicates.push(predicate.into());
         }
+    }
+}
+
+/// The number of columns of the row values `left` and `right`. `None` if they
+/// are not two lists of expressions with the same length.
+fn row_value_len(left: &Expr, right: &Expr) -> Option<usize> {
+    match (left, right) {
+        (Expr::Parenthesized(left), Expr::Parenthesized(right))
+            if left.len() > 1 && left.len() == right.len() =>
+        {
+            Some(left.len())
+        }
+        _ => None,
     }
 }
 
