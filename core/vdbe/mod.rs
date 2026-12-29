@@ -2832,6 +2832,7 @@ impl PreparedProgram {
 /// Validate the value limits and the row limit of a result row before it is
 /// exposed. Every result path, including EXPLAIN and EXPLAIN QUERY PLAN,
 /// calls this helper.
+#[inline]
 fn check_result_row(state: &ProgramState, start_reg: usize, count: usize) -> Result<()> {
     let value_limit = state.sql_limits.value_bytes();
     let row_limit = state.sql_limits.row_bytes();

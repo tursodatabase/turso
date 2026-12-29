@@ -2071,7 +2071,6 @@ mod immutable_record {
         /// capacity is insufficient. Per-row callers recycle the destination
         /// register's previous record buffer, making steady-state record
         /// construction allocation-free.
-        #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::RecordBuild)]
         #[inline]
         pub fn build<'a>(
             values: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
@@ -2083,6 +2082,7 @@ mod immutable_record {
         /// [Self::build] with an explicit maximum record size. The size is
         /// computed before the buffer allocates.
         #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::RecordBuild)]
+        #[inline]
         fn build_with_limit<'a>(
             values: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
             buf: RecordBuf,

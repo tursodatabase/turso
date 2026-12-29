@@ -896,6 +896,12 @@ impl Value {
     }
 
     pub(crate) fn exec_instr_with_limit(&self, pattern: &Value, limit: usize) -> Result<Value> {
+        if let (Value::Text(text), Value::Text(pattern)) = (self, pattern) {
+            let text = text.as_str();
+            let pattern = pattern.as_str();
+            check_length(text.len().max(pattern.len()), limit)?;
+            return Ok(instr_text(text, pattern));
+        }
         if matches!(self, Value::Null) || matches!(pattern, Value::Null) {
             return Ok(Value::Null);
         }
@@ -922,14 +928,7 @@ impl Value {
             .try_text_ref(limit)?
             .expect("a NULL value returns above");
 
-        Ok(match find_text(&reg, &pattern) {
-            Some(byte_pos) => {
-                // Convert byte position to character position (1-indexed)
-                let char_pos = sqlite_char_count(&reg[..byte_pos]) + 1;
-                Value::from_i64(char_pos as i64)
-            }
-            None => Value::from_i64(0),
-        })
+        Ok(instr_text(&reg, &pattern))
     }
 
     pub fn exec_instr(&self, pattern: &Value) -> Value {
@@ -1388,6 +1387,20 @@ impl Value {
         replacement: &Value,
         limit: usize,
     ) -> Result<Value> {
+        if let (Value::Text(source), Value::Text(pattern), Value::Text(replacement)) =
+            (source, pattern, replacement)
+        {
+            let source = source.as_str();
+            let pattern = pattern.as_str();
+            check_length(source.len().max(pattern.len()), limit)?;
+            if pattern.is_empty() || pattern.starts_with('\0') {
+                return Ok(Value::build_text(source.to_owned()));
+            }
+            let replacement = replacement.as_str();
+            check_length(replacement.len(), limit)?;
+            return replace_text(source, pattern, replacement, limit);
+        }
+
         // The replace(X,Y,Z) function returns a string formed by substituting string Z for every occurrence of
         // string Y in string X. The BINARY collating sequence is used for comparisons. If Y is an empty string
         // then return X unchanged. If Z is not initially a string, it is cast to a UTF-8 string prior to processing.
@@ -1416,30 +1429,7 @@ impl Value {
         let replacement = replacement
             .try_text_ref(limit)?
             .expect("a NULL value returns above");
-        let capacity = if replacement.len() == pattern.len()
-            || (source.len() <= SHORT_TEXT_BYTES && replacement.len() < pattern.len())
-        {
-            // The result fits in the input length. For short inputs, the
-            // small amount of spare capacity costs less than a second search.
-            source.len()
-        } else {
-            let matches = source.matches(pattern.as_ref()).count();
-            if replacement.len() > pattern.len() {
-                let growth = (replacement.len() - pattern.len())
-                    .checked_mul(matches)
-                    .ok_or(LimboError::TooBig)?;
-                source.len().checked_add(growth).ok_or(LimboError::TooBig)?
-            } else {
-                source.len() - (pattern.len() - replacement.len()) * matches
-            }
-        };
-        check_length(capacity, limit)?;
-        Ok(Value::build_text(replace_all(
-            &source,
-            &pattern,
-            &replacement,
-            capacity,
-        )?))
+        replace_text(&source, &pattern, &replacement, limit)
     }
 
     pub fn exec_replace(source: &Value, pattern: &Value, replacement: &Value) -> Result<Value> {
@@ -1615,6 +1605,19 @@ impl Value {
 
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub(crate) fn exec_concat_with_limit(&self, rhs: &Value, limit: usize) -> Result<Value> {
+        match (self, rhs) {
+            (Value::Text(lhs), Value::Text(rhs)) => {
+                return join_text(lhs.as_str(), rhs.as_str(), limit);
+            }
+            (Value::Text(lhs), Value::Numeric(Numeric::Integer(rhs))) => {
+                return join_text(lhs.as_str(), IntegerText::new(*rhs).as_str(), limit);
+            }
+            (Value::Numeric(Numeric::Integer(lhs)), Value::Text(rhs)) => {
+                return join_text(IntegerText::new(*lhs).as_str(), rhs.as_str(), limit);
+            }
+            _ => {}
+        }
+
         if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
             let len = lhs.len().checked_add(rhs.len()).ok_or(LimboError::TooBig)?;
             check_length(len, limit)?;
@@ -1625,11 +1628,6 @@ impl Value {
             blob.extend_from_slice(lhs);
             blob.extend_from_slice(rhs);
             return Ok(Value::Blob(blob));
-        }
-
-        // Two TEXT operands, the usual case, need no conversion.
-        if let (Value::Text(lhs), Value::Text(rhs)) = (self, rhs) {
-            return join_text(lhs.as_str(), rhs.as_str(), limit);
         }
 
         let mut lhs_integer = None;
@@ -1664,7 +1662,7 @@ impl Value {
         else {
             return Ok(false);
         };
-        check_concat_length(&lhs, &rhs, limit)?;
+        concat_length(&lhs, &rhs, limit)?;
         dest.replace_with_concat(&lhs, &rhs)?;
         Ok(true)
     }
@@ -2012,36 +2010,18 @@ impl Value {
         registers: T,
         limit: usize,
     ) -> Result<Self> {
-        // Reserve the length of the result first, so that the `String` does not
-        // grow while the parts are appended. A number has at most 22 characters.
-        let capacity = registers.clone().try_fold(0usize, |sum, val| {
-            sum.checked_add(match val {
-                Value::Null => 0,
-                Value::Text(s) => s.as_str().len(),
-                Value::Blob(b) => lossy_utf8_len(b),
-                Value::Numeric(_) => 22,
-            })
-            .ok_or(LimboError::TooBig)
-        })?;
+        // Reserve the exact length, including the rendered bytes of numbers.
+        // An overflow saturates above the engine limit and fails the check.
+        let capacity = registers
+            .clone()
+            .fold(0usize, |sum, val| sum.saturating_add(concat_part_len(val)));
         check_length(capacity, limit)?;
         let mut result = String::new();
         result
             .try_reserve_exact(capacity)
             .map_err(|_| LimboError::OutOfMemory)?;
         for val in registers {
-            match val {
-                Value::Null => continue,
-                Value::Text(text) => result.push_str(text.as_str()),
-                Value::Blob(blob) => {
-                    push_lossy_utf8(&mut result, blob);
-                }
-                Value::Numeric(Numeric::Integer(i)) => {
-                    result.push_str(IntegerText::new(*i).as_str());
-                }
-                Value::Numeric(Numeric::Float(f)) => {
-                    result.push_str(&format_float(f64::from(*f)));
-                }
-            }
+            append_concat_part(&mut result, val);
         }
         Ok(Value::build_text(result))
     }
@@ -2066,15 +2046,6 @@ impl Value {
         if matches!(separator_value, Value::Null) {
             return Ok(Value::Null);
         }
-        let value_len = |value: &Value| -> usize {
-            match value {
-                Value::Null => 0,
-                Value::Text(text) => text.as_str().len(),
-                Value::Blob(blob) => lossy_utf8_len(blob),
-                Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().len(),
-                Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
-            }
-        };
         // SQLite inserts the separator only after at least one byte of an
         // earlier argument, so an empty leading argument does not start the
         // result but an empty later one still gets a separator.
@@ -2087,13 +2058,13 @@ impl Value {
             if matches!(value, Value::Null) {
                 continue;
             }
-            let len = value_len(value);
+            let len = concat_part_len(value);
             if parts.is_empty() {
                 if len == 0 {
                     continue;
                 }
             } else {
-                let len = *separator_len.get_or_insert_with(|| value_len(separator_value));
+                let len = *separator_len.get_or_insert_with(|| concat_part_len(separator_value));
                 result_len = result_len.checked_add(len).ok_or(LimboError::TooBig)?;
             }
             result_len = result_len.checked_add(len).ok_or(LimboError::TooBig)?;
@@ -2114,17 +2085,7 @@ impl Value {
             if index > 0 {
                 result.push_str(&separator);
             }
-            match value {
-                Value::Null => unreachable!("NULL arguments were skipped"),
-                Value::Text(text) => result.push_str(text.as_str()),
-                Value::Blob(blob) => push_lossy_utf8(&mut result, blob),
-                Value::Numeric(Numeric::Integer(i)) => {
-                    result.push_str(IntegerText::new(*i).as_str());
-                }
-                Value::Numeric(Numeric::Float(f)) => {
-                    result.push_str(&format_float(f64::from(*f)));
-                }
-            }
+            append_concat_part(&mut result, value);
         }
         Ok(Value::build_text(result))
     }
@@ -2160,6 +2121,28 @@ impl Value {
             })
             .collect();
         Value::build_text(result)
+    }
+}
+
+#[inline]
+fn concat_part_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 0,
+        Value::Text(text) => text.as_str().len(),
+        Value::Blob(blob) => lossy_utf8_len(blob),
+        Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().len(),
+        Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
+    }
+}
+
+#[inline]
+fn append_concat_part(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => {}
+        Value::Text(text) => out.push_str(text.as_str()),
+        Value::Blob(blob) => push_lossy_utf8(out, blob),
+        Value::Numeric(Numeric::Integer(i)) => out.push_str(IntegerText::new(*i).as_str()),
+        Value::Numeric(Numeric::Float(f)) => out.push_str(&format_float(f64::from(*f))),
     }
 }
 
@@ -2271,6 +2254,34 @@ impl<const N: usize> std::fmt::Write for StackText<N> {
     }
 }
 
+#[inline]
+fn replace_text(source: &str, pattern: &str, replacement: &str, limit: usize) -> Result<Value> {
+    let capacity = if replacement.len() == pattern.len()
+        || (source.len() <= SHORT_TEXT_BYTES && replacement.len() < pattern.len())
+    {
+        // The result fits in the input length. For short inputs, the
+        // small amount of spare capacity costs less than a second search.
+        source.len()
+    } else {
+        let matches = source.matches(pattern).count();
+        if replacement.len() > pattern.len() {
+            let growth = (replacement.len() - pattern.len())
+                .checked_mul(matches)
+                .ok_or(LimboError::TooBig)?;
+            source.len().checked_add(growth).ok_or(LimboError::TooBig)?
+        } else {
+            source.len() - (pattern.len() - replacement.len()) * matches
+        }
+    };
+    check_length(capacity, limit)?;
+    Ok(Value::build_text(replace_all(
+        source,
+        pattern,
+        replacement,
+        capacity,
+    )?))
+}
+
 /// `source.replace(pattern, replacement)`, after reserving enough room for
 /// the result. A short source is searched with `find_text`, which costs less
 /// than the setup of the general search.
@@ -2306,6 +2317,14 @@ fn replace_all(source: &str, pattern: &str, replacement: &str, capacity: usize) 
     Ok(result)
 }
 
+#[inline]
+fn instr_text(text: &str, pattern: &str) -> Value {
+    match find_text(text, pattern) {
+        Some(byte_pos) => Value::from_i64((sqlite_char_count(&text[..byte_pos]) + 1) as i64),
+        None => Value::from_i64(0),
+    }
+}
+
 /// The byte offset of the first `needle` in `haystack`, as `haystack.find(needle)`
 /// gives it. In a text of at most 64 bytes, the needle is compared at each
 /// byte, which costs less than the setup of the general search. A UTF-8
@@ -2333,22 +2352,22 @@ const FIRST_NUL_SHORT_BYTES: usize = 64;
 /// `lhs` followed by `rhs`, as a TEXT value.
 #[inline]
 fn join_text(lhs: &str, rhs: &str, limit: usize) -> Result<Value> {
-    check_concat_length(lhs, rhs, limit)?;
+    let len = concat_length(lhs, rhs, limit)?;
     let mut joined = String::new();
     joined
-        .try_reserve_exact(lhs.len() + rhs.len())
+        .try_reserve_exact(len)
         .map_err(|_| LimboError::OutOfMemory)?;
     joined.push_str(lhs);
     joined.push_str(rhs);
     Ok(Value::build_text(joined))
 }
 
-/// `LimboError::TooBig` when the result of `lhs || rhs` is longer than the
-/// length limit of a value.
+/// Gives the length of `lhs || rhs`, or `TooBig` if it exceeds the limit.
 #[inline(always)]
-fn check_concat_length(lhs: &str, rhs: &str, limit: usize) -> Result<()> {
+fn concat_length(lhs: &str, rhs: &str, limit: usize) -> Result<usize> {
     let len = lhs.len().checked_add(rhs.len()).ok_or(LimboError::TooBig)?;
-    check_length(len, limit)
+    check_length(len, limit)?;
+    Ok(len)
 }
 
 /// The text of `value` as `try_text_ref` gives it, but the text of an

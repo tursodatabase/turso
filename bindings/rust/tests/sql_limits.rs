@@ -500,6 +500,23 @@ async fn unused_concat_ws_separator_is_not_converted() -> turso::Result<()> {
 }
 
 #[tokio::test]
+async fn concat_counts_the_rendered_number_bytes() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let sql = "SELECT concat('x', 7, 2.5)";
+
+    conn.set_sql_limits(limits(Some(5), None, None))?;
+    let mut rows = conn.query(sql, ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "x72.5");
+    drop(rows);
+
+    conn.set_sql_limits(limits(Some(4), None, None))?;
+    let result = conn.query(sql, ()).await?.next().await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn parameter_bound_before_a_lower_limit_is_checked_at_execution() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
