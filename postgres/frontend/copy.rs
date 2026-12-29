@@ -15,7 +15,7 @@ use crate::values::{value_text, TextType};
 use std::sync::Arc;
 use turso_core::alloc::TursoSliceExt;
 use turso_core::{Connection, LimboError, Result, Row};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_DUPLICATE_COLUMN,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,

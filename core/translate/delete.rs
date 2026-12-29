@@ -155,11 +155,13 @@ pub(super) fn bind_delete(
 
     let target = &bound.tables.joined_tables()[0];
     let mut reads_target_columns = roles::columns_read_of(
+        &resolver.typing,
         target.internal_id,
         bound.predicates.iter().map(|term| &term.expr),
         &bound.where_subqueries,
     )?;
     reads_target_columns.add(&roles::columns_read_of(
+        &resolver.typing,
         target.internal_id,
         bound.returning.columns.iter().map(|column| &column.expr),
         &bound.returning.subqueries,

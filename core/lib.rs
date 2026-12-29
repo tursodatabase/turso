@@ -115,7 +115,6 @@ use schema::Schema;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
-pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
 pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
 
@@ -150,8 +149,8 @@ pub use dialect::{
     Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks, DialectTyper, DropColumn,
     DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
     GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
-    TempTriggerOfRenamedTable,
+    RewrittenTrigger, RewrittenView, SqliteCatalog, StateRows, StatementTimes, StoredSchema,
+    StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
 pub use error::{

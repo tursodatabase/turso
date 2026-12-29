@@ -652,6 +652,10 @@ impl StatementTyper for PgStatementTyper {
         self.0.leave_sql_body();
     }
 
+    fn simplify(&self, expr: &mut ast::Expr) {
+        self.0.simplify(expr);
+    }
+
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
@@ -715,9 +719,11 @@ impl StatementTyper for PgStatementTyper {
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.0.function_columns(call, name, alias, columns, context)
+        self.0
+            .function_columns(call, name, alias, columns, clause, context)
     }
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {

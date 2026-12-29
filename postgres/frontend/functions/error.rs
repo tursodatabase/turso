@@ -26,7 +26,7 @@
 
 use turso_core::{DialectError, LimboError};
 
-pub(crate) use turso_pg_catalog::errcodes::*;
+pub(crate) use turso_pg_parser::errcodes::*;
 
 /// The result of a function that can report an error softly: PostgreSQL's
 /// `ErrorSaveContext`. A function that returns `Result<SoftResult<T>>`

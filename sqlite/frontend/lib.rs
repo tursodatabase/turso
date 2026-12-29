@@ -168,15 +168,6 @@ impl Dialect for SqliteDialect {
         Ok(turso_core::dialect::StoredRewrite::ByEngine)
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        _schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.is_empty(), "the SQLite dialect has no state table");
-        Ok(())
-    }
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
@@ -449,6 +440,10 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
         Ok(())
     }
 

@@ -46,12 +46,6 @@ pub(super) enum CountState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum SeekEndState {
-    Start,
-    ProcessPage,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub(super) enum MoveToState {
     Start,
     MoveToPage,

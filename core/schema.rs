@@ -13,7 +13,6 @@ use crate::stats::AnalyzeStats;
 use crate::sync::RwLock;
 use crate::translate::expr::{bind_stored_self_reference, walk_expr, SelfReference, WalkControl};
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
-use crate::translate::planner::ROWID_STRS;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{IOResult, ImmutableRecord};
@@ -215,7 +214,7 @@ type StoredView = (NamespaceId, String, i64);
 
 /// Which rows of `sqlite_schema` a read of it builds.
 ///
-/// Workaround: a dialect with state tables ([crate::dialect::SchemaFacts::state_tables])
+/// Workaround: a dialect with state tables ([crate::dialect::Catalog::state_tables])
 /// reads `sqlite_schema` twice. The first read builds the state tables, the dialect
 /// then gets its state from their rows, and the second read builds the rest. The stored
 /// text of a table names types that only the state has, such as `mood` from
@@ -232,7 +231,7 @@ pub(crate) enum SchemaRowsPart {
 impl SchemaRowsPart {
     /// The part that the first read of `sqlite_schema` builds.
     pub(crate) fn first(dialect: &dyn crate::dialect::Dialect) -> Self {
-        if dialect.facts().schema.state_tables.is_empty() {
+        if dialect.catalog().state_tables().is_empty() {
             Self::All
         } else {
             Self::StateTables
@@ -241,8 +240,7 @@ impl SchemaRowsPart {
 
     /// Whether this part builds the row of type `ty` named `name`.
     fn has(self, dialect: &dyn crate::dialect::Dialect, ty: &str, name: &str) -> bool {
-        let is_state_table =
-            || ty == "table" && dialect.facts().schema.state_tables.contains(&name);
+        let is_state_table = || ty == "table" && dialect.catalog().state_tables().contains(&name);
         match self {
             Self::All => true,
             Self::StateTables => is_state_table(),
@@ -283,7 +281,7 @@ pub(crate) struct StoredSchemaScope {
 
 /// Who gets the error when [Schema::bind_schema_expressions] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StoredBindFailure {
+pub enum StoredBindFailure {
     /// A schema load. The schema is malformed.
     OfLoad,
     /// A schema change. The dialect picks the error
@@ -1921,6 +1919,25 @@ impl Schema {
         }
     }
 
+    /// Adds each table-valued function of `table_valued_functions` whose name no table
+    /// of the schema has. A table-valued function has no row in `sqlite_schema`, so a
+    /// schema that is built from the rows does not have it.
+    pub(crate) fn add_table_valued_functions(
+        &mut self,
+        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+    ) {
+        for vtab in table_valued_functions {
+            let normalized_name = normalize_ident(self.ident_rules, &vtab.name);
+            if !self.has_table(NamespaceId::ROOT, &normalized_name) {
+                self.insert_table(
+                    NamespaceId::ROOT,
+                    normalized_name,
+                    Arc::new(Table::Virtual(vtab.clone())),
+                );
+            }
+        }
+    }
+
     pub fn add_btree_table(
         &mut self,
         namespace: NamespaceId,
@@ -2241,12 +2258,15 @@ impl Schema {
                     // to consult. Any `CREATE TEMP TRIGGER ... ON aux.x` row
                     // maps to `Some(INVALID_DB_ID)` until a connection-scoped
                     // reparse runs with a real resolver.
-                    self.handle_schema_row(
-                        &ty,
-                        &name,
-                        &table_name,
-                        root_page,
-                        sql,
+                    dialect.catalog().add_stored_row(
+                        self,
+                        &crate::dialect::StoredSchemaRow {
+                            kind: &ty,
+                            name: &name,
+                            table_name: &table_name,
+                            root_page,
+                            definition: sql,
+                        },
                         syms,
                         unbuilt,
                         &|_| None,
@@ -2330,7 +2350,7 @@ impl Schema {
                 MakeFromBtreePhase::StateRowsRewind => {
                     state.cursor = None;
                     let Some(source) = state.state_sources.last() else {
-                        dialect.apply_schema_state_rows(
+                        dialect.catalog().apply_state_rows(
                             self,
                             &std::mem::replace(&mut state.state_rows, vec![]),
                         )?;
@@ -2389,7 +2409,8 @@ impl Schema {
                         .unbuilt
                         .take()
                         .expect("unbuilt must be initialized in Init phase");
-                    self.populate_views_then_indices(
+                    dialect.catalog().build_views_and_indexes(
+                        self,
                         dialect,
                         syms,
                         unbuilt,
@@ -3415,9 +3436,8 @@ impl Schema {
     /// rows in the file: MVCC recovery gives its rows to the dialect.
     fn state_table_sources(&self, dialect: &dyn crate::dialect::Dialect) -> Vec<StateTableSource> {
         dialect
-            .facts()
-            .schema
-            .state_tables
+            .catalog()
+            .state_tables()
             .iter()
             .filter_map(|&table| {
                 let bt = self.get_btree_table(NamespaceId::ROOT, table)?;
@@ -5005,6 +5025,15 @@ impl Table {
             )
     }
 
+    /// Whether each row has a row id that a statement can read.
+    pub(crate) fn has_rowid(&self) -> bool {
+        match self {
+            Self::BTree(table) => table.has_rowid,
+            Self::Virtual(_) => true,
+            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => false,
+        }
+    }
+
     pub(crate) fn parenthesized_join_columns(&self) -> Option<&[ParenthesizedJoinColumn]> {
         match self {
             Self::FromClauseSubquery(subquery) => subquery.parenthesized_join_columns.as_deref(),
@@ -6446,6 +6475,8 @@ pub(crate) enum ParenthesizedJoinColumnSource {
     RowId {
         database_id: Option<usize>,
         table_name: String,
+        /// [crate::dialect::NameFacts::row_id_names] of the dialect.
+        names: &'static [&'static str],
     },
 }
 
@@ -6466,6 +6497,7 @@ impl ParenthesizedJoinColumnSource {
             | Self::RowId {
                 database_id: saved_database,
                 table_name: saved_table,
+                ..
             } => {
                 database_id.is_none_or(|database| *saved_database == Some(database))
                     && ident::same(rules, saved_table, table_name)
@@ -6482,9 +6514,9 @@ impl ParenthesizedJoinColumnSource {
                 column_name: saved_column,
                 ..
             } => ident::same(rules, saved_column, column_name),
-            Self::RowId { .. } => ROWID_STRS
+            Self::RowId { names, .. } => names
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(column_name)),
+                .any(|name| ident::same(rules, name, column_name)),
         }
     }
 

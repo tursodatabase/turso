@@ -19,16 +19,16 @@ use turso_core::{
     ast, CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{
+    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
+    PG_CATALOG_NAMESPACE, PG_PROC,
+};
+use turso_pg_parser::errcodes::{
     ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_NAME,
     ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
-};
-use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
-    PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::type_stmt::{
     parse_type_statement, PgDomainElement, PgDroppedTypeName, PgTypeName, PgTypeStmt,

@@ -906,7 +906,14 @@ fn arrays_subscripts_and_slices_are_their_nodes() {
         expr("ARRAY(SELECT a FROM t)"),
         Expr::Unresolved(node) if matches!(*node, Unresolved::ArraySubLink(_))
     ));
-    assert_not_supported("SELECT (a).b FROM t", "field of a composite value");
+    assert_eq!(
+        expr("(a).b"),
+        unresolved(Unresolved::FieldSelect {
+            base: id("a"),
+            field: "b".to_string(),
+        })
+    );
+    assert_not_supported("SELECT (a).ctid FROM t", "field ctid of a row");
     assert_not_supported("SELECT (a).* FROM t", ".*");
 }
 

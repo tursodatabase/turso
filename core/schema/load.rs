@@ -326,22 +326,26 @@ impl LoadStep for SchemaRows {
         if !self.part.has(self.conn.db.dialect().as_ref(), ty, name) {
             return Ok(());
         }
-        Schema::try_make_mut(&mut load.schema)?.handle_schema_row(
-            ty,
-            name,
-            table_name,
-            root_page,
-            sql,
+        let dialect = self.conn.db.dialect();
+        dialect.catalog().add_stored_row(
+            Schema::try_make_mut(&mut load.schema)?,
+            &crate::dialect::StoredSchemaRow {
+                kind: ty,
+                name,
+                table_name,
+                root_page,
+                definition: sql,
+            },
             &self.conn.syms.read(),
             unbuilt,
             &attached_database_id,
-            self.conn.db.dialect().as_ref(),
+            dialect.as_ref(),
         )
     }
 }
 
 /// Reads every row of the dialect's state tables, which [`SchemaRows`] built, and gives
-/// them to [`crate::dialect::Dialect::apply_schema_state_rows`]. Part of the workaround
+/// them to [`crate::dialect::Catalog::apply_state_rows`]. Part of the workaround
 /// of [`SchemaRowsPart`].
 struct StateTableRows {
     dialect: Arc<dyn crate::dialect::Dialect>,
@@ -357,9 +361,8 @@ impl LoadStep for StateTableRows {
         let schema = load.schema();
         let tables = self.tables.get_or_insert_with(|| {
             self.dialect
-                .facts()
-                .schema
-                .state_tables
+                .catalog()
+                .state_tables()
                 .iter()
                 .copied()
                 .filter(|table| schema.get_btree_table(NamespaceId::ROOT, table).is_some())
@@ -372,7 +375,8 @@ impl LoadStep for StateTableRows {
             ))));
         }
         self.dialect
-            .apply_schema_state_rows(load.schema_mut()?, &std::mem::take(&mut self.rows))?;
+            .catalog()
+            .apply_state_rows(load.schema_mut()?, &std::mem::take(&mut self.rows))?;
         Ok(None)
     }
 
@@ -602,12 +606,14 @@ impl LoadStep for ViewsAndIndexes {
             .unbuilt
             .take()
             .expect("views and indexes are built once");
-        Schema::try_make_mut(&mut load.schema)?.populate_views_then_indices(
-            &self.conn.db.dialect(),
+        let dialect = self.conn.db.dialect();
+        dialect.catalog().build_views_and_indexes(
+            Schema::try_make_mut(&mut load.schema)?,
+            &dialect,
             &self.conn.syms.read(),
             unbuilt,
             self.conn.mv_store().is_some(),
-            StoredBindFailure::of_load(self.conn.db.dialect().as_ref()),
+            StoredBindFailure::of_load(dialect.as_ref()),
         )?;
         Ok(None)
     }

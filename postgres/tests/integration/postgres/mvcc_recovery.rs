@@ -289,6 +289,30 @@ fn recovery_reads_a_table_of_an_enum_when_the_catalog_tables_are_in_the_log() {
     assert_eq!(rows(&conn, "SELECT a::text FROM s.t"), "ok");
 }
 
+#[test]
+fn row_id_finds_rows_after_mvcc_recovery() {
+    check_reopen(
+        &[
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1), (1), (1)",
+        ],
+        &[
+            "DELETE FROM t WHERE __turso_rowid = 2",
+            "UPDATE t SET a = 3 WHERE __turso_rowid = 3",
+            "INSERT INTO t VALUES (4)",
+        ],
+        &[
+            (
+                "SELECT __turso_rowid, a FROM t ORDER BY __turso_rowid",
+                "1|1 ; 3|3 ; 4|4",
+            ),
+            ("SELECT a FROM t WHERE __turso_rowid = 3", "3"),
+            ("SELECT a FROM t WHERE __turso_rowid = 2", ""),
+        ],
+        &[],
+    );
+}
+
 /// Runs `file` and checkpoints it, then runs `log`, which stays in the log. Checks `queries`
 /// and `errors` before and after a reopen.
 fn check_reopen(

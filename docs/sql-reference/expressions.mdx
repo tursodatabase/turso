@@ -390,18 +390,25 @@ Through the PostgreSQL frontend, the name of a table of the query is the row of 
 SELECT t FROM t;                       -- (1,x)
 SELECT t::text, to_json(t) FROM t;     -- (1,x) | {"a":1,"b":"x"}
 SELECT count(u) FROM t LEFT JOIN u ON u.a = t.a;
+SELECT to_json(s) FROM (SELECT 1 AS n, 'x' AS m) s;      -- {"n":1,"m":"x"}
+SELECT to_json(g) FROM generate_series(1, 2) AS g(n);    -- 1, 2
+SELECT (t).a FROM t;                                     -- 1
 ```
 
-The text of a row is the text of each column in parentheses, with a comma between them. A NULL column is empty. `IS NULL` is true for a row when each column is NULL, and `IS NOT NULL` is true when no column is NULL. The row of a table that an outer join left out is NULL, so `count(u)` counts the rows that the join found. A row can be the argument of `to_json`, `to_jsonb`, `row_to_json`, an aggregate such as `array_agg`, and a function that takes a value of any type. It can be a result column and a value of `RETURNING`.
+The name of a subquery, a common table expression, `VALUES` or a function in FROM is the row of that item in the same way. The row has the type `record`, and its columns have the names that the query gives them. When the function returns one value that is not a row, the name is the value itself. A value of the type `record` cannot be stored: `CREATE TABLE ... AS` with such a column fails with SQLSTATE 42P16.
+
+The text of a row is the text of each column in parentheses, with a comma between them. A NULL column is empty. `IS NULL` is true for a row when each column is NULL, and `IS NOT NULL` is true when no column is NULL. The row of a table or a subquery that an outer join left out is NULL, so `count(u)` counts the rows that the join found. A row can be the argument of `to_json`, `to_jsonb`, `row_to_json`, an aggregate such as `array_agg`, and a function that takes a value of any type. It can be a result column and a value of `RETURNING`.
+
+`(t).a` is the column `a` of the row of `t`, the same value as `t.a`. A name that is no column of the row fails with SQLSTATE 42703, and `(x).a` on a value that is not a row fails with SQLSTATE 42809. The role needs the `SELECT` privilege on each column of `t`.
 
 These uses of a row fail with SQLSTATE 0A000, where PostgreSQL accepts them:
 
-- the row of a subquery, a common table expression, `VALUES` or a catalog table;
-- a field of a row, as `(t).a`, `(t).*` or `a(t)`;
+- the row of a view of `information_schema`;
+- `(t).*` and `a(t)`, a field of a row that is not the row of a table of the query, as `(ROW(1, 2)).f1`, and a function that is written as a field, as `(t).row_to_json`;
 - the row of a table with the name of its schema, as `to_json(public.t.*)`;
 - a comparison of two rows, and `ORDER BY`, `DISTINCT`, `GROUP BY`, `UNION`, `min` and `max` of rows;
-- the row of the table in a `CHECK` constraint, a policy, an index expression or the condition of a partial index;
-- the row of a table inside a join in parentheses, as `u` in `t LEFT JOIN (u JOIN v ON u.a = v.a) ON t.a = u.a`;
+- the row of the table, and `(t).a`, in a `CHECK` constraint, a policy, a generated column, an index expression or the condition of a partial index;
+- the row of a join in parentheses or of a table inside it, as `u` in `t LEFT JOIN (u JOIN v ON u.a = v.a) ON t.a = u.a`;
 - a row in a result that the client asks for in the binary format;
 - a cast to the row type of a table, and `CREATE TABLE ... AS` with a column that is a row.
 

@@ -6,7 +6,7 @@
 //! and an explicit COLLATE wins over a column's collation.
 
 use turso_ast::{CoercionForm, CollationId, Expr, Operator, Typed, UnaryOperator};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
@@ -240,7 +240,7 @@ impl ParseState<'_> {
                 _ => {}
             }
         }
-        let is_leaf = matches!(node, Expr::Column { .. })
+        let is_leaf = matches!(node, Expr::Column { .. } | Expr::RowId { .. })
             || matches!(
                 as_typed(node),
                 Some(

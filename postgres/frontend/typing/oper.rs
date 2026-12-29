@@ -4,7 +4,7 @@
 //! and builds the node that runs it. Example: `SELECT 'a' || 1` resolves to `textanycat`.
 
 use turso_ast::{CollationId, Expr, FunctionId, OperatorId, OperatorName, TypeId, Typed};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{

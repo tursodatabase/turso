@@ -7,6 +7,11 @@
 //! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
+use crate::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
+    ERRCODE_UNDEFINED_OBJECT,
+};
 use crate::names::extract_key_columns;
 use crate::pg_query;
 use crate::ParseError;
@@ -16,11 +21,6 @@ use pg_query::protobuf::{
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
-use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
-    ERRCODE_UNDEFINED_OBJECT,
-};
 
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when

@@ -210,6 +210,11 @@ path = "drop_table_benchmark.rs"
 harness = false
 
 [[bench]]
+name = "dml_benchmark"
+path = "dml_benchmark.rs"
+harness = false
+
+[[bench]]
 name = "wal_spill_benchmark"
 path = "wal_spill_benchmark.rs"
 harness = false

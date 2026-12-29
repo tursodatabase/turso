@@ -300,6 +300,8 @@ pub struct ProgramBuilder {
     /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
     /// Used when nested subqueries need to reference columns from outer query subqueries.
     subquery_result_regs: HashMap<TableInternalId, usize>,
+    /// See [Self::alloc_subquery_row_register].
+    subquery_row_regs: HashMap<TableInternalId, usize>,
     /// The maps that only some programs fill. None until the first insert:
     /// see [BuilderMaps].
     maps: Option<Box<BuilderMaps>>,
@@ -909,6 +911,7 @@ impl ProgramBuilder {
             statement_times_at_compile: None,
             materialized_ctes: HashMap::default(),
             subquery_result_regs: HashMap::default(),
+            subquery_row_regs: HashMap::default(),
             maps: None,
             next_subquery_eqp_id: 1,
             has_materialized_views: false,
@@ -1030,6 +1033,21 @@ impl ProgramBuilder {
     /// Returns None if the subquery hasn't been emitted yet.
     pub(crate) fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
         self.subquery_result_regs.get(&internal_id).copied()
+    }
+
+    /// Allocates the register that is not NULL while a FROM clause subquery is on one of its
+    /// rows, and NULL when an outer join left the row out. It stands in for the rowid, which a
+    /// subquery does not have. The columns cannot show the difference: a subquery can return a
+    /// row of NULLs.
+    pub(crate) fn alloc_subquery_row_register(&mut self, internal_id: TableInternalId) {
+        let register = self.alloc_register();
+        self.subquery_row_regs.insert(internal_id, register);
+    }
+
+    /// The register of [Self::alloc_subquery_row_register]. None when no expression reads the
+    /// row, and when expressions read the subquery through an index cursor only.
+    pub(crate) fn subquery_row_register(&self, internal_id: TableInternalId) -> Option<usize> {
+        self.subquery_row_regs.get(&internal_id).copied()
     }
 
     /// The rare maps, made if the builder has none, for an insert.
