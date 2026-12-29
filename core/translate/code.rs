@@ -13,9 +13,10 @@ use crate::error::bail_error;
 use crate::function::{Func, FuncCtx};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
+use crate::types::SeekOp;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{to_u32, CmpInsFlags, FkCounterKind, InsertFlags, Insn};
+use crate::vdbe::insn::{to_u32, CmpInsFlags, FkCounterKind, InsertFlags, Insn, NullMatchingMask};
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
 
@@ -75,6 +76,18 @@ impl<'a> Code<'a> {
         lowering.suspend()
     }
 
+    /// As [Code::open], with `resolver` for the Rust emitters before the
+    /// `yield` statement.
+    pub(super) fn open_with(
+        self,
+        program: &mut ProgramBuilder,
+        resolver: &mut Resolver,
+    ) -> Result<OpenCode<'a>> {
+        let mut lowering = Lowering::new(program, Some(resolver), OpenCode::new(YieldUse::Allowed));
+        lowering.block(self)?;
+        lowering.suspend()
+    }
+
     fn lower(self, program: &mut ProgramBuilder, resolver: Option<&mut Resolver>) -> Result<()> {
         let mut lowering = Lowering::new(program, resolver, OpenCode::new(YieldUse::NotAllowed));
         lowering.block(self)?;
@@ -104,6 +117,60 @@ impl<'a> OpenCode<'a> {
             tails: Vec::new(),
             yields,
         }
+    }
+
+    /// The same open code without the borrows of the Rust emitters, for
+    /// a caller that keeps it longer than these borrows live. The Rust
+    /// emitters before `yield` are gone, because they ran. So this is
+    /// possible when no statement follows `yield` in its block, and no
+    /// `else` block follows the block of `yield`.
+    pub(super) fn detach(self) -> Result<OpenCode<'static>> {
+        let mut tails = Vec::with_capacity(self.tails.len());
+        for tail in self.tails {
+            tails.push(match tail {
+                Tail::Block {
+                    mut rest,
+                    scope_start,
+                } => {
+                    if rest.next().is_some() {
+                        bail_error!(
+                            InternalError,
+                            "vdbe code: open code with a statement after `yield` keeps its borrows"
+                        );
+                    }
+                    Tail::Block {
+                        rest: Vec::new().into_iter(),
+                        scope_start,
+                    }
+                }
+                Tail::Else {
+                    after_then,
+                    otherwise,
+                } => {
+                    if otherwise.is_some() {
+                        bail_error!(
+                            InternalError,
+                            "vdbe code: open code with an `else` block after `yield` keeps its borrows"
+                        );
+                    }
+                    Tail::Else {
+                        after_then,
+                        otherwise: None,
+                    }
+                }
+                Tail::Scan(tail) => Tail::Scan(tail),
+                Tail::Lookup { end } => Tail::Lookup { end },
+                Tail::RowSetLoop(tail) => Tail::RowSetLoop(tail),
+                Tail::Place(label) => Tail::Place(label),
+            });
+        }
+        Ok(OpenCode {
+            bindings: self.bindings,
+            loops: self.loops,
+            labels: self.labels,
+            tails,
+            yields: self.yields,
+        })
     }
 
     /// Emits the instructions after the `yield` statement at the end of
@@ -210,7 +277,7 @@ pub(super) enum Stmt<'a> {
     /// `body`.
     Scan {
         row: &'static str,
-        source: Scan,
+        source: Scan<'a>,
         body: Code<'a>,
     },
     /// Runs `body` one time when the table has the row of `source`.
@@ -764,6 +831,103 @@ pub(super) fn fk_counter_is_zero<'a>(counter: FkCounterKind) -> Expr<'a> {
     }
 }
 
+/// The condition that compares the key of the current entry of the index
+/// cursor `cursor_id` with the key in `num_regs` registers from
+/// `start_reg`. With `GE` it is true when the entry is at or after the
+/// key, with `GT` after it, with `LE` at or before it, and with `LT`
+/// before it. A loop that scans a range of keys leaves the loop with it.
+pub(super) fn index_key_reached<'a>(
+    cursor_id: CursorID,
+    op: SeekOp,
+    start_reg: usize,
+    num_regs: usize,
+) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![], move |_, _, target_pc| {
+            Ok(match op {
+                SeekOp::GE { .. } => Insn::IdxGE {
+                    cursor_id,
+                    start_reg,
+                    num_regs,
+                    target_pc,
+                },
+                SeekOp::GT => Insn::IdxGT {
+                    cursor_id,
+                    start_reg,
+                    num_regs,
+                    target_pc,
+                },
+                SeekOp::LE { .. } => Insn::IdxLE {
+                    cursor_id,
+                    start_reg,
+                    num_regs,
+                    target_pc,
+                },
+                SeekOp::LT => Insn::IdxLT {
+                    cursor_id,
+                    start_reg,
+                    num_regs,
+                    target_pc,
+                },
+            })
+        }),
+        true_when_it_jumps: true,
+    }
+}
+
+/// The condition that compares the rowid of the current row of
+/// `cursor_id` with the value in the register `key_reg`, as
+/// [index_key_reached] compares an index entry. It is true too when the
+/// value is NULL. `affinity` is the affinity of the rowid column.
+pub(super) fn rowid_reached<'a>(
+    cursor_id: CursorID,
+    op: SeekOp,
+    key_reg: usize,
+    affinity: Affinity,
+) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![rowid(cursor_id)], move |_, operands, target_pc| {
+            let lhs = operands[0];
+            let rhs = key_reg;
+            let flags = CmpInsFlags::default()
+                .jump_if_null()
+                .with_affinity(affinity);
+            let collation = CollationSeq::for_internal_values();
+            Ok(match op {
+                SeekOp::GE { .. } => Insn::Ge {
+                    lhs,
+                    rhs,
+                    target_pc,
+                    flags,
+                    collation,
+                },
+                SeekOp::GT => Insn::Gt {
+                    lhs,
+                    rhs,
+                    target_pc,
+                    flags,
+                    collation,
+                },
+                SeekOp::LE { .. } => Insn::Le {
+                    lhs,
+                    rhs,
+                    target_pc,
+                    flags,
+                    collation,
+                },
+                SeekOp::LT => Insn::Lt {
+                    lhs,
+                    rhs,
+                    target_pc,
+                    flags,
+                    collation,
+                },
+            })
+        }),
+        true_when_it_jumps: true,
+    }
+}
+
 /// The condition that moves `cursor_id` to the row of its table that has
 /// the rowid `rowid`. It is true when the table has the row.
 pub(super) fn row_exists<'a>(cursor_id: CursorID, rowid: impl Into<Expr<'a>>) -> Expr<'a> {
@@ -938,7 +1102,7 @@ pub(crate) trait LoopSource<'a> {
 }
 
 /// A loop of the program over the rows of a cursor.
-impl<'a> LoopSource<'a> for Scan {
+impl<'a> LoopSource<'a> for Scan<'a> {
     type Item = Var;
 
     fn build(self, row: &'static str, body: impl FnOnce(Var) -> Code<'a>) -> Stmt<'a> {
@@ -1072,7 +1236,7 @@ impl RowSetValues {
 /// A cursor that a `for` loop can read: `for row in cursor.scan()`.
 pub(super) trait Rows {
     /// All the rows of the cursor, from the first row to the last row.
-    fn scan(self) -> Scan;
+    fn scan<'a>(self) -> Scan<'a>;
 
     /// The row of the table of the cursor that has the rowid `rowid`. It
     /// is no row when the table has no such row.
@@ -1092,14 +1256,15 @@ pub(super) trait Rows {
 }
 
 impl Rows for CursorID {
-    fn scan(self) -> Scan {
+    fn scan<'a>(self) -> Scan<'a> {
         Scan {
             cursor_id: self,
             mvcc: None,
             reverse: false,
             only_first: false,
             full: false,
-            positioned: false,
+            start: ScanStart::FirstRow,
+            before_rows: Code::new(),
             labels: None,
         }
     }
@@ -1107,7 +1272,7 @@ impl Rows for CursorID {
 
 /// The body of the loop can update the rows.
 impl Rows for TableCursor {
-    fn scan(self) -> Scan {
+    fn scan<'a>(self) -> Scan<'a> {
         Scan {
             mvcc: Some(self.mvcc),
             ..self.cursor_id.scan()
@@ -1119,7 +1284,7 @@ impl Rows for TableCursor {
 /// one, and the methods change the rows that it gives, as the methods of
 /// a Rust iterator do.
 #[derive(Debug)]
-pub(crate) struct Scan {
+pub(crate) struct Scan<'a> {
     cursor_id: CursorID,
     /// True when the table keeps row versions (MVCC), false when it does
     /// not, and `None` when the caller did not say. An `Update` needs the
@@ -1131,8 +1296,9 @@ pub(crate) struct Scan {
     only_first: bool,
     /// See [Scan::full].
     full: bool,
-    /// See [Scan::positioned].
-    positioned: bool,
+    start: ScanStart,
+    /// See [Scan::before_rows].
+    before_rows: Code<'a>,
     /// See [Scan::labeled].
     labels: Option<[BranchOffset; 3]>,
 }
@@ -1147,7 +1313,41 @@ pub(super) struct RowAt<'a> {
     rowid: Expr<'a>,
 }
 
-impl Scan {
+/// How a scan moves its cursor to the first row that the loop reads.
+#[derive(Debug)]
+enum ScanStart {
+    /// The first row of the cursor, or the last row for a loop in the
+    /// opposite order.
+    FirstRow,
+    /// See [Scan::positioned].
+    Positioned,
+    /// See [Scan::starting_at].
+    Key(SeekFrom),
+}
+
+/// The key that a scan starts at. See [Scan::starting_at].
+#[derive(Debug)]
+pub(super) struct SeekFrom {
+    /// `GE` and `GT` start at the first row whose key is at or after, or
+    /// after, the key. `LE` and `LT` start at the last row whose key is at
+    /// or before, or before, the key.
+    pub(super) op: SeekOp,
+    /// The first register of the key.
+    pub(super) start_reg: usize,
+    /// The number of registers of the key.
+    pub(super) num_regs: usize,
+    /// The columns of the key where a NULL in the key matches a NULL in
+    /// the row. Only `GE` and `LE` read it.
+    pub(super) null_matching_mask: NullMatchingMask,
+    /// The label that a `GE` or `LE` seek goes to when it finds no row.
+    /// `None` is the end of the loop.
+    pub(super) if_no_row: Option<BranchOffset>,
+    /// True when the cursor reads an index, and false when it reads a
+    /// table by rowid.
+    pub(super) is_index: bool,
+}
+
+impl<'a> Scan<'a> {
     /// The same rows in the opposite order when `reverse` is true.
     pub(super) fn rev_if(self, reverse: bool) -> Self {
         Self {
@@ -1178,7 +1378,31 @@ impl Scan {
     /// code jumps to the end of the loop when there is no row.
     pub(super) fn positioned(self) -> Self {
         Self {
-            positioned: true,
+            start: ScanStart::Positioned,
+            ..self
+        }
+    }
+
+    /// Starts the loop at the row that a seek with `key` finds, and not at
+    /// the first row of the cursor. The loop reads the rows from there to
+    /// the end of the cursor, so the body leaves the loop when a row is
+    /// past the last key that it wants, with a condition such as
+    /// [index_key_reached].
+    pub(super) fn starting_at(self, key: SeekFrom) -> Self {
+        Self {
+            start: ScanStart::Key(key),
+            ..self
+        }
+    }
+
+    /// Runs `code` one time after the cursor is on its first row and before
+    /// the code for each row. Use it for values that each row compares
+    /// with and that the start of the loop cannot compute before it moves
+    /// the cursor, such as the last key of a range in the registers of
+    /// the first key.
+    pub(super) fn before_rows(self, code: Code<'a>) -> Self {
+        Self {
+            before_rows: code,
             ..self
         }
     }
@@ -1703,14 +1927,15 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
         self.scope().table_name(cursor_id)
     }
 
-    fn scan(&mut self, row: &'static str, source: Scan, body: Code<'c>) -> Result<Flow> {
+    fn scan(&mut self, row: &'static str, source: Scan<'c>, body: Code<'c>) -> Result<Flow> {
         let Scan {
             cursor_id,
             mvcc,
             reverse,
             only_first,
             full,
-            positioned,
+            start: scan_start,
+            before_rows,
             labels,
         } = source;
         let [start, next, end] = match labels {
@@ -1726,8 +1951,8 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
             next: if only_first { end } else { next },
             end,
         };
-        if !positioned {
-            self.program.emit_insn(if reverse {
+        match scan_start {
+            ScanStart::FirstRow => self.program.emit_insn(if reverse {
                 Insn::Last {
                     cursor_id,
                     pc_if_empty: labels.end,
@@ -1737,7 +1962,17 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
                     cursor_id,
                     pc_if_empty: labels.end,
                 }
-            });
+            }),
+            ScanStart::Positioned => {}
+            ScanStart::Key(key) => self
+                .program
+                .emit_insn(seek_insn(cursor_id, key, labels.end)),
+        }
+        if self.block(before_rows)? == Flow::AtYield {
+            bail_error!(
+                InternalError,
+                "vdbe code: `yield` cannot be in the code before the rows of a scan"
+            );
         }
         self.program.preassign_label_to_next_insn(start);
 
@@ -2377,6 +2612,53 @@ enum Hoist {
 
 /// The instruction that moves `cursor_id` to its next row, and jumps to
 /// `pc_if_next` when there is one.
+/// The instruction that moves `cursor_id` to the row that a scan from
+/// `key` starts at. `end` is the end of the loop.
+fn seek_insn(cursor_id: CursorID, key: SeekFrom, end: BranchOffset) -> Insn {
+    let SeekFrom {
+        op,
+        start_reg,
+        num_regs,
+        null_matching_mask,
+        if_no_row,
+        is_index,
+    } = key;
+    match op {
+        SeekOp::GE { eq_only } => Insn::SeekGE {
+            is_index,
+            cursor_id,
+            start_reg,
+            num_regs,
+            target_pc: if_no_row.unwrap_or(end),
+            eq_only,
+            null_matching_mask,
+        },
+        SeekOp::GT => Insn::SeekGT {
+            is_index,
+            cursor_id,
+            start_reg,
+            num_regs,
+            target_pc: end,
+        },
+        SeekOp::LE { eq_only } => Insn::SeekLE {
+            is_index,
+            cursor_id,
+            start_reg,
+            num_regs,
+            target_pc: if_no_row.unwrap_or(end),
+            eq_only,
+            null_matching_mask,
+        },
+        SeekOp::LT => Insn::SeekLT {
+            is_index,
+            cursor_id,
+            start_reg,
+            num_regs,
+            target_pc: end,
+        },
+    }
+}
+
 fn next_row(cursor_id: CursorID, pc_if_next: BranchOffset) -> Insn {
     Insn::Next {
         cursor_id,
@@ -2724,6 +3006,94 @@ mod tests {
         // The loop over the cursor that is on a row has no instruction
         // before its step.
         assert_eq!((*cursor_id, *pc_if_next), (index, seek_start));
+    }
+
+    #[test]
+    fn scan_from_a_key_seeks_and_leaves_the_loop_past_the_last_key() {
+        let mut program = new_program();
+        let index = program.alloc_cursor_id(CursorType::Sorter);
+        let table = program.alloc_cursor_id(CursorType::Sorter);
+        let first_key = |is_index| SeekFrom {
+            op: SeekOp::GE { eq_only: false },
+            start_reg: 4,
+            num_regs: 2,
+            null_matching_mask: NullMatchingMask::default(),
+            if_no_row: None,
+            is_index,
+        };
+        let last_key: Code = vdbe! { reg(5) = 9; };
+        let code = vdbe! {
+            for _row in index.scan().starting_at(first_key(true)).before_rows(last_key) {
+                if index_key_reached(index, SeekOp::GT, 4, 2) {
+                    break;
+                }
+                yield;
+            }
+            for _row in table.scan().rev_if(true).starting_at(first_key(false)) {
+                if rowid_reached(table, SeekOp::LT, 4, Affinity::Integer) {
+                    break;
+                }
+            }
+        };
+        let open = code.open(&mut program).unwrap();
+        program.emit_insn(Insn::Noop);
+        open.close(&mut program).unwrap();
+
+        let insns = program.insns;
+        let [Insn::SeekGE {
+            is_index: true,
+            start_reg: 4,
+            num_regs: 2,
+            target_pc: no_row,
+            ..
+        }, Insn::Integer { dest: 5, .. }, Insn::IdxGT {
+            start_reg: 4,
+            num_regs: 2,
+            target_pc: past,
+            ..
+        }, Insn::Noop, Insn::Next { pc_if_next, .. }, Insn::SeekGE {
+            is_index: false, ..
+        }, Insn::RowId { dest: rowid, .. }, Insn::Lt { lhs, rhs: 4, .. }, Insn::Prev { .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        // A seek that finds no row and a row past the last key both leave
+        // the loop. The code before the rows runs one time.
+        assert_eq!(no_row, past);
+        assert_ne!(pc_if_next, past);
+        assert_eq!(rowid, lhs);
+    }
+
+    #[test]
+    fn detach_refuses_open_code_with_code_after_yield() {
+        let mut program = new_program();
+        let code: Code = vdbe! {
+            yield;
+            reg(1) = 2;
+        };
+        assert!(code.open(&mut program).unwrap().detach().is_err());
+    }
+
+    #[test]
+    fn detach_keeps_the_end_of_the_loop() {
+        let mut program = new_program();
+        let cursor = program.alloc_cursor_id(CursorType::Sorter);
+        let code: Code = vdbe! {
+            emit(|program| {
+                program.emit_insn(Insn::Noop);
+                Ok(())
+            });
+            for _row in cursor.scan() {
+                yield;
+            }
+        };
+        let open = code.open(&mut program).unwrap().detach().unwrap();
+        open.close(&mut program).unwrap();
+        assert!(matches!(
+            program.insns.as_slice(),
+            [Insn::Noop, Insn::Rewind { .. }, Insn::Next { .. }]
+        ));
     }
 
     #[test]

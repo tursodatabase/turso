@@ -692,6 +692,7 @@ pub(super) fn emit_table_read_start(
                                 key_pos,
                                 next_value: meta.outer_loop_start,
                                 values_end: loop_end,
+                                skip_rows: program.allocate_label(),
                             })
                         }
                         _ => None,
@@ -704,44 +705,30 @@ pub(super) fn emit_table_read_start(
                     } else {
                         loop_end
                     };
-                    let backwards = seek_def.iter_dir == IterationDirection::Backwards;
                     t_ctx.meta_in_seeks[joined_table_index] = in_values;
 
                     let max_registers = seek_def
                         .size(&seek_def.start)
                         .max(seek_def.size(&seek_def.end));
                     let start_reg = program.alloc_registers(max_registers);
-                    let mut seek_emitter = SeekEmitter::new(
-                        program,
-                        table_references,
+                    let code = SeekLoop {
+                        tables: table_references,
                         seek_def,
-                        t_ctx,
                         seek_cursor_id,
                         start_reg,
-                        seek_loop_end,
-                        index.as_ref(),
-                    );
-                    if let Some(cursor_id) = in_values_cursor_id {
-                        seek_emitter = seek_emitter.with_in_values(cursor_id);
+                        no_row: seek_loop_end,
+                        seek_index: index.as_ref(),
+                        in_values_cursor_id,
+                        use_bloom_filter: bloom_filter,
+                        labels: LoopLabels {
+                            loop_start,
+                            loop_end: rows_end,
+                            next,
+                        },
                     }
-                    if let Some(skip) = in_values_skip {
-                        seek_emitter = seek_emitter.with_in_values_skip(skip);
-                    }
-                    // The seek moved the cursor to the first row of the
-                    // key, so the loop starts on that row.
-                    let rows = seek_cursor_id
-                        .scan()
-                        .rev_if(backwards)
-                        .positioned()
-                        .labeled(loop_start, next, rows_end);
-                    let open = seek_emitter.emit(loop_start, bloom_filter, |program| {
-                        let code = vdbe! {
-                            for _row in rows {
-                                yield;
-                            }
-                        };
-                        code.open(program)
-                    })?;
+                    .code(in_values_skip)?;
+                    // The keys read the tables, and the open loop does not.
+                    let open = code.open_with(program, &mut t_ctx.resolver)?.detach()?;
                     keep_open_table_read(t_ctx, joined_table_index, open);
 
                     if let Some(materialized_subquery_storage) = materialized_subquery_storage {

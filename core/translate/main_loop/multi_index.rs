@@ -85,20 +85,25 @@ fn emit_seek_multi_index_branch(
         .max(seek_def.size(&seek_def.end))
         .max(1);
     let key_start_reg = program.alloc_registers(max_key_regs);
-    SeekEmitter::new(
-        program,
-        table_references,
+    // The loop over the rows of the branch. Its body is the Rust code
+    // below, which adds the rowid of each row to the RowSet.
+    let open = SeekLoop {
+        tables: table_references,
         seek_def,
-        t_ctx,
-        branch_cursor_id,
-        key_start_reg,
-        branch_loop_end,
-        branch.index.as_ref(),
-    )
-    .emit(branch_loop_start, false, |program| {
-        program.preassign_label_to_next_insn(branch_loop_start);
-        Ok(())
-    })?;
+        seek_cursor_id: branch_cursor_id,
+        start_reg: key_start_reg,
+        no_row: branch_loop_end,
+        seek_index: branch.index.as_ref(),
+        in_values_cursor_id: None,
+        use_bloom_filter: false,
+        labels: LoopLabels {
+            loop_start: branch_loop_start,
+            loop_end: branch_loop_end,
+            next: branch_next,
+        },
+    }
+    .code(None)?
+    .open_with(program, &mut t_ctx.resolver)?;
 
     if is_index {
         program.emit_insn(Insn::IdxRowId {
@@ -127,24 +132,7 @@ fn emit_seek_multi_index_branch(
 
     rowsets.emit_add(program, branch_next)?;
 
-    program.preassign_label_to_next_insn(branch_next);
-    match seek_def.iter_dir {
-        IterationDirection::Forwards => program.emit_insn(Insn::Next {
-            cursor_id: branch_cursor_id,
-            pc_if_next: branch_loop_start,
-            fullscan: false,
-            is_index: false,
-        }),
-        IterationDirection::Backwards => program.emit_insn(Insn::Prev {
-            cursor_id: branch_cursor_id,
-            pc_if_prev: branch_loop_start,
-            fullscan: false,
-            is_index: false,
-        }),
-    }
-    program.preassign_label_to_next_insn(branch_loop_end);
-
-    Ok(())
+    open.close(program)
 }
 
 fn emit_in_seek_multi_index_branch(

@@ -70,7 +70,12 @@
 //! `cursor.scan().first()` gives only the first row, so the body runs one
 //! time or not at all. `cursor.scan().full()` says that no key limits the
 //! rows, and `cursor.scan().positioned()` starts at the row that the
-//! cursor is on, after Rust code moved it there with a seek.
+//! cursor is on, after Rust code moved it there.
+//! `cursor.scan().starting_at(key)` starts at the row that a seek with the
+//! key in registers finds, and reads the rows from there. The body leaves
+//! the loop when a row is past the last key that it wants:
+//! `if index_key_reached(..) { break; }`. `.before_rows(code)` runs code
+//! one time after the seek and before the first row.
 //! `cursor.row_at(rowid)` gives the row of a table
 //! that has this rowid, or no row. `rowset(r)` gives the rowids of the
 //! RowSet in the register `r`, and the loop variable is a value, not a
