@@ -1,0 +1,109 @@
+@database :memory:
+
+# One instruction compares a value with all literals of an IN list. The result is the
+# same as with one comparison for each literal.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, x TEXT, n TEXT COLLATE NOCASE, r REAL, z);
+    INSERT INTO t VALUES
+        (1, 1, '1', 'a', 1.0, 1),
+        (2, 2, '2.0', 'B', 2.5, '2'),
+        (3, NULL, NULL, NULL, NULL, NULL),
+        (4, 9007199254740993, '9007199254740993', 'c', 9007199254740993, x'31'),
+        (5, 'abc', 'abc', 'ABC', 0.0, 'abc');
+}
+
+@setup rows
+test in-literals-integer-column {
+    SELECT id FROM t WHERE i IN (5, '2', 1.0, 'abc', 9007199254740992);
+}
+expect {
+    1
+    2
+    5
+}
+
+@setup rows
+test in-literals-text-column {
+    SELECT id FROM t WHERE x IN (1, 2, 'abc', 9007199254740993);
+}
+expect {
+    1
+    4
+    5
+}
+
+@setup rows
+test in-literals-collation {
+    SELECT id FROM t WHERE n IN ('A', 'b', 'abc') ORDER BY id;
+}
+expect {
+    1
+    2
+    5
+}
+
+@setup rows
+test in-literals-real-column {
+    SELECT id FROM t WHERE r IN (0, 1, 2, 9007199254740993, '2.5') ORDER BY id;
+}
+expect {
+    1
+    2
+    5
+}
+
+@setup rows
+test in-literals-column-without-affinity {
+    SELECT id FROM t WHERE z IN (1, 2, 'abc', x'31') ORDER BY id;
+}
+expect {
+    1
+    4
+    5
+}
+
+@setup rows
+test in-literals-value-with-null {
+    SELECT id, i IN (1, 5, 7), i IN (1, 5, NULL), i NOT IN (1, 5, 7), i NOT IN (NULL, 1, 5) FROM t;
+}
+expect {
+    1|1|1|0|0
+    2|0||1|
+    3||||
+    4|0||1|
+    5|0||1|
+}
+
+@setup rows
+test in-literals-in-or-and-not {
+    SELECT id FROM t WHERE NOT (i IN (1, 5, 7)) OR (id = 3 AND x NOT IN ('a', 'b', NULL)) ORDER BY id;
+}
+expect {
+    2
+    4
+    5
+}
+
+@setup rows
+test in-literals-null-row-of-left-join {
+    SELECT a.id, b.id, b.i IN (1, 2, 3) FROM t a LEFT JOIN t b ON b.id = a.id + 3 ORDER BY 1;
+}
+expect {
+    1|4|0
+    2|5|0
+    3||
+    4||
+    5||
+}
+
+# The CHECK constraint is true for NULL.
+test in-literals-check-constraint {
+    CREATE TABLE c(a CHECK (a IN ('x', 'y', 'z')));
+    INSERT INTO c VALUES ('x'), (NULL), ('z');
+    SELECT count(*) FROM c;
+    INSERT INTO c VALUES ('w');
+}
+expect error {
+    CHECK constraint failed
+}

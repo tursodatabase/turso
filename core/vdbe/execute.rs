@@ -1086,9 +1086,87 @@ fn texts_keep_their_values(
             && apply_numeric_affinity(rhs.as_value_ref(), false).is_none())
 }
 
+/// Compares the register with each register of the range as [op_eq] does.
+pub(super) fn op_not_in(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        NotIn {
+            reg,
+            start_reg,
+            count,
+            target_pc,
+            affinity,
+            collation,
+        },
+        insn
+    );
+    let crate::vdbe::BranchOffset::Offset(target_pc) = *target_pc else {
+        return Err(unresolved_branch_target(*target_pc));
+    };
+    let value = state.registers[*reg].get_value();
+    let candidates = &state.registers[*start_reg..*start_reg + *count];
+    // Usually all values have the same type. Two integers and two texts are equal under the same
+    // conditions as in the comparison opcodes, and these loops have no function call for a value.
+    let mut is_found = false;
+    let mut has_other_types = false;
+    match value {
+        Value::Numeric(Numeric::Integer(value)) if matches!(collation, CollationSeq::Text(_)) => {
+            for candidate in candidates {
+                if let Register::Value(Value::Numeric(Numeric::Integer(candidate))) = candidate {
+                    if candidate == value {
+                        is_found = true;
+                        break;
+                    }
+                } else {
+                    has_other_types = true;
+                }
+            }
+        }
+        Value::Text(value) if *collation == CollationSeq::BINARY && !affinity.is_numeric() => {
+            for candidate in candidates {
+                if let Register::Value(Value::Text(candidate)) = candidate {
+                    if candidate.as_str() == value.as_str() {
+                        is_found = true;
+                        break;
+                    }
+                } else {
+                    has_other_types = true;
+                }
+            }
+        }
+        _ => has_other_types = true,
+    }
+    if !is_found && has_other_types {
+        for candidate in candidates {
+            if values_are_equal(value, candidate.get_value(), *affinity, collation)? {
+                is_found = true;
+                break;
+            }
+        }
+    }
+    state.pc = if is_found { state.pc + 1 } else { target_pc };
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn values_are_equal(
+    lhs: &Value,
+    rhs: &Value,
+    affinity: Affinity,
+    collation: &CollationSeq,
+) -> Result<bool, Box<LimboError>> {
+    let flags = crate::vdbe::insn::CmpInsFlags::default().with_affinity(affinity);
+    comparison_jumps(lhs, rhs, flags, collation, ComparisonOp::Eq)
+}
+
 /// The comparison opcodes for every operand pair that is not two integers, two
 /// texts compared by their bytes or two numbers compared by their numeric
-/// order: NULLs, affinity conversions, text collations and array comparison.
+/// order.
 #[inline(never)]
 fn op_comparison_slow(
     state: &mut ProgramState,
@@ -1099,23 +1177,26 @@ fn op_comparison_slow(
     collation: &CollationSeq,
     op: ComparisonOp,
 ) -> InsnResult {
+    let lhs_value = state.registers[lhs].get_value();
+    let rhs_value = state.registers[rhs].get_value();
+    let jumps = comparison_jumps(lhs_value, rhs_value, flags, collation, op)?;
+    state.pc = if jumps { target_pc } else { state.pc + 1 };
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether the comparison `op` of two values jumps, also with NULLs, affinity
+/// conversions, text collations and array comparison.
+#[inline(always)]
+fn comparison_jumps(
+    lhs_value: &Value,
+    rhs_value: &Value,
+    flags: crate::vdbe::insn::CmpInsFlags,
+    collation: &CollationSeq,
+    op: ComparisonOp,
+) -> Result<bool, Box<LimboError>> {
     let null_eq = flags.has_nulleq();
     let jump_if_null = flags.has_jump_if_null();
     let affinity = flags.get_affinity();
-
-    let lhs_value = state.registers[lhs].get_value();
-    let rhs_value = state.registers[rhs].get_value();
-
-    macro_rules! take_jump_if {
-        ($should_take_jump:expr) => {
-            if $should_take_jump {
-                state.pc = target_pc;
-            } else {
-                state.pc += 1;
-            }
-            return Ok(InsnFunctionStepResult::Step);
-        };
-    }
 
     // Two texts that the affinity leaves as they are, for example with a
     // NOCASE collation, compare with the collation. The general comparison
@@ -1124,7 +1205,7 @@ fn op_comparison_slow(
         && texts_keep_their_values(lhs_value, rhs_value, flags)
     {
         let order = collation.try_compare(lhs_value.as_value_ref(), rhs_value.as_value_ref())?;
-        take_jump_if!(comparison_matches_order(op, order));
+        return Ok(comparison_matches_order(op, order));
     }
 
     match (lhs_value, rhs_value) {
@@ -1144,7 +1225,7 @@ fn op_comparison_slow(
             } else {
                 jump_if_null
             };
-            take_jump_if!(should_jump);
+            return Ok(should_jump);
         }
         (_, _) => {}
     }
@@ -1172,9 +1253,7 @@ fn op_comparison_slow(
     let rhs_for_compare = new_rhs
         .as_ref()
         .map_or(Either::Left(rhs_value), Either::Right);
-    let should_jump = op.compare(lhs_for_compare, rhs_for_compare, collation)?;
-
-    take_jump_if!(should_jump);
+    Ok(op.compare(lhs_for_compare, rhs_for_compare, collation)?)
 }
 
 #[inline(always)]

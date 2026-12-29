@@ -15,10 +15,10 @@ use super::*;
 /// means that it cannot be determined if the LHS is contained in the RHS due
 /// to the presence of NULL values.
 ///
-/// Currently, we do a simple full-scan, yet it's not ideal when there are many rows
-/// on RHS. (Check sqlite's in-operator.md)
+/// One instruction compares x with a list of literals, see [translate_in_literals]. For the
+/// other lists we do a simple full-scan with one comparison for each item.
 ///
-/// Algorithm:
+/// Algorithm of the full-scan:
 /// 1. Set the null-flag to false
 /// 2. For each row in the RHS:
 ///     - Compare LHS and RHS
@@ -52,6 +52,16 @@ pub(super) fn translate_in_list(
     resolver: &Resolver,
 ) -> Result<()> {
     let lhs_arity = expr_vector_size(lhs)?;
+    if lhs_arity == 1 && rhs.len() > 2 && rhs.iter().all(|value| is_literal(value)) {
+        return translate_in_literals(
+            program,
+            referenced_tables,
+            lhs,
+            rhs,
+            condition_metadata,
+            resolver,
+        );
+    }
     let lhs_reg = program.alloc_registers(lhs_arity);
     translate_row_value(
         program,
@@ -259,6 +269,80 @@ pub(super) fn translate_in_list(
     }
     // todo: deallocate check_null_reg
 
+    Ok(())
+}
+
+/// Whether `expr` is a literal or a parameter. A literal can have a sign.
+fn is_literal(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
+        ast::Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, operand) => {
+            matches!(operand.as_ref(), ast::Expr::Literal(_))
+        }
+        _ => false,
+    }
+}
+
+/// Translates `lhs IN (rhs)` for a list of literals. They cannot give an error, so all of them
+/// are in registers before the first comparison, and one instruction compares them with `lhs`.
+fn translate_in_literals(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    rhs: &[Box<ast::Expr>],
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let lhs_reg = program.alloc_register();
+    translate_row_value(program, referenced_tables, lhs, 1, lhs_reg, resolver)?;
+    let start_reg = program.alloc_registers(rhs.len());
+    for (i, value) in rhs.iter().enumerate() {
+        translate_expr(program, referenced_tables, value, start_reg + i, resolver)?;
+    }
+
+    // The result is NULL and not FALSE if `lhs` is NULL, or if `lhs` is not in a list with a NULL.
+    let mut null_items = Vec::new();
+    if condition_metadata.jump_target_when_false != condition_metadata.jump_target_when_null {
+        program.emit_insn(Insn::IsNull {
+            reg: lhs_reg,
+            target_pc: condition_metadata.jump_target_when_null,
+        });
+        null_items.extend((0..rhs.len()).filter(|&i| rhs[i].can_be_null()));
+    }
+    let is_true = program.allocate_label();
+    let is_not_found = if null_items.is_empty() {
+        condition_metadata.jump_target_when_false
+    } else {
+        program.allocate_label()
+    };
+    let metadata = ExprContext::new(referenced_tables, resolver);
+    program.emit_insn(Insn::NotIn {
+        reg: lhs_reg,
+        start_reg,
+        count: rhs.len(),
+        target_pc: is_not_found,
+        affinity: in_expr_affinity(lhs, &metadata),
+        collation: in_list_collation(lhs, rhs, &metadata)?,
+    });
+    if !null_items.is_empty() {
+        program.emit_insn(Insn::Goto { target_pc: is_true });
+        program.preassign_label_to_next_insn(is_not_found);
+        for i in null_items {
+            program.emit_insn(Insn::IsNull {
+                reg: start_reg + i,
+                target_pc: condition_metadata.jump_target_when_null,
+            });
+        }
+        program.emit_insn(Insn::Goto {
+            target_pc: condition_metadata.jump_target_when_false,
+        });
+    }
+    program.preassign_label_to_next_insn(is_true);
+    if condition_metadata.jump_if_condition_is_true {
+        program.emit_insn(Insn::Goto {
+            target_pc: condition_metadata.jump_target_when_true,
+        });
+    }
     Ok(())
 }
 
