@@ -525,9 +525,11 @@ func turso_statement_run_io(self TursoStatement) error {
 	return statusToError(TursoStatusCode(status), msg)
 }
 
-// turso_statement_reset resets a statement.
-// this method must be called in order to cleanup statement resources and prepare it for re-execution
-// any pending execution will be aborted - be careful and in certain cases ensure that turso_statement_finalize called before turso_statement_reset
+// turso_statement_reset resets a statement to prepare it for re-execution.
+// It clears bound parameters and ends any unfinished execution (aborting reads
+// and unreturned writes, or committing a RETURNING write that has already
+// yielded a row).
+// Do not call turso_statement_finalize before resetting, as finalize ends the statement.
 func turso_statement_reset(self TursoStatement) error {
 	var errPtr *byte
 	status := c_turso_statement_reset(self, &errPtr)
