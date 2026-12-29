@@ -1268,17 +1268,17 @@ impl Schema {
             .flatten()
     }
 
-    /// The indexes stored for `table_name`, backing B-tree indexes included.
-    /// `table_name` is the stored name; it is not normalized.
+    /// The indexes of `table_name`, backing B-tree indexes included.
     pub fn indices_including_backing(
         &self,
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Index>> {
+        let name = self.ident_rules.key(table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
-            .get(table_name)
+            .get(&*name)
             .map(|v| v.iter())
             .unwrap_or_default()
     }
