@@ -1,7 +1,11 @@
-//! The order of enum labels that all connections of an open database share.
+//! What the connections of an open database must know about enum labels beyond the rows of one
+//! schema version: the order of the labels of all versions ([EnumLabelOrder]), and which rows
+//! are of a transaction that has not committed ([UncommittedEnumRows]).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 
@@ -44,5 +48,41 @@ impl EnumLabelOrder {
     pub(crate) fn compare(&self, a: Oid, b: Oid) -> Option<Ordering> {
         let places = self.places.read();
         Some(places.get(&a)?.cmp(places.get(&b)?))
+    }
+}
+
+/// `uncommitted_enum_types` and `uncommitted_enum_values` of `pg_enum.c`: the oids of the enums
+/// that a transaction created and of the labels that it added. A type and a label never have the
+/// same oid, because one counter gives both.
+///
+/// They are in the [crate::user_types::TypeCatalog] of the transaction, which no other
+/// connection can read before the commit. So a rollback, also one to a savepoint, removes them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UncommittedEnumRows {
+    oids: HashSet<Oid>,
+    /// Whether the transaction has committed. All catalogs of the transaction share it, because
+    /// its last catalog becomes the catalog of every connection.
+    committed: Arc<AtomicBool>,
+}
+
+impl UncommittedEnumRows {
+    /// Adds a row of the running transaction.
+    pub(crate) fn add(&mut self, oid: Oid) {
+        // The first row of a transaction needs a new flag. An empty value shares its flag with the
+        // catalogs of other connections, and a committed one keeps the rows of that transaction.
+        if self.oids.is_empty() || self.committed.load(AtomicOrdering::Acquire) {
+            *self = Self::default();
+        }
+        self.oids.insert(oid);
+    }
+
+    /// Whether the running transaction added the row with the oid `oid`.
+    pub(crate) fn contains(&self, oid: Oid) -> bool {
+        self.oids.contains(&oid) && !self.committed.load(AtomicOrdering::Acquire)
+    }
+
+    /// The transaction that added the rows has committed.
+    pub(crate) fn mark_committed(&self) {
+        self.committed.store(true, AtomicOrdering::Release);
     }
 }

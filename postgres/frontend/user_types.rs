@@ -38,7 +38,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
-use crate::enum_labels::EnumLabelOrder;
+use crate::enum_labels::{EnumLabelOrder, UncommittedEnumRows};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
@@ -80,6 +80,7 @@ pub(crate) struct TypeCatalog {
     domain_constraints: HashMap<Oid, Vec<DomainConstraint>>,
     /// Shared by all catalogs of the open database.
     enum_label_order: Arc<EnumLabelOrder>,
+    uncommitted_enum_rows: UncommittedEnumRows,
 }
 
 /// A pg_constraint row of a domain.
@@ -295,6 +296,10 @@ impl TypeCatalog {
 
     pub(crate) fn enum_label_order(&self) -> &EnumLabelOrder {
         &self.enum_label_order
+    }
+
+    pub(crate) fn uncommitted_enum_rows(&self) -> &UncommittedEnumRows {
+        &self.uncommitted_enum_rows
     }
 
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
@@ -2341,6 +2346,7 @@ impl CatalogApply for EnumCreated {
             let types = Arc::make_mut(&mut state.types);
             types.add_type(enum_type)?;
             types.add_type(array_type)?;
+            types.uncommitted_enum_rows.add(type_oid);
             let labels = self.labels.iter().zip(&oids[2..]).enumerate();
             types.add_labels(
                 type_oid,
@@ -2501,14 +2507,17 @@ impl CatalogApply for EnumLabelAdded {
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
-            Arc::make_mut(&mut state.types).add_labels(
+            let types = Arc::make_mut(&mut state.types);
+            types.add_labels(
                 self.type_oid,
                 [EnumLabel {
                     oid,
                     sort_order: self.sort_order,
                     label: self.label.clone(),
                 }],
-            )
+            )?;
+            types.uncommitted_enum_rows.add(oid);
+            Ok(())
         })
     }
 }
@@ -2660,6 +2669,7 @@ mod tests {
                 label_types,
                 domain_constraints,
                 enum_label_order: _,
+                uncommitted_enum_rows: _,
             } = TypeCatalog::clone(&schema_state(&schema).unwrap().types);
             (
                 by_oid,

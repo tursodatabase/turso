@@ -192,6 +192,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// label that is newer than this session's catalog. None when one of them is not a label.
     fn compare_enum_labels(&self, a: Oid, b: Oid) -> Option<Ordering>;
 
+    /// `EnumTypeUncommitted` and `EnumUncommitted` of `pg_enum.c`: whether the running
+    /// transaction created the enum with the oid `oid`, or added the label with this oid.
+    fn enum_row_is_uncommitted(&self, oid: Oid) -> bool;
+
     /// The columns of the relation `relid` in the order of `attnum`: the
     /// rows of pg_attribute with `attnum` > 0, as the tuple descriptor of
     /// `relation_open(relid)` has them. The functions of
@@ -496,6 +500,10 @@ impl CatalogLookup for FixedSession {
         let enum_type = self.enum_type_of_label(a)?;
         let place = |oid: Oid| enum_type.labels.iter().position(|label| label.oid == oid);
         Some(place(a)?.cmp(&place(b)?))
+    }
+
+    fn enum_row_is_uncommitted(&self, _oid: Oid) -> bool {
+        false
     }
 
     fn domain_has_check(&self, _domain: Oid) -> Result<bool> {

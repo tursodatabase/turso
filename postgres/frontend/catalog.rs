@@ -190,6 +190,12 @@ impl Dialect for PostgresDialect {
             }))
     }
 
+    fn schema_committed(&self, schema: &Schema) {
+        if let Some(state) = crate::schema_state::schema_state(schema) {
+            state.types.uncommitted_enum_rows().mark_committed();
+        }
+    }
+
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         register_catalog_modules(options)
     }
