@@ -2884,6 +2884,26 @@ fn insn_to_row(
                 "r[{dest}]=array like r[{source_reg}] with the elements of loop r[{loop_reg}]"
             ),
         ),
+        Insn::SetEncryption { setting } => {
+            // Never show the key.
+            let assignment = match setting {
+                crate::storage::encryption::EncryptionSetting::Cipher(cipher) => {
+                    format!("cipher={cipher}")
+                }
+                crate::storage::encryption::EncryptionSetting::Key(_) => {
+                    "hexkey=<hidden>".to_string()
+                }
+            };
+            (
+                "SetEncryption",
+                0,
+                0,
+                0,
+                Value::build_text(assignment.clone()),
+                0,
+                format!("set encryption {assignment}"),
+            )
+        }
     }
 }
 
