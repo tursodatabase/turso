@@ -1,0 +1,37 @@
+@database :memory:
+
+# ALTER TABLE prints the text of the table again. The text keeps the name of
+# a UNIQUE constraint in the definition of a column, as in SQLite.
+
+setup named-unique-tables {
+    CREATE TABLE t(a TEXT CONSTRAINT k UNIQUE, b INT);
+    CREATE TABLE u(a TEXT CONSTRAINT k UNIQUE ON CONFLICT IGNORE, b INT, c INT);
+    CREATE TABLE p(a TEXT PRIMARY KEY, b TEXT CONSTRAINT k UNIQUE);
+}
+
+@setup named-unique-tables
+test add-column-keeps-name-of-column-unique {
+    ALTER TABLE t ADD COLUMN c;
+    SELECT instr(sql, 'CONSTRAINT k UNIQUE') > 0 FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    1
+}
+
+@setup named-unique-tables
+test drop-column-keeps-name-and-conflict-clause-of-column-unique {
+    ALTER TABLE u DROP COLUMN c;
+    SELECT instr(sql, 'CONSTRAINT k UNIQUE ON CONFLICT IGNORE') > 0 FROM sqlite_schema WHERE name = 'u';
+}
+expect {
+    1
+}
+
+@setup named-unique-tables
+test add-column-keeps-name-of-column-unique-next-to-primary-key {
+    ALTER TABLE p ADD COLUMN c;
+    SELECT instr(sql, 'CONSTRAINT k UNIQUE') > 0 FROM sqlite_schema WHERE name = 'p';
+}
+expect {
+    1
+}
