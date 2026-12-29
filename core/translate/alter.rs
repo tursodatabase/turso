@@ -4480,6 +4480,20 @@ impl TriggerColumnRename<'_> {
                 self.expr(expr, None, on_target_qualifiers)?;
             }
         }
+        if let Some(new_col_norm) = self.mode.rewritten_name() {
+            let items = self.items_in_scope(
+                &[],
+                from_clause,
+                from_clause.joins.len(),
+                &visible_target_qualifiers.ctes,
+            )?;
+            crate::schema::alter_table::check_using_columns_of_groups(
+                self.resolver.schema().ident_rules(),
+                &items,
+                self.old_col_norm,
+                new_col_norm,
+            )?;
+        }
         Ok(())
     }
 

@@ -2677,6 +2677,68 @@ expect {
     3
 }
 
+# SQLite makes a group in parentheses that is not the first FROM item a
+# subquery whose result has each column of a USING clause or a NATURAL join as
+# a name without a table name. So the group fails when another table of the
+# group also has that column, and the rename refuses a new name that makes it
+# so, as SQLite does.
+test rename-column-refuses-a-natural-join-of-a-group-that-then-shares-a-column-with-another-table {
+    CREATE TABLE l(k);
+    CREATE TABLE x(e, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM l, (x NATURAL JOIN u JOIN t); END;
+    ALTER TABLE u RENAME COLUMN d TO b;
+}
+expect error {
+    ambiguous column name: b
+}
+
+test rename-column-refuses-a-natural-join-of-a-group-in-a-view-that-then-shares-a-column-with-another-table {
+    CREATE TABLE l(k);
+    CREATE TABLE x(e, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT 1 FROM l, (x NATURAL JOIN u JOIN t);
+    ALTER TABLE u RENAME COLUMN d TO b;
+}
+expect error {
+    ambiguous column name: b
+}
+
+test rename-column-refuses-a-new-name-that-a-using-clause-of-a-group-names {
+    CREATE TABLE l(k);
+    CREATE TABLE x(e, b);
+    CREATE TABLE u(c, b);
+    CREATE TABLE t(a, d);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM l, (x JOIN u USING (b) JOIN t); END;
+    ALTER TABLE t RENAME COLUMN d TO b;
+}
+expect error {
+    ambiguous column name: b
+}
+
+# A group that starts its FROM list without an alias is no subquery, and a
+# table after a group with an alias is no part of it, so these joins stay valid.
+test rename-column-keeps-a-natural-join-of-a-group-without-another-table-with-the-column {
+    CREATE TABLE l(k);
+    CREATE TABLE x(e, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(m);
+    INSERT INTO x VALUES (1, 2);
+    INSERT INTO u VALUES (3, 2);
+    INSERT INTO t VALUES (4, 5);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT count(*) FROM (x NATURAL JOIN u JOIN t); INSERT INTO log SELECT count(*) FROM l, (x NATURAL JOIN u) AS gr JOIN t; END;
+    ALTER TABLE u RENAME COLUMN d TO b;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    1
+    1
+}
+
 @skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a view"
 test rename-column-keeps-a-using-clause-of-a-join-of-other-tables-in-a-trigger {
     CREATE TABLE t(a, b);

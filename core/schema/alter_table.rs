@@ -637,6 +637,12 @@ mod rename_column_view {
                 &self.new_column_norm,
                 &self.new_name_checks,
             );
+            check_using_columns_of_groups(
+                self.rules(),
+                &sources,
+                &self.old_column_norm,
+                &self.new_column_norm,
+            )?;
             Ok(sources)
         }
 
@@ -1728,6 +1734,50 @@ pub(crate) fn check_using_columns(
         )));
     }
     Ok(())
+}
+
+/// Refuses the rename of `old_column` to `new_column`, both normalized, when
+/// it makes a column of a USING clause or of a NATURAL join ambiguous in a
+/// group in parentheses of `items` that its FROM list reads as one item
+/// ([RenameFromItem::nested]). SQLite makes such a group a subquery whose
+/// result has each column of such a join as a name without a table name
+/// (selectExpander), so the group fails when another table of the group also
+/// has the column, as `b` in `FROM l, (x NATURAL JOIN u JOIN t)` when `x` and
+/// `t` have `b`, and `u.d` takes the name `b`.
+pub(crate) fn check_using_columns_of_groups(
+    rules: &dyn IdentRules,
+    items: &[RenameFromItem],
+    old_column: &str,
+    new_column: &str,
+) -> Result<()> {
+    for group in items.iter().filter(|item| !item.nested.is_empty()) {
+        let renamed = renamed_items(rules, std::slice::from_ref(group), old_column, new_column);
+        let ambiguous_before = ambiguous_join_columns(rules, group);
+        if let Some(column) = ambiguous_join_columns(rules, &renamed[0])
+            .into_iter()
+            .find(|column| !ambiguous_before.contains(column))
+        {
+            return Err(LimboError::UndefinedColumn(format!(
+                "ambiguous column name: {column}"
+            )));
+        }
+        check_using_columns_of_groups(rules, &group.nested, old_column, new_column)?;
+    }
+    Ok(())
+}
+
+/// The columns of the USING clauses and NATURAL joins of `group`, a group in
+/// parentheses ([RenameFromItem::nested]), that two tables of the group have
+/// without such a join that merges them, see [check_using_columns_of_groups].
+fn ambiguous_join_columns(rules: &dyn IdentRules, group: &RenameFromItem) -> Vec<String> {
+    group
+        .nested
+        .iter()
+        .filter_map(|item| item.join_info.as_ref())
+        .flat_map(|join| join.using.iter())
+        .map(|name| name.as_str().to_string())
+        .filter(|column| is_ambiguous_in_group(rules, group, column))
+        .collect()
 }
 
 /// A name that [check_renamed_name] or [check_name_of_new_column] checks.
