@@ -54,9 +54,8 @@ use crate::{
         execute::{
             OpAttachState, OpClearBtreeState, OpColumnState, OpDeleteState, OpDeleteSubState,
             OpDestroyState, OpIdxInsertState, OpInitCdcVersionState, OpInsertState,
-            OpInsertSubState, OpJournalModeState, OpNewRowidState, OpNoConflictState,
-            OpParseSchemaState, OpProgramState, OpSeekState, OpTransactionState,
-            VacuumIntoOpContext,
+            OpInsertSubState, OpJournalModeState, OpNewRowidState, OpParseSchemaState,
+            OpProgramState, OpSeekState, OpTransactionState, VacuumIntoOpContext,
         },
         hash_table::HashTable,
         metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, StatementMetrics},
@@ -814,7 +813,6 @@ enum ActiveOpState {
     NewRowid(OpNewRowidState),
     IdxInsert(OpIdxInsertState),
     Insert(OpInsertState),
-    NoConflict(OpNoConflictState),
     Column(OpColumnState),
     Transaction(OpTransactionState),
     Attach(OpAttachState),
@@ -840,7 +838,6 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::NewRowid(_) => "NewRowid",
             ActiveOpState::IdxInsert(_) => "IdxInsert",
             ActiveOpState::Insert(_) => "Insert",
-            ActiveOpState::NoConflict(_) => "NoConflict",
             ActiveOpState::Column(_) => "Column",
             ActiveOpState::Transaction(_) => "Transaction",
             ActiveOpState::Attach(_) => "Attach",
@@ -972,12 +969,6 @@ impl ActiveOpStateSlot {
             old_record: None,
             is_noop_update: None,
         }
-    );
-    active_state_accessor!(
-        no_conflict,
-        NoConflict,
-        OpNoConflictState,
-        OpNoConflictState::Start
     );
     active_state_accessor!(column, Column, OpColumnState, OpColumnState::Start);
     active_state_accessor!(
