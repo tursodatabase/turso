@@ -323,6 +323,39 @@ impl Drop for ExplicitCheckpointGuard {
     }
 }
 
+/// A statement holds this value while it reads a database file: from its
+/// first `Transaction` instruction until it finishes, fails or is reset. The
+/// connection counts the statement as a reader until the value is dropped.
+pub(crate) struct Reading {
+    connection: Arc<Connection>,
+    /// True if the statement frees a b-tree, as DROP TABLE and DROP INDEX do.
+    frees_btree: bool,
+}
+
+impl Reading {
+    /// Ends the read. `connection` is the connection that the statement runs
+    /// on.
+    pub(crate) fn end(self, connection: &Connection) {
+        turso_assert!(
+            std::ptr::eq(Arc::as_ptr(&self.connection), connection),
+            "ending a read on a connection that does not count it"
+        );
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.connection
+            .n_active_read_statements
+            .fetch_sub(1, Ordering::SeqCst);
+        if self.frees_btree {
+            self.connection
+                .n_active_destroy_statements
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// A top-level statement holds this value while it writes a database. The
 /// connection has one writer at most, and it counts the statement as that
 /// writer until the value is dropped.
@@ -805,11 +838,11 @@ pub struct Connection {
     pub(crate) n_active_blob_statements: AtomicI32,
     /// How many unfinished statements have opened a transaction with a
     /// `Transaction` instruction, that is, read or write a database file.
-    /// SQLite's `db->nVdbeRead`.
-    pub(crate) n_active_read_statements: AtomicI32,
+    /// SQLite's `db->nVdbeRead`. Each [`Reading`] counts as one.
+    n_active_read_statements: AtomicI32,
     /// How many of `n_active_read_statements` free a b-tree
     /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
-    pub(crate) n_active_destroy_statements: AtomicI32,
+    n_active_destroy_statements: AtomicI32,
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
     /// only the statement stepping the commit may step (see `Statement::_step`).
@@ -5185,6 +5218,31 @@ impl Connection {
         if self.n_active_root_statements.load(Ordering::SeqCst) == 0 {
             self.interrupt_requested.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// A statement starts to read a database file. `frees_btree` is true for
+    /// a statement that frees a b-tree, as DROP TABLE and DROP INDEX do.
+    ///
+    /// Like SQLite's OP_Destroy, refuses to free a b-tree while another
+    /// statement of this connection reads a database: its cursors would read
+    /// the freed pages after they are reused. SQLite never returns to the
+    /// caller in the middle of a Destroy, but Turso can suspend there for I/O,
+    /// so a statement must also not start to read while a DROP is in progress.
+    pub(crate) fn begin_read(self: &Arc<Self>, frees_btree: bool) -> Result<Reading> {
+        let other_readers = self.n_active_read_statements.load(Ordering::SeqCst);
+        let other_destroyers = self.n_active_destroy_statements.load(Ordering::SeqCst);
+        if (frees_btree && other_readers > 0) || other_destroyers > 0 {
+            return Err(LimboError::TableLocked);
+        }
+        self.n_active_read_statements.fetch_add(1, Ordering::SeqCst);
+        if frees_btree {
+            self.n_active_destroy_statements
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Reading {
+            connection: self.clone(),
+            frees_btree,
+        })
     }
 
     /// A top-level statement starts to write a database. The caller makes sure

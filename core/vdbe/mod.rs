@@ -1369,12 +1369,9 @@ pub struct ProgramState {
     uses_subjournal: bool,
     /// Present while this statement is the writer of its connection.
     writing: Option<crate::connection::Writing>,
-    /// Whether this statement has passed a `Transaction` instruction and is
-    /// counted in `Connection::n_active_read_statements`.
-    is_active_read: bool,
-    /// Whether this statement is a DROP that has passed a `Transaction`
-    /// instruction and is counted in `Connection::n_active_destroy_statements`.
-    is_active_destroy: bool,
+    /// Present after this statement has passed a `Transaction` instruction,
+    /// while the connection counts it as a reader.
+    reading: Option<crate::connection::Reading>,
     /// Write activity on the main database when this statement became an
     /// active write; abort() compares against it to tell whether the
     /// statement wrote anything before failing.
@@ -1499,8 +1496,7 @@ impl ProgramState {
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             writing: None,
-            is_active_read: false,
-            is_active_destroy: false,
+            reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
             has_stmt_transaction: false,
@@ -1646,7 +1642,7 @@ impl ProgramState {
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
-            !self.is_active_read && !self.is_active_destroy,
+            self.reading.is_none(),
             "resetting a statement still counted as an active reader"
         );
         turso_assert!(
@@ -1855,20 +1851,11 @@ impl ProgramState {
         self.index_methods.get_or_insert_with(Box::default)
     }
 
-    /// Removes this statement from the connection's counts of reading and
-    /// dropping statements. The next `Transaction` instruction counts it again.
-    pub(crate) fn stop_counting_as_reader(&mut self, connection: &Connection) {
-        if self.is_active_read {
-            connection
-                .n_active_read_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            self.is_active_read = false;
-        }
-        if self.is_active_destroy {
-            connection
-                .n_active_destroy_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            self.is_active_destroy = false;
+    /// The connection no longer counts this statement as a reader. The next
+    /// `Transaction` instruction counts it again.
+    pub(crate) fn end_read(&mut self, connection: &Connection) {
+        if let Some(reading) = self.reading.take() {
+            reading.end(connection);
         }
     }
 
