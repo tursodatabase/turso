@@ -2827,8 +2827,11 @@ impl ProgramBuilder {
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
         // need statement-level rollback. Both flags default to true; specific translate paths
         // (e.g., single-row INSERT) set is_multi_write=false to opt out.
+        // SQLite implements RETURNING as an internal trigger, so a statement with RETURNING
+        // counts as multi-write here, also if it writes one row.
+        let has_returning = !self.result_columns.is_empty();
         let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
-            && self.flags.is_multi_write()
+            && (self.flags.is_multi_write() || has_returning)
             && self.may_abort();
 
         let prepared = PreparedProgram {

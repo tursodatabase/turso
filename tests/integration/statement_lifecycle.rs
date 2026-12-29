@@ -2111,11 +2111,13 @@ fn test_wal_explicit_tx_unfinished_writer_poisons_transaction() {
     );
 }
 
-/// An UPSERT that writes one row has no statement savepoint. If the application drops it before it
-/// ends, the transaction cannot commit, as for a plain INSERT.
+/// A statement that writes one row and that nothing can abort has no statement savepoint. This is
+/// also true for an UPSERT and for RETURNING. If the application drops such a statement before it
+/// ends, the transaction cannot commit. After the RETURNING row, the statement made all of its
+/// changes, so it can be dropped.
 #[test]
-fn test_wal_explicit_tx_dropped_upsert_of_one_row() {
-    let env = SameConnectionWal::new(":memory:wal-explicit-dropped-upsert-of-one-row");
+fn test_wal_explicit_tx_dropped_writer_of_one_row() {
+    let env = SameConnectionWal::new(":memory:wal-explicit-dropped-writer-of-one-row");
     env.setup_rows_table();
     env.conn
         .execute("INSERT INTO rows VALUES (10, 'ten')")
@@ -2123,13 +2125,31 @@ fn test_wal_explicit_tx_dropped_upsert_of_one_row() {
     let rows = || get_rows(&env.observer, "SELECT id, v FROM rows ORDER BY id");
     let before = rows();
 
-    env.conn.execute("BEGIN").unwrap();
-    drop(prepare_wal_statement_yielding_on_table_read(
-        &env,
-        "INSERT INTO rows VALUES (10, 'new') ON CONFLICT(id) DO UPDATE SET v = excluded.v",
-    ));
-    expect_unfinished_write_commit_error(env.conn.execute("COMMIT"));
-    assert_eq!(rows(), before);
+    let upsert = "INSERT INTO rows VALUES (10, 'new') ON CONFLICT(id) DO UPDATE SET v = excluded.v";
+    let returning = [
+        "INSERT INTO rows(v) VALUES ('new') RETURNING id",
+        "UPDATE rows SET v = 'new' WHERE id = 10 RETURNING id",
+        "DELETE FROM rows WHERE id = 10 RETURNING id",
+    ];
+    for sql in returning.into_iter().chain([upsert]) {
+        env.conn.execute("BEGIN").unwrap();
+        drop(prepare_wal_statement_yielding_on_table_read(&env, sql));
+        expect_unfinished_write_commit_error(env.conn.execute("COMMIT"));
+        assert_eq!(rows(), before, "{sql}");
+    }
+
+    for sql in returning {
+        env.conn.execute("BEGIN").unwrap();
+        let mut stmt = env.conn.prepare(sql).unwrap();
+        step_returning_id(&mut stmt);
+        drop(stmt);
+        env.conn.execute("COMMIT").unwrap();
+        assert_ne!(rows(), before, "{sql}");
+        env.conn.execute("DELETE FROM rows").unwrap();
+        env.conn
+            .execute("INSERT INTO rows VALUES (10, 'ten')")
+            .unwrap();
+    }
 }
 
 #[test]
