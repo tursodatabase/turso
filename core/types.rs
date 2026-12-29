@@ -3245,17 +3245,18 @@ where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V> + Clone,
 {
-    match compare_integers_after_first(left_packed, right_unpacked.clone(), index_info) {
+    match compare_plain_fields_after_first(left_packed, right_unpacked.clone(), index_info) {
         Some(comparison) => Ok(comparison.then(tie_breaker)),
         None => compare_payload_generic(left_packed, right_unpacked, index_info, 1, tie_breaker),
     }
 }
 
 /// Compares the fields after the first one if they are integers, as the rowid
-/// at the end of an index entry is. Returns `None` in all other cases, and
-/// [compare_payload_generic] then compares the record or returns its error.
+/// at the end of an index entry is, or ASCII TEXT with the BINARY collation.
+/// Returns `None` in all other cases, and [compare_payload_generic] then
+/// compares the record or returns its error.
 #[inline(always)]
-fn compare_integers_after_first<V, I>(
+fn compare_plain_fields_after_first<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
     index_info: &IndexInfo,
@@ -3269,24 +3270,37 @@ where
     let header = left_packed.get(first_serial_type_offset..header_size)?;
     let (first_serial_type, len) = read_short_varint(header)?;
     let first_field_size = get_serial_type_size(first_serial_type).ok()?;
+    let mut serial_types = &header[len..];
     let mut data = left_packed.get(header_size + first_field_size..)?;
 
-    let right_unpacked = right_unpacked.zip(&index_info.key_info).skip(1);
-    for (&serial_type, (rhs_value, key_info)) in header[len..].iter().zip(right_unpacked) {
-        let ValueRef::Numeric(Numeric::Integer(rhs)) = rhs_value.as_value_ref() else {
-            return None;
+    let mut right_fields = right_unpacked.zip(&index_info.key_info);
+    right_fields.next();
+    for (rhs_value, key_info) in right_fields {
+        let Some(&serial_type) = serial_types.first() else {
+            break;
         };
-        if !matches!(key_info.collation, CollationSeq::Text(_)) {
-            return None;
-        }
-        let (lhs, size) = try_read_integer(data, serial_type)?;
-        data = &data[size..];
-        if lhs != rhs {
+        let (comparison, serial_type_len, size) = match rhs_value.as_value_ref() {
+            ValueRef::Numeric(Numeric::Integer(rhs))
+                if matches!(key_info.collation, CollationSeq::Text(_)) =>
+            {
+                let (lhs, size) = try_read_integer(data, serial_type)?;
+                (lhs.cmp(&rhs), 1, size)
+            }
+            ValueRef::Text(rhs) if key_info.collation == CollationSeq::BINARY => {
+                let (serial_type, serial_type_len) = read_short_varint(serial_types)?;
+                let lhs = ascii_text(data, serial_type)?;
+                (lhs.cmp(rhs.as_str().as_bytes()), serial_type_len, lhs.len())
+            }
+            _ => return None,
+        };
+        if comparison.is_ne() {
             return Some(match key_info.sort_order {
-                SortOrder::Asc => lhs.cmp(&rhs),
-                SortOrder::Desc => rhs.cmp(&lhs),
+                SortOrder::Asc => comparison,
+                SortOrder::Desc => comparison.reverse(),
             });
         }
+        serial_types = &serial_types[serial_type_len..];
+        data = &data[size..];
     }
     Some(std::cmp::Ordering::Equal)
 }
@@ -3304,16 +3318,20 @@ pub(crate) fn compare_first_text_binary(
 ) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
+    let lhs = ascii_text(left_packed.get(header_size as usize..)?, serial_type)?;
+    Some(lhs.cmp(rhs))
+}
+
+/// The bytes of the ASCII TEXT value with the serial type `serial_type` at the
+/// start of `data`. `None` for a value of another type, for text that is not
+/// ASCII, and for a value that is longer than `data`.
+#[inline(always)]
+fn ascii_text(data: &[u8], serial_type: u64) -> Option<&[u8]> {
     if serial_type < 13 || serial_type & 1 == 0 {
         return None;
     }
-    let start = header_size as usize;
-    let len = ((serial_type - 13) / 2) as usize;
-    let lhs = left_packed.get(start..start + len)?;
-    if !is_ascii(lhs) {
-        return None;
-    }
-    Some(lhs.cmp(rhs))
+    let text = data.get(..((serial_type - 13) / 2) as usize)?;
+    is_ascii(text).then_some(text)
 }
 
 /// The value and the length of a varint of one or two bytes at the start of
@@ -5207,6 +5225,48 @@ mod tests {
                 &index_info,
                 test_name,
             );
+        }
+    }
+
+    #[test]
+    fn compare_record_agrees_on_the_fields_after_an_equal_first_field() {
+        // The serial type of the long text has two bytes.
+        let long = "b".repeat(80);
+        let values: Vec<Value> = vec![
+            Value::Null,
+            Value::from_i64(1),
+            Value::from_i64(300),
+            Value::from_f64(1.5),
+            Value::build_text(""),
+            Value::build_text("a"),
+            Value::build_text("B"),
+            Value::build_text("é"),
+            Value::build_text(long),
+            Value::from_slice(b"a").expect(crate::alloc::ALLOC_ERR_MSG),
+        ];
+        let pairs: Vec<[&Value; 2]> = values
+            .iter()
+            .flat_map(|second| values.iter().map(move |third| [second, third]))
+            .try_collect()
+            .unwrap();
+        for (sort_order, collation) in [
+            (SortOrder::Asc, CollationSeq::BINARY),
+            (SortOrder::Desc, CollationSeq::BINARY),
+            (SortOrder::Asc, CollationSeq::NOCASE),
+        ] {
+            let index_info = create_index_info(3, vec![sort_order; 3], vec![collation; 3]);
+            for first in [Value::from_i64(7), Value::build_text("key")] {
+                for left in &pairs {
+                    for right in &pairs {
+                        assert_compare_matches_full_comparison(
+                            vec![first.clone(), left[0].clone(), left[1].clone()],
+                            vec![first.as_ref(), right[0].as_ref(), right[1].as_ref()],
+                            &index_info,
+                            "fields after an equal first field",
+                        );
+                    }
+                }
+            }
         }
     }
 
