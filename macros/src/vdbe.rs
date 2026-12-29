@@ -23,6 +23,8 @@
 //!         | "labels" target ( "," target )* ";"
 //!         | target ":"
 //!         | "goto" target ";"
+//!         | "label" "(" rust_expr ")" ":"
+//!         | "goto" "label" "(" rust_expr ")" ";"
 //!         | "delete" name [ "uncounted" ] ";"
 //!         | "insert" "into" rust "values" "(" exprs ")" [ "uncounted" ] ";"
 //!         | "update" name "to" "(" exprs ")" [ "uncounted" ] ";"
@@ -74,6 +76,10 @@
 //! Jumps. `labels` declares labels, `name:` puts a label before the next
 //! statement, and `goto` jumps to it. Use them only for control flow that
 //! loops and `if` cannot give, such as a jump into the middle of a loop.
+//! `label(l)` is the label `l` that Rust code allocated, as `reg(r)` is a
+//! register of Rust code: `label(l):` puts it before the next statement,
+//! and `goto label(l);` jumps to it. Use it for a loop whose body is
+//! emitted by code that is not in the language yet.
 //!
 //! Values. `is` and `is not` compare with NULL equal to NULL. `collate`
 //! gives a comparison its collation. `call f(..)` calls the SQL function
@@ -151,6 +157,7 @@ mod kw {
     syn::custom_keyword!(call);
     syn::custom_keyword!(goto);
     syn::custom_keyword!(labels);
+    syn::custom_keyword!(label);
 }
 
 /// Expands `vdbe! { code }` to a Rust expression of type `Code`.
@@ -298,6 +305,10 @@ enum Stmt {
     Labels(Vec<Target>),
     Place(Target),
     Goto(Target),
+    /// `label(l):`, for a label `l` that Rust code allocated.
+    PlaceRust(syn::Expr),
+    /// `goto label(l);`
+    GotoRust(syn::Expr),
     For {
         row: Ident,
         source: Box<syn::Expr>,
@@ -410,6 +421,19 @@ impl Parse for Stmt {
             input.parse::<Token![break]>()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Break)
+        } else if input.peek(kw::goto) && input.peek2(kw::label) && input.peek3(token::Paren) {
+            input.parse::<kw::goto>()?;
+            input.parse::<kw::label>()?;
+            let content;
+            parenthesized!(content in input);
+            input.parse::<Token![;]>()?;
+            Ok(Self::GotoRust(content.parse()?))
+        } else if input.peek(kw::label) && input.peek2(token::Paren) && input.peek3(Token![:]) {
+            input.parse::<kw::label>()?;
+            let content;
+            parenthesized!(content in input);
+            input.parse::<Token![:]>()?;
+            Ok(Self::PlaceRust(content.parse()?))
         } else if input.peek(kw::goto) && input.peek2(Ident) {
             input.parse::<kw::goto>()?;
             let target = input.parse()?;
@@ -558,6 +582,8 @@ impl Stmt {
                 let label = target.label();
                 quote!(__code.push(#tree::Stmt::Place(#label));)
             }
+            Self::PlaceRust(label) => quote!(__code.push(#tree::Stmt::PlaceOffset(#label));),
+            Self::GotoRust(label) => quote!(__code.push(#tree::Stmt::GotoOffset(#label));),
             Self::Goto(target) => {
                 let label = target.label();
                 quote!(__code.push(#tree::Stmt::Goto(#label));)

@@ -147,6 +147,10 @@ pub(super) enum Stmt<'a> {
     Place(LabelRef),
     /// Jumps to a label.
     Goto(LabelRef),
+    /// Puts a label that Rust code allocated before the next statement.
+    PlaceOffset(BranchOffset),
+    /// Jumps to a label that Rust code allocated.
+    GotoOffset(BranchOffset),
     /// Deletes the current row of the loop whose row has the name `row`.
     /// When `counted` is false, the write does not change `changes()` and
     /// `total_changes()`.
@@ -878,6 +882,66 @@ pub(super) fn rowset(rowset_reg: usize) -> RowSetValues {
     }
 }
 
+/// The condition that takes the next rowid out of the RowSet in the
+/// register `rowset_reg` and puts it in the register `dest`. It is true
+/// when there was a rowid. Use `for id in rowset(..)` when the body of
+/// the loop is code of the language.
+pub(super) fn rowset_next<'a>(rowset_reg: usize, dest: usize) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![], move |_, _, pc_if_empty| {
+            Ok(Insn::RowSetRead {
+                rowset_reg,
+                pc_if_empty,
+                dest_reg: dest,
+            })
+        }),
+        true_when_it_jumps: false,
+    }
+}
+
+/// The condition that is true when the RowSet in the register
+/// `rowset_reg` has the rowid `rowid`.
+pub(super) fn rowset_has<'a>(rowset_reg: usize, rowid: impl Into<Expr<'a>>) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![rowid.into()], move |_, operands, pc_if_found| {
+            Ok(Insn::RowSetTest {
+                rowset_reg,
+                pc_if_found,
+                value_reg: operands[0],
+                // The RowSet is complete, so the test is not one of a batch.
+                batch: -1,
+            })
+        }),
+        true_when_it_jumps: true,
+    }
+}
+
+/// Adds the rowid `rowid` to the RowSet in the register `rowset_reg`.
+pub(super) fn rowset_add<'a>(rowset_reg: usize, rowid: impl Into<Expr<'a>>) -> Code<'a> {
+    Code::op(vec![rowid.into()], move |_, operands| {
+        Ok(Insn::RowSetAdd {
+            rowset_reg,
+            value_reg: operands[0],
+        })
+    })
+}
+
+/// The condition that moves `cursor_id` to the row of its table that has
+/// the rowid `rowid`, which can be a value that is not an integer. It is
+/// true when the table has the row.
+pub(super) fn seek_rowid<'a>(cursor_id: CursorID, rowid: impl Into<Expr<'a>>) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![rowid.into()], move |_, operands, target_pc| {
+            Ok(Insn::SeekRowid {
+                cursor_id,
+                src_reg: operands[0],
+                target_pc,
+            })
+        }),
+        true_when_it_jumps: false,
+    }
+}
+
 /// The rowids that a `for` statement reads from a RowSet. [rowset] makes
 /// one.
 #[derive(Debug)]
@@ -1180,6 +1244,8 @@ impl<'s> Lowering<'_, '_, 's> {
                 let offset = declared.offset;
                 self.program.preassign_label_to_next_insn(offset);
             }
+            Stmt::PlaceOffset(label) => self.program.preassign_label_to_next_insn(label),
+            Stmt::GotoOffset(target_pc) => self.program.emit_insn(Insn::Goto { target_pc }),
             Stmt::Goto(label) => {
                 let target_pc = self.label(label)?.offset;
                 self.program.emit_insn(Insn::Goto { target_pc });
@@ -1516,6 +1582,7 @@ impl<'s> Lowering<'_, '_, 's> {
                 [Stmt::Continue] => Some(self.innermost_loop("continue")?.next),
                 [Stmt::Break] => Some(self.innermost_loop("break")?.end),
                 [Stmt::Goto(label)] => Some(self.label(*label)?.offset),
+                [Stmt::GotoOffset(target)] => Some(*target),
                 _ => None,
             };
             if let Some(target) = target {
@@ -2188,6 +2255,50 @@ mod tests {
         for no_resolver in [statement, register, into] {
             assert!(no_resolver.is_err_and(|err| err.to_string().contains("`Code::emit_with`")));
         }
+    }
+
+    #[test]
+    fn rust_labels_are_targets_and_rowset_conditions_jump_to_them() {
+        let mut program = new_program();
+        let (start, end) = (program.allocate_label(), program.allocate_label());
+        let code = vdbe! {
+                label(start):
+                if !rowset_next(1, 2) {
+                    goto label(end);
+                }
+                if !rowset_has(3, reg(2)) {
+                    goto label(start);
+                }
+                rowset_add(4, reg(2));
+                if seek_rowid(0, reg(2)) {}
+                goto label(start);
+                label(end):
+        };
+        code.emit(&mut program).unwrap();
+        let insns = program.insns;
+        let [Insn::RowSetRead {
+            rowset_reg: 1,
+            dest_reg: 2,
+            pc_if_empty,
+        }, Insn::RowSetTest {
+            rowset_reg: 3,
+            value_reg: 2,
+            pc_if_found,
+            batch: -1,
+        }, Insn::Goto { target_pc: again }, Insn::RowSetAdd {
+            rowset_reg: 4,
+            value_reg: 2,
+        }, Insn::SeekRowid {
+            src_reg: 2,
+            target_pc: no_row,
+            ..
+        }, Insn::Goto { target_pc: back }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(again, back);
+        assert_ne!(pc_if_empty, back);
+        assert_ne!(pc_if_found, no_row);
     }
 
     #[test]

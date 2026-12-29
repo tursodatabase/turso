@@ -1,5 +1,7 @@
 use super::*;
+use crate::translate::code::{rowset_add, rowset_has, rowset_next, seek_rowid};
 use crate::translate::plan::{MultiIndexBranch, MultiIndexBranchAccess};
+use turso_macros::vdbe;
 
 #[expect(clippy::too_many_arguments)]
 fn emit_multi_index_or_residual_filters(
@@ -120,7 +122,7 @@ fn emit_seek_multi_index_branch(
         )?;
     }
 
-    rowsets.emit_add(program, branch_next);
+    rowsets.emit_add(program, branch_next)?;
 
     program.preassign_label_to_next_insn(branch_next);
     match seek_def.iter_dir {
@@ -230,7 +232,7 @@ fn emit_in_seek_multi_index_branch(
                 r.requires_table_cursor,
             )?;
         }
-        rowsets.emit_add(program, branch_next);
+        rowsets.emit_add(program, branch_next)?;
         program.preassign_label_to_next_insn(branch_next);
         program.emit_insn(Insn::Next {
             cursor_id: branch_cursor_id,
@@ -260,7 +262,7 @@ fn emit_in_seek_multi_index_branch(
                 r.requires_table_cursor,
             )?;
         }
-        rowsets.emit_add(program, next_value_label);
+        rowsets.emit_add(program, next_value_label)?;
     }
 
     program.preassign_label_to_next_insn(next_value_label);
@@ -312,15 +314,19 @@ pub(super) fn emit_multi_index_scan_loop(
         }
     }
 
-    program.preassign_label_to_next_insn(loop_start);
-    rowsets.emit_read(program, loop_end);
-
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::SeekRowid {
-        cursor_id: table_cursor_id,
-        src_reg: rowsets.rowid_reg,
-        target_pc: skip_label,
-    });
+    // The loop over the rowids of the scan. The code of the main loop
+    // emits its body after this code, and the jump back to `loop_start`.
+    let (rowset_reg, rowid_reg) = (rowsets.write, rowsets.rowid_reg);
+    let code = vdbe! {
+        label(loop_start):
+        if !rowset_next(rowset_reg, rowid_reg) {
+            goto label(loop_end);
+        }
+        // Each rowid of the RowSet came from a row of the table, so the
+        // seek finds a row.
+        if seek_rowid(table_cursor_id, reg(rowid_reg)) {}
+    };
+    code.emit(program)?;
 
     let rowid_expr = Expr::RowId {
         database: None,
@@ -330,7 +336,6 @@ pub(super) fn emit_multi_index_scan_loop(
         .resolver
         .cache_expr_reg(Cow::Owned(rowid_expr), rowsets.rowid_reg);
 
-    program.preassign_label_to_next_insn(skip_label);
     Ok(())
 }
 
@@ -396,33 +401,17 @@ impl MultiIndexRowSets {
     /// of the current branch. From the second branch of an intersection on,
     /// if the RowSet of the previous branch does not have the rowid, the
     /// instructions go to `skip_label` and do not add it.
-    fn emit_add(&self, program: &mut ProgramBuilder, skip_label: BranchOffset) {
-        if let Some(read) = self.read.filter(|_| self.started > 1) {
-            let found_label = program.allocate_label();
-            program.emit_insn(Insn::RowSetTest {
-                rowset_reg: read,
-                pc_if_found: found_label,
-                value_reg: self.rowid_reg,
-                batch: -1,
-            });
-            program.emit_insn(Insn::Goto {
-                target_pc: skip_label,
-            });
-            program.preassign_label_to_next_insn(found_label);
-        }
-        program.emit_insn(Insn::RowSetAdd {
-            rowset_reg: self.write,
-            value_reg: self.rowid_reg,
-        });
-    }
-
-    /// Emits the instruction that moves the next rowid of the scan to
-    /// `rowid_reg`, or goes to `pc_if_empty` when no rowid is left.
-    fn emit_read(&self, program: &mut ProgramBuilder, pc_if_empty: BranchOffset) {
-        program.emit_insn(Insn::RowSetRead {
-            rowset_reg: self.write,
-            pc_if_empty,
-            dest_reg: self.rowid_reg,
-        });
+    fn emit_add(&self, program: &mut ProgramBuilder, skip_label: BranchOffset) -> Result<()> {
+        let previous_branch = self.read.filter(|_| self.started > 1);
+        let (write, rowid_reg) = (self.write, self.rowid_reg);
+        let code = vdbe! {
+            if let Some(previous_branch) = previous_branch {
+                if !rowset_has(previous_branch, reg(rowid_reg)) {
+                    goto label(skip_label);
+                }
+            }
+            rowset_add(write, reg(rowid_reg));
+        };
+        code.emit(program)
     }
 }
