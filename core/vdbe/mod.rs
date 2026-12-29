@@ -967,7 +967,7 @@ impl ActiveOpStateSlot {
             sub_state: OpInsertSubState::MaybeCaptureRecord,
             route: None,
             old_record: None,
-            is_noop_update: false,
+            is_noop_update: None,
         }
     );
     active_state_accessor!(column, Column, OpColumnState, OpColumnState::Start);
@@ -5446,7 +5446,7 @@ mod tests {
             sub_state: OpInsertSubState::Seek,
             route: None,
             old_record: None,
-            is_noop_update: false,
+            is_noop_update: None,
         };
         state.seek_state = OpSeekState::MoveLast;
 

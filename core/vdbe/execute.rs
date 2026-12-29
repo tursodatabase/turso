@@ -11460,9 +11460,9 @@ pub(super) struct OpInsertState {
     /// list on every sub-state transition.
     pub(super) route: Option<ChangeLogRoute>,
     pub(super) old_record: Option<(i64, crate::alloc::Vec<Value>)>,
-    /// Set by the NoopCheck sub-state to indicate the row already has the exact
+    /// Set by the Write sub-state: whether the row already has the exact
     /// same payload, so the physical write can be skipped.
-    pub(super) is_noop_update: bool,
+    pub(super) is_noop_update: Option<bool>,
 }
 
 pub(super) struct ChangeLogRoute {
@@ -11539,15 +11539,8 @@ pub(super) enum OpInsertSubState {
     /// Capture the old record at the current cursor position for IVM.
     /// The cursor must already be positioned (by a prior seek or by NotExists/NewRowid).
     CaptureRecord,
-    /// Check whether the update is a no-op (existing record matches new record).
-    /// Must complete before Insert so that cursor.rowid()/record() are never
-    /// interleaved with a partially-completed cursor.insert().
-    NoopCheck,
-    /// Insert the row into the table.
-    Insert,
-    /// Updating last_insert_rowid may return IO, so we need a separate state for it so that we don't
-    /// start inserting the same row multiple times.
-    UpdateLastRowid,
+    /// Write the row, unless the existing record matches it, and count it. See [write_table_row].
+    Write,
     /// If the row being overwritten had dependent views, record its retraction.
     ApplyRetraction,
     /// Recording the retraction started a change-log spill; wait for it to
@@ -11689,10 +11682,6 @@ pub(super) fn op_insert(
         insn
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
-    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
-    // ephemeral B-tree, so the emitter does not have to set the flag for it.
-    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
-        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
 
     // Most writes do not wait for I/O, and then they do not need the states below. Only a seek and
     // the changes for materialized views always need them.
@@ -11700,32 +11689,13 @@ pub(super) fn op_insert(
         && !flag.has(InsertFlags::REQUIRE_SEEK)
         && !program.prepared().has_materialized_views
     {
-        let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
-        let has_rowid = cursor.has_rowid();
-        let is_counted = !is_ephemeral && !is_schema_root(cursor.root_page());
-        let is_noop_update = match check_noop_update(
-            state,
-            *flag,
-            is_ephemeral,
-            *cursor_id,
-            *key_reg,
-            *record_reg,
-        )? {
-            IOResult::Done(is_noop_update) => is_noop_update,
-            IOResult::IO(io) => {
-                state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
-                return Ok(state.suspend_on_io(io));
-            }
-        };
-        if !is_noop_update {
-            let result = insert_row(state, *cursor_id, has_rowid, *key_reg, *record_reg)?;
-            if let IOResult::IO(io) = result {
-                state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
-                return Ok(state.suspend_on_io(io));
-            }
-        }
-        if is_counted {
-            count_inserted_row(state, connection, has_rowid, *key_reg, *flag);
+        let mut is_noop_update = None;
+        let result = write_table_row(program, state, insn, connection, &mut is_noop_update)?;
+        if let IOResult::IO(io) = result {
+            let op_state = state.active_op_state.insert();
+            op_state.sub_state = OpInsertSubState::Write;
+            op_state.is_noop_update = is_noop_update;
+            return Ok(state.suspend_on_io(io));
         }
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
@@ -11755,7 +11725,7 @@ pub(super) fn op_insert(
                 } else if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 }
                 continue;
             }
@@ -11793,7 +11763,7 @@ pub(super) fn op_insert(
                 if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 }
                 continue;
             }
@@ -11803,7 +11773,7 @@ pub(super) fn op_insert(
                     let cursor = cursor.as_btree_mut();
                     if !cursor.has_rowid() {
                         state.active_op_state.insert().old_record = None;
-                        state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                        state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                         continue;
                     }
                 }
@@ -11842,69 +11812,41 @@ pub(super) fn op_insert(
                         None
                     };
                 state.active_op_state.insert().old_record = old_record;
-                state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 continue;
             }
-            // TODO: add some InsertFlags that allows us to skip this check when we know for
-            // certain that the update is not a no-op to avoid the branch.
-            OpInsertSubState::NoopCheck => {
-                let result = check_noop_update(
-                    state,
-                    *flag,
-                    is_ephemeral,
-                    *cursor_id,
-                    *key_reg,
-                    *record_reg,
-                );
-                state.active_op_state.insert().is_noop_update = return_if_io!(state, result);
-                state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
-                continue;
-            }
-            OpInsertSubState::Insert => {
-                let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
-                let has_rowid = cursor.has_rowid();
-                let root_page = cursor.root_page();
-                if !state.active_op_state.insert().is_noop_update {
-                    let result = insert_row(state, *cursor_id, has_rowid, *key_reg, *record_reg);
-                    return_if_io!(state, result);
-                }
-                // Only update last_insert_rowid for regular table inserts, not schema modifications
-                if !is_ephemeral && !is_schema_root(root_page) {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::UpdateLastRowid;
-                } else {
-                    // Schema table and ephemeral writes must not produce
-                    // view deltas. The p4 table_name on these inserts
-                    // refers to the *target* table (for the update hook), not the table
-                    // actually being written to. Tracking deltas here would feed the
-                    // sqlite_master record into the DBSP circuit as if it were data
-                    // from the named table, corrupting the materialized view.
-                    state.active_op_state.insert().old_record = None;
-                    break;
-                }
-            }
-            OpInsertSubState::UpdateLastRowid => {
-                let has_rowid = get_cursor!(state, *cursor_id).as_btree_mut().has_rowid();
-                count_inserted_row(state, connection, has_rowid, *key_reg, *flag);
+            OpInsertSubState::Write => {
+                let mut is_noop_update = state.active_op_state.insert().is_noop_update;
+                let result = write_table_row(program, state, insn, connection, &mut is_noop_update);
+                state.active_op_state.insert().is_noop_update = is_noop_update;
+                let is_counted = return_if_io!(state, result);
                 let has_change_log_subscribers = state
                     .active_op_state
                     .insert()
                     .route
                     .as_ref()
                     .is_some_and(|route| !route.dependent_views.is_empty());
-                if has_change_log_subscribers {
-                    if !has_rowid {
-                        return Err(LimboError::ParseError(
-                            "WITHOUT ROWID tables with dependent materialized views are not supported"
-                                .to_string(),
-                        ).into());
-                    }
-                    state.active_op_state.insert().sub_state = OpInsertSubState::ApplyRetraction;
-                    continue;
+                // Schema table and ephemeral writes must not produce
+                // view deltas. The p4 table_name on these inserts
+                // refers to the *target* table (for the update hook), not the table
+                // actually being written to. Tracking deltas here would feed the
+                // sqlite_master record into the DBSP circuit as if it were data
+                // from the named table, corrupting the materialized view.
+                if !is_counted || !has_change_log_subscribers {
+                    break;
                 }
-                break;
+                if !get_cursor!(state, *cursor_id).as_btree_mut().has_rowid() {
+                    return Err(LimboError::ParseError(
+                        "WITHOUT ROWID tables with dependent materialized views are not supported"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                state.active_op_state.insert().sub_state = OpInsertSubState::ApplyRetraction;
+                continue;
             }
             OpInsertSubState::ApplyRetraction => {
-                if state.active_op_state.insert().is_noop_update {
+                if state.active_op_state.insert().is_noop_update == Some(true) {
                     state.active_op_state.insert().old_record = None;
                     break;
                 }
@@ -12015,89 +11957,93 @@ pub(super) fn op_insert(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// UPDATE fast path: whether the row at the cursor already has the exact same record payload, so
-/// that the physical write is not necessary. All cursor.rowid()/record() IO yields are in this
-/// function, so they never interleave with a partially-completed cursor.insert().
+/// Writes the row of an `Insert` instruction at the position of its cursor. Then it sets
+/// last_insert_rowid() and counts the row, as the flags say. Returns false if it does not count
+/// the row, because the row is in the schema table or in an ephemeral table.
+///
+/// If the write waits for I/O, the next call must get the same `is_noop_update`. It has the result
+/// of the first step, so that this step does not run again.
 #[inline(always)]
-fn check_noop_update(
+fn write_table_row(
+    program: &Program,
     state: &mut ProgramState,
-    flag: InsertFlags,
-    is_ephemeral: bool,
-    cursor_id: usize,
-    key_reg: usize,
-    record_reg: usize,
+    insn: &Insn,
+    connection: &Connection,
+    is_noop_update: &mut Option<bool>,
 ) -> IOResultOr<bool> {
-    // An INSERT never overwrites a row in place, so it skips this check. Any
-    // other write to a table, such as UPDATE, can.
-    if flag.has(InsertFlags::SET_LAST_ROWID)
-        || flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
-        || is_ephemeral
-    {
-        return Ok(IOResult::Done(false));
-    }
+    load_insn!(
+        Insert {
+            cursor: cursor_id,
+            key_reg,
+            record_reg,
+            flag,
+            table_name: _,
+        },
+        insn
+    );
+    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
+    // ephemeral B-tree, so the emitter does not have to set the flag for it.
+    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
+        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
+    let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
+    let has_rowid = cursor.has_rowid();
+
+    // UPDATE fast path: skip the physical write if the target row already
+    // has the exact same record payload. This check is isolated in its own
+    // step so that cursor.rowid()/record() IO yields never interleave
+    // with a partially-completed cursor.insert().
+    //
     // In MVCC mode this check must be skipped: after Delete, cursor.record()
     // cannot reliably return the pre-delete payload (btree-resident rows
     // still appear physically intact, MVCC-store rows become invisible).
     // The noop check is fundamentally incompatible with the MVCC
     // Delete+Insert update pattern.
-    let cursor = get_cursor!(state, cursor_id).as_btree_mut();
-    if cursor.is_mvcc() || !cursor.has_rowid() {
-        return Ok(IOResult::Done(false));
+    //
+    // TODO: add some InsertFlags that allows us to skip this check when we know for
+    // certain that the update is not a no-op to avoid the branch.
+    if is_noop_update.is_none() {
+        // An INSERT never overwrites a row in place, so it skips this check. Any
+        // other write to a table, such as UPDATE, can.
+        let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
+            && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
+            && !is_ephemeral
+            && has_rowid
+            && !cursor.is_mvcc();
+        *is_noop_update = Some(
+            may_be_noop_update
+                && crate::return_if_io!(cursor.rowid())
+                    == Some(insert_key(&state.registers, *key_reg))
+                && {
+                    let record = insert_record(&state.registers, *record_reg)?;
+                    crate::return_if_io!(cursor.record_payload())
+                        .is_some_and(|payload| payload == record.get_payload())
+                },
+        );
     }
-    let existing_key = crate::return_if_io!(cursor.rowid());
-    if existing_key != Some(insert_key(&state.registers, key_reg)) {
-        return Ok(IOResult::Done(false));
-    }
-    let record = insert_record(&state.registers, record_reg)?;
-    let existing_payload = crate::return_if_io!(cursor.record_payload());
-    Ok(IOResult::Done(
-        existing_payload.is_some_and(|p| p == record.get_payload()),
-    ))
-}
 
-/// Writes the row of an `Insert` instruction at the position of its cursor.
-#[inline(always)]
-fn insert_row(
-    state: &mut ProgramState,
-    cursor_id: usize,
-    has_rowid: bool,
-    key_reg: usize,
-    record_reg: usize,
-) -> IOResultOr<()> {
-    let record = insert_record(&state.registers, record_reg)?;
-    let key = if has_rowid {
-        BTreeKey::new_table_rowid(insert_key(&state.registers, key_reg), Some(&record))
-    } else {
-        BTreeKey::new_index_key(record.as_record_ref())
-    };
-    let cursor = get_cursor!(state, cursor_id).as_btree_mut();
-    let result = cursor.insert(&key)?;
-    if let IOResult::Done(()) = result {
+    if *is_noop_update != Some(true) {
+        let record = insert_record(&state.registers, *record_reg)?;
+        let key = if has_rowid {
+            BTreeKey::new_table_rowid(insert_key(&state.registers, *key_reg), Some(&record))
+        } else {
+            BTreeKey::new_index_key(record.as_record_ref())
+        };
+        crate::return_if_io!(cursor.insert(&key));
         state.record_rows_written(1);
     }
-    Ok(result)
-}
 
-/// Whether `root_page`, the root page of a cursor, is that of the schema table.
-fn is_schema_root(root_page: i64) -> bool {
+    // Only update last_insert_rowid for regular table inserts, not schema modifications.
     // An MVCC cursor reports its table id as the root page, so the
     // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
     // instead of page 1.
-    root_page == 1 || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID)
-}
-
-/// Sets last_insert_rowid() and counts the row that an `Insert` instruction wrote, as its flags
-/// say.
-#[inline(always)]
-fn count_inserted_row(
-    state: &ProgramState,
-    connection: &Connection,
-    has_rowid: bool,
-    key_reg: usize,
-    flag: InsertFlags,
-) {
+    let root_page = get_cursor!(state, *cursor_id).as_btree_mut().root_page();
+    let is_schema_root = root_page == 1
+        || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
+    if is_ephemeral || is_schema_root {
+        return Ok(IOResult::Done(false));
+    }
     if has_rowid && flag.has(InsertFlags::SET_LAST_ROWID) {
-        connection.update_last_rowid(insert_key(&state.registers, key_reg));
+        connection.update_last_rowid(insert_key(&state.registers, *key_reg));
     }
     if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
         if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
@@ -12106,6 +12052,7 @@ fn count_inserted_row(
             state.record_statement_change();
         }
     }
+    Ok(IOResult::Done(true))
 }
 
 /// The record in the record register of an `Insert` instruction.
