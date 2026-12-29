@@ -1407,40 +1407,46 @@ impl Value {
         // An escape character that is not in the pattern has no effect.
         let has_escape = escape.is_some_and(|e| pattern.contains(e));
 
-        // ASCII pattern and text without an escape character, the usual
-        // case: match the bytes directly. This comes before the wildcard
-        // scans below, which cost more per row than the match itself.
-        if !has_escape
-            && crate::types::is_ascii(pattern.as_bytes())
-            && crate::types::is_ascii(text.as_bytes())
-        {
-            if text.len() >= SHORT_TEXT_BYTES {
-                if let Some(matched) =
-                    contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
-                {
-                    return Ok(matched);
+        // ASCII pattern and text, the usual case: match the bytes directly.
+        // This comes before the wildcard scans of [Self::exec_like_other],
+        // which cost more per row than the match itself.
+        if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes()) {
+            match escape.filter(|_| has_escape) {
+                None => {
+                    if text.len() >= SHORT_TEXT_BYTES {
+                        if let Some(matched) =
+                            contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
+                        {
+                            return Ok(matched);
+                        }
+                    }
+                    return Ok(like_ascii(pattern.as_bytes(), text.as_bytes()));
+                }
+                // An escape character that is a wildcard is not a wildcard
+                // any more, and the general matcher handles that case.
+                Some('%' | '_') => {}
+                Some(escape) => {
+                    return Ok(like_ascii_escaped(
+                        pattern.as_bytes(),
+                        text.as_bytes(),
+                        u8::try_from(escape).expect("an ASCII pattern has the escape character"),
+                    ));
                 }
             }
-            return Ok(like_ascii(pattern.as_bytes(), text.as_bytes()));
         }
+        Self::exec_like_other(pattern, text, escape, has_escape)
+    }
 
-        // The same with an escape character in the pattern. An escape
-        // character that is a wildcard is not a wildcard any more, and the
-        // general matcher handles that case.
-        if let Some(escape) = escape
-            .filter(|&e| has_escape && e.is_ascii() && e != '%' && e != '_')
-            .and_then(|e| u8::try_from(e).ok())
-        {
-            if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes())
-            {
-                return Ok(like_ascii_escaped(
-                    pattern.as_bytes(),
-                    text.as_bytes(),
-                    escape,
-                ));
-            }
-        }
-
+    /// LIKE with a pattern or text that is not ASCII, or with a wildcard as
+    /// the escape character. It is not inlined, so that its many values do not
+    /// take the registers of the usual case in [Self::exec_like].
+    #[inline(never)]
+    fn exec_like_other(
+        pattern: &str,
+        text: &str,
+        escape: Option<char>,
+        has_escape: bool,
+    ) -> Result<bool, LimboError> {
         // SQLite reads U+FFFE and U+FFFF as U+FFFD. The byte comparisons of
         // the fast paths below keep them, so a fast path is taken only when
         // neither operand has them. The scan for them runs only when a fast
@@ -1533,8 +1539,6 @@ impl Value {
     }
 
     pub fn exec_glob(pattern: &str, text: &str) -> Result<bool, LimboError> {
-        const GLOB_CHARS: [char; 3] = ['*', '?', '['];
-
         check_like_pattern_length(pattern.as_bytes())?;
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
@@ -1555,6 +1559,14 @@ impl Value {
                 glob_ascii(pattern.as_bytes(), text.as_bytes())
             });
         }
+        Self::exec_glob_other(pattern, text)
+    }
+
+    /// GLOB with a pattern or text that is not ASCII. It is not inlined for the
+    /// same reason as [Self::exec_like_other].
+    #[inline(never)]
+    fn exec_glob_other(pattern: &str, text: &str) -> Result<bool, LimboError> {
+        const GLOB_CHARS: [char; 3] = ['*', '?', '['];
 
         // The fast paths below compare bytes, so they are taken only when
         // neither operand has U+FFFE or U+FFFF (see exec_like).
