@@ -613,3 +613,97 @@ expect {
     1
     3
 }
+
+# float4 has no number left between 'a' and the label after it when x24 is
+# added, so all labels get new sort orders. The index keeps its order.
+setup crowded {
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TABLE u (m mood PRIMARY KEY);
+    INSERT INTO u VALUES ('b'), ('a');
+    ALTER TYPE mood ADD VALUE 'x1' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x2' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x3' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x4' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x5' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x6' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x7' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x8' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x9' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x10' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x11' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x12' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x13' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x14' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x15' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x16' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x17' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x18' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x19' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x20' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x21' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x22' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x23' AFTER 'a';
+    INSERT INTO u VALUES ('x1'), ('x23'), ('x12');
+}
+
+@setup crowded
+test enum-index-takes-a-label-that-gives-all-labels-new-sort-orders {
+    ALTER TYPE mood ADD VALUE 'x24' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x25' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x26' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x27' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x28' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x29' AFTER 'a';
+    ALTER TYPE mood ADD VALUE 'x30' AFTER 'a';
+    INSERT INTO u VALUES ('x30'), ('x24');
+    SELECT m FROM u ORDER BY m;
+    SELECT m FROM u WHERE m > 'x24' AND m <= 'x1' ORDER BY m DESC;
+    SELECT enumlabel, enumsortorder FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder LIMIT 9;
+}
+expect {
+    a
+    x30
+    x24
+    x23
+    x12
+    x1
+    b
+    x1
+    x12
+    x23
+    a|1
+    x30|1.0078125
+    x29|1.015625
+    x28|1.03125
+    x27|1.0625
+    x26|1.125
+    x25|1.25
+    x24|1.5
+    x23|2
+}
+
+@setup crowded
+test new-sort-orders-of-a-rolled-back-transaction-are-gone {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'x24' AFTER 'a';
+    INSERT INTO u VALUES ('x5');
+    ROLLBACK;
+    SELECT enumlabel, enumsortorder FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder DESC LIMIT 3;
+    ALTER TYPE mood ADD VALUE 'y' BEFORE 'x1';
+    ALTER TYPE mood ADD VALUE 'z' BEFORE 'b';
+    INSERT INTO u VALUES ('z'), ('y'), ('x2');
+    SELECT m FROM u ORDER BY m;
+}
+expect {
+    b|2
+    x1|1.5
+    x2|1.25
+    a
+    x23
+    x12
+    x2
+    y
+    x1
+    z
+    b
+}

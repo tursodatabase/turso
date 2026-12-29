@@ -21,7 +21,8 @@ use crate::typing::Oid;
 /// `compare_values_of_enum` reads pg_enum again when its type cache does not have a label.
 #[derive(Debug, Default)]
 pub(crate) struct EnumLabelOrder {
-    /// The place of each label among the labels of its enum.
+    /// The place of each label among the labels of its enum. It is not `enumsortorder`: ALTER
+    /// TYPE can give all labels a new `enumsortorder`, and a rollback takes them back.
     /// It keeps the labels of dropped types, because an index can still hold a deleted key.
     places: RwLock<HashMap<Oid, usize>>,
 }

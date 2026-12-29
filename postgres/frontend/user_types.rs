@@ -1862,13 +1862,21 @@ fn emit_add_enum_value(
         }
         return Err(label_exists(label));
     }
-    let sort_order = new_label_sort_order(labels, neighbor)?;
+    let mut labels = labels.to_vec();
+    let enums = open_writer::<PgEnum>(program, ctx.schema)?;
+    let sort_order = match new_label_sort_order(&labels, neighbor)? {
+        Some(sort_order) => sort_order,
+        None => {
+            emit_renumber_enum(program, &enums, &mut labels);
+            new_label_sort_order(&labels, neighbor)?
+                .expect("a number is between two neighboring whole numbers")
+        }
+    };
     // The new oid is the largest, so it sorts right unless an even label sorts after
     // it. Then it gets an odd oid, and enum_cmp reads the order of the labels.
     let misorders = labels
         .iter()
         .any(|existing| existing.oid & 1 == 0 && existing.sort_order >= sort_order);
-    let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     let oid_reg = emit_allocate_oid_of_parity(program, ctx, misorders)?;
     let row = enums.alloc_row(program);
     copy(program, oid_reg, row.rowid);
@@ -1886,12 +1894,34 @@ fn emit_add_enum_value(
         program,
         EnumLabelAdded {
             type_oid: stored.oid,
+            older_labels: labels,
             sort_order,
             label: label.to_string(),
         },
         vec![oid_reg],
     );
     Ok(())
+}
+
+/// `RenumberEnumType` of `pg_enum.c`: gives all labels of an enum new sort orders, in `labels` and
+/// in pg_enum. [EnumLabelAdded] puts them into the schema state.
+fn emit_renumber_enum(
+    program: &mut ProgramBuilder,
+    enums: &CatalogWriter,
+    labels: &mut [EnumLabel],
+) {
+    renumber_labels(labels);
+    // From the last label to the first, as PostgreSQL does. No label gets a smaller number
+    // than it had, so the number that a label gets is never one that another label still has.
+    for label in labels.iter().rev() {
+        let row = emit_seek(program, enums, label.oid);
+        enums.update(program, &row, &[ENUMSORTORDER_COLUMN], |program| {
+            program.emit_insn(Insn::Real {
+                value: f64::from(label.sort_order),
+                dest: row.column(ENUMSORTORDER_COLUMN),
+            })
+        });
+    }
 }
 
 /// Takes oids until one is odd when `odd`, else even.
@@ -2025,13 +2055,16 @@ fn not_an_existing_label(label: &str) -> LimboError {
     )
 }
 
-/// A new label's `enumsortorder`: after the last label, or next to `neighbor`.
+/// A new label's `enumsortorder`: after the last label, or next to `neighbor`. None when float4
+/// has no number between the two labels at that place.
 fn new_label_sort_order(
     labels: &[EnumLabel],
     neighbor: Option<(&str, bool)>,
-) -> turso_core::Result<f32> {
+) -> turso_core::Result<Option<f32>> {
     let Some((neighbor, after)) = neighbor else {
-        return Ok(labels.last().map_or(1.0, |last| last.sort_order + 1.0));
+        return Ok(Some(
+            labels.last().map_or(1.0, |last| last.sort_order + 1.0),
+        ));
     };
     let position = labels
         .iter()
@@ -2044,19 +2077,17 @@ fn new_label_sort_order(
         position.checked_sub(1).map(|other| &labels[other])
     };
     let Some(other) = other else {
-        return Ok(if after { next_to + 1.0 } else { next_to - 1.0 });
+        return Ok(Some(if after { next_to + 1.0 } else { next_to - 1.0 }));
     };
     let midpoint = (next_to + other.sort_order) / 2.0;
-    if midpoint == next_to || midpoint == other.sort_order {
-        // FIXME(pg-user-types): PostgreSQL renumbers all labels (RenumberEnumType) and
-        // tries again.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported",
-            None,
-        ));
+    Ok((midpoint != next_to && midpoint != other.sort_order).then_some(midpoint))
+}
+
+/// Gives `labels` the sort orders 1, 2, 3 and so on, in the same order.
+fn renumber_labels(labels: &mut [EnumLabel]) {
+    for (position, label) in labels.iter_mut().enumerate() {
+        label.sort_order = sort_order(position);
     }
-    Ok(midpoint)
 }
 
 /// Fails when a stored expression has a string constant that contains `label`.
@@ -2499,6 +2530,10 @@ impl CatalogApply for DomainCreated {
 #[derive(Debug)]
 struct EnumLabelAdded {
     type_oid: Oid,
+    /// The other labels of the enum, with the sort orders that the statement can have changed.
+    /// They change in memory together with the new label: a rollback of a statement that stops
+    /// between two changes does not always restore the schema in memory.
+    older_labels: Vec<EnumLabel>,
     sort_order: f32,
     label: String,
 }
@@ -2508,6 +2543,9 @@ impl CatalogApply for EnumLabelAdded {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
             let types = Arc::make_mut(&mut state.types);
+            types
+                .labels
+                .insert(self.type_oid, self.older_labels.clone());
             types.add_labels(
                 self.type_oid,
                 [EnumLabel {
