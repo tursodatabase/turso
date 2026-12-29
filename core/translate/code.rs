@@ -155,6 +155,7 @@ struct ScanTail {
     cursor_id: CursorID,
     reverse: bool,
     only_first: bool,
+    full: bool,
     start: BranchOffset,
     labels: LoopLabels,
 }
@@ -1097,6 +1098,9 @@ impl Rows for CursorID {
             mvcc: None,
             reverse: false,
             only_first: false,
+            full: false,
+            positioned: false,
+            labels: None,
         }
     }
 }
@@ -1125,6 +1129,12 @@ pub(crate) struct Scan {
     reverse: bool,
     /// The loop stops after its first row.
     only_first: bool,
+    /// See [Scan::full].
+    full: bool,
+    /// See [Scan::positioned].
+    positioned: bool,
+    /// See [Scan::labeled].
+    labels: Option<[BranchOffset; 3]>,
 }
 
 /// The row of a table that a `for` statement finds by its rowid.
@@ -1153,6 +1163,52 @@ impl Scan {
             only_first: true,
             ..self
         }
+    }
+
+    /// Says that the loop reads all rows of the table or the index, with
+    /// no key that limits them. The step to the next row counts as a
+    /// step of a full scan in the statistics of the statement.
+    pub(super) fn full(self) -> Self {
+        Self { full: true, ..self }
+    }
+
+    /// Starts the loop at the row that the cursor is on, for a cursor
+    /// that Rust code moved to its first row with a seek. The loop does
+    /// not move the cursor to the first or the last row, and the Rust
+    /// code jumps to the end of the loop when there is no row.
+    pub(super) fn positioned(self) -> Self {
+        Self {
+            positioned: true,
+            ..self
+        }
+    }
+
+    /// Makes the loop use labels that Rust code allocated, for Rust code
+    /// that jumps to them: `start` is the first instruction of the code
+    /// for each row, `next` is the step to the next row, and `end` is the
+    /// first instruction after the loop.
+    pub(super) fn labeled(
+        self,
+        start: BranchOffset,
+        next: BranchOffset,
+        end: BranchOffset,
+    ) -> Self {
+        Self {
+            labels: Some([start, next, end]),
+            ..self
+        }
+    }
+}
+
+/// Makes the table cursor find the row of the current entry of the index
+/// cursor when code reads the table cursor. It does nothing for an index
+/// that has no rowid, because its entry cannot find a row.
+pub(super) fn deferred_seek<'a>(index_cursor_id: CursorID, table_cursor_id: CursorID) -> Code<'a> {
+    Code {
+        stmts: vec![Stmt::Emit(EmitCode::new(move |program| {
+            program.emit_deferred_seek(index_cursor_id, table_cursor_id);
+            Ok(())
+        }))],
     }
 }
 
@@ -1653,29 +1709,36 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
             mvcc,
             reverse,
             only_first,
+            full,
+            positioned,
+            labels,
         } = source;
-        let start = self.program.allocate_label();
-        let end = self.program.allocate_label();
+        let [start, next, end] = match labels {
+            Some(labels) => labels,
+            None => [
+                self.program.allocate_label(),
+                self.program.allocate_label(),
+                self.program.allocate_label(),
+            ],
+        };
         let labels = LoopLabels {
             // A loop of one row has no step to a next row.
-            next: if only_first {
-                end
-            } else {
-                self.program.allocate_label()
-            },
+            next: if only_first { end } else { next },
             end,
         };
-        self.program.emit_insn(if reverse {
-            Insn::Last {
-                cursor_id,
-                pc_if_empty: labels.end,
-            }
-        } else {
-            Insn::Rewind {
-                cursor_id,
-                pc_if_empty: labels.end,
-            }
-        });
+        if !positioned {
+            self.program.emit_insn(if reverse {
+                Insn::Last {
+                    cursor_id,
+                    pc_if_empty: labels.end,
+                }
+            } else {
+                Insn::Rewind {
+                    cursor_id,
+                    pc_if_empty: labels.end,
+                }
+            });
+        }
         self.program.preassign_label_to_next_insn(start);
 
         self.bindings.push((row, Binding::Row { cursor_id, mvcc }));
@@ -1684,6 +1747,7 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
             cursor_id,
             reverse,
             only_first,
+            full,
             start,
             labels,
         };
@@ -1700,6 +1764,7 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
             cursor_id,
             reverse,
             only_first,
+            full,
             start,
             labels,
         } = tail;
@@ -1711,11 +1776,16 @@ impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
                 Insn::Prev {
                     cursor_id,
                     pc_if_prev: start,
-                    fullscan: false,
+                    fullscan: full,
                     is_index: false,
                 }
             } else {
-                next_row(cursor_id, start)
+                Insn::Next {
+                    cursor_id,
+                    pc_if_next: start,
+                    fullscan: full,
+                    is_index: false,
+                }
             });
         }
         self.program.preassign_label_to_next_insn(labels.end);
@@ -2605,6 +2675,55 @@ mod tests {
             (end, next, start),
             "the loop uses the labels of the Rust code"
         );
+    }
+
+    #[test]
+    fn full_scan_and_positioned_scan_use_the_labels_of_rust_code() {
+        let mut program = new_program();
+        let cursor = program.alloc_cursor_id(CursorType::Sorter);
+        let index = program.alloc_cursor_id(CursorType::Sorter);
+        let [start, next, end] = [(); 3].map(|()| program.allocate_label());
+        let code = vdbe! {
+            for _row in cursor.scan().rev_if(true).full().labeled(start, next, end) {
+                yield;
+            }
+        };
+        let open = code.open(&mut program).unwrap();
+        program.emit_insn(Insn::Goto { target_pc: next });
+        open.close(&mut program).unwrap();
+
+        let [seek_start, seek_next, seek_end] = [(); 3].map(|()| program.allocate_label());
+        // Rust code moves the cursor to its first row with a seek.
+        program.emit_insn(Insn::Rewind {
+            cursor_id: index,
+            pc_if_empty: seek_end,
+        });
+        let code = vdbe! {
+            for _row in index.scan().positioned().labeled(seek_start, seek_next, seek_end) {
+                yield;
+            }
+        };
+        let open = code.open(&mut program).unwrap();
+        open.close(&mut program).unwrap();
+
+        let insns = program.insns;
+        let [Insn::Last { pc_if_empty, .. }, Insn::Goto { target_pc: step }, Insn::Prev {
+            pc_if_prev,
+            fullscan: true,
+            ..
+        }, Insn::Rewind { .. }, Insn::Next {
+            cursor_id,
+            pc_if_next,
+            fullscan: false,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!((*pc_if_empty, *step, *pc_if_prev), (end, next, start));
+        // The loop over the cursor that is on a row has no instruction
+        // before its step.
+        assert_eq!((*cursor_id, *pc_if_next), (index, seek_start));
     }
 
     #[test]

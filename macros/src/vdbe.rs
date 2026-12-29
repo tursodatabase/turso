@@ -68,7 +68,10 @@
 //! a cursor, from the first row. Methods change the rows:
 //! `cursor.scan().rev_if(true)` starts at the last row, and
 //! `cursor.scan().first()` gives only the first row, so the body runs one
-//! time or not at all. `cursor.row_at(rowid)` gives the row of a table
+//! time or not at all. `cursor.scan().full()` says that no key limits the
+//! rows, and `cursor.scan().positioned()` starts at the row that the
+//! cursor is on, after Rust code moved it there with a seek.
+//! `cursor.row_at(rowid)` gives the row of a table
 //! that has this rowid, or no row. `rowset(r)` gives the rowids of the
 //! RowSet in the register `r`, and the loop variable is a value, not a
 //! row. `for i in 0..n` is a Rust loop: the code gets the
@@ -89,8 +92,9 @@
 //! piece says what is before and what is after the code of the caller,
 //! and the names and the loops of the piece are the same on both sides. A
 //! piece has `yield` at one place. When the code of the caller jumps to
-//! the start, the step or the end of a loop over a RowSet, give its labels
-//! to the loop: `rowset(r).labeled(start, next, end)`.
+//! the start, the step or the end of a loop, give its labels to the loop:
+//! `rowset(r).labeled(start, next, end)` or
+//! `cursor.scan().labeled(start, next, end)`.
 //!
 //! Values. `is` and `is not` compare with NULL equal to NULL. `collate`
 //! gives a comparison its collation. `call f(..)` calls the SQL function

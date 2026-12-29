@@ -283,12 +283,18 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         Ok(())
     }
 
-    /// Emit the end bound check and anchor the loop-start label.
-    fn emit_termination(&mut self, loop_start: BranchOffset) -> Result<()> {
+    /// Emit the end bound check. `start_loop` emits the start of the loop
+    /// over the rows, which puts the label `loop_start` at its place: after
+    /// the code that runs one time, and before the check of each row.
+    fn emit_termination<T>(
+        &mut self,
+        loop_start: BranchOffset,
+        start_loop: impl FnOnce(&mut ProgramBuilder) -> Result<T>,
+    ) -> Result<T> {
         if self.seek_def.prefix.is_empty()
             && matches!(self.seek_def.end.last_component, SeekKeyComponent::None)
         {
-            self.program.preassign_label_to_next_insn(loop_start);
+            let started = start_loop(self.program)?;
             match self.seek_def.iter_dir {
                 IterationDirection::Forwards => {
                     if self.seek_index.is_some_and(|index| {
@@ -317,7 +323,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     }
                 }
             }
-            return Ok(());
+            return Ok(started);
         }
 
         let num_regs = self.seek_def.size(&self.seek_def.end);
@@ -357,7 +363,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         if let Some(skip) = self.in_values_skip.take() {
             end_target = self.emit_in_values_skip(&skip, loop_start);
         }
-        self.program.preassign_label_to_next_insn(loop_start);
+        let started = start_loop(self.program)?;
         let mut rowid_reg = None;
         let mut affinity = None;
         if !self.is_index {
@@ -447,7 +453,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 collation: CollationSeq::for_internal_values(),
             }),
         }
-        Ok(())
+        Ok(started)
     }
 
     /// Emit the code that skips the IN values that cannot match, out of the
@@ -532,8 +538,16 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         skip_label
     }
 
-    pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {
+    /// Emits the seek to the first row and the check that ends the loop.
+    /// `start_loop` emits the start of the loop over the rows, with the
+    /// label `loop_start`, and this function returns its result.
+    pub(super) fn emit<T>(
+        mut self,
+        loop_start: BranchOffset,
+        use_bloom_filter: bool,
+        start_loop: impl FnOnce(&mut ProgramBuilder) -> Result<T>,
+    ) -> Result<T> {
         self.emit_start_bound(use_bloom_filter)?;
-        self.emit_termination(loop_start)
+        self.emit_termination(loop_start, start_loop)
     }
 }

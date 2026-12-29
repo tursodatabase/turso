@@ -4,10 +4,12 @@ use crate::translate::main_loop::{
     hash::HashProbeSetupEmitter,
 };
 use crate::translate::{
+    code::{deferred_seek, Code, OpenCode, Rows},
     main_loop::close::AutoIndexBuild,
     plan::{self, SubqueryEvalPhase},
     subquery::{materialized_from_clause_subquery_storage, MaterializedFromClauseSubqueryStorage},
 };
+use turso_macros::vdbe;
 
 /// Load the materialized subquery columns that the parent query uses.
 ///
@@ -427,18 +429,27 @@ pub(super) fn emit_table_read_start(
                                 .expect("Either ephemeral or index or table cursor must be opened")
                         })
                     });
-                    if *iter_dir == IterationDirection::Backwards {
-                        program.emit_insn(Insn::Last {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_empty: loop_end,
-                        });
-                    } else {
-                        program.emit_insn(Insn::Rewind {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_empty: loop_end,
-                        });
-                    }
-                    program.preassign_label_to_next_insn(loop_start);
+                    let backwards = *iter_dir == IterationDirection::Backwards;
+                    // An unconstrained scan is a full scan no matter
+                    // what it steps: the table, a covering index, or
+                    // the prebuilt ephemeral copy an UPDATE scans.
+                    // SQLite tags any WHERE loop without a constraint;
+                    // constrained loops go through Operation::Search.
+                    let rows = iteration_cursor_id
+                        .scan()
+                        .rev_if(backwards)
+                        .full()
+                        .labeled(loop_start, next, loop_end);
+                    let index_and_table = index_cursor_id.zip(table_cursor_id);
+                    let code = vdbe! {
+                        for _row in rows {
+                            if let Some((index_cursor_id, table_cursor_id)) = index_and_table {
+                                deferred_seek(index_cursor_id, table_cursor_id);
+                            }
+                            yield;
+                        }
+                    };
+                    return open_table_read(program, t_ctx, joined_table_index, code);
                 }
                 (
                     Scan::VirtualTable {
@@ -492,18 +503,17 @@ pub(super) fn emit_table_read_start(
                         }
                         Some(QueryDestination::EphemeralTable { cursor_id, .. }) => {
                             // Materialized CTE - scan the ephemeral table with Rewind/Next
-                            if *iter_dir == IterationDirection::Backwards {
-                                program.emit_insn(Insn::Last {
-                                    cursor_id: *cursor_id,
-                                    pc_if_empty: loop_end,
-                                });
-                            } else {
-                                program.emit_insn(Insn::Rewind {
-                                    cursor_id: *cursor_id,
-                                    pc_if_empty: loop_end,
-                                });
-                            }
-                            program.preassign_label_to_next_insn(loop_start);
+                            let backwards = *iter_dir == IterationDirection::Backwards;
+                            let rows = cursor_id
+                                .scan()
+                                .rev_if(backwards)
+                                .labeled(loop_start, next, loop_end);
+                            let code = vdbe! {
+                                for _row in rows {
+                                    yield;
+                                }
+                            };
+                            open_table_read(program, t_ctx, joined_table_index, code)?;
                             emit_materialized_subquery_result_columns(
                                 program,
                                 from_clause_subquery,
@@ -686,6 +696,15 @@ pub(super) fn emit_table_read_start(
                         }
                         _ => None,
                     };
+                    // With IN values, the end of the loop over the rows of
+                    // one value is not the end of the read: the step to
+                    // the next value is after it.
+                    let rows_end = if in_values.is_some() {
+                        program.allocate_label()
+                    } else {
+                        loop_end
+                    };
+                    let backwards = seek_def.iter_dir == IterationDirection::Backwards;
                     t_ctx.meta_in_seeks[joined_table_index] = in_values;
 
                     let max_registers = seek_def
@@ -708,7 +727,22 @@ pub(super) fn emit_table_read_start(
                     if let Some(skip) = in_values_skip {
                         seek_emitter = seek_emitter.with_in_values_skip(skip);
                     }
-                    seek_emitter.emit(loop_start, bloom_filter)?;
+                    // The seek moved the cursor to the first row of the
+                    // key, so the loop starts on that row.
+                    let rows = seek_cursor_id
+                        .scan()
+                        .rev_if(backwards)
+                        .positioned()
+                        .labeled(loop_start, next, rows_end);
+                    let open = seek_emitter.emit(loop_start, bloom_filter, |program| {
+                        let code = vdbe! {
+                            for _row in rows {
+                                yield;
+                            }
+                        };
+                        code.open(program)
+                    })?;
+                    keep_open_table_read(t_ctx, joined_table_index, open);
 
                     if let Some(materialized_subquery_storage) = materialized_subquery_storage {
                         let index_cursor_id = index_cursor_id
@@ -779,12 +813,22 @@ pub(super) fn emit_table_read_start(
                 count_reg: query.arguments.len() + 1,
                 pc_if_empty: loop_end,
             });
-            program.preassign_label_to_next_insn(loop_start);
-            if let Some(table_cursor_id) = table_cursor_id {
-                if let Some(index_cursor_id) = index_cursor_id {
-                    program.emit_deferred_seek(index_cursor_id, table_cursor_id);
+            // The query moved the cursor to its first row.
+            let rows = index_cursor_id
+                .expect("IndexMethod requires a index cursor")
+                .scan()
+                .positioned()
+                .labeled(loop_start, next, loop_end);
+            let index_and_table = index_cursor_id.zip(table_cursor_id);
+            let code = vdbe! {
+                for _row in rows {
+                    if let Some((index_cursor_id, table_cursor_id)) = index_and_table {
+                        deferred_seek(index_cursor_id, table_cursor_id);
+                    }
+                    yield;
                 }
-            }
+            };
+            open_table_read(program, t_ctx, joined_table_index, code)?;
         }
         Operation::MultiIndexScan(multi_idx_op) => {
             let open = emit_multi_index_scan_loop(
@@ -795,20 +839,40 @@ pub(super) fn emit_table_read_start(
                 multi_idx_op,
                 labels,
             )?;
-            turso_assert!(
-                t_ctx
-                    .open_table_reads
-                    .iter()
-                    .all(|(table_index, _)| *table_index != joined_table_index),
-                "a table has one open read at a time"
-            );
-            t_ctx.open_table_reads.push((joined_table_index, open));
+            keep_open_table_read(t_ctx, joined_table_index, open);
         }
         Operation::HashJoin(_) => {
             unreachable!("a hash join starts its reads in HashProbeSetupEmitter")
         }
     }
     Ok(())
+}
+
+/// Emits `code`, the loop over the rows of the table at `table_index`, up to
+/// its `yield`. [emit_table_read_advance] emits the rest of the loop after
+/// the code for each row.
+fn open_table_read(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    table_index: usize,
+    code: Code<'static>,
+) -> Result<()> {
+    let open = code.open(program)?;
+    keep_open_table_read(t_ctx, table_index, open);
+    Ok(())
+}
+
+/// Keeps the open loop over the rows of the table at `table_index` for
+/// [emit_table_read_advance].
+fn keep_open_table_read(t_ctx: &mut TranslateCtx, table_index: usize, open: OpenCode<'static>) {
+    turso_assert!(
+        t_ctx
+            .open_table_reads
+            .iter()
+            .all(|(open_table_index, _)| *open_table_index != table_index),
+        "a table has one open read at a time"
+    );
+    t_ctx.open_table_reads.push((table_index, open));
 }
 
 /// Records that the loop of the FROM subquery `table` is on a row, when an expression reads the

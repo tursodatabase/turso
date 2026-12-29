@@ -580,51 +580,32 @@ fn emit_table_read_advance(
         loop_end,
         next,
     } = labels;
-    if matches!(operation, Operation::MultiIndexScan(_)) {
-        // The loop over the rowids is one piece of code. Its start is
-        // emitted, and its end has the labels `next` and `loop_end`.
-        let position = t_ctx
-            .open_table_reads
-            .iter()
-            .position(|(open_table_index, _)| *open_table_index == table_index)
-            .expect("the start of a multi-index scan opens its loop");
-        let (_, open) = t_ctx.open_table_reads.swap_remove(position);
-        return open.close(program);
+    // A loop over the rows that is one piece of code. Its start is emitted,
+    // and its end has the labels `next` and `loop_end`.
+    let open_position = t_ctx
+        .open_table_reads
+        .iter()
+        .position(|(open_table_index, _)| *open_table_index == table_index);
+    if let Some(open_position) = open_position {
+        let (_, open) = t_ctx.open_table_reads.swap_remove(open_position);
+        open.close(program)?;
+        if let Operation::Search(Search::Seek { .. }) = operation {
+            // A seek key with an IN column seeks again for the next IN
+            // value. The loop that is closed here reads the rows of one
+            // value, so the read ends after the step to the next value.
+            if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
+                emit_in_seek_end(program, None, loop_start, meta);
+                program.preassign_label_to_next_insn(loop_end);
+            }
+        }
+        return Ok(());
     }
     program.preassign_label_to_next_insn(next);
     match operation {
         Operation::Scan(scan) => {
             match scan {
-                Scan::BTreeTable { iter_dir, .. } => {
-                    let iteration_cursor_id = if let Some(temp_cursor_id) = temp_cursor_id {
-                        temp_cursor_id
-                    } else {
-                        index_cursor_id.unwrap_or_else(|| {
-                            table_cursor_id
-                                .expect("Either ephemeral or index or table cursor must be opened")
-                        })
-                    };
-                    // An unconstrained scan is a full scan no matter
-                    // what it steps: the table, a covering index, or
-                    // the prebuilt ephemeral copy an UPDATE scans.
-                    // SQLite tags any WHERE loop without a constraint;
-                    // constrained loops go through Operation::Search.
-                    let fullscan = true;
-                    if *iter_dir == IterationDirection::Backwards {
-                        program.emit_insn(Insn::Prev {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_prev: loop_start,
-                            fullscan,
-                            is_index: false,
-                        });
-                    } else {
-                        program.emit_insn(Insn::Next {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_next: loop_start,
-                            fullscan,
-                            is_index: false,
-                        });
-                    }
+                Scan::BTreeTable { .. } => {
+                    unreachable!("the loop of a table scan is closed above")
                 }
                 Scan::VirtualTable { .. } => {
                     program.emit_insn(Insn::VNext {
@@ -634,45 +615,19 @@ fn emit_table_read_advance(
                     });
                 }
                 Scan::Subquery { iter_dir } => {
-                    // Check if this is a materialized CTE (EphemeralTable) or coroutine
-                    if let Table::FromClauseSubquery(subquery) = &table.table {
-                        if let Some(QueryDestination::EphemeralTable { cursor_id, .. }) =
-                            subquery.plan.select_query_destination()
-                        {
-                            if *iter_dir == IterationDirection::Backwards {
-                                program.emit_insn(Insn::Prev {
-                                    cursor_id: *cursor_id,
-                                    pc_if_prev: loop_start,
-                                    fullscan: false,
-                                    is_index: false,
-                                });
-                            } else {
-                                program.emit_insn(Insn::Next {
-                                    cursor_id: *cursor_id,
-                                    pc_if_next: loop_start,
-                                    fullscan: false,
-                                    is_index: false,
-                                });
-                            }
-                        } else {
-                            turso_assert_eq!(
-                                *iter_dir,
-                                IterationDirection::Forwards,
-                                "coroutine-backed subqueries cannot scan backwards"
-                            );
-                            // Coroutine-based subquery - use Goto to Yield
-                            program.emit_insn(Insn::Goto {
-                                target_pc: loop_start,
-                            });
-                        }
-                    } else {
-                        // A subquery has no cursor to call Next on, so it just emits a Goto
-                        // to the Yield instruction, which in turn jumps back to the main loop of the subquery,
-                        // so that the next row from the subquery can be read.
-                        program.emit_insn(Insn::Goto {
-                            target_pc: loop_start,
-                        });
-                    }
+                    // The loop over a materialized subquery is closed
+                    // above. A coroutine has no cursor to call Next on, so
+                    // it just emits a Goto to the Yield instruction, which
+                    // in turn jumps back to the main loop of the subquery,
+                    // so that the next row from the subquery can be read.
+                    turso_assert_eq!(
+                        *iter_dir,
+                        IterationDirection::Forwards,
+                        "coroutine-backed subqueries cannot scan backwards"
+                    );
+                    program.emit_insn(Insn::Goto {
+                        target_pc: loop_start,
+                    });
                 }
                 Scan::RecursiveCteInput => {}
             }
@@ -703,27 +658,8 @@ fn emit_table_read_advance(
             // Rowid equality point lookups are handled with a SeekRowid instruction which does not loop, so there is no need to emit a Next instruction.
             match search {
                 Search::RowidEq { .. } => {}
-                Search::Seek { seek_def, .. } => {
-                    if seek_def.iter_dir == IterationDirection::Backwards {
-                        program.emit_insn(Insn::Prev {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_prev: loop_start,
-                            fullscan: false,
-                            is_index: false,
-                        });
-                    } else {
-                        program.emit_insn(Insn::Next {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_next: loop_start,
-                            fullscan: false,
-                            is_index: false,
-                        });
-                    }
-                    // A seek key with an IN column seeks again for the next
-                    // IN value.
-                    if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
-                        emit_in_seek_end(program, None, loop_start, meta);
-                    }
+                Search::Seek { .. } => {
+                    unreachable!("the loop of a seek is closed above")
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
@@ -735,12 +671,7 @@ fn emit_table_read_advance(
             }
         }
         Operation::IndexMethodQuery(_) => {
-            program.emit_insn(Insn::Next {
-                cursor_id: index_cursor_id.unwrap(),
-                pc_if_next: loop_start,
-                fullscan: false,
-                is_index: false,
-            });
+            unreachable!("the loop of an index method query is closed above")
         }
         Operation::MultiIndexScan(_) => {
             unreachable!("the loop of a multi-index scan is closed above")

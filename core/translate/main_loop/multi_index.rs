@@ -95,7 +95,10 @@ fn emit_seek_multi_index_branch(
         branch_loop_end,
         branch.index.as_ref(),
     )
-    .emit(branch_loop_start, false)?;
+    .emit(branch_loop_start, false, |program| {
+        program.preassign_label_to_next_insn(branch_loop_start);
+        Ok(())
+    })?;
 
     if is_index {
         program.emit_insn(Insn::IdxRowId {
