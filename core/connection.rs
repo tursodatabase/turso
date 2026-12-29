@@ -1090,8 +1090,10 @@ impl Connection {
         self.context.as_deref()?.downcast_ref()
     }
 
-    pub fn has_active_root_statement(&self) -> bool {
-        self.n_active_root_statements.load(Ordering::SeqCst) > 0
+    /// How many root statements run on this connection now. A root statement
+    /// that asks is one of them.
+    pub fn active_root_statements(&self) -> i32 {
+        self.n_active_root_statements.load(Ordering::SeqCst)
     }
 
     pub(crate) fn hooks(&self) -> Option<&dyn ConnectionHooks> {

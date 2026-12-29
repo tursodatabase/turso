@@ -1924,8 +1924,7 @@ impl ProgramState {
             let ends_txn = self.auto_txn_cleanup == TxnCleanup::RollbackTxn
                 || (connection.get_auto_commit() && connection.next_attached_mv_tx().is_some());
             return ends_txn
-                && connection.n_active_root_statements.load(Ordering::SeqCst)
-                    == i32::from(self_counted)
+                && connection.active_root_statements() == i32::from(self_counted)
                 && (self.is_writing() || !connection_is_writing);
         }
         if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_writing() {
@@ -1945,7 +1944,7 @@ impl ProgramState {
                     .any(|(_, pager)| pager.holds_read_lock() || pager.holds_write_lock())
             })
         };
-        if connection.n_active_root_statements.load(Ordering::SeqCst) > i32::from(self_counted) {
+        if connection.active_root_statements() > i32::from(self_counted) {
             // Readers can finish while sibling readers remain active, but a
             // shared attached transaction may only be finished by the last
             // active statement, like SQLite's btreeEndTransaction keeps the
