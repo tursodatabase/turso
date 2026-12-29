@@ -2991,6 +2991,9 @@ pub(crate) enum RecordCompare {
     Generic,
 }
 
+// `IdxGT` calls this for each entry of a range. It is inlined, because the call costs as much as the
+// compare of an integer.
+#[inline(always)]
 pub(crate) fn compare_record<V, I>(
     left_payload: &[u8],
     right_values: I,
@@ -3037,6 +3040,7 @@ impl RecordCompare {
     }
 }
 
+#[inline(always)]
 pub(crate) fn find_compare<V, I>(
     mut right_values: Peekable<I>,
     index_info: &IndexInfo,
