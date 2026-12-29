@@ -1640,7 +1640,12 @@ impl ProgramState {
             )
     }
 
-    pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
+    pub fn reset(
+        &mut self,
+        connection: &Connection,
+        max_registers: Option<usize>,
+        max_cursors: Option<usize>,
+    ) {
         turso_assert!(
             self.reading.is_none(),
             "resetting a statement still counted as an active reader"
@@ -1749,7 +1754,7 @@ impl ProgramState {
             self.ephemeral_temp_files.clear();
         }
         self.uses_subjournal = false;
-        self.writing = None;
+        self.end_write(connection);
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;

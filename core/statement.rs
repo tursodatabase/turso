@@ -879,7 +879,7 @@ impl Statement {
                 // Insn::Transaction.
                 self.state.end_write(&self.connection);
                 self.state.end_read(&self.connection);
-                self.state.reset(None, None);
+                self.state.reset(&self.connection, None, None);
             }
         }
 
@@ -1711,7 +1711,7 @@ impl Statement {
     /// fields so the subprogram can run again from the beginning.
     pub(crate) fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
-        self.state.reset(None, None);
+        self.state.reset(&self.connection, None, None);
         self.state
             .n_change
             .store(0, std::sync::atomic::Ordering::Release);
@@ -1881,7 +1881,8 @@ impl Statement {
         }
         self.state.end_read(&self.connection);
         self.cleanup_orphaned_seq_inner_tx();
-        self.state.reset(max_registers, max_cursors);
+        self.state
+            .reset(&self.connection, max_registers, max_cursors);
         self.busy = false;
         self.busy_handler_state = None;
         self.query_timeout_override = None;
