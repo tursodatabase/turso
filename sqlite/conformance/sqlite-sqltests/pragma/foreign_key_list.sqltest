@@ -130,3 +130,18 @@ test pragma-foreign-key-list-attached-database {
 expect {
     0|0|parent|parent_id|id|NO ACTION|NO ACTION|NONE
 }
+
+# Known bug: https://github.com/tursodatabase/turso/issues/13006
+# This test expects the wrong answer that Turso gives now. SQLite keeps the
+# case of the parent column and returns Bb. When the bug is fixed, this test
+# fails. Then expect the answer of SQLite, remove @skip-if, and delete
+# KnownGap::ForeignKeyLosesParentColumnCase from the differential fuzzer.
+@skip-if sqlite "expects the wrong answer of Turso, see issue 13006"
+test known-bug-foreign-key-list-loses-parent-column-case {
+    CREATE TABLE Par(Aa INTEGER PRIMARY KEY, Bb UNIQUE);
+    CREATE TABLE Chi(Xx INTEGER REFERENCES Par(Bb));
+    PRAGMA foreign_key_list(Chi);
+}
+expect {
+    0|0|Par|Xx|bb|NO ACTION|NO ACTION|NONE
+}

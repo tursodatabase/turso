@@ -665,14 +665,17 @@ pub enum KnownGap {
     /// CREATE TABLE c (x REFERENCES p (Id));` it reports `id` for `c`.
     /// Avoided by running the PRAGMA only on tables whose foreign keys name
     /// lower-case parent columns. Accepted: the schema comparison takes the
-    /// case from SQLite when the names differ only in this way.
+    /// case from SQLite when the names differ only in this way. The test
+    /// `known-bug-foreign-key-list-loses-parent-column-case` in
+    /// `pragma/foreign_key_list.sqltest` fails when the bug is fixed.
     ForeignKeyLosesParentColumnCase,
     /// #6483: a CAST of a BLOB to TEXT in Turso replaces bytes that
     /// are not valid UTF-8, and SQLite keeps them. So the text has another
     /// length and another sort position: `SELECT LENGTH(CAST(X'FF80' AS
     /// TEXT));` returns 2 in Turso and 1 in SQLite. Avoided by giving a
     /// DISTINCT aggregate, which casts its argument to TEXT, the HEX() of a
-    /// BLOB value.
+    /// BLOB value. The test `known-bug-cast-invalid-utf8-blob-to-text` in
+    /// `scalar-functions.sqltest` fails when the bug is fixed.
     CastToTextReplacesInvalidUtf8,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
