@@ -1929,6 +1929,63 @@ fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabas
     }
 }
 
+/// The statement was prepared, and its connection last ran a statement, before the label.
+#[turso_macros::test(mvcc)]
+fn a_bound_value_can_be_a_label_that_another_connection_added(db: TempDatabase) {
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    first
+        .execute("CREATE TABLE t (m mood PRIMARY KEY)")
+        .unwrap();
+    let mut insert = second.prepare("INSERT INTO t VALUES ($1)").unwrap();
+    first
+        .execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'")
+        .unwrap();
+
+    insert
+        .bind_at(1.try_into().unwrap(), Value::build_text("meh"))
+        .unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(
+        super::cross_schema_foreign_keys::rows(&second, "SELECT m::text FROM t WHERE m < 'ok'"),
+        "meh"
+    );
+}
+
+/// Another connection drops the type of a parameter after the statement was prepared. Each bind
+/// fails with the error of PostgreSQL, also the second one, when the connection already has the
+/// new schema.
+#[turso_macros::test(mvcc)]
+fn a_bound_value_of_a_type_that_another_connection_dropped_is_an_error(db: TempDatabase) {
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    first.execute("CREATE TABLE t (m mood)").unwrap();
+    let mut insert = second.prepare("INSERT INTO t VALUES ($1)").unwrap();
+    first.execute("DROP TABLE t").unwrap();
+    first.execute("DROP TYPE mood").unwrap();
+
+    let parameter = std::num::NonZero::<usize>::MIN;
+    for _ in 0..2 {
+        let error = insert
+            .bind_at(parameter, Value::build_text("sad"))
+            .unwrap_err();
+        assert_eq!(error.sqlstate, "XX000", "{}", error.message);
+        assert!(
+            error.message.starts_with("cache lookup failed for type "),
+            "{}",
+            error.message
+        );
+    }
+    let error = insert.bind_binary_at(parameter, b"sad").unwrap_err();
+    assert_eq!(error.sqlstate, "XX000", "{}", error.message);
+}
+
 fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
     oids_of(
         conn,

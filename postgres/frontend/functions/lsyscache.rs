@@ -900,7 +900,7 @@ pub(crate) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Res
 
 /// `getTypeBinaryInputInfo`: the receive function of the type `type_id` and the second argument of
 /// that function.
-pub(super) fn get_type_binary_input_info(
+pub(crate) fn get_type_binary_input_info(
     session: &dyn TypeLookup,
     type_id: Oid,
 ) -> Result<(Oid, Oid)> {

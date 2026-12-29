@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use crate::functions::lsyscache::{
     get_base_type_and_typmod, get_element_type, get_multirange_range, get_range_subtype,
-    get_type_io_param, get_typlen, lookup_rowtype_tupdesc, BYTEAOID, FLOAT8OID, INT2OID, INT4OID,
-    INT8OID, TEXTOID, TYPTYPE_BASE, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN, TYPTYPE_ENUM,
-    TYPTYPE_MULTIRANGE, TYPTYPE_PSEUDO, TYPTYPE_RANGE,
+    get_type_binary_input_info, get_type_input_info, get_typlen, lookup_rowtype_tupdesc, BYTEAOID,
+    FLOAT8OID, INT2OID, INT4OID, INT8OID, TEXTOID, TYPTYPE_BASE, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
+    TYPTYPE_ENUM, TYPTYPE_MULTIRANGE, TYPTYPE_PSEUDO, TYPTYPE_RANGE,
 };
 use crate::functions::session::Session;
 use crate::functions::{datum, oid_function_call, Site, INVALID_OID};
@@ -135,14 +135,10 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
     Ok(Type::new(row.typname.into_owned(), oid, kind, schema))
 }
 
-/// The oids of a type's I/O functions from pg_type, and `io_param`, the type argument that
-/// the input and receive functions get.
+/// The oids of a type's output and send functions from pg_type.
 struct TypeFunctions {
-    input: Oid,
     output: Oid,
-    receive: Oid,
     send: Oid,
-    io_param: Oid,
 }
 
 /// The [TypeFunctions] of `oid`: a built-in row, or a user's row in `connection`'s schema.
@@ -160,11 +156,8 @@ fn type_functions(oid: Oid, connection: &Connection) -> TypeFunctions {
         })
         .unwrap_or_else(|| panic!("the type {oid} of a value is in pg_type"));
     TypeFunctions {
-        input: row.typinput,
         output: row.typoutput,
-        receive: row.typreceive,
         send: row.typsend,
-        io_param: get_type_io_param(&row),
     }
 }
 
@@ -293,30 +286,26 @@ pub(crate) fn binary_value(
     ty: ast::DialectType,
     connection: &Arc<Connection>,
 ) -> Result<Value> {
-    let functions = type_functions(ty.id.0, connection);
-    let receive = PgProc::by_oid(functions.receive)
-        .unwrap_or_else(|| panic!("pg_type names the receive function {}", functions.receive));
     let session = ConnectionSession::for_input(connection)?;
+    let (receive_function, io_param) = get_type_binary_input_info(&session, ty.id.0)?;
+    let receive = PgProc::by_oid(receive_function)
+        .unwrap_or_else(|| panic!("pg_type names the receive function {receive_function}"));
     // A receive function reads a StringInfo (`internal`). The ports take the message bytes.
     let message = datum::bytea(bytes.to_vec());
     // Arguments: the message, the element type (an enum: itself), the typmod.
     match receive.pronargs {
-        1 => oid_function_call(functions.receive, &Site::DIRECT, &session, &[message]),
+        1 => oid_function_call(receive_function, &Site::DIRECT, &session, &[message]),
         2 => oid_function_call(
-            functions.receive,
+            receive_function,
             &Site::DIRECT,
             &session,
-            &[message, datum::oid(functions.io_param)],
+            &[message, datum::oid(io_param)],
         ),
         3 => oid_function_call(
-            functions.receive,
+            receive_function,
             &Site::DIRECT,
             &session,
-            &[
-                message,
-                datum::oid(functions.io_param),
-                datum::int32(ty.modifier.0),
-            ],
+            &[message, datum::oid(io_param), datum::int32(ty.modifier.0)],
         ),
         count => panic!(
             "the receive function {} has {count} arguments",
@@ -339,13 +328,7 @@ fn text_value(
     ty: ast::DialectType,
     connection: &Arc<Connection>,
 ) -> Result<Value> {
-    let functions = type_functions(ty.id.0, connection);
     let session = ConnectionSession::for_input(connection)?;
-    input_function_call(
-        &session,
-        functions.input,
-        text,
-        functions.io_param,
-        ty.modifier.0,
-    )
+    let (input, io_param) = get_type_input_info(&session, ty.id.0)?;
+    input_function_call(&session, input, text, io_param, ty.modifier.0)
 }

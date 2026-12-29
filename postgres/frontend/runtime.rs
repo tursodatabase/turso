@@ -75,8 +75,10 @@ impl<'a> ConnectionSession<'a> {
     }
 
     /// The session for the input or receive function of a parameter that a client binds, such as
-    /// `{1,2}`.
+    /// `{1,2}`. Outside a transaction, it sees what other connections committed. Example: an enum
+    /// label that another connection added after the statement was prepared.
     pub(crate) fn for_input(connection: &'a Arc<Connection>) -> Result<Self> {
+        connection.maybe_update_schema();
         // The value and the CHECK see the same timestamp, so `VALUE <= now()` accepts 'now'.
         let times =
             turso_core::StatementTimes::new(connection.current_time_wall_clock(), connection);
