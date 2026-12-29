@@ -1027,7 +1027,14 @@ fn translate_function_call_expr(
                     });
                     Ok(target_register)
                 }
-                ScalarFunc::Coalesce => {
+                // As in SQLite, ifnull() is coalesce() with two arguments.
+                ScalarFunc::Coalesce | ScalarFunc::IfNull => {
+                    if matches!(srf, ScalarFunc::IfNull) && args.len() != 2 {
+                        crate::bail_parse_error!(
+                            "{} function requires exactly 2 arguments",
+                            srf.to_string()
+                        );
+                    }
                     let args = expect_arguments_min!(args, 2, srf);
 
                     // coalesce function is implemented as a series of not null checks
@@ -1102,45 +1109,6 @@ fn translate_function_call_expr(
                         dst_reg: target_register,
                         extra_amount: 0,
                     });
-                    Ok(target_register)
-                }
-                ScalarFunc::IfNull => {
-                    if args.len() != 2 {
-                        crate::bail_parse_error!(
-                            "{} function requires exactly 2 arguments",
-                            srf.to_string()
-                        );
-                    }
-                    let temp_reg = program.alloc_register();
-                    translate_expr_no_constant_opt(
-                        program,
-                        referenced_tables,
-                        &args[0],
-                        temp_reg,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    let before_copy_label = program.allocate_label();
-                    program.emit_insn(Insn::NotNull {
-                        reg: temp_reg,
-                        target_pc: before_copy_label,
-                    });
-
-                    translate_expr_no_constant_opt(
-                        program,
-                        referenced_tables,
-                        &args[1],
-                        temp_reg,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.preassign_label_to_next_insn(before_copy_label);
-                    program.emit_insn(Insn::Copy {
-                        src_reg: temp_reg,
-                        dst_reg: target_register,
-                        extra_amount: 0,
-                    });
-
                     Ok(target_register)
                 }
                 ScalarFunc::Iif => {
