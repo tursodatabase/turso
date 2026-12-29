@@ -31,7 +31,7 @@ use crate::functions::error::{
 use crate::functions::float::{float8_div, float8_mul};
 use crate::functions::numutils::isspace;
 use crate::functions::pqformat::pq_copymsgbytes;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     cash_in,
@@ -71,8 +71,6 @@ pub(super) const PORTS: &[Port] = ports![
     int4_cash,
     int8_cash,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `DatumGetCash`.
 fn get_cash(value: &Value) -> i64 {

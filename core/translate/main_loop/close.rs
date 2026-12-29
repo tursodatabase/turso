@@ -5,7 +5,7 @@ use crate::translate::main_loop::hash::{
 use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
-use crate::translate::subquery::emit_non_from_clause_subquery;
+use crate::translate::subquery::{emit_non_from_clause_subquery, read_subquery_output};
 use compact_str::CompactString;
 
 /// Represents final step of Loop emission
@@ -295,7 +295,7 @@ fn emit_unmatched_right_rows(
     right_join: &RightJoinMetadata,
     mode: &OperationMode,
 ) -> Result<()> {
-    set_left_sources_to_null(program, tables, table_index, mode)?;
+    emit_null_rows(program, &tables.joined_tables()[..table_index], mode)?;
 
     let main_table = &tables.joined_tables()[table_index];
     let (table_cursor_id, main_index_cursor_id) =
@@ -743,24 +743,24 @@ fn emit_table_read_advance(
     }
 }
 
-/// Set every source left of a RIGHT or FULL JOIN to its NULL-row state.
+/// Set each of `tables` to its NULL-row state, so that a read of a column gives NULL.
 ///
 /// The unmatched-right-row subroutine reuses the normal result body. These NULL
-/// states make that body produce the same row shape as SQLite.
-fn set_left_sources_to_null(
+/// states make that body produce the same row shape as SQLite. An aggregate over
+/// no rows reads its other columns from the same state.
+pub(in crate::translate) fn emit_null_rows(
     program: &mut ProgramBuilder,
-    tables: &TableReferences,
-    right_table_index: usize,
+    tables: &[JoinedTable],
     mode: &OperationMode,
 ) -> Result<()> {
-    for table in tables.joined_tables().iter().take(right_table_index) {
+    for table in tables {
         let (table_cursor_id, index_cursor_id) = table.resolve_cursors(program, mode.clone())?;
         emit_null_row_for_source(program, table, table_cursor_id, index_cursor_id);
     }
     Ok(())
 }
 
-/// Emit SQLite's null-row steps for one outer-join source.
+/// Emit SQLite's null-row steps for one table of the query.
 ///
 /// A subquery can read cached result registers, so SQLite clears those too.
 /// `NullRow` leaves a recursive pseudo-row unchanged in both engines.
@@ -779,6 +779,12 @@ fn emit_null_row_for_source(
                         dest_end: Some(start_reg + subquery.columns.len() - 1),
                     });
                 }
+            }
+            if let Some(row_register) = program.subquery_row_register(table.internal_id) {
+                program.emit_insn(Insn::Null {
+                    dest: row_register,
+                    dest_end: None,
+                });
             }
         }
         Table::BTree(_) | Table::Virtual(_) | Table::RecursiveCteInput(_) => {}
@@ -807,6 +813,22 @@ fn assign_new_subquery_output(
                 QueryDestination::ExistsSubqueryResult { result_reg },
             )
         }
+        SubqueryType::Array { .. } => {
+            let Some(QueryDestination::ArraySubqueryResult { aggregate, .. }) =
+                plan.select_query_destination()
+            else {
+                panic!("an ARRAY subquery must build its array");
+            };
+            let aggregate = aggregate.clone();
+            let result_reg = program.alloc_register();
+            (
+                SubqueryType::Array { result_reg },
+                QueryDestination::ArraySubqueryResult {
+                    result_reg,
+                    aggregate,
+                },
+            )
+        }
         SubqueryType::RowValue {
             num_regs,
             row_count_reg,
@@ -828,7 +850,12 @@ fn assign_new_subquery_output(
                 },
             )
         }
-        SubqueryType::In { affinity_str, .. } => {
+        SubqueryType::In {
+            affinity_str,
+            tests,
+            scan,
+            ..
+        } => {
             let (index, destination_affinity, is_delete) = match plan
                 .select_query_destination()
                 .expect("a subquery must have a query destination")
@@ -846,6 +873,8 @@ fn assign_new_subquery_output(
                 SubqueryType::In {
                     cursor_id,
                     affinity_str: affinity_str.clone(),
+                    tests: tests.clone(),
+                    scan: *scan,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -856,9 +885,8 @@ fn assign_new_subquery_output(
             )
         }
     };
-    *plan
-        .select_query_destination_mut()
-        .expect("a subquery must have a query destination") = destination;
+    // A compound subquery has one destination for each SELECT. Change all of them.
+    crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type
 }
@@ -889,11 +917,7 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
-                    turso_assert!(
-                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
-                        "a SELECT holds no row value split into its columns"
-                    );
-                    *query_type = new_query_type.clone();
+                    read_subquery_output(query_type, new_query_type);
                     found = true;
                 }
             }
@@ -1150,7 +1174,7 @@ pub(super) fn emit_autoindex(
                 }
             }
         }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg);
     }
     if table_has_rowid {
         program.emit_insn(Insn::RowId {

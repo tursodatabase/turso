@@ -117,7 +117,7 @@ impl Ident {
         &self.text
     }
 
-    pub(crate) fn rules(&self) -> &'static dyn IdentRules {
+    pub fn rules(&self) -> &'static dyn IdentRules {
         self.rules
     }
 

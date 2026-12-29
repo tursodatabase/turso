@@ -210,11 +210,10 @@ impl Policy {
     /// - window functions, CTEs and subqueries in FROM: the generator does not
     ///   know the type of an expression result column, so the outer query
     ///   cannot use it with the right type;
-    /// - array expressions and operators, COLLATE and RAISE: SQLite or Turso
-    ///   forms;
+    /// - COLLATE and RAISE: SQLite or Turso forms;
     /// - GLOB, the comma join (a later `JOIN ... ON` cannot see the tables
-    ///   before the comma), `OR <conflict>` clauses, STRICT tables and array
-    ///   columns: PostgreSQL has no such syntax;
+    ///   before the comma), `OR <conflict>` clauses and STRICT tables:
+    ///   PostgreSQL has no such syntax;
     /// - generated columns: PostgreSQL requires an immutable expression that
     ///   does not read another generated column.
     pub(crate) fn restrict_to_dialect(mut self) -> Self {
@@ -222,16 +221,10 @@ impl Policy {
             Dialect::Sqlite => {}
             Dialect::Postgres => {
                 let expr_weights = &mut self.expr_weights;
-                expr_weights.array_literal = 0;
-                expr_weights.array_subscript = 0;
                 expr_weights.window_function = 0;
                 expr_weights.collate = 0;
                 expr_weights.raise = 0;
                 self.binop_weights.glob = 0;
-                self.binop_weights.array_contains = 0;
-                self.binop_weights.contained_by = 0;
-                self.binop_weights.array_overlap = 0;
-                self.expr_config.binop_category_weights.array = 0;
                 let select_config = &mut self.select_config;
                 select_config.window_function_probability = 0.0;
                 select_config.cte_probability = 0.0;
@@ -249,7 +242,6 @@ impl Policy {
                 let create_table_config = &mut self.create_table_config;
                 create_table_config.strict_probability = 0.0;
                 create_table_config.generated_column_probability = 0.0;
-                create_table_config.array_column_probability = 0.0;
             }
         }
         self
@@ -385,25 +377,6 @@ impl Policy {
     pub fn without_aliases(mut self) -> Self {
         self.identifier_config.generate_table_aliases = false;
         self.identifier_config.generate_column_aliases = false;
-        self
-    }
-
-    /// Enable array type support with reasonable defaults.
-    /// Forces STRICT tables (arrays require STRICT).
-    pub fn with_array_support(mut self) -> Self {
-        self.expr_weights.array_literal = 10;
-        self.expr_weights.array_subscript = 8;
-        self.binop_weights.array_contains = 5;
-        self.binop_weights.contained_by = 5;
-        self.binop_weights.array_overlap = 5;
-        self.expr_config.binop_category_weights.array = 15;
-        self.create_table_config.array_column_probability = 0.4;
-        self.create_table_config.strict_probability = 1.0;
-        self.literal_config.array_min_size = 0;
-        self.literal_config.array_max_size = 10;
-        self.function_config = self
-            .function_config
-            .enable_category(FunctionCategory::Array);
         self
     }
 
@@ -715,9 +688,6 @@ pub struct ExprWeights {
     pub in_subquery: u32,
     pub(crate) is_null: u32,
     pub exists: u32,
-    // Array expressions (default 0 — only enabled for array fuzzer)
-    pub(crate) array_literal: u32,
-    pub(crate) array_subscript: u32,
     // Stubs (not yet implemented, weight 0)
     pub window_function: u32,
     pub(crate) collate: u32,
@@ -740,9 +710,6 @@ impl Default for ExprWeights {
             in_subquery: 5,
             is_null: 1,
             exists: 5,
-            // Array
-            array_literal: 0,
-            array_subscript: 0,
             // Stubs
             window_function: 0,
             collate: 0,
@@ -770,9 +737,6 @@ impl ExprWeights {
             ExprKind::IsNull => self.is_null,
             ExprKind::Exists => self.exists,
             ExprKind::Parenthesized => 0, // Never generated directly
-            // Array
-            ExprKind::ArrayLiteral => self.array_literal,
-            ExprKind::ArraySubscript => self.array_subscript,
             // Stubs
             ExprKind::WindowFunction => self.window_function,
             ExprKind::Collate => self.collate,
@@ -805,8 +769,6 @@ impl ExprWeights {
             in_subquery: 8,
             is_null: 1,
             exists: 8,
-            array_literal: 0,
-            array_subscript: 0,
             window_function: 0,
             collate: 0,
             raise: 0,
@@ -829,8 +791,6 @@ impl ExprWeights {
             in_subquery: 0,
             is_null: 0,
             exists: 0,
-            array_literal: 0,
-            array_subscript: 0,
             window_function: 0,
             collate: 0,
             raise: 0,
@@ -874,11 +834,6 @@ pub struct BinOpWeights {
     pub(crate) concat: u32,
     pub(crate) like: u32,
     pub glob: u32,
-
-    // Array (default 0 — only enabled for array fuzzer)
-    pub array_contains: u32,
-    pub contained_by: u32,
-    pub array_overlap: u32,
 }
 
 impl Default for BinOpWeights {
@@ -909,10 +864,6 @@ impl Default for BinOpWeights {
             concat: 5,
             like: 8,
             glob: 3,
-            // Array
-            array_contains: 0,
-            contained_by: 0,
-            array_overlap: 0,
         }
     }
 }
@@ -941,9 +892,6 @@ impl BinOpWeights {
             concat: 0,
             like: 0,
             glob: 0,
-            array_contains: 0,
-            contained_by: 0,
-            array_overlap: 0,
         }
     }
 
@@ -1023,12 +971,6 @@ pub struct LiteralConfig {
     /// Weights for literal types.
     pub type_weights: LiteralTypeWeights,
 
-    /// Minimum array size for array literal generation.
-    pub(crate) array_min_size: usize,
-
-    /// Maximum array size for array literal generation.
-    pub(crate) array_max_size: usize,
-
     /// Probability [0.0, 1.0] of generating a boundary value (empty string,
     /// 1e308, -0.0, multibyte text, ...) instead of a random one.
     pub(crate) edge_probability: f64,
@@ -1048,8 +990,6 @@ impl Default for LiteralConfig {
             blob_max_size: 100,
             string_charset: StringCharset::Alphanumeric,
             type_weights: LiteralTypeWeights::default(),
-            array_min_size: 0,
-            array_max_size: 10,
             edge_probability: 0.1,
         }
     }
@@ -1881,10 +1821,6 @@ pub struct CreateTableConfig {
 
     /// Probability of CREATE TABLE ... AS SELECT.
     pub(crate) as_select_probability: f64,
-
-    /// Probability of an array column type (INTEGER[], REAL[], TEXT[]).
-    /// Default 0.0 — only enabled for array fuzzer.
-    pub(crate) array_column_probability: f64,
 }
 
 impl Default for CreateTableConfig {
@@ -1903,7 +1839,6 @@ impl Default for CreateTableConfig {
             autoincrement_probability: 0.0,
             generated_column_probability: 0.15,
             as_select_probability: 0.0,
-            array_column_probability: 0.0,
         }
     }
 }
@@ -2466,7 +2401,6 @@ pub struct BinOpCategoryWeights {
     pub(crate) string: u32,
     /// `&`, `|`, `<<` and `>>`; `BinOpWeights` picks among them.
     pub bitwise: u32,
-    pub(crate) array: u32,
 }
 
 impl Default for BinOpCategoryWeights {
@@ -2477,7 +2411,6 @@ impl Default for BinOpCategoryWeights {
             arithmetic: 30,
             string: 15,
             bitwise: 6,
-            array: 0,
         }
     }
 }
@@ -2491,7 +2424,6 @@ impl BinOpCategoryWeights {
             arithmetic: 0,
             string: 0,
             bitwise: 0,
-            array: 0,
         }
     }
 }
@@ -2530,18 +2462,7 @@ pub struct FunctionConfig {
 impl Default for FunctionConfig {
     fn default() -> Self {
         Self {
-            function_weights: SCALAR_FUNCTIONS
-                .iter()
-                .map(|f| {
-                    // Array functions are disabled by default (Turso-only, not in SQLite)
-                    let weight = if f.category == FunctionCategory::Array {
-                        0
-                    } else {
-                        10
-                    };
-                    (f, weight)
-                })
-                .collect(),
+            function_weights: SCALAR_FUNCTIONS.iter().map(|f| (f, 10)).collect(),
             aggregate_function_weights: default_aggregate_function_weights(),
             deterministic_only: false,
             allow_order_dependent_aggregates: true,
@@ -2594,18 +2515,12 @@ impl FunctionConfig {
     }
 
     /// Create a config with only deterministic functions.
-    ///
-    /// Array functions are excluded by default (Turso-only, not in SQLite).
     pub fn deterministic() -> Self {
         Self {
             function_weights: SCALAR_FUNCTIONS
                 .iter()
                 .map(|f| {
-                    let weight = if !f.is_deterministic || f.category == FunctionCategory::Array {
-                        0
-                    } else {
-                        10
-                    };
+                    let weight = if !f.is_deterministic { 0 } else { 10 };
                     (f, weight)
                 })
                 .collect(),
@@ -2630,20 +2545,6 @@ impl FunctionConfig {
         for (f, w) in all_weights {
             if names.contains(&f.name) {
                 *w = 0;
-            }
-        }
-        self
-    }
-
-    /// Enable all functions in a category (sets their weight to 10).
-    fn enable_category(mut self, category: FunctionCategory) -> Self {
-        let all_weights = self
-            .function_weights
-            .iter_mut()
-            .chain(&mut self.aggregate_function_weights);
-        for (f, w) in all_weights {
-            if f.category == category {
-                *w = 10;
             }
         }
         self
@@ -2709,19 +2610,11 @@ fn choose_weighted_function(
     Ok(eligible[idx].0)
 }
 
-/// Give each SQLite aggregate the same starting weight. Array aggregates stay
-/// disabled because SQLite does not support them.
+/// Give each SQLite aggregate the same starting weight.
 fn default_aggregate_function_weights() -> Vec<(&'static FunctionDef, u32)> {
     AGGREGATE_FUNCTIONS
         .iter()
-        .map(|function| {
-            let weight = if function.category == FunctionCategory::Array {
-                0
-            } else {
-                10
-            };
-            (function, weight)
-        })
+        .map(|function| (function, 10))
         .collect()
 }
 

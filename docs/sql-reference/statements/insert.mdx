@@ -126,6 +126,18 @@ CREATE TABLE tasks (
 INSERT INTO tasks (title) VALUES ('Review pull request');
 ```
 
+In the PostgreSQL frontend, a column of a domain that has no default of its own takes the default of the domain, as in PostgreSQL.
+
+```sql
+CREATE DOMAIN d AS int DEFAULT 7;
+CREATE TABLE t (a int, b d, c d DEFAULT 9);
+INSERT INTO t (a) VALUES (1);
+SELECT b, c FROM t;
+-- 7|9
+```
+
+In `CREATE DOMAIN`, a call of a user function in the default must name the schema of the function, as in `DEFAULT public.f()`. Otherwise the statement fails with SQLSTATE `0A000`, where PostgreSQL accepts it.
+
 ## DEFAULT Keyword in VALUES
 
 <Info>

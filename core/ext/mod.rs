@@ -353,7 +353,9 @@ impl Database {
         });
         self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
-        crate::series::register_extension(&mut ext_api);
+        if self.dialect().facts().schema.registers_engine_table_modules {
+            crate::series::register_extension(&mut ext_api);
+        }
         #[cfg(feature = "fs")]
         {
             let vfslist = add_builtin_vfs_extensions(Some(ext_api)).map_err(|e| e.to_string())?;

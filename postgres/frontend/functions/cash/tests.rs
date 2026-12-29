@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::functions::call::{oid_function_call, Site};
+use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::session::FixedSession;
 use crate::functions::tests::{error_of, i, int32, run};
 use turso_pg_catalog::PgProc;
@@ -1083,8 +1084,7 @@ fn other_locales_are_refused() {
     }
 }
 
-// The pg_proc rows of the input and the output function of `numeric`.
-const F_NUMERIC_IN: Oid = 1701;
+// The pg_proc row of the output function of `numeric`.
 const F_NUMERIC_OUT: Oid = 1702;
 
 /// The pg_proc rows that the ports call by their oid.

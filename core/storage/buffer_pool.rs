@@ -33,6 +33,7 @@ unsafe impl Send for ArenaBuffer {}
 crate::assert::assert_send_sync!(ArenaBuffer);
 
 impl ArenaBuffer {
+    #[turso_macros::spec(requires: len <= arena.slot_size)]
     fn new(arena: Arc<Arena>, ptr: NonNull<u8>, len: usize, arena_id: u32, slot_idx: u32) -> Self {
         ArenaBuffer {
             arena,

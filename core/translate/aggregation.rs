@@ -1,11 +1,11 @@
+use std::num::NonZeroUsize;
+
 use crate::alloc::TursoVecExt;
 use crate::ast;
-use crate::translate::expr::expr_type::{type_of, TypeEnv};
 use crate::translate::expr_context::ExprContext;
 
 use crate::{
     function::{AccumulatorFunc, AggFunc},
-    schema::Table,
     sync::Arc,
     translate::collate::CollationSeq,
     util::exprs_are_equivalent,
@@ -23,6 +23,7 @@ use super::{
         walk_expr, ConditionMetadata, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
+    main_loop::emit_null_rows,
     plan::{
         Aggregate, Distinctness, EvalAt, NonFromClauseSubquery, SelectPlan, SubqueryEvalPhase,
         SubqueryOrigin, SubqueryState, TableReferences,
@@ -142,28 +143,11 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
         // Set all table cursors to NullRow so that Column instructions return NULL
         // instead of leaking stale values from the last scanned (but non-matching) row.
         // Also null out coroutine output registers for CTEs/subqueries.
-        for table_ref in plan.table_references.joined_tables() {
-            let (table_cursor_id, index_cursor_id) =
-                table_ref.resolve_cursors(program, OperationMode::SELECT)?;
-            for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
-                program.emit_insn(Insn::NullRow { cursor_id });
-            }
-            if let Table::FromClauseSubquery(subquery) = &table_ref.table {
-                if let Some(start_reg) = subquery.result_columns_start_reg {
-                    let num_cols = subquery.columns.len();
-                    if num_cols > 0 {
-                        program.emit_insn(Insn::Null {
-                            dest: start_reg,
-                            dest_end: if num_cols > 1 {
-                                Some(start_reg + num_cols - 1)
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        emit_null_rows(
+            program,
+            plan.table_references.joined_tables(),
+            &OperationMode::SELECT,
+        )?;
         // A result column subquery that runs inside the loop last ran for a
         // row that never reached the aggregate. Run it again so that it reads
         // the NULL row too.
@@ -285,6 +269,21 @@ pub(super) fn columns_read_after_ungrouped_aggregation(
         })?;
     }
     Ok(columns)
+}
+
+/// True when `expr` is or contains one of `aggregates`.
+pub(super) fn contains_aggregate(expr: &ast::Expr, aggregates: &[Aggregate]) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= aggregates.iter().any(|a| a.original_expr == *e);
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    found
 }
 
 /// The register that an aggregate loop tests to decide whether it reads the
@@ -487,6 +486,9 @@ pub(super) fn emit_aggregate_step(
     for i in 0..aggregate.args.len() {
         let src_reg = if aggregate.distinct_uses_order_key() {
             start
+        } else if aggregate.direct_arguments().is_some() {
+            // The WITHIN GROUP keys are the sorted arguments, and the row already computed them.
+            start + i
         } else {
             source.translate(program, tables, resolver, i)?
         };
@@ -598,10 +600,24 @@ pub(super) fn emit_aggregate_final(
         }
         _ => None,
     };
+    // PostgreSQL computes the direct arguments once per group, after the last row, also for a
+    // group with no rows. Example: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with
+    // 22003 in `SELECT ... FROM t WHERE false` too.
+    let direct_args = aggregate.direct_arguments().unwrap_or_default();
+    let direct_args_reg = if direct_args.is_empty() {
+        None
+    } else {
+        let first = program.alloc_registers(direct_args.len());
+        for (i, arg) in direct_args.iter().enumerate() {
+            translate_expr(program, Some(tables), arg, first + i, resolver)?;
+        }
+        Some(NonZeroUsize::new(first).expect("the first register of a program is 1"))
+    };
     program.emit_insn(Insn::AggFinal {
         register: target_register,
         func: AccumulatorFunc::Agg(aggregate.func.clone()),
         collation,
+        direct_args_reg,
     });
     Ok(())
 }
@@ -626,8 +642,12 @@ pub(super) fn open_aggregate_sorter(
         tables,
         resolver,
     )?;
+    // SQLite keeps the last row with equal DISTINCT keys. A dialect aggregate keeps the first, like
+    // PostgreSQL: `array_agg(DISTINCT x)` over 1.0 and 1.00 returns {1.0}.
+    let keeps_last_duplicate =
+        aggregate.distinct_uses_order_key() && !matches!(aggregate.func, AggFunc::Dialect(_));
     data.order_collations_nulls.try_push((
-        if aggregate.distinct_uses_order_key() {
+        if keeps_last_duplicate {
             ast::SortOrder::Desc
         } else {
             ast::SortOrder::Asc
@@ -691,6 +711,25 @@ pub(super) fn translate_aggregation_step(
         minmax_keeps_best_reg: None,
     };
     let data = match func {
+        AggFunc::Dialect(aggregate) => {
+            crate::turso_assert_eq!(
+                num_args,
+                aggregate.row_arguments(),
+                "the call site of an aggregate has the type of each argument"
+            );
+            let expr_reg = contiguous_arguments(
+                program,
+                referenced_tables,
+                &agg_arg_source,
+                resolver,
+                num_args,
+            )?;
+            // Name binding accepts DISTINCT only on one argument.
+            if num_args == 1 {
+                handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            }
+            step(expr_reg)
+        }
         AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
@@ -766,22 +805,6 @@ pub(super) fn translate_aggregation_step(
         }
         AggFunc::Sum => step(distinct_single_arg(program, "sum")?),
         AggFunc::Total => step(distinct_single_arg(program, "total")?),
-        AggFunc::ArrayAgg => {
-            resolver.require_custom_types("Array features")?;
-            let elements_are_arrays = type_of(
-                agg_arg_source.arg_at(0),
-                &TypeEnv::new(Some(referenced_tables), resolver),
-            )
-            .is_array();
-            let col = distinct_single_arg(program, "array_agg")?;
-            let flag = ast::Expr::Literal(ast::Literal::Numeric(
-                u8::from(elements_are_arrays).to_string(),
-            ));
-            AggStepData {
-                delimiter: translate_const_arg(program, referenced_tables, resolver, &flag)?,
-                ..step(col)
-            }
-        }
         AggFunc::Mode => {
             // Planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to a single arg `[x]`.
             if num_args != 1 {
@@ -833,26 +856,8 @@ pub(super) fn translate_aggregation_step(
                 );
             }
             let argc = num_args;
-            // AggStep reads the argc registers that start at expr_reg, but
-            // AggArgumentSource::translate can return the register of an equal constant
-            // that the statement loaded earlier, so each argument gets its own register.
-            let expr_reg = match &agg_arg_source {
-                _ if argc == 0 => 0,
-                AggArgumentSource::Register { src_reg_start, .. } => *src_reg_start,
-                AggArgumentSource::Expression { args, .. } => {
-                    let start_reg = program.alloc_registers(argc);
-                    for (i, arg) in args.iter().enumerate() {
-                        translate_expr(
-                            program,
-                            Some(referenced_tables),
-                            arg,
-                            start_reg + i,
-                            resolver,
-                        )?;
-                    }
-                    start_reg
-                }
-            };
+            let expr_reg =
+                contiguous_arguments(program, referenced_tables, &agg_arg_source, resolver, argc)?;
             // invariant: distinct aggregates are only supported for single-argument functions
             if argc == 1 {
                 handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
@@ -871,6 +876,34 @@ pub(super) fn translate_aggregation_step(
         data: Box::new(data),
     });
     Ok(target_register)
+}
+
+/// Puts the `argc` aggregate arguments in consecutive registers for AggStep. The argument
+/// translation can reuse an earlier constant's register, so each argument gets its own register.
+fn contiguous_arguments(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    agg_arg_source: &AggArgumentSource,
+    resolver: &Resolver,
+    argc: usize,
+) -> Result<usize> {
+    Ok(match agg_arg_source {
+        _ if argc == 0 => 0,
+        AggArgumentSource::Register { src_reg_start, .. } => *src_reg_start,
+        AggArgumentSource::Expression { args, .. } => {
+            let start_reg = program.alloc_registers(argc);
+            for (i, arg) in args.iter().enumerate() {
+                translate_expr(
+                    program,
+                    Some(referenced_tables),
+                    arg,
+                    start_reg + i,
+                    resolver,
+                )?;
+            }
+            start_reg
+        }
+    })
 }
 
 /// The collation an ordered-set aggregate (mode, percentile) sorts its values

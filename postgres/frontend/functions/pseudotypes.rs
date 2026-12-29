@@ -21,7 +21,7 @@ use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_FEATURE_NOT_SUPPORTED};
 use crate::functions::pqformat::pq_getmsgtext;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     cstring_in,
@@ -87,8 +87,6 @@ pub(super) const PORTS: &[Port] = ports![
     anycompatiblenonarray_in,
     anycompatiblenonarray_out,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `PG_RETURN_VOID`: the value of the type `void`.
 pub(super) fn void() -> Value {

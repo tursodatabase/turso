@@ -155,7 +155,6 @@ expect error {
     UNION types text and integer cannot be matched
 }
 
-@compat-gap "syntax:values"
 test values-of-string-literals-in-a-set-operation {
     VALUES ('a') UNION ALL VALUES ('b');
 }
@@ -163,10 +162,7 @@ expect {
     a
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:values"
 test values-of-string-literals-next-to-an-integer {
     VALUES (1) UNION ALL VALUES ('2');
 }
@@ -174,10 +170,7 @@ test values-of-string-literals-next-to-an-integer {
 expect error {
     UNION types integer and text cannot be matched
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:values"
 test values-of-nulls-in-a-set-operation {
     SELECT 'x'::text UNION ALL VALUES (NULL);
 }
@@ -185,8 +178,6 @@ expect {
     x
     
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test values-rows-give-one-type-before-the-set-operation {
     VALUES (NULL), (1) UNION ALL SELECT 1.5;
@@ -226,7 +217,6 @@ expect error {
     UNION types text and integer cannot be matched
 }
 
-@compat-gap "syntax:values"
 test values-of-string-literals-with-a-collation-next-to-an-integer {
     VALUES ('1' COLLATE "C") UNION ALL SELECT 2;
 }
@@ -234,5 +224,3 @@ test values-of-string-literals-with-a-collation-next-to-an-integer {
 expect error {
     UNION types text and integer cannot be matched
 }
-@sqlstate 0A000
-expect @tursopg error {}

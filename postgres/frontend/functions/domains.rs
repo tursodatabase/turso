@@ -19,11 +19,9 @@ use crate::functions::lsyscache::{
     TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![domain_in];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `domain_in`: the input function of every domain. It reads the text with
 /// the input function of the base type, then checks the constraints of the

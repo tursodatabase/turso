@@ -12,11 +12,9 @@ use crate::functions::datum;
 use crate::functions::lsyscache::{
     format_type_extended, FORMAT_TYPE_ALLOW_INVALID, FORMAT_TYPE_TYPEMOD_GIVEN,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![format_type, oidvectortypes];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `format_type(type_oid, typemod)`: the name of a type as SQL writes it.
 /// The function is not strict: a NULL type modifier is no modifier.

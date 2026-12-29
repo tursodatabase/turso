@@ -2658,7 +2658,7 @@ pub(crate) async fn max_local_change_id<Ctx>(
 ) -> Result<Option<i64>> {
     let mut stmt = match conn.prepare("SELECT MAX(change_id) FROM turso_cdc") {
         Ok(stmt) => stmt,
-        Err(LimboError::ParseError(err)) if err.contains("no such table") => return Ok(None),
+        Err(LimboError::UndefinedTable(_)) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
 
@@ -2785,7 +2785,7 @@ pub(crate) async fn read_last_change_id<Ctx>(
     // fetch last_change_id from the target DB in order to guarantee atomic replay of changes and avoid conflicts in case of failure
     let mut select_last_change_id_stmt = match conn.prepare(TURSO_SYNC_SELECT_LAST_CHANGE_ID) {
         Ok(stmt) => stmt,
-        Err(LimboError::ParseError(..)) => return Ok((0, None)),
+        Err(err) if err.is_parse_error() => return Ok((0, None)),
         Err(err) => return Err(err.into()),
     };
 

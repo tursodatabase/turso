@@ -1441,6 +1441,7 @@ pub(crate) fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
 /// The optional 9th byte carries a full 8 bits (no continuation bit),
 /// giving 64 bits total.  So values needing >56 bits always take 9 bytes.
 #[inline(always)]
+#[turso_macros::spec(ensures: |out| *out == write_varint(&mut [0u8; 9], value))]
 pub(crate) fn varint_len(value: u64) -> usize {
     if value <= 0x7f {
         1
@@ -2376,7 +2377,9 @@ impl WalHeader {
 
 #[inline]
 pub(super) fn read_u32(buf: &[u8], pos: usize) -> u32 {
-    u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+    // One slice, and so one bounds check and one load.
+    let bytes = &buf[pos..pos + 4];
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 #[cfg(test)]

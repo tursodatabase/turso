@@ -97,6 +97,7 @@ PRAGMA application_id = 12345;
 ### user_version
 
 Returns or sets the user version number. This is a 32-bit integer available for application use.
+As in SQLite, an integer pragma such as this one also accepts a quoted value, and reads a value that is not a 32-bit integer, such as a word, as `0`.
 
 ```sql
 PRAGMA user_version;
@@ -361,6 +362,7 @@ PRAGMA cache_size = -2000;         -- negative: kilobytes of memory
 ### cache_spill
 
 Enables or disables cache spilling (writing dirty pages to the WAL before the cache is full).
+As in SQLite, a value that is not a boolean word and does not start with a digit, such as `-5` or `maybe`, also enables it. `-0` is the exception: it disables it.
 
 ```sql
 PRAGMA cache_spill;
@@ -413,6 +415,8 @@ PRAGMA busy_timeout = 5000;   -- 5 seconds
 
 When enabled, prevents changes to the database, including sequence updates from `nextval()` and `setval()` inside a `SELECT`.
 
+A statement that writes fails when it runs, with the error `attempt to write a readonly database` (`SQLITE_READONLY`), as in SQLite. `EXPLAIN` of such a statement does not fail. `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` fail with the same error, because they start a write transaction.
+
 ```sql
 PRAGMA query_only = 1;    -- enable read-only mode
 PRAGMA query_only = 0;    -- disable read-only mode
@@ -423,7 +427,9 @@ PRAGMA query_only = 0;    -- disable read-only mode
 Legacy SQLite naming pragmas, kept for compatibility. Each is a per-connection boolean.
 As in SQLite, `full_column_names` is off by default and `short_column_names` is on by
 default. The read form returns `0` or `1`. A write enables the flag for `ON`, `TRUE`,
-`YES` (case-insensitively) or any positive number, and disables it for anything else.
+`YES` (case-insensitively) or a number without a minus sign whose integer part fits in
+32 bits and is not a multiple of 256. It disables it for anything else, also for a
+negative number. The other flag pragmas read their value in the same way.
 
 ```sql
 PRAGMA full_column_names;      -- 0

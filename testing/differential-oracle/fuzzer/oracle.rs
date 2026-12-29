@@ -36,6 +36,9 @@ pub enum OracleResult {
     PassWithUnnestingInvariant,
     /// EXPLAIN failed in at least one engine, so neither engine ran the statement.
     Skipped(String),
+    /// Turso failed in a way that the known gap explains. SQLite did not run
+    /// the statement, so that both databases stay the same.
+    AcceptedGap(KnownGap),
     /// The oracle check passed but with a warning (e.g., LIMIT without ORDER BY).
     Warning(String),
     /// The oracle check failed with a reason.
@@ -659,6 +662,11 @@ fn check_differential_inner(
 
     let transaction_was_open = !turso_conn.get_auto_commit();
     let turso_result = DifferentialOracle::execute_turso(turso_conn, &stmt.sql);
+    if let (QueryResult::Error(turso_error), Some(gap)) = (&turso_result, stmt.turso_overflow_gap) {
+        if *turso_error == turso_core::LimboError::IntegerOverflow.to_string() {
+            return OracleResult::AcceptedGap(gap);
+        }
+    }
     let (sqlite_result, sqlite_invalid_utf8) =
         DifferentialOracle::execute_sqlite_reporting_invalid_utf8(sqlite_conn, &stmt.sql);
 
@@ -1420,7 +1428,7 @@ fn from_items(
                 };
                 (alias(as_).or(Some(table_name)), chosen)
             }
-            SelectTable::TableCall(qualified, _, as_) => (
+            SelectTable::TableCall(qualified, _, as_, _) => (
                 alias(as_).or_else(|| Some(lowercase(&qualified.name))),
                 Vec::new(),
             ),
@@ -1799,6 +1807,7 @@ mod tests {
             unordered_limit_reason: Some("limit_order_by_scalar_subquery".to_string()),
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         };
         let turso =
             QueryResult::Rows(ResultSet::new(1, vec![Row(vec![QueryValue::Integer(1)])]).unwrap());
@@ -1830,6 +1839,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         };
         let oracle = DifferentialOracle;
 
@@ -1912,6 +1922,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         };
 
         let result = check_differential(
@@ -1955,6 +1966,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         }
     }
 
@@ -1992,6 +2004,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         };
         let check =
             |rowids| check_differential(&turso_conn, &sqlite_conn, &schema, &write, false, rowids);
@@ -2001,6 +2014,69 @@ mod tests {
             |rowids| foreign_key_violations_differ(&turso_conn, &sqlite_conn, rowids).is_some();
         assert!(violations_differ(HiddenRowids::Compare));
         assert!(!violations_differ(HiddenRowids::Ignore));
+    }
+
+    #[test]
+    fn an_overflow_in_a_subquery_that_sqlite_skips_is_accepted_without_the_write() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-subquery-overflow.db");
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "t",
+                vec![ColumnDef::new("a", DataType::Integer).primary_key()],
+            ))
+            .table(Table::new(
+                "s",
+                vec![ColumnDef::new("x", DataType::Integer)],
+            ))
+            .build();
+        let setup = [
+            "CREATE TABLE t(a INTEGER PRIMARY KEY)",
+            "CREATE TABLE s(x INTEGER)",
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO s VALUES (-9223372036854775808)",
+        ];
+        for sql in setup {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        // SQLite never runs the subquery, so it updates the row. Turso runs
+        // the subquery, and abs() of the smallest integer overflows.
+        let mut write = GeneratedStatement {
+            sql: "UPDATE t SET a = 2 WHERE CASE WHEN 1 THEN 1 \
+                  ELSE 1 IN (SELECT 1 FROM s WHERE abs(x)) END"
+                .to_string(),
+            is_ddl: false,
+            mutates_data: true,
+            has_unordered_limit: false,
+            unordered_limit_reason: None,
+            check_unnesting_invariant: false,
+            written_table: None,
+            turso_overflow_gap: Some(KnownGap::SubqueryRunsWhereSqliteSkipsIt),
+        };
+        let check = |stmt: &GeneratedStatement| {
+            check_differential(
+                &turso_conn,
+                &sqlite_conn,
+                &schema,
+                stmt,
+                false,
+                HiddenRowids::Compare,
+            )
+        };
+
+        assert!(matches!(
+            check(&write),
+            OracleResult::AcceptedGap(KnownGap::SubqueryRunsWhereSqliteSkipsIt)
+        ));
+        let unchanged =
+            QueryResult::Rows(ResultSet::new(1, vec![Row(vec![QueryValue::Integer(1)])]).unwrap());
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT a FROM t"),
+            unchanged
+        );
+
+        write.turso_overflow_gap = None;
+        assert!(check(&write).is_fail());
     }
 
     #[test]
@@ -2594,6 +2670,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         };
 
         let result = check_differential(
@@ -2680,6 +2757,7 @@ mod tests {
                 unordered_limit_reason: None,
                 check_unnesting_invariant: true,
                 written_table: None,
+                turso_overflow_gap: None,
             };
             assert!(
                 check_subquery_unnesting_invariant(&conn, &stmt)
@@ -2712,6 +2790,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: true,
             written_table: None,
+            turso_overflow_gap: None,
         };
         assert!(
             check_subquery_unnesting_invariant(&conn, &non_equality).is_none(),
@@ -2815,6 +2894,7 @@ mod tests {
                 unordered_limit_reason: None,
                 check_unnesting_invariant: false,
                 written_table: None,
+                turso_overflow_gap: None,
             };
             let result = check_differential(
                 &turso_conn,

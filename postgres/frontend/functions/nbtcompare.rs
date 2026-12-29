@@ -22,14 +22,12 @@ use turso_core::{Result, Value};
 
 use crate::functions::call::Call;
 use crate::functions::datum;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     btboolcmp, btint2cmp, btint4cmp, btint8cmp, btint48cmp, btint84cmp, btint24cmp, btint42cmp,
     btint28cmp, btint82cmp, btoidcmp, btcharcmp,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 fn btboolcmp(call: &Call<'_>) -> Result<Value> {
     let a = call.bool(0);

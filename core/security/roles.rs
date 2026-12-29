@@ -16,6 +16,9 @@
 //! [`crate::AccessStatement::CreateRole`]. A dialect that keeps no roles, such
 //! as SQLite's, has only the built-in ids and refuses `CREATE ROLE`.
 
+use crate::sync::{Arc, Mutex};
+use crate::turso_assert;
+
 /// The role a new connection runs as. The program that opens the connection
 /// chooses it; SQL cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,5 +60,91 @@ impl RoleId {
     pub const fn dialect_builtin(id: i64) -> Self {
         assert!(id < Self::PUBLIC.0, "a built-in role id must be below -1");
         RoleId(id)
+    }
+}
+
+/// The role that needs USAGE on a schema for a qualified name, such as `app` in `app.f()`.
+/// The catalog and the typer share one value, so their lookups check the same role.
+/// A value without a statement role keeps no shared state, because none of its lookups
+/// needs USAGE. Most statements have such a value, also each statement of a dialect
+/// without roles, so most statements allocate no state for it.
+#[derive(Debug, Clone)]
+pub struct UsageRole(Option<Arc<Mutex<UsageState>>>);
+
+/// The roles of a [UsageRole].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UsageState {
+    /// The statement's role, when it is a user's role and not a superuser. SQL function
+    /// bodies are looked up as this role, as PostgreSQL binds them as the caller.
+    statement: Option<RoleId>,
+    /// The role that a lookup needs now: the statement's role, or None in a stored
+    /// definition (such as a policy) or while compiling something as the superuser.
+    current: Option<RoleId>,
+}
+
+impl UsageState {
+    /// No lookup needs USAGE.
+    pub(crate) const NONE: UsageState = UsageState {
+        statement: None,
+        current: None,
+    };
+}
+
+impl UsageRole {
+    /// A value with no role: no lookup needs USAGE. The value keeps no shared state,
+    /// thus it cannot get a role later. [UsageRole::of_statement] makes a value with a
+    /// role.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    /// A value whose lookups need USAGE of `role`, the statement's role.
+    pub(crate) fn of_statement(role: RoleId) -> Self {
+        Self(Some(Arc::new(Mutex::new(UsageState {
+            statement: Some(role),
+            current: Some(role),
+        }))))
+    }
+
+    /// The role that a qualified name lookup needs now, or None.
+    pub fn get(&self) -> Option<RoleId> {
+        self.0.as_ref().and_then(|state| state.lock().current)
+    }
+
+    /// Sets the role that a lookup needs now, and returns the old one. A value
+    /// without a statement role only gets None, because the role that a lookup
+    /// needs is None or the statement's role.
+    pub(crate) fn replace(&self, role: Option<RoleId>) -> Option<RoleId> {
+        match &self.0 {
+            Some(state) => std::mem::replace(&mut state.lock().current, role),
+            None => {
+                turso_assert!(
+                    role.is_none(),
+                    "a usage role without a statement role cannot need USAGE"
+                );
+                None
+            }
+        }
+    }
+
+    /// The statement's role, or None.
+    pub(crate) fn statement_role(&self) -> Option<RoleId> {
+        self.0.as_ref().and_then(|state| state.lock().statement)
+    }
+
+    /// Sets both roles, and returns the old ones. A value without a statement role
+    /// only gets [UsageState::NONE], the state that the compilation as the superuser
+    /// sets and then restores.
+    pub(crate) fn replace_state(&self, state: UsageState) -> UsageState {
+        match &self.0 {
+            Some(shared) => std::mem::replace(&mut *shared.lock(), state),
+            None => {
+                turso_assert!(
+                    state == UsageState::NONE,
+                    "a usage role without a statement role cannot need USAGE"
+                );
+                UsageState::NONE
+            }
+        }
     }
 }

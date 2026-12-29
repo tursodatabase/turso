@@ -1,0 +1,817 @@
+# Ordered-set aggregates: percentile_disc, percentile_cont and mode with
+# WITHIN GROUP. The engine sorts the rows of each group by the key of WITHIN
+# GROUP, and the final functions of orderedsetaggs.c read the sorted values.
+# The last digit of some percentile_cont results depends on the processor of
+# the PostgreSQL server: gcc computes `a * b + c` with one rounding on aarch64 and with two on x86-64.
+# tursopg rounds once on every processor. One test here shows that, and does
+# not run against PostgreSQL. The other tests have the same result both ways.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE os (id int PRIMARY KEY, g int, x int, f float8, s text, i interval, n numeric, c text COLLATE "C");
+    INSERT INTO os VALUES
+        (1, 1, 1, 1.5, 'a', '1 day', 1.1, 'B'),
+        (2, 1, 2, 2.5, 'b', '2 days', 2.2, 'a'),
+        (3, 1, 2, 3.5, 'b', '4 days', 3.3, 'a'),
+        (4, 2, 10, NULL, 'c', NULL, NULL, 'b'),
+        (5, 2, NULL, 10, NULL, '1 hour', 5, 'B'),
+        (6, 3, NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+setup many {
+    CREATE TABLE om (id int PRIMARY KEY, g int, x int, f float8, s text);
+    CREATE INDEX om_g ON om (g);
+    INSERT INTO om SELECT i, i % 4, (i * 7) % 11, (i * 13 % 17)::float8 / 2, chr(97 + (i * 5) % 7) FROM generate_series(1, 60) AS gs(i);
+    INSERT INTO om VALUES (100, 9, NULL, NULL, NULL), (101, 9, NULL, NULL, NULL);
+}
+
+@setup rows
+test ordered-set-aggregates-of-each-group {
+    SELECT g,
+           percentile_disc(0.5) WITHIN GROUP (ORDER BY x),
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY x),
+           mode() WITHIN GROUP (ORDER BY s),
+           percentile_cont(0.25) WITHIN GROUP (ORDER BY i),
+           percentile_disc(0.5) WITHIN GROUP (ORDER BY n)
+    FROM os GROUP BY g ORDER BY g;
+}
+expect {
+    1|2|2|b|1 day 12:00:00|2.2
+    2|10|10|c|01:00:00|5
+    3|||||
+}
+
+@setup rows
+test ordered-set-aggregate-result-types {
+    SELECT pg_typeof(percentile_cont(0.5) WITHIN GROUP (ORDER BY x)),
+           pg_typeof(percentile_disc(0.5) WITHIN GROUP (ORDER BY x)),
+           pg_typeof(mode() WITHIN GROUP (ORDER BY s)),
+           pg_typeof(percentile_cont(0.5) WITHIN GROUP (ORDER BY n)),
+           pg_typeof(percentile_cont(0.5) WITHIN GROUP (ORDER BY i)),
+           pg_typeof(percentile_disc(0.5) WITHIN GROUP (ORDER BY n))
+    FROM os;
+}
+expect {
+    double precision|integer|text|double precision|interval|numeric
+}
+
+@setup rows
+test ordered-set-aggregates-of-no-row-are-null {
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) IS NULL,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY f) IS NULL,
+           mode() WITHIN GROUP (ORDER BY s) IS NULL
+    FROM os WHERE false;
+}
+expect {
+    t|t|t
+}
+
+@setup rows
+test ordered-set-aggregates-of-only-null-values-are-null {
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) IS NULL,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY f) IS NULL,
+           mode() WITHIN GROUP (ORDER BY s) IS NULL
+    FROM os WHERE g = 3;
+}
+expect {
+    t|t|t
+}
+
+@setup rows
+test percentile-of-a-null-fraction-is-null {
+    SELECT percentile_cont(NULL) WITHIN GROUP (ORDER BY x) IS NULL, percentile_disc(NULL) WITHIN GROUP (ORDER BY x) IS NULL FROM os;
+}
+expect {
+    t|t
+}
+
+@setup rows
+test percentile-disc-with-descending-keys-and-nulls-first {
+    SELECT percentile_disc(0) WITHIN GROUP (ORDER BY x DESC),
+           percentile_disc(1) WITHIN GROUP (ORDER BY x DESC NULLS FIRST),
+           percentile_disc(0) WITHIN GROUP (ORDER BY x NULLS FIRST),
+           percentile_cont(0.3) WITHIN GROUP (ORDER BY f DESC)
+    FROM os;
+}
+expect {
+    10|1|1|4.15
+}
+
+@setup rows
+test percentile-disc-takes-the-first-row-at-or-after-the-fraction {
+    SELECT percentile_disc(0.9999999) WITHIN GROUP (ORDER BY x),
+           percentile_disc(1e-10) WITHIN GROUP (ORDER BY x),
+           percentile_disc(0.25) WITHIN GROUP (ORDER BY x),
+           percentile_disc(0.26) WITHIN GROUP (ORDER BY x),
+           percentile_disc(0.75) WITHIN GROUP (ORDER BY x),
+           percentile_disc(0.76) WITHIN GROUP (ORDER BY x)
+    FROM os;
+}
+expect {
+    10|1|1|2|2|10
+}
+
+@setup rows
+test mode-is-the-first-of-the-most-common-values-in-the-order {
+    SELECT mode() WITHIN GROUP (ORDER BY x DESC), mode() WITHIN GROUP (ORDER BY x),
+           mode() WITHIN GROUP (ORDER BY s DESC), mode() WITHIN GROUP (ORDER BY g), mode() WITHIN GROUP (ORDER BY g DESC)
+    FROM os;
+}
+expect {
+    2|2|b|1|1
+}
+
+@setup rows
+test mode-compares-with-the-collation-of-the-key {
+    SELECT mode() WITHIN GROUP (ORDER BY c), mode() WITHIN GROUP (ORDER BY c COLLATE "C" DESC), mode() WITHIN GROUP (ORDER BY s COLLATE "C") FROM os;
+}
+expect {
+    B|a|b
+}
+
+test mode-of-booleans-arrays-and-dates {
+    SELECT mode() WITHIN GROUP (ORDER BY b), mode() WITHIN GROUP (ORDER BY a), mode() WITHIN GROUP (ORDER BY d), percentile_disc(0.5) WITHIN GROUP (ORDER BY d)
+    FROM (VALUES (true, ARRAY[1,2], '2024-01-01'::date), (false, ARRAY[1], '2024-03-01'), (true, ARRAY[1], '2024-03-01')) AS v(b, a, d);
+}
+expect {
+    t|{1}|2024-03-01|2024-03-01
+}
+
+@setup rows
+test ordered-set-aggregate-with-filter {
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE g = 1),
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 100) IS NULL,
+           mode() WITHIN GROUP (ORDER BY x) FILTER (WHERE false) IS NULL
+    FROM os;
+}
+expect {
+    2|t|t
+}
+
+@setup rows
+test ordered-set-aggregates-with-other-aggregates {
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x), count(*), sum(x), string_agg(s, ',' ORDER BY s DESC),
+           percentile_cont(1) WITHIN GROUP (ORDER BY f), percentile_disc(0.5) WITHIN GROUP (ORDER BY x)
+    FROM os;
+}
+expect {
+    2|6|15|c,b,b,a|10|2
+}
+
+@setup rows
+test ordered-set-aggregate-of-an-expression-and-a-computed-fraction {
+    SELECT percentile_disc(0.1 + 0.4) WITHIN GROUP (ORDER BY x + 1), percentile_cont(0.5::float8) WITHIN GROUP (ORDER BY x::float8 * 2),
+           percentile_disc(0.5) WITHIN GROUP (ORDER BY x) + 1
+    FROM os;
+}
+expect {
+    3|4|3
+}
+
+@setup rows
+test ordered-set-aggregate-in-having-and-order-by {
+    SELECT g, mode() WITHIN GROUP (ORDER BY x) FROM os GROUP BY g
+    HAVING percentile_disc(0.5) WITHIN GROUP (ORDER BY x) IS NOT NULL
+    ORDER BY percentile_cont(0.5) WITHIN GROUP (ORDER BY f) DESC NULLS LAST, g;
+}
+expect {
+    2|10
+    1|2
+}
+
+@setup rows
+test ordered-set-aggregate-in-a-subquery {
+    SELECT g, (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY i.x) FROM os i WHERE i.g <= o.g) FROM os o GROUP BY g ORDER BY g;
+}
+expect {
+    1|2
+    2|2
+    3|2
+}
+
+@setup rows
+test percentile-cont-of-intervals {
+    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i), percentile_cont(1) WITHIN GROUP (ORDER BY i), percentile_cont(0.1) WITHIN GROUP (ORDER BY i DESC) FROM os;
+}
+expect {
+    1 day 12:00:00|4 days|4 days -14:24:00
+}
+
+test percentile-cont-of-infinite-values {
+    SELECT (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM (VALUES ('infinity'::float8), ('-infinity'), (1)) AS v(f)),
+           (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM (VALUES ('infinity'::float8), ('-infinity')) AS v(f)),
+           (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i) FROM (VALUES ('infinity'::interval), ('1 day')) AS v(i));
+}
+expect {
+    1|NaN|infinity
+}
+
+@skip-if postgres "these are the results of PostgreSQL on aarch64; on x86-64 the last digits differ"
+test percentile-cont-rounds-once {
+    SELECT (SELECT percentile_cont(0.37) WITHIN GROUP (ORDER BY v) FROM (VALUES (0.72::float8), (6.13)) AS t(v)),
+           (SELECT percentile_cont(0.82) WITHIN GROUP (ORDER BY v) FROM (VALUES (6.47::float8), (16.4)) AS t(v)),
+           (SELECT percentile_cont(0.26) WITHIN GROUP (ORDER BY v) FROM (VALUES (0.28::float8), (3.15)) AS t(v)),
+           (SELECT percentile_cont(0.83) WITHIN GROUP (ORDER BY v) FROM (VALUES (4.87::float8), (14.77)) AS t(v));
+}
+expect {
+    2.7217|14.612599999999999|1.0262|13.086999999999998
+}
+
+@setup many
+test ordered-set-aggregates-of-many-rows {
+    SELECT g, percentile_disc(0.5) WITHIN GROUP (ORDER BY x), percentile_cont(0.37) WITHIN GROUP (ORDER BY f),
+           mode() WITHIN GROUP (ORDER BY s), count(*),
+           percentile_disc(0.25) WITHIN GROUP (ORDER BY x DESC), string_agg(s, '' ORDER BY s DESC, id)
+    FROM om GROUP BY g ORDER BY g;
+}
+expect {
+    0|5|3.09|g|15|7|gggffeeddccbbaa
+    1|5|2.59|f|15|8|ggfffeeddccbbaa
+    2|5|2.59|d|15|9|ggffeedddccbbaa
+    3|5|3.59|b|15|8|ggffeeddccbbbaa
+    9||||2||
+}
+
+@setup many
+test ordered-set-aggregates-grouped-by-an-expression-and-by-text {
+    SELECT s, percentile_cont(0.5) WITHIN GROUP (ORDER BY f), percentile_cont(0.33) WITHIN GROUP (ORDER BY f),
+           percentile_disc(0.1) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY g % 2 DESC)
+    FROM om GROUP BY s ORDER BY s;
+}
+expect {
+    a|3.75|3.1550000000000002|7|1
+    b|3|1.9600000000000002|3|1
+    c|4|2.6550000000000002|6|1
+    d|4.5|2.8200000000000003|2|0
+    e|4.75|3.12|5|1
+    f|4.5|3.2800000000000002|1|1
+    g|4|2.7800000000000002|4|0
+    |||100|1
+}
+
+@setup many
+test ordered-set-aggregates-in-a-derived-table-and-a-cte {
+    WITH q AS (SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS p FROM om GROUP BY g)
+    SELECT (SELECT sum(p) FROM q), count(*) FROM (SELECT g, mode() WITHIN GROUP (ORDER BY s) AS m FROM om GROUP BY g) AS d WHERE m IS NOT NULL;
+}
+expect {
+    20|4
+}
+
+@setup rows
+test percentile-above-one-is-an-error {
+    SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 22003
+expect error {
+    percentile value 1\.5 is not between 0 and 1
+}
+
+@setup rows
+test percentile-above-one-is-an-error-for-no-row {
+    SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM os WHERE false;
+}
+@sqlstate 22003
+expect error {
+    percentile value 1\.5 is not between 0 and 1
+}
+
+@setup rows
+test percentile-below-zero-is-an-error-for-no-row {
+    SELECT percentile_cont(-0.1) WITHIN GROUP (ORDER BY x) FROM os WHERE false;
+}
+@sqlstate 22003
+expect error {
+    percentile value -0\.1 is not between 0 and 1
+}
+
+@setup rows
+test percentile-nan-is-an-error {
+    SELECT percentile_cont('nan') WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 22003
+expect error {
+    percentile value NaN is not between 0 and 1
+}
+
+@setup rows
+test percentile-out-of-range-is-an-error-for-each-group {
+    SELECT g, percentile_disc(2) WITHIN GROUP (ORDER BY x) FROM os GROUP BY g;
+}
+@sqlstate 22003
+expect error {
+    percentile value 2 is not between 0 and 1
+}
+
+@setup rows
+test percentile-out-of-range-is-no-error-when-there-is-no-group {
+    SELECT g, percentile_disc(2) WITHIN GROUP (ORDER BY x) FROM os WHERE false GROUP BY g;
+}
+expect {
+}
+
+@setup rows
+test ordered-set-aggregate-with-over {
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM os;
+}
+@sqlstate 0A000
+expect error {
+    OVER is not supported for ordered-set aggregate percentile_disc
+}
+
+@setup rows
+test ordered-set-aggregate-with-distinct {
+    SELECT percentile_disc(DISTINCT 0.5) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 42601
+expect error {
+    cannot use DISTINCT with WITHIN GROUP
+}
+
+@setup rows
+test ordered-set-aggregate-without-within-group {
+    SELECT percentile_disc(0.5) FROM os;
+}
+@sqlstate 42883
+expect error {
+    function percentile_disc\(numeric\) does not exist
+}
+
+@setup rows
+test mode-star-with-within-group {
+    SELECT mode(*) WITHIN GROUP (ORDER BY x) FROM os;
+}
+expect {
+    2
+}
+
+@setup rows
+test count-star-with-within-group {
+    SELECT count(*) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 42809
+expect error {
+    count is not an ordered-set aggregate, so it cannot have WITHIN GROUP
+}
+
+@setup rows
+test mode-with-two-keys {
+    SELECT mode() WITHIN GROUP (ORDER BY x, x) FROM os;
+}
+@sqlstate 42883
+expect error {
+    function mode\(integer, integer\) does not exist
+}
+
+@setup rows
+test mode-with-an-argument {
+    SELECT mode(x) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 42883
+expect error {
+    function mode\(integer, integer\) does not exist
+}
+
+@setup rows
+test percentile-cont-of-text {
+    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY s) FROM os;
+}
+@sqlstate 42883
+expect error {
+    function percentile_cont\(numeric, text\) does not exist
+}
+
+test mode-of-a-type-with-no-ordering {
+    SELECT mode() WITHIN GROUP (ORDER BY p) FROM (VALUES (point(1,1))) AS v(p);
+}
+@sqlstate 42883
+expect error {
+    could not identify an ordering operator for type point
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-grouped-column {
+    SELECT f, percentile_disc(f / 10) WITHIN GROUP (ORDER BY x) FROM os WHERE f < 5 GROUP BY f ORDER BY f;
+}
+expect {
+    1.5|1
+    2.5|2
+    3.5|2
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-subquery {
+    SELECT percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY x) FROM os;
+}
+expect {
+    2
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-grouped-column-that-is-not-selected {
+    SELECT coalesce(percentile_disc(g / 3.0) WITHIN GROUP (ORDER BY x), -1) AS p FROM os GROUP BY g ORDER BY p;
+}
+expect {
+    -1
+    1
+    10
+}
+
+@setup many
+test ordered-set-aggregate-direct-argument-is-a-grouped-column-with-index {
+    SELECT coalesce(percentile_disc(g / 10.0) WITHIN GROUP (ORDER BY x), -1) AS p FROM om GROUP BY g ORDER BY p;
+}
+expect {
+    -1
+    0
+    1
+    2
+    3
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-grouped-expression {
+    SELECT coalesce(percentile_disc(g / 3.0) WITHIN GROUP (ORDER BY x), -1) AS p FROM os GROUP BY g / 3.0 ORDER BY p;
+}
+expect {
+    -1
+    1
+    10
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-in-having {
+    SELECT g FROM os GROUP BY g HAVING percentile_disc(g / 3.0) WITHIN GROUP (ORDER BY x) > 1 ORDER BY g;
+}
+expect {
+    2
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-subquery-in-having {
+    SELECT g FROM os GROUP BY g HAVING percentile_disc((SELECT max(g) / 3.0 FROM os)) WITHIN GROUP (ORDER BY x) > 1 ORDER BY g;
+}
+expect {
+    1
+    2
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-subquery-in-order-by {
+    SELECT g FROM os GROUP BY g ORDER BY percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY x) DESC NULLS LAST;
+}
+expect {
+    2
+    1
+    3
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-has-in-subquery {
+    SELECT g, percentile_disc(CASE WHEN g IN (SELECT 1) THEN 0 ELSE 1 END) WITHIN GROUP (ORDER BY x) FROM os GROUP BY g ORDER BY g;
+}
+expect {
+    1|1
+    2|10
+    3|
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-an-outer-column {
+    SELECT o.id, (SELECT percentile_disc(o.g / 3.0) WITHIN GROUP (ORDER BY i.x) FROM os i WHERE i.g = o.g) FROM os o ORDER BY o.id;
+}
+expect {
+    1|1
+    2|1
+    3|1
+    4|10
+    5|10
+    6|
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-of-an-outer-aggregate {
+    SELECT coalesce((SELECT percentile_disc(os.g / 3.0) WITHIN GROUP (ORDER BY os.x)), -1) AS p FROM os GROUP BY g ORDER BY p;
+}
+expect {
+    -1
+    1
+    10
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-grouped-constant {
+    SELECT 0.75 AS pct, percentile_cont(0.75) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (2), (2), (5)) AS v(x) GROUP BY 1;
+    SELECT g, 0.5, percentile_disc(0.5) WITHIN GROUP (ORDER BY x), percentile_disc(1) WITHIN GROUP (ORDER BY x) FROM os GROUP BY g, 2 ORDER BY g;
+    SELECT ARRAY[0.5, 1], percentile_disc(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY x) FROM os GROUP BY 1;
+    SELECT 0.5 FROM os GROUP BY 1 HAVING percentile_disc(0.5) WITHIN GROUP (ORDER BY x) = 2;
+}
+expect {
+    0.75|2.75
+    1|0.5|2|2
+    2|0.5|10|10
+    3|0.5||
+    {0.5,1}|{2,10}
+    0.5
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-a-grouped-parameter {
+    PREPARE p(float8) AS SELECT $1, percentile_disc($1) WITHIN GROUP (ORDER BY x) FROM os GROUP BY 1;
+    EXECUTE p(0.5);
+    EXECUTE p(1);
+}
+expect {
+    0.5|2
+    1|10
+}
+
+# The key and FILTER decide which query computes the aggregate, and the direct argument does not.
+@setup rows
+test ordered-set-aggregate-direct-argument-is-an-outer-column-with-a-constant-key {
+    SELECT g, (SELECT percentile_disc(o.g / 3.0) WITHIN GROUP (ORDER BY 1) FROM os) FROM os AS o GROUP BY g ORDER BY g;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-of-an-outer-aggregate-reads-an-inner-column {
+    SELECT (SELECT percentile_disc(i.g / 3.0) WITHIN GROUP (ORDER BY o.x) FROM os AS i LIMIT 1) FROM os AS o;
+}
+@sqlstate 42803
+expect error {
+    outer-level aggregate cannot contain a lower-level variable in its direct arguments
+}
+
+# The query has one row, so it does not sort, but it still computes the aggregate.
+@setup rows
+test ordered-set-aggregate-direct-argument-has-a-subquery-in-order-by-of-one-row {
+    SELECT count(*) FROM os WHERE g = 1 ORDER BY percentile_disc(CASE WHEN 1 IN (SELECT 1) THEN 0.5 ELSE 1 END) WITHIN GROUP (ORDER BY x);
+    SELECT count(*) FROM os WHERE g = 1 ORDER BY percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY x);
+    SELECT EXISTS (SELECT count(*) FROM os ORDER BY percentile_disc(CASE WHEN 1 IN (SELECT 1) THEN 0.5 ELSE 1 END) WITHIN GROUP (ORDER BY x));
+}
+expect {
+    3
+    3
+    t
+}
+
+@setup rows
+test ordered-set-aggregate-direct-argument-subquery-above-one-in-order-by-of-one-row {
+    SELECT count(*) FROM os ORDER BY percentile_disc((SELECT 2)) WITHIN GROUP (ORDER BY x);
+}
+@sqlstate 22003
+expect error {
+    percentile value 2 is not between 0 and 1
+}
+
+@setup rows
+test percentile-disc-of-an-array-of-fractions {
+    SELECT percentile_disc(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY x) FROM os;
+}
+expect {
+    {2,10}
+}
+
+@setup rows
+test percentile-cont-of-an-array-of-fractions {
+    SELECT percentile_cont(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY x) FROM os;
+}
+expect {
+    {2,10}
+}
+
+@setup rows
+test percentile-of-an-array-keeps-the-order-of-the-fractions {
+    SELECT percentile_cont(ARRAY[1, 0, 0.5, 0]) WITHIN GROUP (ORDER BY x),
+           percentile_disc(ARRAY[1, 0, 0.5, 0]) WITHIN GROUP (ORDER BY s),
+           percentile_cont(ARRAY[0.5, 0.1]) WITHIN GROUP (ORDER BY i DESC) FROM os;
+}
+expect {
+    {10,1,2,1}|{c,a,b,a}|{"2 days -12:00:00","4 days -14:24:00"}
+}
+
+@setup rows
+test percentile-of-an-array-of-each-group {
+    SELECT g, percentile_disc(ARRAY[0.1, 0.5, 0.9]) WITHIN GROUP (ORDER BY x DESC),
+           percentile_cont(ARRAY[0, 0.5]) WITHIN GROUP (ORDER BY f) FILTER (WHERE f > 2) FROM os GROUP BY g ORDER BY g;
+}
+expect {
+    1|{2,2,1}|{2.5,3}
+    2|{10,10,10}|{10,10}
+    3||
+}
+
+@setup rows
+test percentile-of-an-array-with-null-fractions {
+    SELECT percentile_disc(ARRAY[NULL, 0.5, NULL]) WITHIN GROUP (ORDER BY s),
+           percentile_cont(ARRAY[NULL, NULL]::float8[]) WITHIN GROUP (ORDER BY x),
+           percentile_cont(NULL::float8[]) WITHIN GROUP (ORDER BY i) IS NULL FROM os;
+}
+expect {
+    {NULL,b,NULL}|{NULL,NULL}|t
+}
+
+@setup rows
+test percentile-of-an-empty-array-is-an-empty-array {
+    SELECT percentile_disc('{}'::float8[]) WITHIN GROUP (ORDER BY s), percentile_cont('{}'::float8[]) WITHIN GROUP (ORDER BY x),
+           percentile_cont('{}'::float8[]) WITHIN GROUP (ORDER BY i) FROM os;
+}
+expect {
+    {}|{}|{}
+}
+
+# translate writes the braces as parentheses, because this file format reads two open braces as a
+# repeat count.
+@setup rows
+test percentile-of-an-array-has-the-shape-of-the-array {
+    SELECT translate(percentile_cont(ARRAY[[0.5, 0], [1, NULL]]) WITHIN GROUP (ORDER BY x)::text, '{}', '()'),
+           translate(percentile_disc(ARRAY[[[0.5], [0]]]) WITHIN GROUP (ORDER BY s)::text, '{}', '()'),
+           percentile_cont('[0:1]={0,1}'::float8[]) WITHIN GROUP (ORDER BY i),
+           translate(percentile_disc('[-1:0][2:2]={ {0}, {1} }'::float8[]) WITHIN GROUP (ORDER BY x)::text, '{}', '()') FROM os;
+}
+expect {
+    ((2,1),(10,NULL))|(((b),(a)))|[0:1]={01:00:00,"4 days"}|[-1:0][2:2]=((1),(10))
+}
+
+@setup rows
+test percentile-of-an-array-result-types {
+    CREATE TYPE pm AS ENUM ('sad', 'ok');
+    CREATE DOMAIN pd AS int;
+    SELECT pg_typeof(percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x)), pg_typeof(percentile_cont('{}'::float8[]) WITHIN GROUP (ORDER BY i)),
+           pg_typeof(percentile_disc(ARRAY[0.5]) WITHIN GROUP (ORDER BY n)), pg_typeof(percentile_disc(ARRAY[0.5]) WITHIN GROUP (ORDER BY x::pd)) FROM os;
+    SELECT percentile_disc(ARRAY[0, 1]) WITHIN GROUP (ORDER BY m) || 'ok'::pm FROM (VALUES ('ok'::pm), ('sad')) AS v(m);
+    SELECT percentile_disc(ARRAY[0, 1]) WITHIN GROUP (ORDER BY n), percentile_disc(ARRAY[0, 1]) WITHIN GROUP (ORDER BY x::pd) FROM os;
+}
+expect {
+    double precision[]|interval[]|numeric[]|pd[]
+    {sad,ok,ok}
+    {1.1,5}|{1,10}
+}
+
+# Without a value, a fraction out of range is no error, unlike a single fraction.
+@setup rows
+test percentile-of-an-array-of-no-value-is-null {
+    SELECT percentile_disc(ARRAY[2]) WITHIN GROUP (ORDER BY x) IS NULL, percentile_cont(ARRAY[2]) WITHIN GROUP (ORDER BY f) IS NULL FROM os WHERE false;
+    SELECT percentile_disc('{}'::float8[]) WITHIN GROUP (ORDER BY x) IS NULL, percentile_cont(ARRAY[2]) WITHIN GROUP (ORDER BY i) IS NULL FROM os WHERE g = 3;
+}
+expect {
+    t|t
+    t|t
+}
+
+@setup rows
+test percentile-of-an-array-with-a-fraction-above-one {
+    SELECT percentile_disc(ARRAY[0.5, 1.5]) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 22003
+expect error {
+    percentile value 1\.5 is not between 0 and 1
+}
+
+@setup rows
+test percentile-of-an-array-with-a-fraction-below-zero {
+    SELECT percentile_cont(ARRAY[[0.5], [-0.1]]) WITHIN GROUP (ORDER BY i) FROM os;
+}
+@sqlstate 22003
+expect error {
+    percentile value -0\.1 is not between 0 and 1
+}
+
+@setup rows
+test percentile-of-an-array-with-a-nan-fraction {
+    SELECT percentile_cont(ARRAY[NULL, 'nan'::float8]) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 22003
+expect error {
+    percentile value NaN is not between 0 and 1
+}
+
+@setup rows
+test percentile-of-an-array-checks-all-fractions-first {
+    SELECT percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY i) FROM (VALUES ('178000000 years'::interval), ('-178000000 years')) AS v(i);
+}
+@sqlstate 22003
+expect error {
+    percentile value 2 is not between 0 and 1
+}
+
+@setup rows
+test percentile-of-an-array-with-an-interval-out-of-range {
+    SELECT percentile_cont(ARRAY[1, 0.5]) WITHIN GROUP (ORDER BY i) FROM (VALUES ('178000000 years'::interval), ('-178000000 years')) AS v(i);
+}
+@sqlstate 22008
+expect error {
+    interval out of range
+}
+
+# The key values differ by 1, so the result shows how the position between two rows is rounded.
+# It is the same on x86-64 and aarch64. A single fraction 0.23 gives 2.15 on aarch64.
+@setup rows
+test percentile-cont-of-an-array-rounds-the-position {
+    SELECT percentile_cont(ARRAY[0.23, 0.29, 0.66, 0.67]) WITHIN GROUP (ORDER BY v) FROM generate_series(1, 6) AS t(v);
+}
+expect {
+    {2.1500000000000004,2.45,4.300000000000001,4.35}
+}
+
+@setup rows
+test percentile-disc-of-an-array-with-an-array-key {
+    SELECT percentile_disc(ARRAY[0.5]) WITHIN GROUP (ORDER BY ARRAY[x]) FROM os;
+}
+@sqlstate 42704
+expect error {
+    could not find array type for data type integer\[\]
+}
+
+@setup rows
+test percentile-of-an-array-that-reads-a-grouped-column-or-a-subquery {
+    SELECT g, percentile_disc(ARRAY[0, g / 3.0]) WITHIN GROUP (ORDER BY x), percentile_disc((SELECT array_agg(v) FROM (VALUES (1), (0)) AS a(v))) WITHIN GROUP (ORDER BY x) FROM os GROUP BY g ORDER BY g;
+}
+expect {
+    1|{1,1}|{2,1}
+    2|{10,10}|{10,10}
+    3||
+}
+
+# One group with more rows than the sort keeps in memory (2 MB), so the sort writes them to its
+# temporary file. That starts below 90,000 rows of a float8 key and 10,000 rows of a text key of
+# 100 characters.
+@setup rows
+test percentiles-and-mode-of-a-large-group {
+    SELECT count(*), percentile_cont(ARRAY[0, 0.25, 0.5, 1]) WITHIN GROUP (ORDER BY v / 4.0::float8)
+    FROM (SELECT g * 7919 % 100003 AS v FROM generate_series(1, 100000) AS g) AS q;
+    SELECT count(*), right(percentile_disc(0.3) WITHIN GROUP (ORDER BY lpad(v::text, 100, '0')), 5),
+           right(mode() WITHIN GROUP (ORDER BY lpad((v % 1000)::text, 100, '0')), 5)
+    FROM (SELECT g * 7919 % 100003 AS v FROM generate_series(1, 12000) AS g) AS q;
+}
+expect {
+    100000|{0.25,6250.1875,12500.125,25000.5}
+    12000|29996|00002
+}
+
+# PostgreSQL runs the statements below. tursopg fails on them with 0A000.
+
+@setup rows
+@compat-gap "function:percentile_disc"
+test ordered-set-aggregate-direct-argument-depends-on-a-grouped-primary-key {
+    SELECT id, percentile_disc(f / 10) WITHIN GROUP (ORDER BY x) FROM os GROUP BY id ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|2
+    4|
+    5|
+    6|
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+}
+
+@setup rows
+@compat-gap "function:percentile_disc"
+test ordered-set-aggregate-direct-argument-is-a-correlated-subquery {
+    SELECT g, percentile_disc((SELECT os.g / 3.0)) WITHIN GROUP (ORDER BY x) FROM os GROUP BY g ORDER BY g;
+}
+expect {
+    1|1
+    2|10
+    3|
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate with a subquery that reads a column of an outer query
+}
+
+@setup rows
+@compat-gap "function:percentile_disc"
+test ordered-set-aggregate-direct-argument-is-an-ungrouped-column {
+    SELECT percentile_disc(f) WITHIN GROUP (ORDER BY x) FROM os;
+}
+@sqlstate 42803
+expect error {
+    column "os\.f" must appear in the GROUP BY clause or be used in an aggregate function
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+}
+
+@setup rows
+@compat-gap "function:rank"
+test hypothetical-set-aggregate {
+    SELECT rank(2) WITHIN GROUP (ORDER BY x), dense_rank(2) WITHIN GROUP (ORDER BY x), percent_rank(2) WITHIN GROUP (ORDER BY x), cume_dist(2) WITHIN GROUP (ORDER BY x) FROM os;
+}
+expect {
+    2|2|0.16666666666666666|0.5714285714285714
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function rank\("any"\) is not supported
+}

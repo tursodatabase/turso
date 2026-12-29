@@ -24,7 +24,7 @@ use crate::functions::error::{ereport, ERRCODE_INVALID_TEXT_REPRESENTATION};
 use crate::functions::hashfn::{hash_any, hash_any_extended};
 use crate::functions::pqformat::Message;
 use crate::functions::xid::strtoul;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     tidin,
@@ -43,8 +43,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashtid,
     hashtidextended,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// PostgreSQL's `ItemPointerData`, with the two halves of the block number
 /// as one number. The order of the fields is the order of the type:

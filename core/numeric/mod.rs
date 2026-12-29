@@ -1,7 +1,6 @@
 use crate::util::trim_ascii_whitespace;
 use crate::{turso_debug_assert, types::AsValueRef, Value, ValueRef};
 
-pub(crate) mod decimal;
 pub mod double;
 
 use double::Double;

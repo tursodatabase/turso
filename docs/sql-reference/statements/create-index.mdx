@@ -51,6 +51,10 @@ A composite index is useful when queries filter or sort by multiple columns. The
 
 In the PostgreSQL frontend, an index cannot have a `json` column or a column of a domain over `json`: `CREATE INDEX` fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
 
+In the PostgreSQL frontend, an index also cannot have a column of type `timetz`, `money`, `bit`, `varbit`, `pg_lsn`, `macaddr8` or `oidvector`, or a column of a domain over one of these types: `CREATE INDEX` fails with SQLSTATE `0A000`, where PostgreSQL makes the index. The same is true for an array column, except when the elements are of type `smallint`, `integer`, `bigint`, `oid`, `"char"`, `numeric`, `real`, `double precision`, `interval`, `inet`, `cidr`, `macaddr` or `character`, of an enum type, or of a domain over one of these types. A `jsonb` column and an `int2vector` column can be keys of an index, as in PostgreSQL.
+
+In the PostgreSQL frontend, a column of an enum type can be a key of an index. The index keeps the values in the order of the labels of the type, and a comparison with a label searches it.
+
 ## NULL Ordering {#nulls-first-last}
 
 <Info>

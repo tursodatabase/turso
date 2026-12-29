@@ -1,0 +1,79 @@
+@database :memory:
+
+# `x = ANY (subquery)` and `x IN (subquery)` are one sublink in PostgreSQL:
+# the grammar writes IN as an ANY sublink with no operator name, and
+# transformSubLink names its operator `=`. The other operators with ANY or
+# ALL of a subquery are other sublinks. The expected rows are PostgreSQL
+# 18.7's.
+
+setup ints_and_bigints {
+    CREATE TABLE a (i int4);
+    CREATE TABLE b (k int8);
+    INSERT INTO a VALUES (1), (2), (NULL);
+    INSERT INTO b VALUES (1), (3);
+}
+
+@setup ints_and_bigints
+test equals-any-of-a-subquery-of-another-integer-type {
+    SELECT i FROM a WHERE i = ANY (SELECT k FROM b);
+    SELECT i FROM a WHERE i = SOME (SELECT k FROM b);
+}
+expect {
+    1
+    1
+}
+
+@setup ints_and_bigints
+test equals-any-of-a-subquery-gives-null-for-a-null {
+    SELECT i, i = ANY (SELECT k FROM b) FROM a ORDER BY i;
+    SELECT i FROM a WHERE NOT (i = ANY (SELECT k FROM b));
+}
+expect {
+    1|t
+    2|f
+    |
+    2
+}
+
+@setup ints_and_bigints
+@compat-gap "syntax:any-subquery"
+test less-than-any-of-a-subquery {
+    SELECT i FROM a WHERE i < ANY (SELECT k FROM b) ORDER BY i;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a comparison with ANY or ALL of a subquery is not supported
+}
+
+# `<> ALL (subquery)` means NOT IN, but it is an ALL sublink, not the NOT of
+# an ANY sublink.
+@setup ints_and_bigints
+@compat-gap "syntax:any-subquery"
+test not-equals-all-of-a-subquery {
+    SELECT i FROM a WHERE i <> ALL (SELECT k FROM b) ORDER BY i;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a comparison with ANY or ALL of a subquery is not supported
+}
+
+# An operator name with a schema is looked up as written.
+@setup ints_and_bigints
+@compat-gap "syntax:any-subquery"
+test equals-any-with-a-schema-on-the-operator {
+    SELECT i FROM a WHERE i OPERATOR(pg_catalog.=) ANY (SELECT k FROM b);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a comparison with ANY or ALL of a subquery is not supported
+}

@@ -41,6 +41,7 @@ fn statement(sql: &str, kind: Kind) -> GeneratedStatement {
         unordered_limit_reason: None,
         check_unnesting_invariant: false,
         written_table: None,
+        turso_overflow_gap: None,
     }
 }
 

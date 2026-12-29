@@ -18,7 +18,7 @@
 
 use crate::bki::{Catalog, Token};
 
-const CREATE: &str = "CREATE OR REPLACE FUNCTION";
+pub(crate) const CREATE: &str = "CREATE OR REPLACE FUNCTION";
 
 /// The type names of SQL that `pg_type` names differently.
 const TYPE_ALIASES: [(&str, &str); 7] = [
@@ -31,11 +31,11 @@ const TYPE_ALIASES: [(&str, &str); 7] = [
     ("real", "float4"),
 ];
 
-struct Signature {
-    name: String,
+pub(crate) struct Signature {
+    pub(crate) name: String,
     /// The types of the arguments that are in `proargtypes`, as written.
-    input_types: Vec<String>,
-    defaults: Vec<String>,
+    pub(crate) input_types: Vec<String>,
+    pub(crate) defaults: Vec<String>,
 }
 
 /// Sets the argument defaults of the rows of `pg_proc` that the file gives
@@ -124,7 +124,7 @@ pub(crate) fn apply(catalogs: &mut [Catalog], system_functions: &str) -> Result<
     Ok(())
 }
 
-fn type_oids(catalogs: &[Catalog]) -> Result<Vec<(String, u32)>, String> {
+pub(crate) fn type_oids(catalogs: &[Catalog]) -> Result<Vec<(String, u32)>, String> {
     let types = catalogs
         .iter()
         .find(|catalog| catalog.name == "pg_type")
@@ -150,7 +150,7 @@ fn type_oids(catalogs: &[Catalog]) -> Result<Vec<(String, u32)>, String> {
         .collect()
 }
 
-fn type_oid(type_oids: &[(String, u32)], written: &str) -> Result<u32, String> {
+pub(crate) fn type_oid(type_oids: &[(String, u32)], written: &str) -> Result<u32, String> {
     let (element, is_array) = match written.strip_suffix("[]") {
         Some(element) => (element.trim(), true),
         None => (written, false),
@@ -199,7 +199,7 @@ fn signatures(system_functions: &str) -> Result<Vec<Signature>, String> {
     Ok(signatures)
 }
 
-fn read_argument(argument: &str, signature: &mut Signature) -> Result<(), String> {
+pub(crate) fn read_argument(argument: &str, signature: &mut Signature) -> Result<(), String> {
     let (declaration, default) = match argument.split_once("DEFAULT") {
         Some((declaration, default)) => (declaration.trim(), Some(default.trim())),
         None => (argument, None),
@@ -231,7 +231,7 @@ fn is_type_name(text: &str) -> bool {
     !text.contains(' ') || TYPE_ALIASES.iter().any(|(alias, _)| *alias == text)
 }
 
-fn without_comments(text: &str) -> String {
+pub(crate) fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("/*") {
@@ -246,7 +246,7 @@ fn without_comments(text: &str) -> String {
 }
 
 /// The position of the parenthesis that closes the one at `open`.
-fn matching_paren(text: &str, open: usize) -> Result<usize, String> {
+pub(crate) fn matching_paren(text: &str, open: usize) -> Result<usize, String> {
     let mut depth = 0;
     let mut quote = None;
     for (position, c) in text.char_indices().skip_while(|(at, _)| *at < open) {
@@ -267,7 +267,7 @@ fn matching_paren(text: &str, open: usize) -> Result<usize, String> {
     Err("an argument list does not end".to_string())
 }
 
-fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0;
     let mut quote = None;

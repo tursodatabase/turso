@@ -1,0 +1,337 @@
+# An equi-join on keys of PostgreSQL types. PostgreSQL runs a hash join for an
+# operator with oprcanhash: the key of each row is the result of the hash
+# support function of its type in a hash operator family of the operator
+# (pg_amop, pg_amproc), and the operator tests each pair of rows with equal
+# keys. Values that the operator calls equal have the same hash also when
+# their stored forms differ: numeric 1.0 and 1.00, float8 0 and -0, bpchar
+# with and without trailing blanks, int4 and int8. A NULL key matches no key.
+# The `=` of bit has no hash operator family, so no hash join runs it.
+# PostgreSQL 18.7 gave every expected result.
+
+@database :memory:
+
+setup keys {
+    CREATE TABLE ja (id int, i4 int4, i8 int8, n numeric, t text, c bpchar(5), f float8, v varchar(10), d date, bt bit(3));
+    CREATE TABLE jb (id int, i4 int4, i8 int8, n numeric, t text, c bpchar(5), f float8, v varchar(10), d date, bt bit(3));
+    INSERT INTO ja VALUES (1, 1, 1, 1.0, 'a', 'a', 0, 'a', '2024-01-01', '001'), (2, 2, 2, 2.50, 'b', 'b  ', '-0', 'b', '2024-01-02', '010'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (4, 4, 4, 100, 'A', 'd', 'NaN', 'd', '2024-01-04', '100'), (5, 5, 5, 'NaN', 'e', 'e', 'Infinity', 'e', '2024-01-05', '101');
+    INSERT INTO jb VALUES (10, 1, 1, 1.00, 'a', 'a    ', '-0', 'a', '2024-01-01', '001'), (20, 2, 2, 2.5, 'B', 'b', 0, 'b', '2024-01-02', '011'), (30, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (40, 4, 4, 1e2, 'A', 'D', 'NaN', 'd', '2024-01-05', '100'), (50, 1, 5, 'NaN', 'e', 'e', 'Infinity', 'x', '2024-01-05', '101'), (60, 7, 7, 7, 'z', 'z', 7, 'z', '2024-01-07', '111');
+}
+
+# The tables are large enough that the hash table of a debug build does not
+# hold them in memory, so the join also reads the rows that it wrote to disk.
+setup many {
+    CREATE TABLE ga (x int4, n numeric, t text);
+    CREATE TABLE gb (x int8, n numeric, t text);
+    INSERT INTO ga SELECT g, g, 'v' || g FROM generate_series(1, 3000) g;
+    INSERT INTO gb SELECT g, (g || '.00')::numeric, 'v' || g FROM generate_series(1, 3000) g;
+}
+
+@setup keys
+test int4-keys-join-and-null-keys-match-nothing {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.i4 = jb.i4 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    1|50
+    2|20
+    4|40
+}
+
+@setup keys
+test int4-key-joins-int8-key {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.i4 = jb.i8 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    4|40
+    5|50
+}
+
+@setup keys
+test int8-key-joins-int4-key {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.i8 = jb.i4 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    1|50
+    2|20
+    4|40
+}
+
+@setup keys
+test numeric-keys-join-by-value-and-nan-joins-nan {
+    SELECT ja.id, jb.id, ja.n, jb.n FROM ja JOIN jb ON ja.n = jb.n ORDER BY 1, 2;
+}
+expect {
+    1|10|1.0|1.00
+    2|20|2.50|2.5
+    4|40|100|100
+    5|50|NaN|NaN
+}
+
+@setup keys
+test text-keys-join {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.t = jb.t ORDER BY 1, 2;
+}
+expect {
+    1|10
+    4|40
+    5|50
+}
+
+@setup keys
+test bpchar-keys-join-without-their-trailing-blanks {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.c = jb.c ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    5|50
+}
+
+@setup keys
+test float8-zero-joins-minus-zero-and-nan-joins-nan {
+    SELECT ja.id, jb.id, ja.f, jb.f FROM ja JOIN jb ON ja.f = jb.f ORDER BY 1, 2;
+}
+expect {
+    1|10|0|-0
+    1|20|0|0
+    2|10|-0|-0
+    2|20|-0|0
+    4|40|NaN|NaN
+    5|50|Infinity|Infinity
+}
+
+@setup keys
+test varchar-keys-join {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.v = jb.v ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    4|40
+}
+
+@setup keys
+test varchar-key-joins-text-key {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.v = jb.t ORDER BY 1, 2;
+}
+expect {
+    1|10
+    5|50
+}
+
+@setup keys
+test date-keys-join {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.d = jb.d ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    5|40
+    5|50
+}
+
+@setup keys
+test bit-keys-join-with-no-hash-operator-family {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.bt = jb.bt ORDER BY 1, 2;
+}
+expect {
+    1|10
+    4|40
+    5|50
+}
+
+@setup keys
+test two-keys-join {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.i4 = jb.i4 AND ja.t = jb.t ORDER BY 1, 2;
+}
+expect {
+    1|10
+    4|40
+}
+
+@setup keys
+test key-and-another-term-join {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.i4 = jb.i4 AND ja.id * 10 < jb.id ORDER BY 1, 2;
+}
+expect {
+    1|50
+}
+
+@setup keys
+test expression-key-joins {
+    SELECT ja.id, jb.id FROM ja JOIN jb ON ja.i4 + 1 = jb.i4 ORDER BY 1, 2;
+}
+expect {
+    1|20
+}
+
+@setup keys
+test key-in-where-joins {
+    SELECT ja.id, jb.id FROM ja, jb WHERE ja.n = jb.n AND jb.id > 10 ORDER BY 1, 2;
+}
+expect {
+    2|20
+    4|40
+    5|50
+}
+
+@setup keys
+test left-join-on-numeric-keys {
+    SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON ja.n = jb.n ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    3|
+    4|40
+    5|50
+}
+
+@setup keys
+test left-join-on-two-keys {
+    SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON ja.i4 = jb.i8 AND ja.t = jb.t ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|
+    3|
+    4|40
+    5|50
+}
+
+@setup keys
+test left-join-on-a-key-and-another-term {
+    SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON ja.f = jb.f AND jb.id > 10 ORDER BY 1, 2;
+}
+expect {
+    1|20
+    2|20
+    3|
+    4|40
+    5|50
+}
+
+@setup keys
+test left-join-then-where-on-the-right-table {
+    SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON ja.n = jb.n WHERE jb.id IS NULL OR jb.id > 20 ORDER BY 1, 2;
+}
+expect {
+    3|
+    4|40
+    5|50
+}
+
+@setup keys
+test right-join-on-bpchar-keys {
+    SELECT ja.id, jb.id FROM ja RIGHT JOIN jb ON ja.c = jb.c ORDER BY 2, 1;
+}
+expect {
+    1|10
+    2|20
+    |30
+    |40
+    5|50
+    |60
+}
+
+@setup keys
+test full-join-on-numeric-keys {
+    SELECT ja.id, jb.id FROM ja FULL JOIN jb ON ja.n = jb.n ORDER BY 1 NULLS LAST, 2;
+}
+expect {
+    1|10
+    2|20
+    3|
+    4|40
+    5|50
+    |30
+    |60
+}
+
+@setup keys
+test full-join-on-two-keys {
+    SELECT ja.id, jb.id FROM ja FULL JOIN jb ON ja.i8 = jb.i4 AND ja.t = jb.t ORDER BY 1 NULLS LAST, 2;
+}
+expect {
+    1|10
+    2|
+    3|
+    4|40
+    5|
+    |20
+    |30
+    |50
+    |60
+}
+
+@setup keys
+test exists-on-a-numeric-key {
+    SELECT id FROM ja WHERE EXISTS (SELECT 1 FROM jb WHERE jb.n = ja.n) ORDER BY 1;
+}
+expect {
+    1
+    2
+    4
+    5
+}
+
+@setup keys
+test not-exists-on-a-numeric-key {
+    SELECT id FROM ja WHERE NOT EXISTS (SELECT 1 FROM jb WHERE jb.n = ja.n) ORDER BY 1;
+}
+expect {
+    3
+}
+
+@setup keys
+test not-exists-on-two-keys {
+    SELECT id FROM ja WHERE NOT EXISTS (SELECT 1 FROM jb WHERE jb.f = ja.f AND jb.t = ja.t) ORDER BY 1;
+}
+expect {
+    2
+    3
+}
+
+@setup keys
+test three-tables-join-on-keys-of-three-types {
+    SELECT ja.id, jb.id, j3.id FROM ja JOIN jb ON ja.n = jb.n JOIN jb j3 ON j3.t = ja.t AND j3.i8 = jb.i4 ORDER BY 1, 2, 3;
+}
+expect {
+    1|10|10
+    4|40|40
+}
+
+@setup keys
+test volatile-key-term-joins {
+    SELECT count(*) FROM ja JOIN jb ON ja.i4 = jb.i4 + (random() * 0)::int4;
+}
+expect {
+    4
+}
+
+@setup many
+test many-numeric-keys-of-other-scales-join {
+    SELECT count(*), sum(ga.x) FROM ga JOIN gb ON ga.n = gb.n;
+}
+expect {
+    3000|4501500
+}
+
+@setup many
+test many-rows-join-on-two-keys-of-other-types {
+    SELECT count(*) FROM ga JOIN gb ON ga.x = gb.x AND ga.t = gb.t;
+}
+expect {
+    3000
+}
+
+@setup many
+test many-rows-left-join-on-an-expression-key {
+    SELECT count(*), count(gb.x) FROM ga LEFT JOIN gb ON ga.n = gb.n + 1;
+}
+expect {
+    3000|2999
+}

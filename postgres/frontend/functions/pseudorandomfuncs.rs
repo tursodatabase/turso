@@ -27,11 +27,11 @@ use turso_core::{Result, Value};
 use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_INVALID_PARAMETER_VALUE};
-use crate::functions::float::float8out_internal;
+use crate::functions::float::percent_g;
 use crate::functions::pg_strong_random::pg_strong_random;
 use crate::functions::pseudotypes::void;
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 use pg_prng::{
     pg_prng_double, pg_prng_double_normal, pg_prng_fseed, pg_prng_int64_range, pg_prng_seed,
@@ -39,8 +39,6 @@ use pg_prng::{
 };
 
 pub(super) const PORTS: &[Port] = ports![setseed, drandom, drandom_normal, int4random, int8random];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The generator that all the random functions of one session share: the
 /// static variables `prng_state` and `prng_seed_set` of the C file. It is
@@ -175,14 +173,6 @@ fn lower_bound_above_upper_bound() -> turso_core::LimboError {
         ERRCODE_INVALID_PARAMETER_VALUE,
         "lower bound must be less than or equal to upper bound",
     )
-}
-
-/// `value` as the conversion `%g` of PostgreSQL's `snprintf` writes it: 6
-/// significant digits, `NaN` and `Infinity`. `float8out_internal` writes
-/// `DBL_DIG + extra_float_digits` significant digits with the same code
-/// when `extra_float_digits` is not positive, and `DBL_DIG` is 15.
-fn percent_g(value: f64) -> String {
-    float8out_internal(value, 6 - 15)
 }
 
 #[cfg(test)]

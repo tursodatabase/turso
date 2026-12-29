@@ -179,34 +179,6 @@ impl Registers {
             .decode_into_registers_after(column, dests, nan_policy)
     }
 
-    /// Decode a field from a blob register, or write NULL for a missing field.
-    // StructField and UnionExtract run this for each row. See decode_column.
-    #[inline(always)]
-    pub(super) fn decode_blob_column(
-        &mut self,
-        source: usize,
-        offset: usize,
-        column: usize,
-        dest: usize,
-    ) -> crate::Result<()> {
-        let nan_policy = self.nan_policy;
-        let (source, dests) = self.read_and_write(source, dest..dest + 1);
-        let dest = &mut dests[0];
-        let decoded = match source.get_value() {
-            Value::Blob(blob) => {
-                ValueIterator::new(&blob[offset..])?.nth_into_register(column, dest, nan_policy)
-            }
-            _ => None,
-        };
-        match decoded {
-            Some(result) => result,
-            None => {
-                dest.set_null();
-                Ok(())
-            }
-        }
-    }
-
     // Only the decoders above can borrow unguarded outputs. Each gives this
     // register file's rule to the record decoder, which applies it to each
     // REAL as it writes it. A value written before an error follows the rule.
@@ -517,15 +489,6 @@ mod tests {
                 assert_eq!(registers.decode_record_columns(source, 1, 1..3).unwrap(), 1);
                 assert!(registers[1].get_value().is_nan());
             }
-
-            // Struct and union fields arrive inside opaque blobs, not scalar values.
-            let mut blob = crate::alloc::vec![42];
-            blob.extend_from_slice(record.get_payload());
-            registers.set_blob(0, blob).unwrap();
-            registers.decode_blob_column(0, 1, 1, 1).unwrap();
-            assert!(registers[1].get_value().is_nan());
-            registers.decode_blob_column(0, 1, 2, 1).unwrap();
-            assert!(registers[1].is_null());
         }
     }
 
@@ -554,12 +517,6 @@ mod tests {
                 assert_eq!(registers.decode_record_columns(source, 1, 1..3).unwrap(), 1);
                 assert!(registers[1].is_null());
             }
-            let mut blob = crate::alloc::vec![42];
-            blob.extend_from_slice(record.get_payload());
-            registers.set_blob(0, blob).unwrap();
-            registers.set_int(1, 99);
-            registers.decode_blob_column(0, 1, 1, 1).unwrap();
-            assert!(registers[1].is_null());
         }
     }
 

@@ -16,7 +16,7 @@ use crate::functions::lsyscache::CSTRINGOID;
 use crate::functions::numutils::pg_strtoint32;
 
 /// `MAXDIM`: the largest number of dimensions of an array.
-pub(super) const MAXDIM: usize = 6;
+pub(crate) const MAXDIM: usize = 6;
 
 /// `MaxAllocSize`: the largest size in bytes of one value.
 pub(super) const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;

@@ -56,6 +56,7 @@ mod seek;
 
 use body::emit_unmatched_row_conditions_and_loop;
 pub(crate) use body::LoopBodyEmitter;
+pub(super) use close::emit_null_rows;
 pub(crate) use close::CloseLoop;
 use close::{emit_autoindex, AutoIndexResult};
 use in_seek::{
@@ -65,7 +66,7 @@ use in_seek::{
 pub(crate) use init::{init_distinct, InitLoop};
 use multi_index::emit_multi_index_scan_loop;
 pub(crate) use open::OpenLoop;
-use seek::{encode_seek_keys_for_custom_types, InValuesSkip, SeekEmitter};
+use seek::{InValuesSkip, SeekEmitter};
 
 #[derive(Debug)]
 pub(super) struct LeftJoinMetadata {

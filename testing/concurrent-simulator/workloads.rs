@@ -1097,6 +1097,59 @@ impl Workload for ScanSimWriteWorkload {
     }
 }
 
+/// A table of counters. Each row has a large `pad`, so the rows are on many pages and a
+/// checkpoint copies many pages.
+pub(crate) const COUNTER_SIM_TABLE: &str = "counter_sim";
+pub(crate) const COUNTER_SIM_ROWS: i64 = 64;
+const COUNTER_SIM_PAD_BYTES: usize = 1000;
+
+/// The schema and the rows of `COUNTER_SIM_TABLE`. All counters start at 0.
+pub fn counter_sim_schema() -> Vec<(String, String)> {
+    let rows: Vec<String> = (1..=COUNTER_SIM_ROWS)
+        .map(|k| format!("({k}, 0, zeroblob({COUNTER_SIM_PAD_BYTES}))"))
+        .collect();
+    vec![
+        (
+            COUNTER_SIM_TABLE.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {COUNTER_SIM_TABLE} \
+                 (k INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad BLOB)"
+            ),
+        ),
+        (
+            format!("{COUNTER_SIM_TABLE}_rows"),
+            format!(
+                "INSERT OR IGNORE INTO {COUNTER_SIM_TABLE} (k, n, pad) VALUES {}",
+                rows.join(", ")
+            ),
+        ),
+    ]
+}
+
+/// Add 1 to a random counter, in or out of a transaction.
+pub struct CounterIncrementWorkload;
+
+impl Workload for CounterIncrementWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::CounterIncrement {
+            key: rng.random_range(1..=COUNTER_SIM_ROWS),
+        })
+    }
+}
+
+/// Read all counters. `CounterIncrementsNotLost` checks the values.
+pub struct CounterReadWorkload;
+
+impl Workload for CounterReadWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, _rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::CounterRead)
+    }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
+}
+
 /// Compare the rows of `SCAN_SIM_TABLE` that several access paths return, using
 /// [`Operation::CompareScans`].
 pub struct ScanSimCompareWorkload;

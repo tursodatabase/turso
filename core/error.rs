@@ -73,7 +73,8 @@ pub struct ConstraintViolation {
     pub message: String,
     pub table_name: Option<String>,
     pub constraint_name: Option<String>,
-    pub index_name: Option<String>,
+    /// The index that found a duplicate key. None for the key of a rowid table.
+    pub index: Option<crate::sync::Arc<crate::schema::Index>>,
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
@@ -116,7 +117,7 @@ impl ConstraintViolation {
             message,
             table_name: None,
             constraint_name: None,
-            index_name: None,
+            index: None,
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,
@@ -139,14 +140,6 @@ pub struct DialectError {
     /// What the user can do about the error, which a dialect may report
     /// apart from the message.
     pub hint: Option<String>,
-}
-
-/// A text that is not a label of an enum type. `type_name` is the name of
-/// the type without quotes.
-#[derive(Debug, Clone)]
-pub struct InvalidEnumLabel {
-    pub type_name: String,
-    pub label: String,
 }
 
 /// A DROP that was refused because other objects depend on what it drops.
@@ -229,10 +222,59 @@ pub enum LimboError {
     SequenceExhausted(Box<SequenceExhausted>),
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a table, a view or an index that does not exist, or
+    /// a table that its FROM clause does not have.
+    #[error("{0}")]
+    UndefinedTable(String),
+    #[error("sequence \"{name}\" does not exist")]
+    UndefinedSequence { name: String },
     /// A statement names a column that its table does not have. The message
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    #[error("{0}")]
+    UndefinedFunction(String),
+    /// An expression reads a parameter in a place that has none.
+    #[error("there is no parameter ${0}")]
+    UndefinedParameter(u32),
+    /// A name refers to a database, or to a namespace of one, that the
+    /// connection does not have.
+    #[error("no such database: {name}")]
+    UndefinedDatabase { name: String },
+    #[error("No such index: {name}")]
+    UndefinedIndex { name: String },
+    /// A column name without its table, or a name in ORDER BY, can mean more
+    /// than one column.
+    #[error("{0}")]
+    AmbiguousColumn(String),
+    /// A statement creates a table, a view, an index or a sequence whose name
+    /// another one has.
+    #[error("{0}")]
+    DuplicateTable(String),
+    #[error("{0}")]
+    DuplicateColumn(String),
+    #[error("{0}")]
+    DuplicateSchema(String),
+    /// A statement creates an object that exists and that is none of the
+    /// other duplicates, such as a type, an enum label or a trigger.
+    #[error("{0}")]
+    DuplicateObject(String),
+    /// The search path has no namespace to create an object in.
+    #[error("no schema has been selected to create in")]
+    NoSchemaToCreateIn,
+    /// An aggregate function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedAggregate(String),
+    /// A window function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedWindowFunction(String),
+    /// A clause refers to a column that exists, but not for that clause, such
+    /// as ORDER BY with a position after the last result column.
+    #[error("{0}")]
+    InvalidColumnReference(String),
+    /// A text that is not valid JSON.
+    #[error("malformed JSON")]
+    MalformedJson,
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -256,6 +298,10 @@ pub enum LimboError {
     EnvVarError(#[from] std::env::VarError),
     #[error("{0}")]
     TxError(String),
+    /// ROLLBACK TO or RELEASE names a savepoint that does not exist. Like
+    /// `TxError`, it does not roll back the transaction.
+    #[error("no such savepoint: {name}")]
+    UndefinedSavepoint { name: String },
     #[error("cannot {op} - no transaction is active")]
     NoActiveTransaction { op: &'static str },
     #[error("cannot start a transaction within a transaction")]
@@ -270,9 +316,6 @@ pub enum LimboError {
     ParseFloatError(#[from] std::num::ParseFloatError),
     #[error("Parse error: {0}")]
     InvalidDate(String),
-    /// A date or time field is out of range, such as `2024-02-30`.
-    #[error("Parse error: {0}")]
-    DatetimeFieldOverflow(String),
     #[error("Parse error: {0}")]
     InvalidTime(String),
     #[error("Modifier parsing error: {0}")]
@@ -312,38 +355,11 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
-    /// A text that is not a label of an enum type.
-    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
-    InvalidEnumLabel(Box<InvalidEnumLabel>),
     /// A number does not fit its type, such as a numeric with too many digits.
     #[error("{0}")]
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
-    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
-    #[error("{0}")]
-    ArrayShape(String),
-    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
-    #[error("cannot accumulate null arrays")]
-    ArrayNullInput,
-    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
-    #[error("{0}")]
-    ArrayOperand(String),
-    /// A function that does not search or change an array of more than one dimension: 0A000.
-    #[error("{0}")]
-    ArrayDimensionsUnsupported(String),
-    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
-    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
-    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
-    /// A text that is not the text of an array.
-    #[error("malformed array literal: \"{0}\"")]
-    MalformedArrayLiteral(String),
-    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
-    #[error("array size exceeds the maximum allowed (134217727)")]
-    ArraySizeTooLarge,
-    /// An array has a bound that does not fit its 32-bit subscripts.
-    #[error("array {which} bound is too large: {bound}")]
-    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -626,23 +642,38 @@ pub(crate) const fn cold_return<T>(v: T) -> T {
     v
 }
 
-/// Builds the error for [bail_parse_error!]. The message is formatted here, out
-/// of line, so that the many functions that can fail with a parse error do not
+#[macro_export]
+macro_rules! bail_parse_error {
+    ($($arg:tt)*) => {
+        $crate::error::bail_error!(ParseError, $($arg)*)
+    };
+}
+
+/// Returns an error of a variant of [LimboError] that holds only a message:
+/// `bail_error!(UndefinedTable, "no such table: {name}")`.
+macro_rules! bail_error {
+    ($variant:ident, $($arg:tt)*) => {
+        return $crate::error::cold_return(Err($crate::error::error_with_message(
+            $crate::LimboError::$variant,
+            format_args!($($arg)*),
+        ).into()))
+    };
+}
+pub(crate) use bail_error;
+
+/// Builds the error for [bail_error!]. The message is formatted here, out of
+/// line, so that the many functions that can fail with such an error do not
 /// each hold the formatting temporaries in their stack frames. This matters
 /// for the functions that translate expressions, which recurse once per level
 /// of an expression.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub(crate) fn parse_error(message: std::fmt::Arguments<'_>) -> LimboError {
-    LimboError::ParseError(std::fmt::format(message))
-}
-
-#[macro_export]
-macro_rules! bail_parse_error {
-    ($($arg:tt)*) => {
-        return $crate::error::cold_return(Err($crate::error::parse_error(format_args!($($arg)*)).into()))
-    };
+pub(crate) fn error_with_message(
+    variant: fn(String) -> LimboError,
+    message: std::fmt::Arguments<'_>,
+) -> LimboError {
+    variant(std::fmt::format(message))
 }
 
 #[macro_export]
@@ -766,11 +797,198 @@ impl LimboError {
         }
     }
 
+    /// Whether the error is a `ParseError`, or has one of the types that core
+    /// returned as a `ParseError` before the type existed. Code that handles
+    /// every statement that core refuses to compile calls this method, so
+    /// that it handles the same errors when one of them gets its own type.
+    /// The match has no wildcard: a new error type must choose a side.
+    pub fn is_parse_error(&self) -> bool {
+        match self {
+            Self::ParseError(..)
+            | Self::UndefinedTable(..)
+            | Self::UndefinedSequence { .. }
+            | Self::UndefinedColumn(..)
+            | Self::UndefinedFunction(..)
+            | Self::UndefinedParameter(..)
+            | Self::DuplicateTable(..)
+            | Self::DuplicateColumn(..)
+            | Self::DuplicateSchema(..)
+            | Self::DuplicateObject(..)
+            | Self::NoSchemaToCreateIn
+            | Self::MalformedJson
+            | Self::AmbiguousColumn(..)
+            | Self::MisusedAggregate(..)
+            | Self::MisusedWindowFunction(..)
+            | Self::InvalidColumnReference(..) => true,
+            Self::Corrupt(..)
+            | Self::NotADB
+            | Self::InternalError(..)
+            | Self::IoBackendUnavailable(..)
+            | Self::SqlError(..)
+            | Self::CacheError(..)
+            | Self::DatabaseFull
+            | Self::SequenceExhausted(..)
+            | Self::UndefinedDatabase { .. }
+            | Self::UndefinedIndex { .. }
+            | Self::NotSupported(..)
+            | Self::InvalidFunctionType { .. }
+            | Self::LexerError(..)
+            | Self::ConversionError(..)
+            | Self::EnvVarError(..)
+            | Self::TxError(..)
+            | Self::UndefinedSavepoint { .. }
+            | Self::NoActiveTransaction { .. }
+            | Self::TransactionAlreadyActive
+            | Self::CompletionError(..)
+            | Self::LockingError(..)
+            | Self::ParseIntError(..)
+            | Self::ParseFloatError(..)
+            | Self::InvalidDate(..)
+            | Self::InvalidTime(..)
+            | Self::InvalidModifier(..)
+            | Self::InvalidArgument(..)
+            | Self::InvalidFormatter(..)
+            | Self::PermissionDenied(..)
+            | Self::Constraint(..)
+            | Self::DatatypeMismatch
+            | Self::ConstraintViolation(..)
+            | Self::ForeignKeyConstraint(..)
+            | Self::Raise(..)
+            | Self::RaiseIgnore
+            | Self::ExtensionError(..)
+            | Self::IntegerOverflow
+            | Self::DivisionByZero
+            | Self::InvalidTextRepresentation(..)
+            | Self::NumberOutOfRange(..)
+            | Self::TooBig
+            | Self::TableLocked
+            | Self::ReadOnly
+            | Self::Busy
+            | Self::StatementsInProgress(..)
+            | Self::Interrupt
+            | Self::BusySnapshot
+            | Self::Conflict(..)
+            | Self::SchemaUpdated
+            | Self::SchemaConflict
+            | Self::Page1NotAlloc
+            | Self::TxTerminated
+            | Self::WriteWriteConflict
+            | Self::CommitDependencyAborted
+            | Self::NoSuchTransactionID(..)
+            | Self::NullValue
+            | Self::InvalidColumnType
+            | Self::InvalidBlobSize(..)
+            | Self::BlobHandleExpired
+            | Self::PlanningError(..)
+            | Self::CheckpointFailed(..)
+            | Self::UnsupportedEncoding(..)
+            | Self::OutOfMemory
+            | Self::Dialect(..)
+            | Self::DependentObjects(..)
+            | Self::UndefinedObject { .. }
+            | Self::WrongObjectType(..) => false,
+        }
+    }
+
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {
         match self {
             Self::ForeignKeyConstraint(_) => true,
             Self::ConstraintViolation(violation) => violation.kind == ConstraintKind::ForeignKey,
             _ => false,
+        }
+    }
+
+    /// Whether the SQL of a statement raised the error, because a value that
+    /// it reads or writes is wrong, or because a constraint or a trigger
+    /// refused a row. It is false for an error of the engine, the storage, the
+    /// schema or the transaction, such as an IO error, `Busy` or `Interrupt`,
+    /// and for a feature that is not supported. The match has no wildcard: a
+    /// new error type must choose a side.
+    pub(crate) fn is_raised_by_statement(&self) -> bool {
+        match self {
+            Self::Constraint(..)
+            | Self::ConstraintViolation(..)
+            | Self::ForeignKeyConstraint(..)
+            | Self::Raise(..)
+            | Self::DatatypeMismatch
+            | Self::IntegerOverflow
+            | Self::DivisionByZero
+            | Self::InvalidTextRepresentation(..)
+            | Self::MalformedJson
+            | Self::NumberOutOfRange(..)
+            | Self::TooBig
+            | Self::InvalidDate(..)
+            | Self::InvalidTime(..)
+            | Self::InvalidModifier(..)
+            | Self::InvalidArgument(..)
+            | Self::InvalidFormatter(..)
+            | Self::ConversionError(..)
+            | Self::ParseIntError(..)
+            | Self::ParseFloatError(..)
+            | Self::NullValue
+            | Self::SequenceExhausted(..)
+            | Self::ExtensionError(..)
+            | Self::Dialect(..) => true,
+            Self::Corrupt(..)
+            | Self::NotADB
+            | Self::InternalError(..)
+            | Self::IoBackendUnavailable(..)
+            | Self::SqlError(..)
+            | Self::CacheError(..)
+            | Self::DatabaseFull
+            | Self::ParseError(..)
+            | Self::UndefinedTable(..)
+            | Self::UndefinedSequence { .. }
+            | Self::UndefinedColumn(..)
+            | Self::AmbiguousColumn(..)
+            | Self::MisusedAggregate(..)
+            | Self::MisusedWindowFunction(..)
+            | Self::InvalidColumnReference(..)
+            | Self::UndefinedFunction(..)
+            | Self::UndefinedParameter(..)
+            | Self::UndefinedDatabase { .. }
+            | Self::UndefinedIndex { .. }
+            | Self::DuplicateTable(..)
+            | Self::DuplicateColumn(..)
+            | Self::DuplicateSchema(..)
+            | Self::DuplicateObject(..)
+            | Self::NoSchemaToCreateIn
+            | Self::NotSupported(..)
+            | Self::InvalidFunctionType { .. }
+            | Self::LexerError(..)
+            | Self::EnvVarError(..)
+            | Self::TxError(..)
+            | Self::UndefinedSavepoint { .. }
+            | Self::NoActiveTransaction { .. }
+            | Self::TransactionAlreadyActive
+            | Self::CompletionError(..)
+            | Self::LockingError(..)
+            | Self::PermissionDenied(..)
+            | Self::RaiseIgnore
+            | Self::TableLocked
+            | Self::ReadOnly
+            | Self::Busy
+            | Self::StatementsInProgress(..)
+            | Self::Interrupt
+            | Self::BusySnapshot
+            | Self::Conflict(..)
+            | Self::SchemaUpdated
+            | Self::SchemaConflict
+            | Self::Page1NotAlloc
+            | Self::TxTerminated
+            | Self::WriteWriteConflict
+            | Self::CommitDependencyAborted
+            | Self::NoSuchTransactionID(..)
+            | Self::InvalidColumnType
+            | Self::InvalidBlobSize(..)
+            | Self::BlobHandleExpired
+            | Self::PlanningError(..)
+            | Self::CheckpointFailed(..)
+            | Self::UnsupportedEncoding(..)
+            | Self::OutOfMemory
+            | Self::DependentObjects(..)
+            | Self::UndefinedObject { .. }
+            | Self::WrongObjectType(..) => false,
         }
     }
 }

@@ -1,0 +1,107 @@
+# Casts between int4 and oid or a reg* type. pg_cast makes them
+# binary-coercible, but an int4 is signed and an oid is unsigned: -5 as an
+# oid is 4294967291, and 4294967291 as an int4 is -5.
+
+@database :memory:
+
+setup ints {
+    CREATE TABLE ints (x int4);
+    INSERT INTO ints VALUES (-2147483648), (-5), (0), (1), (2147483647);
+}
+
+test negative-int4-constant-to-oid {
+    SELECT (-5)::int4::oid, 1::oid = (-5)::int4, hashoid((-2147483648)::int4::oid);
+}
+expect {
+    4294967291|f|-1524351049
+}
+
+test large-oid-constant-to-int4 {
+    SELECT 4294967291::oid::int4, ((-1)::int4::oid)::regtype::oid;
+}
+expect {
+    -5|4294967295
+}
+
+@setup ints
+test int4-column-to-oid-and-back {
+    SELECT x, x::oid, x::oid::int4 FROM ints ORDER BY x::oid;
+}
+expect {
+    0|0|0
+    1|1|1
+    2147483647|2147483647|2147483647
+    -2147483648|2147483648|-2147483648
+    -5|4294967291|-5
+}
+
+@setup ints
+test int4-column-to-regclass {
+    SELECT x::regclass::oid FROM ints WHERE x < 0 ORDER BY 1;
+}
+expect {
+    2147483648
+    4294967291
+}
+
+@setup ints
+test int4-column-compared-as-oid {
+    SELECT count(*) FROM ints WHERE x::oid > 2147483647::oid;
+}
+expect {
+    2
+}
+
+@setup ints
+test int4-column-equal-to-an-oid {
+    SELECT x FROM ints WHERE x::oid = 4294967291::oid;
+}
+expect {
+    -5
+}
+
+# A domain has the stored form of its base type, so an int4 cast to a domain
+# over oid converts as a cast to oid does.
+test int4-to-domain-over-oid {
+    CREATE DOMAIN oid_domain AS oid;
+    SELECT (-1)::int4::oid_domain, ((-1)::int4::oid_domain)::text;
+}
+expect {
+    4294967295|4294967295
+}
+
+test oid-to-domain-over-int4 {
+    CREATE DOMAIN int4_domain AS int4;
+    SELECT 4294967295::oid::int4_domain, 4294967295::oid::int4_domain + 1;
+}
+expect {
+    -1|0
+}
+
+test int4-to-domain-over-regclass {
+    CREATE DOMAIN regclass_domain AS regclass;
+    SELECT ((-1)::int4::regclass_domain)::oid;
+}
+expect {
+    4294967295
+}
+
+test insert-int4-into-column-of-domain-over-oid {
+    CREATE DOMAIN oid_domain AS oid CHECK (VALUE > 5);
+    CREATE TABLE oid_domains (x oid_domain);
+    INSERT INTO oid_domains VALUES (-1);
+    SELECT x, x > 5 FROM oid_domains;
+}
+expect {
+    4294967295|t
+}
+
+test insert-oid-into-column-of-domain-over-int4 {
+    CREATE DOMAIN int4_domain AS int4 CHECK (VALUE < 0);
+    CREATE TABLE int4_domains (x int4_domain);
+    INSERT INTO int4_domains VALUES (4294967295::oid);
+    SELECT x, x < 0 FROM int4_domains;
+}
+expect {
+    -1|t
+}

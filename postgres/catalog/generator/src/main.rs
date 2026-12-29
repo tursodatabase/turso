@@ -1,5 +1,5 @@
 //! Writes `postgres/catalog/src/generated.rs` and
-//! `postgres/catalog/src/errcodes.rs` from the files of
+//! `postgres/parser/errcodes.rs` from the files of
 //! `postgres/catalog/upstream` and from `postgres/catalog/raised-errcodes.txt`.
 //!
 //!     cargo run -p turso_pg_catalog_gen
@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
     let pin_oids = read(&path("upstream/pin_oids.h"))?;
     let errcodes = read(&path("upstream/errcodes.txt"))?;
     let raised_errcodes = read(&path("raised-errcodes.txt"))?;
-    let errcodes_output = path("src/errcodes.rs");
+    let errcodes_output = path("../parser/errcodes.rs");
 
     let code = turso_pg_catalog_gen::generate(&Upstream {
         bki: &bki,

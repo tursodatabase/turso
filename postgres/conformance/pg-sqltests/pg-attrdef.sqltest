@@ -137,9 +137,6 @@ expect {
 }
 
 # PostgreSQL keeps the number of a column when an earlier column is dropped.
-# Turso gives the later columns new numbers in pg_attribute, and adnum
-# follows them.
-@compat-gap "syntax:alter-table"
 test pg-attrdef-adnum-follows-a-dropped-column {
     CREATE TABLE t (a int DEFAULT 1, b int DEFAULT 2, c int, d int DEFAULT 4);
     CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass AND adnum = 4;
@@ -151,10 +148,6 @@ test pg-attrdef-adnum-follows-a-dropped-column {
 expect {
     1|a|1|f
     4|d|4|t
-}
-expect @tursopg {
-    1|a|1|f
-    3|d|4|t
 }
 
 test pg-attrdef-drop-of-the-last-column-keeps-the-other-rows {
@@ -276,4 +269,18 @@ test pg-attrdef-default-of-a-new-column-reaches-information-schema {
 expect {
     a|
     b|5
+}
+
+# A generated column that names its table follows the new name of the table.
+test generated-column-that-names-its-table-follows-a-table-rename {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (t.a * 2) STORED);
+    ALTER TABLE t RENAME TO u;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'u'::regclass;
+    ALTER TABLE u RENAME COLUMN a TO t;
+    INSERT INTO u (t) VALUES (3);
+    SELECT t, b, pg_get_expr(adbin, adrelid) FROM u, pg_attrdef WHERE adrelid = 'u'::regclass;
+}
+expect {
+    (a * 2)
+    3|6|(t * 2)
 }

@@ -162,7 +162,7 @@ fn current_pos_is_only_row_of_seek_key(
                     target_values.iter(),
                     current_values.iter(),
                     &index_info.key_info[..target.column_count()],
-                )
+                )?
                 .is_eq()
             }
         }
@@ -1100,6 +1100,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Call it only when the seek key matches at most one row: the B-tree then has no other
     /// visible match, so the seek does not read the B-tree. A later step positions the B-tree
     /// past the row.
+    #[spec(requires: self.eq_bound.as_ref().is_some_and(|bound| bound.one_row))]
     fn land_on_visible_mvcc_head(&mut self, dir: IterationDirection) -> Result<bool> {
         let Some(key) = self.walkable_key(&self.dual_peek.mvcc_peek).cloned() else {
             return Ok(false);
@@ -1286,6 +1287,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     ///
     /// Returns the copy of the row when the entry where it stops is visible and comes
     /// first. The walk then lands on the MvStore head.
+    #[spec(ensures: |out| !matches!(out, Ok(Some(_)))
+        || matches!(self.dual_peek.mvcc_peek, CursorPeek::Raw { .. }))]
     fn skip_hidden_mvcc_entries(&mut self, dir: IterationDirection) -> Result<Option<Option<Row>>> {
         let take_payload = self.take_eq_payload();
         let Self {
@@ -2035,14 +2038,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         panic!("RowKey::Record requires Index cursor type");
                     };
                     if index_info.has_rowid {
-                        match sortable_key.key.last_value() {
-                            Some(Ok(crate::types::ValueRef::Numeric(
-                                crate::numeric::Numeric::Integer(rowid),
-                            ))) => Some(rowid),
-                            _ => {
-                                crate::bail_parse_error!("Failed to parse rowid from index record")
-                            }
-                        }
+                        Some(crate::types::index_rowid(sortable_key.key.get_payload())?)
                     } else {
                         crate::bail_parse_error!("Indexes without rowid are not supported in MVCC");
                     }
@@ -2213,7 +2209,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         let row_id = match key {
             BTreeKey::TableRowId((rowid, _)) => RowID::new(self.table_id, RowKey::Int(*rowid)),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
                     panic!("BTreeKey::IndexKey requires Index cursor type");
                 };
@@ -2242,7 +2238,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 )
             }
             MvccCursorType::Index(_) => {
-                let BTreeKey::IndexKey(_) = key else {
+                let (BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_)) = key else {
                     return Err(LimboError::InternalError(
                         "Index cursor requires an IndexKey".to_string(),
                     )

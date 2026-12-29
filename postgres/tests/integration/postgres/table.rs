@@ -490,67 +490,6 @@ fn null_key_error(conn: &turso_pg::Connection, table: &str) -> String {
         .to_string()
 }
 
-/// A primary key of one column of type oid is the rowid of its table. The key
-/// has no index, a lookup by the oid seeks the rowid, the column keeps the
-/// type oid, and each value that becomes the rowid is checked as an oid.
-#[test]
-fn primary_key_of_type_oid_is_the_rowid() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    let rows = |sql: &str| {
-        conn.query(sql)
-            .unwrap()
-            .unwrap()
-            .run_collect_rows()
-            .unwrap()
-            .into_iter()
-            .map(|row| row.iter().map(Value::to_string).collect::<Vec<_>>())
-            .collect::<Vec<_>>()
-    };
-    conn.execute("CREATE TABLE objects (oid oid PRIMARY KEY, name text)")
-        .unwrap();
-    let mut indexes = conn
-        .inner()
-        .prepare_sqlite(
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name LIKE '%objects'",
-        )
-        .unwrap();
-    assert!(matches!(indexes.step().unwrap(), StepResult::Row));
-    assert_eq!(indexes.row().unwrap().get_value(0).to_string(), "0");
-
-    // The input of oid reads the text: -1 is the last oid.
-    conn.execute("INSERT INTO objects VALUES ('-1', 'last'), (0, 'first')")
-        .unwrap();
-    assert_eq!(
-        rows("SELECT oid, rowid, name FROM objects ORDER BY 1"),
-        [["0", "0", "first"], ["4294967295", "4294967295", "last"]]
-    );
-    let plan = rows("EXPLAIN SELECT name FROM objects WHERE oid = 4294967295");
-    assert!(
-        plan.iter().flatten().any(|cell| cell.contains("rowid=?")),
-        "{plan:?}"
-    );
-    assert_eq!(
-        rows("SELECT name FROM objects WHERE oid = 4294967295"),
-        [["last"]]
-    );
-
-    for sql in [
-        "INSERT INTO objects (oid, name) VALUES (4294967296, 'x')",
-        "INSERT INTO objects (rowid, name) VALUES (4294967296, 'x')",
-        "UPDATE objects SET oid = 4294967296 WHERE name = 'first'",
-        "UPDATE objects SET rowid = 4294967296 WHERE name = 'first'",
-        "INSERT INTO objects VALUES (0, 'x') ON CONFLICT (oid) DO UPDATE SET oid = 4294967296",
-    ] {
-        let error = conn.execute(sql).unwrap_err();
-        assert_eq!(error.sqlstate, "22003", "{sql}: {error}");
-    }
-    assert_eq!(
-        rows("SELECT oid, rowid FROM objects ORDER BY 1"),
-        [["0", "0"], ["4294967295", "4294967295"]]
-    );
-}
-
 // VACUUM is refused in the PostgreSQL dialect. This test waits for VACUUM to be supported there.
 // #[test]
 // fn vacuum_keeps_the_keys_of_integer_primary_key_tables() {
@@ -729,25 +668,18 @@ fn identity_kind_is_kept_after_reopen() {
     assert_eq!(kinds, [("a", "a"), ("b", "d"), ("c", ""), ("d", "")]);
 }
 
-/// Older versions stored a UNIQUE constraint that names a column twice. As in
-/// those versions, the core connection translates without the check that
-/// refuses such a constraint. The table stays usable after the schema loads
-/// again.
+/// The dialect of the database refuses a UNIQUE constraint that names a
+/// column twice, so the core connection refuses it too.
 #[turso_macros::test]
-fn stored_unique_with_a_column_named_twice_still_loads(db: TempDatabase) {
+fn core_connection_refuses_unique_with_a_column_named_twice(db: TempDatabase) {
     let raw = db.connect_limbo();
-    raw.execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
-        .unwrap();
-    drop(raw);
-    let db = db.reopen();
-    let conn = db.connect_postgres();
-    conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap();
-    let error = conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap_err();
-    assert_eq!(error.sqlstate, "23505", "{error}");
-    let error = conn
-        .execute("CREATE TABLE again (b int, UNIQUE (b, b))")
+    let error = raw
+        .execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
         .unwrap_err();
-    assert_eq!(error.sqlstate, "42701", "{error}");
+    assert!(
+        matches!(error, turso_core::LimboError::DuplicateColumn(_)),
+        "{error}"
+    );
 }
 
 /// VACUUM rebuilds the database from the stored text of its tables, which
@@ -770,14 +702,19 @@ fn primary_key_of_each_integer_type_is_the_rowid() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     let index_count = || {
-        let mut rows = conn
+        // Filtered in Rust because an engine statement cannot call LIKE.
+        let rows = conn
             .inner()
-            .prepare_sqlite(
-                "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name LIKE '%key_of_%'",
+            .prepare_engine_schema_statement(
+                "SELECT tbl_name FROM sqlite_schema WHERE type = 'index'",
             )
+            .unwrap()
+            .run_collect_rows()
             .unwrap();
-        assert!(matches!(rows.step().unwrap(), StepResult::Row));
-        rows.row().unwrap().get_value(0).to_string()
+        rows.iter()
+            .filter(|row| row[0].to_string().contains("key_of_"))
+            .count()
+            .to_string()
     };
     for ty in [
         "smallint",

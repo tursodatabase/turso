@@ -1,3 +1,5 @@
+use crate::dialect::Refusal;
+use crate::dialect::UpdateClause;
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
@@ -12,11 +14,10 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
-use crate::translate::planner::ROWID_STRS;
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     schema::Table,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
@@ -24,7 +25,7 @@ use crate::{
 use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
-use super::emitter::update::{set_value_sources, update_firing_statement};
+use super::emitter::update::update_firing_statement;
 use super::expand::{parse_from, CteScope};
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
@@ -123,43 +124,18 @@ pub(super) fn split_update_set_values(
         expr = exprs.pop().expect("single parenthesized expr");
     }
 
+    if let Some(columns) = expr.row_subquery_columns() {
+        if columns.len() != target_count {
+            bail_parse_error!("{} columns assigned {} values", target_count, columns.len());
+        }
+        return Ok(columns.map(Box::new).collect());
+    }
     match *expr {
         Expr::Parenthesized(vals) => {
             if vals.len() != target_count {
                 bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
             }
             Ok(SmallVec::from_vec(vals))
-        }
-        Expr::SubqueryResult {
-            subquery_id,
-            lhs,
-            not_in,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs,
-                    column,
-                    row_count_reg,
-                },
-        } => {
-            if num_regs != target_count {
-                bail_parse_error!("{} columns assigned {} values", target_count, num_regs);
-            }
-            Ok((0..num_regs)
-                .map(|offset| {
-                    Box::new(Expr::SubqueryResult {
-                        subquery_id,
-                        lhs: lhs.clone(),
-                        not_in,
-                        query_type: ast::SubqueryType::RowValue {
-                            result_reg_start,
-                            num_regs: 1,
-                            column: column + offset,
-                            row_count_reg,
-                        },
-                    })
-                })
-                .collect())
         }
         Expr::Subquery(_) => Err(crate::LimboError::InternalError(
             "UPDATE set clause subquery should be bound before normalization".to_string(),
@@ -311,7 +287,7 @@ pub(super) fn bind_update(
     let cte_scope = body
         .with
         .take()
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -324,10 +300,13 @@ pub(super) fn bind_update(
         s.get_table(namespace.id, target_name.as_str())
     }) {
         Some(table) => table,
-        None => bail_parse_error!(
-            "no such table: {}",
-            crate::util::table_name_for_error(&body.tbl_name)
-        ),
+        None => {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::MissingRelation {
+                    name: &crate::util::table_name_for_error(&body.tbl_name),
+                },
+            ))
+        }
     };
     if binder.in_trigger && table.virtual_table().is_some() {
         bail_parse_error!(
@@ -382,6 +361,7 @@ pub(super) fn bind_update(
     if !is_internal_schema_change {
         let target = bound.read_scope_tables.joined_tables()[0].internal_id;
         let mut reads = roles::columns_read_of(
+            &resolver.typing,
             target,
             bound.where_clause[bound.where_terms_from_on..]
                 .iter()
@@ -389,17 +369,20 @@ pub(super) fn bind_update(
             &bound.where_queries,
         )?;
         reads.add(&roles::columns_read_of(
+            &resolver.typing,
             target,
             bound.set_clauses.iter().map(|set| set.expr.as_ref()),
             &bound.set_queries,
         )?)?;
         if let Some((_, returning)) = &bound.returning {
             reads.add(&roles::columns_read_of(
+                &resolver.typing,
                 target,
                 returning.columns.iter().map(|column| &column.expr),
                 &returning.subqueries,
             )?)?;
         }
+        roles::bind_stored_expressions_as_caller(resolver, namespace, &table)?;
         roles::require_write_privileges(
             resolver,
             namespace,
@@ -548,17 +531,6 @@ fn prepare_update_plan(
     mark_shared_cte_materialization_requirements(&mut read_scope_tables, &mut select_subqueries);
     non_from_clause_subqueries = select_subqueries.split_off(update_subqueries_start);
 
-    let set_value_sources = if table.btree().is_some_and(|btree| btree.is_strict) {
-        set_value_sources(
-            columns.len(),
-            &read_scope_tables,
-            set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
-            resolver,
-        )
-    } else {
-        Vec::new()
-    };
-
     // read_scope_tables was only used for visibility in SET clause expressions, so reconstruct
     // target_table and from_tables here.
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
@@ -588,7 +560,6 @@ fn prepare_update_plan(
         from_tables,
         or_conflict,
         set_clauses,
-        set_value_sources,
         where_clause,
         returning: (!result_columns.is_empty()).then_some(result_columns),
         contains_constant_false_condition: false,
@@ -707,86 +678,127 @@ fn bind_update_clauses(
         let dialect = &resolver.catalog.dialect;
         (
             SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
+            dialect.facts().writes.update_from_set_computes_aggregates,
         )
     } else {
         (SubqueryOrigin::DmlSet, false)
     };
-    let set_scope = BindScope {
-        allows_aggregates: set_computes_aggregates,
-        computes_aggregates: set_computes_aggregates,
-        ..where_scope.in_clause(set_origin)
-    };
-    for set in &mut body.sets {
-        bind_set_expr(&mut set.expr, &mut |expr| {
-            bind_names_and_subqueries(
-                expr,
-                Some(&mut read_scope_tables),
-                &set_scope,
-                resolver,
-                binder,
-                connection,
-            )
-        })?;
-    }
-
-    let set_aggregates = query.aggregates.take();
-    let set_queries = query.subqueries.take();
-    let target = &read_scope_tables.joined_tables()[0].table;
-    // Nothing reads the SET items of the statement after this, so their
-    // expressions and names move into the SET clauses.
-    let set_clauses = collect_update_set_clauses(
-        std::mem::take(&mut body.sets),
-        target,
-        &target.legacy_name_ref(),
-        resolver,
-    )?;
-    let returning = if body.returning.is_empty() {
-        None
-    } else {
-        let mut returning_target = read_scope_tables.joined_tables()[0].clone();
-        // SQLite resolves RETURNING columns for an aliased UPDATE target through the
-        // base table name, not the UPDATE alias. Keep the target table in scope, but
-        // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
-        // still fails. PostgreSQL keeps the alias.
-        if resolver.catalog.dialect.returning_uses_table_name() {
-            returning_target.identifier = returning_target.table.name().into();
-            returning_target.has_alias = false;
+    let mut set_aggregates = Vec::new();
+    let mut set_queries = Vec::new();
+    let mut set_clauses = None;
+    let mut returning = None;
+    let mut where_terms_from_on = where_clause.len();
+    let mut where_queries = Vec::new();
+    for clause in resolver.facts().writes.update_clause_order {
+        match clause {
+            UpdateClause::Set => {
+                let set_scope = BindScope {
+                    allows_aggregates: set_computes_aggregates,
+                    computes_aggregates: set_computes_aggregates,
+                    completion: crate::translate::expr::FinishMode::ByCaller,
+                    ..where_scope.in_clause(set_origin)
+                };
+                for set in &mut body.sets {
+                    bind_set_expr(&mut set.expr, &mut |expr| {
+                        bind_names_and_subqueries(
+                            expr,
+                            Some(&mut read_scope_tables),
+                            &set_scope,
+                            resolver,
+                            binder,
+                            connection,
+                        )
+                    })?;
+                    resolver.typing.assign_set_values(set, &read_scope_tables)?;
+                }
+                set_aggregates = query.aggregates.take();
+                set_queries = query.subqueries.take();
+                let target = &read_scope_tables.joined_tables()[0].table;
+                // Nothing reads the SET items after this, so move them into the SET clauses.
+                set_clauses = Some(collect_update_set_clauses(
+                    std::mem::take(&mut body.sets),
+                    target,
+                    &target.legacy_name_ref(),
+                    resolver,
+                )?);
+            }
+            UpdateClause::Returning => {
+                if body.returning.is_empty() {
+                    continue;
+                }
+                let mut returning_target = read_scope_tables.joined_tables()[0].clone();
+                // SQLite resolves RETURNING of an aliased target by the table name, so
+                // `RETURNING t.col` works and `RETURNING alias.col` fails. PostgreSQL uses
+                // the alias.
+                if resolver.facts().names.returning_uses_table_name {
+                    returning_target.identifier = returning_target.table.name().into();
+                    returning_target.has_alias = false;
+                }
+                let mut returning_table_references = TableReferences::new(
+                    vec![returning_target],
+                    read_scope_tables.outer_query_refs().to_vec(),
+                );
+                // Binding can leave the list half bound, so the check below binds a copy
+                // as written.
+                let written = is_update_from.then(|| body.returning.clone());
+                let bound = bind_returning(
+                    binder,
+                    &mut returning_table_references,
+                    &mut body.returning,
+                    scope,
+                    resolver,
+                    connection,
+                );
+                if let Some(mut written) = written {
+                    resolver
+                        .catalog
+                        .dialect
+                        .checks()
+                        .check_update_from_returning(bound.is_ok(), &mut || {
+                            let mut tables = TableReferences::new(
+                                read_scope_tables.joined_tables().to_vec(),
+                                read_scope_tables.outer_query_refs().to_vec(),
+                            );
+                            bind_returning(
+                                binder,
+                                &mut tables,
+                                &mut written,
+                                scope,
+                                resolver,
+                                connection,
+                            )
+                            .map(|_| ())
+                        })?;
+                }
+                let bound = bound?;
+                returning = Some((returning_table_references, bound));
+            }
+            UpdateClause::Where => {
+                // As in SQLite, WHERE cannot name a RETURNING alias.
+                where_terms_from_on = where_clause.len();
+                parse_where(
+                    body.where_clause.take(),
+                    &mut read_scope_tables,
+                    &where_scope,
+                    &mut where_clause,
+                    resolver,
+                    binder,
+                    connection,
+                )?;
+                append_vtab_predicates_to_where_clause(
+                    &mut vtab_predicates,
+                    &mut read_scope_tables,
+                    &where_scope,
+                    &mut where_clause,
+                    resolver,
+                    binder,
+                    connection,
+                )?;
+                where_queries = query.subqueries.take();
+            }
         }
-        let mut returning_table_references = TableReferences::new(
-            vec![returning_target],
-            read_scope_tables.outer_query_refs().to_vec(),
-        );
-        let bound = bind_returning(
-            binder,
-            &mut returning_table_references,
-            &mut body.returning,
-            scope,
-            resolver,
-            connection,
-        )?;
-        Some((returning_table_references, bound))
-    };
-    // As in SQLite, WHERE cannot name a RETURNING alias.
-    let where_terms_from_on = where_clause.len();
-    parse_where(
-        body.where_clause.take(),
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        binder,
-        connection,
-    )?;
-    append_vtab_predicates_to_where_clause(
-        &mut vtab_predicates,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        binder,
-        connection,
-    )?;
+    }
+    let set_clauses = set_clauses.expect("the dialect orders the SET clause");
     Ok(BoundUpdate {
         or_conflict: body.or_conflict,
         row_checks: vec![],
@@ -796,7 +808,7 @@ fn bind_update_clauses(
         on_queries,
         set_clauses,
         set_queries,
-        where_queries: query.subqueries.into_inner(),
+        where_queries,
         set_aggregates,
         returning,
     })
@@ -812,6 +824,18 @@ fn apply_update_policies(
     reads_target_columns: bool,
     resolver: &Resolver,
 ) -> crate::Result<Vec<row_security::RowCheck>> {
+    // Most tables have no row-level security. The UPDATE policies then allow
+    // every row, so the target needs no filter and its new rows no checks,
+    // and the scope that the policies bind in is not made.
+    let target = &read_scope_tables.joined_tables()[0];
+    if !row_security::limits_rows(
+        resolver,
+        target.namespace,
+        &target.table.legacy_name_ref(),
+        Command::Update,
+    ) {
+        return Ok(Vec::new());
+    }
     let commands: &[Command] = if reads_target_columns {
         &[Command::Update, Command::Select]
     } else {
@@ -883,7 +907,7 @@ fn build_update_from_select(
             alias: Some(compact_str::format_compact!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
-            values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -915,6 +939,43 @@ fn build_update_from_select(
     // aggregate of this query runs after the aggregates are computed.
     assign_select_subquery_eval_phases(&mut write_set_plan.select)?;
     Ok(write_set_plan)
+}
+
+/// In a typed dialect, casts the values of `set` to the types of their columns in the first
+/// table of `tables`. The code after this reports a name that is not a column.
+pub(super) fn assign_set_values(
+    set: &mut ast::Set,
+    tables: &TableReferences,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> crate::Result<()> {
+    let table = &tables.joined_tables()[0].table;
+    let column = |name: &ast::Name| {
+        let name = table.ident_rules().key(name.as_str());
+        table.get_column_by_name(&name).map(|(_, column)| column)
+    };
+    let assign = |value: &mut Expr, name: &ast::Name| match (&*value, column(name)) {
+        (Expr::Default, _) | (_, None) => Ok(()),
+        (_, Some(column)) => typing.assign_to_column(
+            value,
+            column,
+            crate::dialect::AssignKind::Update,
+            Some(tables),
+        ),
+    };
+    match (set.col_names.as_slice(), set.expr.as_mut()) {
+        ([name], value) => assign(value, name),
+        (names, Expr::Parenthesized(values)) if values.len() == names.len() => {
+            for (value, name) in values.iter_mut().zip(names) {
+                assign(value, name)?;
+            }
+            Ok(())
+        }
+        // FIXME(pg-typer-hooks): PostgreSQL casts each column of the row in
+        // `SET (a, b) = (SELECT x, y FROM u)` to its target column. We have no node for one column.
+        _ => Err(crate::dialect::typer::typer_gap_error(
+            "a SET of several columns to one row value",
+        )),
+    }
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.
@@ -966,14 +1027,20 @@ fn collect_update_set_clauses(
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
                     col.ensure_update_value_allowed(&expr, col_name.as_str())?;
                     if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, table.is_strict(), resolver)?;
+                        expr = column_default_expr(col, resolver)?;
                     }
                     *idx
                 }
-                None => match rowid_name_column_index(table, &ident) {
+                None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
                     Some(idx) => idx,
                     None => {
-                        crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
+                        return Err(resolver.catalog.dialect.refusal_error(
+                            Refusal::MissingUpdateColumn {
+                                table,
+                                written_table: table_name,
+                                column: col_name.as_str(),
+                            },
+                        ))
                     }
                 },
             };
@@ -985,11 +1052,12 @@ fn collect_update_set_clauses(
     Ok(set_clauses)
 }
 
-pub(super) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
-    if !ROWID_STRS
-        .iter()
-        .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))
-    {
+pub(super) fn rowid_name_column_index(
+    dialect: &dyn crate::Dialect,
+    table: &Table,
+    name: &str,
+) -> Option<usize> {
+    if !crate::translate::planner::names_row_id(dialect, name) {
         return None;
     }
     Some(
@@ -1157,7 +1225,8 @@ fn check_update_from_column_ambiguity(
             let db_name = connection
                 .namespace_name(table.namespace.database_id)
                 .unwrap_or_else(|| "main".to_string());
-            bail_parse_error!(
+            bail_error!(
+                AmbiguousColumn,
                 "ambiguous column name: {db_name}.{}._ROWID_",
                 table.identifier
             );
@@ -1206,7 +1275,11 @@ fn check_update_from_column_ambiguity(
                 }
             }
             if found_count > 1 {
-                bail_parse_error!("ambiguous column name: {}", using_col.as_str());
+                bail_error!(
+                    AmbiguousColumn,
+                    "ambiguous column name: {}",
+                    using_col.as_str()
+                );
             }
         }
     }

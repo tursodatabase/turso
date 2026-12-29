@@ -359,6 +359,13 @@ fn glob_many_star_wildcards(bencher: Bencher) {
 }
 
 #[turso_macros::divan_bench]
+fn glob_character_class_after_star(bencher: Bencher) {
+    let pattern = "*order [0-9]*";
+    let text = "the text before the number of the order is long: order 4711";
+    bencher.bench_local(|| black_box(Value::exec_glob(black_box(pattern), black_box(text))));
+}
+
+#[turso_macros::divan_bench]
 fn glob_contains_long_text(bencher: Bencher) {
     let pattern = "*quixotic-umbrella*";
     let text = "x".repeat(4096) + "quixotic-umbrella";

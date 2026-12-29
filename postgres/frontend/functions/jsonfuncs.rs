@@ -52,12 +52,12 @@ use crate::functions::jsonb::{
 use crate::functions::lsyscache::{
     get_base_type, get_type_input_info, get_type_io_data, get_typtype, type_is_array,
     type_is_rowtype, FmgrInfo, IOFuncSelector, ANYARRAYOID, ANYCOMPATIBLEARRAYOID, BOOLOID,
-    FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID, RECORDARRAYOID,
+    DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID, RECORDARRAYOID,
     RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
 use crate::functions::varlena::NAMEDATALEN;
-use crate::functions::{ports, row_ports, set_ports, Port, ResultColumn, RowPort, Rows, SetPort};
+use crate::functions::{ports, Port, ResultColumn, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     json_object_field,
@@ -85,9 +85,7 @@ pub(super) const PORTS: &[Port] = ports![
     jsonb_set_lax,
     jsonb_delete_path,
     jsonb_insert,
-];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![
+    ; set:
     jsonb_object_keys,
     json_object_keys,
     json_each,
@@ -100,9 +98,10 @@ pub(super) const SET_PORTS: &[SetPort] = set_ports![
     json_array_elements_text,
     json_to_recordset,
     jsonb_to_recordset,
+    ; row:
+    json_to_record,
+    jsonb_to_record,
 ];
-
-pub(super) const ROW_PORTS: &[RowPort] = row_ports![json_to_record, jsonb_to_record];
 
 /// `jsonb_object_keys(jsonb)`: one row for each key of the outermost
 /// object.
@@ -2734,9 +2733,8 @@ pub(super) enum JsonTypeCategory {
     Other,
 }
 
-/// The pg_type rows that [json_categorize_type] names and that
+/// The pg_type row that [json_categorize_type] names and that
 /// `lsyscache.rs` does not have.
-const DATEOID: Oid = 1082;
 const JSONBOID: Oid = 3802;
 
 /// The pg_proc rows that [json_categorize_type] names.
@@ -2799,7 +2797,7 @@ pub(super) mod tests {
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::array;
     use crate::functions::json::tests::{jsonb, t};
-    use crate::functions::lsyscache::TEXTOID;
+    use crate::functions::lsyscache::{TEXTARRAYOID, TEXTOID};
     use crate::functions::tests::{call, call_set, i, row_of, run};
 
     /// An action that does nothing.
@@ -3240,8 +3238,6 @@ pub(super) mod tests {
             other => panic!("no argument has the type {other}"),
         }
     }
-
-    const TEXTARRAYOID: Oid = 1009;
 
     #[test]
     fn the_functions_that_change_a_value() {
