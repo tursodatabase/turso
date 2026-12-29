@@ -1208,7 +1208,7 @@ pub struct ProgramState {
     check_interval: u64,
     pub(crate) io_completions: Option<IOCompletions>,
     extension_state: crate::native_ext::ExtensionState,
-    pub pc: InsnReference,
+    pc: InsnReference,
     cursors: Vec<Option<Cursor>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
     /// cursors have no database id. Most statements have one cursor, which
