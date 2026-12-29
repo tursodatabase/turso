@@ -107,6 +107,16 @@ expect {
 }
 
 @setup rows-with-an-error
+test case-when-does-not-run-a-bound-that-cannot-change-the-result {
+    SELECT id, CASE WHEN a BETWEEN 1 AND abs(b) THEN 1 ELSE 0 END, CASE WHEN a NOT BETWEEN 1 AND abs(b) THEN 1 ELSE 0 END, iif((a, b) BETWEEN (1, -9) AND (7, abs(b)), 1, 0) FROM e;
+}
+expect {
+    1|0|1|0
+    2|1|0|1
+    3|1|0|1
+}
+
+@setup rows-with-an-error
 test case-when-truth-test-does-not-run-an-operand-that-cannot-change-the-result {
     SELECT id, CASE WHEN (a > 0 AND abs(b) = 5) IS TRUE THEN 1 ELSE 0 END, CASE WHEN (a = 0 OR abs(b) = 5) IS NOT FALSE THEN 1 ELSE 0 END, iif((a > 0 AND abs(b) = 5) IS NOT TRUE, 1, 0), iif((a = 0 OR abs(b) = 5) IS FALSE, 1, 0) FROM e;
 }

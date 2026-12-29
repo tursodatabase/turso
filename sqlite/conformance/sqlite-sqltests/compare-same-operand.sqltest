@@ -113,3 +113,51 @@ test same-operand-volatile-function {
 expect {
     1
 }
+
+@setup rows
+test same-operand-or-of-between {
+    SELECT id FROM t WHERE (i BETWEEN 0 AND 2) OR (i BETWEEN 10 AND 30) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup rows
+test same-operand-not-between {
+    SELECT id FROM t WHERE NOT (r BETWEEN 0 AND 10) ORDER BY id;
+}
+expect {
+    4
+    5
+}
+
+@setup rows
+test same-operand-between-in-case {
+    SELECT id, CASE WHEN i BETWEEN 1 AND 5 THEN 'in' WHEN i NOT BETWEEN 1 AND 5 THEN 'out' ELSE 'null' END,
+        iif(length(x) BETWEEN 1 AND 2, 'short', 'long') FROM t ORDER BY id;
+}
+expect {
+    1|in|short
+    2|out|short
+    3|null|long
+    4|in|short
+    5|out|long
+}
+
+@setup rows
+test same-operand-between-in-filter {
+    SELECT count(*) FILTER (WHERE r BETWEEN 1 AND 3), count(*) FILTER (WHERE r > 1 AND r < 3 OR r < 0) FROM t;
+}
+expect {
+    2|2
+}
+
+@setup rows
+test same-operand-between-in-having {
+    SELECT i, count(*) FROM t JOIN u ON u.k > 0 GROUP BY i HAVING count(*) BETWEEN 1 AND 3 AND i BETWEEN 1 AND 5 ORDER BY i;
+}
+expect {
+    1|3
+    5|3
+}

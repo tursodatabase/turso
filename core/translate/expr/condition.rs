@@ -403,6 +403,18 @@ pub fn translate_condition_expr(
         }
         program.release_registers(index_value_reg, 1);
     }
+    if let ast::Expr::Binary(lhs, ast::Operator::And | ast::Operator::Or, rhs) = expr {
+        if let Some(operand) = shared_operand(lhs, rhs, resolver)? {
+            return translate_conditions_with_operand(
+                program,
+                referenced_tables,
+                expr,
+                operand,
+                condition_metadata,
+                resolver,
+            );
+        }
+    }
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
             // In a binary AND, never jump to the parent 'jump_target_when_true' label on the first condition, because
@@ -549,18 +561,74 @@ pub fn translate_condition_expr(
     }
 }
 
+/// Translates `expr`, an AND or OR whose two sides compare `operand` first. It
+/// is never inlined, so that [translate_condition_expr()] does not pay for a
+/// second resolver at every level.
+#[inline(never)]
+fn translate_conditions_with_operand(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    expr: &ast::Expr,
+    operand: &ast::Expr,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let mut resolver = resolver.fork_with_expr_cache();
+    translate_shared_operand(program, Some(referenced_tables), operand, &mut resolver)?;
+    translate_condition_expr(
+        program,
+        referenced_tables,
+        expr,
+        condition_metadata,
+        &resolver,
+    )
+}
+
+/// Computes `operand` one time and adds its register to the cache of `resolver`.
+/// Conditions that are translated with this resolver then read the register. A
+/// row value has one register for each of its columns.
+pub(crate) fn translate_shared_operand(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    resolver: &mut Resolver,
+) -> Result<()> {
+    let len = expr_vector_size(operand)?;
+    let start_reg = if len == 1 {
+        resolve_expr(program, referenced_tables, operand, resolver)?
+    } else {
+        let start_reg = program.alloc_registers(len);
+        translate_row_value(
+            program,
+            referenced_tables,
+            operand,
+            len,
+            start_reg,
+            resolver,
+        )?;
+        start_reg
+    };
+    resolver.enable_expr_to_reg_cache();
+    for idx in 0..len {
+        let component = row_value_component_expr(operand, idx)?.into_owned();
+        resolver.cache_expr_reg(std::borrow::Cow::Owned(component), start_reg + idx);
+    }
+    Ok(())
+}
+
 /// The expression that `condition` and `next`, a condition that runs after it
-/// for the same row, both compare with another value. For example,
-/// `a BETWEEN x AND y` gives the conditions `a >= x` and `a <= y`. Both can then
-/// use one register for this expression. Returns `None` if it is in a register
-/// already.
+/// for the same row, both compare first with another value. For example,
+/// `a BETWEEN x AND y` is `a >= x AND a <= y`. Both conditions can then use one
+/// register for this expression. Returns `None` if it is in a register already.
 pub(crate) fn shared_operand<'e>(
     condition: &'e ast::Expr,
     next: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<Option<&'e ast::Expr>> {
-    let (Some(operand), Some(next_operand)) = (compared_operand(condition), compared_operand(next))
-    else {
+    let (Some(operand), Some(next_operand)) = (
+        first_compared_operand(condition)?,
+        first_compared_operand(next)?,
+    ) else {
         return Ok(None);
     };
     // A cache that is not enabled yet has expressions for registers that this
@@ -576,17 +644,29 @@ pub(crate) fn shared_operand<'e>(
     Ok(can_share.then_some(operand))
 }
 
-/// The left operand of `condition` if it is a comparison.
-fn compared_operand(condition: &ast::Expr) -> Option<&ast::Expr> {
+/// The left operand of the comparison that `condition` always runs first. The
+/// search looks only at an AND or OR of comparisons, so that a long chain of
+/// conditions does not search each part many times.
+fn first_compared_operand(condition: &ast::Expr) -> Result<Option<&ast::Expr>> {
     use ast::Operator::*;
-    match condition {
+    let first = match unwrap_parens(condition)? {
+        ast::Expr::Binary(first, And | Or, _) => unwrap_parens(first)?,
+        first => first,
+    };
+    Ok(match first {
         ast::Expr::Binary(
             operand,
             Less | LessEquals | Greater | GreaterEquals | Equals | NotEquals,
             _,
         ) => Some(operand),
+        ast::Expr::Between {
+            lhs,
+            not: _not,
+            start: _start,
+            end: _end,
+        } => Some(lhs),
         _ => None,
-    }
+    })
 }
 
 /// `expr` without the operands of AND and OR that a known TRUE or FALSE
@@ -693,15 +773,13 @@ fn translate_leaf_condition_expr(
             );
         }
         ast::Expr::Between { .. } => {
-            let between_result_reg = program.alloc_register();
-            translate_between_expr(
+            translate_between_condition(
                 program,
-                Some(referenced_tables),
+                referenced_tables,
                 expr,
-                between_result_reg,
+                condition_metadata,
                 resolver,
             )?;
-            emit_cond_jump(program, condition_metadata, between_result_reg);
         }
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
             unreachable!("AND and OR are translated by translate_condition_expr()")

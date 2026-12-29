@@ -1,6 +1,6 @@
 use super::*;
 use crate::translate::{
-    expr::{resolve_expr, shared_operand},
+    expr::{shared_operand, translate_shared_operand},
     plan::IndexMethodQuery,
     planner::determine_where_to_eval_term,
     subquery::emit_non_from_clause_subquery,
@@ -435,16 +435,12 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 _ => None,
             };
             if let Some(operand) = operand {
-                let resolver =
-                    resolver_with_operands.get_or_insert_with(|| resolver.fork_with_expr_cache());
-                let register = resolve_expr(
+                translate_shared_operand(
                     self.program,
                     Some(placements.table_references),
                     operand,
-                    resolver,
+                    resolver_with_operands.get_or_insert_with(|| resolver.fork_with_expr_cache()),
                 )?;
-                resolver.enable_expr_to_reg_cache();
-                resolver.cache_expr_reg(Cow::Owned(operand.clone()), register);
             }
             emit_where_term(
                 self.program,
