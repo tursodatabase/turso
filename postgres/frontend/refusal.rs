@@ -4,10 +4,10 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use turso_core::dialect::{DropOfColumnReason, Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_parser::errcodes::{
-    ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
-    ERRCODE_GENERATED_ALWAYS, ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
-    ERRCODE_INVALID_RECURSION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
+    ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GENERATED_ALWAYS, ERRCODE_GROUPING_ERROR,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -181,6 +181,21 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             format!("cannot insert a non-DEFAULT value into column \"{column}\""),
             Some(format!("Column \"{column}\" is a generated column.")),
         ),
+        Refusal::DropOfConstraintIndex {
+            index,
+            table,
+            constraint,
+        } => {
+            // In PostgreSQL the index has the name of its constraint.
+            let constraint = constraint.unwrap_or(index);
+            sqlstate_error_with_hint(
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop index {index} because constraint {constraint} on table {table} requires it"
+                ),
+                format!("You can drop constraint {constraint} on table {table} instead."),
+            )
+        }
         // FIXME(pg-drop-column-constraints): PostgreSQL drops each constraint and index of
         // the table that uses the column (ATExecDropColumn in tablecmds.c deletes the column
         // and what depends on it with DEPENDENCY_AUTO), and it accepts a table with no

@@ -463,6 +463,8 @@ impl PostgreSQLTranslator {
             }
         }
 
+        self.name_new_table_keys(relation, create, &mut names)?;
+
         // The columns of a table-level PK. PostgreSQL refuses a second PRIMARY KEY,
         // also when one is a column constraint.
         let is_primary = |node: &pg_query::protobuf::Node| {
@@ -553,11 +555,7 @@ impl PostgreSQLTranslator {
                         ConstrType::ConstrPrimary => {
                             let pk_cols = extract_key_columns(&constraint.keys)?;
                             table_constraints.push(ast::NamedTableConstraint {
-                                name: if constraint.conname.is_empty() {
-                                    None
-                                } else {
-                                    Some(exact_name(constraint.conname.clone()))
-                                },
+                                name: Some(names.key_name(constraint)),
                                 constraint: ast::TableConstraint::PrimaryKey {
                                     columns: pk_cols
                                         .into_iter()
@@ -574,11 +572,7 @@ impl PostgreSQLTranslator {
                         }
                         ConstrType::ConstrUnique => {
                             table_constraints.push(ast::NamedTableConstraint {
-                                name: if constraint.conname.is_empty() {
-                                    None
-                                } else {
-                                    Some(exact_name(constraint.conname.clone()))
-                                },
+                                name: Some(names.key_name(constraint)),
                                 constraint: Self::unique_constraint(&extract_key_columns(
                                     &constraint.keys,
                                 )?),
@@ -820,9 +814,7 @@ impl PostgreSQLTranslator {
             match contype {
                 ConstrType::ConstrPrimary => {
                     is_primary_key = true;
-                    if !constraint.conname.is_empty() {
-                        pk_conname = Some(exact_name(constraint.conname.clone()));
-                    }
+                    pk_conname = Some(names.key_name(constraint));
                 }
                 ConstrType::ConstrNotnull => {
                     is_not_null = true;
@@ -830,9 +822,9 @@ impl PostgreSQLTranslator {
                 }
                 ConstrType::ConstrUnique => {
                     is_unique = true;
-                    if !constraint.conname.is_empty() {
-                        unique_conname = Some(exact_name(constraint.conname.clone()));
-                    }
+                    // The UNIQUE constraints of the column share one index and
+                    // one name.
+                    unique_conname.get_or_insert_with(|| names.key_name(constraint));
                 }
                 ConstrType::ConstrDefault => {
                     let raw_expr = constraint
@@ -1618,6 +1610,154 @@ impl PostgreSQLTranslator {
             name: Some(exact_name(name)),
             constraint: table_constraint,
         })
+    }
+
+    /// Gives `names` the name of each PRIMARY KEY and UNIQUE constraint of the
+    /// new table `relation`, which `create` creates. The engine names the index
+    /// of the constraint after the constraint, so each of them needs a name
+    /// here. If the statement gives a name, this is that name. If not, this is
+    /// PostgreSQL's `<table>_pkey` or `<table>_<columns>_key`, with the first
+    /// number that makes the name free.
+    ///
+    /// PostgreSQL makes the index of the primary key first and then the other
+    /// indexes in the order of their constraints (transformIndexConstraints).
+    /// UNIQUE constraints with the same columns share one index, so they get
+    /// one name: the first name that the statement gives to one of them.
+    /// Example: `a int UNIQUE CONSTRAINT foo UNIQUE` makes the index `foo`.
+    /// As its ChooseRelationName does for a constraint, a default name differs
+    /// from the relations and the constraints of the schema, from the table
+    /// itself and from the indexes before it. PostgreSQL makes the CHECK and
+    /// NOT NULL constraints of a new table before the indexes, and the foreign
+    /// keys after them. So a default name also differs from the names that the
+    /// statement gives to CHECK and NOT NULL constraints, and it can be the
+    /// name that the statement gives to a foreign key. The PostgreSQL catalog
+    /// refuses a name that the statement gives when the name is not free.
+    // FIXME(pg-catalog): PostgreSQL chooses the name of an index with a lookup
+    // in pg_class when it makes the index, after the sequences of the
+    // statement. This function chooses the name before the statement runs,
+    // because the engine names its index after the constraint, so it keeps
+    // its own list of the relations that the statement makes. The name also
+    // stays as chosen here: a prepared `CREATE TABLE t (a text UNIQUE)` fails
+    // with 42P07 when another statement makes the relation `t_a_key` before
+    // it runs, where PostgreSQL makes the index `t_a_key1`. A table that the
+    // engine builds from the rows of pg_constraint would replace it.
+    fn name_new_table_keys(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        create: &pg_query::protobuf::CreateStmt,
+        names: &mut ConstraintNames,
+    ) -> Result<(), ParseError> {
+        use pg_query::protobuf::node::Node;
+        use pg_query::protobuf::ConstrType;
+
+        let contype_of = |constraint: &pg_query::protobuf::Constraint| {
+            ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined)
+        };
+        let mut checks = std::collections::HashSet::new();
+        // The relations that the statement makes before an index: the table,
+        // the sequences of its identity columns and the indexes before it.
+        let mut made = vec![bare_table_name(&relation.relname).to_string()];
+        // Each index that the table gets: the constraints that it enforces,
+        // and its key columns for a UNIQUE index. As PostgreSQL does, UNIQUE
+        // constraints with the same columns share one index.
+        let mut keys: Vec<(Vec<&pg_query::protobuf::Constraint>, Option<Vec<String>>)> = Vec::new();
+        for elt in &create.table_elts {
+            let (constraints, column): (Vec<&pg_query::protobuf::Constraint>, Option<&str>) =
+                match &elt.node {
+                    Some(Node::Constraint(constraint)) => (vec![constraint.as_ref()], None),
+                    Some(Node::ColumnDef(column)) => (
+                        column
+                            .constraints
+                            .iter()
+                            .filter_map(|node| match &node.node {
+                                Some(Node::Constraint(constraint)) => Some(constraint.as_ref()),
+                                _ => None,
+                            })
+                            .collect(),
+                        Some(column.colname.as_str()),
+                    ),
+                    _ => continue,
+                };
+            for constraint in constraints {
+                match contype_of(constraint) {
+                    ConstrType::ConstrCheck if !constraint.conname.is_empty() => {
+                        checks.insert(constraint.conname.as_str());
+                    }
+                    // PostgreSQL makes the sequence of an identity column
+                    // before the indexes of the table, so a default name
+                    // differs from the name of that sequence.
+                    ConstrType::ConstrIdentity => {
+                        let name = constraint.options.iter().find_map(|option| {
+                            let Some(Node::DefElem(elem)) = &option.node else {
+                                return None;
+                            };
+                            let Some(Node::List(list)) = &elem.arg.as_ref()?.node else {
+                                return None;
+                            };
+                            match &list.items.last()?.node {
+                                Some(Node::String(part)) if elem.defname == "sequence_name" => {
+                                    Some(part.sval.clone())
+                                }
+                                _ => None,
+                            }
+                        });
+                        made.extend(name);
+                    }
+                    ConstrType::ConstrPrimary => keys.push((vec![constraint], None)),
+                    ConstrType::ConstrUnique => {
+                        let columns = match column {
+                            Some(column) => vec![column.to_string()],
+                            None => extract_key_columns(&constraint.keys)?,
+                        };
+                        match keys
+                            .iter_mut()
+                            .find(|(_, key)| key.as_ref() == Some(&columns))
+                        {
+                            Some((constraints, _)) => constraints.push(constraint),
+                            None => keys.push((vec![constraint], Some(columns))),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        keys.sort_by_key(|(_, columns)| columns.is_some());
+
+        for (constraints, columns) in keys {
+            // The index has the first name that the statement gives to one
+            // of its constraints (transformIndexConstraints).
+            let written = constraints
+                .iter()
+                .find(|constraint| !constraint.conname.is_empty());
+            let name = match written {
+                Some(constraint) => constraint.conname.clone(),
+                None => {
+                    let label = if columns.is_some() { "key" } else { "pkey" };
+                    let columns = columns.map(|columns| columns.join("_"));
+                    let name = self.default_constraint_name(
+                        relation,
+                        columns.as_deref(),
+                        label,
+                        |name, name_use| {
+                            name_use.relation
+                                || made.iter().any(|made| made == name)
+                                || checks.contains(name)
+                                || names.not_null.contains(name)
+                        },
+                    );
+                    self.chosen_constraint_names
+                        .borrow_mut()
+                        .push((constraints[0].location as usize, name.clone()));
+                    names.used.insert(name.clone());
+                    name
+                }
+            };
+            made.push(name.clone());
+            for constraint in constraints {
+                names.keys.insert(constraint.location, name.clone());
+            }
+        }
+        Ok(())
     }
 
     /// The name of the FOREIGN KEY or CHECK constraint `constraint` of the new
@@ -6902,6 +7042,20 @@ struct ConstraintNames {
     checks: std::collections::HashSet<String>,
     /// The names that the statement gives to NOT NULL constraints.
     not_null: std::collections::HashSet<String>,
+    /// The name of each PRIMARY KEY and UNIQUE constraint, by the location of
+    /// the constraint in the statement.
+    keys: std::collections::HashMap<i32, String>,
+}
+
+impl ConstraintNames {
+    /// The name of the PRIMARY KEY or UNIQUE constraint `constraint`.
+    fn key_name(&self, constraint: &pg_query::protobuf::Constraint) -> ast::Name {
+        let name = self
+            .keys
+            .get(&constraint.location)
+            .expect("each PRIMARY KEY and UNIQUE constraint of a new table has a name");
+        exact_name(name.clone())
+    }
 }
 
 /// The pseudo-column that returns the row id of a table. It is a Turso extension, so the name is

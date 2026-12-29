@@ -4492,7 +4492,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
         [
             (
                 "__turso_ns16384_t1".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t1 (x int UNIQUE)".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t1 (x int CONSTRAINT t1_x_key UNIQUE)".to_string()
             ),
             (
                 "__turso_ns16384_t4".to_string(),
@@ -4500,7 +4500,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
             ),
             (
                 "__turso_ns2200_t2".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t2 (x int UNIQUE)".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t2 (x int CONSTRAINT t2_x_key UNIQUE)".to_string()
             ),
         ]
     );

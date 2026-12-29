@@ -97,6 +97,14 @@ pub enum Refusal<'a> {
         column: &'a str,
         reason: DropOfColumnReason<'a>,
     },
+    /// DROP INDEX names the index of a PRIMARY KEY or UNIQUE constraint. PostgreSQL fails
+    /// with 2BP01, and names the constraint.
+    /// - `constraint`: the name of the constraint, if it has one.
+    DropOfConstraintIndex {
+        index: &'a str,
+        table: &'a str,
+        constraint: Option<&'a str>,
+    },
 }
 
 /// Why core cannot remove a column from its table ([Refusal::DropOfColumn]).
@@ -161,6 +169,7 @@ impl Refusal<'_> {
                 ..
             } => LimboError::UndefinedColumn,
             Self::DropOfColumn { .. } => LimboError::ParseError,
+            Self::DropOfConstraintIndex { .. } => LimboError::InvalidArgument,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -251,6 +260,10 @@ impl Refusal<'_> {
             ),
             Self::InsertIntoGeneratedColumn { column } => {
                 format!("cannot INSERT into generated column \"{column}\"")
+            }
+            Self::DropOfConstraintIndex { .. } => {
+                "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
+                    .to_string()
             }
             Self::DropOfColumn {
                 table,

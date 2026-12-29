@@ -13,11 +13,10 @@
 //! of its fields decide the values that the stored table holds.
 //!
 //! `pg_class` has no column for the name that the engine's schema gives a
-//! relation. That name is `relname`, except for the index of a PRIMARY KEY
-//! or UNIQUE constraint: the schema names it `sqlite_autoindex_<table>_<n>`,
-//! and has no object for the primary key of a rowid table. The load of the
-//! schema state finds the index of the schema of each such row, see
-//! [`ClassCatalog::complete`].
+//! relation. That name is `relname`. The engine names the index of a PRIMARY
+//! KEY or UNIQUE constraint after the constraint, as PostgreSQL does. The
+//! schema has no object for the primary key of a rowid table, so the row of
+//! that index has no relation of the schema, see [`ClassCatalog::complete`].
 //!
 //! The privileges on a column are `attacl` of the row of the column in
 //! `pg_attribute`, see [`crate::attributes`].
@@ -277,14 +276,9 @@ impl ClassCatalog {
     }
 
     /// Gives each index the name that the schema has for it, which
-    /// `pg_class` does not store. An index that CREATE INDEX made has its
-    /// `relname` in the schema. The index of a PRIMARY KEY or UNIQUE
-    /// constraint has the name of the constraint as its `relname`, and the
-    /// schema calls it `sqlite_autoindex_<table>_<n>`: it is the automatic
-    /// index of its table with the same key columns. When two constraints
-    /// of a table have the same key columns, the index with the lower oid
-    /// is the automatic index with the lower number. The primary key of a
-    /// rowid table is the table itself, and keeps no name.
+    /// `pg_class` does not store: its `relname`. The index of a PRIMARY KEY
+    /// or UNIQUE constraint has the name of the constraint in both. The
+    /// primary key of a rowid table is the table itself, and keeps no name.
     fn set_index_engine_names(
         &mut self,
         schema: &Schema,
@@ -296,8 +290,6 @@ impl ClassCatalog {
             .filter(|class| class.relkind == RelationKind::Index)
             .map(|class| class.oid)
             .collect();
-        // The automatic indexes that an index with a lower oid has.
-        let mut taken: BTreeSet<(NamespaceId, String)> = BTreeSet::new();
         for oid in indexes {
             let class = self.get_by_oid(oid).expect("the oid is of a class");
             let namespace = class.relnamespace;
@@ -308,50 +300,25 @@ impl ClassCatalog {
                     PgClass::NAME
                 ))
             };
-            let key = index_keys.get(&oid).ok_or_else(corrupt)?;
-            let engine_name = if relations
+            if !relations
                 .index_tables
                 .contains_key(&(namespace, class.relname.clone()))
             {
-                Some(class.relname.clone())
-            } else {
+                let key = index_keys.get(&oid).ok_or_else(corrupt)?;
                 let table_class = self.get_by_oid(class.relindrelid).ok_or_else(corrupt)?;
                 let table = schema
                     .get_btree_table(namespace, &table_class.relname)
                     .ok_or_else(corrupt)?;
                 if key.primary && table.get_rowid_alias_column().is_some() {
-                    None
-                } else {
-                    // An index that CREATE INDEX made has a class row with
-                    // its name, so the other indexes are automatic.
-                    let automatic = schema
-                        .get_indices(namespace, &table_class.relname)
-                        .filter(|index| !self.name_is_taken(namespace, index.name.as_str()))
-                        .filter(|index| !taken.contains(&(namespace, index.name.key())))
-                        .filter(|index| {
-                            index
-                                .columns
-                                .iter()
-                                .map(|column| {
-                                    let position =
-                                        column.expr.is_none().then_some(column.pos_in_table);
-                                    table_class.columns.key_number(position)
-                                })
-                                .eq(key.numbers.iter().copied())
-                        })
-                        .min_by_key(|index| automatic_index_number(index.name.as_str()))
-                        .ok_or_else(corrupt)?;
-                    Some(automatic.name.key())
+                    continue;
                 }
-            };
-            if let Some(engine_name) = engine_name {
-                taken.insert((namespace, engine_name.clone()));
-                let class = self.remove_by_oid(oid).expect("the oid is of a class");
-                self.add(RelationClass {
-                    engine_name: Some(engine_name),
-                    ..class
-                });
+                return Err(corrupt());
             }
+            let class = self.remove_by_oid(oid).expect("the oid is of a class");
+            self.add(RelationClass {
+                engine_name: Some(class.relname.clone()),
+                ..class
+            });
         }
         Ok(())
     }
@@ -738,16 +705,6 @@ impl RelationSchemas {
             index_tables,
         }
     }
-}
-
-/// The number at the end of the name of an automatic index of the schema,
-/// `sqlite_autoindex_<table>_<n>`. A table has its automatic indexes in the
-/// order of their numbers.
-fn automatic_index_number(name: &str) -> u64 {
-    name.rsplit('_')
-        .next()
-        .and_then(|number| number.parse().ok())
-        .unwrap_or(u64::MAX)
 }
 
 /// The class of `row`, a row that [`schema_state_query`] read. An index
@@ -1337,7 +1294,7 @@ impl Catalog for PostgresCatalog {
                 if table.is_virtual {
                     return Ok(());
                 }
-                // The automatic indexes get their new names with the table.
+                // The index of a constraint keeps its name, as in PostgreSQL.
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.renamed_relation(
                         program,
@@ -1345,9 +1302,6 @@ impl Catalog for PostgresCatalog {
                         table.old_name,
                         table.written_new_name,
                     )?;
-                    for (old_name, new_name) in table.renamed_automatic_indexes() {
-                        rows.renamed_engine_name(program, table.namespace, old_name, &new_name);
-                    }
                 }
             }
             CatalogCmd::RenameColumn(column) => {
@@ -1441,7 +1395,8 @@ impl Catalog for PostgresCatalog {
                     let table_oid = rows.oid_of(constraint.namespace, constraint.name);
                     let columns = rows.columns_of(constraint.namespace, constraint.name);
                     let mut key = None;
-                    if let Some(index) = constraint.automatic_index {
+                    if constraint.automatic_index.is_some() {
+                        refuse_engine_index_name(name)?;
                         let set = constraint
                             .unique_set
                             .expect("a new UNIQUE constraint with an index has its set");
@@ -1452,7 +1407,7 @@ impl Catalog for PostgresCatalog {
                                 NewRelation {
                                     namespace: constraint.namespace,
                                     name,
-                                    engine_name: Some(&index.name),
+                                    engine_name: Some(name),
                                     kind: NewRelationKind::Index {
                                         table: constraint.name,
                                         indexed_table: IndexedTable::Oid(table_oid),
@@ -1916,9 +1871,9 @@ enum IndexedTable {
 }
 
 /// Inserts the class rows of a table and of the indexes of its PRIMARY KEY
-/// and UNIQUE constraints. PostgreSQL names such an index after its
-/// constraint, and the schema names it `sqlite_autoindex_<table>_<n>`. The
-/// primary key of a rowid table has no object in the schema.
+/// and UNIQUE constraints. PostgreSQL and the schema name such an index
+/// after its constraint. The primary key of a rowid table has no object in
+/// the schema.
 fn emit_new_table_rows(
     program: &mut ProgramBuilder,
     rows: &ClassRowWriter<'_>,
@@ -1977,7 +1932,6 @@ fn emit_new_table_rows(
         btree,
         &columns,
     )?;
-    let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
     // pg_constraint lists the constraints of the main database only.
     let constraint_names = if rows.ctx.database_id == MAIN_DB_ID {
@@ -2001,17 +1955,10 @@ fn emit_new_table_rows(
     let mut constraint_keys = Vec::new();
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
-                         engine_name: Option<&str>,
+                         has_engine_index: bool,
                          index: NewIndex|
      -> turso_core::Result<()> {
-        let name = constraint_index_name(
-            rows.schema,
-            &constraint_names,
-            table,
-            key,
-            &chosen_names,
-            &not_null_names,
-        )?;
+        let name = constraint_index_name(rows.schema, table, key, &chosen_names, &not_null_names)?;
         chosen_names.push(name.clone());
         let index_oid_reg = rows
             .new_relation(
@@ -2019,7 +1966,8 @@ fn emit_new_table_rows(
                 NewRelation {
                     namespace: table.namespace,
                     name: &name,
-                    engine_name,
+                    // The engine names the index after its constraint.
+                    engine_name: has_engine_index.then_some(name.as_str()),
                     kind: NewRelationKind::Index {
                         table: table.name,
                         indexed_table: IndexedTable::Register(table_oid_reg),
@@ -2043,7 +1991,8 @@ fn emit_new_table_rows(
         constraint_keys.push((name, index, index_oid_reg));
         Ok(())
     };
-    let mut keys: Vec<(ConstraintKey<'_>, Option<&str>, NewIndex)> = Vec::new();
+    // Each key, with whether the engine has an index for it.
+    let mut keys: Vec<(ConstraintKey<'_>, bool, NewIndex)> = Vec::new();
     if let Some((position, _)) = btree.get_rowid_alias_column() {
         // The index of the primary key of a rowid table is the table
         // itself, in the order of the rowid.
@@ -2058,33 +2007,26 @@ fn emit_new_table_rows(
             }],
             expressions: Arc::default(),
         };
-        keys.push((ConstraintKey::PrimaryKey, None, index));
+        keys.push((ConstraintKey::PrimaryKey, false, index));
     }
     for set in &btree.unique_sets {
         if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
             continue;
         }
-        let index = automatic_indexes
-            .next()
-            .expect("every constraint index of a table has an automatic index");
         let key = if crate::catalog::unique_set_is_primary_key(btree, set) {
             ConstraintKey::PrimaryKey
         } else {
             ConstraintKey::Unique(set)
         };
-        keys.push((
-            key,
-            Some(index.name.as_str()),
-            new_index_of_unique_set(btree, set),
-        ));
+        keys.push((key, true, new_index_of_unique_set(btree, set)));
     }
     // PostgreSQL makes the primary key index first and then the other
     // indexes in the order of their constraints (transformIndexConstraints).
     // So the primary key index has the lowest oid and gets its name first.
     // A foreign key uses the index with the lowest oid that matches.
     keys.sort_by_key(|(key, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
-    for (key, engine_name, index) in keys {
-        new_index(program, key, engine_name, index)?;
+    for (key, has_engine_index, index) in keys {
+        new_index(program, key, has_engine_index, index)?;
     }
     crate::constraints::emit_new_table_foreign_keys(
         program,
@@ -2250,46 +2192,25 @@ enum ConstraintKey<'a> {
     Unique(&'a UniqueSet),
 }
 
-/// The name PostgreSQL gives the index of a constraint: the constraint's
-/// name when the statement wrote one, otherwise `<table>_pkey` or
-/// `<table>_<columns>_key`, followed by the first number that makes it
-/// unused in the namespace. As PostgreSQL's ChooseRelationName does for a
-/// constraint, the number also makes the name differ from the constraints of
-/// the namespace, which `constraint_names` has.
+/// The name of the index of the constraint `key` of the new table `table`:
+/// the name of the constraint. The translator gives a name to each PRIMARY
+/// KEY and UNIQUE constraint that the statement does not name, and that name
+/// is free. This function refuses a name that is not free, as PostgreSQL does
+/// for a name that the statement gives.
 fn constraint_index_name(
     schema: &Schema,
-    constraint_names: &crate::catalog::ConstraintNames,
     table: &CreateTable<'_>,
     key: ConstraintKey<'_>,
     chosen_names: &[String],
     not_null_names: &[String],
 ) -> turso_core::Result<String> {
-    use turso_pg_parser::translator::available_object_name;
-
     let table_name = table.written_name.as_str();
-    let (written, columns, label) = match key {
-        ConstraintKey::PrimaryKey => (
-            table.table.primary_key_constraint_name.clone(),
-            None,
-            "pkey",
-        ),
-        ConstraintKey::Unique(set) => {
-            let columns: Vec<&str> = set
-                .columns
-                .iter()
-                .map(|c| {
-                    table
-                        .table
-                        .get_column(&c.name)
-                        .expect("constraint columns exist")
-                        .1
-                        .name
-                        .as_str()
-                })
-                .collect();
-            (set.constraint_name.clone(), Some(columns.join("_")), "key")
-        }
-    };
+    let name = match key {
+        ConstraintKey::PrimaryKey => table.table.primary_key_constraint_name.clone(),
+        ConstraintKey::Unique(set) => set.constraint_name.clone(),
+    }
+    .expect("the PostgreSQL translator names each PRIMARY KEY and UNIQUE constraint");
+    refuse_engine_index_name(&name)?;
     let is_taken = |name: &str| {
         chosen_names.iter().any(|chosen| chosen == name)
             || class_catalog(schema)
@@ -2314,21 +2235,13 @@ fn constraint_index_name(
             .iter()
             .any(|key| key.constraint_name.as_deref() == Some(name))
     };
-    let name = match written {
-        Some(name) if is_taken(&name) => {
-            return Err(sqlstate_error(
-                ERRCODE_DUPLICATE_TABLE,
-                format!("relation \"{name}\" already exists"),
-                None,
-            ));
-        }
-        Some(name) => name,
-        None => available_object_name(table_name, columns.as_deref(), label, |name| {
-            Ok::<_, LimboError>(
-                is_taken(name) || constraint_names.contains_key(name) || is_check(name),
-            )
-        })?,
-    };
+    if is_taken(&name) {
+        return Err(sqlstate_error(
+            ERRCODE_DUPLICATE_TABLE,
+            format!("relation \"{name}\" already exists"),
+            None,
+        ));
+    }
     if is_check(&name) || is_foreign_key(&name) {
         return Err(sqlstate_error(
             ERRCODE_DUPLICATE_OBJECT,
@@ -2337,6 +2250,22 @@ fn constraint_index_name(
         ));
     }
     Ok(name)
+}
+
+/// Refuses `name` as the name of the index of a constraint when the engine
+/// keeps the name for its own indexes.
+// FIXME(pg-storage-names): the engine knows its own indexes by the prefix
+// `__turso_internal_` of their names, and the index of a constraint has the
+// name of the constraint. PostgreSQL accepts
+// `CREATE TABLE t (a int CONSTRAINT __turso_internal_x UNIQUE)`. An engine
+// that does not tell its indexes by their names would replace this check.
+fn refuse_engine_index_name(name: &str) -> turso_core::Result<()> {
+    if is_user_relation_name(RelationKind::Index, name) {
+        return Ok(());
+    }
+    Err(crate::refusal::refusal_error(
+        turso_core::dialect::Refusal::ReservedObjectName { name },
+    ))
 }
 
 /// Writes the rows of pg_depend of the `_RETURN` rule of the new view
@@ -2722,28 +2651,6 @@ impl<'a> ClassRowWriter<'a> {
             )?;
         }
         Ok(())
-    }
-
-    /// Follows the new name that the schema gives the index of a
-    /// constraint when its table is renamed. PostgreSQL keeps the index's
-    /// own name, so no row changes.
-    fn renamed_engine_name(
-        &self,
-        program: &mut ProgramBuilder,
-        namespace: NamespaceId,
-        old_name: &str,
-        new_name: &str,
-    ) {
-        let has_row = class_catalog(self.schema)
-            .is_some_and(|catalog| catalog.get_by_name(namespace, old_name).is_some());
-        if has_row {
-            ClassEngineNameChanged {
-                namespace,
-                old_name: old_name.to_string(),
-                new_name: new_name.to_string(),
-            }
-            .emit(program);
-        }
     }
 
     /// Writes the rows of `pg_attribute` of the index of a PRIMARY KEY or
@@ -3983,29 +3890,6 @@ impl ClassRenamed {
     }
 }
 
-/// A class row whose engine name the statement changed, and whose `relname`
-/// stays.
-#[derive(Debug)]
-struct ClassEngineNameChanged {
-    namespace: NamespaceId,
-    old_name: String,
-    new_name: String,
-}
-
-impl ClassEngineNameChanged {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
-    fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
-        if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
-            class.engine_name = Some(self.new_name.clone());
-            classes.add(class);
-        }
-        Ok(())
-    }
-}
-
 /// A sequence whose row in `pg_depend` the statement set to `owner`, or
 /// deleted for no column.
 #[derive(Debug)]
@@ -4205,7 +4089,6 @@ apply_to_class_catalog!(
     ClassCreated,
     ClassDropped,
     ClassRenamed,
-    ClassEngineNameChanged,
     OwnerColumnSet,
     ColumnsSet,
     OwnerSet,

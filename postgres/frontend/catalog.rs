@@ -4580,14 +4580,9 @@ mod tests {
         assert_eq!(engine_name("kept_b").as_deref(), Some("kept_b"));
         // The primary key of a rowid table has no index in the schema.
         assert_eq!(engine_name("kept_pkey"), None);
-        assert_eq!(
-            engine_name("kept_a_key").as_deref(),
-            Some("sqlite_autoindex___turso_ns2200_kept_1")
-        );
-        assert_eq!(
-            engine_name("kept_b_key").as_deref(),
-            Some("sqlite_autoindex___turso_ns2200_kept_2")
-        );
+        // The schema names the index of a constraint after the constraint.
+        assert_eq!(engine_name("kept_a_key").as_deref(), Some("kept_a_key"));
+        assert_eq!(engine_name("kept_b_key").as_deref(), Some("kept_b_key"));
         // The catalog that the connection loaded has the same names.
         let loaded = crate::classes::class_catalog(&schema).unwrap();
         for class in catalog.classes() {
