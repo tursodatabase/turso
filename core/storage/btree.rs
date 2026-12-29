@@ -3106,7 +3106,7 @@ impl BTreeCursor {
                     let overflows = !page.get_contents().overflow_cells.is_empty();
                     let underflows = !overflows && {
                         let free_space = compute_free_space(page.get_contents(), usable_space)?;
-                        free_space * 3 > usable_space * 2
+                        page_is_underfull(free_space, usable_space)
                     };
                     let CursorState::Write(write_state) = &mut self.state else {
                         panic!("expected write state");
@@ -3287,7 +3287,8 @@ impl BTreeCursor {
                         let page = current_page.get_contents();
                         let free_space = compute_free_space(page, usable_space)?;
                         let this_level_is_already_balanced = page.overflow_cells.is_empty()
-                            && (!self.stack.has_parent() || free_space * 3 <= usable_space * 2);
+                            && (!self.stack.has_parent()
+                                || !page_is_underfull(free_space, usable_space));
                         if this_level_is_already_balanced {
                             if self.stack.current() > next_balance_depth {
                                 while self.stack.current() > next_balance_depth {
@@ -7348,7 +7349,7 @@ impl CursorTrait for BTreeCursor {
                     let leaf_underflows = {
                         let leaf_contents = page.get_contents();
                         let free_space = compute_free_space(leaf_contents, usable_space)?;
-                        free_space * 3 > usable_space * 2
+                        page_is_underfull(free_space, usable_space)
                     };
 
                     let interior_overflows_or_underflows = {
@@ -7365,7 +7366,7 @@ impl CursorTrait for BTreeCursor {
                             true
                         } else {
                             let free_space = compute_free_space(interior_contents, usable_space)?;
-                            free_space * 3 > usable_space * 2
+                            page_is_underfull(free_space, usable_space)
                         }
                     };
 
@@ -11262,7 +11263,14 @@ fn delete_may_need_balancing(
     // A root page also needs this calculation, because it finds a corrupt list of free blocks
     // before the delete changes the page.
     let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
-    Ok(!is_root && free_space_after_delete * 3 > usable_space * 2)
+    Ok(!is_root && page_is_underfull(free_space_after_delete, usable_space))
+}
+
+/// Returns true if more than two thirds of a page are free. As in SQLite's `balance()`, such a page
+/// needs a balance if it has siblings.
+#[inline]
+const fn page_is_underfull(free_space: usize, usable_space: usize) -> bool {
+    free_space * 3 > usable_space * 2
 }
 
 /// Drop a cell from a page.
