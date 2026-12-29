@@ -247,20 +247,18 @@ pub(crate) fn emit_new_table_defaults(
     Ok(())
 }
 
-/// Emits the insert of the row of the default of the last column of
-/// `table`, the column that the statement adds, when it has one.
-/// `table_oid` is the oid of a table of `namespace`.
-pub(crate) fn emit_added_column_default(
+/// Emits the insert of the row of the default that the statement gives to the column
+/// `column_number` of `table`, when it has one. `table_oid` is the oid of a table of
+/// `namespace`.
+pub(crate) fn emit_new_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
+    column_number: AttrNumber,
 ) -> Result<()> {
-    let column_number = columns
-        .last_number()
-        .expect("the table has the column that the statement adds");
     if default_expression(table, columns, column_number).is_none() {
         return Ok(());
     }

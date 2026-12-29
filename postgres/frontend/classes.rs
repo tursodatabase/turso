@@ -1392,7 +1392,7 @@ impl Catalog for PostgresCatalog {
                         column.table,
                     )?;
                 }
-                // An engine table has no class row and no defaults.
+                // An engine table has no class row, no defaults and no constraints.
                 let class = class_catalog(ctx.schema)
                     .and_then(|classes| classes.get_by_name(column.namespace, column.name));
                 if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
@@ -1412,17 +1412,36 @@ impl Catalog for PostgresCatalog {
                     )?;
                     // PostgreSQL stores the default before it makes the
                     // NOT NULL constraint.
-                    crate::attrdefs::emit_added_column_default(
+                    crate::attrdefs::emit_new_column_default(
                         program,
                         ctx,
                         class.oid,
                         column.namespace,
                         column.table,
                         &columns,
+                        number,
                     )?;
-                    crate::constraints::emit_added_column_not_null(
-                        program, ctx, column, class, number,
-                    )?;
+                    if let Some(written) =
+                        crate::constraints::not_null_of_definition(column.definition)
+                    {
+                        if let Some(name) = written {
+                            refuse_constraint_name_of_table(
+                                ctx,
+                                column.namespace,
+                                column.table,
+                                name,
+                            )?;
+                        }
+                        crate::constraints::emit_new_not_null(
+                            program,
+                            ctx,
+                            column.namespace,
+                            class,
+                            &added.name,
+                            number,
+                            written,
+                        )?;
+                    }
                     if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                         rows.changed_table(
                             program,

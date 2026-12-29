@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use turso_core::ast::{self, RefAct};
-use turso_core::dialect::{AddColumn, AddConstraint, CreateTable};
+use turso_core::dialect::{AddConstraint, CreateTable};
 use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema, Table};
 use turso_core::{
     AnalyzedExpression, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId,
@@ -366,39 +366,26 @@ pub(crate) fn emit_new_table_not_nulls(
     Ok(names)
 }
 
-/// Emits the row of the NOT NULL constraint of the column that `ALTER TABLE
-/// ADD COLUMN` adds to the table `class`, when the column has one.
-pub(crate) fn emit_added_column_not_null(
+/// Emits the row of the NOT NULL constraint that `ALTER TABLE` gives to the column `column` of
+/// the table `class`. `written` is the name that the statement wrote for the constraint.
+pub(crate) fn emit_new_not_null(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    column: &AddColumn<'_>,
+    namespace: NamespaceId,
     class: &RelationClass,
+    column: &str,
     column_number: AttrNumber,
+    written: Option<&str>,
 ) -> Result<()> {
-    let Some(written) = not_null_of_definition(column.definition) else {
-        return Ok(());
-    };
     let schema = ctx.connection.current_schema();
-    let schema_names = crate::catalog::constraint_names(&schema, column.namespace);
-    let position = column.table.columns().len() - 1;
+    let schema_names = crate::catalog::constraint_names(&schema, namespace);
     let name = match written {
-        Some(name) => {
-            crate::classes::refuse_constraint_name_of_table(
-                ctx,
-                column.namespace,
-                column.table,
-                name,
-            )?;
-            name.to_string()
-        }
-        None => available_object_name(
-            &class.relname,
-            Some(column.table.columns()[position].name.as_str()),
-            "not_null",
-            |name| Ok::<_, LimboError>(schema_names.contains_key(name)),
-        )?,
+        Some(name) => name.to_string(),
+        None => available_object_name(&class.relname, Some(column), "not_null", |name| {
+            Ok::<_, LimboError>(schema_names.contains_key(name))
+        })?,
     };
-    let constraint = not_null_constraint(column.namespace, name, column_number);
+    let constraint = not_null_constraint(namespace, name, column_number);
     let table_oid_reg = emit_oid(program, class.oid);
     let regs = OidRegs::of_table(program, table_oid_reg);
     emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
@@ -596,10 +583,10 @@ pub(crate) fn emit_dropped_table(
 }
 
 /// Emits the deletion of the rows of the constraints that go away with the
-/// column `column_number` of the table with the oid `table_oid`: the foreign
-/// keys and the CHECK constraints that the engine dropped with the column, and
-/// the NOT NULL constraint of the column. `new_table` is the table without the
-/// column.
+/// column `column_number` of the table with the oid `table_oid`, or with its
+/// NOT NULL: the foreign keys and the CHECK constraints that the engine dropped
+/// with the column, and the NOT NULL constraint of the column. `new_table` is
+/// the table after the change.
 pub(crate) fn emit_dropped_column(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -1193,7 +1180,7 @@ fn new_table_not_nulls<'a>(table: &CreateTable<'a>) -> Vec<(usize, Option<&'a st
 /// The NOT NULL constraint of the column `definition`: None when the column
 /// has none, and the name of the constraint when the statement wrote one.
 /// The PostgreSQL translator writes at most one NOT NULL for a column.
-fn not_null_of_definition(definition: &ast::ColumnDefinition) -> Option<Option<&str>> {
+pub(crate) fn not_null_of_definition(definition: &ast::ColumnDefinition) -> Option<Option<&str>> {
     definition
         .constraints
         .iter()
