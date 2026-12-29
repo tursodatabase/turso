@@ -3984,7 +3984,9 @@ impl Database {
         schema.clone()
     }
 
+    /// Gives `another`, the schema of a committed transaction, to the other connections.
     pub(crate) fn update_schema_if_newer(&self, another: Arc<Schema>) {
+        self.dialect_ref().schema_committed(&another);
         let mut schema = self.schema.lock();
         if schema.schema_version < another.schema_version {
             tracing::debug!(

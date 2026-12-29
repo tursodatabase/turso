@@ -91,6 +91,8 @@ impl Dialect for DialectThatCannotParse {
         unreachable!("a dialect without a typer records no calls")
     }
 
+    fn schema_committed(&self, _schema: &Schema) {}
+
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
