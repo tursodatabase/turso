@@ -12342,110 +12342,124 @@ pub(super) fn op_idx_insert(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    let record_to_insert = match &state.registers[record_reg] {
-        Register::Record(ref r) => r,
-        o => {
-            return Err(LimboError::InternalError(format!("expected record, got {o:?}")).into());
-        }
+    // Most writes do not wait for I/O, and then the state is never stored.
+    let mut op_state = if state.active_op_state.is_idle() {
+        OpIdxInsertState::MaybeSeek
+    } else {
+        *state.active_op_state.idx_insert()
     };
+    let result = insert_index_key(program, state, &mut op_state, cursor_id, record_reg, flags)?;
+    if let IOResult::IO(io) = result {
+        *state.active_op_state.idx_insert() = op_state;
+        return Ok(state.suspend_on_io(io));
+    }
+    state.active_op_state.clear();
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
 
-    match *state.active_op_state.idx_insert() {
-        OpIdxInsertState::MaybeSeek => {
-            let (_, cursor_type) = program
-                .cursor_ref
-                .get(cursor_id)
-                .expect("cursor_id should exist in cursor_ref");
-            let CursorType::BTreeIndex(index_meta) = cursor_type else {
-                panic!("IdxInsert: not a BTreeIndex cursor");
-            };
-
-            // APPEND: SeekEnd put the cursor after the last entry, and the key
-            // is larger than every key of the index. The spec of
-            // `BTreeCursor::insert_into_page` compares it with the last entry.
-            //
-            // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
-            // Skip the redundant seek and go directly to insert.
-            // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
-            //
-            // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
-            // (since NULLs can't conflict), so we must fall back to seeking here.
-            if flags.has(IdxInsertFlags::APPEND)
-                || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
-            {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert { key_is_new: true };
-                return Ok(InsnFunctionStepResult::Step);
-                // Fall through to do the seek since NoConflict skipped it due to NULLs
-            }
-
-            match seek_internal(
-                state,
-                RecordSource::Packed { record_reg },
-                cursor_id,
-                true,
-                SeekOp::GE { eq_only: true },
-            )? {
-                SeekInternalResult::Found => {
-                    *state.active_op_state.idx_insert() = if index_meta.unique {
-                        OpIdxInsertState::UniqueConstraintCheck
-                    } else {
-                        OpIdxInsertState::Insert { key_is_new: false }
-                    };
-                    Ok(InsnFunctionStepResult::Step)
-                }
-                SeekInternalResult::NotFound => {
-                    *state.active_op_state.idx_insert() =
-                        OpIdxInsertState::Insert { key_is_new: true };
-                    Ok(InsnFunctionStepResult::Step)
-                }
-                SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
-            }
-        }
-        OpIdxInsertState::UniqueConstraintCheck => {
-            let ignore_conflict = 'i: {
-                let (cursor, index_info) = get_cursor!(state, cursor_id).as_index_cursor_mut();
-                let has_rowid = cursor.has_rowid();
-                let record_opt = return_if_io!(state, cursor.record());
-                let Some(record) = record_opt.as_ref() else {
-                    // Cursor not pointing at a record — table is empty or past last
-                    break 'i false;
+/// Writes the key of an `IdxInsert` instruction. If the write waits for I/O, `op_state` is the
+/// step where the next call continues.
+#[inline(always)]
+fn insert_index_key(
+    program: &Program,
+    state: &mut ProgramState,
+    op_state: &mut OpIdxInsertState,
+    cursor_id: usize,
+    record_reg: usize,
+    flags: IdxInsertFlags,
+) -> IOResultOr<()> {
+    loop {
+        let Register::Record(record_to_insert) = &state.registers[record_reg] else {
+            return Err(LimboError::InternalError(format!(
+                "expected record, got {:?}",
+                state.registers[record_reg]
+            ))
+            .into());
+        };
+        match *op_state {
+            OpIdxInsertState::MaybeSeek => {
+                let (_, cursor_type) = program
+                    .cursor_ref
+                    .get(cursor_id)
+                    .expect("cursor_id should exist in cursor_ref");
+                let CursorType::BTreeIndex(index_meta) = cursor_type else {
+                    panic!("IdxInsert: not a BTreeIndex cursor");
                 };
-                // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
-                // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
-                let existing_key_len = record.column_count().saturating_sub(usize::from(has_rowid));
-                if existing_key_len != record_to_insert.column_count() {
-                    break 'i false;
+
+                // APPEND: SeekEnd put the cursor after the last entry, and the key
+                // is larger than every key of the index. The spec of
+                // `BTreeCursor::insert_into_page` compares it with the last entry.
+                //
+                // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
+                // Skip the redundant seek and go directly to insert.
+                // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
+                //
+                // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
+                // (since NULLs can't conflict), so we must fall back to seeking here.
+                if flags.has(IdxInsertFlags::APPEND)
+                    || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+                {
+                    *op_state = OpIdxInsertState::Insert { key_is_new: true };
+                    continue;
                 }
 
-                let conflict = compare_immutable_iter(
-                    record.iter()?,
-                    record_to_insert.iter()?,
-                    &index_info.key_info,
-                )?
-                .is_eq();
-                if conflict {
-                    if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
-                        break 'i true;
+                *op_state = match seek_internal(
+                    state,
+                    RecordSource::Packed { record_reg },
+                    cursor_id,
+                    true,
+                    SeekOp::GE { eq_only: true },
+                )? {
+                    SeekInternalResult::Found if index_meta.unique => {
+                        OpIdxInsertState::UniqueConstraintCheck
                     }
-                    return Err(LimboError::Constraint(
-                        "UNIQUE constraint failed: duplicate key".into(),
-                    )
-                    .into());
-                }
-
-                false
-            };
-            if ignore_conflict {
-                state.pc += 1;
-                state.active_op_state.clear();
-                Ok(InsnFunctionStepResult::Step)
-            } else {
-                *state.active_op_state.idx_insert() =
-                    OpIdxInsertState::Insert { key_is_new: false };
-                Ok(InsnFunctionStepResult::Step)
+                    SeekInternalResult::Found => OpIdxInsertState::Insert { key_is_new: false },
+                    SeekInternalResult::NotFound => OpIdxInsertState::Insert { key_is_new: true },
+                    SeekInternalResult::IO(io) => return Ok(IOResult::IO(io)),
+                };
             }
-        }
-        OpIdxInsertState::Insert { key_is_new } => {
-            {
+            OpIdxInsertState::UniqueConstraintCheck => {
+                let ignore_conflict = 'i: {
+                    let (cursor, index_info) = get_cursor!(state, cursor_id).as_index_cursor_mut();
+                    let has_rowid = cursor.has_rowid();
+                    let record_opt = crate::return_if_io!(cursor.record());
+                    let Some(record) = record_opt.as_ref() else {
+                        // Cursor not pointing at a record — table is empty or past last
+                        break 'i false;
+                    };
+                    // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
+                    // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
+                    let existing_key_len =
+                        record.column_count().saturating_sub(usize::from(has_rowid));
+                    if existing_key_len != record_to_insert.column_count() {
+                        break 'i false;
+                    }
+
+                    let conflict = compare_immutable_iter(
+                        record.iter()?,
+                        record_to_insert.iter()?,
+                        &index_info.key_info,
+                    )?
+                    .is_eq();
+                    if conflict {
+                        if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
+                            break 'i true;
+                        }
+                        return Err(LimboError::Constraint(
+                            "UNIQUE constraint failed: duplicate key".into(),
+                        )
+                        .into());
+                    }
+
+                    false
+                };
+                if ignore_conflict {
+                    return Ok(IOResult::Done(()));
+                }
+                *op_state = OpIdxInsertState::Insert { key_is_new: false };
+            }
+            OpIdxInsertState::Insert { key_is_new } => {
                 let record = record_to_insert.as_record_ref();
                 let key = if key_is_new {
                     BTreeKey::NewIndexKey(record)
@@ -12453,15 +12467,12 @@ pub(super) fn op_idx_insert(
                     BTreeKey::IndexKey(record)
                 };
                 let cursor = get_cursor!(state, cursor_id);
-                let cursor = cursor.as_btree_mut();
-                return_if_io!(state, cursor.insert(&key));
+                crate::return_if_io!(cursor.as_btree_mut().insert(&key));
+                if flags.has(IdxInsertFlags::NCHANGE) {
+                    state.record_rows_written(1);
+                }
+                return Ok(IOResult::Done(()));
             }
-            if flags.has(IdxInsertFlags::NCHANGE) {
-                state.record_rows_written(1);
-            }
-            state.active_op_state.clear();
-            state.pc += 1;
-            Ok(InsnFunctionStepResult::Step)
         }
     }
 }
