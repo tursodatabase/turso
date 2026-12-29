@@ -5,7 +5,6 @@ use super::{
     UnchangedChildKeyCheck, UpdateClause,
 };
 use crate::namespace::NamespaceId;
-use crate::translate::planner::ROWID_STRS;
 
 /// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
 /// this dialect takes. Core reads them through [crate::dialect::Dialect::facts].
@@ -55,9 +54,17 @@ pub struct NameFacts {
     pub plain_with_query_sees_itself_and_later_queries: bool,
 
     /// The names that read the rowid when no column has that name.
-    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
-    /// with 42703.
+    /// Example: `SELECT rowid FROM t` works in SQLite. The PostgreSQL frontend has only
+    /// `__turso_rowid`, so there it fails with 42703.
+    ///
+    /// In a parenthesized join, SQLite exposes the rowid of each table as a hidden column. The
+    /// column gets the first of these names that the table does not declare as a column.
     pub row_id_names: &'static [&'static str],
+
+    /// Whether NATURAL JOIN and USING match the hidden rowid columns of parenthesized joins.
+    /// Example: in SQLite, `x JOIN (a JOIN b) NATURAL JOIN (c JOIN d)` has the join condition
+    /// `a.rowid = c.rowid`. PostgreSQL matches only the columns that `*` expands to.
+    pub parenthesized_join_names_row_ids: bool,
 
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
@@ -243,7 +250,8 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
-        row_id_names: &ROWID_STRS,
+        row_id_names: &["_ROWID_", "ROWID", "OID"],
+        parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
     },
     queries: QueryFacts {

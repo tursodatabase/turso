@@ -1751,27 +1751,12 @@ pub(super) fn resolve_unqualified_column_except(
     excluded: &[TableInternalId],
     dialect: Option<&dyn crate::Dialect>,
 ) -> Result<Option<ResolvedColumn>> {
-    let lookup = |table: &JoinedTable, include_rowid_names: bool| {
-        if excluded.contains(&table.internal_id) {
-            return ColumnLookup::Missing;
-        }
-        lookup_unqualified_column(&table.table, column_name, include_rowid_names)
-    };
-    let has_declared_column = crate::translate::planner::ROWID_STRS.iter().any(|name| {
-        crate::schema::ident::same(
-            crate::translate::plan::rules_of_tables(tables),
-            name,
-            column_name,
-        )
-    }) && tables
-        .iter()
-        .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
-    let found = unqualified_column_sources(
+    let found = unqualified_name_sources(
         rules_of_tables(tables),
         tables,
         column_name,
         |table| table.join_info.as_ref(),
-        |table| lookup(table, !has_declared_column),
+        |table| (!excluded.contains(&table.internal_id)).then_some(&table.table),
     );
     if found.ambiguous {
         let refusal = crate::dialect::Refusal::AmbiguousColumn {
@@ -1795,6 +1780,33 @@ pub(super) fn resolve_unqualified_column_except(
                 }),
         )
     }))
+}
+
+/// Like [unqualified_column_sources], but also finds the row id of a table in a parenthesized
+/// join. A declared column shadows it. As in SQLite, it is ambiguous when a table outside the
+/// parentheses has a row id too. `table` gives None for a source to ignore.
+pub(super) fn unqualified_name_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
+    sources: &'a [S],
+    column_name: &str,
+    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
+    table: impl Fn(&'a S) -> Option<&'a Table>,
+) -> UnqualifiedColumnSources {
+    let find = |include_rowid: bool| {
+        unqualified_column_sources(rules, sources, column_name, &join_info, |source| {
+            table(source).map_or(ColumnLookup::Missing, |table| {
+                lookup_unqualified_column(table, column_name, include_rowid)
+            })
+        })
+    };
+    let declared = find(false);
+    if declared.ambiguous || !declared.sources.is_empty() {
+        return declared;
+    }
+    let mut row_ids = find(true);
+    row_ids.ambiguous |=
+        !row_ids.sources.is_empty() && sources.iter().filter_map(&table).any(Table::has_rowid);
+    row_ids
 }
 
 /// The FROM sources that supply an unqualified column.
@@ -2712,6 +2724,18 @@ impl TableReferences {
 /// Records in `permissions` that the statement reads the column at `column`
 /// of `table`, or its rowid when `column` is None.
 fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    // The column can be the hidden rowid column of a table in a parenthesized join.
+    if let (Table::FromClauseSubquery(join), Some(column)) = (table, column) {
+        let is_rowid = table
+            .parenthesized_join_columns()
+            .is_some_and(|columns| columns[column].source.is_rowid());
+        if let (true, Plan::Select(plan)) = (is_rowid, join.plan.as_ref()) {
+            let Expr::RowId { table, .. } = plan.result_columns[column].expr else {
+                unreachable!("a rowid column of a parenthesized join reads a rowid");
+            };
+            plan.table_references.select_rowid(table);
+        }
+    }
     let Some(permissions) = permissions else {
         return;
     };

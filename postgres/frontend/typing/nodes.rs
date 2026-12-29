@@ -9,7 +9,7 @@ use turso_ast::{
 };
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::{BOOLOID, INT4OID, NAMEOID};
+use crate::functions::lsyscache::{BOOLOID, INT4OID, INT8OID, NAMEOID};
 use crate::functions::pg_locale::C_COLLATION_OID;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
@@ -103,6 +103,7 @@ pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
 pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.id.0,
+        Expr::RowId { .. } => INT8OID,
         Expr::Binary(_, Operator::And | Operator::Or, _)
         | Expr::Unary(UnaryOperator::Not, _)
         | Expr::IsNull(_)
@@ -240,7 +241,8 @@ pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
         Expr::Binary(_, Operator::And | Operator::Or, _)
         | Expr::Unary(UnaryOperator::Not, _)
         | Expr::IsNull(_)
-        | Expr::NotNull(_) => INVALID_OID,
+        | Expr::NotNull(_)
+        | Expr::RowId { .. } => INVALID_OID,
         Expr::SubqueryResult {
             subquery_id,
             query_type,

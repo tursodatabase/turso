@@ -675,6 +675,21 @@ ORDER BY p.price DESC
 LIMIT 20;
 ```
 
+## Row Identifier in the PostgreSQL Frontend
+
+In the PostgreSQL frontend, `__turso_rowid` reads the row id of a table, a `bigint`. `SELECT *` does not return it. Use it in a predicate or in `RETURNING` to name one row, also in a table without a primary key:
+
+```sql
+CREATE TABLE t (a int);
+INSERT INTO t VALUES (1), (1);
+SELECT __turso_rowid, a FROM t;                                     -- 1 | 1  and  2 | 1
+DELETE FROM t WHERE __turso_rowid = 2 RETURNING __turso_rowid, a;   -- 2 | 1
+```
+
+A search by row id finds the row directly. `__turso_rowid = ANY ($1)` reads the whole table. Use `__turso_rowid IN (SELECT unnest($1::bigint[]))` instead.
+
+A statement cannot write the row id, and no column can have the name `__turso_rowid` (SQLSTATE `0A000`). When a table has a primary key of one `smallint`, `integer` or `bigint` column, the row id is the key. `rowid` is an ordinary name in this frontend: `SELECT rowid FROM t` fails with SQLSTATE `42703` when the table has no column with that name.
+
 ## PostgreSQL Catalog Queries
 
 `pg_catalog.pg_class` lists public-schema sequences with `relkind = 'S'`,
