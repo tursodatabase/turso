@@ -2328,9 +2328,9 @@ pub(super) fn emit_columns_and_dependencies(
 
 /// Builds the code that deletes the entry of `index` for the row under the
 /// table cursor. `rowid` is the rowid of that row. The code deletes nothing
-/// when the index is partial and the row is not in it.
+/// when the index is partial and the row is not in it. Lower the code with
+/// `Code::emit_with`: its emitters need the resolver.
 fn index_entry_delete<'a>(
-    resolver: &'a Resolver,
     table_references: &'a TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
@@ -2342,7 +2342,7 @@ fn index_entry_delete<'a>(
     let delete_entry = vdbe! {
         let mut key[column_count + 1];
         for i in 0..column_count {
-            key[i] = emit(|program, dest| emit_index_column_value_old_image(
+            key[i] = emit(|program, resolver, dest| emit_index_column_value_old_image(
                 program,
                 resolver,
                 table_references,
@@ -2360,7 +2360,7 @@ fn index_entry_delete<'a>(
         return delete_entry;
     }
     vdbe! {
-        if emit(|program| {
+        if emit(|program, resolver| {
             let is_in_index = emit_partial_index_where_old_image(
                 program,
                 resolver,
