@@ -1518,11 +1518,13 @@ impl ProgramState {
         }
     }
 
-    pub fn set_register(&mut self, idx: usize, value: Register) {
+    #[cfg(test)]
+    fn set_register(&mut self, idx: usize, value: Register) {
         *self.registers.write(idx) = value;
     }
 
-    pub fn get_register(&self, idx: usize) -> &Register {
+    #[cfg(test)]
+    fn get_register(&self, idx: usize) -> &Register {
         &self.registers[idx]
     }
 
