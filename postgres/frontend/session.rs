@@ -52,7 +52,7 @@ use turso_pg_parser::translator::{
     PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
     PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
-use turso_pg_parser::type_stmt::{PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::PgTypeStmt;
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
 use turso_pg_parser::StatementTarget;
@@ -3987,9 +3987,11 @@ impl SchemaObject {
             }),
             SchemaObject::Type(name) => {
                 let drop = PgTypeStmt::DropType {
-                    names: vec![PgTypeName {
-                        schema: Some(schema.to_string()),
+                    names: vec![ast::Type {
+                        namespace: Some(schema.to_string()),
                         name: name.clone(),
+                        size: None,
+                        array_dimensions: 0,
                     }],
                     if_exists: false,
                     cascade: false,
