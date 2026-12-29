@@ -11576,6 +11576,43 @@ pub(super) fn op_insert(
     let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
         || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
 
+    // Most writes do not wait for I/O, and then they do not need the states below. Only a seek and
+    // the changes for materialized views always need them.
+    if state.active_op_state.is_idle()
+        && !flag.has(InsertFlags::REQUIRE_SEEK)
+        && !program.prepared().has_materialized_views
+    {
+        let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
+        let has_rowid = cursor.has_rowid();
+        let is_counted = !is_ephemeral && !is_schema_root(cursor.root_page());
+        let is_noop_update = match check_noop_update(
+            state,
+            *flag,
+            is_ephemeral,
+            *cursor_id,
+            *key_reg,
+            *record_reg,
+        )? {
+            IOResult::Done(is_noop_update) => is_noop_update,
+            IOResult::IO(io) => {
+                state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                return Ok(state.suspend_on_io(io));
+            }
+        };
+        if !is_noop_update {
+            let result = insert_row(state, *cursor_id, has_rowid, *key_reg, *record_reg)?;
+            if let IOResult::IO(io) = result {
+                state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
+                return Ok(state.suspend_on_io(io));
+            }
+        }
+        if is_counted {
+            count_inserted_row(state, connection, has_rowid, *key_reg, *flag);
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     loop {
         match state.active_op_state.insert().sub_state {
             OpInsertSubState::MaybeCaptureRecord => {
@@ -11652,10 +11689,7 @@ pub(super) fn op_insert(
                         continue;
                     }
                 }
-                let insert_key = match &state.registers[*key_reg].get_value() {
-                    Value::Numeric(Numeric::Integer(i)) => *i,
-                    _ => unreachable!("expected integer key in insert"),
-                };
+                let insert_key = insert_key(&state.registers, *key_reg);
 
                 let cursor = state.get_cursor(*cursor_id);
                 let cursor = cursor.as_btree_mut();
@@ -11696,100 +11730,28 @@ pub(super) fn op_insert(
             // TODO: add some InsertFlags that allows us to skip this check when we know for
             // certain that the update is not a no-op to avoid the branch.
             OpInsertSubState::NoopCheck => {
-                // UPDATE fast path: skip the physical write if the target row already
-                // has the exact same record payload. This check is isolated in its own
-                // sub-state so that cursor.rowid()/record() IO yields never interleave
-                // with a partially-completed cursor.insert().
-                //
-                // In MVCC mode this check must be skipped: after Delete, cursor.record()
-                // cannot reliably return the pre-delete payload (btree-resident rows
-                // still appear physically intact, MVCC-store rows become invisible).
-                // The noop check is fundamentally incompatible with the MVCC
-                // Delete+Insert update pattern.
-                state.active_op_state.insert().is_noop_update = false;
-                // An INSERT never overwrites a row in place, so it skips this check. Any
-                // other write to a table, such as UPDATE, can.
-                let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
-                    && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
-                    && !is_ephemeral
-                    && {
-                        let cursor = get_cursor!(state, *cursor_id);
-                        let cursor = cursor.as_btree_mut();
-                        !cursor.is_mvcc() && cursor.has_rowid()
-                    };
-                if may_be_noop_update {
-                    let key = match &state.registers[*key_reg].get_value() {
-                        Value::Numeric(Numeric::Integer(i)) => *i,
-                        _ => unreachable!("expected integer key"),
-                    };
-                    let cursor = get_cursor!(state, *cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    let existing_key = return_if_io!(state, cursor.rowid());
-                    if existing_key == Some(key) {
-                        let record = match &state.registers[*record_reg] {
-                            Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                            Register::Value(value) => {
-                                let values = [value];
-                                let record = ImmutableRecord::from_values(values, values.len())?;
-                                std::borrow::Cow::Owned(record)
-                            }
-                            Register::Aggregate(..) => {
-                                unreachable!("Cannot insert an aggregate value.")
-                            }
-                        };
-                        let existing_payload = return_if_io!(state, cursor.record_payload());
-                        if existing_payload.is_some_and(|p| p == record.as_ref().get_payload()) {
-                            state.active_op_state.insert().is_noop_update = true;
-                        }
-                    }
-                }
+                let result = check_noop_update(
+                    state,
+                    *flag,
+                    is_ephemeral,
+                    *cursor_id,
+                    *key_reg,
+                    *record_reg,
+                );
+                state.active_op_state.insert().is_noop_update = return_if_io!(state, result);
                 state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
                 continue;
             }
             OpInsertSubState::Insert => {
+                let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
+                let has_rowid = cursor.has_rowid();
+                let root_page = cursor.root_page();
                 if !state.active_op_state.insert().is_noop_update {
-                    let record = match &state.registers[*record_reg] {
-                        Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                        Register::Value(value) => {
-                            let values = [value];
-                            let record = ImmutableRecord::from_values(values, values.len())?;
-                            std::borrow::Cow::Owned(record)
-                        }
-                        Register::Aggregate(..) => {
-                            unreachable!("Cannot insert an aggregate value.")
-                        }
-                    };
-                    let cursor = get_cursor!(state, *cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    if cursor.has_rowid() {
-                        let key = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        return_if_io!(
-                            state,
-                            cursor.insert(&BTreeKey::new_table_rowid(key, Some(&record)))
-                        );
-                    } else {
-                        return_if_io!(
-                            state,
-                            cursor.insert(&BTreeKey::new_index_key(record.as_record_ref()))
-                        );
-                    }
-                    state.record_rows_written(1);
+                    let result = insert_row(state, *cursor_id, has_rowid, *key_reg, *record_reg);
+                    return_if_io!(state, result);
                 }
                 // Only update last_insert_rowid for regular table inserts, not schema modifications
-                let root_page = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    cursor.root_page()
-                };
-                // An MVCC cursor reports its table id as the root page, so the
-                // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
-                // instead of page 1.
-                let is_schema_root = root_page == 1
-                    || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
-                if !is_schema_root && !is_ephemeral {
+                if !is_ephemeral && !is_schema_root(root_page) {
                     state.active_op_state.insert().sub_state = OpInsertSubState::UpdateLastRowid;
                 } else {
                     // Schema table and ephemeral writes must not produce
@@ -11803,33 +11765,8 @@ pub(super) fn op_insert(
                 }
             }
             OpInsertSubState::UpdateLastRowid => {
-                let has_rowid = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    cursor.has_rowid()
-                };
-                if has_rowid {
-                    if flag.has(InsertFlags::SET_LAST_ROWID) {
-                        let rowid = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        connection.update_last_rowid(rowid);
-                    }
-                    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                            state.record_total_change();
-                        } else {
-                            state.record_statement_change();
-                        }
-                    }
-                } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                    if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                        state.record_total_change();
-                    } else {
-                        state.record_statement_change();
-                    }
-                }
+                let has_rowid = get_cursor!(state, *cursor_id).as_btree_mut().has_rowid();
+                count_inserted_row(state, connection, has_rowid, *key_reg, *flag);
                 let has_change_log_subscribers = state
                     .active_op_state
                     .insert()
@@ -11907,22 +11844,8 @@ pub(super) fn op_insert(
                 assert!(!route.dependent_views.is_empty());
 
                 let (key, values) = {
-                    let key = match &state.registers[*key_reg].get_value() {
-                        Value::Numeric(Numeric::Integer(i)) => *i,
-                        _ => unreachable!("expected integer key"),
-                    };
-
-                    let record = match &state.registers[*record_reg] {
-                        Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                        Register::Value(value) => {
-                            let values = [value];
-                            let record = ImmutableRecord::from_values(values, values.len())?;
-                            std::borrow::Cow::Owned(record)
-                        }
-                        Register::Aggregate(..) => {
-                            unreachable!("Cannot insert an aggregate value.")
-                        }
-                    };
+                    let key = insert_key(&state.registers, *key_reg);
+                    let record = insert_record(&state.registers, *record_reg)?;
 
                     // Add insertion of new row to view deltas
                     let new_values = record.get_values_owned()?;
@@ -11972,6 +11895,127 @@ pub(super) fn op_insert(
     state.active_op_state.clear();
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// UPDATE fast path: whether the row at the cursor already has the exact same record payload, so
+/// that the physical write is not necessary. All cursor.rowid()/record() IO yields are in this
+/// function, so they never interleave with a partially-completed cursor.insert().
+#[inline(always)]
+fn check_noop_update(
+    state: &mut ProgramState,
+    flag: InsertFlags,
+    is_ephemeral: bool,
+    cursor_id: usize,
+    key_reg: usize,
+    record_reg: usize,
+) -> IOResultOr<bool> {
+    // An INSERT never overwrites a row in place, so it skips this check. Any
+    // other write to a table, such as UPDATE, can.
+    if flag.has(InsertFlags::SET_LAST_ROWID)
+        || flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
+        || is_ephemeral
+    {
+        return Ok(IOResult::Done(false));
+    }
+    // In MVCC mode this check must be skipped: after Delete, cursor.record()
+    // cannot reliably return the pre-delete payload (btree-resident rows
+    // still appear physically intact, MVCC-store rows become invisible).
+    // The noop check is fundamentally incompatible with the MVCC
+    // Delete+Insert update pattern.
+    let cursor = get_cursor!(state, cursor_id).as_btree_mut();
+    if cursor.is_mvcc() || !cursor.has_rowid() {
+        return Ok(IOResult::Done(false));
+    }
+    let existing_key = crate::return_if_io!(cursor.rowid());
+    if existing_key != Some(insert_key(&state.registers, key_reg)) {
+        return Ok(IOResult::Done(false));
+    }
+    let record = insert_record(&state.registers, record_reg)?;
+    let existing_payload = crate::return_if_io!(cursor.record_payload());
+    Ok(IOResult::Done(
+        existing_payload.is_some_and(|p| p == record.get_payload()),
+    ))
+}
+
+/// Writes the row of an `Insert` instruction at the position of its cursor.
+#[inline(always)]
+fn insert_row(
+    state: &mut ProgramState,
+    cursor_id: usize,
+    has_rowid: bool,
+    key_reg: usize,
+    record_reg: usize,
+) -> IOResultOr<()> {
+    let record = insert_record(&state.registers, record_reg)?;
+    let key = if has_rowid {
+        BTreeKey::new_table_rowid(insert_key(&state.registers, key_reg), Some(&record))
+    } else {
+        BTreeKey::new_index_key(record.as_record_ref())
+    };
+    let cursor = get_cursor!(state, cursor_id).as_btree_mut();
+    let result = cursor.insert(&key)?;
+    if let IOResult::Done(()) = result {
+        state.record_rows_written(1);
+    }
+    Ok(result)
+}
+
+/// Whether `root_page`, the root page of a cursor, is that of the schema table.
+fn is_schema_root(root_page: i64) -> bool {
+    // An MVCC cursor reports its table id as the root page, so the
+    // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
+    // instead of page 1.
+    root_page == 1 || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID)
+}
+
+/// Sets last_insert_rowid() and counts the row that an `Insert` instruction wrote, as its flags
+/// say.
+#[inline(always)]
+fn count_inserted_row(
+    state: &ProgramState,
+    connection: &Connection,
+    has_rowid: bool,
+    key_reg: usize,
+    flag: InsertFlags,
+) {
+    if has_rowid && flag.has(InsertFlags::SET_LAST_ROWID) {
+        connection.update_last_rowid(insert_key(&state.registers, key_reg));
+    }
+    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
+            state.record_total_change();
+        } else {
+            state.record_statement_change();
+        }
+    }
+}
+
+/// The record in the record register of an `Insert` instruction.
+#[inline(always)]
+fn insert_record(
+    registers: &super::registers::Registers,
+    record_reg: usize,
+) -> Result<std::borrow::Cow<'_, ImmutableRecord>> {
+    match &registers[record_reg] {
+        Register::Record(r) => Ok(std::borrow::Cow::Borrowed(r)),
+        Register::Value(value) => {
+            let values = [value];
+            let record = ImmutableRecord::from_values(values, values.len())?;
+            Ok(std::borrow::Cow::Owned(record))
+        }
+        Register::Aggregate(..) => {
+            unreachable!("Cannot insert an aggregate value.")
+        }
+    }
+}
+
+/// The rowid in the key register of an `Insert` instruction.
+#[inline(always)]
+fn insert_key(registers: &super::registers::Registers, key_reg: usize) -> i64 {
+    match registers[key_reg].get_value() {
+        Value::Numeric(Numeric::Integer(rowid)) => *rowid,
+        _ => unreachable!("expected integer key in insert"),
+    }
 }
 
 pub(super) fn op_int_64(
