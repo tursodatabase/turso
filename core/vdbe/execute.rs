@@ -306,8 +306,7 @@ pub(super) fn op_add(
     op_arithmetic(
         state,
         [*lhs, *rhs, *dest],
-        i64::checked_add,
-        |l, r| Some(l + r),
+        Numeric::checked_add,
         Value::exec_add,
     )
 }
@@ -323,8 +322,7 @@ pub(super) fn op_subtract(
     op_arithmetic(
         state,
         [*lhs, *rhs, *dest],
-        i64::checked_sub,
-        |l, r| Some(l - r),
+        Numeric::checked_sub,
         Value::exec_subtract,
     )
 }
@@ -340,8 +338,7 @@ pub(super) fn op_multiply(
     op_arithmetic(
         state,
         [*lhs, *rhs, *dest],
-        i64::checked_mul,
-        |l, r| Some(l * r),
+        Numeric::checked_mul,
         Value::exec_multiply,
     )
 }
@@ -357,33 +354,23 @@ pub(super) fn op_divide(
     op_arithmetic(
         state,
         [*lhs, *rhs, *dest],
-        i64::checked_div,
-        // The slow path gives NULL for a zero divisor.
-        |l, r| (r != 0.0).then(|| l / r),
+        Numeric::checked_div,
         Value::exec_divide,
     )
 }
 
-/// The body of Add, Subtract, Multiply and Divide. Two integers have an
-/// integer result if it fits in an i64. All other results of two numbers are
-/// REAL.
+/// The body of Add, Subtract, Multiply and Divide.
 #[inline(always)]
 fn op_arithmetic(
     state: &mut ProgramState,
     [lhs, rhs, dest]: [usize; 3],
-    integers: fn(i64, i64) -> Option<i64>,
-    reals: fn(f64, f64) -> Option<f64>,
+    numbers: fn(Numeric, Numeric) -> Option<Numeric>,
     exec: fn(&Value, &Value) -> Value,
 ) -> InsnResult {
-    if let Some(result) = integer_operands(state, lhs, rhs).and_then(|(l, r)| integers(l, r)) {
-        state.registers.set_int(dest, result);
-    } else if let Some(result) =
-        numeric_operands(state, lhs, rhs).and_then(|(l, r)| reals(l.to_f64(), r.to_f64()))
-    {
-        state.registers.set_float(dest, Double::new(result));
-    } else {
+    let Some(result) = numeric_operands(state, lhs, rhs).and_then(|(l, r)| numbers(l, r)) else {
         return op_arithmetic_slow(state, lhs, rhs, dest, exec);
-    }
+    };
+    state.registers.set_numeric(dest, result);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

@@ -55,6 +55,14 @@ impl Registers {
     }
 
     #[inline]
+    pub(super) fn set_numeric(&mut self, index: usize, value: crate::Numeric) {
+        match value {
+            crate::Numeric::Integer(value) => self.set_int(index, value),
+            crate::Numeric::Float(value) => self.set_float(index, value),
+        }
+    }
+
+    #[inline]
     pub(crate) fn set_text(
         &mut self,
         index: usize,
