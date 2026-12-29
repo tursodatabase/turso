@@ -3,15 +3,7 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
-use crate::pg_query;
-use crate::policy_condition::written_condition;
-use crate::ParseError;
-use pg_query::protobuf::JoinType as PgJoinType;
-use pg_query::{NodeRef, ParseResult};
-use turso_ast as ast;
-use turso_ast::GroupBy;
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_DUPLICATE_ALIAS, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_INVALID_OBJECT_DEFINITION,
@@ -20,6 +12,14 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_PARAMETER,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
+use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
+use crate::policy_condition::written_condition;
+use crate::ParseError;
+use pg_query::protobuf::JoinType as PgJoinType;
+use pg_query::{NodeRef, ParseResult};
+use turso_ast as ast;
+use turso_ast::GroupBy;
 
 mod type_names;
 
@@ -3883,7 +3883,7 @@ impl PostgreSQLTranslator {
         Ok(unresolved(ast::Unresolved::Array(elements)))
     }
 
-    /// Translates subscripts and slices: `a[1]`, `a[1:2]`, `a[1][2]`.
+    /// Translates subscripts, slices and fields: `a[1]`, `a[1:2]`, `a[1][2]`, `(t).a[1]`.
     #[inline(never)]
     fn translate_indirection(
         &self,
@@ -3912,12 +3912,19 @@ impl PostgreSQLTranslator {
                     upper: bound(&item.uidx)?,
                     slice: item.is_slice,
                 }),
-                Some(Node::String(_)) => {
-                    // FIXME(pg-field-select): the AST has no node for `(x).f`.
-                    // `Expr::Qualified(x, f)` reads `x` as a table, not as a column.
-                    return Err(ParseError::not_supported(
-                        "the selection of a field of a composite value",
-                    ));
+                Some(Node::String(field)) => {
+                    // FIXME(pg-field-select): PostgreSQL finds the system columns of a table
+                    // too: `(t).ctid`. The engine has none of them.
+                    if is_system_column(&field.sval) {
+                        return Err(ParseError::not_supported(format!(
+                            "the selection of the field {} of a row",
+                            field.sval
+                        )));
+                    }
+                    expr = unresolved(ast::Unresolved::FieldSelect {
+                        base: subscripted(expr, std::mem::take(&mut indices)),
+                        field: field.sval.clone(),
+                    });
                 }
                 Some(Node::AStar(_)) => {
                     return Err(ParseError::not_supported(
@@ -3931,13 +3938,7 @@ impl PostgreSQLTranslator {
                 }
             }
         }
-        if !indices.is_empty() {
-            expr = unresolved(ast::Unresolved::Subscript {
-                base: expr,
-                indices,
-            });
-        }
-        Ok(expr)
+        Ok(subscripted(expr, indices))
     }
 
     /// Translates a constant. A number keeps the scanner's text, so the typer types it as
@@ -9559,6 +9560,14 @@ fn refuse_star_to_expand(node: &pg_query::protobuf::Node, place: &str) -> Result
 /// Wraps `node` in `ast::Expr::Unresolved`, which the typer replaces with a typed node.
 fn unresolved(node: ast::Unresolved) -> ast::Expr {
     ast::Expr::Unresolved(Box::new(node))
+}
+
+/// `base[..][..]`, or `base` when it has no subscripts.
+fn subscripted(base: ast::Expr, indices: Vec<ast::SubscriptIndex>) -> ast::Expr {
+    if indices.is_empty() {
+        return base;
+    }
+    unresolved(ast::Unresolved::Subscript { base, indices })
 }
 
 /// Whether a call has VARIADIC, `*`, DISTINCT, ORDER BY, WITHIN GROUP, FILTER or OVER.

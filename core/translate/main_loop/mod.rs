@@ -56,6 +56,7 @@ mod seek;
 
 use body::emit_unmatched_row_conditions_and_loop;
 pub(crate) use body::LoopBodyEmitter;
+pub(super) use close::emit_null_rows;
 pub(crate) use close::CloseLoop;
 use close::{emit_autoindex, AutoIndexResult};
 use in_seek::{

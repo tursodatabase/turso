@@ -30,6 +30,7 @@ use crate::translate::expr::{
 };
 use crate::translate::plan::{ColumnUsedMask, NonFromClauseSubquery, SubqueryState};
 use crate::translate::row_security::translate_access_statement;
+use crate::translate::typing::TyperHandle;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{
     bail_error, bail_parse_error, AccessStatement, GrantedPrivilege, LimboError, RelationName,
@@ -893,13 +894,22 @@ impl ColumnsRead {
 }
 
 /// The values of table `table` that `exprs` read, directly or from one of the
-/// bound `subqueries` that they refer to.
+/// bound `subqueries` that they refer to. `exprs` are bound expressions of
+/// the statement that `typing` types.
 pub(super) fn columns_read_of<'a>(
+    typing: &TyperHandle,
     table: ast::TableInternalId,
     exprs: impl IntoIterator<Item = &'a ast::Expr>,
     subqueries: &[NonFromClauseSubquery],
 ) -> Result<ColumnsRead> {
     let mut read = ColumnsRead::default();
+    let whole_row = typing.whole_row_columns(table);
+    // The row of the table reads the row id only to see a row that an outer join left out. As in
+    // PostgreSQL, the row needs the privilege on each column, not on the table.
+    let row_id_is_of_whole_row = whole_row.is_some();
+    for column in whole_row.into_iter().flatten() {
+        read.add_column(column)?;
+    }
     for expr in exprs {
         walk_expr(expr, &mut |expr| {
             match expr {
@@ -912,13 +922,19 @@ pub(super) fn columns_read_of<'a>(
                 ast::Expr::RowId {
                     database: _database,
                     table: read_table,
-                } if *read_table == table => read.whole_table = true,
+                } if *read_table == table => read.whole_table |= !row_id_is_of_whole_row,
                 ast::Expr::SubqueryResult {
                     subquery_id,
                     lhs: _lhs,
                     not_in: _not_in,
                     query_type: _query_type,
-                } => add_columns_read_by_subquery(&mut read, table, *subquery_id, subqueries)?,
+                } => add_columns_read_by_subquery(
+                    &mut read,
+                    table,
+                    row_id_is_of_whole_row,
+                    *subquery_id,
+                    subqueries,
+                )?,
                 ast::Expr::Subquery(_) | ast::Expr::InSelect { .. } | ast::Expr::Exists(_) => {
                     return Err(LimboError::InternalError(
                         "subquery is not bound before its privileges are checked".to_string(),
@@ -932,9 +948,13 @@ pub(super) fn columns_read_of<'a>(
     Ok(read)
 }
 
+/// Adds to `read` the values of `table` that the subquery `subquery_id` reads. With
+/// `row_id_is_of_whole_row`, a read of the row id is a part of a read of the row, whose columns
+/// `read` has.
 fn add_columns_read_by_subquery(
     read: &mut ColumnsRead,
     table: ast::TableInternalId,
+    row_id_is_of_whole_row: bool,
     subquery_id: ast::TableInternalId,
     subqueries: &[NonFromClauseSubquery],
 ) -> Result<()> {
@@ -949,7 +969,7 @@ fn add_columns_read_by_subquery(
             super::expr::for_each_outer_read(plan, &mut |outer_ref| {
                 if outer_ref.internal_id == table {
                     read.columns.union_with(&outer_ref.col_used_mask)?;
-                    read.whole_table |= outer_ref.rowid_referenced;
+                    read.whole_table |= outer_ref.rowid_referenced && !row_id_is_of_whole_row;
                 }
                 Ok(())
             })?;

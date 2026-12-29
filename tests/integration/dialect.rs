@@ -1241,57 +1241,6 @@ fn in_place_vacuum_replays_schema_with_source_dialect() {
     );
 }
 
-#[test]
-fn test_sql_is_create_virtual_table() {
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE x USING y;"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "create virtual table x using y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "  \n\tCREATE  VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "-- comment\nCREATE /* c */ VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE IF NOT EXISTS x USING y(a, b)"
-    ));
-    // Quoted identifiers must not confuse the classifier either way.
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE \"create table\" USING y"
-    ));
-    // Regular table whose SQL merely contains the text must not match.
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x TEXT DEFAULT 'create virtual')"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE \"create virtual\"(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUALX TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL"
-    ));
-    assert!(!sql_is_create_virtual_table(&SqliteDialect, ""));
-}
-
 /// A dialect that is SQLite's with catalog `C`, and with namespaces when
 /// `namespaces` is set.
 struct DialectWithCatalog<C> {
@@ -1330,16 +1279,8 @@ struct CatalogWithAStep {
     table_seen_by_each_load: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for CatalogWithAStep {
-    fn emit(
-        &self,
-        program: &mut turso_core::ProgramBuilder,
-        ctx: &turso_core::CmdContext<'_>,
-        cmd: &turso_core::CatalogCmd<'_>,
-    ) -> Result<()> {
-        turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
     fn load_steps(&self) -> Vec<Box<dyn turso_core::LoadStep>> {
         vec![Box::new(LooksForTheTable {
             queried: false,
@@ -1399,12 +1340,234 @@ fn steps_of_the_catalog_run_after_the_engine_steps_at_open_and_at_reload() {
     assert_eq!(*table_seen_by_each_load.lock().unwrap(), [false, true]);
 }
 
+/// A catalog that stores what SQLite's stores, and notes each stored row that it adds to
+/// a schema, and each time it builds the views and the indexes.
+struct NotesStoredRows {
+    notes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for NotesStoredRows {
+    fn add_stored_row(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        row: &turso_core::StoredSchemaRow<'_>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: &mut turso_core::schema::UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()> {
+        self.notes
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", row.kind, row.name));
+        turso_core::SqliteCatalog.add_stored_row(
+            schema,
+            row,
+            syms,
+            unbuilt,
+            resolve_attached_db,
+            dialect,
+        )
+    }
+
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        dialect: &Arc<dyn Dialect>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: turso_core::schema::UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<turso_core::schema::StoredBindFailure>,
+    ) -> Result<()> {
+        self.notes.lock().unwrap().push("build".to_string());
+        turso_core::SqliteCatalog.build_views_and_indexes(
+            schema,
+            dialect,
+            syms,
+            unbuilt,
+            mvcc_enabled,
+            bind,
+        )
+    }
+}
+
+/// Each read of stored schema rows gives the rows to the catalog of the dialect: the
+/// statement that stores a row, a reload of the schema, and the open of a database.
+#[test]
+fn each_read_of_stored_schema_rows_goes_to_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-adds-stored-rows.db";
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = || {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesStoredRows {
+                notes: notes.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+    let take_notes = || std::mem::take(&mut *notes.lock().unwrap());
+
+    {
+        let (_db, conn) = open();
+        // The open of a new database has no row.
+        assert_eq!(take_notes(), ["build"]);
+
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        assert_eq!(take_notes(), ["table t", "build"]);
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        assert_eq!(take_notes(), ["index i", "build"]);
+
+        conn.force_reparse_schema_without_publish().unwrap();
+        assert_eq!(take_notes(), ["table t", "index i", "build"]);
+        conn.close().unwrap();
+    }
+
+    let (_db, conn) = open();
+    assert_eq!(take_notes(), ["table t", "index i", "build"]);
+    let mut stmt = conn.prepare("SELECT count(*) FROM t INDEXED BY i").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// MVCC log recovery gives each row of each schema that it builds to the catalog of the
+/// dialect, and not to the catalog of SQLite.
+#[test]
+fn mvcc_recovery_gives_each_stored_row_to_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-adds-stored-rows-mvcc-recovery.db";
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = || {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesStoredRows {
+                notes: notes.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+    {
+        let (_db, conn) = open();
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.close().unwrap();
+    }
+    notes.lock().unwrap().clear();
+
+    let (_db, conn) = open();
+    let notes: Vec<String> = std::mem::take(&mut *notes.lock().unwrap())
+        .into_iter()
+        .filter(|note| !note.contains("__turso_internal_"))
+        .collect();
+    // The database file has only internal rows, and the open reads it two times. Recovery
+    // adds the last five notes: the log has a transaction with the table, and then a
+    // transaction with the table and the index.
+    assert_eq!(
+        notes,
+        ["build", "build", "table t", "build", "table t", "index i", "build"]
+    );
+    let mut stmt = conn
+        .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+}
+
+/// A catalog that stores what SQLite's stores, and notes the rows of each schema that
+/// it builds.
+struct NotesSchemaBuilds {
+    /// One entry for each schema: the kind and the name of each of its rows.
+    builds: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for NotesSchemaBuilds {
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &turso_core::StoredSchema<'_>,
+    ) -> Result<Arc<turso_core::schema::Schema>> {
+        let rows = stored
+            .rows
+            .iter()
+            .filter(|row| !row.name.starts_with("__turso_internal_"))
+            .map(|row| format!("{} {}", row.kind, row.name))
+            .collect();
+        self.builds.lock().unwrap().push(rows);
+        turso_core::SqliteCatalog.build_schema(connection, stored)
+    }
+}
+
+/// MVCC log recovery does not build a schema itself. For each transaction of the log
+/// that changes the schema, it gives the rows to the catalog of the dialect, and reads
+/// the keys of the index entries with the schema that the catalog builds.
+#[test]
+fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-builds-mvcc-recovery.db";
+    let open = |builds: &Arc<std::sync::Mutex<Vec<Vec<String>>>>| {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesSchemaBuilds {
+                builds: builds.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let (_db, conn) = open(&builds);
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.close().unwrap();
+    }
+    // A statement builds its objects with `ParseSchema`, not with the catalog.
+    assert!(builds.lock().unwrap().is_empty());
+
+    let (_db, conn) = open(&builds);
+    assert_eq!(
+        *builds.lock().unwrap(),
+        [vec!["table t"], vec!["table t", "index i"]]
+    );
+    let mut stmt = conn
+        .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+}
+
 /// A catalog that stores what SQLite's stores and notes the commands about
 /// triggers, virtual tables, types and schemas that it gets.
 struct NotesCommands {
     commands: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for NotesCommands {
     fn emit(
         &self,
@@ -2546,7 +2709,8 @@ mod typing {
                     let values: Vec<Value> = values.into_iter().cloned().collect();
                     Ok(encode_array(element, &values))
                 }
-                NodeOp::Row { ty } => {
+                NodeOp::Row { ty, ref colnames } => {
+                    assert_eq!(*colnames, None);
                     count_call(&self.calls, "row");
                     assert_eq!(site.result.ty.id, ty);
                     let fields: Vec<Value> = values
@@ -3195,7 +3359,7 @@ mod typing {
                             element,
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
-                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::Row { ty, .. } => ty == RECORD,
                         NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
@@ -3893,16 +4057,12 @@ mod typing {
                         right,
                     } => *node = self.operator(&name.name, left, right, context)?,
                     // The row of each table has the type record.
-                    ast::Unresolved::WholeRow {
-                        table,
-                        stored: _stored,
-                        row_id,
-                        fields,
-                    } => {
+                    ast::Unresolved::WholeRow(row) => {
                         *node = typed(Typed::WholeRow {
-                            table,
-                            row_id,
-                            fields,
+                            table: row.table,
+                            row_id: row.row_id,
+                            fields: row.fields,
+                            colnames: None,
                             ty: RECORD,
                         });
                     }
@@ -4273,6 +4433,9 @@ mod typing {
 
         fn leave_sql_body(&mut self) {}
 
+        // The mock has no planner.
+        fn simplify(&self, _expr: &mut Expr) {}
+
         fn coerce_sql_body_to_result(
             &mut self,
             body: &mut Expr,
@@ -4409,6 +4572,7 @@ mod typing {
             name: &str,
             alias: Option<&str>,
             columns: Option<&turso_core::ast::TableCallColumns>,
+            _clause: ExprClauseKind,
             context: &dyn ColumnTypes,
         ) -> Result<(String, Vec<(String, ValueType)>)> {
             if columns.is_some() {
@@ -6497,16 +6661,21 @@ fn typer_reads_the_row_of_a_table() {
         "SELECT t.a, count(u), list(CAST(u AS TEXT)) FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a",
         &["1|1|'(1,one)'", "2|0|NULL", "3|1|'(3,three)'"],
     );
-    // A subquery in FROM has a row too, and no row id. The engine cannot tell a row of it that
-    // an outer join left out from a row of NULLs, and refuses the read.
+    // A subquery in FROM has a row too. A row that the outer join left out is NULL, and a row of
+    // NULLs that the subquery returned is a row.
     check(
         "SELECT CAST(s AS TEXT) FROM (SELECT a, c FROM u WHERE a = 1) AS s",
         &["'(1,one)'"],
     );
-    assert_not_supported(
-        &conn,
+    dialect.reset_calls();
+    check(
         "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT a, c FROM u) AS s ON t.a = s.a",
-        "the row of a table without a row id that an outer join can leave out",
+        &["'(1,one)'", "NULL", "'(3,three)'"],
+    );
+    assert_eq!(dialect.calls("row"), 2);
+    check(
+        "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT NULL AS n) AS s ON t.a = 1",
+        &["'()'", "NULL", "NULL"],
     );
     // A result column that is the row of a table has the name of the table in the query.
     for (sql, name) in [("SELECT t FROM t", "t"), ("SELECT x FROM t AS x", "x")] {
@@ -9458,25 +9627,8 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn facts(&self) -> &DialectFacts {
-        const FACTS: DialectFacts = DialectFacts {
-            schema: SchemaFacts {
-                state_tables: &["st"],
-                ..SQLITE_FACTS.schema
-            },
-            ..SQLITE_FACTS
-        };
-        &FACTS
-    }
-
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut turso_core::schema::Schema,
-        rows: &[SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.iter().all(|row| row.table == "st"));
-        schema.dialect_schema = Some(Arc::new(rows.len()));
-        Ok(())
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &CatalogWithAStateTable
     }
 
     fn parse_table_sql(
@@ -9491,6 +9643,26 @@ impl Dialect for DialectWithAStateTable {
             ));
         }
         turso_sqlite::SqliteDialect.parse_table_sql(schema, sql, root_page)
+    }
+}
+
+/// The catalog of [`DialectWithAStateTable`]. It stores what SQLite's stores.
+struct CatalogWithAStateTable;
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for CatalogWithAStateTable {
+    fn state_tables(&self) -> &'static [&'static str] {
+        &["st"]
+    }
+
+    fn apply_state_rows(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        rows: &[SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.iter().all(|row| row.table == "st"));
+        schema.dialect_schema = Some(Arc::new(rows.len()));
+        Ok(())
     }
 }
 

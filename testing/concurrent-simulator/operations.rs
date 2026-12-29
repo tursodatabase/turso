@@ -169,6 +169,10 @@ pub enum Operation {
     /// A write to `scan_sim` with `RETURNING id`. A statement writes a row at most once,
     /// so an ID must not come back twice.
     WriteScanSim { sql: String },
+    /// Add 1 to the counter of one row of `COUNTER_SIM_TABLE`.
+    CounterIncrement { key: i64 },
+    /// Read all counters of `COUNTER_SIM_TABLE` as `(key, counter)` rows.
+    CounterRead,
 }
 pub type OpResult = Result<Vec<Vec<Value>>, LimboError>;
 /// Context passed to Operation::start_op and Operation::finish_op.
@@ -370,6 +374,14 @@ impl Operation {
                 )
             }
             Operation::WriteScanSim { sql } => sql.clone(),
+            Operation::CounterIncrement { key } => format!(
+                "UPDATE {} SET n = n + 1 WHERE k = {key}",
+                crate::workloads::COUNTER_SIM_TABLE
+            ),
+            Operation::CounterRead => format!(
+                "SELECT k, n FROM {} ORDER BY k",
+                crate::workloads::COUNTER_SIM_TABLE
+            ),
         }
     }
 

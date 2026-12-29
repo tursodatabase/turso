@@ -32,7 +32,8 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId, NamespaceRef};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::cmdtag::CommandTag;
+use turso_pg_parser::errcodes::{
     ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_DUPLICATE_SCHEMA, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
     ERRCODE_INVALID_NAME, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_SCHEMA_NAME,
@@ -40,7 +41,6 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
@@ -882,7 +882,7 @@ fn execute_arguments_query(
             args.len(),
         );
         return Err(crate::error::sqlstate_error(
-            turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+            turso_pg_parser::errcodes::ERRCODE_SYNTAX_ERROR,
             message,
             Some(detail),
         ));
@@ -914,7 +914,7 @@ fn execute_arguments_query(
             crate::typing::CoercionContext::Assignment,
         )? {
             return Err(crate::error::sqlstate_error_with_hint(
-                turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH,
+                turso_pg_parser::errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "parameter ${} of type {} cannot be coerced to the expected type {}",
                     index + 1,
@@ -949,7 +949,7 @@ fn check_execute_argument_functions(
         }
         if procs.iter().all(|proc| proc.prokind == 'a') {
             return Err(crate::error::sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_GROUPING_ERROR,
+                turso_pg_parser::errcodes::ERRCODE_GROUPING_ERROR,
                 "aggregate functions are not allowed in EXECUTE parameters",
                 None,
             ));

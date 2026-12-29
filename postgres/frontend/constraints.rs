@@ -42,8 +42,8 @@ use turso_core::{
     AnalyzedExpression, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId,
     Numeric, ProgramBuilder, Result, Value,
 };
-use turso_pg_catalog::errcodes::{ERRCODE_DUPLICATE_OBJECT, ERRCODE_UNIQUE_VIOLATION};
 use turso_pg_catalog::{CatalogTable, PgConstraint};
+use turso_pg_parser::errcodes::{ERRCODE_DUPLICATE_OBJECT, ERRCODE_UNIQUE_VIOLATION};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::translator::available_object_name;
 

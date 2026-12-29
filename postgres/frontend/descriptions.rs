@@ -28,7 +28,7 @@ use turso_core::{
     CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,
 };

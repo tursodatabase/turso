@@ -2759,7 +2759,7 @@ impl WriteSql for crate::Unresolved {
                 comma(elements, s, context)?;
                 s.punct("]")
             }
-            Unresolved::WholeRow { table, .. } => s.text(&format!("{table}.*")),
+            Unresolved::WholeRow(row) => s.text(&format!("{}.*", row.table)),
             Unresolved::BitString(text) => {
                 let (prefix, digits) = text.split_at(text.len().min(1));
                 s.text(&format!("{}'{digits}'", prefix.to_uppercase()))
@@ -2793,6 +2793,13 @@ impl WriteSql for crate::Unresolved {
                 s.punct("(")?;
                 query.write_sql(s, context)?;
                 s.punct(")")
+            }
+            Unresolved::FieldSelect { base, field } => {
+                s.punct("(")?;
+                base.write_sql(s, context)?;
+                s.punct(")")?;
+                s.punct(".")?;
+                Name::exact(field.clone()).write_sql(s, context)
             }
             Unresolved::Subscript { base, indices } => {
                 base.write_sql(s, context)?;

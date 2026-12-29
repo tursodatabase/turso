@@ -1356,6 +1356,7 @@ fn parse_function_table(
         qualified_name.name.as_str(),
         alias_name,
         columns.as_deref(),
+        crate::dialect::ExprClauseKind::FromFunction,
         resolver,
         binder,
         table_references,
@@ -1366,6 +1367,7 @@ fn parse_function_table(
 
 /// The scan table for the function call `call`, whose arguments are bound and typed.
 /// - `chosen`: the function that the typer chose.
+/// - `clause`: where the statement has the call, in FROM or in the select list.
 /// - `table_references`: the names that the arguments can read.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
@@ -1374,6 +1376,7 @@ pub(super) fn function_scan_table(
     name: &str,
     alias_name: Option<String>,
     columns: Option<&ast::TableCallColumns>,
+    clause: crate::dialect::ExprClauseKind,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
@@ -1422,7 +1425,7 @@ pub(super) fn function_scan_table(
         tables,
     )?;
     let (table_name, named_columns) =
-        typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
+        typing.function_columns(&call, name, alias_name.as_deref(), columns, clause, tables)?;
     let Expr::Typed(call) = call else {
         unreachable!("finish keeps the node of a call");
     };

@@ -31,12 +31,12 @@ use turso_core::{
 };
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
+use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -313,14 +313,6 @@ impl Dialect for PostgresDialect {
             return Ok(StoredRewrite::Unchanged);
         };
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
-    }
-
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        crate::schema_state::apply_recovered_rows(schema, rows)
     }
 
     fn format_index_sql(
@@ -663,7 +655,7 @@ impl Dialect for PostgresDialect {
     }
 
     /// The typer of `schema`'s frontend state, or the built-in typer before that state loads.
-    /// A load builds only the state tables before the state ([`crate::dialect::SchemaFacts::state_tables`]).
+    /// A load builds only the state tables before the state ([`turso_core::Catalog::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -675,7 +667,7 @@ impl Dialect for PostgresDialect {
 impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
-    /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.
+    /// ([`turso_core::Catalog::state_tables`]) before the state, and they use no other types.
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,
@@ -783,7 +775,7 @@ impl DialectChecks for PostgresDialect {
         };
         if calls_not_immutable()? {
             return Err(sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                turso_pg_parser::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
                 message,
                 None,
             ));
@@ -4883,7 +4875,7 @@ mod tests {
                     .expect_err("PostgreSQL must reject ATTACH");
                 assert_eq!(
                     crate::error::sqlstate(&error),
-                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    turso_pg_parser::errcodes::ERRCODE_SYNTAX_ERROR,
                     "{error}"
                 );
                 assert!(!path.exists());

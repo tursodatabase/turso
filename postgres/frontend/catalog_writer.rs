@@ -17,7 +17,7 @@ use turso_core::{
     Result, Value, MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
-use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog_table::Catalog;
 use crate::error::sqlstate_error;

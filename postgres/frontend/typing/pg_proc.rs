@@ -3,7 +3,7 @@
 //! The checks that PostgreSQL makes on a function's declared types when it creates the
 //! function (catalog/pg_proc.c).
 
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
