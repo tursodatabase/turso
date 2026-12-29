@@ -11133,30 +11133,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_alter_table_set_not_null_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN name SET NOT NULL";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_alter_table_set_default_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT now()";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
-        );
-    }
-
     /// Extract the WHERE clause of a translated single SELECT.
     fn where_clause_of(sql: &str) -> ast::Expr {
         let translator = PostgreSQLTranslator::new();

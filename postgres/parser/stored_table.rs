@@ -629,8 +629,8 @@ mod tests {
     #[test]
     fn other_alter_table_commands_are_refused() {
         let stored = format!("CREATE TABLE {T} (id int)");
-        let error =
-            alter_stored_table(&stored, "ALTER TABLE t ALTER COLUMN id SET NOT NULL").unwrap_err();
+        let error = alter_stored_table(&stored, "ALTER TABLE t ALTER COLUMN id SET STORAGE PLAIN")
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -794,6 +794,10 @@ mod tests {
         assert_eq!(
             calls("ALTER TABLE t ADD CONSTRAINT c CHECK (pos(v))"),
             [("pos".to_string(), 1, "pos(v))")]
+        );
+        assert_eq!(
+            calls("ALTER TABLE t ALTER COLUMN v SET DEFAULT k(1)"),
+            [("k".to_string(), 1, "k(1)")]
         );
         assert_eq!(calls("ALTER TABLE t DROP COLUMN v"), []);
         assert_eq!(
