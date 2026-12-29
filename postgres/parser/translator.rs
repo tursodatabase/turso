@@ -846,7 +846,7 @@ impl PostgreSQLTranslator {
                         )));
                     }
                     explicit_default = true;
-                    default_expr = Some(self.translate_expr(raw_expr)?);
+                    default_expr = Some(self.translate_default_expr(raw_expr)?);
                 }
                 ConstrType::ConstrCheck => {
                     if let Some(ref raw_expr) = constraint.raw_expr {
@@ -1476,28 +1476,21 @@ impl PostgreSQLTranslator {
                     "ALTER TABLE ... ALTER COLUMN ... TYPE",
                 ));
             }
-            // FIXME(pg-alter-column): SET/DROP DEFAULT and SET/DROP NOT NULL change one column.
-            // Core refuses ALTER COLUMN of a table whose text the dialect stores, and the
-            // translator does not have the old column definition. Core ALTER COLUMN for such a
-            // table and the stored definition in the translator replace these refusals.
-            AlterTableType::AtColumnDefault => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET/DROP DEFAULT is not supported",
-                ));
-            }
-            AlterTableType::AtDropNotNull => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN DROP NOT NULL is not supported",
-                ));
-            }
-            AlterTableType::AtSetNotNull => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET NOT NULL is not supported",
-                ));
-            }
+            AlterTableType::AtColumnDefault
+            | AlterTableType::AtSetNotNull
+            | AlterTableType::AtDropNotNull => ast::AlterTableBody::ChangeColumn {
+                column: exact_name(&cmd.name),
+                change: match subtype {
+                    AlterTableType::AtColumnDefault => match cmd.def.as_deref() {
+                        Some(default) => ast::ColumnChange::SetDefault(Box::new(
+                            self.translate_default_expr(default)?,
+                        )),
+                        None => ast::ColumnChange::DropDefault,
+                    },
+                    AlterTableType::AtSetNotNull => ast::ColumnChange::SetNotNull,
+                    _ => ast::ColumnChange::DropNotNull,
+                },
+            },
             AlterTableType::AtAddConstraint => {
                 let Some(Node::Constraint(constraint)) =
                     cmd.def.as_ref().and_then(|def| def.node.as_ref())
@@ -1911,7 +1904,7 @@ impl PostgreSQLTranslator {
                         .as_ref()
                         .ok_or_else(|| ParseError::internal_error("DEFAULT missing expression"))?;
                     Some(ast::ColumnConstraint::Default(Box::new(
-                        self.translate_expr(raw_expr)?,
+                        self.translate_default_expr(raw_expr)?,
                     )))
                 }
                 ConstrType::ConstrGenerated => {
@@ -1952,6 +1945,19 @@ impl PostgreSQLTranslator {
             col_type: Some(col_type),
             constraints,
         })
+    }
+
+    /// Translates the expression of a DEFAULT. A column, a subquery, a parameter and a window
+    /// function fail with the errors that parse_expr.c and parse_agg.c give for
+    /// EXPR_KIND_COLUMN_DEFAULT.
+    fn translate_default_expr(
+        &self,
+        expr: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        crate::type_stmt::refuse_outside_query(&mut expr.clone(), "DEFAULT expression", |_| {
+            Some(crate::type_stmt::column_in_default())
+        })?;
+        self.translate_expr(expr)
     }
 
     fn translate_create_index(
@@ -11124,30 +11130,6 @@ mod tests {
         assert_not_supported(
             "ALTER TABLE users ALTER COLUMN age TYPE bigint",
             "ALTER COLUMN ... TYPE",
-        );
-    }
-
-    #[test]
-    fn test_alter_table_set_not_null_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN name SET NOT NULL";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_alter_table_set_default_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT now()";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
         );
     }
 

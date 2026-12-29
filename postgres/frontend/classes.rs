@@ -1311,6 +1311,57 @@ impl Catalog for PostgresCatalog {
                     column.definition.col_name.as_str(),
                 )?;
             }
+            CatalogCmd::ChangeColumn(column) => {
+                // An engine table has no class row, no defaults and no constraints.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    let number = class.columns.number(column.column_index);
+                    match column.change {
+                        // SET DEFAULT gives the default a new oid, as in PostgreSQL.
+                        ast::ColumnChange::SetDefault(_) | ast::ColumnChange::DropDefault => {
+                            crate::attrdefs::emit_dropped_column_default(
+                                program, ctx.schema, class.oid, number,
+                            )?;
+                            crate::attrdefs::emit_new_column_default(
+                                program,
+                                ctx,
+                                class.oid,
+                                column.namespace,
+                                column.table,
+                                &class.columns,
+                                number,
+                            )?;
+                        }
+                        ast::ColumnChange::SetNotNull => crate::constraints::emit_new_not_null(
+                            program,
+                            ctx,
+                            column.namespace,
+                            class,
+                            &column.table.columns()[column.column_index].name,
+                            number,
+                            None,
+                        )?,
+                        ast::ColumnChange::DropNotNull => crate::constraints::emit_dropped_column(
+                            program,
+                            ctx.schema,
+                            class.oid,
+                            number,
+                            column.table,
+                        )?,
+                    }
+                    // The change sets atthasdef or attnotnull of the column.
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        rows.changed_table(
+                            program,
+                            column.namespace,
+                            column.name,
+                            column.table,
+                            &class.columns,
+                        )?;
+                    }
+                }
+            }
             // PostgreSQL names the index of a UNIQUE constraint after the
             // constraint. A foreign key and a CHECK have no class row. Each
             // constraint has a row in pg_constraint.
@@ -1392,7 +1443,7 @@ impl Catalog for PostgresCatalog {
                         column.table,
                     )?;
                 }
-                // An engine table has no class row and no defaults.
+                // An engine table has no class row, no defaults and no constraints.
                 let class = class_catalog(ctx.schema)
                     .and_then(|classes| classes.get_by_name(column.namespace, column.name));
                 if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
@@ -1412,17 +1463,36 @@ impl Catalog for PostgresCatalog {
                     )?;
                     // PostgreSQL stores the default before it makes the
                     // NOT NULL constraint.
-                    crate::attrdefs::emit_added_column_default(
+                    crate::attrdefs::emit_new_column_default(
                         program,
                         ctx,
                         class.oid,
                         column.namespace,
                         column.table,
                         &columns,
+                        number,
                     )?;
-                    crate::constraints::emit_added_column_not_null(
-                        program, ctx, column, class, number,
-                    )?;
+                    if let Some(written) =
+                        crate::constraints::not_null_of_definition(column.definition)
+                    {
+                        if let Some(name) = written {
+                            refuse_constraint_name_of_table(
+                                ctx,
+                                column.namespace,
+                                column.table,
+                                name,
+                            )?;
+                        }
+                        crate::constraints::emit_new_not_null(
+                            program,
+                            ctx,
+                            column.namespace,
+                            class,
+                            &added.name,
+                            number,
+                            written,
+                        )?;
+                    }
                     if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                         rows.changed_table(
                             program,

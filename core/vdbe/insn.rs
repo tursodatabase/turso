@@ -342,12 +342,14 @@ pub struct DropColumnData {
     pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
-/// Data for AddColumn instruction (boxed to keep Insn small).
+/// Data for SetColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
-pub struct AddColumnData {
+pub struct SetColumnData {
     pub db: usize,
     pub(crate) namespace: NamespaceId,
     pub table: String,
+    /// The position of `column`. A new column goes after the last one.
+    pub(crate) column_index: usize,
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
@@ -2193,8 +2195,8 @@ pub enum Insn {
     DropColumn {
         data: Box<DropColumnData>,
     },
-    AddColumn {
-        data: Box<AddColumnData>,
+    SetColumn {
+        data: Box<SetColumnData>,
     },
     AlterColumn {
         data: Box<AlterColumnData>,
@@ -2685,7 +2687,7 @@ impl InsnVariants {
             InsnVariants::IntegrityCk => execute::op_integrity_check,
             InsnVariants::RenameTable => execute::op_rename_table,
             InsnVariants::DropColumn => execute::op_drop_column,
-            InsnVariants::AddColumn => execute::op_add_column,
+            InsnVariants::SetColumn => execute::op_set_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
             InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
@@ -2818,7 +2820,7 @@ impl Insn {
             | Self::SetCookie { .. }
             | Self::RenameTable { .. }
             | Self::DropColumn { .. }
-            | Self::AddColumn { .. }
+            | Self::SetColumn { .. }
             | Self::AlterColumn { .. }
             | Self::AddConstraint { .. }
             | Self::JournalMode { .. }

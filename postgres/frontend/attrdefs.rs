@@ -247,20 +247,18 @@ pub(crate) fn emit_new_table_defaults(
     Ok(())
 }
 
-/// Emits the insert of the row of the default of the last column of
-/// `table`, the column that the statement adds, when it has one.
-/// `table_oid` is the oid of a table of `namespace`.
-pub(crate) fn emit_added_column_default(
+/// Emits the insert of the row of the default that the statement gives to the column
+/// `column_number` of `table`, when it has one. `table_oid` is the oid of a table of
+/// `namespace`.
+pub(crate) fn emit_new_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
+    column_number: AttrNumber,
 ) -> Result<()> {
-    let column_number = columns
-        .last_number()
-        .expect("the table has the column that the statement adds");
     if default_expression(table, columns, column_number).is_none() {
         return Ok(());
     }
@@ -331,8 +329,8 @@ pub(crate) fn emit_dropped_column_default(
 /// that has a row in `pg_attrdef`, and that the new definition does not
 /// give the column one. The command does not write the rows of
 /// `pg_attrdef`. No statement of the PostgreSQL frontend gets here with
-/// such a change: the translator refuses `ALTER COLUMN ... SET DEFAULT`,
-/// `DROP DEFAULT` and `TYPE`, and builds no other `ALTER COLUMN`.
+/// such a change: the translator refuses `ALTER COLUMN ... TYPE`, and
+/// `SET/DROP DEFAULT` is a [`turso_core::ChangeColumn`].
 pub(crate) fn assert_default_is_not_altered(
     schema: &Schema,
     namespace: NamespaceId,
@@ -493,7 +491,7 @@ enum DefaultsChange {
     Created { column_number: AttrNumber },
     /// The rows of the defaults of a dropped table are gone.
     TableDropped { table_oid: i64 },
-    /// The row of the default `oid` of a dropped column is gone.
+    /// The row of the default `oid` is gone.
     Dropped { oid: i64 },
 }
 

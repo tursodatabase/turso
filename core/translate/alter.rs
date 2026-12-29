@@ -1,9 +1,10 @@
 use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    DropColumn, DropOfColumnReason, NewOwner, Refusal, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, StoredNames, TableChange, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd,
+    ChangeColumn, CmdContext, DropColumn, DropOfColumnReason, NewOwner, Refusal, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
+    TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -53,8 +54,8 @@ use crate::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, ProgramBuilder},
         insn::{
-            to_u32, AddColumnData, AddConstraintData, Cookie, DropColumnData, Insn,
-            RegisterOrLiteral,
+            to_u32, AddConstraintData, Cookie, DropColumnData, Insn, RegisterOrLiteral,
+            SetColumnData,
         },
     },
     vtab::VirtualTable,
@@ -590,6 +591,20 @@ pub(super) fn translate_alter_table(
                 btree,
                 &table_indexes,
                 constraint,
+                input,
+                stored_names,
+                schema_version,
+            )?;
+        }
+        ast::AlterTableBody::ChangeColumn { column, change } => {
+            translate_change_column(
+                program,
+                resolver,
+                connection,
+                namespace,
+                btree,
+                column.as_str(),
+                change,
                 input,
                 stored_names,
                 schema_version,
@@ -1223,11 +1238,12 @@ pub(super) fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 p5: 0,
             });
-            program.emit_insn(Insn::AddColumn {
-                data: Box::new(AddColumnData {
+            program.emit_insn(Insn::SetColumn {
+                data: Box::new(SetColumnData {
                     db: database_id,
                     namespace: namespace.id,
                     table: table_name.to_owned(),
+                    column_index: btree.columns().len() - 1,
                     column,
                     check_constraints: btree.check_constraints.to_vec(),
                     foreign_keys: btree.foreign_keys.to_vec(),
@@ -1939,6 +1955,102 @@ fn rewrite_stored_sql(
     Ok(Some(read))
 }
 
+/// Translates `ALTER COLUMN ... SET/DROP DEFAULT` and `SET/DROP NOT NULL`. SET NOT NULL
+/// first reads the rows of the table, and fails if one has a NULL in the column.
+#[expect(clippy::too_many_arguments)]
+fn translate_change_column(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    mut btree: BTreeTable,
+    column_name: &str,
+    change: ast::ColumnChange,
+    input: &str,
+    stored_names: StoredNames,
+    schema_version: u32,
+) -> Result<()> {
+    let database_id = namespace.database_id;
+    let dialect = &resolver.catalog.dialect;
+    dialect
+        .checks()
+        .check_column_change(&btree, column_name, &change)?;
+    let Some((column_index, old)) = btree.get_column(column_name) else {
+        return Err(LimboError::UndefinedColumn(format!(
+            "no such column: \"{column_name}\""
+        )));
+    };
+    if matches!(change, ast::ColumnChange::SetNotNull) && old.notnull() {
+        return Ok(());
+    }
+    // The stored text gets the schema of each function that the DEFAULT calls.
+    resolver.typing.keep_written_calls();
+    if let ast::ColumnChange::SetDefault(default) = &change {
+        let mut column = old.clone();
+        column.default = Some(default.clone());
+        column.default_bound = None;
+        column.bind_default(resolver)?;
+    }
+    let statement = statement_with_call_schemas(input, resolver)?;
+    let stored_change = TableChange::Alter {
+        statement: &statement,
+        names: stored_names,
+    };
+    let Some(read) = rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)? else {
+        return Err(LimboError::NotSupported(
+            "ALTER COLUMN of a table that has no stored text of the dialect".to_string(),
+        ));
+    };
+    let column = read.columns()[column_index].clone();
+    btree.columns_mut()[column_index] = column.clone();
+    if matches!(change, ast::ColumnChange::SetNotNull) {
+        program.flags.set_checks_existing_rows(true);
+        emit_column_constraints_validation(
+            program,
+            &btree,
+            &column,
+            &[],
+            resolver,
+            connection,
+            namespace,
+            true,
+        )?;
+    }
+
+    let cmd_context = CmdContext::new(connection, resolver, database_id);
+    dialect.catalog().emit(
+        program,
+        &cmd_context,
+        &CatalogCmd::ChangeColumn(ChangeColumn {
+            namespace: namespace.id,
+            name: &btree.name.key(),
+            table: &btree,
+            column_index,
+            change: &change,
+            statement: input,
+        }),
+    )?;
+    program.emit_insn(Insn::SetCookie {
+        db: database_id,
+        cookie: Cookie::SchemaVersion,
+        value: schema_version as i32 + 1,
+        p5: 0,
+    });
+    program.emit_insn(Insn::SetColumn {
+        data: Box::new(SetColumnData {
+            db: database_id,
+            namespace: namespace.id,
+            table: btree.name.as_str().to_owned(),
+            column_index,
+            column,
+            check_constraints: btree.check_constraints.to_vec(),
+            foreign_keys: btree.foreign_keys.to_vec(),
+            dialect_sql: btree.dialect_sql,
+        }),
+    });
+    Ok(())
+}
+
 /// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE, FOREIGN KEY or
 /// CHECK constraint. First, the statement checks the rows of the table. A row
 /// that breaks the constraint causes an error, and the table does not change.
@@ -2553,7 +2665,9 @@ fn reject_alter_of_view(
     }
     let view_name = normalize_ident(resolver.schema().ident_rules(), table_name);
     match alter_table {
-        ast::AlterTableBody::RenameTo(_) | ast::AlterTableBody::AlterColumn { .. } => {
+        ast::AlterTableBody::RenameTo(_)
+        | ast::AlterTableBody::AlterColumn { .. }
+        | ast::AlterTableBody::ChangeColumn { .. } => {
             crate::bail_parse_error!("view {view_name} may not be altered")
         }
         ast::AlterTableBody::AddColumn(_) => {

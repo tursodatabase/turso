@@ -106,14 +106,20 @@ fn not_null_constraints(conn: &Connection) -> Vec<String> {
 fn not_null_constraints_stay_the_same_after_a_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute(
-        "CREATE TABLE t (a int CONSTRAINT a_nn NOT NULL PRIMARY KEY, b serial, c int NOT NULL)",
+        "CREATE TABLE t (a int CONSTRAINT a_nn NOT NULL PRIMARY KEY, b serial, c int NOT NULL, \
+         d int, e serial)",
     )
     .unwrap();
     conn.execute("ALTER TABLE t RENAME COLUMN c TO cc").unwrap();
+    conn.execute("ALTER TABLE t ALTER COLUMN d SET NOT NULL")
+        .unwrap();
+    conn.execute("ALTER TABLE t ALTER COLUMN e DROP NOT NULL")
+        .unwrap();
     let mut constraints = vec![
         "a_nn: NOT NULL a",
         "t_b_not_null: NOT NULL b",
         "t_c_not_null: NOT NULL cc",
+        "t_d_not_null: NOT NULL d",
     ];
     assert_eq!(not_null_constraints(&conn), constraints);
 

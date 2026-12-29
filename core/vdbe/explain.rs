@@ -2469,8 +2469,8 @@ fn insn_to_row(
                 0,
                 format!("drop_column({}, {})", data.table, data.column_index),
             ),
-            Insn::AddColumn { data } => (
-                "AddColumn",
+            Insn::SetColumn { data } => (
+                "SetColumn",
                 0,
                 0,
                 0,

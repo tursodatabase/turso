@@ -2,6 +2,7 @@
 //! each stored generated column. A reopen loads the rows and checks them
 //! against the tables, so the rows that DDL writes must match the tables.
 
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
 
@@ -107,6 +108,105 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(defaults(&conn), after);
+}
+
+#[turso_macros::test(mvcc)]
+fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, s text UNIQUE, d int DEFAULT 5 CHECK (d > 0), \
+         n int DEFAULT 4 NOT NULL, c serial, g int GENERATED ALWAYS AS (id * 2) STORED)",
+        "INSERT INTO t (id, s, n) VALUES (1, 'a', 1)",
+        "ALTER TABLE t ALTER COLUMN s SET DEFAULT lower('X')",
+        "ALTER TABLE t ALTER COLUMN d SET DEFAULT 2.6",
+        "ALTER TABLE t ALTER COLUMN s SET NOT NULL",
+        "ALTER TABLE t ALTER COLUMN n SET DEFAULT NULL",
+        "ALTER TABLE t ALTER COLUMN n DROP NOT NULL",
+        "ALTER TABLE t ALTER COLUMN c DROP DEFAULT",
+        "ALTER TABLE t ALTER COLUMN id SET NOT NULL",
+        "ALTER TABLE t ALTER COLUMN g SET NOT NULL",
+        // The row from before ADD COLUMN reads NULL also after SET DEFAULT.
+        "ALTER TABLE t ADD COLUMN e int",
+        "CREATE INDEX i ON t(e)",
+        "ALTER TABLE t ALTER COLUMN e SET DEFAULT 7",
+    ] {
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A reload checks the rows against the tables.
+    conn.inner()
+        .force_reparse_schema_without_publish()
+        .expect("the rows that ALTER COLUMN wrote agree with the tables");
+    let before = defaults(&conn);
+    assert_eq!(
+        before
+            .iter()
+            .map(|row| row.split_once('|').unwrap().1)
+            .collect::<Vec<_>>(),
+        [
+            "public.t|6|(id * 2)",
+            "public.t|2|lower('X'::text)",
+            "public.t|3|2.6",
+            "public.t|4|NULL::integer",
+            "public.t|7|7"
+        ]
+    );
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        defaults(&conn),
+        before,
+        "the rows and their oids load again"
+    );
+    conn.execute("INSERT INTO t (id, c) VALUES (2, 7)").unwrap();
+    let [rows, expected] = [
+        "SELECT s, d, n, e FROM t ORDER BY id",
+        "VALUES ('a'::text, 5, 1, NULL::int), ('x', 3, NULL, 7)",
+    ]
+    .map(|sql| conn.query(sql).unwrap().unwrap().run_collect_rows());
+    assert_eq!(rows.unwrap(), expected.unwrap());
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    for sql in [
+        "INSERT INTO t (id, s, c) VALUES (3, NULL, 8)",
+        // The serial column has no default.
+        "INSERT INTO t (id) VALUES (4)",
+    ] {
+        assert_eq!(conn.execute(sql).unwrap_err().sqlstate, "23502", "{sql}");
+    }
+}
+
+/// The engine prepares an ALTER COLUMN again when the schema changed: after another
+/// connection's ALTER TABLE, and after an ALTER TABLE that failed.
+#[turso_macros::test(mvcc)]
+fn alter_column_runs_after_a_schema_change(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int, s text DEFAULT 'a', d int)")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("ALTER TABLE t ALTER COLUMN s SET DEFAULT 'b'")
+        .unwrap();
+    // The new default goes into the column as it is when the statement runs.
+    db.connect_postgres()
+        .execute("ALTER TABLE t ALTER COLUMN s SET NOT NULL")
+        .unwrap();
+    stmt.run_collect_rows().unwrap();
+    conn.execute("INSERT INTO t (d) VALUES (NULL)").unwrap();
+    for sql in [
+        "INSERT INTO t (s) VALUES (NULL)",
+        "ALTER TABLE t ALTER COLUMN d SET NOT NULL",
+    ] {
+        assert_eq!(conn.execute(sql).unwrap_err().sqlstate, "23502", "{sql}");
+    }
+    conn.execute("ALTER TABLE t ALTER COLUMN d SET DEFAULT 2")
+        .unwrap();
+    assert_eq!(
+        defaults(&conn)
+            .iter()
+            .map(|row| row.split_once('|').unwrap().1)
+            .collect::<Vec<_>>(),
+        ["public.t|2|'b'::text", "public.t|3|2"]
+    );
 }
 
 /// The load of the schema state checks the rows against the tables in both
