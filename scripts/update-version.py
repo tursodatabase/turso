@@ -389,6 +389,9 @@ def main():
     args = parse_args()
     new_version = args.version
     current_version = extract_current_version(read_root_manifest())
+    branch = check_release_ready(new_version, current_version)
+
+    print(f"Info: update Turso {current_version} -> {new_version} on branch {branch}")
 
     if not update_cargo_toml(new_version):
         sys.exit("Error updating Cargo.toml")
@@ -412,6 +415,32 @@ def read_root_manifest():
     if not cargo_path.exists():
         fail("Cargo.toml not found; run this script from the repository root")
     return cargo_path.read_text()
+
+
+def check_release_ready(new_version, current_version):
+    """Stop before any file changes when the release cannot be made. Return the branch."""
+    tag = f"v{new_version}"
+    if new_version == current_version:
+        fail(f"the version is already {new_version}")
+    branch = git("branch", "--show-current")
+    if not branch:
+        fail("HEAD is detached; check out main or a release branch first")
+    # Untracked files count too: the commit step would stage an untracked
+    # Cargo.toml, and the printed undo command would then delete it. Ask for
+    # them explicitly, because status.showUntrackedFiles can hide them.
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        fail("the working tree has changes or untracked files; commit, stash or remove them first")
+    if git("tag", "--list", tag):
+        fail(f"tag {tag} already exists; delete it with 'git tag -d {tag}' if it is wrong")
+    return branch
+
+
+def git(*args):
+    """Run git and return its output without the surrounding whitespace."""
+    result = subprocess.run(["git", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
 
 
 def fail(message):
