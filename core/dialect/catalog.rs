@@ -181,6 +181,11 @@ pub enum SchemaExpression<'a> {
     Default(usize),
     /// The expression of the generated column at this position.
     Generated(usize),
+    /// A key of the index with the name `index` that is an expression.
+    /// `expression` counts only such keys: 0 is the first of them.
+    IndexKey { index: &'a str, expression: usize },
+    /// The predicate of the partial index with this name.
+    IndexPredicate(&'a str),
 }
 
 /// A row of `sqlite_schema`. That table has the root page of each B-tree, so each table

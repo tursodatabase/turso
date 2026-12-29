@@ -507,20 +507,6 @@ impl CatalogWriter {
     }
 }
 
-/// Emits the text `{"<key>":<oid>}` into the register `dest`, with the oid
-/// that the register `oid_reg` holds. It is the stored form of a column of
-/// the type `pg_node_tree` whose row only names the object that has the
-/// expression. The statement only has the oid in a register, so the
-/// bytecode makes the text.
-pub(crate) fn emit_oid_reference(
-    program: &mut ProgramBuilder,
-    key: &str,
-    oid_reg: usize,
-    dest: usize,
-) {
-    emit_text_around_oid(program, format!("{{\"{key}\":"), oid_reg, "}", dest);
-}
-
 /// Emits the text `before`, the oid that the register `oid_reg` holds, and
 /// `after` into the register `dest`.
 pub(crate) fn emit_text_around_oid(

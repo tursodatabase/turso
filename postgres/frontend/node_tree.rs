@@ -173,6 +173,42 @@ impl NodeTree {
         })
     }
 
+    /// The text that a `pg_node_tree` column holds for a list of
+    /// expressions, as `pg_index.indexprs` does: the list of the texts of
+    /// the expressions. So a list has no more levels than its expressions.
+    /// It fails as [NodeTree::encode] does.
+    pub(crate) fn encode_list(trees: &[NodeTree]) -> Result<String> {
+        let texts = trees
+            .iter()
+            .map(NodeTree::encode)
+            .collect::<Result<Vec<String>>>()?;
+        Ok(node_text::to_text(&texts).expect("a list of texts has one level"))
+    }
+
+    /// The expressions that `stored`, a text of [NodeTree::encode_list],
+    /// holds. None when `stored` is not such a text, or when another
+    /// version of the form wrote an expression.
+    pub(crate) fn decode_list(stored: &str) -> Option<Vec<Self>> {
+        let texts: Vec<String> = node_text::from_text(stored).ok()?;
+        texts.iter().map(|text| Self::decode(text)).collect()
+    }
+
+    /// The expression without a COLLATE around the whole of it.
+    /// PostgreSQL prints the COLLATE of an index key after the key.
+    pub(crate) fn without_collate(&self) -> Self {
+        let mut tree = &self.tree;
+        while let Expr::Typed(typed) = tree {
+            let Typed::Collate { arg, .. } = &**typed else {
+                break;
+            };
+            tree = arg;
+        }
+        Self {
+            tree: tree.clone(),
+            column_types: self.column_types.clone(),
+        }
+    }
+
     /// Gives the tree in the form that the engine uses. In this form a
     /// column is not its number. It is its position in the table. `columns`
     /// says which position each column number has in that table.
@@ -302,6 +338,21 @@ mod tests {
              <Parenthesized [2 <Column ~ 0 1 f> <Column ~ 0 2 f>]>)"
         );
         assert_eq!(NodeTree::decode(&text), Some(stored));
+    }
+
+    #[test]
+    fn the_text_of_a_list_gives_the_same_trees() {
+        let columns = ColumnNumbers::of_new_relation(2);
+        let trees: Vec<NodeTree> = [0, 1]
+            .into_iter()
+            .map(|position| stored(column(position), &columns))
+            .collect();
+
+        let text = NodeTree::encode_list(&trees).unwrap();
+        assert_eq!(NodeTree::decode_list(&text), Some(trees.clone()));
+        // The text of one expression is not the text of a list.
+        assert_eq!(NodeTree::decode_list(&trees[0].encode().unwrap()), None);
+        assert_eq!(NodeTree::decode(&text), None);
     }
 
     #[test]
