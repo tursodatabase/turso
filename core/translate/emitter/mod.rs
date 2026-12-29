@@ -38,7 +38,7 @@ use crate::schema::{
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
-use crate::translate::code::{self, delete_index_entry, Code};
+use crate::translate::code::{self, delete_index_entry, Code, OpenCode};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
@@ -1162,6 +1162,10 @@ pub struct TranslateCtx<'a> {
     // inline, because most statements read one table: then these lists
     // allocate nothing.
     pub(super) labels_main_loop: SmallVec<[LoopLabels; 1]>,
+    /// The loops of table reads whose start is emitted and whose end is not,
+    /// each with the index of its table. Only a read that is one piece of
+    /// vdbe code is here.
+    pub(super) open_table_reads: Vec<(usize, OpenCode<'static>)>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub(super) label_main_loop_end: Option<BranchOffset>,
@@ -1248,6 +1252,7 @@ impl<'a> TranslateCtx<'a> {
     ) -> Self {
         TranslateCtx {
             labels_main_loop: (0..table_count).map(|_| LoopLabels::new(program)).collect(),
+            open_table_reads: Vec::new(),
             label_main_loop_end: None,
             reg_agg_start: None,
             reg_nonagg_emit_once_flag: None,

@@ -64,16 +64,116 @@ impl<'a> Code<'a> {
         self.lower(program, Some(resolver))
     }
 
+    /// Emits the instructions of this code up to its `yield` statement. The
+    /// caller then emits the inner code, and [OpenCode::close] emits the
+    /// instructions after the `yield` statement. So one piece of code says
+    /// what is before and what is after code that it does not know: a loop
+    /// with its body, for example.
+    pub(super) fn open(self, program: &mut ProgramBuilder) -> Result<OpenCode<'a>> {
+        let mut lowering = Lowering::new(program, None, OpenCode::new(YieldUse::Allowed));
+        lowering.block(self)?;
+        lowering.suspend()
+    }
+
     fn lower(self, program: &mut ProgramBuilder, resolver: Option<&mut Resolver>) -> Result<()> {
-        let mut lowering = Lowering {
-            program,
-            resolver,
+        let mut lowering = Lowering::new(program, resolver, OpenCode::new(YieldUse::NotAllowed));
+        lowering.block(self)?;
+        Ok(())
+    }
+}
+
+/// Code that [Code::open] emitted up to its `yield` statement.
+pub(super) struct OpenCode<'a> {
+    /// The names in scope at the `yield` statement.
+    bindings: Vec<(&'static str, Binding)>,
+    /// The loops around the `yield` statement.
+    loops: Vec<LoopLabels>,
+    labels: Vec<DeclaredLabel>,
+    /// What is left of each statement around the `yield` statement, the
+    /// innermost first.
+    tails: Vec<Tail<'a>>,
+    yields: YieldUse,
+}
+
+impl<'a> OpenCode<'a> {
+    fn new(yields: YieldUse) -> Self {
+        Self {
             bindings: Vec::new(),
             loops: Vec::new(),
             labels: Vec::new(),
-        };
-        lowering.block(self)
+            tails: Vec::new(),
+            yields,
+        }
     }
+
+    /// Emits the instructions after the `yield` statement at the end of
+    /// `program`.
+    pub(super) fn close(self, program: &mut ProgramBuilder) -> Result<()> {
+        let mut lowering = Lowering::new(program, None, self);
+        for tail in std::mem::take(&mut lowering.tails) {
+            lowering.tail(tail)?;
+        }
+        Ok(())
+    }
+}
+
+/// Says if the code that is lowered can have an `yield` statement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YieldUse {
+    /// [Code::emit] has no place for inner code.
+    NotAllowed,
+    /// [Code::open] stops at the `yield` statement.
+    Allowed,
+    /// The lowering passed the one `yield` statement.
+    Seen,
+}
+
+/// What is left to emit of a statement that has the `yield` statement in it.
+enum Tail<'a> {
+    /// The statements of a block after the statement with `yield`. The
+    /// names of the block start at `scope_start` in [Lowering::bindings].
+    Block {
+        rest: std::vec::IntoIter<Stmt<'a>>,
+        scope_start: usize,
+    },
+    Scan(ScanTail),
+    Lookup {
+        end: BranchOffset,
+    },
+    RowSetLoop(RowSetLoopTail),
+    /// The `else` part of an `if` whose first block has `yield`.
+    Else {
+        after_then: BranchOffset,
+        otherwise: Option<Code<'a>>,
+    },
+    /// The label after an `else` block that has `yield`.
+    Place(BranchOffset),
+}
+
+/// The end of a scan: the step to the next row and the label after it.
+struct ScanTail {
+    cursor_id: CursorID,
+    reverse: bool,
+    only_first: bool,
+    start: BranchOffset,
+    labels: LoopLabels,
+}
+
+/// The end of a loop over a RowSet: the jump back to the read.
+struct RowSetLoopTail {
+    start: BranchOffset,
+    /// The label of the jump back, when Rust code gave one.
+    next: Option<BranchOffset>,
+    end: BranchOffset,
+}
+
+/// Says if a block reached the `yield` statement of [Code::open].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Done,
+    /// The lowering stops here. Each statement around `yield` adds its
+    /// [Tail].
+    AtYield,
 }
 
 /// `None` is the empty code, so a function can return an optional piece.
@@ -137,6 +237,9 @@ pub(super) enum Stmt<'a> {
     Continue,
     /// Leaves the innermost loop.
     Break,
+    /// The place of the code that the caller emits between [Code::open]
+    /// and [OpenCode::close].
+    Yield,
     /// Declares the label `name`, or `count` labels with that name, to the
     /// end of the block.
     Labels {
@@ -148,6 +251,7 @@ pub(super) enum Stmt<'a> {
     /// Jumps to a label.
     Goto(LabelRef),
     /// Puts a label that Rust code allocated before the next statement.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no code uses it yet"))]
     PlaceOffset(BranchOffset),
     /// Jumps to a label that Rust code allocated.
     GotoOffset(BranchOffset),
@@ -879,23 +983,7 @@ pub(super) fn rowset(rowset_reg: usize) -> RowSetValues {
     RowSetValues {
         rowset_reg,
         dest: None,
-    }
-}
-
-/// The condition that takes the next rowid out of the RowSet in the
-/// register `rowset_reg` and puts it in the register `dest`. It is true
-/// when there was a rowid. Use `for id in rowset(..)` when the body of
-/// the loop is code of the language.
-pub(super) fn rowset_next<'a>(rowset_reg: usize, dest: usize) -> Expr<'a> {
-    Expr::Jump {
-        op: Op::new(vec![], move |_, _, pc_if_empty| {
-            Ok(Insn::RowSetRead {
-                rowset_reg,
-                pc_if_empty,
-                dest_reg: dest,
-            })
-        }),
-        true_when_it_jumps: false,
+        labels: None,
     }
 }
 
@@ -949,6 +1037,8 @@ pub(super) struct RowSetValues {
     rowset_reg: usize,
     /// The register that gets each rowid. `None` is a new register.
     dest: Option<usize>,
+    /// See [RowSetValues::labeled].
+    labels: Option<[BranchOffset; 3]>,
 }
 
 impl RowSetValues {
@@ -957,6 +1047,22 @@ impl RowSetValues {
     pub(super) fn read_into(self, dest: usize) -> Self {
         Self {
             dest: Some(dest),
+            ..self
+        }
+    }
+
+    /// Makes the loop use labels that Rust code allocated, for Rust code
+    /// that jumps to them: `start` is the read of a rowid, `next` is the
+    /// jump back to the read, and `end` is the first instruction after
+    /// the loop.
+    pub(super) fn labeled(
+        self,
+        start: BranchOffset,
+        next: BranchOffset,
+        end: BranchOffset,
+    ) -> Self {
+        Self {
+            labels: Some([start, next, end]),
             ..self
         }
     }
@@ -1153,8 +1259,8 @@ struct DeclaredLabel {
     placed: bool,
 }
 
-struct Lowering<'a, 'r, 's> {
-    program: &'a mut ProgramBuilder,
+struct Lowering<'p, 'r, 's, 'c> {
+    program: &'p mut ProgramBuilder,
     /// The resolver for the Rust emitters that need one. `None` when the
     /// caller gave no resolver.
     resolver: Option<&'r mut Resolver<'s>>,
@@ -1163,9 +1269,76 @@ struct Lowering<'a, 'r, 's> {
     /// The loops around the current statement, the innermost last.
     loops: Vec<LoopLabels>,
     labels: Vec<DeclaredLabel>,
+    /// See [OpenCode::tails].
+    tails: Vec<Tail<'c>>,
+    yields: YieldUse,
 }
 
-impl<'s> Lowering<'_, '_, 's> {
+impl<'p, 'r, 's, 'c> Lowering<'p, 'r, 's, 'c> {
+    /// A lowering that continues from the state of `open`.
+    fn new(
+        program: &'p mut ProgramBuilder,
+        resolver: Option<&'r mut Resolver<'s>>,
+        open: OpenCode<'c>,
+    ) -> Self {
+        let OpenCode {
+            bindings,
+            loops,
+            labels,
+            tails,
+            yields,
+        } = open;
+        Self {
+            program,
+            resolver,
+            bindings,
+            loops,
+            labels,
+            tails,
+            yields,
+        }
+    }
+
+    /// The state of a lowering that stopped at the `yield` statement.
+    fn suspend(self) -> Result<OpenCode<'c>> {
+        if self.yields != YieldUse::Seen {
+            bail_error!(
+                InternalError,
+                "vdbe code: `Code::open` needs code with an `yield` statement"
+            );
+        }
+        Ok(OpenCode {
+            bindings: self.bindings,
+            loops: self.loops,
+            labels: self.labels,
+            tails: self.tails,
+            yields: self.yields,
+        })
+    }
+
+    /// Emits what is left of a statement after the inner code.
+    fn tail(&mut self, tail: Tail<'c>) -> Result<()> {
+        match tail {
+            Tail::Block { rest, scope_start } => {
+                for stmt in rest {
+                    self.stmt(stmt)?;
+                }
+                self.bindings.truncate(scope_start);
+            }
+            Tail::Scan(tail) => self.scan_tail(tail),
+            Tail::Lookup { end } => self.lookup_row_tail(end),
+            Tail::RowSetLoop(tail) => self.rowset_loop_tail(tail),
+            Tail::Else {
+                after_then,
+                otherwise,
+            } => {
+                self.else_part(after_then, otherwise)?;
+            }
+            Tail::Place(label) => self.program.preassign_label_to_next_insn(label),
+        }
+        Ok(())
+    }
+
     /// The program and the resolver, for a Rust emitter that needs the
     /// resolver.
     fn program_and_resolver(&mut self) -> Result<(&mut ProgramBuilder, &mut Resolver<'s>)> {
@@ -1178,17 +1351,39 @@ impl<'s> Lowering<'_, '_, 's> {
         }
     }
 
-    fn block(&mut self, code: Code) -> Result<()> {
+    fn block(&mut self, code: Code<'c>) -> Result<Flow> {
         let scope_start = self.bindings.len();
-        for stmt in code.stmts {
-            self.stmt(stmt)?;
+        let mut stmts = code.stmts.into_iter();
+        while let Some(stmt) = stmts.next() {
+            if self.stmt(stmt)? == Flow::AtYield {
+                // The names of the block stay in scope for the statements
+                // after `yield`.
+                self.tails.push(Tail::Block {
+                    rest: stmts,
+                    scope_start,
+                });
+                return Ok(Flow::AtYield);
+            }
         }
         self.bindings.truncate(scope_start);
-        Ok(())
+        Ok(Flow::Done)
     }
 
-    fn stmt(&mut self, stmt: Stmt) -> Result<()> {
+    fn stmt(&mut self, stmt: Stmt<'c>) -> Result<Flow> {
         match stmt {
+            Stmt::Yield => {
+                match self.yields {
+                    YieldUse::Allowed => self.yields = YieldUse::Seen,
+                    YieldUse::NotAllowed => bail_error!(
+                        InternalError,
+                        "vdbe code: code with an `yield` statement needs `Code::open`"
+                    ),
+                    YieldUse::Seen => {
+                        bail_error!(InternalError, "vdbe code: `yield` is at two places")
+                    }
+                }
+                return Ok(Flow::AtYield);
+            }
             Stmt::Let {
                 name,
                 mutable,
@@ -1204,14 +1399,14 @@ impl<'s> Lowering<'_, '_, 's> {
                 // the start of the program.
                 self.value_into(value, dest, Hoist::No)?;
             }
-            Stmt::Scan { row, source, body } => self.scan(row, source, body)?,
-            Stmt::Lookup { row, source, body } => self.lookup_row(row, source, body)?,
-            Stmt::RowSetLoop { name, source, body } => self.rowset_loop(name, source, body)?,
+            Stmt::Scan { row, source, body } => return self.scan(row, source, body),
+            Stmt::Lookup { row, source, body } => return self.lookup_row(row, source, body),
+            Stmt::RowSetLoop { name, source, body } => return self.rowset_loop(name, source, body),
             Stmt::If {
                 cond,
                 then,
                 otherwise,
-            } => self.if_stmt(cond, then, otherwise)?,
+            } => return self.if_stmt(cond, then, otherwise),
             Stmt::Continue => {
                 let target_pc = self.innermost_loop("continue")?.next;
                 self.program.emit_insn(Insn::Goto { target_pc });
@@ -1296,9 +1491,9 @@ impl<'s> Lowering<'_, '_, 's> {
                 values,
                 counted,
             } => self.update(row, values, counted)?,
-            Stmt::Block(code) => self.block(code)?,
+            Stmt::Block(code) => return self.block(code),
         }
-        Ok(())
+        Ok(Flow::Done)
     }
 
     fn let_stmt(
@@ -1452,7 +1647,7 @@ impl<'s> Lowering<'_, '_, 's> {
         self.scope().table_name(cursor_id)
     }
 
-    fn scan(&mut self, row: &'static str, source: Scan, body: Code) -> Result<()> {
+    fn scan(&mut self, row: &'static str, source: Scan, body: Code<'c>) -> Result<Flow> {
         let Scan {
             cursor_id,
             mvcc,
@@ -1485,11 +1680,31 @@ impl<'s> Lowering<'_, '_, 's> {
 
         self.bindings.push((row, Binding::Row { cursor_id, mvcc }));
         self.loops.push(labels);
-        let body_result = self.block(body);
+        let tail = ScanTail {
+            cursor_id,
+            reverse,
+            only_first,
+            start,
+            labels,
+        };
+        if self.block(body)? == Flow::AtYield {
+            self.tails.push(Tail::Scan(tail));
+            return Ok(Flow::AtYield);
+        }
+        self.scan_tail(tail);
+        Ok(Flow::Done)
+    }
+
+    fn scan_tail(&mut self, tail: ScanTail) {
+        let ScanTail {
+            cursor_id,
+            reverse,
+            only_first,
+            start,
+            labels,
+        } = tail;
         self.loops.pop();
         self.bindings.pop();
-        body_result?;
-
         if !only_first {
             self.program.preassign_label_to_next_insn(labels.next);
             self.program.emit_insn(if reverse {
@@ -1504,10 +1719,9 @@ impl<'s> Lowering<'_, '_, 's> {
             });
         }
         self.program.preassign_label_to_next_insn(labels.end);
-        Ok(())
     }
 
-    fn lookup_row(&mut self, row: &'static str, source: RowAt, body: Code) -> Result<()> {
+    fn lookup_row(&mut self, row: &'static str, source: RowAt, body: Code<'c>) -> Result<Flow> {
         let RowAt {
             cursor_id,
             mvcc,
@@ -1524,25 +1738,52 @@ impl<'s> Lowering<'_, '_, 's> {
         self.bindings.push((row, Binding::Row { cursor_id, mvcc }));
         // There is one row, so `continue` and `break` both leave the body.
         self.loops.push(LoopLabels { next: end, end });
-        let body_result = self.block(body);
-        self.loops.pop();
-        self.bindings.pop();
-        body_result?;
-
-        self.program.preassign_label_to_next_insn(end);
-        Ok(())
+        if self.block(body)? == Flow::AtYield {
+            self.tails.push(Tail::Lookup { end });
+            return Ok(Flow::AtYield);
+        }
+        self.lookup_row_tail(end);
+        Ok(Flow::Done)
     }
 
-    fn rowset_loop(&mut self, name: &'static str, source: RowSetValues, body: Code) -> Result<()> {
-        let RowSetValues { rowset_reg, dest } = source;
+    fn lookup_row_tail(&mut self, end: BranchOffset) {
+        self.loops.pop();
+        self.bindings.pop();
+        self.program.preassign_label_to_next_insn(end);
+    }
+
+    fn rowset_loop(
+        &mut self,
+        name: &'static str,
+        source: RowSetValues,
+        body: Code<'c>,
+    ) -> Result<Flow> {
+        let RowSetValues {
+            rowset_reg,
+            dest,
+            labels,
+        } = source;
         let reg = dest.unwrap_or_else(|| self.program.alloc_register());
-        let labels = LoopLabels {
-            next: self.program.allocate_label(),
-            end: self.program.allocate_label(),
+        let tail = match labels {
+            Some([start, next, end]) => RowSetLoopTail {
+                start,
+                next: Some(next),
+                end,
+            },
+            None => RowSetLoopTail {
+                start: self.program.allocate_label(),
+                next: None,
+                end: self.program.allocate_label(),
+            },
         };
         // The read is the step of the loop too: it takes the next rowid,
-        // or leaves the loop when the RowSet is empty.
-        self.program.preassign_label_to_next_insn(labels.next);
+        // or leaves the loop when the RowSet is empty. So `continue` goes
+        // to the read, unless Rust code gave a label for the jump back.
+        let labels = LoopLabels {
+            next: tail.next.unwrap_or(tail.start),
+            end: tail.end,
+        };
+        self.program.preassign_label_to_next_insn(tail.start);
         self.program.emit_insn(Insn::RowSetRead {
             rowset_reg,
             pc_if_empty: labels.end,
@@ -1555,24 +1796,32 @@ impl<'s> Lowering<'_, '_, 's> {
         };
         self.bindings.push((name, binding));
         self.loops.push(labels);
-        let body_result = self.block(body);
-        self.loops.pop();
-        self.bindings.pop();
-        body_result?;
-
-        self.program.emit_insn(Insn::Goto {
-            target_pc: labels.next,
-        });
-        self.program.preassign_label_to_next_insn(labels.end);
-        Ok(())
+        if self.block(body)? == Flow::AtYield {
+            self.tails.push(Tail::RowSetLoop(tail));
+            return Ok(Flow::AtYield);
+        }
+        self.rowset_loop_tail(tail);
+        Ok(Flow::Done)
     }
 
-    fn if_stmt(&mut self, cond: Expr, then: Code, otherwise: Option<Code>) -> Result<()> {
+    fn rowset_loop_tail(&mut self, tail: RowSetLoopTail) {
+        self.loops.pop();
+        self.bindings.pop();
+        if let Some(next) = tail.next {
+            self.program.preassign_label_to_next_insn(next);
+        }
+        self.program.emit_insn(Insn::Goto {
+            target_pc: tail.start,
+        });
+        self.program.preassign_label_to_next_insn(tail.end);
+    }
+
+    fn if_stmt(&mut self, cond: Expr, then: Code<'c>, otherwise: Option<Code<'c>>) -> Result<Flow> {
         // Rust knows the condition, so the program gets one block and no
         // jump.
         let cond = match cond.folded() {
             Expr::Bool(true) => return self.block(then),
-            Expr::Bool(false) => return otherwise.map_or(Ok(()), |code| self.block(code)),
+            Expr::Bool(false) => return otherwise.map_or(Ok(Flow::Done), |code| self.block(code)),
             cond => cond,
         };
         // An `if` whose body is only a jump is one conditional jump. It
@@ -1586,24 +1835,39 @@ impl<'s> Lowering<'_, '_, 's> {
                 _ => None,
             };
             if let Some(target) = target {
-                return self.jump_if_true(cond, target);
+                self.jump_if_true(cond, target)?;
+                return Ok(Flow::Done);
             }
         }
 
         let after_then = self.program.allocate_label();
         self.jump_if_not_true(cond, after_then)?;
-        self.block(then)?;
+        if self.block(then)? == Flow::AtYield {
+            self.tails.push(Tail::Else {
+                after_then,
+                otherwise,
+            });
+            return Ok(Flow::AtYield);
+        }
+        self.else_part(after_then, otherwise)
+    }
+
+    /// Emits the part of an `if` statement after its first block.
+    fn else_part(&mut self, after_then: BranchOffset, otherwise: Option<Code<'c>>) -> Result<Flow> {
         match otherwise {
             None => self.program.preassign_label_to_next_insn(after_then),
             Some(otherwise) => {
                 let end = self.program.allocate_label();
                 self.program.emit_insn(Insn::Goto { target_pc: end });
                 self.program.preassign_label_to_next_insn(after_then);
-                self.block(otherwise)?;
+                if self.block(otherwise)? == Flow::AtYield {
+                    self.tails.push(Tail::Place(end));
+                    return Ok(Flow::AtYield);
+                }
                 self.program.preassign_label_to_next_insn(end);
             }
         }
-        Ok(())
+        Ok(Flow::Done)
     }
 
     /// Emits a jump to `target` that is taken when `cond` is true. The
@@ -2263,11 +2527,8 @@ mod tests {
         let (start, end) = (program.allocate_label(), program.allocate_label());
         let code = vdbe! {
                 label(start):
-                if !rowset_next(1, 2) {
-                    goto label(end);
-                }
                 if !rowset_has(3, reg(2)) {
-                    goto label(start);
+                    goto label(end);
                 }
                 rowset_add(4, reg(2));
                 if seek_rowid(0, reg(2)) {}
@@ -2276,16 +2537,12 @@ mod tests {
         };
         code.emit(&mut program).unwrap();
         let insns = program.insns;
-        let [Insn::RowSetRead {
-            rowset_reg: 1,
-            dest_reg: 2,
-            pc_if_empty,
-        }, Insn::RowSetTest {
+        let [Insn::RowSetTest {
             rowset_reg: 3,
             value_reg: 2,
             pc_if_found,
             batch: -1,
-        }, Insn::Goto { target_pc: again }, Insn::RowSetAdd {
+        }, Insn::Goto { target_pc: to_end }, Insn::RowSetAdd {
             rowset_reg: 4,
             value_reg: 2,
         }, Insn::SeekRowid {
@@ -2296,9 +2553,102 @@ mod tests {
         else {
             panic!("unexpected instructions: {insns:?}");
         };
-        assert_eq!(again, back);
-        assert_ne!(pc_if_empty, back);
+        assert_ne!(to_end, back);
         assert_ne!(pc_if_found, no_row);
+    }
+
+    #[test]
+    fn open_stops_at_yield_and_close_emits_the_rest() {
+        let mut program = new_program();
+        let (start, next, end) = (
+            program.allocate_label(),
+            program.allocate_label(),
+            program.allocate_label(),
+        );
+        let code = vdbe! {
+            let before = 1;
+            for id in rowset(3).read_into(9).labeled(start, next, end) {
+                if id != 5 {
+                    let seen = id;
+                    yield;
+                    reg(7) = seen;
+                }
+            }
+            reg(8) = before;
+        };
+        let open = code.open(&mut program).unwrap();
+        // The caller emits the inner code. It can jump to the labels.
+        program.emit_insn(Insn::Goto { target_pc: next });
+        open.close(&mut program).unwrap();
+
+        let insns = program.insns;
+        let [Insn::Integer { dest: before, .. }, Insn::RowSetRead {
+            rowset_reg: 3,
+            dest_reg: 9,
+            pc_if_empty,
+        }, Insn::Integer { value: 5, .. }, Insn::Eq { lhs: 9, .. }, Insn::Goto { target_pc: inner }, Insn::Copy {
+            src_reg: 9,
+            dst_reg: 7,
+            ..
+        }, Insn::Goto { target_pc: back }, Insn::Copy {
+            src_reg: before_again,
+            dst_reg: 8,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        // The names before `yield` are in scope after it.
+        assert_eq!(before, before_again);
+        assert_eq!(
+            (*pc_if_empty, *inner, *back),
+            (end, next, start),
+            "the loop uses the labels of the Rust code"
+        );
+    }
+
+    #[test]
+    fn yield_needs_open_and_open_needs_one_yield() {
+        let mut program = new_program();
+        let code: Code = vdbe! { yield; };
+        assert!(code.emit(&mut program).is_err());
+        let code: Code = vdbe! { let value = 1; };
+        assert!(code.open(&mut program).is_err());
+        let code: Code = vdbe! {
+            yield;
+            yield;
+        };
+        let open = code.open(&mut program).unwrap();
+        assert!(open.close(&mut program).is_err());
+    }
+
+    #[test]
+    fn yield_in_a_scan_and_in_an_else_block() {
+        let mut program = new_program();
+        let cursor = program.alloc_cursor_id(CursorType::Sorter);
+        let code = vdbe! {
+            for row in cursor.scan() {
+                if row[0] == 1 {
+                    reg(5) = 1;
+                } else {
+                    yield;
+                }
+            }
+        };
+        let open = code.open(&mut program).unwrap();
+        program.emit_insn(Insn::Noop);
+        open.close(&mut program).unwrap();
+        let insns = program.insns;
+        let [Insn::Rewind { pc_if_empty, .. }, Insn::Column { .. }, Insn::Integer { .. }, Insn::Ne {
+            target_pc: to_else, ..
+        }, Insn::Integer { dest: 5, .. }, Insn::Goto {
+            target_pc: after_if,
+        }, Insn::Noop, Insn::Next { pc_if_next, .. }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(to_else, after_if);
+        assert_ne!(pc_if_empty, pc_if_next);
     }
 
     #[test]

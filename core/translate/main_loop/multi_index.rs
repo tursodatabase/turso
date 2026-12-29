@@ -1,5 +1,5 @@
 use super::*;
-use crate::translate::code::{rowset_add, rowset_has, rowset_next, seek_rowid};
+use crate::translate::code::{rowset, rowset_add, rowset_has, seek_rowid, OpenCode};
 use crate::translate::plan::{MultiIndexBranch, MultiIndexBranchAccess};
 use turso_macros::vdbe;
 
@@ -277,15 +277,18 @@ fn emit_in_seek_multi_index_branch(
     Ok(())
 }
 
+/// Emits the branches of a multi-index scan, which collect the rowids of the
+/// scan, and the start of the loop over these rowids. The caller emits the
+/// code for each row, and then closes the result to emit the end of the
+/// loop. Other code jumps to `labels`, so the loop uses them.
 pub(super) fn emit_multi_index_scan_loop(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     table: &JoinedTable,
     table_references: &TableReferences,
     multi_idx_op: &MultiIndexScanOp,
-    loop_start: BranchOffset,
-    loop_end: BranchOffset,
-) -> Result<()> {
+    labels: LoopLabels,
+) -> Result<OpenCode<'static>> {
     let table_cursor_id = program.resolve_cursor_id(&CursorKey::table(table.internal_id));
     let is_intersection = matches!(multi_idx_op.set_op, SetOperation::Intersection { .. });
     let mut rowsets = MultiIndexRowSets::new(program, is_intersection);
@@ -314,19 +317,21 @@ pub(super) fn emit_multi_index_scan_loop(
         }
     }
 
-    // The loop over the rowids of the scan. The code of the main loop
-    // emits its body after this code, and the jump back to `loop_start`.
     let (rowset_reg, rowid_reg) = (rowsets.write, rowsets.rowid_reg);
+    let LoopLabels {
+        loop_start,
+        loop_end,
+        next,
+    } = labels;
     let code = vdbe! {
-        label(loop_start):
-        if !rowset_next(rowset_reg, rowid_reg) {
-            goto label(loop_end);
+        for rowid in rowset(rowset_reg).read_into(rowid_reg).labeled(loop_start, next, loop_end) {
+            // Each rowid of the RowSet came from a row of the table, so
+            // the seek finds a row.
+            if seek_rowid(table_cursor_id, rowid) {}
+            yield;
         }
-        // Each rowid of the RowSet came from a row of the table, so the
-        // seek finds a row.
-        if seek_rowid(table_cursor_id, reg(rowid_reg)) {}
     };
-    code.emit(program)?;
+    let open = code.open(program)?;
 
     let rowid_expr = Expr::RowId {
         database: None,
@@ -336,7 +341,7 @@ pub(super) fn emit_multi_index_scan_loop(
         .resolver
         .cache_expr_reg(Cow::Owned(rowid_expr), rowsets.rowid_reg);
 
-    Ok(())
+    Ok(open)
 }
 
 /// The RowSets that collect the rowids of a multi-index scan.

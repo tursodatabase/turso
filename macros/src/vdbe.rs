@@ -19,6 +19,7 @@
 //!         | "if" "let" rust_pattern "=" rust_expr "{" code "}"
 //!               [ "else" "{" code "}" ]
 //!         | "continue" ";"
+//!         | "yield" ";"
 //!         | "break" ";"
 //!         | "labels" target ( "," target )* ";"
 //!         | target ":"
@@ -78,8 +79,18 @@
 //! loops and `if` cannot give, such as a jump into the middle of a loop.
 //! `label(l)` is the label `l` that Rust code allocated, as `reg(r)` is a
 //! register of Rust code: `label(l):` puts it before the next statement,
-//! and `goto label(l);` jumps to it. Use it for a loop whose body is
-//! emitted by code that is not in the language yet.
+//! and `goto label(l);` jumps to it. Use it for a jump from or to code
+//! that is not in the language yet.
+//!
+//! Code around other code. `yield;` is the place of code that the piece
+//! does not know, such as the body of a loop that a caller gives.
+//! `Code::open` emits the piece up to `yield`. Then the caller emits its
+//! own code, and `OpenCode::close` emits the rest of the piece. So one
+//! piece says what is before and what is after the code of the caller,
+//! and the names and the loops of the piece are the same on both sides. A
+//! piece has `yield` at one place. When the code of the caller jumps to
+//! the start, the step or the end of a loop over a RowSet, give its labels
+//! to the loop: `rowset(r).labeled(start, next, end)`.
 //!
 //! Values. `is` and `is not` compare with NULL equal to NULL. `collate`
 //! gives a comparison its collation. `call f(..)` calls the SQL function
@@ -320,6 +331,7 @@ enum Stmt {
         otherwise: Option<Block>,
     },
     Continue,
+    Yield,
     Break,
     Delete {
         row: Ident,
@@ -417,6 +429,10 @@ impl Parse for Stmt {
             input.parse::<Token![continue]>()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Continue)
+        } else if input.peek(Token![yield]) {
+            input.parse::<Token![yield]>()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Yield)
         } else if input.peek(Token![break]) {
             input.parse::<Token![break]>()?;
             input.parse::<Token![;]>()?;
@@ -514,7 +530,7 @@ impl Parse for Stmt {
             Ok(Self::Rust(value))
         } else {
             Err(input.error(
-                "expected a statement: `let`, an assignment, `for`, `if`, `continue`, `break`, `labels`, a label, `goto`, `delete`, `insert`, `update` or a Rust expression that gives a `Code`",
+                "expected a statement: `let`, an assignment, `for`, `if`, `continue`, `break`, `yield`, `labels`, a label, `goto`, `delete`, `insert`, `update` or a Rust expression that gives a `Code`",
             ))
         }
     }
@@ -632,6 +648,7 @@ impl Stmt {
                 }
             }
             Self::Continue => quote!(__code.push(#tree::Stmt::Continue);),
+            Self::Yield => quote!(__code.push(#tree::Stmt::Yield);),
             Self::Break => quote!(__code.push(#tree::Stmt::Break);),
             Self::Delete { row, uncounted } => quote! {
                 __code.push(#tree::Stmt::Delete {

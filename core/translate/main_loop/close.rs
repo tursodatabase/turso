@@ -77,11 +77,6 @@ impl CloseLoop {
             // For most operations this is loop_labels.next itself;
             // HashJoin overrides it to anchor at the Gosub Return or HashNext instead.
             let mut semi_anti_next_anchor: Option<BranchOffset> = None;
-            // Helper: preassign loop_labels.next and record it as the semi/anti anchor.
-            let mut resolve_next = |program: &mut ProgramBuilder| {
-                program.preassign_label_to_next_insn(loop_labels.next);
-                semi_anti_next_anchor = Some(loop_labels.next);
-            };
             match &table.op {
                 Operation::HashJoin(ref hash_join_op) => {
                     if let Some(hash_ctx) = t_ctx
@@ -151,7 +146,7 @@ impl CloseLoop {
                     }
                 }
                 operation => {
-                    resolve_next(program);
+                    semi_anti_next_anchor = Some(loop_labels.next);
                     let temp_cursor_id = match &mode {
                         OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
                             ephemeral_table_cursor_id,
@@ -170,9 +165,8 @@ impl CloseLoop {
                             index_cursor_id,
                             temp_cursor_id,
                         },
-                        loop_labels.loop_start,
-                    );
-                    program.preassign_label_to_next_insn(loop_labels.loop_end);
+                        loop_labels,
+                    )?;
                 }
             }
 
@@ -546,7 +540,6 @@ fn emit_unmatched_right_rows(
         target_pc: right_join.body_label,
         return_reg: right_join.return_reg,
     });
-    program.preassign_label_to_next_insn(next_row);
     emit_table_read_advance(
         program,
         t_ctx,
@@ -554,32 +547,51 @@ fn emit_unmatched_right_rows(
         &unmatched_rows_operation,
         table_index,
         cursors,
-        scan_start,
-    );
-    program.preassign_label_to_next_insn(scan_end);
-    Ok(())
+        LoopLabels {
+            loop_start: scan_start,
+            loop_end: scan_end,
+            next: next_row,
+        },
+    )
 }
 
-/// Advance one table read that [emit_table_read_start] started: move to the
-/// next row and jump back to `loop_start`, or fall through when there are no
-/// more rows.
+/// Advance one table read that [emit_table_read_start] started: at the
+/// label `next`, move to the next row and jump back to `loop_start`, or fall
+/// through to the label `loop_end` when there are no more rows.
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this. A hash join advances its reads in [HashProbeCloseEmitter] instead.
 fn emit_table_read_advance(
     program: &mut ProgramBuilder,
-    t_ctx: &TranslateCtx,
+    t_ctx: &mut TranslateCtx,
     table: &JoinedTable,
     operation: &Operation,
     table_index: usize,
     cursors: TableReadCursors,
-    loop_start: BranchOffset,
-) {
+    labels: LoopLabels,
+) -> Result<()> {
     let TableReadCursors {
         table_cursor_id,
         index_cursor_id,
         temp_cursor_id,
     } = cursors;
+    let LoopLabels {
+        loop_start,
+        loop_end,
+        next,
+    } = labels;
+    if matches!(operation, Operation::MultiIndexScan(_)) {
+        // The loop over the rowids is one piece of code. Its start is
+        // emitted, and its end has the labels `next` and `loop_end`.
+        let position = t_ctx
+            .open_table_reads
+            .iter()
+            .position(|(open_table_index, _)| *open_table_index == table_index)
+            .expect("the start of a multi-index scan opens its loop");
+        let (_, open) = t_ctx.open_table_reads.swap_remove(position);
+        return open.close(program);
+    }
+    program.preassign_label_to_next_insn(next);
     match operation {
         Operation::Scan(scan) => {
             match scan {
@@ -731,16 +743,14 @@ fn emit_table_read_advance(
             });
         }
         Operation::MultiIndexScan(_) => {
-            // MultiIndexScan uses RowSetRead for iteration - the next is handled
-            // at the end of the RowSet read loop in emit_multi_index_scan_loop
-            program.emit_insn(Insn::Goto {
-                target_pc: loop_start,
-            });
+            unreachable!("the loop of a multi-index scan is closed above")
         }
         Operation::HashJoin(_) => {
             unreachable!("a hash join advances its reads in HashProbeCloseEmitter")
         }
     }
+    program.preassign_label_to_next_insn(loop_end);
+    Ok(())
 }
 
 /// Set each of `tables` to its NULL-row state, so that a read of a column gives NULL.
