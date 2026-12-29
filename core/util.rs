@@ -587,8 +587,14 @@ pub(crate) fn try_capture_parameters_column_agnostic(
 /// This function is used to determine whether two expressions are logically
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
+#[inline]
 pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, true, None)
+    // Expressions of different kinds match only through parentheses. This check answers most
+    // lookups in the cache of expressions without a call.
+    let can_match = std::mem::discriminant(expr1) == std::mem::discriminant(expr2)
+        || matches!(expr1, Expr::Parenthesized(_))
+        || matches!(expr2, Expr::Parenthesized(_));
+    can_match && exprs_match(expr1, expr2, true, None)
 }
 
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
