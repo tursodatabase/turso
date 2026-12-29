@@ -91,6 +91,7 @@ DROP SEQUENCE order_ids;
 | Error | Cause |
 |-------|-------|
 | `sequence "name" does not exist` | No sequence with that name exists and `IF EXISTS` was not specified. |
+| `"name" is not a sequence` | The first relation with that name on the search path is a table or an index. `IF EXISTS` does not suppress this error. |
 | `cannot drop sequence name because other objects depend on it` | A column default, CHECK constraint, view or trigger still calls the sequence. |
 
 ## See Also

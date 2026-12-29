@@ -9,10 +9,10 @@ use crate::catalog::{self, PostgresDialect, BUILTIN_SCHEMA_NAMES};
 use crate::catalog_functions::{
     parse_regclass, regclass_oid_of_text, regtype_oid_of_text, RegClassInput,
 };
-use crate::descriptions::check_table_owner;
+use crate::descriptions::{check_owner, check_table_owner, lookup_relation_by_relname};
 use crate::error::{
-    in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
-    sqlstate_error_with_hint,
+    cannot_open_relation, in_failed_sql_transaction_error, not_supported, sql_parse_error,
+    sqlstate_error, sqlstate_error_with_hint,
 };
 use crate::functions::lsyscache::{REGCLASSOID, UNKNOWNOID};
 use crate::identifiers::PostgresIdentRules;
@@ -752,14 +752,32 @@ fn translate_parsed<'a>(
     match translated.cmd.stmt() {
         ast::Stmt::DropView { view_name, .. } => {
             let expected_kind = if is_drop_matview(&parse_result) {
-                "materialized view"
+                ast::RelationKind::MaterializedView
             } else {
-                "view"
+                ast::RelationKind::View
             };
             reject_drop_of_other_relation_kind(&pg_conn.conn, view_name, expected_kind)?;
         }
         ast::Stmt::DropTable { tbl_name, .. } => {
-            reject_drop_of_other_relation_kind(&pg_conn.conn, tbl_name, "table")?;
+            reject_drop_of_other_relation_kind(&pg_conn.conn, tbl_name, ast::RelationKind::Table)?;
+        }
+        ast::Stmt::DropIndex { idx_name, .. } => {
+            reject_drop_of_other_relation_kind(&pg_conn.conn, idx_name, ast::RelationKind::Index)?;
+        }
+        ast::Stmt::DropSequence { seq_name, .. } => {
+            reject_drop_of_other_relation_kind(
+                &pg_conn.conn,
+                seq_name,
+                ast::RelationKind::Sequence,
+            )?;
+        }
+        ast::Stmt::AlterTable(ast::AlterTable {
+            name,
+            body: ast::AlterTableBody::OwnerTo { kind, .. },
+        }) => reject_alter_owner_of_other_relation_kind(&pg_conn.conn, name, *kind)?,
+        ast::Stmt::AlterSequenceOwnedBy { seq_name, owner } => {
+            let owner_table = owner.as_ref().map(|(table, _)| table);
+            reject_alter_sequence_of_other_relation_kind(&pg_conn.conn, seq_name, owner_table)?;
         }
         _ => {}
     }
@@ -2595,35 +2613,148 @@ fn stored_sequence_name(conn: &Arc<Connection>, schema: &str, name: &str) -> Res
     Ok(vec![schema.to_string(), name.to_string()])
 }
 
-/// PostgreSQL refuses DROP TABLE, DROP VIEW and DROP MATERIALIZED VIEW on a
-/// relation of another kind, but core's DROP VIEW drops both kinds of view
-/// and its DROP TABLE does not find a view. The relation is the first table
-/// or view named `view_name` in the databases that core looks it up in. A
-/// view is materialized when it has a root page.
+/// PostgreSQL takes the first relation of any kind that has the name of a DROP TABLE, DROP
+/// VIEW, DROP MATERIALIZED VIEW, DROP INDEX or DROP SEQUENCE, and refuses one of another
+/// kind than the statement drops. Core looks for the name among the relations of one kind
+/// only. So without this check it skips a table of that name in an earlier schema of the
+/// search path, and drops for example a sequence in a later schema.
+///
+/// PostgreSQL reports the kind before it checks the owner
+/// (RangeVarCallbackForDropRelation).
 fn reject_drop_of_other_relation_kind(
     conn: &Arc<Connection>,
-    view_name: &ast::QualifiedName,
-    expected_kind: &str,
+    name: &ast::QualifiedName,
+    expected_kind: ast::RelationKind,
 ) -> Result<()> {
-    let schema = view_name.namespace.as_ref().map(|name| name.as_str());
-    let name = view_name.name.as_str();
-    let Some(namespace) = namespace_with_relation(conn, schema, name) else {
+    let schema = committed_schema(conn);
+    let Some(class) = first_relation_named(conn, &schema, name)? else {
         return Ok(());
     };
-    let kind = conn.with_schema(namespace.database_id(), |schema| {
-        let ns = namespace.target.id;
-        if schema.is_materialized_view(ns, name) {
-            "materialized view"
-        } else if schema.get_view(ns, name).is_some() {
-            "view"
-        } else {
-            "table"
-        }
-    });
-    if kind != expected_kind {
-        return Err(crate::error::wrong_relation_kind(name, expected_kind, kind));
+    let relname = name.name.as_str();
+    if class.relkind != expected_kind {
+        return Err(crate::error::wrong_relation_kind(
+            relname,
+            expected_kind,
+            class.relkind,
+        ));
+    }
+    // PostgreSQL refuses the DROP of the index of a PRIMARY KEY or UNIQUE constraint. The
+    // engine's schema has that index under another name, so core does not find it.
+    if class.is_constraint_index() {
+        check_owner(conn, &schema, class, class.relkind.name())?;
+        let state = crate::schema_state::schema_state(&schema)
+            .expect("a schema with a class catalog has the frontend's schema state");
+        let index = crate::depends::relation_description(conn, state, class.oid)?;
+        let table = crate::depends::relation_description(conn, state, class.relindrelid)?;
+        // The constraint has the name of its index.
+        let constraint = &class.relname;
+        return Err(sqlstate_error_with_hint(
+            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot drop {index} because constraint {constraint} on {table} requires it"),
+            format!("You can drop constraint {constraint} on {table} instead."),
+        ));
     }
     Ok(())
+}
+
+/// [`reject_drop_of_other_relation_kind`] for ALTER ... OWNER TO of a relation of
+/// `expected_kind`. PostgreSQL checks the owner before the kind
+/// (RangeVarCallbackForAlterRelation).
+fn reject_alter_owner_of_other_relation_kind(
+    conn: &Arc<Connection>,
+    name: &ast::QualifiedName,
+    expected_kind: ast::RelationKind,
+) -> Result<()> {
+    // ALTER TABLE ... OWNER TO accepts every kind of relation, as in PostgreSQL.
+    if expected_kind == ast::RelationKind::Table {
+        return Ok(());
+    }
+    let schema = committed_schema(conn);
+    let Some(class) = first_relation_named(conn, &schema, name)? else {
+        return Ok(());
+    };
+    if class.relkind == expected_kind {
+        return Ok(());
+    }
+    check_owner(conn, &schema, class, class.relkind.name())?;
+    Err(sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!(
+            "\"{}\" is not {}",
+            name.name.as_str(),
+            expected_kind.with_article()
+        ),
+        None,
+    ))
+}
+
+/// [`reject_drop_of_other_relation_kind`] for ALTER SEQUENCE ... OWNED BY, which names a
+/// sequence and, in `owner_table`, a table. PostgreSQL checks the owner when it finds the
+/// first relation (RangeVarCallbackOwnsRelation), then fails to open the relation as a
+/// sequence, and then refuses a relation that cannot own a sequence (process_owned_by).
+fn reject_alter_sequence_of_other_relation_kind(
+    conn: &Arc<Connection>,
+    seq_name: &ast::QualifiedName,
+    owner_table: Option<&ast::QualifiedName>,
+) -> Result<()> {
+    let schema = committed_schema(conn);
+    let Some(sequence) = first_relation_named(conn, &schema, seq_name)? else {
+        return Ok(());
+    };
+    if sequence.relkind != ast::RelationKind::Sequence {
+        check_owner(conn, &schema, sequence, sequence.relkind.name())?;
+        return Err(cannot_open_relation(
+            seq_name.name.as_str(),
+            sequence.relkind,
+        ));
+    }
+    let Some(table_name) = owner_table else {
+        return Ok(());
+    };
+    let Some(table) = first_relation_named(conn, &schema, table_name)? else {
+        return Ok(());
+    };
+    // PostgreSQL lets a table or a view own a sequence.
+    if matches!(
+        table.relkind,
+        ast::RelationKind::Table | ast::RelationKind::View
+    ) {
+        return Ok(());
+    }
+    check_owner(conn, &schema, sequence, sequence.relkind.name())?;
+    Err(crate::error::sequence_cannot_be_owned_by(
+        table_name.name.as_str(),
+        table.relkind,
+    ))
+}
+
+/// The schema with what other connections committed, as core sees it when it prepares the
+/// statement: an index that one of them created can now be the first relation with a name.
+fn committed_schema(conn: &Arc<Connection>) -> Arc<Schema> {
+    conn.maybe_update_schema();
+    conn.current_schema()
+}
+
+/// The first relation of any kind that `name` names in `schema`, which is from
+/// [`committed_schema`]: in its schema, or else on the search path. None when no relation
+/// has the name: core then reports the name.
+fn first_relation_named<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    name: &ast::QualifiedName,
+) -> Result<Option<&'a crate::classes::RelationClass>> {
+    // PostgreSQL refuses the statement in a read-only transaction before it looks for the
+    // relation.
+    if conn.is_tx_read_only() {
+        return Err(LimboError::ReadOnly);
+    }
+    let schema_name = name.namespace.as_ref().map(|name| name.as_str());
+    // Core reports a schema that does not exist.
+    if schema_name.is_some_and(|schema_name| !catalog::namespace_exists(conn, schema_name)) {
+        return Ok(None);
+    }
+    let class = lookup_relation_by_relname(conn, schema, schema_name, name.name.as_str())?;
+    Ok(class.map(|(_, class)| class))
 }
 
 /// The namespaces that a relation is looked up in, in order. A relation
@@ -3550,12 +3681,11 @@ fn drop_relations_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let schema = conn.current_schema();
     let if_exists = if stmt.if_exists { "IF EXISTS " } else { "" };
-    // Core drops tables with DropTable and views and materialized views with
-    // DropView, and names the relation the same way in its refusal.
-    let object = if stmt.kind == "TABLE" {
-        Object::Table
-    } else {
-        Object::View
+    let kind = match stmt.kind {
+        "TABLE" => ast::RelationKind::Table,
+        "VIEW" => ast::RelationKind::View,
+        "MATERIALIZED VIEW" => ast::RelationKind::MaterializedView,
+        kind => unreachable!("DROP {kind} is not a DROP of several relations"),
     };
     let RelationTargets {
         missing: mut statements,
@@ -3565,7 +3695,7 @@ fn drop_relations_commands(
         conn,
         &stmt.names,
         |quoted| format!("DROP {} {if_exists}{quoted}", stmt.kind),
-        RemovalPrivilege::Owner(object),
+        RemovalPrivilege::Owner(kind),
         if stmt.if_exists {
             MissingName::Skipped
         } else {
@@ -3642,9 +3772,8 @@ fn truncate_commands(
 /// What a DROP or TRUNCATE needs on each relation that it names.
 #[derive(Clone, Copy)]
 enum RemovalPrivilege {
-    /// The privileges of the owner, for DROP. The constructor names the
-    /// relation in the refusal.
-    Owner(fn(String) -> Object),
+    /// The privileges of the owner, for the DROP of relations of this kind.
+    Owner(ast::RelationKind),
     /// The TRUNCATE privilege.
     Truncate,
 }
@@ -3687,12 +3816,16 @@ struct RelationTargets {
 
 /// Resolves the names of a DROP or TRUNCATE, and checks the privileges as
 /// PostgreSQL checks them while it resolves the names, in the order
-/// written: USAGE on a schema that a name writes, then `needed` on the
-/// relation that the name finds, with core's own check of it. So a missing
-/// privilege on a later relation wins over a dependent of an earlier one,
-/// which the statements of the relations report. A name that finds nothing
-/// ends the checks, because its statement runs first and fails, unless the
-/// statement skips such names.
+/// written: USAGE on a schema that a name writes, then for a DROP the kind
+/// of the first relation with the name, then `needed` on the relation that
+/// the name finds, with core's own check of it. So a missing privilege on a
+/// later relation wins over a dependent of an earlier one, which the
+/// statements of the relations report. A name that finds nothing ends the
+/// checks, because its statement runs first and fails, unless the statement
+/// skips such names.
+///
+/// The kind is checked here, before the first DROP runs: the DROP of a table
+/// removes its indexes, so a later name would then find another relation.
 fn resolve_removal_targets(
     conn: &Arc<Connection>,
     names: &[Vec<String>],
@@ -3701,6 +3834,7 @@ fn resolve_removal_targets(
     missing_name: MissingName,
 ) -> Result<RelationTargets> {
     let mut checks = !conn.current_role_is_superuser();
+    let mut fails_at_missing_name = false;
     let mut missing = Vec::new();
     let mut found: Vec<(Relation, String)> = Vec::new();
     let mut names_found = 0;
@@ -3716,6 +3850,20 @@ fn resolve_removal_targets(
             check_schema_usage(conn, schema_name)?;
         }
 
+        // The statement of a name of more parts runs first and reports the name.
+        let qualified_name = match name.as_slice() {
+            [relation] => Some(ast::QualifiedName::single(ast::Name::exact(
+                relation.clone(),
+            ))),
+            [schema_name, relation] => Some(relation_name(schema_name, relation)),
+            _ => None,
+        };
+        if let (false, RemovalPrivilege::Owner(kind), Some(qualified_name)) =
+            (fails_at_missing_name, needed, &qualified_name)
+        {
+            reject_drop_of_other_relation_kind(conn, qualified_name, kind)?;
+        }
+
         match find_relation(conn, name) {
             Some(relation) => {
                 names_found += 1;
@@ -3727,11 +3875,20 @@ fn resolve_removal_targets(
                     };
 
                     match needed {
-                        RemovalPrivilege::Owner(object) => conn.check_drop_privilege(
-                            namespace,
-                            &relation.1,
-                            object(relation.1.clone()),
-                        )?,
+                        RemovalPrivilege::Owner(kind) => {
+                            // Core drops tables with DropTable and views and
+                            // materialized views with DropView, and names the
+                            // relation the same way in its refusal.
+                            let object = match kind {
+                                ast::RelationKind::Table => Object::Table,
+                                _ => Object::View,
+                            };
+                            conn.check_drop_privilege(
+                                namespace,
+                                &relation.1,
+                                object(relation.1.clone()),
+                            )?
+                        }
                         RemovalPrivilege::Truncate => {
                             conn.check_truncate_privilege(namespace, &relation.1)?
                         }
@@ -3744,7 +3901,10 @@ fn resolve_removal_targets(
             }
             None => {
                 match missing_name {
-                    MissingName::Fails => checks = false,
+                    MissingName::Fails => {
+                        checks = false;
+                        fails_at_missing_name = true;
+                    }
                     MissingName::Skipped => {}
                 }
 

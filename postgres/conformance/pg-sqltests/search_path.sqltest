@@ -1130,3 +1130,228 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+test drop-table-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_drop_table_a;
+    CREATE SCHEMA sp_drop_table_b;
+    CREATE TABLE sp_drop_table_a.sp_drop_table_t (id int);
+    CREATE INDEX sp_drop_table_x ON sp_drop_table_a.sp_drop_table_t (id);
+    CREATE TABLE sp_drop_table_b.sp_drop_table_x (id int);
+    SET search_path TO sp_drop_table_a, sp_drop_table_b;
+    DROP TABLE sp_drop_table_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_x" is not a table
+}
+
+test drop-index-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_drop_index_a;
+    CREATE SCHEMA sp_drop_index_b;
+    CREATE TABLE sp_drop_index_a.sp_drop_index_x (id int);
+    CREATE TABLE sp_drop_index_b.sp_drop_index_t (id int);
+    CREATE INDEX sp_drop_index_x ON sp_drop_index_b.sp_drop_index_t (id);
+    SET search_path TO sp_drop_index_a, sp_drop_index_b;
+    DROP INDEX sp_drop_index_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_index_x" is not an index
+}
+
+test drop-table-takes-a-sequence-first-on-the-search-path {
+    CREATE SCHEMA sp_drop_table_seq_a;
+    CREATE SCHEMA sp_drop_table_seq_b;
+    CREATE SEQUENCE sp_drop_table_seq_a.sp_drop_table_seq_x;
+    CREATE TABLE sp_drop_table_seq_b.sp_drop_table_seq_x (id int);
+    SET search_path TO sp_drop_table_seq_a, sp_drop_table_seq_b;
+    DROP TABLE sp_drop_table_seq_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_seq_x" is not a table
+}
+
+test drop-table-of-an-index-is-rejected {
+    CREATE TABLE sp_drop_table_of_ix_t (id int);
+    CREATE INDEX sp_drop_table_of_ix ON sp_drop_table_of_ix_t (id);
+    DROP TABLE sp_drop_table_of_ix;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_of_ix" is not a table
+}
+
+test drop-table-if-exists-of-a-sequence-is-rejected {
+    CREATE SEQUENCE sp_drop_table_of_seq;
+    DROP TABLE IF EXISTS sp_drop_table_of_seq;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_of_seq" is not a table
+}
+
+test drop-index-of-a-table-is-rejected {
+    CREATE TABLE sp_drop_index_of_table (id int);
+    DROP INDEX sp_drop_index_of_table;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_index_of_table" is not an index
+}
+
+test drop-table-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_drop_behind_a;
+    CREATE SCHEMA sp_drop_behind_b;
+    CREATE TABLE sp_drop_behind_a.sp_drop_behind_other (id int);
+    CREATE TABLE sp_drop_behind_b.sp_drop_behind_x (id int);
+    SET search_path TO sp_drop_behind_a, sp_drop_behind_b;
+    DROP TABLE sp_drop_behind_x;
+    SELECT count(*) FROM pg_class WHERE relname = 'sp_drop_behind_x';
+}
+expect {
+    0
+}
+
+test drop-index-finds-an-index-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_drop_ix_behind_a;
+    CREATE SCHEMA sp_drop_ix_behind_b;
+    CREATE TABLE sp_drop_ix_behind_a.sp_drop_ix_behind_other (id int);
+    CREATE TABLE sp_drop_ix_behind_b.sp_drop_ix_behind_t (id int);
+    CREATE INDEX sp_drop_ix_behind_x ON sp_drop_ix_behind_b.sp_drop_ix_behind_t (id);
+    SET search_path TO sp_drop_ix_behind_a, sp_drop_ix_behind_b;
+    DROP INDEX sp_drop_ix_behind_x;
+    SELECT count(*) FROM pg_class WHERE relname = 'sp_drop_ix_behind_x';
+}
+expect {
+    0
+}
+
+test drop-index-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_drop_pkey_a;
+    CREATE SCHEMA sp_drop_pkey_b;
+    CREATE TABLE sp_drop_pkey_a.sp_drop_pkey_t (id int PRIMARY KEY);
+    CREATE TABLE sp_drop_pkey_b.sp_drop_pkey_other (id int);
+    CREATE INDEX sp_drop_pkey_t_pkey ON sp_drop_pkey_b.sp_drop_pkey_other (id);
+    SET search_path TO sp_drop_pkey_a, sp_drop_pkey_b;
+    DROP INDEX sp_drop_pkey_t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_pkey_t_pkey because constraint sp_drop_pkey_t_pkey on table sp_drop_pkey_t requires it
+}
+
+test drop-index-of-a-primary-key-is-rejected {
+    CREATE TABLE sp_drop_own_pkey_t (id int PRIMARY KEY);
+    DROP INDEX sp_drop_own_pkey_t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_own_pkey_t_pkey because constraint sp_drop_own_pkey_t_pkey on table sp_drop_own_pkey_t requires it
+}
+
+test drop-index-if-exists-of-a-unique-constraint-is-rejected {
+    CREATE TABLE sp_drop_own_ukey_t (v int UNIQUE);
+    DROP INDEX IF EXISTS sp_drop_own_ukey_t_v_key;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_own_ukey_t_v_key because constraint sp_drop_own_ukey_t_v_key on table sp_drop_own_ukey_t requires it
+}
+
+test drop-table-reports-a-read-only-transaction-before-the-schema {
+    CREATE SCHEMA sp_ro_nouse;
+    CREATE TABLE sp_ro_nouse.x (id int);
+    CREATE INDEX sp_ro_nouse_ix ON sp_ro_nouse.x (id);
+    CREATE ROLE sp_ro_nouse_role;
+    SET ROLE sp_ro_nouse_role;
+    BEGIN READ ONLY;
+    DROP TABLE sp_ro_nouse.x;
+}
+@sqlstate 25006
+expect error {
+    cannot execute DROP TABLE in a read-only transaction
+}
+
+test drop-index-reports-a-read-only-transaction-before-the-schema {
+    CREATE SCHEMA sp_ro_ix_nouse;
+    CREATE TABLE sp_ro_ix_nouse.x (id int);
+    CREATE INDEX sp_ro_ix_nouse_ix ON sp_ro_ix_nouse.x (id);
+    CREATE ROLE sp_ro_ix_nouse_role;
+    SET ROLE sp_ro_ix_nouse_role;
+    BEGIN READ ONLY;
+    DROP INDEX sp_ro_ix_nouse.sp_ro_ix_nouse_ix;
+}
+@sqlstate 25006
+expect error {
+    cannot execute DROP INDEX in a read-only transaction
+}
+
+test drop-of-several-tables-takes-the-first-relation-for-each-name {
+    CREATE SCHEMA sp_drop_two_a;
+    CREATE SCHEMA sp_drop_two_b;
+    CREATE TABLE sp_drop_two_a.sp_drop_two_t (id int);
+    CREATE INDEX sp_drop_two_x ON sp_drop_two_a.sp_drop_two_t (id);
+    CREATE TABLE sp_drop_two_b.sp_drop_two_x (id int);
+    SET search_path TO sp_drop_two_a, sp_drop_two_b;
+    DROP TABLE sp_drop_two_t, sp_drop_two_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_two_x" is not a table
+}
+
+test drop-of-several-tables-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_drop_two_pk_a;
+    CREATE SCHEMA sp_drop_two_pk_b;
+    CREATE TABLE sp_drop_two_pk_a.sp_drop_two_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_drop_two_pk_b.sp_drop_two_pk_t_pkey (id int);
+    SET search_path TO sp_drop_two_pk_a, sp_drop_two_pk_b;
+    DROP TABLE sp_drop_two_pk_t, sp_drop_two_pk_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_two_pk_t_pkey" is not a table
+}
+
+test drop-of-several-tables-reports-a-missing-name-before-a-wrong-kind {
+    CREATE TABLE sp_drop_missing_first_t (id int);
+    CREATE INDEX sp_drop_missing_first_ix ON sp_drop_missing_first_t (id);
+    DROP TABLE sp_drop_missing_first_nope, sp_drop_missing_first_ix;
+}
+@sqlstate 42P01
+expect error {
+    sp_drop_missing_first_nope
+}
+
+test drop-of-several-tables-finds-each-table-on-the-search-path {
+    CREATE SCHEMA sp_drop_both_a;
+    CREATE SCHEMA sp_drop_both_b;
+    CREATE TABLE sp_drop_both_a.sp_drop_both_t (id int);
+    CREATE TABLE sp_drop_both_b.sp_drop_both_x (id int);
+    SET search_path TO sp_drop_both_a, sp_drop_both_b;
+    DROP TABLE sp_drop_both_t, sp_drop_both_x;
+    SELECT count(*) FROM pg_class WHERE relname IN ('sp_drop_both_t', 'sp_drop_both_x');
+}
+expect {
+    0
+}
+
+test drop-index-of-a-primary-key-names-a-schema-that-is-not-on-the-search-path {
+    CREATE SCHEMA sp_drop_pkey_named;
+    CREATE TABLE sp_drop_pkey_named.t (id int PRIMARY KEY);
+    DROP INDEX sp_drop_pkey_named.t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_pkey_named.t_pkey because constraint t_pkey on table sp_drop_pkey_named.t requires it
+}
+
+test drop-index-of-a-primary-key-quotes-the-names {
+    CREATE TABLE "Sp Quoted" (id int PRIMARY KEY);
+    DROP INDEX "Sp Quoted_pkey";
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index "Sp Quoted_pkey" because constraint Sp Quoted_pkey on table "Sp Quoted" requires it
+}
