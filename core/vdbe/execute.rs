@@ -4143,7 +4143,7 @@ fn op_transaction_inner(
                 // second writer would make reset/drop cleanup hard to get right.
                 if statement_writes_db
                     && !conn.is_nested_stmt()
-                    && !state.is_active_write
+                    && !state.is_writing()
                     && connection_is_writing
                 {
                     return Err(
@@ -4670,17 +4670,12 @@ fn op_transaction_inner(
 
                 let is_top_level_statement = !connection.is_nested_stmt();
                 if statement_writes_db && is_top_level_statement {
-                    if !state.is_active_write {
-                        let previous = connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
-                        turso_assert!(
-                            previous == 0,
-                            "starting a writer while {previous} writer(s) are already active"
-                        );
+                    if !state.is_writing() {
+                        state.writing = Some(connection.begin_write());
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
                         );
-                        state.is_active_write = true;
                         state.tx_read_only_at_start = connection.is_tx_read_only();
                         if is_main_db {
                             state.write_baseline =

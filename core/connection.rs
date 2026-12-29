@@ -323,6 +323,37 @@ impl Drop for ExplicitCheckpointGuard {
     }
 }
 
+/// A top-level statement holds this value while it writes a database. The
+/// connection has one writer at most, and it counts the statement as that
+/// writer until the value is dropped.
+pub(crate) struct Writing {
+    connection: Arc<Connection>,
+}
+
+impl Writing {
+    /// Ends the write. `connection` is the connection that the statement runs
+    /// on.
+    pub(crate) fn end(self, connection: &Connection) {
+        turso_assert!(
+            std::ptr::eq(Arc::as_ptr(&self.connection), connection),
+            "ending a write on a connection that does not count it"
+        );
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let previous = self
+            .connection
+            .n_active_writes
+            .fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(
+            previous == 1,
+            "ending a writer with {previous} active writer(s)"
+        );
+    }
+}
+
 /// How much storage the main database uses, read by
 /// [`Connection::storage_stats`].
 ///
@@ -757,8 +788,8 @@ pub struct Connection {
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
-    /// second same-connection writer to start.
-    pub(crate) n_active_writes: AtomicI32,
+    /// second same-connection writer to start. Each [`Writing`] counts as one.
+    n_active_writes: AtomicI32,
     /// Number of active root statements currently executing on this connection.
     /// This is Turso's equivalent of SQLite's top-level active-VDBE count
     /// (`db->nVdbeActive`) for user statements, excluding internal helpers and
@@ -5153,6 +5184,20 @@ impl Connection {
     pub(crate) fn clear_interrupt_if_idle(&self) {
         if self.n_active_root_statements.load(Ordering::SeqCst) == 0 {
             self.interrupt_requested.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// A top-level statement starts to write a database. The caller makes sure
+    /// first that no other statement of this connection writes, with
+    /// [`Self::is_writing`].
+    pub(crate) fn begin_write(self: &Arc<Self>) -> Writing {
+        let previous = self.n_active_writes.fetch_add(1, Ordering::SeqCst);
+        turso_assert!(
+            previous == 0,
+            "starting a writer while {previous} writer(s) are already active"
+        );
+        Writing {
+            connection: self.clone(),
         }
     }
 
