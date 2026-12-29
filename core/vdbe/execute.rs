@@ -303,12 +303,13 @@ pub(super) fn op_add(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Add { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_add(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_add)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        i64::checked_add,
+        |l, r| Some(l + r),
+        Value::exec_add,
+    )
 }
 
 pub(super) fn op_subtract(
@@ -319,12 +320,13 @@ pub(super) fn op_subtract(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Subtract { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_sub(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_subtract)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        i64::checked_sub,
+        |l, r| Some(l - r),
+        Value::exec_subtract,
+    )
 }
 
 pub(super) fn op_multiply(
@@ -335,12 +337,55 @@ pub(super) fn op_multiply(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Multiply { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_mul(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        i64::checked_mul,
+        |l, r| Some(l * r),
+        Value::exec_multiply,
+    )
+}
+
+pub(super) fn op_divide(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(Divide { lhs, rhs, dest }, insn);
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        i64::checked_div,
+        // The slow path gives NULL for a zero divisor.
+        |l, r| (r != 0.0).then(|| l / r),
+        Value::exec_divide,
+    )
+}
+
+/// The body of Add, Subtract, Multiply and Divide. Two integers have an
+/// integer result if it fits in an i64. All other results of two numbers are
+/// REAL.
+#[inline(always)]
+fn op_arithmetic(
+    state: &mut ProgramState,
+    [lhs, rhs, dest]: [usize; 3],
+    integers: fn(i64, i64) -> Option<i64>,
+    reals: fn(f64, f64) -> Option<f64>,
+    exec: fn(&Value, &Value) -> Value,
+) -> InsnResult {
+    if let Some(result) = integer_operands(state, lhs, rhs).and_then(|(l, r)| integers(l, r)) {
+        state.registers.set_int(dest, result);
+    } else if let Some(result) =
+        numeric_operands(state, lhs, rhs).and_then(|(l, r)| reals(l.to_f64(), r.to_f64()))
+    {
+        state.registers.set_float(dest, Double::new(result));
+    } else {
+        return op_arithmetic_slow(state, lhs, rhs, dest, exec);
     }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_multiply)
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Arithmetic for every operand pair the fast path of the opcode does not
@@ -385,24 +430,6 @@ fn integer_operands(state: &ProgramState, lhs: usize, rhs: usize) -> Option<(i64
         ) => Some((*l, *r)),
         _ => None,
     }
-}
-
-pub(super) fn op_divide(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(Divide { lhs, rhs, dest }, insn);
-    // A zero divisor (NULL) and i64::MIN / -1 (a float quotient) stay on
-    // the slow path, which handles them like every other operand mix.
-    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_div(r)) {
-        state.registers.set_int(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_divide)
 }
 
 pub(super) fn op_drop_index(
