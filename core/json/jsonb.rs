@@ -3563,6 +3563,7 @@ impl Jsonb {
     /// Copies the next element of the array into `element`, and returns its
     /// index and the state after it. The copy uses the buffer of `element`,
     /// so that a loop over the array does not allocate for each element.
+    #[inline]
     pub(super) fn array_iterator_next(
         &self,
         st: &ArrayIteratorState,
@@ -3610,6 +3611,7 @@ impl Jsonb {
     /// returns its key element, which stays in this document, its index and
     /// the state after it. As in [Self::array_iterator_next], the copy uses
     /// the buffer of `value`.
+    #[inline]
     pub(super) fn object_iterator_next(
         &self,
         st: &ObjectIteratorState,
@@ -3660,6 +3662,7 @@ impl Jsonb {
     /// an array or an object. `start..end` is an element or a member value
     /// that [Self::array_iterator_next] or [Self::object_iterator_next]
     /// returned, so its header and its size are already checked.
+    #[inline]
     pub(super) fn container_iterator_at(&self, start: usize, end: usize) -> Option<IteratorState> {
         let (JsonbHeader(element_type, _), header_len) = self.read_header(start).ok()?;
         let payload_start = start + header_len;
