@@ -922,3 +922,52 @@ test rename-table-named-new-keeps-new-of-a-column-that-the-trigger-row-has {
 expect {
     15
 }
+
+# SQLite's parser builds a group of one item after another FROM item as that
+# item with the alias of the group. So `(t AS t)` there is the table `t`
+# without an alias, and `t.b` names the table and gets the new name. When the
+# group starts the list, it is a part of the list, and `t` is the alias.
+test rename-to-renames-a-qualifier-of-a-group-of-one-item {
+    CREATE TABLE z(y);
+    INSERT INTO z VALUES (1);
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE log(m);
+    CREATE TABLE l(k);
+    CREATE VIEW v AS SELECT t.b FROM z, (t AS t);
+    CREATE VIEW w AS SELECT t.b FROM (t AS t), z;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN
+      INSERT INTO log SELECT t.b FROM z, (t AS t);
+    END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    SELECT * FROM w;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    2
+    2
+    2
+}
+
+# The second FROM item keeps the alias `t` after the rename, so `t.a` names
+# that item, and the rename keeps the qualifier, as in SQLite.
+test rename-main-table-keeps-a-qualifier-of-an-alias-in-update-from-of-a-temp-trigger {
+    CREATE TABLE t(a, x);
+    INSERT INTO t VALUES (7, 8);
+    CREATE TEMP TABLE t(b, c);
+    INSERT INTO temp.t VALUES (5, 6);
+    CREATE TABLE log(m);
+    INSERT INTO log VALUES (0);
+    CREATE TABLE l(k);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+      UPDATE log SET m = t.a FROM t JOIN main.t AS t;
+    END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    7
+}

@@ -3780,30 +3780,28 @@ impl<'a> TableRenameScope<'a> {
     }
 
     /// Whether the first FROM item of `from`, the FROM clause of an UPDATE,
-    /// that a column qualifier with the old name names is the table, when
+    /// that a column qualifier with the old name names, as
+    /// [Self::qualifier_target_in_from_clause] finds it, is the table, when
     /// [Self::rename_update_from_items] gives that item the new name by its
     /// name: a table with the old name and without an alias or a database
-    /// name. None when the first such item is another item, or when no item
-    /// has the old name.
+    /// name. None when the first such item is another item, when a later item
+    /// has the old name as its alias, or when no item has the old name.
     fn update_item_renamed_by_name(&self, from: &ast::FromClause) -> Option<bool> {
         let items = from_scope_items(from, from.joins.len());
-        let table = items
+        let position = items
             .iter()
-            .map(|(table, _)| table.as_ref())
-            .find(|table| match table {
-                ast::SelectTable::Table(_, Some(alias), _)
-                | ast::SelectTable::TableCall(_, _, Some(alias), _)
-                | ast::SelectTable::Select {
-                    alias: Some(alias), ..
-                }
-                | ast::SelectTable::Sub(_, Some(alias)) => self.is_old_name(alias.name()),
-                ast::SelectTable::Table(name, None, _)
-                | ast::SelectTable::TableCall(name, _, None, _) => self.is_old_name(&name.name),
-                ast::SelectTable::Select { alias: None, .. } | ast::SelectTable::Sub(_, None) => {
-                    false
-                }
-            })?;
-        match table {
+            .position(|(table, _)| self.qualifier_target(table).is_some())?;
+        // A later item with the old name as its alias keeps that name after
+        // the rename, as `main.t AS t` in `FROM t JOIN main.t AS t`, so a
+        // qualifier with the old name can name that item. As on main, the
+        // qualifier then keeps its name.
+        if items[position + 1..]
+            .iter()
+            .any(|(table, _)| self.qualifier_target(table) == Some(false))
+        {
+            return None;
+        }
+        match items[position].0.as_ref() {
             ast::SelectTable::Table(name, None, _)
                 if self.unqualified_targets_table && name.namespace.is_none() =>
             {
@@ -3887,10 +3885,17 @@ impl<'a> TableRenameScope<'a> {
         }
     }
 
+    /// What a column qualifier with the old name names among the items of
+    /// `from`, as SQLite's lookupName finds it: Some(true) for the table,
+    /// Some(false) for an item with the old name as its alias, and None when
+    /// no item has the old name. The items are those that the planner puts in
+    /// scope ([from_scope_items]). So in `FROM z, (t AS t)`, the group of one
+    /// item is the table `t` without an alias, as SQLite's parser builds it,
+    /// and the qualifier `t` names the table.
     fn qualifier_target_in_from_clause(&self, from: &ast::FromClause) -> Option<bool> {
-        std::iter::once(from.select.as_ref())
-            .chain(from.joins.iter().map(|join| join.table.as_ref()))
-            .find_map(|table| self.qualifier_target(table))
+        from_scope_items(from, from.joins.len())
+            .iter()
+            .find_map(|(table, _)| self.qualifier_target(table))
     }
 
     fn qualifier_target(&self, table: &ast::SelectTable) -> Option<bool> {
