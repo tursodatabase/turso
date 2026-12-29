@@ -5785,7 +5785,7 @@ mod tests {
             prefilter: None,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         };
         let variant = |change: fn(&mut Index)| {

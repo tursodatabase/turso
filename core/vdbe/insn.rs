@@ -583,7 +583,7 @@ impl ConstraintInfo {
         };
         Self {
             kind,
-            constraint_name: index.constraint_name.clone(),
+            constraint_name: index.constraint_name().map(str::to_owned),
             index: Some(index.clone()),
             table_name: Name::exact_str(&crate::namespace::mangle_name(
                 namespace,

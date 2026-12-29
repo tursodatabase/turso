@@ -173,7 +173,7 @@ pub(super) fn open_in_seek_source_cursor(
                 prefilter: None,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             });
             let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));

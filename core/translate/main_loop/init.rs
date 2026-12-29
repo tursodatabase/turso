@@ -617,7 +617,7 @@ fn right_join_metadata(
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     });
     Ok(RightJoinMetadata {

@@ -1277,7 +1277,7 @@ fn distinct_keys_index(collations: &[CollationSeq]) -> Result<Arc<Index>> {
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     }))
 }

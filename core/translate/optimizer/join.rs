@@ -3384,7 +3384,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         available_indexes.insert_for_table_name(
@@ -3484,7 +3484,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "table1", VecDeque::from([index1]));
@@ -3630,7 +3630,7 @@ mod tests {
                     has_rowid: true,
                     index_method: None,
                     on_conflict: None,
-                    constraint_name: None,
+                    constraint: None,
                     bound: None,
                 });
                 available_indexes.insert_for_table_name(
@@ -3655,7 +3655,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let order_id_idx = Arc::new(Index {
@@ -3674,7 +3674,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
 
@@ -4190,7 +4190,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
 
@@ -4299,7 +4299,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let table = Table::BTree(table);
@@ -4422,7 +4422,7 @@ mod tests {
             unique: false,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let table = Table::BTree(table);
@@ -4622,7 +4622,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         })
     }
@@ -4778,7 +4778,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "t2", VecDeque::from([index_t2_a]));

@@ -134,7 +134,7 @@ impl EmitOrderBy {
                 prefilter: None,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             });
             program.alloc_cursor_id(CursorType::BTreeIndex(index))

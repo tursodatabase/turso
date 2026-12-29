@@ -813,7 +813,7 @@ fn finish_in_subquery_plan(
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     });
 

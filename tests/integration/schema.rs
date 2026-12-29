@@ -267,8 +267,8 @@ fn test_named_unique_constraint_propagates_through_schema() {
         .find(|idx| !idx.columns.iter().any(|c| c.name == "id"))
         .unwrap();
     assert_eq!(
-        unique_idx.constraint_name,
-        Some("t_u_code_uq".to_string()),
+        unique_idx.constraint_name(),
+        Some("t_u_code_uq"),
         "named UNIQUE constraint name must propagate through schema loading"
     );
 }
@@ -1323,8 +1323,8 @@ fn test_named_unique_constraint_stores_constraint_name() {
     )
     .unwrap();
     assert_eq!(
-        index.constraint_name,
-        Some("T_U Code UQ".to_string()),
+        index.constraint_name(),
+        Some("T_U Code UQ"),
         "index built from named UNIQUE constraint must carry the constraint name"
     );
 }
