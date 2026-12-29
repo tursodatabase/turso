@@ -327,6 +327,7 @@ impl BindScope<'_> {
         }
         match self.clause {
             SubqueryOrigin::SelectGroupBy => Some("GROUP BY"),
+            SubqueryOrigin::FromFunction => Some("functions in FROM"),
             SubqueryOrigin::DmlSet => Some("UPDATE"),
             SubqueryOrigin::DmlReturning => Some("RETURNING"),
             _ => None,
@@ -3710,14 +3711,6 @@ fn add_aggregate_of_query<'s>(
     // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
     // code that reads another one reports the misuse.
     match owner_clause.clause {
-        SubqueryOrigin::SelectGroupBy => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::AggregateNotAllowed {
-                    function: name,
-                    clause: Some("GROUP BY"),
-                },
-            ))
-        }
         _ if owner_clause.computes_aggregates => {}
         // DISTINCT ON terms are bound with the ORDER BY clause.
         // FIXME(pg-sort-term-aggregate): PostgreSQL makes the query an
@@ -3733,8 +3726,17 @@ fn add_aggregate_of_query<'s>(
         {
             return Ok(owner_clause);
         }
-        _ if resolver.facts().names.binding_stops_at_first_error => {
-            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
+        // SQLite also reports an aggregate in GROUP BY at once.
+        clause
+            if clause == SubqueryOrigin::SelectGroupBy
+                || resolver.facts().names.binding_stops_at_first_error =>
+        {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::AggregateNotAllowed {
+                    function: name,
+                    clause: owner_clause.clause_name(),
+                },
+            ));
         }
         _ => {
             hold_misused_aggregate(scope, name);

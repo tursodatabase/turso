@@ -982,6 +982,9 @@ pub(super) fn table_mask_from_expr(
 ) -> Result<TableMask> {
     let mut mask = TableMask::default();
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
+        if expr.is_aggregate_of_enclosing_query() {
+            return Ok(WalkControl::SkipChildren);
+        }
         match expr {
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 if let Some(table_idx) = table_references
@@ -1066,6 +1069,10 @@ pub(super) fn expr_reads_an_outer_query(
     };
     let mut reads_an_outer_query = false;
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
+        if expr.is_aggregate_of_enclosing_query() {
+            reads_an_outer_query = true;
+            return Ok(WalkControl::SkipChildren);
+        }
         match expr {
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 reads_an_outer_query |= is_outer_query_table(table);
@@ -1112,6 +1119,9 @@ fn determine_where_to_eval_expr(
     // If the expression references no tables, it can be evaluated before any table loops are opened.
     let mut eval_at: EvalAt = EvalAt::BeforeLoop;
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
+        if expr.is_aggregate_of_enclosing_query() {
+            return Ok(WalkControl::SkipChildren);
+        }
         match expr {
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 let Some(join_idx) = loop_index_for_table_row(*table, join_order, table_references)
