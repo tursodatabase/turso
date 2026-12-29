@@ -4893,6 +4893,16 @@ impl Optimizable for ast::Expr {
                         false => Ok(Some(AlwaysTrueOrFalse::AlwaysFalse)),
                     }
                 }
+                // The parser builds `x IN ()` as FALSE and `x NOT IN ()` as
+                // TRUE. These act as the numbers 0 and 1 (see
+                // `ast::BoolSpelling::is_of_empty_in_list`), so they fold as
+                // these numbers do.
+                ast::Literal::True(spelling) if spelling.is_of_empty_in_list() => {
+                    Ok(Some(AlwaysTrueOrFalse::AlwaysTrue))
+                }
+                ast::Literal::False(spelling) if spelling.is_of_empty_in_list() => {
+                    Ok(Some(AlwaysTrueOrFalse::AlwaysFalse))
+                }
                 _ => Ok(None),
             },
             Self::Unary(op, expr) => {
