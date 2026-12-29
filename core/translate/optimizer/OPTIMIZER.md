@@ -44,19 +44,57 @@ The original terms still verify each result during execution.
 
 ## Join search
 
-Queries with at most 12 tables use dynamic programming.
-The memo keeps the best plan for each table set and final table.
+The join search has the design of the Cascades optimizer.
+Section 2.3 of "Extensible Query Optimizers in Practice" (Ding, Narasayya and
+Chaudhuri, 2024) describes this design.
+
+### Memo
+
+The search keeps its data in a memo.
+A group of the memo holds the logical expressions that join one set of tables.
+The inputs of an expression are groups.
+Thus the memo holds the join of a set of tables one time for all the table orders that contain it.
+
+The memo also keeps the best plan for each table set and final table.
+The final table is a physical property of a plan, because the cost of the next join depends on it.
 This retains useful alternatives for later joins and hash joins.
 
-Each prefix finishes an available connected component before it starts a cross join.
-This rule prevents repeated scans of unrelated small tables.
-The rule still permits a cross join after the current component is complete.
+### Rules
 
-Larger queries use a greedy search.
-The greedy search uses the same connected-component rule.
+A transformation rule makes new logical expressions from an expression of the memo.
+A group of two or more tables starts with one expression: the join of its tables in no order.
+One rule makes the table orders from this expression:
 
-Outer joins, semi-joins, anti-joins, and `CROSS JOIN` can restrict table movement.
-The search applies these restrictions before it compares plans.
+- `JoinSet(S) → JoinSet(S - {T}) ⋈ T` makes a join for each table `T` that can be the last table of an order.
+
+The left input is the join of the other tables in no order, so the same rule orders them when a plan needs them.
+Thus the rule makes each left-deep table order, and it makes each expression one time.
+
+Guidance limits the expressions that the rule makes:
+
+- Outer joins, semi-joins, anti-joins, and `CROSS JOIN` can restrict table movement.
+- Each prefix finishes an available connected component before it starts a cross join.
+  This rule prevents repeated scans of unrelated small tables.
+  The rule still permits a cross join after the current component is complete.
+
+An implementation rule makes a plan for a logical expression.
+One rule reads the first table of a plan, and one rule joins a table to the plan of the tables before it.
+The cost functions select the access method of the table: a scan, a seek, a custom index, or a hash join.
+
+### Tasks and stages
+
+The search keeps its work as tasks on a stack.
+A task optimizes a group or an expression, explores a group or an expression, applies a rule, or optimizes the inputs of an expression.
+The search makes the expressions of a group only when a task needs them.
+
+The search has these stages:
+
+1. A query with one table gets its plan without a memo.
+2. A query with more than 12 tables gets its plan from a greedy search.
+   The greedy search uses the same connected-component rule.
+3. The plan in the written order gives the cost limit.
+4. The memo search looks for a plan that costs less than the limit.
+   It drops each partial plan that costs more.
 
 ## Cost and row estimates
 
@@ -101,6 +139,8 @@ This keeps large query output out of benchmark logs.
 - `constraints.rs` builds equality classes and index constraints.
 - `access_method.rs` compares scans, seeks, custom indexes, and hash joins.
 - `cost.rs` estimates rows and execution work.
-- `join.rs` searches table orders and estimates join prefixes.
+- `cascades/` searches table orders: `memo.rs` has the memo, `rules.rs` has the
+  transformation rules, and `search.rs` has the tasks.
+- `join.rs` estimates join prefixes and has the greedy search.
 - `order.rs` finds plans that can remove sorting.
 - `unnest.rs` changes supported subqueries into joins.

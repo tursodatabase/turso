@@ -958,7 +958,7 @@ pub(super) fn determine_where_to_eval_term(
 /// Usage in Join Optimization
 ///
 /// In join optimization, [TableMask] is used to:
-/// - Generate subsets of tables for dynamic programming in join optimization
+/// - Name the set of tables that a group of the memo of the join search joins
 /// - Ensure tables are joined in valid orders (e.g., respecting LEFT JOIN order)
 ///
 /// Usage with constraints (WHERE clause)
