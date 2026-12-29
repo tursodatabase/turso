@@ -64,6 +64,9 @@ pub mod function;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod functions;
 mod incremental;
+mod subscription;
+pub use subscription::{ChangeBatch, ChangeFilter, ChangeSubscription, ChangedKeys, TableId};
+
 mod incremental_blob;
 pub use incremental_blob::Blob;
 mod info;
