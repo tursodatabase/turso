@@ -2992,7 +2992,7 @@ pub(crate) enum RecordCompare {
 }
 
 // `IdxGT` calls this for each entry of a range. It is inlined, because the call costs as much as the
-// compare of an integer.
+// compare of an integer or of a short text.
 #[inline(always)]
 pub(crate) fn compare_record<V, I>(
     left_payload: &[u8],
@@ -3004,8 +3004,12 @@ where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V> + Clone,
 {
-    let comparer = find_compare(right_values.clone().peekable(), index_info);
-    comparer.compare_payload(left_payload, right_values, index_info, tie_breaker)
+    match find_compare(right_values.clone().peekable(), index_info) {
+        RecordCompare::String => {
+            compare_payload_string(left_payload, right_values, index_info, tie_breaker)
+        }
+        comparer => comparer.compare_payload(left_payload, right_values, index_info, tie_breaker),
+    }
 }
 
 impl RecordCompare {
@@ -3031,7 +3035,7 @@ impl RecordCompare {
                 rhs_first_value: key,
             } => compare_payload_int(left_payload, right_values, index_info, tie_breaker, *key),
             RecordCompare::String => {
-                compare_payload_string(left_payload, right_values, index_info, tie_breaker)
+                compare_payload_string_in_seek(left_payload, right_values, index_info, tie_breaker)
             }
             RecordCompare::Generic => {
                 compare_payload_generic(left_payload, right_values, index_info, 0, tie_breaker)
@@ -3165,6 +3169,22 @@ where
     }
 }
 
+/// [compare_payload_string] for the seek loops. It is not inlined: the text
+/// comparison would give the loops a larger stack frame, also for integer keys.
+#[inline(never)]
+fn compare_payload_string_in_seek<V, I>(
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> Result<std::cmp::Ordering>
+where
+    V: AsValueRef,
+    I: ExactSizeIterator<Item = V> + Clone,
+{
+    compare_payload_string(left_packed, right_unpacked, index_info, tie_breaker)
+}
+
 /// This function is an optimized version of `compare_payload_generic()` for the
 /// common case where:
 /// - (a) The first field of the unpacked record is a string
@@ -3203,6 +3223,7 @@ where
 /// 4. **Length comparison**: If strings are equal, compares lengths
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
+#[inline(always)]
 #[turso_macros::spec(
     captures: right_unpacked.clone() as right_copy,
     ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
