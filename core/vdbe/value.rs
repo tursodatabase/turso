@@ -1482,7 +1482,7 @@ impl Value {
 
         // 4. Fast Path: '%a%b%...' (contains). The segments are valid UTF-8
         // and cannot match inside a character, as in `find_ascii_case_insensitive`.
-        if !has_escape && text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
+        if !has_escape && no_noncharacter() {
             if let Some(matched) =
                 contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
             {
@@ -1588,7 +1588,7 @@ impl Value {
         }
 
         // 4. Fast Path: '*a*b*...' (contains), as in exec_like.
-        if text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
+        if no_noncharacter() {
             if let Some(matched) =
                 contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
             {
@@ -3956,6 +3956,41 @@ mod tests {
         ) == super::CompareResult::Match;
         assert_eq!(Value::exec_glob("*é[ab]*", &set_text).unwrap(), expected);
         assert!(Value::exec_glob("*é[ab]*", &set_text).unwrap());
+    }
+
+    #[test]
+    fn like_glob_agree_with_pattern_compare_on_short_text_with_two_byte_characters() {
+        let with_two_byte_characters = |word: Vec<u8>| {
+            let word = String::from_utf8(word).unwrap();
+            word.replace('1', "é").replace('2', "É")
+        };
+        let texts: Vec<String> = words(b"aA12", 3)
+            .into_iter()
+            .map(with_two_byte_characters)
+            .collect();
+        for pattern in words(b"a12%_", 5).into_iter().map(with_two_byte_characters) {
+            let glob_pattern = pattern.replace('%', "*").replace('_', "?");
+            for text in &texts {
+                let matches = |pattern: &str, info| {
+                    super::pattern_compare(
+                        pattern.chars().map(u32::from),
+                        text.chars().map(u32::from),
+                        info,
+                        None,
+                    ) == super::CompareResult::Match
+                };
+                assert_eq!(
+                    Value::exec_like(&pattern, text, None).unwrap(),
+                    matches(&pattern, &super::LIKE_INFO),
+                    "{text:?} LIKE {pattern:?}"
+                );
+                assert_eq!(
+                    Value::exec_glob(&glob_pattern, text).unwrap(),
+                    matches(&glob_pattern, &super::GLOB_INFO),
+                    "{text:?} GLOB {glob_pattern:?}"
+                );
+            }
+        }
     }
 
     #[test]
