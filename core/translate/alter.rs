@@ -38,8 +38,8 @@ use crate::{
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
             bind_generated_column, bind_self_reference, emit_stored_column,
-            translate_expr_no_constant_opt, unwrap_parens, walk_expr, walk_expr_mut,
-            NoConstantOptReason, SelfReference, WalkControl,
+            skip_parens_and_collate, translate_expr_no_constant_opt, unwrap_parens, walk_expr,
+            walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         fkeys::{emit_fk_restrict_halt, fk_constraint_info},
@@ -4980,14 +4980,14 @@ fn validate_trigger_columns_after_drop(
             } => {
                 let mut visible_columns = check.command_table_visible_columns(tbl_name);
                 if let Some(from_clause) = from {
-                    let from_visible_columns = merge_column_lists(
-                        &visible_columns,
-                        &check.columns_visible_in_from(from_clause),
-                    );
                     // As in SQLite's rename test (sqlite3TriggerStepSrc), the
                     // table of the UPDATE is on the left of the FROM items,
-                    // also for a USING clause. So a subquery in FROM, which
-                    // sees only the SELECTs around its SELECT, does not see it.
+                    // also for a USING clause and for a name that two items
+                    // have. So a subquery in FROM, which sees only the SELECTs
+                    // around its SELECT, does not see it.
+                    let from_visible_columns = check
+                        .clause_scope(&[], &visible_columns, Some(from_clause))
+                        .names;
                     if let Some(bad) = check.joined_tables(
                         from_clause,
                         &[],
@@ -5421,39 +5421,97 @@ impl DropColumnCheck<'_> {
         // As in SQLite, an ORDER BY term can name an alias of a result
         // column. A term of a compound SELECT can match a result column of
         // each SELECT of the compound, so it can use the names of each one.
-        let mut body_visible_columns = outer_visible_columns.to_vec();
-        for one_select in crate::schema::alter_table::one_selects(&select.body) {
-            let ast::OneSelect::Select { columns, from, .. } = one_select else {
-                continue;
-            };
-            let from_columns = from
-                .as_ref()
-                .map(|from| self.columns_visible_in_from(from))
-                .unwrap_or_default();
-            body_visible_columns = merge_column_lists(
-                &merge_column_lists(&body_visible_columns, &from_columns),
-                &self.clause_aliases(columns)?.all_names(),
-            );
-        }
+        // SQLite tries the term in each SELECT, and a lookup that fails only
+        // makes the term match no column of that SELECT
+        // (resolveCompoundOrderBy), so a name that two FROM items of a SELECT
+        // have does not stop the term.
+        let order_by_visible_columns = match &select.body.select {
+            ast::OneSelect::Select { columns, from, .. } if select.body.compounds.is_empty() => {
+                self.clause_scope(outer_visible_columns, &[], from.as_ref())
+                    .with_aliases(&self.clause_aliases(columns)?.all_names())
+            }
+            _ => {
+                let mut visible_columns = outer_visible_columns.to_vec();
+                for one_select in crate::schema::alter_table::one_selects(&select.body) {
+                    let ast::OneSelect::Select { columns, from, .. } = one_select else {
+                        continue;
+                    };
+                    let from_columns = from
+                        .as_ref()
+                        .map(|from| self.columns_visible_in_from(from))
+                        .unwrap_or_default();
+                    visible_columns = merge_column_lists(
+                        &merge_column_lists(&visible_columns, &from_columns),
+                        &self.clause_aliases(columns)?.all_names(),
+                    );
+                }
+                visible_columns
+            }
+        };
 
         for sorted_col in &select.order_by {
-            if let Some(bad) = self.expr(&sorted_col.expr, &body_visible_columns)? {
+            if self.names_output_column(&select.body, &sorted_col.expr) {
+                continue;
+            }
+            if let Some(bad) = self.expr(&sorted_col.expr, &order_by_visible_columns)? {
                 return Ok(Some(bad));
             }
         }
 
+        // As in SQLite, LIMIT and OFFSET name no column, also in a subquery:
+        // resolveSelectStep resolves them with an empty NameContext. NEW and
+        // OLD stay visible.
         if let Some(limit) = &select.limit {
-            if let Some(bad) = self.expr(&limit.expr, &body_visible_columns)? {
+            if let Some(bad) = self.expr(&limit.expr, &[])? {
                 return Ok(Some(bad));
             }
             if let Some(offset) = &limit.offset {
-                if let Some(bad) = self.expr(offset, &body_visible_columns)? {
+                if let Some(bad) = self.expr(offset, &[])? {
                     return Ok(Some(bad));
                 }
             }
         }
 
         Ok(None)
+    }
+
+    /// Whether `term`, a term of the ORDER BY of a SELECT that is no compound
+    /// with the body `body`, is the name of an output column, which SQLite's
+    /// resolveOrderGroupBy reads before it looks the name up among the FROM
+    /// items (resolveAsName): a bare name, also in parentheses or with a
+    /// COLLATE, of an alias of a result column, or of a column of a `*` or of
+    /// a `t.*`. The term then names that column, also when two FROM items
+    /// have the name.
+    fn names_output_column(&self, body: &ast::SelectBody, term: &ast::Expr) -> bool {
+        let (
+            true,
+            ast::OneSelect::Select { columns, from, .. },
+            ast::Expr::Id(name) | ast::Expr::Name(name),
+        ) = (
+            body.compounds.is_empty(),
+            &body.select,
+            skip_parens_and_collate(term),
+        )
+        else {
+            return false;
+        };
+        let rules = self.resolver.schema().ident_rules();
+        let name = normalize_ident(rules, name.as_str());
+        let from_columns = from
+            .as_ref()
+            .map(|from| self.columns_visible_in_from(from))
+            .unwrap_or_default();
+        columns.iter().any(|column| match column {
+            ast::ResultColumn::Expr(_, Some(alias)) => {
+                alias.is_explicit() && normalize_ident(rules, alias.name().as_str()) == name
+            }
+            ast::ResultColumn::Expr(_, None) => false,
+            ast::ResultColumn::Star => from_columns.contains(&name),
+            ast::ResultColumn::TableStar(qualifier) => from_columns.contains(&format!(
+                "{}.{name}",
+                normalize_ident(rules, qualifier.as_str())
+            )),
+        })
     }
 
     fn one_select(
@@ -5470,19 +5528,13 @@ impl DropColumnCheck<'_> {
                 window_clause,
                 distinctness,
             } => {
-                let local_visible_columns = merge_column_lists(
-                    outer_visible_columns,
-                    &from
-                        .as_ref()
-                        .map(|from| self.columns_visible_in_from(from))
-                        .unwrap_or_default(),
-                );
+                let scope = self.clause_scope(outer_visible_columns, &[], from.as_ref());
                 // As in SQLite's lookupName, a name in the clauses after the
                 // result columns that no FROM item has can name an alias of a
                 // result column. A name in a result column cannot.
                 let aliases = self.clause_aliases(columns)?;
-                let alias_visible_columns =
-                    merge_column_lists(&local_visible_columns, &aliases.names);
+                let alias_visible_columns = scope.with_aliases(&aliases.names);
+                let local_visible_columns = scope.names;
 
                 if let Some(from_clause) = from {
                     if let Some(bad) = self.joined_tables(
@@ -5718,12 +5770,12 @@ impl DropColumnCheck<'_> {
     /// see `outer_visible_columns`, the columns of the query around the
     /// SELECT of the clause. As SQLite reads an ON term as a part of the
     /// WHERE clause, the ON clauses also see the columns of each item of the
-    /// list, also of an item after their join, and the result aliases
-    /// `aliases` of the SELECT, if any. The arguments of its table-valued
-    /// functions see `table_call_visible_columns`. The ON clauses and the
-    /// USING clauses also read `left_of_first`, the columns of the items
-    /// before the clause, as the table of an UPDATE, which its subqueries do
-    /// not see.
+    /// list, also of an item after their join, without a name that two items
+    /// have (see [Self::clause_scope]), and the result aliases `aliases` of the
+    /// SELECT, if any. The arguments of its table-valued functions see
+    /// `table_call_visible_columns`. The ON clauses and the USING clauses
+    /// also read `left_of_first`, the columns of the items before the clause,
+    /// as the table of an UPDATE, which its subqueries do not see.
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
@@ -5732,24 +5784,20 @@ impl DropColumnCheck<'_> {
         table_call_visible_columns: &[String],
         left_of_first: &[String],
     ) -> Result<Option<String>> {
-        let on_visible_columns = merge_column_lists(
-            &merge_column_lists(outer_visible_columns, left_of_first),
-            &self.columns_visible_in_from(from_clause),
-        );
+        let on_scope = self.clause_scope(outer_visible_columns, left_of_first, Some(from_clause));
         self.list_items(
             from_clause,
             outer_visible_columns,
             aliases,
             table_call_visible_columns,
             left_of_first,
-            &on_visible_columns,
+            &on_scope,
         )
     }
 
     /// [Self::joined_tables] for `from_clause`, a FROM list, or a group in
     /// parentheses that is a part of one ([FromGroup::PartOfList]). The ON
-    /// clauses see `on_visible_columns`, the columns that they see in that
-    /// list.
+    /// clauses see the names of `on_scope`, the scope of that list.
     fn list_items(
         &self,
         from_clause: &ast::FromClause,
@@ -5757,7 +5805,7 @@ impl DropColumnCheck<'_> {
         aliases: Option<&ClauseAliases>,
         table_call_visible_columns: &[String],
         left_of_first: &[String],
-        on_visible_columns: &[String],
+        on_scope: &FromScope,
     ) -> Result<Option<String>> {
         let bad = match (
             super::expand::from_group(&from_clause.select, true),
@@ -5770,7 +5818,7 @@ impl DropColumnCheck<'_> {
                 aliases,
                 table_call_visible_columns,
                 left_of_first,
-                on_visible_columns,
+                on_scope,
             )?,
             (_, first) => {
                 self.select_table(first, outer_visible_columns, table_call_visible_columns)?
@@ -5806,12 +5854,10 @@ impl DropColumnCheck<'_> {
             }
             if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
                 let bad = match aliases {
-                    Some(aliases) => self.clause_expr(
-                        expr,
-                        &merge_column_lists(on_visible_columns, &aliases.names),
-                        aliases,
-                    )?,
-                    None => self.expr(expr, on_visible_columns)?,
+                    Some(aliases) => {
+                        self.clause_expr(expr, &on_scope.with_aliases(&aliases.names), aliases)?
+                    }
+                    None => self.expr(expr, &on_scope.names)?,
                 };
                 if let Some(bad) = bad {
                     return Ok(Some(bad));
@@ -5883,6 +5929,31 @@ impl DropColumnCheck<'_> {
         }
     }
 
+    /// The names that the clauses of a SELECT with the FROM clause `from`
+    /// see, where the queries around it see `outer_visible_columns`.
+    /// `left_of_first` are the names of an item on the left of the FROM
+    /// items, as the table of an UPDATE, which is one of the FROM items here.
+    fn clause_scope(
+        &self,
+        outer_visible_columns: &[String],
+        left_of_first: &[String],
+        from: Option<&ast::FromClause>,
+    ) -> FromScope {
+        let ambiguous = from
+            .map(|from| self.ambiguous_columns_in_from(from, left_of_first))
+            .unwrap_or_default();
+        let names = merge_column_lists(
+            &merge_column_lists(outer_visible_columns, left_of_first),
+            &from
+                .map(|from| self.columns_visible_in_from(from))
+                .unwrap_or_default(),
+        )
+        .into_iter()
+        .filter(|name| !ambiguous.contains(name))
+        .collect();
+        FromScope { names, ambiguous }
+    }
+
     /// The names that read the columns of the FROM items of `from_clause`,
     /// as the planner reads the groups in parentheses among them
     /// ([super::expand::from_scope_items]). So in `FROM x, (t) AS k`, `k.a`
@@ -5893,6 +5964,58 @@ impl DropColumnCheck<'_> {
             .fold(Vec::new(), |visible, (item, _)| {
                 merge_column_lists(&visible, &self.select_table_visible_columns(item))
             })
+    }
+
+    /// The names without a table name that two FROM items of `from_clause`
+    /// have, as the planner reads the groups in parentheses among them, or
+    /// an item and `left_of_first`, the names of an item on the left of the
+    /// list. As in SQLite's lookupName, such a name is ambiguous in the
+    /// SELECT of the clause, unless a USING clause or a NATURAL join merges
+    /// the columns.
+    fn ambiguous_columns_in_from(
+        &self,
+        from_clause: &ast::FromClause,
+        left_of_first: &[String],
+    ) -> Vec<String> {
+        let rules = self.resolver.schema().ident_rules();
+        // A name with a table name, as `t.a`, is no name without one.
+        let mut seen: Vec<String> = left_of_first
+            .iter()
+            .filter(|name| !name.contains('.'))
+            .cloned()
+            .collect();
+        let mut ambiguous: Vec<String> = Vec::new();
+        for (item, join) in super::expand::from_scope_items(from_clause, from_clause.joins.len()) {
+            // The names of the columns of the item, without the names with a
+            // table name that the check adds, as `t.a`.
+            let columns: Vec<String> = self
+                .select_table_visible_columns(&item)
+                .into_iter()
+                .filter(|name| !name.contains('.'))
+                .collect();
+            let natural = join.is_some_and(|join| {
+                matches!(
+                    join.operator,
+                    ast::JoinOperator::TypedJoin(Some(join_type))
+                        if join_type.contains(ast::JoinType::NATURAL)
+                )
+            });
+            let using: Vec<String> = match join.and_then(|join| join.constraint.as_ref()) {
+                Some(ast::JoinConstraint::Using(names)) => names
+                    .iter()
+                    .map(|name| normalize_ident(rules, name.as_str()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for column in columns {
+                if !seen.contains(&column) {
+                    seen.push(column);
+                } else if !natural && !using.contains(&column) && !ambiguous.contains(&column) {
+                    ambiguous.push(column);
+                }
+            }
+        }
+        ambiguous
     }
 
     fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<String> {
@@ -6178,6 +6301,34 @@ impl DropColumnCheck<'_> {
                 )
             })
         })
+    }
+}
+
+/// The names that the clauses of a SELECT, or of an UPDATE with a FROM
+/// clause, see, as [DropColumnCheck::clause_scope] finds them.
+struct FromScope {
+    /// The names of the FROM items and of the queries around, without the
+    /// names in `ambiguous`.
+    names: Vec<String>,
+    /// The names without a table name that two FROM items have. As in
+    /// SQLite's lookupName, such a name is ambiguous in the SELECT and in its
+    /// subqueries that do not have it, also when a query around them has it.
+    /// So it names no column there.
+    ambiguous: Vec<String>,
+}
+
+impl FromScope {
+    /// The names that a clause that can name the result aliases `aliases`
+    /// sees, as WHERE or an ON term. SQLite's lookupName reads an alias only
+    /// for a name that no FROM item has, so an alias does not make an
+    /// ambiguous name visible.
+    fn with_aliases(&self, aliases: &[String]) -> Vec<String> {
+        let aliases: Vec<String> = aliases
+            .iter()
+            .filter(|alias| !self.ambiguous.contains(alias))
+            .cloned()
+            .collect();
+        merge_column_lists(&self.names, &aliases)
     }
 }
 

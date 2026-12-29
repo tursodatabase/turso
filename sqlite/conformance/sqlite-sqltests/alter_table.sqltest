@@ -4417,3 +4417,150 @@ test alter-table-drop-column-keeps-trigger-with-an-update-from-on-term-that-name
 expect {
     b
 }
+
+# As in SQLite's lookupName, a name without a table name that two FROM items
+# of a SELECT have is ambiguous there, also in a subquery that does not have
+# it. So after the drop, `c` in the subquery is ambiguous, and the drop fails,
+# as in SQLite and main. A column that a USING clause merges is not.
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-an-outer-select {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT (SELECT max(c) FROM u) FROM vx p, vx q; END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-keeps-trigger-name-of-a-using-column-in-an-outer-select {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE TABLE y(c, e);
+    CREATE TABLE l(k);
+    CREATE TABLE log(m);
+    INSERT INTO u VALUES (9, 8);
+    INSERT INTO z VALUES (1, 2);
+    INSERT INTO y VALUES (2, 3);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT (SELECT c FROM u) FROM z JOIN y USING (c); END;
+    ALTER TABLE u DROP COLUMN c;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    2
+}
+
+# The name is ambiguous in each clause of the SELECT, as ORDER BY and an ON
+# term, also when a result alias of the SELECT has it. In an UPDATE with a
+# FROM clause, the table of the UPDATE is one of the FROM items too.
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-order-by {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM vx p, vx q ORDER BY (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-an-on-term {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM vx p JOIN vx q ON (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-with-a-result-alias {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 5 AS c FROM vx p, vx q WHERE (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-update-from {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TABLE w(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE w SET k = (SELECT max(c) FROM u) FROM vx p, vx q; END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-with-the-table-of-an-update {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE z SET b = (SELECT max(c) FROM u) FROM vx p; END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+# As in SQLite, LIMIT and OFFSET name no column, also in a subquery. So after
+# the drop, `c` in the subquery names no column, also when a FROM item of the
+# SELECT has it.
+test alter-table-drop-column-refuses-trigger-name-in-a-subquery-of-limit {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM z LIMIT (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-in-a-subquery-of-offset {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM z LIMIT 1 OFFSET (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+# As in SQLite's resolveAsName, an ORDER BY term that is a bare name of an
+# alias or of a column of a `*` names that output column, also when two FROM
+# items have the name.
+test alter-table-drop-column-keeps-trigger-order-by-of-an-output-column-that-two-items-have {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TABLE log(m);
+    CREATE TABLE log4(a, b, c, d);
+    INSERT INTO z VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT 5 AS c FROM vx p, vx q WHERE (SELECT max(d) FROM u) IS NULL ORDER BY (c); INSERT INTO log4 SELECT * FROM vx p, vx q WHERE (SELECT max(d) FROM u) IS NULL ORDER BY c COLLATE nocase; END;
+    ALTER TABLE u DROP COLUMN c;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+    SELECT * FROM log4;
+}
+expect {
+    5
+    1|2|1|2
+}
