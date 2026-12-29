@@ -3317,6 +3317,27 @@ expect {
     5
 }
 
+# A name in double quotes that no FROM item has is a string when the trigger
+# runs, so RENAME COLUMN keeps it, as SQLite does. A name in double quotes
+# that a FROM item has names the column, and gets the new name.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-in-double-quotes-of-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES ("b");
+      INSERT INTO log SELECT "b" FROM t WHERE a = new.a;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO t VALUES (1, 2);
+    SELECT x FROM log;
+}
+expect {
+    b
+    2
+}
+
 @backend cli
 @setup dqs_dml_off
 test alter-table-drop-column-temp-trigger-when-with-a-string-in-double-quotes-off {

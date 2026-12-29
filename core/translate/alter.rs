@@ -4901,8 +4901,13 @@ impl TriggerColumnRename<'_> {
                         false
                     }
                     FoundFromItem::NotFound => {
+                        // With double-quoted strings on, a name in double
+                        // quotes that no FROM item has is a string when the
+                        // trigger runs, as in SQLite, so it keeps its text.
+                        let is_string = col.quoted_with('"') && self.resolver.dqs_dml.is_enabled();
                         names_without_item_read_trigger_table
                             && is_renaming_trigger_table
+                            && !is_string
                             && trigger_table.get_column(col.as_str()).is_some()
                     }
                 };
