@@ -1081,8 +1081,12 @@ pub struct Page {
     pub inner: UnsafeCell<PageInner>,
 }
 
-// SAFETY: Page is thread-safe because we use atomic page flags to serialize
-// concurrent modifications.
+// SAFETY: Page is Sync conditional on callers upholding the exclusivity
+// contract documented on `get_unchecked` / `get_contents_unchecked`. The
+// atomic flags on `PageInner` are the intended serialization mechanism,
+// but those accessors do not consult them, exclusivity is a caller side
+// invariant, not enforced by this type.
+
 unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
 crate::assert::assert_send_sync!(Page);
