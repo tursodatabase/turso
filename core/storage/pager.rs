@@ -24,7 +24,7 @@ use crate::sync::atomic::{
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
-use crate::types::IOResultOr;
+use crate::types::{read_short_varint, IOResultOr};
 use crate::types::{IOCompletions, WalState};
 use crate::util::IOExt as _;
 use crate::{
@@ -900,85 +900,91 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let mut overflows = false;
-        let len = match page_type {
-            PageType::IndexInterior => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    4 + local_size + n_payload
-                } else {
-                    4 + len_payload as usize + n_payload
-                }
+        let len = buf
+            .get(start..)
+            .and_then(|cell| Self::size_of_usual_cell(cell, max_local, page_type))
+            .filter(|len| start + len <= buf.len());
+        match len {
+            Some(len) => Ok((start, len, None)),
+            None => {
+                Self::unusual_cell_region(buf, start, usable_size, max_local, min_local, page_type)
             }
-            PageType::TableInterior => {
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                4 + n_rowid
-            }
+        }
+    }
+
+    /// The size of the cell at the start of `cell`. `None` for a cell with
+    /// overflow pages, with a payload of 16 KiB or more, or with a corrupt
+    /// size. [Self::unusual_cell_region] has the rules for these cells.
+    #[inline(always)]
+    fn size_of_usual_cell(cell: &[u8], max_local: usize, page_type: PageType) -> Option<usize> {
+        // The sizes of the payload and of the varint before it.
+        let local_payload = |bytes: &[u8]| {
+            let (size, varint_len) = read_short_varint(bytes)?;
+            (size as usize <= max_local).then_some((size as usize, varint_len))
+        };
+        let size = match page_type {
             PageType::IndexLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload
-                } else {
-                    let mut size = len_payload as usize + n_payload;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + payload
+            }
+            PageType::IndexInterior => {
+                let (payload, varint_len) = local_payload(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?)?;
+                LEFT_CHILD_PTR_SIZE_BYTES + varint_len + payload
             }
             PageType::TableLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + n_payload..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload + n_rowid
-                } else {
-                    let mut size = len_payload as usize + n_payload + n_rowid;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + read_varint_len(cell.get(varint_len..)?).ok()? + payload
+            }
+            PageType::TableInterior => {
+                LEFT_CHILD_PTR_SIZE_BYTES
+                    + read_varint_len(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?).ok()?
             }
         };
+        Some(size.max(MINIMUM_CELL_SIZE))
+    }
+
+    /// [Self::cell_raw_region] of a cell for which [Self::size_of_usual_cell]
+    /// has no size.
+    #[cold]
+    #[inline(never)]
+    fn unusual_cell_region(
+        buf: &[u8],
+        start: usize,
+        usable_size: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let mut end = start;
+        if matches!(page_type, PageType::IndexInterior | PageType::TableInterior) {
+            end += LEFT_CHILD_PTR_SIZE_BYTES;
+        }
+        // An interior cell of a table has a rowid here and no payload.
+        let (payload_size, varint_len) =
+            read_varint(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        end += varint_len;
+        if page_type == PageType::TableLeaf {
+            end += read_varint_len(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        }
+        let mut overflows = false;
+        if page_type != PageType::TableInterior {
+            let payload_size = payload_size as usize;
+            let local_size =
+                sqlite3_ondisk::payload_overflows(payload_size, max_local, min_local, usable_size);
+            overflows = local_size.is_some();
+            end += local_size.unwrap_or(payload_size);
+        }
+        end = end.max(start + MINIMUM_CELL_SIZE);
         crate::assert_or_bail_corrupt!(
-            start + len <= buf.len(),
+            end <= buf.len(),
             "cell region {}..{} out of bounds for page size {}",
             start,
-            start + len,
+            end,
             buf.len()
         );
-        let first_overflow_page = if overflows {
-            let at = start + len - 4;
-            Some(u32::from_be_bytes(
-                buf[at..at + 4].try_into().expect("four bytes"),
-            ))
-        } else {
-            None
-        };
-        Ok((start, len, first_overflow_page))
+        let first_overflow_page = overflows
+            .then(|| u32::from_be_bytes(buf[end - 4..end].try_into().expect("four bytes")));
+        Ok((start, end - start, first_overflow_page))
     }
 
     #[inline(always)]
@@ -6947,8 +6953,53 @@ mod tests {
     use crate::storage::wal::{Wal, WalFile, WalFileShared};
     use crate::util::IOExt;
 
-    use super::{default_page1, CacheFlushState, Page, PageRef, Pager, SharedPagerState};
+    use super::{
+        default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min,
+        CacheFlushState, Page, PageInner, PageRef, PageType, Pager, SharedPagerState,
+    };
     use crate::{Buffer, Completion, CompletionError, LimboError};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// `cell_raw_region` has a short path for a usual cell. It must give the same region as the
+    /// complete rules, also for a cell at the end of a page and for a corrupt cell.
+    #[test]
+    fn short_path_of_cell_raw_region_agrees_with_the_complete_rules() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        for page_size in [512, 4096, 65536] {
+            let mut buf = vec![0; page_size];
+            for page_type in [
+                PageType::IndexInterior,
+                PageType::TableInterior,
+                PageType::IndexLeaf,
+                PageType::TableLeaf,
+            ] {
+                let max_local = payload_overflow_threshold_max(page_type, page_size);
+                let min_local = payload_overflow_threshold_min(page_type, page_size);
+                for _ in 0..20_000 {
+                    let bytes_after_start = if rng.random_bool(0.5) { 12 } else { page_size };
+                    let start = page_size - rng.random_range(1..=bytes_after_start);
+                    // Many varints of the cell have one or two bytes, and some have more.
+                    for byte in buf[start..].iter_mut().take(20) {
+                        let is_last_of_varint = rng.random_bool(0.6);
+                        *byte = rng.random_range(0..0x80) | u8::from(!is_last_of_varint) << 7;
+                    }
+                    assert_eq!(
+                        PageInner::cell_raw_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        PageInner::unusual_cell_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        "{page_type:?} at {start} of {page_size}: {:?}",
+                        &buf[start..page_size.min(start + 20)]
+                    );
+                }
+            }
+        }
+    }
 
     /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
     /// field once. Their results must be the results of the separate checks

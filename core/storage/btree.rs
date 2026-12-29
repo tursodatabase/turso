@@ -3890,6 +3890,11 @@ impl BTreeCursor {
                     // Reuse the cell_payloads Vec from previous balance operations to avoid allocation.
                     let mut cell_payloads_vec = take_vec(reusable_cell_payloads);
                     cell_payloads_vec.clear();
+                    if cell_payloads_vec.capacity() < total_cells_to_redistribute {
+                        // `reserve` copies all memory of a vector that is too small, also when the
+                        // vector is empty. A new vector has no memory to copy.
+                        cell_payloads_vec = crate::alloc::vec![];
+                    }
                     // Ensure we have at least total_cells_to_redistribute capacity.
                     // Since len=0 after clear, reserve(n) ensures capacity >= n.
                     cell_payloads_vec.reserve(total_cells_to_redistribute);
@@ -9553,7 +9558,23 @@ fn collect_cells(
     usable_space: usize,
     cells: &mut crate::alloc::Vec<&'static mut [u8]>,
 ) -> Result<bool> {
-    let page_type = page.page_type()?;
+    // Each type of page has its own copy of the loop.
+    match page.page_type()? {
+        PageType::IndexLeaf => collect(page, PageType::IndexLeaf, usable_space, cells),
+        PageType::IndexInterior => collect(page, PageType::IndexInterior, usable_space, cells),
+        PageType::TableLeaf => collect(page, PageType::TableLeaf, usable_space, cells),
+        PageType::TableInterior => collect(page, PageType::TableInterior, usable_space, cells),
+    }
+}
+
+/// The loop of [collect_cells] for one type of page.
+#[inline(always)]
+fn collect(
+    page: &PageContent,
+    page_type: PageType,
+    usable_space: usize,
+    cells: &mut crate::alloc::Vec<&'static mut [u8]>,
+) -> Result<bool> {
     let max_local = payload_overflow_threshold_max(page_type, usable_space);
     let min_local = payload_overflow_threshold_min(page_type, usable_space);
     let buf = page.as_ptr();
@@ -9572,21 +9593,23 @@ fn collect_cells(
     // Cells that are adjacent in the page are one range.
     let mut adjacent_cells = 0..content_area;
     for (cell, cell_pointer) in cells[first_cell..].iter_mut().zip(cell_pointers) {
-        let (start, len, _) = PageContent::cell_raw_region(
+        let start = u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]) as usize;
+        let (_, len, _) = PageContent::cell_raw_region(
             buf,
-            u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]) as usize,
+            start,
             usable_space,
             max_local,
             min_local,
             page_type,
         )?;
-        if start + len == adjacent_cells.start {
+        *cell = to_static_buf(&mut buf[start..start + len]);
+        let end = start + len;
+        if end == adjacent_cells.start {
             adjacent_cells.start = start;
         } else {
             used_bytes.add(adjacent_cells);
-            adjacent_cells = start..start + len;
+            adjacent_cells = start..end;
         }
-        *cell = to_static_buf(&mut buf[start..start + len]);
     }
     used_bytes.add(adjacent_cells);
 
@@ -9620,6 +9643,9 @@ impl UsedBytes {
         }
     }
 
+    /// This function is cold, so that the compiler keeps the values of the loop in [collect] in
+    /// registers.
+    #[cold]
     #[inline(never)]
     fn add(&mut self, bytes: Range<usize>) {
         let bits = self.bits.as_mut_slice();
@@ -9662,48 +9688,55 @@ fn rebuild_page(
     cells: &[&'static mut [u8]],
     usable_space: usize,
 ) -> Result<()> {
-    let mut cell_pointer = page.cell_pointer_array_offset();
-    let cell_pointers_end = cell_pointer + cells.len() * CELL_PTR_SIZE_BYTES;
+    let cell_pointers_start = page.cell_pointer_array_offset();
+    let cell_pointers_end = cell_pointers_start + cells.len() * CELL_PTR_SIZE_BYTES;
     let buf = page.as_ptr();
     let buf_start = buf.as_ptr() as usize;
-    // Some of the cells are in this page, which the loop writes to, so it reads them from a copy.
+    // Some of the cells are in this page, which the loops write to, so they are read from a copy.
     let old_page = SmallVec::<[u8; PageSize::DEFAULT as usize]>::from_slice(buf);
 
+    // The cell pointers have a loop of their own, because a loop for the pointers and the cells
+    // has more values than the CPU has registers.
     let mut content_area = usable_space;
+    if let Some(cell_pointers) = buf.get_mut(cell_pointers_start..cell_pointers_end) {
+        let cell_pointers = cell_pointers.chunks_exact_mut(CELL_PTR_SIZE_BYTES);
+        for (cell, cell_pointer) in cells.iter().zip(cell_pointers) {
+            content_area = content_area.saturating_sub(cell.len().max(MINIMUM_CELL_SIZE));
+            cell_pointer.copy_from_slice(&(content_area as u16).to_be_bytes());
+        }
+    }
+    if unlikely(content_area < cell_pointers_end) {
+        return_corrupt!("rebuild_page: the cells do not fit in the page");
+    }
+
     // Cells that are adjacent in the old page stay adjacent, so one copy moves all of them. This is
-    // their range in the old page. Their new place starts at `content_area`.
+    // their range in the old page. Their new place starts at `cell_start`.
     let mut moved_cells = 0..0;
-    let move_cells = |buf: &mut [u8], moved_cells: Range<usize>, content_area: usize| {
-        if moved_cells.start != content_area {
-            buf[content_area..content_area + moved_cells.len()]
-                .copy_from_slice(&old_page[moved_cells]);
+    let move_cells = |buf: &mut [u8], moved_cells: Range<usize>, cell_start: usize| {
+        if moved_cells.start != cell_start {
+            buf[cell_start..cell_start + moved_cells.len()].copy_from_slice(&old_page[moved_cells]);
         }
     };
+    let mut cell_start = usable_space;
     for cell in cells {
         let cell_size = cell.len().max(MINIMUM_CELL_SIZE);
-        if unlikely(content_area < cell_pointers_end + cell_size) {
-            return_corrupt!("rebuild_page: the cells do not fit in the page");
-        }
         let old_offset = (cell.as_ptr() as usize).wrapping_sub(buf_start);
         let is_in_old_page = old_offset < old_page.len();
         if is_in_old_page && old_offset + cell_size == moved_cells.start {
             moved_cells.start = old_offset;
-            content_area -= cell_size;
-        } else {
-            move_cells(buf, moved_cells, content_area);
-            content_area -= cell_size;
-            if is_in_old_page {
-                moved_cells = old_offset..old_offset + cell_size;
-            } else {
-                moved_cells = 0..0;
-                buf[content_area..content_area + cell.len()].copy_from_slice(cell);
-            }
+            cell_start -= cell_size;
+            continue;
         }
-        buf[cell_pointer..cell_pointer + CELL_PTR_SIZE_BYTES]
-            .copy_from_slice(&(content_area as u16).to_be_bytes());
-        cell_pointer += CELL_PTR_SIZE_BYTES;
+        move_cells(buf, moved_cells, cell_start);
+        cell_start -= cell_size;
+        if is_in_old_page {
+            moved_cells = old_offset..old_offset + cell_size;
+        } else {
+            moved_cells = 0..0;
+            buf[cell_start..cell_start + cell.len()].copy_from_slice(cell);
+        }
     }
-    move_cells(buf, moved_cells, content_area);
+    move_cells(buf, moved_cells, cell_start);
 
     page.write_cell_count(cells.len() as u16);
     page.write_cell_content_area(content_area);
