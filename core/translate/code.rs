@@ -12,6 +12,7 @@
 use crate::error::bail_error;
 use crate::function::{Func, FuncCtx};
 use crate::translate::collate::CollationSeq;
+use crate::translate::emitter::Resolver;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, FkCounterKind, InsertFlags, Insn};
@@ -45,10 +46,28 @@ impl<'a> Code<'a> {
         self.stmts.push(stmt);
     }
 
-    /// Emits the instructions of this code at the end of `program`.
+    /// Emits the instructions of this code at the end of `program`. The
+    /// code has no Rust emitter that needs a resolver.
     pub(super) fn emit(self, program: &mut ProgramBuilder) -> Result<()> {
+        self.lower(program, None)
+    }
+
+    /// Emits the instructions of this code at the end of `program`. Each
+    /// Rust emitter `emit(|program, resolver| ..)` of the code gets
+    /// `resolver` when it runs, so the emitters can change the resolver one
+    /// after the other.
+    pub(super) fn emit_with(
+        self,
+        program: &mut ProgramBuilder,
+        resolver: &mut Resolver,
+    ) -> Result<()> {
+        self.lower(program, Some(resolver))
+    }
+
+    fn lower(self, program: &mut ProgramBuilder, resolver: Option<&mut Resolver>) -> Result<()> {
         let mut lowering = Lowering {
             program,
+            resolver,
             bindings: Vec::new(),
             loops: Vec::new(),
             labels: Vec::new(),
@@ -379,13 +398,26 @@ impl PartialEq for Emit<'_> {
 }
 
 /// Rust code that emits instructions when the code is lowered.
-pub(crate) struct EmitCode<'a>(Box<EmitStatement<'a>>);
+pub(crate) enum EmitCode<'a> {
+    Plain(Box<EmitStatement<'a>>),
+    /// The code gets the resolver of [Code::emit_with]. It does not
+    /// capture the resolver, so many emitters of one code can change it.
+    WithResolver(Box<EmitStatementWithResolver<'a>>),
+}
 
 type EmitStatement<'a> = dyn FnOnce(&mut ProgramBuilder) -> Result<()> + 'a;
+type EmitStatementWithResolver<'a> =
+    dyn FnOnce(&mut ProgramBuilder, &mut Resolver) -> Result<()> + 'a;
 
 impl<'a> EmitCode<'a> {
     pub(crate) fn new(emit: impl FnOnce(&mut ProgramBuilder) -> Result<()> + 'a) -> Self {
-        Self(Box::new(emit))
+        Self::Plain(Box::new(emit))
+    }
+
+    pub(super) fn with_resolver(
+        emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver) -> Result<()> + 'a,
+    ) -> Self {
+        Self::WithResolver(Box::new(emit))
     }
 }
 
@@ -1030,8 +1062,11 @@ struct DeclaredLabel {
     placed: bool,
 }
 
-struct Lowering<'a> {
+struct Lowering<'a, 'r, 's> {
     program: &'a mut ProgramBuilder,
+    /// The resolver for the Rust emitters that need one. `None` when the
+    /// caller gave no resolver.
+    resolver: Option<&'r mut Resolver<'s>>,
     /// The names in scope. The last binding of a name is the visible one.
     bindings: Vec<(&'static str, Binding)>,
     /// The loops around the current statement, the innermost last.
@@ -1039,7 +1074,7 @@ struct Lowering<'a> {
     labels: Vec<DeclaredLabel>,
 }
 
-impl Lowering<'_> {
+impl Lowering<'_, '_, '_> {
     fn block(&mut self, code: Code) -> Result<()> {
         let scope_start = self.bindings.len();
         for stmt in code.stmts {
@@ -1120,7 +1155,16 @@ impl Lowering<'_> {
                     is_part_of_update: !counted,
                 });
             }
-            Stmt::Emit(emit) => (emit.0)(self.program)?,
+            Stmt::Emit(EmitCode::Plain(emit)) => emit(self.program)?,
+            Stmt::Emit(EmitCode::WithResolver(emit)) => {
+                let Some(resolver) = self.resolver.as_deref_mut() else {
+                    bail_error!(
+                        InternalError,
+                        "vdbe code: `emit(|program, resolver| ..)` needs `Code::emit_with`"
+                    );
+                };
+                emit(self.program, resolver)?
+            }
             Stmt::Op(op) => self.op(op, ())?,
             Stmt::Insert {
                 cursor,
@@ -2080,6 +2124,16 @@ mod tests {
         };
         // `break` leaves the body of the one row.
         assert_eq!(no_row, gone);
+    }
+
+    #[test]
+    fn emitter_with_a_resolver_needs_emit_with() {
+        let no_resolver = lower(|_| {
+            vdbe! {
+                emit(|_program, _resolver| Ok(()));
+            }
+        });
+        assert!(no_resolver.is_err_and(|err| err.to_string().contains("`Code::emit_with`")));
     }
 
     #[test]

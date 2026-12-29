@@ -772,13 +772,11 @@ fn emit_delete_insns<'a>(
         _ => None,
     };
 
-    let cdc_cursor_id = t_ctx.cdc_cursor_id;
-    let resolver_of_delete = RefCell::new(&mut t_ctx.resolver);
     row_delete(
         connection,
         program,
-        &resolver_of_delete,
-        cdc_cursor_id,
+        &t_ctx.resolver,
+        t_ctx.cdc_cursor_id,
         table_references,
         non_from_clause_subqueries,
         result_columns,
@@ -791,7 +789,7 @@ fn emit_delete_insns<'a>(
         returning_buffer,
         checks_fks,
     )
-    .emit(program)?;
+    .emit_with(program, &mut t_ctx.resolver)?;
 
     // Delete from the iteration index after deleting from the main table.
     if let Some(index) = iteration_index {
@@ -827,7 +825,7 @@ fn emit_delete_insns<'a>(
 fn row_delete<'a>(
     connection: &'a Arc<Connection>,
     program: &ProgramBuilder,
-    resolver: &'a RefCell<&mut Resolver>,
+    resolver: &Resolver,
     cdc_cursor_id: Option<usize>,
     table_references: &'a TableReferences,
     non_from_clause_subqueries: &'a mut [NonFromClauseSubquery],
@@ -852,7 +850,7 @@ fn row_delete<'a>(
     } else {
         indexes_written_by_delete(
             program,
-            &resolver.borrow(),
+            resolver,
             table_reference.namespace,
             &table_reference.table.legacy_name(),
         )
@@ -877,10 +875,10 @@ fn row_delete<'a>(
         // RESTRICT. CASCADE, SET NULL and SET DEFAULT wait until the row is
         // deleted.
         if {checks_fks} {
-            emit(|program| {
+            emit(|program, resolver| {
                 let actions = ForeignKeyActions::prepare_fk_delete_actions(
                     program,
-                    &mut resolver.borrow_mut(),
+                    resolver,
                     &table_reference.table.legacy_name(),
                     main_table_cursor_id,
                     rowid_reg,
@@ -895,10 +893,10 @@ fn row_delete<'a>(
             delete_virtual_row(virtual_cursor_id, rowid_reg);
         } else {
             // The index entries go before the row of the table.
-            emit(|program| {
+            emit(|program, resolver| {
                 for (index, index_cursor_id) in indexes {
                     index_entry_delete(
-                        &resolver.borrow(),
+                        resolver,
                         table_references,
                         main_table_cursor_id,
                         internal_id,
@@ -912,9 +910,9 @@ fn row_delete<'a>(
             });
             // The CDC table gets the row before the delete removes it.
             if let Some(cdc_cursor_id) = cdc_cursor_id {
-                emit(|program| emit_cdc_delete(
+                emit(|program, resolver| emit_cdc_delete(
                     program,
-                    &resolver.borrow(),
+                    resolver,
                     cdc_cursor_id,
                     table_reference.table.columns(),
                     main_table_cursor_id,
@@ -930,9 +928,7 @@ fn row_delete<'a>(
         // RETURNING see the post-delete table state, while direct column
         // references still resolve to the deleted row.
         if {!result_columns.is_empty()} {
-            emit(|program| {
-                let mut resolver = resolver.borrow_mut();
-                let resolver: &mut Resolver = &mut resolver;
+            emit(|program, resolver| {
                 let columns_start_reg = columns_start_reg.expect(
                     "columns_start_reg must be provided when there are triggers or RETURNING",
                 );
@@ -984,9 +980,9 @@ fn row_delete<'a>(
         // actions. Per SQLite docs, the parent row must be deleted before
         // they fire, so triggers during a cascade see the parent row as
         // already deleted.
-        emit(|program| fk_actions.take().fire_prepared_fk_delete_actions(
+        emit(|program, resolver| fk_actions.take().fire_prepared_fk_delete_actions(
             program,
-            &mut resolver.borrow_mut(),
+            resolver,
             connection,
             table_reference.namespace.database_id,
         ));
@@ -1046,9 +1042,6 @@ fn emit_delete_insns_when_triggers_present(
         .filter(|_| has_delete_triggers)
         .map(|btree_table| delete_firing_statement(btree_table, namespace));
 
-    let cdc_cursor_id = t_ctx.cdc_cursor_id;
-    let resolver_of_delete = RefCell::new(&mut t_ctx.resolver);
-    let resolver_of_delete = &resolver_of_delete;
     let code = vdbe! {
         // A rowid of the RowSet can have no row in the table any more.
         for row in main_table_cursor_id.row_at(Expr::Register(rowid_reg)) {
@@ -1063,22 +1056,13 @@ fn emit_delete_insns_when_triggers_present(
                 ));
             }
             if let Some(firing) = &firing {
-                emit(|program| {
-                    let before_triggers = resolver_of_delete
-                        .borrow()
-                        .triggers()
-                        .of(firing, TriggerTime::Before)?;
+                emit(|program, resolver| {
+                    let before_triggers = resolver.triggers().of(firing, TriggerTime::Before)?;
                     if before_triggers.is_empty() {
                         return Ok(());
                     }
                     let row = FiringRow::new(None, Some(old_registers()), skip_not_found_label);
-                    fire_triggers(
-                        program,
-                        &mut resolver_of_delete.borrow_mut(),
-                        firing,
-                        &before_triggers,
-                        &row,
-                    )
+                    fire_triggers(program, resolver, firing, &before_triggers, &row)
                 });
                 // The BEFORE DELETE triggers may have changed the table or
                 // deleted this row, so find the row again.
@@ -1089,8 +1073,8 @@ fn emit_delete_insns_when_triggers_present(
             row_delete(
                 connection,
                 program,
-                resolver_of_delete,
-                cdc_cursor_id,
+                {&t_ctx.resolver},
+                {t_ctx.cdc_cursor_id},
                 table_references,
                 non_from_clause_subqueries,
                 result_columns,
@@ -1104,27 +1088,18 @@ fn emit_delete_insns_when_triggers_present(
                 checks_fks,
             );
             if let Some(firing) = &firing {
-                emit(|program| {
-                    let after_triggers = resolver_of_delete
-                        .borrow()
-                        .triggers()
-                        .of(firing, TriggerTime::After)?;
+                emit(|program, resolver| {
+                    let after_triggers = resolver.triggers().of(firing, TriggerTime::After)?;
                     if after_triggers.is_empty() {
                         return Ok(());
                     }
                     let row = FiringRow::new(None, Some(old_registers()), skip_not_found_label);
-                    fire_triggers(
-                        program,
-                        &mut resolver_of_delete.borrow_mut(),
-                        firing,
-                        &after_triggers,
-                        &row,
-                    )
+                    fire_triggers(program, resolver, firing, &after_triggers, &row)
                 });
             }
         }
     };
-    code.emit(program)?;
+    code.emit_with(program, &mut t_ctx.resolver)?;
     program.preassign_label_to_next_insn(skip_not_found_label);
 
     Ok(())

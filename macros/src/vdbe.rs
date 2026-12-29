@@ -105,6 +105,12 @@
 //! `emit(|program| ..);` gives no value, and the Rust code returns
 //! `Result<()>`.
 //!
+//! The code is built before any Rust emitter runs, so two emitters cannot
+//! both capture one mutable reference. A statement
+//! `emit(|program, resolver| ..);` gets the `Resolver` when it runs
+//! instead: the caller lowers the code with `code.emit_with(program,
+//! resolver)`, and each such emitter gets that resolver in its turn.
+//!
 //! Conditions that Rust knows. A Rust `bool` in `{ }` is a condition that
 //! is known when the code is built: `if {has_index} { .. }`. The program
 //! gets only the block that runs, and no jump. In `&&` and `||`, such a
@@ -437,10 +443,10 @@ impl Parse for Stmt {
             parenthesized!(content in input);
             let mut closure: syn::ExprClosure = content.parse()?;
             closure.capture = Some(Token![move](closure.or1_token.span));
-            if closure.inputs.len() != 1 {
+            if !matches!(closure.inputs.len(), 1 | 2) {
                 return Err(syn::Error::new_spanned(
                     &closure.inputs,
-                    "expected `|program|`: Rust code that is a statement emits instructions and gives no value",
+                    "expected `|program|` or `|program, resolver|`: Rust code that is a statement emits instructions and gives no value",
                 ));
             }
             input.parse::<Token![;]>()?;
@@ -606,7 +612,12 @@ impl Stmt {
                 });
             },
             Self::Emit(closure) => {
-                quote!(__code.push(#tree::Stmt::Emit(#tree::EmitCode::new(#closure)));)
+                let new = if closure.inputs.len() == 2 {
+                    quote!(with_resolver)
+                } else {
+                    quote!(new)
+                };
+                quote!(__code.push(#tree::Stmt::Emit(#tree::EmitCode::#new(#closure)));)
             }
             Self::Insert {
                 cursor,
