@@ -798,14 +798,15 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 versions,
             } => {
                 // Each move of the cursor invalidates the record. While the cursor stays on
-                // the row, only a write of the own transaction or a rollback of it can change
+                // the row, only a write of the own transaction or its rollback can change
                 // what the cursor sees.
                 let has_current_record = self
                     .reusable_immutable_record
                     .as_ref()
                     .is_some_and(|record| !record.is_invalidated())
                     && self.tx_shared.writes.load(AtomicOrdering::SeqCst)
-                        == self.mvcc_peek_tx_writes;
+                        == self.mvcc_peek_tx_writes
+                    && !self.tx_shared.abort_now.load(AtomicOrdering::Acquire);
                 if has_current_record {
                     return Ok(IOResult::Done(self.reusable_immutable_record.as_ref()));
                 }

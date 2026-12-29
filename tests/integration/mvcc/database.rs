@@ -6991,6 +6991,26 @@ fn test_open_select_reads_its_row_again_after_the_transaction() {
     }
 }
 
+/// A statement that stays open after `ROLLBACK` returns the other rows of its snapshot, also
+/// if the connection writes a new row to the table.
+#[test]
+fn test_open_select_continues_after_a_rollback_and_a_write() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    let end_and_write = "ROLLBACK; INSERT INTO t VALUES (10, 'd')";
+    assert_eq!(
+        scan_with_write_after_rows(conn, "SELECT id, v FROM t", 1, conn, end_and_write),
+        "1|a,2|b,3|c"
+    );
+    assert_eq!(get_rows(conn, "SELECT id FROM t").len(), 4);
+}
+
 /// Steps `scan_sql` on `conn` and runs `write_sql` on `writer` once the scan has
 /// returned `rows_before_write` rows. Returns the rows, with columns joined by `|`.
 fn scan_with_write_after_rows(
