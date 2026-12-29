@@ -1,10 +1,12 @@
 use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
+use super::affinity::Affinity;
+use super::execute::apply_affinity_char;
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
 use crate::alloc::{TryClone, TryReserveError};
 use crate::types::{AggContext, ImmutableRecord, NanPolicy, RecordBuf, Text, ValueIterator};
-use crate::{Numeric, Value};
+use crate::{turso_debug_assert, Numeric, Value};
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
 /// dialect rule; general mutation uses a guard before another instruction reads it.
@@ -88,6 +90,16 @@ impl Registers {
     {
         for register in &mut self.values[range] {
             register.set_null();
+        }
+    }
+
+    /// Aborts the aggregates of native extensions. NULL is never NaN, so this
+    /// write needs no guard.
+    pub(super) fn clear_native_aggregates(&mut self) {
+        for register in &mut self.values {
+            if matches!(register, Register::Aggregate(AggContext::Native(_))) {
+                register.set_null();
+            }
         }
     }
 
@@ -273,6 +285,22 @@ impl Registers {
             .get_disjoint_mut([src, dst])
             .expect("Copy source and destination registers are distinct");
         dst.try_clone_from(src)
+    }
+
+    /// Applies the affinity characters in `affinities` to the registers that
+    /// start at register `start`. An affinity can convert a text to a number,
+    /// but no text is the number NaN, so this write needs no guard.
+    #[inline]
+    pub(super) fn apply_affinities(&mut self, start: usize, affinities: &str) {
+        let registers = &mut self.values[start..start + affinities.len()];
+        for (register, &affinity) in registers.iter_mut().zip(affinities.as_bytes()) {
+            apply_affinity_char(register, Affinity::from_char_code(affinity));
+            turso_debug_assert!(
+                self.nan_policy == NanPolicy::Preserve
+                    || !matches!(register, Register::Value(value) if value.is_nan()),
+                "an affinity made a NaN"
+            );
+        }
     }
 
     /// The integer that register `index` holds, to change in place. Returns

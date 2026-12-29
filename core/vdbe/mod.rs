@@ -4332,7 +4332,7 @@ impl Program {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
-        crate::native_ext::abort_aggregates(&mut state.registers.write(..));
+        state.registers.clear_native_aggregates();
         state.explicit_checkpoint_guard = None;
         // PRAGMA journal_mode owns its MVCC checkpoint in active_op_state rather
         // than commit_state. Clean it before transaction abort logic inspects
