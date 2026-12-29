@@ -34,19 +34,19 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
   17  NoConflict      0  19   7  1                               0  key=r[7..7]
   18  Halt         2067   0   0  tree.k                          0  ABORT
   19  MakeRecord      3   3   6                                  0  r[6]=mkrec(r[3..5])
-  20  IsNull          5  31   0                                  0  if (r[5]==NULL) goto 31
-  21  Ne              5   4  23  Binary                          0  if r[5]!=r[4] goto 23
-  22  Goto            0  31   0                                  0
-  23  OpenRead        2  17   0  k(2,B)                          0  =sqlite_autoindex_tree_1, root=17, iDb=0
-  24  Copy            5   9   0                                  0  r[9]=r[5]
-  25  Affinity        9   1   0                                  0  r[9..10] = B
-  26  Found           2  29   9                                  0  if found goto 29
-  27  Halt          787   0   0  FOREIGN KEY constraint failed   0  ABORT
-  28  Goto            0  29   0                                  0
-  29  Close           2   0   0                                  0
-  30  Goto            0  31   0                                  0
-  31  MakeRecord      7   2  10                                  0  r[10]=mkrec(r[7..8]); for sqlite_autoindex_tree_1
-  32  IdxInsert       0  10   7                                  6  key=r[10]
+  20  MakeRecord      7   2   9                                  0  r[9]=mkrec(r[7..8]); for sqlite_autoindex_tree_1
+  21  IsNull          5  32   0                                  0  if (r[5]==NULL) goto 32
+  22  Ne              5   4  24  Binary                          0  if r[5]!=r[4] goto 24
+  23  Goto            0  32   0                                  0
+  24  OpenRead        2  17   0  k(2,B)                          0  =sqlite_autoindex_tree_1, root=17, iDb=0
+  25  Copy            5  10   0                                  0  r[10]=r[5]
+  26  Affinity       10   1   0                                  0  r[10..11] = B
+  27  Found           2  30  10                                  0  if found goto 30
+  28  Halt          787   0   0  FOREIGN KEY constraint failed   0  ABORT
+  29  Goto            0  30   0                                  0
+  30  Close           2   0   0                                  0
+  31  Goto            0  32   0                                  0
+  32  IdxInsert       0   9   7                                  6  key=r[9]
   33  Insert          1   6   2  tree                            8  intkey=r[2] data=r[6]
   34  Goto            0  35   0                                  0
   35  Goto            0  36   0                                  0
