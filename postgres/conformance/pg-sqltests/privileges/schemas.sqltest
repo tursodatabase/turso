@@ -2001,3 +2001,51 @@ test a-column-default-may-not-name-a-type-of-a-schema-without-usage {
 expect error {
     permission denied for schema su
 }
+
+test select-into-reports-an-unknown-column-before-the-schema {
+    CREATE SCHEMA ps_into_col_s;
+    CREATE TABLE ps_into_col_s.t (a int);
+    CREATE ROLE ps_into_col;
+    SET ROLE ps_into_col;
+    SELECT nocol INTO ps_into_col_s.x;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test select-into-without-create-on-the-schema {
+    CREATE SCHEMA ps_into_s;
+    CREATE TABLE ps_into_s.t (a int);
+    CREATE ROLE ps_into;
+    SET ROLE ps_into;
+    SELECT 1 AS a INTO ps_into_s.x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ps_into_s
+}
+
+test create-table-as-reports-a-taken-name-before-the-schema {
+    CREATE SCHEMA ps_ctas_s;
+    CREATE TABLE ps_ctas_s.t (a int);
+    CREATE ROLE ps_ctas;
+    SET ROLE ps_ctas;
+    CREATE TABLE ps_ctas_s.t AS SELECT 1 AS a;
+}
+@sqlstate 42P07
+expect error {
+    relation "t" already exists
+}
+
+test create-sequence-reports-a-wrong-option-before-the-schema {
+    CREATE SCHEMA ps_seq_s;
+    CREATE TABLE ps_seq_s.t (a int);
+    CREATE ROLE ps_seq;
+    SET ROLE ps_seq;
+    CREATE SEQUENCE ps_seq_s.x INCREMENT 0;
+}
+@sqlstate 22023
+expect error {
+    INCREMENT must not be zero
+}

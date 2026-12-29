@@ -1560,6 +1560,15 @@ pub(super) fn translate_create_table(
         return Ok(());
     }
 
+    // `roles::check_statement_privileges` skips CREATE TABLE AS, so that an error of the query
+    // comes before the missing privilege.
+    if ctas_info.is_some() && !temporary {
+        if matches!(program.get_query_mode(), crate::QueryMode::Normal) {
+            super::check_tx_read_only(connection)?;
+        }
+        super::roles::check_create_in_schema(resolver, &tbl_name)?;
+    }
+
     // Like SQLite, the body is only checked when the table is really created,
     // so IF NOT EXISTS on an existing table succeeds whatever the body says.
     validate(&body, &normalized_tbl_name, namespace, resolver, connection)?;
