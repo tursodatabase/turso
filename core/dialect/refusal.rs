@@ -76,6 +76,43 @@ pub enum Refusal<'a> {
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
+    /// ALTER TABLE DROP COLUMN of a column that core cannot remove from the table, because
+    /// of `reason`. PostgreSQL drops the column, and the constraints and indexes that use
+    /// it. Turso fails with 0A000.
+    /// - `table`: as written.
+    DropOfColumn {
+        table: &'a str,
+        column: &'a str,
+        reason: DropOfColumnReason<'a>,
+    },
+}
+
+/// Why core cannot remove a column from its table ([Refusal::DropOfColumn]).
+#[derive(Debug, Clone, Copy)]
+pub enum DropOfColumnReason<'a> {
+    /// The table has no other column.
+    OnlyColumn,
+    /// Each other column of the table is a generated column.
+    OnlyGeneratedColumnsLeft,
+    /// The column is in the PRIMARY KEY.
+    PrimaryKey,
+    /// The column is in a UNIQUE constraint.
+    Unique,
+    /// The column is a key of `index`.
+    /// - `position`: of the key in the index, from 0.
+    /// - `table_position`: of the column in the table, from 0.
+    IndexKey {
+        index: &'a str,
+        position: usize,
+        table_position: usize,
+    },
+    /// An expression of `index` reads the column, such as `(a + 1)`.
+    IndexExpression { index: &'a str },
+    /// The WHERE clause of `index` reads the column.
+    PartialIndexWhere { index: &'a str },
+    /// A CHECK constraint of the table or of another column reads the column, such as
+    /// `CHECK (a < b)`.
+    Check,
 }
 
 impl Refusal<'_> {
@@ -104,6 +141,11 @@ impl Refusal<'_> {
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::ReservedObjectName { .. } => LimboError::ParseError,
+            Self::DropOfColumn {
+                reason: DropOfColumnReason::IndexExpression { .. },
+                ..
+            } => LimboError::UndefinedColumn,
+            Self::DropOfColumn { .. } => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -181,6 +223,40 @@ impl Refusal<'_> {
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
             }
+            Self::DropOfColumn {
+                table,
+                column,
+                reason,
+            } => match reason {
+                DropOfColumnReason::OnlyColumn => {
+                    format!("cannot drop column \"{column}\": no other columns exist")
+                }
+                DropOfColumnReason::OnlyGeneratedColumnsLeft => format!(
+                    "error in table {table} after drop column: must have at least one non-generated column"
+                ),
+                DropOfColumnReason::PrimaryKey => {
+                    format!("cannot drop column \"{column}\": PRIMARY KEY")
+                }
+                DropOfColumnReason::Unique => {
+                    format!("cannot drop column \"{column}\": UNIQUE")
+                }
+                DropOfColumnReason::IndexKey {
+                    index,
+                    position,
+                    table_position,
+                } => format!(
+                    "cannot drop column \"{column}\": it is referenced in the index {index}; position in index is {position}, position in table is {table_position}"
+                ),
+                DropOfColumnReason::IndexExpression { index } => format!(
+                    "error in index {index} after drop column: no such column: {column}"
+                ),
+                DropOfColumnReason::PartialIndexWhere { .. } => {
+                    format!("cannot drop column \"{column}\": indexed")
+                }
+                DropOfColumnReason::Check => {
+                    format!("error in table {table} after drop column: no such column: {column}")
+                }
+            },
         })
     }
 }

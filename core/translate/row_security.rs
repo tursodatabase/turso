@@ -824,7 +824,7 @@ pub(super) fn translate_drop_policy(
 }
 
 /// Policies refer to the columns of their table by name, so a column that a
-/// policy uses cannot be renamed, dropped or redefined.
+/// policy uses cannot be renamed or redefined.
 pub(super) fn reject_change_of_policy_column(
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -852,19 +852,23 @@ pub(super) fn reject_change_of_policy_column(
         {
             let mut expr = expr.clone();
             replace_scalar_selects(&mut expr);
-            bind_self_reference(
+            // The analysis of a definition keeps the policy as written. The bind that a
+            // statement runs can remove a part of it, and the columns in that part.
+            // Example: `true OR owner = current_user` uses `owner`.
+            crate::translate::expr::analyze_stored_expression(
                 &mut expr,
-                &table,
-                TableInternalId::SELF_TABLE,
+                crate::AnalyzedExpression::Policy(&table),
                 namespace,
-                SelfReference::RowSecurityPolicy,
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
-                bail_parse_error!(
+                // FIXME(pg-policy-expressions): PostgreSQL stores a policy as an expression
+                // tree, in which a column is a number, so it renames the column. Core stores
+                // the text of the policy, in which the column is a name.
+                return Err(LimboError::NotSupported(format!(
                     "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
                     policy.name
-                );
+                )));
             }
         }
     }
@@ -944,16 +948,16 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    bail_parse_error!("subqueries in policies are not supported")
+                    bail_error!(NotSupported, "subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_)) => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
                 if !crate::schema::ident::same(

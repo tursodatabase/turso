@@ -41,8 +41,8 @@ use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
-    compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, SeekResult, Text,
+    compare_immutable, compare_immutable_iter, compare_record, AsValueRef, Extendable,
+    IOCompletions, IOResult, ImmutableRecord, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -5523,12 +5523,11 @@ pub(super) fn op_program(
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
                 // cached statements by storing them key'd by the state.pc if we are in a loop
                 let pc_key = state.pc as usize;
-                let mut statement = if let Some(mut cached) = state
+                let mut statement = if let Some(cached) = state
                     .subprogram_stmt_cache
                     .as_deref_mut()
                     .and_then(|cache| cache.remove(&pc_key))
                 {
-                    cached.reset_for_subprogram_reuse();
                     cached
                 } else {
                     new_subprogram_statement(&subprogram, connection, pager)?
@@ -5687,6 +5686,10 @@ pub(super) fn op_program(
                 // Only cache on clean completion - aborted statements have dirty
                 // internal state and cannot be safely reused.
                 if !subprogram_aborted {
+                    // Closes the cursors now, as SQLite does when a trigger
+                    // program halts. While a cursor is open, each write to its
+                    // table by another cursor must save its position.
+                    statement.reset_for_subprogram_reuse();
                     let pc_key = state.pc as usize;
                     state
                         .subprogram_stmt_cache
@@ -9620,14 +9623,9 @@ pub(super) fn op_sorter_compare(
         insn
     );
 
-    let previous_sorter_values = {
-        let Register::Record(record) = &state.registers[*sorted_record_reg] else {
-            mark_unlikely();
-            return Err(
-                LimboError::InternalError("Sorted record must be a record".to_string()).into(),
-            );
-        };
-        &record.get_values_range(0..*num_regs)?
+    let Register::Record(previous) = &state.registers[*sorted_record_reg] else {
+        mark_unlikely();
+        return Err(LimboError::InternalError("Sorted record must be a record".to_string()).into());
     };
 
     // Inlined `state.get_cursor` to prevent borrowing conflit with `state.registers`
@@ -9644,17 +9642,16 @@ pub(super) fn op_sorter_compare(
         return Err(LimboError::InternalError("Sorter must have a record".to_string()).into());
     };
 
-    let current_sorter_values = &current_sorter_record.get_values_range(0..*num_regs)?;
-    // If the current sorter record has a NULL in any of the significant fields, the comparison is not equal.
-    let is_equal = current_sorter_values
-        .iter()
-        .all(|v| !matches!(v, ValueRef::Null))
-        && compare_immutable(
-            previous_sorter_values,
-            current_sorter_values,
-            cursor.key_info(),
-        )?
-        .is_eq();
+    // The sort can have more keys than the comparison: CREATE UNIQUE INDEX
+    // also sorts by rowid.
+    let key_info = &cursor.key_info()[..*num_regs];
+    // A NULL in any of the compared fields makes the records different.
+    let is_equal =
+        compare_immutable_iter(previous.iter()?, current_sorter_record.iter()?, key_info)?.is_eq()
+            && !current_sorter_record
+                .iter()?
+                .take(*num_regs)
+                .any(|value| matches!(value, Ok(ValueRef::Null)));
     if is_equal {
         state.pc += 1;
     } else {
@@ -12196,7 +12193,6 @@ pub(super) fn op_delete(
 #[derive(Debug)]
 pub(super) enum OpIdxDeleteState {
     Seeking,
-    Verifying,
     Deleting,
 }
 pub(super) fn op_idx_delete(
@@ -12279,23 +12275,6 @@ pub(super) fn op_idx_delete(
                     state.active_op_state.clear();
                     return Ok(InsnFunctionStepResult::Step);
                 }
-                *state.active_op_state.idx_delete() = OpIdxDeleteState::Verifying;
-            }
-            OpIdxDeleteState::Verifying => {
-                let rowid = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.rowid())
-                };
-
-                if rowid.is_none() && *raise_error_if_no_matching_entry {
-                    let reg_values = (*start_reg..*start_reg + *num_regs)
-                        .map(|i| &state.registers[i])
-                        .collect::<Vec<_>>();
-                    return Err(LimboError::Corrupt(format!(
-                        "IdxDelete: no matching index entry found for key while verifying: {reg_values:?}"
-                    )).into());
-                }
                 *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
             }
             OpIdxDeleteState::Deleting => {
@@ -12321,7 +12300,10 @@ pub(super) enum OpIdxInsertState {
     /// Optional unique constraint check done before an insert.
     UniqueConstraintCheck,
     /// Main insert step. This is always performed.
-    Insert,
+    Insert {
+        /// The index does not hold the key, because a seek did not find it.
+        key_is_new: bool,
+    },
 }
 
 pub(super) fn op_idx_insert(
@@ -12383,14 +12365,20 @@ pub(super) fn op_idx_insert(
                 panic!("IdxInsert: not a BTreeIndex cursor");
             };
 
+            // APPEND: SeekEnd put the cursor after the last entry, and the key
+            // is larger than every key of the index. The spec of
+            // `BTreeCursor::insert_into_page` compares it with the last entry.
+            //
             // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
             // Skip the redundant seek and go directly to insert.
             // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
             //
             // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
             // (since NULLs can't conflict), so we must fall back to seeking here.
-            if flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()? {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+            if flags.has(IdxInsertFlags::APPEND)
+                || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+            {
+                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert { key_is_new: true };
                 return Ok(InsnFunctionStepResult::Step);
                 // Fall through to do the seek since NoConflict skipped it due to NULLs
             }
@@ -12409,12 +12397,13 @@ pub(super) fn op_idx_insert(
                     *state.active_op_state.idx_insert() = if index_meta.unique {
                         OpIdxInsertState::UniqueConstraintCheck
                     } else {
-                        OpIdxInsertState::Insert
+                        OpIdxInsertState::Insert { key_is_new: false }
                     };
                     Ok(InsnFunctionStepResult::Step)
                 }
                 SeekInternalResult::NotFound => {
-                    *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                    *state.active_op_state.idx_insert() =
+                        OpIdxInsertState::Insert { key_is_new: true };
                     Ok(InsnFunctionStepResult::Step)
                 }
                 SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
@@ -12431,20 +12420,17 @@ pub(super) fn op_idx_insert(
                 };
                 // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
                 // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
-                let existing_key = if has_rowid {
-                    let count = record.column_count();
-                    &record.get_values_range(0..count.saturating_sub(1))?
-                } else {
-                    &record.get_values()?[..]
-                };
-                let inserted_key_vals = &record_to_insert.get_values()?;
-                if existing_key.len() != inserted_key_vals.len() {
+                let existing_key_len = record.column_count().saturating_sub(usize::from(has_rowid));
+                if existing_key_len != record_to_insert.column_count() {
                     break 'i false;
                 }
 
-                let conflict =
-                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)?
-                        == std::cmp::Ordering::Equal;
+                let conflict = compare_immutable_iter(
+                    record.iter()?,
+                    record_to_insert.iter()?,
+                    &index_info.key_info,
+                )?
+                .is_eq();
                 if conflict {
                     if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
                         break 'i true;
@@ -12462,18 +12448,22 @@ pub(super) fn op_idx_insert(
                 state.active_op_state.clear();
                 Ok(InsnFunctionStepResult::Step)
             } else {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                *state.active_op_state.idx_insert() =
+                    OpIdxInsertState::Insert { key_is_new: false };
                 Ok(InsnFunctionStepResult::Step)
             }
         }
-        OpIdxInsertState::Insert => {
+        OpIdxInsertState::Insert { key_is_new } => {
             {
+                let record = record_to_insert.as_record_ref();
+                let key = if key_is_new {
+                    BTreeKey::NewIndexKey(record)
+                } else {
+                    BTreeKey::IndexKey(record)
+                };
                 let cursor = get_cursor!(state, cursor_id);
                 let cursor = cursor.as_btree_mut();
-                return_if_io!(
-                    state,
-                    cursor.insert(&BTreeKey::new_index_key(record_to_insert.as_record_ref()))
-                );
+                return_if_io!(state, cursor.insert(&key));
             }
             if flags.has(IdxInsertFlags::NCHANGE) {
                 state.record_rows_written(1);
@@ -12552,6 +12542,20 @@ fn new_rowid_inner(
     const MAX_ROWID: i64 = i64::MAX;
     const MAX_ATTEMPTS: u32 = 100;
     let has_mv_store = state.mv_store(connection).is_some();
+    if !has_mv_store && state.active_op_state.is_idle() {
+        let cursor = state.get_cursor(*cursor).as_btree_mut() as &mut dyn Any;
+        let new_rowid = cursor
+            .downcast_mut::<BTreeCursor>()
+            .and_then(BTreeCursor::rowid_after_last_row_of_current_page);
+        if let Some(new_rowid) = new_rowid {
+            if *prev_largest_reg > 0 {
+                state.registers.set_int(*prev_largest_reg, new_rowid - 1);
+            }
+            state.registers.set_int(*rowid_reg, new_rowid);
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
+        }
+    }
     loop {
         match *state.active_op_state.new_rowid() {
             OpNewRowidState::Start => {
@@ -13064,8 +13068,8 @@ pub(super) fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
-    // main database takes the fast paths that op_open_read also uses.
+    // A write statement runs OpenWrite for its table and for each of its indexes,
+    // so the main database takes the fast paths that op_open_read also uses.
     let pager = pager_for_db(connection, pager, *db)?;
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
@@ -14762,12 +14766,15 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     };
                     let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
-                        schema.handle_schema_row(
-                            &row.ty,
-                            &row.name,
-                            &row.tbl_name,
-                            row.root_page,
-                            row.sql.as_deref(),
+                        dialect.catalog().add_stored_row(
+                            schema,
+                            &crate::dialect::StoredSchemaRow {
+                                kind: &row.ty,
+                                name: &row.name,
+                                table_name: &row.tbl_name,
+                                root_page: row.root_page,
+                                definition: row.sql.as_deref(),
+                            },
                             &syms,
                             &mut unbuilt,
                             &attached_resolver,
@@ -14786,7 +14793,8 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     if let Some(cookie) = temp_schema_cookie {
                         schema.schema_version = cookie;
                     }
-                    schema.populate_views_then_indices(
+                    dialect.catalog().build_views_and_indexes(
+                        schema,
                         &dialect,
                         &syms,
                         unbuilt,

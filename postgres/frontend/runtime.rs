@@ -921,11 +921,11 @@ impl DialectScalarFunc for DomainTest {
         let domain = format_type_be(&typer, self.domain)?;
         Err(match &self.check {
             None => ereport(
-                turso_pg_catalog::errcodes::ERRCODE_NOT_NULL_VIOLATION,
+                turso_pg_parser::errcodes::ERRCODE_NOT_NULL_VIOLATION,
                 format!("domain {domain} does not allow null values"),
             ),
             Some(constraint) => ereport(
-                turso_pg_catalog::errcodes::ERRCODE_CHECK_VIOLATION,
+                turso_pg_parser::errcodes::ERRCODE_CHECK_VIOLATION,
                 format!("value for domain {domain} violates check constraint \"{constraint}\""),
             ),
         })

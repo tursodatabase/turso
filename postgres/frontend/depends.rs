@@ -61,7 +61,7 @@ use turso_core::CatalogApply;
 
 use turso_core::schema::RelationKind;
 use turso_core::Connection;
-use turso_pg_catalog::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
+use turso_pg_parser::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
 use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::catalog_table::catalog;

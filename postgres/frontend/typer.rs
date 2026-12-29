@@ -652,6 +652,10 @@ impl StatementTyper for PgStatementTyper {
         self.0.leave_sql_body();
     }
 
+    fn simplify(&self, expr: &mut ast::Expr) {
+        self.0.simplify(expr);
+    }
+
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,

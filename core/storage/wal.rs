@@ -4447,10 +4447,10 @@ impl Wal for WalFile {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode)
             .inspect_err(|e| {
                 tracing::debug!("WAL checkpoint failed: {e}");
-                let _ = self.checkpoint_guard.write().take();
-                if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
-                    oc.state = CheckpointState::Start;
-                }
+                // Also drop the pages that the failed checkpoint read.
+                // Otherwise the next checkpoint of this connection writes
+                // these old page images to the database file.
+                self.abort_checkpoint();
             })
     }
 
@@ -4469,10 +4469,9 @@ impl Wal for WalFile {
         )
         .inspect_err(|e| {
             tracing::debug!("WAL checkpoint failed: {e}");
-            let _ = self.checkpoint_guard.write().take();
-            if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
-                oc.state = CheckpointState::Start;
-            }
+            // Also drop the pages that the failed checkpoint read. See
+            // `checkpoint`.
+            self.abort_checkpoint();
         })
     }
 
@@ -5656,6 +5655,12 @@ impl WalFile {
                         let oc = guard.get_or_insert_with(|| {
                             Box::new(OngoingCheckpoint::new(self.io.current_time_monotonic()))
                         });
+                        // A page that an earlier checkpoint read can be older than
+                        // the page that the database file holds now.
+                        turso_assert!(
+                            oc.pending_writes.is_empty(),
+                            "checkpoint starts with pages from an earlier checkpoint"
+                        );
                         oc.max_frame = max_frame;
                         oc.min_frame = nbackfills + 1;
                         (oc.min_frame, oc.max_frame)

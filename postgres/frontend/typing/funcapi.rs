@@ -7,7 +7,7 @@ use turso_ast::{
     CollationId, ColumnConstraint, ColumnTypes, DialectType, Expr, TableCallColumns, Typed,
     ValueType,
 };
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{

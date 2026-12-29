@@ -1450,6 +1450,10 @@ pub(super) enum DmlSafetyReason {
     /// removes rows of a child or parent table. SQLite then collects the rowids first and
     /// writes the rows in rowid order.
     ForeignKeyChange,
+    /// The UPDATE scans an index where SQLite scans the table, and the order of the rows can
+    /// change the result. The rowids are collected first, so that the rows are written in rowid
+    /// order.
+    ScanOrder,
 }
 
 /// Safety decisions made while planning UPDATE/DELETE.

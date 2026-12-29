@@ -14,11 +14,11 @@ use turso_pg::{
     split_statements, sql_parse_error, sqlstate_error, PgConnection, StatementResultKind,
     TransactionState,
 };
-use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
-};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
+use turso_pg_parser::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
+};
 use turso_pg_parser::ParseResult;
 
 use pgwire::api::auth::{
@@ -1048,7 +1048,7 @@ fn bind_portal_parameters<S: Clone>(
             Some(bytes) => {
                 let text = std::str::from_utf8(bytes).map_err(|_| {
                     wire_error(
-                        turso_pg_catalog::errcodes::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
+                        turso_pg_parser::errcodes::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
                         "invalid byte sequence for encoding \"UTF8\"".to_string(),
                     )
                 })?;
@@ -1190,7 +1190,7 @@ fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_pg_catalog::errcodes::{
+    use turso_pg_parser::errcodes::{
         ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
     };
 

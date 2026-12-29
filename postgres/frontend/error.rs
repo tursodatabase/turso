@@ -2,7 +2,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied, Reason}
 use turso_core::{
     ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
 };
-use turso_pg_catalog::errcodes::*;
+use turso_pg_parser::errcodes::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -175,7 +175,7 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
 /// ends it.
 pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
     sqlstate_error(
-        turso_pg_catalog::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
+        turso_pg_parser::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of transaction block",
         None,
     )
@@ -557,36 +557,17 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
-        || (msg.starts_with("error in table ")
-            && msg.contains(" after drop column: no such column"))
-    {
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
-    } else if msg.starts_with("cannot INSERT into generated column ")
+    if msg.starts_with("cannot INSERT into generated column ")
         || msg.starts_with("cannot UPDATE generated column ")
         || is_identity_write_error(msg)
     {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("cannot compare type ") {
-        // tursopg refuses comparisons that PostgreSQL may run, and it does not know
-        // which ones. PostgreSQL itself reports 42883 for some of these, so this
-        // code differs from 42883 only where PostgreSQL also refuses.
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change ownership of identity sequence")
-        || msg == "subqueries in policies are not supported"
-        || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
-        || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
     } else {
@@ -801,44 +782,12 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            (
-                "SELECT DISTINCT ON with a volatile function in the select list is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
             ("\"t\" is not a sequence", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t\" is not an index", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t_x\" is an index", ERRCODE_WRONG_OBJECT_TYPE),
             (
-                "cannot change ownership of identity sequence",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "subqueries in policies are not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "cannot change column \"c\" of table \"t\" because policy \"p\" uses it",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "error in table t after drop column: no such column: a",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
             ),
             (
                 "cannot INSERT into generated column \"b\"",

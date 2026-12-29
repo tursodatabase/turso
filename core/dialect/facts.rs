@@ -218,12 +218,6 @@ pub struct SchemaFacts {
     /// its id to [crate::schema::Schema::load_namespace_names] when the schema is loaded.
     pub default_namespaces: &'static [(NamespaceId, &'static str)],
 
-    /// The tables that hold the dialect's catalog rows, such as PostgreSQL's `pg_type` and
-    /// `pg_enum` rows for `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and
-    /// gives their rows to [crate::dialect::Dialect::apply_schema_state_rows] before it builds
-    /// the other tables ([crate::schema::SchemaRowsPart]).
-    pub state_tables: &'static [&'static str],
-
     /// Whether core registers its built-in table-valued function modules, such as
     /// `generate_series`. `json_each` is in every dialect's schema. PostgreSQL has its own
     /// functions in FROM: `SELECT * FROM generate_series(1, 3)` calls the `pg_proc` function.
@@ -288,7 +282,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         supports_namespaces: false,
         catalog_namespace_name: None,
         default_namespaces: &[],
-        state_tables: &[],
         registers_engine_table_modules: true,
         binds_names_at_create: false,
     },

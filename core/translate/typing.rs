@@ -137,6 +137,13 @@ impl TyperHandle {
         self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
     }
 
+    /// Calls [StatementTyper::simplify]. Does nothing for a statement with no typer.
+    pub(super) fn simplify(&self, expr: &mut Expr) {
+        if let Some(typing) = &self.0 {
+            typing.typer.borrow().simplify(expr);
+        }
+    }
+
     /// Calls [StatementTypingState::assign_insert_value].
     pub(super) fn assign_insert_value<'c>(
         &self,

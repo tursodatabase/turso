@@ -56,13 +56,13 @@ use turso_core::{
 };
 
 use turso_core::MAIN_DB_ID;
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
+use turso_pg_parser::errcodes::{
     ERRCODE_DUPLICATE_OBJECT, ERRCODE_DUPLICATE_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_GRANT_OPERATION,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_UNDEFINED_TABLE,
 };
-use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
 
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef, StoredColumns};
@@ -1059,6 +1059,12 @@ pub(crate) fn row_security_policies<'a>(
 #[derive(Debug)]
 pub(crate) struct PostgresCatalog;
 
+// FIXME(pg-stored-text): `build_schema` goes to the catalog of SQLite, because tursopg
+// stores the text of each table and of each index in `sqlite_schema`, and the catalog of
+// SQLite builds them from that text. When the rows of `pg_class`, `pg_attribute` and
+// `pg_index` hold the whole definition, write `build_schema` here and build the tables
+// and the indexes from those rows.
+#[turso_macros::delegate(to = SqliteCatalog)]
 impl Catalog for PostgresCatalog {
     fn emit(
         &self,
@@ -1510,6 +1516,18 @@ impl Catalog for PostgresCatalog {
 
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
+    }
+
+    fn state_tables(&self) -> &'static [&'static str] {
+        crate::schema_state::RECOVERED_TABLES
+    }
+
+    fn apply_state_rows(
+        &self,
+        schema: &mut Schema,
+        rows: &[turso_core::dialect::SchemaStateRow],
+    ) -> turso_core::Result<()> {
+        crate::schema_state::apply_recovered_rows(schema, rows)
     }
 }
 

@@ -181,7 +181,10 @@ where
 
     fn uses_no_index(mut self) -> Self {
         let details = self.subject().plan_details();
-        if details.iter().any(|d| d.contains("USING INDEX")) {
+        if details
+            .iter()
+            .any(|d| d.contains("USING INDEX") || d.contains("USING COVERING INDEX"))
+        {
             let expression = self.expression().to_string();
             self.do_fail_with_message(plan_failure(&expression, "use no index", &details));
         }

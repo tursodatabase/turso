@@ -8,7 +8,7 @@ use super::common;
 
 use common::*;
 use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 #[test]
 fn arithmetic_operators() {
@@ -228,18 +228,10 @@ fn boolean_expressions() {
     t.expr("b OR t", or(col("b"), col("t")));
     t.expr("b AND 't'", and(col("b"), s("t")));
     t.expr("b AND NULL", and(col("b"), null()));
-    // PostgreSQL keeps both arms here and its planner drops the right arm. Core computes both
-    // arms, so the typer drops it: `SELECT true OR 1 / 0 = 1` then returns true.
-    t.expr_differs(
-        "true OR b",
-        or(tru(), col("b")),
-        "(const 16 -1 0 \"t\") :: 16 -1 0",
-    );
-    t.expr_differs(
-        "false AND b",
-        and(fals(), col("b")),
-        "(const 16 -1 0 \"f\") :: 16 -1 0",
-    );
+    // The typer keeps both arms, as PostgreSQL's parse analysis does. Its planner step drops
+    // the right arm (simplify_bool_arms).
+    t.expr("true OR b", or(tru(), col("b")));
+    t.expr("false AND b", and(fals(), col("b")));
     t.expr("b OR true", or(col("b"), tru()));
     t.expr("b AND 'x'", and(col("b"), s("x")));
     t.expr("b IS TRUE", bool_test(col("b"), BooleanTest::IsTrue));

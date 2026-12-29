@@ -13,7 +13,8 @@ use turso_ast::{
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
     UnaryOperator, Unresolved, ValueType,
 };
-use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
+use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+use turso_pg_parser::errcodes;
 
 use crate::functions::anytime_typmod_check;
 use crate::functions::anytimestamp_typmod_check;
@@ -993,14 +994,6 @@ impl ParseState<'_> {
         let opname = if or { "OR" } else { "AND" };
         let left = self.coerce_to_boolean(left, opname)?;
         let right = self.coerce_to_boolean(right, opname)?;
-        // Core computes both arms, so `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's parse
-        // analysis keeps both arms, and its planner drops the right one and returns true.
-        // FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for
-        // a written TRUE or FALSE. Constant folding in the planner replaces this, and also
-        // folds `1 = 1 OR x`.
-        if constant_bool(&left) == Some(or) && can_drop_arm(&right) {
-            return Ok(left);
-        }
         Ok(make_bool_expr(or, left, right))
     }
 
@@ -1507,6 +1500,40 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
         found = found || contain_vars_of_level(cx, child)
     });
     found
+}
+
+/// The part of PostgreSQL's planner that core needs before it runs a typed expression
+/// (`eval_const_expressions`). Core computes both arms of AND and OR, so
+/// `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's planner drops the right arm and returns
+/// true. PostgreSQL's parse analysis keeps both arms: pg_depend has the columns of the right
+/// arm, and pg_get_expr prints it.
+// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
+// written TRUE or FALSE. Constant folding in the planner replaces this, and also folds
+// `1 = 1 OR x`.
+pub(super) fn simplify_bool_arms(expr: &mut Expr) {
+    if let Expr::Typed(node) = expr {
+        match &mut **node {
+            // Core ran this step on an aggregate call and on the body of an SQL function when
+            // it bound them, and then it inlined the SQL function calls in them. PostgreSQL
+            // computes a constant argument before it inlines a body, so an arm that has an
+            // argument in the place of a `$n` must stay.
+            Typed::Aggregate { .. } => return,
+            Typed::InlinableCall { call, body: _ } => return simplify_bool_arms(call),
+            _ => {}
+        }
+    }
+    let mut visit = |child: &mut Expr| -> Result<()> {
+        simplify_bool_arms(child);
+        Ok(())
+    };
+    for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
+    let Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) = expr else {
+        return;
+    };
+    let or = matches!(operator, Operator::Or);
+    if constant_bool(left) == Some(or) && can_drop_arm(right) {
+        *expr = std::mem::take(&mut **left);
+    }
 }
 
 /// Returns the value of a non-NULL boolean constant.

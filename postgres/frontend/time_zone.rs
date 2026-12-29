@@ -1,7 +1,7 @@
 //! The `TimeZone` setting of a session.
 
 use turso_core::LimboError;
-use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
+use turso_pg_parser::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
 
 use crate::error::sqlstate_error;
 
