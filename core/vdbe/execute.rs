@@ -9883,6 +9883,60 @@ pub(super) fn op_function(
         },
         insn
     );
+    let scalar_func = match &func.func {
+        crate::function::Func::Scalar(
+            ScalarFunc::Coalesce
+            | ScalarFunc::IfNull
+            | ScalarFunc::Iif
+            | ScalarFunc::TursoVersion
+            | ScalarFunc::Attach,
+        ) => return op_other_function(state, insn, connection, pager),
+        #[cfg(feature = "fs")]
+        #[cfg(not(target_family = "wasm"))]
+        crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
+            return op_other_function(state, insn, connection, pager)
+        }
+        crate::function::Func::Scalar(scalar_func) => scalar_func,
+        _ => return op_other_function(state, insn, connection, pager),
+    };
+    let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
+    let context = ScalarFuncContext {
+        connection,
+        io: pager.io.as_ref(),
+        clock: &clock,
+        statement_times: Cell::from_mut(&mut state.statement_times),
+        collation: &func.collation,
+        pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
+    };
+    let start_reg = *start_reg as usize;
+    let args = &state.registers[start_reg..start_reg + func.arg_count as usize];
+    let value = connection
+        .dialect_ref()
+        .call_scalar(&context, scalar_func, args)?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest as usize, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// The calls that [op_function] does not do itself. Their code needs a large stack frame, which
+/// costs more than a call of a short scalar function, so it is not in [op_function].
+#[inline(never)]
+fn op_other_function(
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        Function {
+            constant_mask: _,
+            func,
+            start_reg,
+            dest,
+        },
+        insn
+    );
     let start_reg = &(*start_reg as usize);
     let dest = &(*dest as usize);
     let arg_count = func.arg_count as usize;
@@ -10194,21 +10248,8 @@ pub(super) fn op_function(
             state.active_op_state.clear();
             state.registers.set_null(*dest);
         }
-        crate::function::Func::Scalar(scalar_func) => {
-            let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
-            let context = ScalarFuncContext {
-                connection,
-                io: pager.io.as_ref(),
-                clock: &clock,
-                statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: &func.collation,
-                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
-            };
-            let args = &state.registers[*start_reg..*start_reg + arg_count];
-            let value = connection
-                .dialect_ref()
-                .call_scalar(&context, scalar_func, args)?;
-            state.registers.set_value(*dest, value);
+        crate::function::Func::Scalar(_) => {
+            unreachable!("op_function calls the other scalar functions")
         }
         crate::function::Func::Vector(vector_func) => {
             let args = &state.registers[*start_reg..*start_reg + arg_count];
