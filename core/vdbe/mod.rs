@@ -2833,17 +2833,18 @@ impl PreparedProgram {
 /// exposed. Every result path, including EXPLAIN and EXPLAIN QUERY PLAN,
 /// calls this helper.
 fn check_result_row(state: &ProgramState, start_reg: usize, count: usize) -> Result<()> {
-    let limits = state.sql_limits;
-    let row_limit = limits.row_bytes();
+    let value_limit = state.sql_limits.value_bytes();
+    let row_limit = state.sql_limits.row_bytes();
     let mut bytes = 0u64;
-    for index in start_reg..start_reg + count {
-        let value = state.registers[index].get_value();
-        value.check_value_limit(&limits)?;
+    for register in &state.registers[start_reg..start_reg + count] {
+        let value = register.get_value();
+        let payload_bytes = value.payload_bytes();
+        value::check_length(payload_bytes, value_limit)?;
         if row_limit.is_some() {
             bytes = bytes.saturating_add(match value {
                 Value::Numeric(_) => 8,
                 Value::Null => 1,
-                _ => u64::try_from(value.payload_bytes()).unwrap_or(u64::MAX),
+                _ => u64::try_from(payload_bytes).unwrap_or(u64::MAX),
             });
         }
     }

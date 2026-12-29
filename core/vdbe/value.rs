@@ -150,6 +150,7 @@ impl Value {
     /// The text of this value, converted as `CAST(value AS TEXT)` converts it.
     /// A lossy BLOB conversion is measured before it allocates, so a result
     /// over `limit` returns `TooBig` without a large allocation.
+    #[inline]
     fn try_text_ref(&self, limit: usize) -> Result<Option<Cow<'_, str>>> {
         match self {
             Self::Null => Ok(None),
@@ -954,25 +955,23 @@ impl Value {
     }
 
     pub(crate) fn exec_hex_with_limit(&self, limit: usize) -> Result<Value> {
-        let output_len = match self {
-            Value::Text(text) => text.as_str().len(),
-            Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().len(),
-            Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
-            Value::Blob(blob) => blob.len(),
-            Value::Null => 0,
-        };
-        check_length(output_len.checked_mul(2).ok_or(LimboError::TooBig)?, limit)?;
-        Ok(match self {
-            Value::Text(text) => Value::build_text(hex_upper(text.as_str().as_bytes())),
+        let integer;
+        let real;
+        let bytes = match self {
+            Value::Text(text) => text.as_str().as_bytes(),
             Value::Numeric(Numeric::Integer(i)) => {
-                Value::build_text(hex_upper(IntegerText::new(*i).as_str().as_bytes()))
+                integer = IntegerText::new(*i);
+                integer.as_str().as_bytes()
             }
             Value::Numeric(Numeric::Float(f)) => {
-                Value::build_text(hex_upper(format_float(f64::from(*f)).as_bytes()))
+                real = format_float(f64::from(*f));
+                real.as_bytes()
             }
-            Value::Blob(blob_bytes) => Value::build_text(hex_upper(blob_bytes)),
-            Value::Null => Value::build_text(""),
-        })
+            Value::Blob(blob) => blob.as_slice(),
+            Value::Null => return Ok(Value::build_text("")),
+        };
+        check_length(bytes.len(), limit / 2)?;
+        Ok(Value::build_text(hex_upper(bytes)))
     }
 
     pub fn exec_hex(&self) -> Value {
@@ -1417,23 +1416,29 @@ impl Value {
         let replacement = replacement
             .try_text_ref(limit)?
             .expect("a NULL value returns above");
-        let matches = source.matches(pattern.as_ref()).count();
-        let result_len = if replacement.len() >= pattern.len() {
-            let growth = (replacement.len() - pattern.len())
-                .checked_mul(matches)
-                .ok_or(LimboError::TooBig)?;
-            source.len().checked_add(growth).ok_or(LimboError::TooBig)?
+        let capacity = if replacement.len() == pattern.len()
+            || (source.len() <= SHORT_TEXT_BYTES && replacement.len() < pattern.len())
+        {
+            // The result fits in the input length. For short inputs, the
+            // small amount of spare capacity costs less than a second search.
+            source.len()
         } else {
-            source
-                .len()
-                .saturating_sub((pattern.len() - replacement.len()).saturating_mul(matches))
+            let matches = source.matches(pattern.as_ref()).count();
+            if replacement.len() > pattern.len() {
+                let growth = (replacement.len() - pattern.len())
+                    .checked_mul(matches)
+                    .ok_or(LimboError::TooBig)?;
+                source.len().checked_add(growth).ok_or(LimboError::TooBig)?
+            } else {
+                source.len() - (pattern.len() - replacement.len()) * matches
+            }
         };
-        check_length(result_len, limit)?;
+        check_length(capacity, limit)?;
         Ok(Value::build_text(replace_all(
             &source,
             &pattern,
             &replacement,
-            result_len,
+            capacity,
         )?))
     }
 
@@ -2070,63 +2075,56 @@ impl Value {
                 Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
             }
         };
-        let separator_len = value_len(separator_value);
-
         // SQLite inserts the separator only after at least one byte of an
         // earlier argument, so an empty leading argument does not start the
         // result but an empty later one still gets a separator.
         // Measure every part first, without converting a BLOB to text, so the
         // total limit rejects the result before any part is materialized.
-        let mut parts: SmallVec<[(&Self, usize); 8]> = SmallVec::new();
+        let mut parts: SmallVec<[&Self; 8]> = SmallVec::new();
+        let mut result_len = 0usize;
+        let mut separator_len = None;
         for value in registers {
             if matches!(value, Value::Null) {
                 continue;
             }
             let len = value_len(value);
-            parts.push((value, len));
+            if parts.is_empty() {
+                if len == 0 {
+                    continue;
+                }
+            } else {
+                let len = *separator_len.get_or_insert_with(|| value_len(separator_value));
+                result_len = result_len.checked_add(len).ok_or(LimboError::TooBig)?;
+            }
+            result_len = result_len.checked_add(len).ok_or(LimboError::TooBig)?;
+            parts.push(value);
         }
-        // Everything before the first non-empty argument joins to an empty
-        // string, so joining from that argument on emits the same separators
-        // in one allocation.
-        let first_non_empty = parts
-            .iter()
-            .position(|(_, len)| *len > 0)
-            .unwrap_or(parts.len());
-        let parts = &parts[first_non_empty..];
-        let separators = separator_len
-            .checked_mul(parts.len().saturating_sub(1))
-            .ok_or(LimboError::TooBig)?;
-        let result_len = parts.iter().try_fold(separators, |n, (_, len)| {
-            n.checked_add(*len).ok_or(LimboError::TooBig)
-        })?;
         check_length(result_len, limit)?;
-        // Convert the separator only when it is actually emitted and its
-        // lossy conversion fits the limit.
-        let separator = if parts.len() > 1 {
-            Some(
-                separator_value
-                    .try_text_ref(limit)?
-                    .expect("non-NULL concat_ws separator converts to text"),
-            )
-        } else {
-            None
+        let separator = match separator_len {
+            Some(_) => separator_value
+                .try_text_ref(limit)?
+                .expect("non-NULL concat_ws separator converts to text"),
+            None => Cow::Borrowed(""),
         };
         let mut result = String::new();
         result
             .try_reserve_exact(result_len)
             .map_err(|_| LimboError::OutOfMemory)?;
-        for (index, (value, _)) in parts.iter().enumerate() {
+        for (index, value) in parts.into_iter().enumerate() {
             if index > 0 {
-                result.push_str(
-                    separator
-                        .as_deref()
-                        .expect("a separator exists when parts are joined"),
-                );
+                result.push_str(&separator);
             }
-            let part = value
-                .try_text_ref(limit)?
-                .expect("non-NULL concat_ws part converts to text");
-            result.push_str(&part);
+            match value {
+                Value::Null => unreachable!("NULL arguments were skipped"),
+                Value::Text(text) => result.push_str(text.as_str()),
+                Value::Blob(blob) => push_lossy_utf8(&mut result, blob),
+                Value::Numeric(Numeric::Integer(i)) => {
+                    result.push_str(IntegerText::new(*i).as_str());
+                }
+                Value::Numeric(Numeric::Float(f)) => {
+                    result.push_str(&format_float(f64::from(*f)));
+                }
+            }
         }
         Ok(Value::build_text(result))
     }
@@ -2273,27 +2271,21 @@ impl<const N: usize> std::fmt::Write for StackText<N> {
     }
 }
 
-/// `source.replace(pattern, replacement)`, with the result allocated at the
-/// length of `source` first. `str::replace` starts with an empty `String`,
-/// which grows a few times for a short text. A short source is searched with
-/// `find_text`, which costs less than the setup of the general search.
+/// `source.replace(pattern, replacement)`, after reserving enough room for
+/// the result. A short source is searched with `find_text`, which costs less
+/// than the setup of the general search.
 // Not inlined: when the compiler inlines this loop into `exec_replace`, its
 // one caller, it can stop inlining the `push_str` calls of the loop, and the
 // function then makes a call to grow the string for each part it copies.
 #[inline(never)]
-fn replace_all(
-    source: &str,
-    pattern: &str,
-    replacement: &str,
-    result_len: usize,
-) -> Result<String> {
+fn replace_all(source: &str, pattern: &str, replacement: &str, capacity: usize) -> Result<String> {
     turso_assert!(
         !pattern.is_empty(),
         "replace() returns before the search for an empty pattern"
     );
     let mut result = String::new();
     result
-        .try_reserve_exact(result_len)
+        .try_reserve_exact(capacity)
         .map_err(|_| LimboError::OutOfMemory)?;
     let mut last_end = 0;
     if source.len() <= SHORT_TEXT_BYTES {
