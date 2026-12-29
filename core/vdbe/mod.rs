@@ -1375,6 +1375,10 @@ pub struct ProgramState {
     /// active write; abort() compares against it to tell whether the
     /// statement wrote anything before failing.
     write_baseline: WriteBaseline,
+    /// Present in a COMMIT statement from `CommitCheck` on: the write activity
+    /// on the main database at that instruction. A COMMIT writes no other
+    /// database before `AutoCommit`.
+    commit_baseline: Option<WriteBaseline>,
     /// Whether the transaction was READ ONLY when this statement started
     /// writing. The write opcodes reject database writes under it, the
     /// backstop behind the compile-time and sequence read-only checks. A
@@ -1498,6 +1502,7 @@ impl ProgramState {
             reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
+            commit_baseline: None,
             has_stmt_transaction: false,
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
@@ -1754,6 +1759,7 @@ impl ProgramState {
         self.end_write(connection);
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
+        self.commit_baseline = None;
         self.has_stmt_transaction = false;
         self.distinct_key_values.clear();
         self.attached_savepoint_pagers.clear();
@@ -4457,7 +4463,8 @@ impl Program {
             let poison_tx = unfinished_statement_reset_or_drop
                 && inside_explicit_transaction
                 && unfinished_writer
-                && !can_rollback_just_this_statement;
+                && !can_rollback_just_this_statement
+                && !self.is_commit_without_writes(connection, pager, state);
             if poison_tx {
                 // Example: BEGIN; UPDATE rows SET ... writes one row, then
                 // returns IO before reaching Done. If the caller drops that
@@ -4738,6 +4745,26 @@ impl Program {
     fn rollback_current_txn(&self, connection: &Arc<Connection>, pager: &Arc<Pager>) {
         connection.rollback_current_txn_state(pager, true);
         connection.set_cdc_transaction_id(-1);
+    }
+
+    /// Whether this is a COMMIT statement that has written nothing in its
+    /// transaction, for example because it waits to allocate the change id of
+    /// its CDC record. If it is dropped, the transaction can still commit.
+    fn is_commit_without_writes(
+        &self,
+        connection: &Connection,
+        pager: &Pager,
+        state: &mut ProgramState,
+    ) -> bool {
+        let baseline = match state.commit_baseline {
+            None | Some(WriteBaseline::None) => return false,
+            Some(baseline) => baseline,
+        };
+        !baseline.advanced(
+            state.mv_store(connection).map(Arc::as_ref),
+            connection,
+            pager,
+        )
     }
 
     fn is_trigger_subprogram(&self) -> bool {

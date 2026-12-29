@@ -290,6 +290,62 @@ fn test_abandoned_delete_does_not_poison_next_delete() {
     }
 }
 
+/// With CDC on, COMMIT also rolls back the transaction of an abandoned write
+/// when a deferred foreign key violation remains. An I/O before the DELETE
+/// starts to write abandons no write, so there COMMIT reports the violation.
+#[test]
+fn test_cdc_commit_after_abandoned_delete_ignores_deferred_fk() {
+    let payload = "x".repeat(20_000);
+    let mut abandoned_writes = 0;
+
+    for target_io in 1..=128 {
+        let io = Arc::new(MemoryYieldIO::new());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir
+            .path()
+            .join(format!("abandoned-delete-cdc-{target_io}.db"));
+        let path = path.to_str().unwrap();
+        {
+            let conn = open_conn(io.clone(), path);
+            seed_indexed_overflow_rows(&conn, &payload);
+            conn.execute("CREATE TABLE p(x INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED)")
+                .unwrap();
+        }
+
+        let conn = open_conn(io.clone(), path);
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        conn.execute("PRAGMA capture_data_changes_conn('full')")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO c VALUES (9)").unwrap();
+        if !abandon_statement_after_io_completion(
+            &conn,
+            &io,
+            // CDC opens a statement savepoint for a DELETE of more than one row.
+            "DELETE FROM t WHERE id = 2",
+            target_io,
+        ) {
+            break;
+        }
+
+        match conn.execute("COMMIT").unwrap_err() {
+            LimboError::ForeignKeyConstraint(_) if abandoned_writes == 0 => {
+                conn.execute("ROLLBACK").unwrap();
+            }
+            err => {
+                expect_unfinished_write_commit_error(Err(err), &format!("target_io={target_io}"));
+                abandoned_writes += 1;
+            }
+        }
+        assert!(conn.get_auto_commit());
+        assert_eq!(ids(&conn, "SELECT count(*) FROM turso_cdc"), vec![0]);
+        assert_eq!(ids(&conn, "SELECT count(*) FROM c"), vec![0]);
+    }
+    assert!(abandoned_writes > 0, "no I/O came after the first write");
+}
+
 fn run_abandoned_delete_all_sweep(abandon_before_completion: bool) {
     let payload = "x".repeat(20_000);
 

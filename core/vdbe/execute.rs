@@ -4791,6 +4791,8 @@ pub(super) fn op_auto_commit(
     };
 
     if matches!(tx_op, TxOp::Commit) {
+        // `CommitCheck` counts the COMMIT as the writer of the connection.
+        state.end_write(connection);
         check_commit_allowed(&conn)?;
     }
 
@@ -5212,6 +5214,28 @@ fn release_commit_insn() -> Insn {
         concurrent: false,
         read_only: false,
     }
+}
+
+pub(super) fn op_commit_check(
+    _program: &Program,
+    state: &mut ProgramState,
+    _insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    check_commit_allowed(connection)?;
+    // The writes before `AutoCommit` can wait for I/O. As the writer of the
+    // connection, this COMMIT keeps out the statements that could make
+    // `AutoCommit` refuse it. If it is dropped after it wrote something, the
+    // transaction must roll back.
+    state.writing = Some(connection.begin_write());
+    state.commit_baseline = Some(WriteBaseline::capture(
+        connection.mv_store().as_deref(),
+        connection,
+        pager,
+    ));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Returns the error of a COMMIT that leaves the transaction as it is: no

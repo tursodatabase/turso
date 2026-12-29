@@ -1228,6 +1228,12 @@ pub enum Insn {
         read_only: bool,
     },
 
+    /// Fail with the error of a COMMIT that leaves the transaction open.
+    /// `AutoCommit` makes the same check. This instruction comes before the
+    /// writes that a COMMIT statement adds to the transaction. From here to
+    /// `AutoCommit`, the COMMIT is the write statement of the connection.
+    CommitCheck,
+
     /// Execute a named savepoint operation.
     Savepoint {
         op: SavepointOp,
@@ -2571,6 +2577,7 @@ impl InsnVariants {
             InsnVariants::NotSupported => execute::op_not_supported,
             InsnVariants::Transaction => execute::op_transaction,
             InsnVariants::AutoCommit => execute::op_auto_commit,
+            InsnVariants::CommitCheck => execute::op_commit_check,
             InsnVariants::Savepoint => execute::op_savepoint,
             InsnVariants::Goto => execute::op_goto,
             InsnVariants::Gosub => execute::op_gosub,
