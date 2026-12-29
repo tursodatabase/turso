@@ -2360,10 +2360,10 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_move_to_unpacked: index_info required");
 
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        let mut key_values = SmallVec::<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]>::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         self.indexbtree_move_to_internal(cmp, record_comparer, &key_values)
     }
@@ -2597,11 +2597,12 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_seek_unpacked: index_info required");
 
-        // SmallVec stores up to MAX_STACK_KEY_VALUES on the stack, spilling to heap only if exceeded
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        // SmallVec stores up to STACK_ALLOC_KEY_VALS_MAX values on the stack, spilling to heap only
+        // if exceeded. The loop pushes each value, because a collect moves the complete buffer.
+        let mut key_values = SmallVec::<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]>::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         tracing::debug!(
             "Using record comparison strategy for seek: {:?}",
