@@ -1,13 +1,14 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use turso_core::ast::RelationKind;
 use turso_core::dialect::{DropOfColumnReason, Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION,
     ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR, ERRCODE_WRONG_OBJECT_TYPE,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -206,6 +207,37 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         Refusal::SequenceNotOwnedByOwnerOfTable => sqlstate_error(
             ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             "sequence must have same owner as table it is linked to",
+            None,
+        ),
+        Refusal::SequenceOwnedByRelation { relation, kind } => {
+            let kinds = match kind {
+                RelationKind::Index => "indexes",
+                RelationKind::Sequence => "sequences",
+                RelationKind::MaterializedView => "materialized views",
+                // PostgreSQL lets a view own a sequence. A table that gets here is not a
+                // table that PostgreSQL has.
+                RelationKind::View | RelationKind::Table => {
+                    return sqlstate_error(
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
+                        format!("a sequence that relation \"{relation}\" owns is not supported"),
+                        None,
+                    )
+                }
+            };
+            sqlstate_error(
+                ERRCODE_WRONG_OBJECT_TYPE,
+                format!("sequence cannot be owned by relation \"{relation}\""),
+                Some(format!("This operation is not supported for {kinds}.")),
+            )
+        }
+        Refusal::SequenceOwnerIsOneName => sqlstate_error_with_hint(
+            ERRCODE_SYNTAX_ERROR,
+            "invalid OWNED BY option",
+            "Specify OWNED BY table.column or OWNED BY NONE.",
+        ),
+        Refusal::SequenceOwnerRepeated => sqlstate_error(
+            ERRCODE_SYNTAX_ERROR,
+            "conflicting or redundant options",
             None,
         ),
     }

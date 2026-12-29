@@ -538,6 +538,17 @@ expect error {
     sequence must have same owner as table it is linked to
 }
 
+test owned-by-a-quoted-uppercase-none-checks-the-owner-of-the-sequence-first {
+    CREATE SEQUENCE ro_quoted_none_seq;
+    CREATE ROLE ro_quoted_none;
+    SET ROLE ro_quoted_none;
+    ALTER SEQUENCE ro_quoted_none_seq OWNED BY "NONE";
+}
+@sqlstate 42501
+expect error {
+    must be owner of sequence ro_quoted_none_seq
+}
+
 test owned-by-a-missing-table-is-an-error {
     CREATE SEQUENCE ro_orphan_seq;
     ALTER SEQUENCE ro_orphan_seq OWNED BY ro_no_such_table.a;

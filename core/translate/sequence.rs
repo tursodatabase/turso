@@ -1446,7 +1446,7 @@ pub(super) fn sequence_namespace(
 /// PostgreSQL's error.
 pub(super) fn translate_alter_sequence_owned_by(
     seq_name: &ast::QualifiedName,
-    owner: Option<&(ast::QualifiedName, ast::Name)>,
+    owner: &ast::SequenceOwner,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -1457,8 +1457,16 @@ pub(super) fn translate_alter_sequence_owned_by(
             name: normalized_name,
         });
     };
+    let dialect = &resolver.catalog.dialect;
     let owner_column = match owner {
-        Some((table_name, column)) => {
+        ast::SequenceOwner::Repeated => {
+            return Err(dialect.refusal_error(Refusal::SequenceOwnerRepeated))
+        }
+        ast::SequenceOwner::Name(_) => {
+            return Err(dialect.refusal_error(Refusal::SequenceOwnerIsOneName))
+        }
+        ast::SequenceOwner::None => None,
+        ast::SequenceOwner::Column(table_name, column) => {
             let normalized_table =
                 normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
             // The lookup names a namespace even when no table has the name,
@@ -1470,12 +1478,20 @@ pub(super) fn translate_alter_sequence_owned_by(
                 })
             });
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
+                // The name can be the name of a relation that is not a table.
+                if let Some((_, kind)) =
+                    crate::translate::alter::owned_relation(resolver, table_name, &normalized_table)
+                {
+                    return Err(dialect.refusal_error(Refusal::SequenceOwnedByRelation {
+                        relation: &normalized_table,
+                        kind,
+                    }));
+                }
                 bail_error!(
                     UndefinedTable,
                     "relation \"{normalized_table}\" does not exist"
                 );
             };
-            let dialect = &resolver.catalog.dialect;
             let sequence_owner = resolver.with_schema(namespace.database_id, |schema| {
                 dialect.relation_owner(schema, namespace.id, &normalized_name)
             });
@@ -1505,7 +1521,6 @@ pub(super) fn translate_alter_sequence_owned_by(
                 column: column_name,
             })
         }
-        None => None,
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
         bail_error!(NotSupported, "cannot change ownership of identity sequence");

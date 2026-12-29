@@ -420,8 +420,7 @@ pub enum Stmt {
     /// builds it, as the PostgreSQL frontend does for a `serial` column.
     AlterSequenceOwnedBy {
         seq_name: QualifiedName,
-        /// The table and its column, or None for `OWNED BY NONE`.
-        owner: Option<(QualifiedName, Name)>,
+        owner: SequenceOwner,
     },
     /// `CREATE SCHEMA`: a namespace stored in the main database. Only a
     /// frontend that supports namespaces builds this statement; the SQLite
@@ -1812,6 +1811,23 @@ pub enum AlterTableBody {
     EnableRowSecurity,
     /// `DISABLE ROW LEVEL SECURITY`
     DisableRowSecurity,
+}
+
+/// What `ALTER SEQUENCE ... OWNED BY` names as the owner of the sequence.
+///
+/// PostgreSQL refuses the last two forms when it runs the statement, after it found the
+/// sequence. So the statement keeps them, and the translation refuses them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SequenceOwner {
+    /// `OWNED BY NONE`: the sequence has no owner.
+    None,
+    /// `OWNED BY table.column`.
+    Column(QualifiedName, Name),
+    /// `OWNED BY name`, where the one name is not the word NONE, such as `OWNED BY "NONE"`.
+    Name(Name),
+    /// `OWNED BY` more than once.
+    Repeated,
 }
 
 /// What kind of relation a schema object is. `ALTER ... OWNER TO` names
