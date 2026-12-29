@@ -30,34 +30,8 @@ pub(super) fn translate_between_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let mut between_expr = between_expr.clone();
-    let ast::Expr::Between {
-        ref mut lhs,
-        not,
-        ref mut start,
-        ref mut end,
-    } = between_expr
-    else {
-        unreachable!("translate_between_expr expects Expr::Between");
-    };
-
-    let lhs_len = expr_vector_size(lhs)?;
-    let lhs_reg = program.alloc_registers(lhs_len);
-    translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
-
-    let mut between_resolver = resolver.fork_with_expr_cache();
-    between_resolver.enable_expr_to_reg_cache();
-    for idx in 0..lhs_len {
-        let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
-    }
-
-    let (lower_expr, upper_expr, combine_op) = build_between_terms(
-        std::mem::take(lhs),
-        not,
-        std::mem::take(start),
-        std::mem::take(end),
-    );
+    let (lower_expr, upper_expr, combine_op, between_resolver) =
+        translate_between_operand(program, referenced_tables, between_expr, resolver)?;
     let lower_reg = program.alloc_register();
     translate_expr(
         program,
@@ -90,6 +64,72 @@ pub(super) fn translate_between_expr(
     });
 
     Ok(target_register)
+}
+
+/// [translate_between_expr] for a condition: the two comparisons jump directly,
+/// as in SQLite's exprCodeBetween().
+#[inline(never)]
+pub(super) fn translate_between_condition(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    between_expr: &ast::Expr,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let (lower_expr, upper_expr, combine_op, between_resolver) =
+        translate_between_operand(program, Some(referenced_tables), between_expr, resolver)?;
+    translate_condition_expr(
+        program,
+        referenced_tables,
+        &ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr)),
+        condition_metadata,
+        &between_resolver,
+    )
+}
+
+/// Computes the left operand of `between_expr` one time. Returns the two
+/// comparisons of BETWEEN, the operator between them, and a resolver that has
+/// the registers of the left operand.
+fn translate_between_operand<'a>(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    between_expr: &ast::Expr,
+    resolver: &Resolver<'a>,
+) -> Result<(ast::Expr, ast::Expr, ast::Operator, Resolver<'a>)> {
+    let mut between_expr = between_expr.clone();
+    let ast::Expr::Between {
+        ref mut lhs,
+        not,
+        ref mut start,
+        ref mut end,
+    } = between_expr
+    else {
+        unreachable!("translate_between_operand expects Expr::Between");
+    };
+
+    let lhs_len = expr_vector_size(lhs)?;
+    let lhs_reg = if lhs_len == 1 {
+        resolve_expr(program, referenced_tables, lhs, resolver)?
+    } else {
+        let lhs_reg = program.alloc_registers(lhs_len);
+        translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
+        lhs_reg
+    };
+
+    let mut between_resolver = resolver.fork_with_expr_cache();
+    between_resolver.enable_expr_to_reg_cache();
+    for idx in 0..lhs_len {
+        let component = row_value_component_expr(lhs, idx)?.into_owned();
+        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
+    }
+
+    let (lower_expr, upper_expr, combine_op) = build_between_terms(
+        std::mem::take(lhs),
+        not,
+        std::mem::take(start),
+        std::mem::take(end),
+    );
+    Ok((lower_expr, upper_expr, combine_op, between_resolver))
 }
 
 fn build_between_terms(
