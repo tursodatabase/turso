@@ -14,10 +14,8 @@
 
 use divan::{black_box, Bencher};
 use mimalloc::MiMalloc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, Statement};
-use turso_sqlite::SqliteDialect;
+use turso_benches::prepare_on_new_database;
+use turso_core::Statement;
 
 #[global_allocator]
 static ALLOC: MiMalloc = MiMalloc;
@@ -162,23 +160,11 @@ fn bench_statement(bencher: Bencher, setup: &[&str], sql: &str) {
         });
 }
 
+/// Prepares `sql` on a new WAL database with [TABLE] and the result of `setup`.
 fn prepare_statement(setup: &[&str], sql: &str) -> Statement {
-    /// Each database gets its own file name, because a file name that is
-    /// open already gives the open Database again.
-    static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
-    #[allow(clippy::arc_with_non_send_sync)]
-    let io = Arc::new(MemoryIO::new());
-    let path = format!("dml-{}.db", NEXT_DB.fetch_add(1, Ordering::Relaxed));
-    let db = Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    for sql in ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = OFF"]
+    let setup = ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = OFF"]
         .iter()
         .chain(TABLE)
-        .chain(setup)
-    {
-        conn.execute(sql).unwrap();
-    }
-    conn.prepare(sql).unwrap()
+        .chain(setup);
+    prepare_on_new_database(setup.copied(), sql)
 }
