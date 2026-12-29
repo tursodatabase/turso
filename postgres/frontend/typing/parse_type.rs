@@ -155,6 +155,39 @@ impl TyperState {
         ))
     }
 
+    /// The declaration of a column of a table of the catalog, which has the type `ty` and
+    /// `dimensions` pairs of `[]` (`attndims`). The catalog has the id of the type, so no
+    /// code reads the type from this declaration: it only shows the name of the type.
+    /// Example: a column of the type `_int4` with one dimension is declared as `int4[]`.
+    pub(crate) fn declaration_of_stored_column(
+        &self,
+        ty: ValueType,
+        dimensions: u32,
+    ) -> Result<ast::Type> {
+        let (typid, typmod) = (ty.ty.id.0, ty.ty.modifier.0);
+        let element = match dimensions {
+            0 => INVALID_OID,
+            _ => get_element_type(self, typid)?,
+        };
+        let (base, array_dimensions) = match element {
+            INVALID_OID => (typid, 0),
+            element => (element, dimensions),
+        };
+        let row = existing_type_row(self, base)?;
+        // A modifier that a declaration cannot show, such as the fields of an interval,
+        // is left out.
+        let size = match typmod {
+            ..0 => None,
+            _ => self.declared_type_modifier(&row, typmod).ok(),
+        };
+        Ok(ast::Type {
+            namespace: None,
+            name: row.typname.into_owned(),
+            size,
+            array_dimensions,
+        })
+    }
+
     /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
     /// Also refuses a type that tursopg cannot read or write, see [Self::check_type_is_ported].
     pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {

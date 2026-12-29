@@ -273,6 +273,12 @@ pub(crate) struct StoredColumns {
 }
 
 impl StoredColumns {
+    /// The columns that the relation has now, in the order of their
+    /// numbers.
+    pub(crate) fn attributes(&self) -> &[Attribute] {
+        &self.attributes
+    }
+
     /// Fails unless these are the columns of `table`, the table of the
     /// schema with the name `relname`. The text of a table and its rows
     /// are two copies of its columns, so a difference is corruption. Only
@@ -470,7 +476,67 @@ pub(crate) struct Attribute {
     pub(crate) generated: bool,
 }
 
+/// The value that a column gets when a statement gives it none.
+pub(crate) enum ColumnValue {
+    /// The column has no default.
+    None,
+    /// The DEFAULT of the column.
+    Default(ast::Expr),
+    /// The expression of a stored generated column.
+    Generated(ast::Expr),
+}
+
 impl Attribute {
+    /// The definition of the column as a CREATE TABLE statement has it.
+    /// `value` is the default or the generated expression of the column,
+    /// which the row of the column does not have.
+    pub(crate) fn column_definition(
+        &self,
+        typer: &crate::typing::TyperState,
+        value: ColumnValue,
+    ) -> Result<ast::ColumnDefinition> {
+        // The engine gets the type of the column from the row, not from
+        // this declaration.
+        let ty = typer.declaration_of_stored_column(self.ty, self.dimensions)?;
+        let mut constraints = Vec::new();
+        if self.not_null {
+            constraints.push(ast::ColumnConstraint::NotNull {
+                nullable: false,
+                conflict_clause: None,
+            });
+        }
+        if let Some(kind) = self.identity {
+            constraints.push(ast::ColumnConstraint::Identity(kind));
+        }
+        match value {
+            ColumnValue::None => {}
+            ColumnValue::Default(expr) => {
+                constraints.push(ast::ColumnConstraint::Default(Box::new(expr)));
+            }
+            ColumnValue::Generated(expr) => constraints.push(ast::ColumnConstraint::Generated {
+                generated_always: true,
+                expr: Box::new(expr),
+                typ: Some(ast::GeneratedColumnType::Stored),
+            }),
+        }
+        Ok(ast::ColumnDefinition {
+            col_name: ast::Name::exact(self.name.clone()),
+            col_type: Some(ty),
+            constraints: constraints
+                .into_iter()
+                .map(|constraint| ast::NamedColumnConstraint {
+                    name: None,
+                    constraint,
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether the row says that the column has a default: `atthasdef`.
+    pub(crate) fn has_default(&self) -> bool {
+        self.has_default
+    }
+
     /// The attribute of `column`, a column of a table.
     fn of_table_column(column: &Column) -> Result<Self> {
         Ok(Self {

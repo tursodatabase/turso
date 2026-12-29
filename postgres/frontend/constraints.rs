@@ -66,7 +66,7 @@ use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::catalog_array::parse_text_array_of_integers;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_text_around_oid, CatalogWriter};
-use crate::classes::{class_catalog, RelationClass};
+use crate::classes::{class_catalog, ClassCatalog, RelationClass};
 use crate::depends::{
     self, column_dependencies, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid,
 };
@@ -207,6 +207,152 @@ impl ConstraintCatalog {
         self.of_table(table_oid)
             .find(|constraint| constraint.kind == ConstraintKind::Check && constraint.name == name)
             .and_then(|constraint| constraint.check.clone())
+    }
+
+    /// The constraints of the table `class` as a CREATE TABLE statement has
+    /// them. The PRIMARY KEY and the UNIQUE constraints are first, in the
+    /// order of the numbers of their automatic indexes: the schema gives
+    /// the automatic indexes of a table to its constraints in the order of
+    /// the constraints. The other constraints are in the order of their
+    /// oids. A NOT NULL is not here: the row of its column says it.
+    /// `column_name` gives the name of a column of a table, by the oid of
+    /// the table and the number of the column.
+    pub(crate) fn table_constraints(
+        &self,
+        class: &RelationClass,
+        classes: &ClassCatalog,
+        column_name: &dyn Fn(i64, AttrNumber) -> Option<String>,
+    ) -> Result<Vec<ast::NamedTableConstraint>> {
+        let corrupt = |constraint: &Constraint| {
+            LimboError::Corrupt(format!(
+                "{} has a constraint that does not fit its table: {constraint:?}",
+                PgConstraint::NAME
+            ))
+        };
+        let names = |constraint: &Constraint, table_oid: i64, numbers: &[AttrNumber]| {
+            numbers
+                .iter()
+                .map(|number| column_name(table_oid, *number))
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(|| corrupt(constraint))
+        };
+        let key = |names: Vec<String>| {
+            names
+                .into_iter()
+                .map(|name| ast::SortedColumn {
+                    expr: Box::new(ast::Expr::Id(ast::Name::exact(name))),
+                    order: None,
+                    nulls: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let indexed = |names: Vec<String>| {
+            names
+                .into_iter()
+                .map(|name| ast::IndexedColumn {
+                    col_name: ast::Name::exact(name),
+                    collation_name: None,
+                    order: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let action = |letter: u8| match letter {
+            b'a' => Some(RefAct::NoAction),
+            b'r' => Some(RefAct::Restrict),
+            b'c' => Some(RefAct::Cascade),
+            b'n' => Some(RefAct::SetNull),
+            b'd' => Some(RefAct::SetDefault),
+            _ => None,
+        };
+        // Each constraint with the number of its automatic index. The
+        // primary key of a rowid table has no index in the schema, so its
+        // place changes nothing. A constraint with no index is after the
+        // constraints that have one.
+        let mut constraints = Vec::new();
+        for constraint in self.of_table(class.oid) {
+            let columns = names(constraint, class.oid, &constraint.columns)?;
+            let index_number = match constraint.kind {
+                ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
+                    classes
+                        .get_by_oid(constraint.index_oid)
+                        .ok_or_else(|| corrupt(constraint))?
+                        .automatic_index_number
+                }
+                _ => u32::MAX,
+            };
+            let made = match constraint.kind {
+                ConstraintKind::NotNull => continue,
+                ConstraintKind::PrimaryKey => ast::TableConstraint::PrimaryKey {
+                    columns: key(columns),
+                    auto_increment: false,
+                    conflict_clause: None,
+                },
+                ConstraintKind::Unique => ast::TableConstraint::Unique {
+                    columns: key(columns),
+                    conflict_clause: None,
+                },
+                ConstraintKind::Check => {
+                    let tree = constraint
+                        .check
+                        .as_ref()
+                        .ok_or_else(|| corrupt(constraint))?;
+                    let expr = tree
+                        .analyzed(&class.columns)
+                        .ok_or_else(|| corrupt(constraint))?;
+                    ast::TableConstraint::Check {
+                        expr: Box::new(expr),
+                        source: None,
+                    }
+                }
+                ConstraintKind::ForeignKey => {
+                    let reference = constraint
+                        .reference
+                        .as_ref()
+                        .ok_or_else(|| corrupt(constraint))?;
+                    let parent = classes
+                        .get_by_oid(reference.table_oid)
+                        .ok_or_else(|| corrupt(constraint))?;
+                    let parent_columns =
+                        names(constraint, reference.table_oid, &reference.columns)?;
+                    let on_delete =
+                        action(reference.on_delete).ok_or_else(|| corrupt(constraint))?;
+                    let on_update =
+                        action(reference.on_update).ok_or_else(|| corrupt(constraint))?;
+                    ast::TableConstraint::ForeignKey {
+                        columns: indexed(columns),
+                        clause: ast::ForeignKeyClause {
+                            // The stored name of the table, which has its schema.
+                            tbl_name: ast::Name::exact(turso_core::namespace::mangle_name(
+                                parent.relnamespace,
+                                &parent.relname,
+                            )),
+                            columns: indexed(parent_columns),
+                            args: vec![
+                                ast::RefArg::OnDelete(on_delete),
+                                ast::RefArg::OnUpdate(on_update),
+                            ],
+                        },
+                        defer_clause: reference.deferred.then_some(ast::DeferSubclause {
+                            deferrable: true,
+                            init_deferred: Some(ast::InitDeferredPred::InitiallyDeferred),
+                        }),
+                    }
+                }
+            };
+            constraints.push((
+                index_number,
+                ast::NamedTableConstraint {
+                    name: Some(ast::Name::exact(constraint.name.clone())),
+                    constraint: made,
+                },
+            ));
+        }
+        // The sort keeps the order of the oids for the same number.
+        constraints.sort_by_key(|(index_number, _)| *index_number);
+        Ok(constraints
+            .into_iter()
+            .map(|(_, constraint)| constraint)
+            .collect())
     }
 
     /// The constraints of the table with the oid `table_oid`.

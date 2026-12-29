@@ -632,6 +632,23 @@ impl ClassCatalog {
             .map(|oid| self.by_oid.get(oid).expect("indexed class exists"))
     }
 
+    /// The sequence of the identity column `number` of the table
+    /// `table_oid`. A column can own more sequences, from
+    /// `ALTER SEQUENCE ... OWNED BY`. Only the sequence of the identity has
+    /// an internal dependency on the column.
+    pub(crate) fn identity_sequence_of_column(
+        &self,
+        table_oid: i64,
+        number: AttrNumber,
+    ) -> Option<&RelationClass> {
+        self.owned_by(table_oid).find(|class| {
+            class.relkind == RelationKind::Sequence
+                && class.relownedby.is_some_and(|owner| {
+                    owner.column_number == number && owner.kind == DependencyKind::Internal
+                })
+        })
+    }
+
     /// The relations the table with oid `table_oid` owns: the sequences of
     /// its serial columns.
     fn owned_by(&self, table_oid: i64) -> impl Iterator<Item = &RelationClass> {

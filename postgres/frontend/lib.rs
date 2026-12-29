@@ -42,6 +42,7 @@ mod session;
 mod settings;
 mod sql_functions;
 mod statement;
+mod table_of_rows;
 mod time_zone;
 mod type_catalog;
 #[cfg(test)]
