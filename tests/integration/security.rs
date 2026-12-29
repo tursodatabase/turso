@@ -215,7 +215,7 @@ fn dialect_without_roles_refuses_role_owner_privilege_and_row_security_statement
         (
             ast::Stmt::AlterSequenceOwnedBy {
                 seq_name: ast::QualifiedName::single(ast::Name::exact("s".to_string())),
-                owner: Some((table(), ast::Name::exact("a".to_string()))),
+                owner: ast::SequenceOwner::Column(table(), ast::Name::exact("a".to_string())),
             },
             "ALTER SEQUENCE ... OWNED BY is not supported",
         ),

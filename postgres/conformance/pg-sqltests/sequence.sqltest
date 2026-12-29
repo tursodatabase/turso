@@ -440,6 +440,109 @@ expect {
     0
 }
 
+test alter-sequence-owned-by-a-table-of-another-schema-is-rejected {
+    CREATE SCHEMA zz_owned_other;
+    CREATE SEQUENCE zz_owned_schema_seq;
+    CREATE TABLE zz_owned_other.t (id int);
+    ALTER SEQUENCE zz_owned_schema_seq OWNED BY zz_owned_other.t.id;
+}
+@sqlstate 55000
+expect error {
+    sequence must be in same schema as table it is linked to
+}
+
+test alter-sequence-owned-by-a-quoted-uppercase-none-is-rejected {
+    CREATE TABLE zz_owned_quoted (id serial);
+    ALTER SEQUENCE zz_owned_quoted_id_seq OWNED BY "NONE";
+}
+@sqlstate 42601
+expect error {
+    invalid OWNED BY option
+}
+
+test alter-sequence-owned-by-a-quoted-uppercase-none-reports-a-missing-sequence-first {
+    ALTER SEQUENCE zz_owned_no_seq OWNED BY "NONE";
+}
+@sqlstate 42P01
+expect error {
+    "zz_owned_no_seq" does not exist
+}
+
+test alter-sequence-owned-by-one-name-reports-a-missing-sequence-first {
+    ALTER SEQUENCE zz_owned_no_seq2 OWNED BY zz_owned_one_name;
+}
+@sqlstate 42P01
+expect error {
+    "zz_owned_no_seq2" does not exist
+}
+
+test alter-sequence-owned-by-one-name-is-rejected {
+    CREATE SEQUENCE zz_owned_one_seq;
+    ALTER SEQUENCE zz_owned_one_seq OWNED BY zz_owned_one_name;
+}
+@sqlstate 42601
+expect error {
+    invalid OWNED BY option
+}
+
+test alter-sequence-owned-by-twice-is-rejected {
+    CREATE TABLE zz_owned_twice (id serial);
+    ALTER SEQUENCE zz_owned_twice_id_seq OWNED BY zz_owned_twice.id OWNED BY NONE;
+}
+@sqlstate 42601
+expect error {
+    conflicting or redundant options
+}
+
+test alter-sequence-owned-by-twice-reports-a-missing-sequence-first {
+    CREATE TABLE zz_owned_twice2 (id int);
+    ALTER SEQUENCE zz_owned_no_seq3 OWNED BY zz_owned_twice2.id OWNED BY NONE;
+}
+@sqlstate 42P01
+expect error {
+    "zz_owned_no_seq3" does not exist
+}
+
+test alter-sequence-of-a-table-is-rejected {
+    CREATE TABLE zz_alter_not_seq (id int);
+    ALTER SEQUENCE zz_alter_not_seq OWNED BY NONE;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_alter_not_seq"
+}
+
+test alter-sequence-of-an-index-is-rejected {
+    CREATE TABLE zz_alter_not_seq_t (id int);
+    CREATE INDEX zz_alter_not_seq_ix ON zz_alter_not_seq_t (id);
+    ALTER SEQUENCE zz_alter_not_seq_ix OWNED BY zz_alter_not_seq_t.id;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_alter_not_seq_ix"
+}
+
+test alter-sequence-owned-by-an-index-is-rejected {
+    CREATE TABLE zz_owned_ix_t (id int);
+    CREATE INDEX zz_owned_ix ON zz_owned_ix_t (id);
+    CREATE SEQUENCE zz_owned_ix_seq;
+    ALTER SEQUENCE zz_owned_ix_seq OWNED BY zz_owned_ix.id;
+}
+@sqlstate 42809
+expect error {
+    sequence cannot be owned by relation "zz_owned_ix"
+}
+
+test alter-sequence-owned-by-a-sequence-is-rejected {
+    CREATE SEQUENCE zz_owned_target_seq;
+    CREATE SEQUENCE zz_owned_by_seq;
+    ALTER SEQUENCE zz_owned_by_seq OWNED BY zz_owned_target_seq.last_value;
+}
+@sqlstate 42809
+expect error {
+    sequence cannot be owned by relation "zz_owned_target_seq"
+}
+
 test drop-column-keeps-a-sequence-that-is-owned-by-none-again {
     CREATE TABLE zz_released (id serial, label text);
     ALTER SEQUENCE zz_released_id_seq OWNED BY NONE;

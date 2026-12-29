@@ -1092,11 +1092,7 @@ fn translate_other_statement(
         }
         ast::Stmt::AlterSequenceOwnedBy { seq_name, owner } => {
             sequence::translate_alter_sequence_owned_by(
-                &seq_name,
-                owner.as_ref(),
-                resolver,
-                connection,
-                program,
+                &seq_name, &owner, resolver, connection, program,
             )?;
         }
         ast::Stmt::CreateSchema { name } => {

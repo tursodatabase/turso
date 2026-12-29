@@ -804,12 +804,19 @@ impl WriteSql for Stmt {
                 s.text("OWNED")?;
                 s.keyword("BY")?;
                 match owner {
-                    Some((table, column)) => {
+                    SequenceOwner::Column(table, column) => {
                         table.write_sql(s, context)?;
                         s.punct(".")?;
                         column.write_sql(s, context)
                     }
-                    None => s.text("NONE"),
+                    SequenceOwner::None => s.text("NONE"),
+                    SequenceOwner::Name(name) => name.write_sql(s, context),
+                    SequenceOwner::Repeated => {
+                        s.text("NONE")?;
+                        s.text("OWNED")?;
+                        s.keyword("BY")?;
+                        s.text("NONE")
+                    }
                 }
             }
             Self::CreateSchema { name } => {

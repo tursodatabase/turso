@@ -695,7 +695,7 @@ impl PostgreSQLTranslator {
                     exact_name(&namespace),
                     exact_name(&sequence.name),
                 ),
-                owner: Some((tbl_name.clone(), exact_name(&sequence.column))),
+                owner: ast::SequenceOwner::Column(tbl_name.clone(), exact_name(&sequence.column)),
             })
             .collect();
 
@@ -747,25 +747,29 @@ impl PostgreSQLTranslator {
                 ));
             };
             let names = extract_key_columns(&list.items)?;
-            owner = Some(match names.as_slice() {
-                [none] if none.eq_ignore_ascii_case("none") => None,
-                [table, column] => Some((
+            let this_owner = match names.as_slice() {
+                // An unquoted NONE is in lowercase here. A quoted "NONE" is a name, as in
+                // PostgreSQL's process_owned_by.
+                [none] if none == "none" => ast::SequenceOwner::None,
+                [name] => ast::SequenceOwner::Name(exact_name(name)),
+                [table, column] => ast::SequenceOwner::Column(
                     ast::QualifiedName::single(exact_name(table)),
                     exact_name(column),
-                )),
-                [schema, table, column] => Some((
+                ),
+                [schema, table, column] => ast::SequenceOwner::Column(
                     ast::QualifiedName::fullname(exact_name(schema), exact_name(table)),
                     exact_name(column),
-                )),
-                [_] => {
-                    return Err(ParseError::syntax_error("invalid OWNED BY option")
-                        .with_hint("Specify OWNED BY table.column or OWNED BY NONE."))
-                }
+                ),
                 _ => {
                     return Err(ParseError::not_supported(
                         "OWNED BY with four or more name parts",
                     ))
                 }
+            };
+            owner = Some(if owner.is_some() {
+                ast::SequenceOwner::Repeated
+            } else {
+                this_owner
             });
         }
         let Some(owner) = owner else {

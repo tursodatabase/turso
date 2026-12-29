@@ -1,5 +1,6 @@
 //! The errors of statements that every dialect refuses.
 
+use crate::ast::RelationKind;
 use crate::schema::Table;
 use crate::LimboError;
 
@@ -88,6 +89,28 @@ pub enum Refusal<'a> {
         column: &'a str,
         reason: DropOfColumnReason<'a>,
     },
+    /// ALTER SEQUENCE of `relation`, which is not a sequence, such as a table.
+    NotASequence {
+        relation: &'a str,
+        kind: RelationKind,
+    },
+    /// ALTER SEQUENCE ... OWNED BY a column of a table in another schema than the sequence,
+    /// such as `ALTER SEQUENCE a.s OWNED BY b.t.c`.
+    SequenceNotInSchemaOfTable,
+    /// ALTER SEQUENCE ... OWNED BY a column of a table whose owner is not the owner of the
+    /// sequence.
+    SequenceNotOwnedByOwnerOfTable,
+    /// ALTER SEQUENCE ... OWNED BY a column of `relation`, which is not a table that can own
+    /// a sequence, such as an index or another sequence.
+    SequenceOwnedByRelation {
+        relation: &'a str,
+        kind: RelationKind,
+    },
+    /// ALTER SEQUENCE ... OWNED BY one name that is not the word NONE, such as
+    /// `OWNED BY "NONE"`.
+    SequenceOwnerIsOneName,
+    /// ALTER SEQUENCE with OWNED BY more than once.
+    SequenceOwnerRepeated,
 }
 
 /// Why core cannot remove a column from its table ([Refusal::DropOfColumn]).
@@ -149,7 +172,13 @@ impl Refusal<'_> {
                 reason: DropOfColumnReason::IndexExpression { .. },
                 ..
             } => LimboError::UndefinedColumn,
-            Self::DropOfColumn { .. } => LimboError::ParseError,
+            Self::DropOfColumn { .. }
+            | Self::NotASequence { .. }
+            | Self::SequenceNotInSchemaOfTable
+            | Self::SequenceNotOwnedByOwnerOfTable
+            | Self::SequenceOwnedByRelation { .. }
+            | Self::SequenceOwnerIsOneName
+            | Self::SequenceOwnerRepeated => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -264,6 +293,20 @@ impl Refusal<'_> {
                     format!("error in table {table} after drop column: no such column: {column}")
                 }
             },
+            Self::NotASequence { relation, .. } => {
+                format!("cannot open relation \"{relation}\"")
+            }
+            Self::SequenceNotInSchemaOfTable => {
+                "sequence must be in same schema as table it is linked to".to_string()
+            }
+            Self::SequenceNotOwnedByOwnerOfTable => {
+                "sequence must have same owner as table it is linked to".to_string()
+            }
+            Self::SequenceOwnedByRelation { relation, .. } => {
+                format!("sequence cannot be owned by relation \"{relation}\"")
+            }
+            Self::SequenceOwnerIsOneName => "invalid OWNED BY option".to_string(),
+            Self::SequenceOwnerRepeated => "conflicting or redundant options".to_string(),
         })
     }
 }
