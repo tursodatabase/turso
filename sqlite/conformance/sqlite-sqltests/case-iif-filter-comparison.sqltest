@@ -201,6 +201,52 @@ expect error {
     a is too big
 }
 
+# A constant after WHEN is computed one time, also if it has a sign, an operator or a function.
+@setup rows
+test case-with-base-compares-with-constants {
+    INSERT INTO t VALUES (5, -7, 'x-7'), (6, 4, NULL);
+    SELECT id, CASE a WHEN -7 THEN 'minus' WHEN +1 THEN 'plus' WHEN 3 + 4 THEN 'sum' WHEN abs(-10) THEN 'abs' WHEN NULL THEN 'null' WHEN id - 2 THEN 'id' ELSE 'else' END FROM t;
+    SELECT id, CASE b WHEN lower('Y') THEN 'y' WHEN 'x' || -7 THEN 'x-7' WHEN CAST(10 AS TEXT) THEN 'ten' WHEN 'X' THEN CASE a WHEN 1 THEN 'x1' WHEN -7 THEN 'x7' END END FROM t;
+    SELECT CASE max(a) WHEN -10 THEN 'minus' WHEN 2 * 5 THEN 'ten' END, count(*) FROM t GROUP BY CASE a WHEN -7 THEN -1 WHEN 7 THEN 1 END ORDER BY 2;
+}
+expect {
+    1|plus
+    2|else
+    3|sum
+    4|abs
+    5|minus
+    6|id
+    1|x1
+    2|y
+    3|
+    4|ten
+    5|x-7
+    6|
+    |1
+    |1
+    ten|4
+}
+
+# A constant that gives an error runs only if no WHEN before it is equal.
+@setup rows
+test case-with-base-does-not-run-a-constant-that-is-not-necessary {
+    SELECT CASE id WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' WHEN 4 THEN 'four' WHEN abs(-9223372036854775808) THEN 'five' END FROM t;
+}
+expect {
+    one
+    two
+    three
+    four
+}
+
+@setup rows
+test case-with-base-gives-the-error-of-a-constant {
+    SELECT CASE id WHEN 1 THEN 'one' WHEN abs(-9223372036854775808) THEN 'two' END FROM t;
+}
+expect error {
+    integer overflow
+}
+
 # As in SQLite, an AND or OR does not read a virtual column that cannot change the result. Here the
 # column g gives an error for the first row.
 test case-when-does-not-read-a-virtual-column-with-an-error {
