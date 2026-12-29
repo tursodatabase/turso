@@ -448,7 +448,7 @@ The following are available behind [experimental feature flags](/docs/sql-refere
 
 | Feature | Flag | Notes |
 |---------|------|-------|
-| `WITHOUT ROWID` | `--experimental-without-rowid` | WITHOUT ROWID tables have limitations; see the experimental features page |
+| `WITHOUT ROWID` | `--experimental-without-rowid` | WITHOUT ROWID tables have limitations; see the experimental features page. A statement that reads or writes a WITHOUT ROWID table whose `PRIMARY KEY` names a column more than once with different collations fails |
 
 ## Examples
 

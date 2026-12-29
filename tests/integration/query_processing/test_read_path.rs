@@ -211,6 +211,110 @@ fn test_without_rowid_table_with_secondary_index(_tmp_db: TempDatabase) -> anyho
     Ok(())
 }
 
+/// SQLite stores `a` a second time in each record of this table, because
+/// PRIMARY KEY(...) names it again with another collation. Turso reads one
+/// field for each column, so it must refuse the table and not return `a`
+/// where `c` is.
+#[turso_macros::test]
+fn test_without_rowid_primary_key_repeats_column_from_sqlite(
+    _tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir.path().join("without_rowid_repeated_key.db");
+    {
+        let sqlite = SqliteConnection::open(&db_path)?;
+        sqlite.pragma_update(None, "journal_mode", "wal")?;
+        sqlite.execute_batch(
+            "CREATE TABLE t(a, b, c, PRIMARY KEY(a COLLATE nocase, b, a)) WITHOUT ROWID;
+            INSERT INTO t VALUES ('A', 1, 'x'), ('b', 2, 'y'), ('C', 1, 'z');
+            PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        assert_eq!(
+            sqlite_exec_rows(&sqlite, "SELECT c FROM t ORDER BY b, a"),
+            vec![
+                vec![rusqlite::types::Value::Text("x".into())],
+                vec![rusqlite::types::Value::Text("z".into())],
+                vec![rusqlite::types::Value::Text("y".into())],
+            ]
+        );
+    }
+
+    let db = TempDatabase::new_with_existent(&db_path);
+    let conn = db.connect_limbo();
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT c FROM t WHERE a = 'A' AND b = 1",
+        "INSERT INTO t VALUES ('d', 3, 'w')",
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "a PRIMARY KEY that names a column more than once with different collations is not supported on WITHOUT ROWID tables"
+            ),
+            "{sql}: {err}"
+        );
+    }
+
+    let sqlite = SqliteConnection::open(&db_path)?;
+    assert_eq!(
+        sqlite_exec_rows(&sqlite, "PRAGMA integrity_check"),
+        vec![vec![rusqlite::types::Value::Text("ok".into())]]
+    );
+    Ok(())
+}
+
+/// SQLite leaves out of the key an entry of PRIMARY KEY(...) that names a
+/// column again with the same collation, so the record has one field for each
+/// column. Turso reads and writes such a table, and SQLite finds it valid.
+#[turso_macros::test]
+fn test_without_rowid_primary_key_repeats_column_same_collation_from_sqlite(
+    _tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir
+        .path()
+        .join("without_rowid_repeated_key_same_collation.db");
+    {
+        let sqlite = SqliteConnection::open(&db_path)?;
+        sqlite.pragma_update(None, "journal_mode", "wal")?;
+        sqlite.execute_batch(
+            "CREATE TABLE t(a, b, PRIMARY KEY(a, b, a)) WITHOUT ROWID;
+            INSERT INTO t VALUES ('x', 1), ('y', 2);
+            PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+    }
+
+    let db = TempDatabase::new_with_existent(&db_path);
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES ('w', 3), ('z', 0)")?;
+    assert!(conn.execute("INSERT INTO t VALUES ('x', 1)").is_err());
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT a, b FROM t"),
+        limbo_exec_rows(&conn, "SELECT a, b FROM t ORDER BY a, b")
+    );
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT b FROM t WHERE a = 'z'"),
+        vec![vec![rusqlite::types::Value::Integer(0)]]
+    );
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA integrity_check"),
+        vec![vec![rusqlite::types::Value::Text("ok".into())]]
+    );
+    conn.close()?;
+    drop(db);
+
+    let sqlite = SqliteConnection::open(&db_path)?;
+    assert_eq!(
+        sqlite_exec_rows(&sqlite, "PRAGMA integrity_check"),
+        vec![vec![rusqlite::types::Value::Text("ok".into())]]
+    );
+    assert_eq!(
+        sqlite_exec_rows(&sqlite, "SELECT count(*) FROM t"),
+        vec![vec![rusqlite::types::Value::Integer(4)]]
+    );
+    Ok(())
+}
+
 #[turso_macros::test(
     mvcc,
     init_sql = "create table test (a integer, b integer, c integer, d integer);"
