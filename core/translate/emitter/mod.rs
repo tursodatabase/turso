@@ -958,6 +958,8 @@ impl Drop for Resolver<'_> {
 /// 64 registers.
 const MAX_SPARE_REGISTER_COLUMNS: usize = 64;
 
+// A cache of an empty map. Only its memory goes to the next statement.
+// ast-grep-ignore: no-thread-local
 crate::thread::thread_local! {
     /// The emptied register map of the last resolver or trigger firing of this
     /// thread that had one, for the next one. Each INSERT, UPDATE and trigger
