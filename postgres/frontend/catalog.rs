@@ -54,7 +54,7 @@ pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
 
 /// The name prefix of a table's automatic indexes.
-const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
+pub(crate) const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 
 /// The PostgreSQL dialect: core's `Dialect` and `DialectChecks` for the PostgreSQL frontend.
 /// A bound value must already be in the stored form of the parameter's type.

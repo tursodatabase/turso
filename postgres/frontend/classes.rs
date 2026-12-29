@@ -15,8 +15,9 @@
 //! `pg_class` has no column for the name that the engine's schema gives a
 //! relation. That name is `relname`, except for the index of a PRIMARY KEY
 //! or UNIQUE constraint: the schema names it `sqlite_autoindex_<table>_<n>`,
-//! and has no object for the primary key of a rowid table. The load of the
-//! schema state finds the index of the schema of each such row, see
+//! and has no object for the primary key of a rowid table. The row of such
+//! an index has the number `<n>` in `relfilenode`, and the load of the
+//! schema state finds the index of the schema with it, see
 //! [`ClassCatalog::complete`].
 //!
 //! The privileges on a column are `attacl` of the row of the column in
@@ -114,7 +115,7 @@ macro_rules! class_change {
 
 /// The columns of `pg_class` that the load of the schema state reads, in
 /// the order of the row that [`class_from_row`] takes.
-const LOADED_COLUMNS: [&str; 7] = [
+const LOADED_COLUMNS: [&str; 8] = [
     "oid",
     "relname",
     "relnamespace",
@@ -122,6 +123,7 @@ const LOADED_COLUMNS: [&str; 7] = [
     "relowner",
     "relrowsecurity",
     "relacl",
+    "relfilenode",
 ];
 
 /// Fails for a database that has relations and no stored table of
@@ -180,6 +182,10 @@ pub(crate) struct RelationClass {
     /// The name the engine's schema gives the relation, None for the primary
     /// key index of a rowid table, which the schema does not have.
     pub(crate) engine_name: Option<String>,
+    /// For the index of a PRIMARY KEY or UNIQUE constraint that the schema
+    /// names `sqlite_autoindex_<table>_<n>`: the number `<n>`. 0 for any
+    /// other relation. It is `relfilenode` of the row.
+    automatic_index_number: u32,
     /// The oid of the table of an index, 0 for any other relation. It is
     /// `indrelid` of the row of the index in `pg_index`.
     pub(crate) relindrelid: i64,
@@ -263,6 +269,7 @@ impl ClassCatalog {
                 relowner: RoleId::SUPERUSER,
                 relownedby: None,
                 engine_name: Some(name.to_string()),
+                automatic_index_number: 0,
                 index_expressions: Arc::default(),
                 relindrelid: 0,
                 columns: attributes::numbers_of_builtin_relation(builtin),
@@ -281,10 +288,9 @@ impl ClassCatalog {
     /// `relname` in the schema. The index of a PRIMARY KEY or UNIQUE
     /// constraint has the name of the constraint as its `relname`, and the
     /// schema calls it `sqlite_autoindex_<table>_<n>`: it is the automatic
-    /// index of its table with the same key columns. When two constraints
-    /// of a table have the same key columns, the index with the lower oid
-    /// is the automatic index with the lower number. The primary key of a
-    /// rowid table is the table itself, and keeps no name.
+    /// index of its table with the number that the row has in
+    /// `relfilenode`. The primary key of a rowid table is the table itself,
+    /// and keeps no name.
     fn set_index_engine_names(
         &mut self,
         schema: &Schema,
@@ -296,8 +302,6 @@ impl ClassCatalog {
             .filter(|class| class.relkind == RelationKind::Index)
             .map(|class| class.oid)
             .collect();
-        // The automatic indexes that an index with a lower oid has.
-        let mut taken: BTreeSet<(NamespaceId, String)> = BTreeSet::new();
         for oid in indexes {
             let class = self.get_by_oid(oid).expect("the oid is of a class");
             let namespace = class.relnamespace;
@@ -309,43 +313,52 @@ impl ClassCatalog {
                 ))
             };
             let key = index_keys.get(&oid).ok_or_else(corrupt)?;
-            let engine_name = if relations
-                .index_tables
-                .contains_key(&(namespace, class.relname.clone()))
-            {
-                Some(class.relname.clone())
+            let engine_name = if class.automatic_index_number == 0 {
+                if relations
+                    .index_tables
+                    .contains_key(&(namespace, class.relname.clone()))
+                {
+                    Some(class.relname.clone())
+                } else {
+                    let table_class = self.get_by_oid(class.relindrelid).ok_or_else(corrupt)?;
+                    let table = schema
+                        .get_btree_table(namespace, &table_class.relname)
+                        .ok_or_else(corrupt)?;
+                    if !key.primary || table.get_rowid_alias_column().is_none() {
+                        return Err(corrupt());
+                    }
+                    None
+                }
             } else {
                 let table_class = self.get_by_oid(class.relindrelid).ok_or_else(corrupt)?;
-                let table = schema
-                    .get_btree_table(namespace, &table_class.relname)
+                let automatic = schema
+                    .get_indices(namespace, &table_class.relname)
+                    .find(|index| {
+                        automatic_index_number(index.name.as_str()) == class.automatic_index_number
+                    })
+                    // The rows of pg_index and of pg_class are two rows of
+                    // one index, so they must say the same key.
+                    .filter(|index| {
+                        index
+                            .columns
+                            .iter()
+                            .map(|column| {
+                                let position = column.expr.is_none().then_some(column.pos_in_table);
+                                table_class.columns.key_number(position)
+                            })
+                            .eq(key.numbers.iter().copied())
+                    })
                     .ok_or_else(corrupt)?;
-                if key.primary && table.get_rowid_alias_column().is_some() {
-                    None
-                } else {
-                    // An index that CREATE INDEX made has a class row with
-                    // its name, so the other indexes are automatic.
-                    let automatic = schema
-                        .get_indices(namespace, &table_class.relname)
-                        .filter(|index| !self.name_is_taken(namespace, index.name.as_str()))
-                        .filter(|index| !taken.contains(&(namespace, index.name.key())))
-                        .filter(|index| {
-                            index
-                                .columns
-                                .iter()
-                                .map(|column| {
-                                    let position =
-                                        column.expr.is_none().then_some(column.pos_in_table);
-                                    table_class.columns.key_number(position)
-                                })
-                                .eq(key.numbers.iter().copied())
-                        })
-                        .min_by_key(|index| automatic_index_number(index.name.as_str()))
-                        .ok_or_else(corrupt)?;
-                    Some(automatic.name.key())
-                }
+                Some(automatic.name.key())
             };
             if let Some(engine_name) = engine_name {
-                taken.insert((namespace, engine_name.clone()));
+                // Two rows with one number name one index of the schema.
+                if self
+                    .oids_by_engine_name
+                    .contains_key(&(namespace, engine_name.clone()))
+                {
+                    return Err(corrupt());
+                }
                 let class = self.remove_by_oid(oid).expect("the oid is of a class");
                 self.add(RelationClass {
                     engine_name: Some(engine_name),
@@ -740,14 +753,14 @@ impl RelationSchemas {
     }
 }
 
-/// The number at the end of the name of an automatic index of the schema,
-/// `sqlite_autoindex_<table>_<n>`. A table has its automatic indexes in the
-/// order of their numbers.
-fn automatic_index_number(name: &str) -> u64 {
-    name.rsplit('_')
-        .next()
+/// The number `<n>` of `name` when it is the name of an automatic index of
+/// the schema, `sqlite_autoindex_<table>_<n>`. 0 for any other name: the
+/// schema numbers the automatic indexes of a table from 1.
+fn automatic_index_number(name: &str) -> u32 {
+    name.strip_prefix(crate::catalog::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+        .and_then(|rest| rest.rsplit('_').next())
         .and_then(|number| number.parse().ok())
-        .unwrap_or(u64::MAX)
+        .unwrap_or(0)
 }
 
 /// The class of `row`, a row that [`schema_state_query`] read. An index
@@ -792,6 +805,11 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
     if oid <= 0 {
         return Err(corrupt());
     }
+    let automatic_index_number = u32::try_from(integer(7)?).map_err(|_| corrupt())?;
+    // Only the index of a constraint has an automatic index.
+    if automatic_index_number != 0 && relkind != RelationKind::Index {
+        return Err(corrupt());
+    }
     let relname = relname.as_str().to_string();
     Ok(RelationClass {
         oid,
@@ -799,6 +817,7 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         // `ClassCatalog::complete` finds the index of the schema of an
         // index.
         engine_name: (relkind != RelationKind::Index).then(|| relname.clone()),
+        automatic_index_number,
         relname,
         // The rows of pg_index have the table and the expressions of each
         // index.
@@ -1195,6 +1214,7 @@ impl Catalog for PostgresCatalog {
                             name: index.written_name.as_str(),
                             engine_name: Some(index.name),
                             kind: NewRelationKind::Index {
+                                of_constraint: false,
                                 table: index.table,
                                 indexed_table: IndexedTable::Oid(table_oid),
                                 row,
@@ -1454,6 +1474,7 @@ impl Catalog for PostgresCatalog {
                                     name,
                                     engine_name: Some(&index.name),
                                     kind: NewRelationKind::Index {
+                                        of_constraint: true,
                                         table: constraint.name,
                                         indexed_table: IndexedTable::Oid(table_oid),
                                         row: row.clone(),
@@ -1840,6 +1861,22 @@ struct NewRelation<'a> {
 }
 
 impl<'a> NewRelation<'a> {
+    /// For the index of a constraint that the schema names
+    /// `sqlite_autoindex_<table>_<n>`: the number `<n>`. 0 for any other
+    /// relation, also when a user gave it such a name.
+    fn automatic_index_number(&self) -> u32 {
+        match (&self.kind, self.engine_name) {
+            (
+                NewRelationKind::Index {
+                    of_constraint: true,
+                    ..
+                },
+                Some(name),
+            ) => automatic_index_number(name),
+            _ => 0,
+        }
+    }
+
     /// A relation that is not an index, named the same in PostgreSQL and in
     /// the schema.
     fn of_relation(namespace: NamespaceId, name: &'a str, kind: NewRelationKind<'a>) -> Self {
@@ -1871,6 +1908,9 @@ enum NewRelationKind<'a> {
     },
     Sequence,
     Index {
+        /// Whether the index is of a PRIMARY KEY or UNIQUE constraint, and
+        /// not of CREATE INDEX.
+        of_constraint: bool,
         /// The table of the index, in the same namespace. Its owner owns
         /// the index.
         table: &'a str,
@@ -2021,6 +2061,7 @@ fn emit_new_table_rows(
                     name: &name,
                     engine_name,
                     kind: NewRelationKind::Index {
+                        of_constraint: true,
                         table: table.name,
                         indexed_table: IndexedTable::Register(table_oid_reg),
                         row: index.clone(),
@@ -3581,6 +3622,7 @@ fn emit_class_row_insert(
         namespace: new.namespace,
         name: new.name.to_string(),
         engine_name: new.engine_name.map(str::to_string),
+        automatic_index_number: new.automatic_index_number(),
         kind,
         columns: ColumnNumbers::of_new_relation(new.kind.natts()),
         index_expressions,
@@ -3627,6 +3669,13 @@ fn new_class_row(new: &NewRelation<'_>, owner: RoleId) -> PgClass<String> {
         // FIXME(pg-rewrite): A view has an INSTEAD SELECT _RETURN rule in
         // PostgreSQL. A stored rule catalog should supply relhasrules.
         relhasrules: kind == RelationKind::View,
+        // FIXME(pg-storage): `relfilenode` is the file of a relation in
+        // PostgreSQL. tursopg has no such files. The schema finds the index
+        // of a PRIMARY KEY or UNIQUE constraint by the number at the end of
+        // its name, so that number is what finds the storage of the index.
+        // When the schema has the index under the oid of its row, this
+        // number is not needed.
+        relfilenode: new.automatic_index_number(),
         relispopulated: true,
         relreplident,
         ..UNSET_CLASS
@@ -3878,6 +3927,9 @@ struct ClassCreated {
     namespace: NamespaceId,
     name: String,
     engine_name: Option<String>,
+    /// The number of the automatic index of the index of a constraint, 0
+    /// for any other relation.
+    automatic_index_number: u32,
     kind: RelationKind,
     /// The numbers of the columns of the new relation.
     columns: ColumnNumbers,
@@ -3908,6 +3960,7 @@ impl ClassCreated {
             oid: read_back_integer(oid)?,
             relname: self.name.clone(),
             engine_name: self.engine_name.clone(),
+            automatic_index_number: self.automatic_index_number,
             relindrelid: read_back_integer(indexed_table)?,
             index_expressions: self.index_expressions.clone(),
             columns: self.columns.clone(),
@@ -4326,6 +4379,7 @@ mod tests {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
             engine_name: Some("t".to_string()),
+            automatic_index_number: 0,
             kind: RelationKind::Table,
             columns: ColumnNumbers::of_new_relation(2),
             index_expressions: Arc::default(),
@@ -4591,6 +4645,7 @@ mod tests {
                 namespace: NamespaceId::ROOT,
                 name: name.to_string(),
                 engine_name: Some(name.to_string()),
+                automatic_index_number: 0,
                 kind,
                 columns: ColumnNumbers::default(),
                 index_expressions: Arc::default(),

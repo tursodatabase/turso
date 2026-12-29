@@ -2204,3 +2204,96 @@ fn generated_array_column_keeps_its_element_and_dimensions_after_reopen() {
         .unwrap().unwrap().run_collect_rows().unwrap();
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
 }
+
+/// The schema gives the automatic indexes of a table to its PRIMARY KEY and
+/// UNIQUE constraints in the order of the constraints in the text. The rows
+/// have the primary key first. So the row of each index says in
+/// `relfilenode` which automatic index it is.
+#[turso_macros::test(mvcc)]
+fn a_unique_before_the_primary_key_keeps_its_index(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (
+            a text UNIQUE, b text PRIMARY KEY, c text, d text, e text, UNIQUE (c, d)
+        )",
+        "ALTER TABLE t ADD CONSTRAINT t_e_key UNIQUE (e)",
+        "ALTER TABLE t RENAME TO u",
+        "INSERT INTO u VALUES ('a1', 'b1', 'c1', 'd1', 'e1')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let numbers = conn
+        .query(
+            "SELECT relname, relfilenode FROM pg_class
+             WHERE relkind = 'i' AND oid >= 16384 ORDER BY relfilenode",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let numbers: Vec<String> = numbers
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[1]))
+        .collect();
+    assert_eq!(
+        numbers,
+        ["t_a_key 1", "t_pkey 2", "t_c_d_key 3", "t_e_key 4"]
+    );
+    // Each constraint finds the rows of its own index.
+    for (row, constraint) in [
+        ("('a1', 'b2', 'c2', 'd2', 'e2')", "t_a_key"),
+        ("('a2', 'b1', 'c2', 'd2', 'e2')", "t_pkey"),
+        ("('a2', 'b2', 'c1', 'd1', 'e2')", "t_c_d_key"),
+        ("('a2', 'b2', 'c2', 'd2', 'e1')", "t_e_key"),
+    ] {
+        let error = conn
+            .execute(format!("INSERT INTO u VALUES {row}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(constraint), "{row}: {error}");
+    }
+    conn.execute("INSERT INTO u VALUES ('a2', 'b2', 'c2', 'd2', 'e2')")
+        .unwrap();
+}
+
+/// A user can give a sequence a name that looks like the name of an
+/// automatic index. Only the index of a constraint has a number in
+/// `relfilenode`, so the database opens again.
+#[turso_macros::test(mvcc)]
+fn a_relation_named_as_an_automatic_index_has_no_index_number(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE SEQUENCE sqlite_autoindex_x_1",
+        "CREATE TABLE x (a text, b text UNIQUE)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let numbers = conn
+        .query(
+            "SELECT relname, relfilenode FROM pg_class
+             WHERE oid >= 16384 AND relkind IN ('i', 'S') ORDER BY relname",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let numbers: Vec<String> = numbers
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[1]))
+        .collect();
+    assert_eq!(numbers, ["sqlite_autoindex_x_1 0", "x_b_key 1"]);
+    conn.execute("INSERT INTO x VALUES ('a', 'b')").unwrap();
+    let error = conn
+        .execute("INSERT INTO x VALUES ('a', 'b')")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("x_b_key"), "{error}");
+}
