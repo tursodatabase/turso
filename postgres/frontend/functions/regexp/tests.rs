@@ -376,7 +376,7 @@ fn the_cache_keeps_the_patterns_used_last() {
     assert_eq!(cached(), before);
 }
 
-/// The limit of nesting is lower than in PostgreSQL (see `MAX_STACK_DEPTH`),
+/// The limit of nesting is lower than in PostgreSQL (see `STACK_DEPTH_LIMIT`),
 /// but a pattern past it gives the error of PostgreSQL and does not crash.
 #[test]
 fn the_nesting_limit() {

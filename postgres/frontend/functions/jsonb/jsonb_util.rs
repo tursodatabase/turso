@@ -16,9 +16,9 @@ use crate::functions::error::{
     ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::hashfn::{hash_bytes, hash_bytes_extended, hash_bytes_uint32_extended};
-use crate::functions::json::jsonapi::check_stack_depth;
 use crate::functions::numeric::{cmp_numerics, get_numeric, numeric_out_internal};
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
+use crate::functions::stack_depth::{check_stack_depth, StackDepthGuard};
 use crate::functions::varlena::{varstr_cmp, MAX_ALLOC_SIZE};
 
 /// `JEntry`: the type and the length, or the end offset, of one child of a
@@ -1027,7 +1027,7 @@ pub(in crate::functions) fn jsonb_deep_contains<'a>(
     let mut vcontained = JsonbValue::Null;
 
     // This function calls itself for each level of the value.
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let rval = jsonb_iterator_next(val, &mut vval, false);
     let mut rcont = jsonb_iterator_next(m_contained, &mut vcontained, false);
@@ -1392,7 +1392,8 @@ pub(in crate::functions) fn jsonb_value_to_jsonb(val: &JsonbValue<'_>) -> Result
         scalar => {
             // A scalar at the top level is in an array of one element.
             let mut buffer = Vec::new();
-            convert_jsonb_array(&mut buffer, std::slice::from_ref(scalar), true, 0)?;
+            let depth = check_stack_depth()?;
+            convert_jsonb_array(&mut buffer, std::slice::from_ref(scalar), true, 0, &depth)?;
             Ok(buffer)
         }
     }
@@ -1406,7 +1407,8 @@ fn convert_to_jsonb(val: &JsonbValue<'_>) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     // The `JEntry` of the outermost value is not stored. The header of the
     // outermost container says what the value is.
-    convert_jsonb_value(&mut buffer, val, 0)?;
+    let depth = check_stack_depth()?;
+    convert_jsonb_value(&mut buffer, val, 0, &depth)?;
     Ok(buffer)
 }
 
@@ -1421,7 +1423,8 @@ pub(super) fn convert_open_object(frame: &JsonbParseFrame<'_>) -> Result<Vec<u8>
     let mut pairs: Vec<&JsonbPair<'_>> = pairs.iter().collect();
     uniqueify_jsonb_object(&mut pairs, frame.unique_keys, frame.skip_nulls)?;
     let mut buffer = Vec::new();
-    convert_jsonb_object(&mut buffer, &pairs, 0)?;
+    let depth = check_stack_depth()?;
+    convert_jsonb_object(&mut buffer, &pairs, 0, &depth)?;
     Ok(buffer)
 }
 
@@ -1437,7 +1440,8 @@ pub(super) fn convert_open_array(frame: &JsonbParseFrame<'_>) -> Result<Vec<u8>>
         panic!("the state of the aggregate is an array");
     };
     let mut buffer = Vec::new();
-    convert_jsonb_array(&mut buffer, elems, *raw_scalar, 0)?;
+    let depth = check_stack_depth()?;
+    convert_jsonb_array(&mut buffer, elems, *raw_scalar, 0, &depth)?;
     Ok(buffer)
 }
 
@@ -1449,15 +1453,20 @@ pub(in crate::functions) fn jsonb_str(bytes: &[u8]) -> &str {
 /// `convertJsonbValue`: adds the data of `val` to `buffer`. The result is
 /// the `JEntry` of the value, with the length of the data. A caller that
 /// stores an end offset for the value changes it.
-fn convert_jsonb_value(buffer: &mut Vec<u8>, val: &JsonbValue<'_>, level: i32) -> Result<JEntry> {
+fn convert_jsonb_value(
+    buffer: &mut Vec<u8>,
+    val: &JsonbValue<'_>,
+    level: i32,
+    depth: &StackDepthGuard,
+) -> Result<JEntry> {
     // This function calls itself for each level of the value.
-    check_stack_depth()?;
+    depth.check()?;
 
     match val {
         JsonbValue::Array {
             elems, raw_scalar, ..
-        } => convert_jsonb_array(buffer, elems, *raw_scalar, level),
-        JsonbValue::Object { pairs, .. } => convert_jsonb_object(buffer, pairs, level),
+        } => convert_jsonb_array(buffer, elems, *raw_scalar, level, depth),
+        JsonbValue::Object { pairs, .. } => convert_jsonb_object(buffer, pairs, level, depth),
         // A value of a value that is converted does not have the stored
         // form.
         JsonbValue::Binary(_) => panic!("unknown type of jsonb container to convert"),
@@ -1475,6 +1484,7 @@ fn convert_jsonb_array(
     elems: &[JsonbValue<'_>],
     raw_scalar: bool,
     level: i32,
+    depth: &StackDepthGuard,
 ) -> Result<JEntry> {
     let too_large = || {
         ereport(
@@ -1504,7 +1514,7 @@ fn convert_jsonb_array(
     let mut totallen: usize = 0;
     for (i, elem) in elems.iter().enumerate() {
         // The data of the element goes to the end of the buffer.
-        let mut meta = convert_jsonb_value(buffer, elem, level + 1)?;
+        let mut meta = convert_jsonb_value(buffer, elem, level + 1, depth)?;
 
         totallen += jbe_offlenfld(meta) as usize;
 
@@ -1538,6 +1548,7 @@ fn convert_jsonb_object<'a, P: AsRef<JsonbPair<'a>>>(
     buffer: &mut Vec<u8>,
     pairs: &[P],
     level: i32,
+    depth: &StackDepthGuard,
 ) -> Result<JEntry>
 where
     'a: 'a,
@@ -1582,7 +1593,7 @@ where
         jentry_offset += 4;
     }
     for (i, pair) in pairs.iter().enumerate() {
-        let mut meta = convert_jsonb_value(buffer, &pair.as_ref().value, level + 1)?;
+        let mut meta = convert_jsonb_value(buffer, &pair.as_ref().value, level + 1, depth)?;
 
         totallen += jbe_offlenfld(meta) as usize;
         if totallen > JENTRY_OFFLENMASK as usize {

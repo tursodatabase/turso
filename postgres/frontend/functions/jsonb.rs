@@ -55,9 +55,7 @@ use crate::functions::error::{
     ereport, Report, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
-use crate::functions::json::jsonapi::{
-    check_stack_depth, JsonLexContext, JsonSemAction, JsonTokenType,
-};
+use crate::functions::json::jsonapi::{JsonLexContext, JsonSemAction, JsonTokenType};
 use crate::functions::json::{
     check_key_and_value_arrays, check_pairs_array, escape_json_with_len, extract_variadic_args,
     json_encode_date_time, VariadicArg,
@@ -69,6 +67,7 @@ use crate::functions::lsyscache::lookup_rowtype_tupdesc;
 use crate::functions::numeric::numeric_in_internal;
 use crate::functions::pqformat::{pq_getmsgbyte, pq_getmsgtext};
 use crate::functions::rowtypes::HeapTupleHeader;
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::varlena::enlarge_string_info;
 use crate::functions::{ports, Port};
 use jsonb_util::{
@@ -674,7 +673,7 @@ fn datum_to_jsonb_internal<'a>(
     outfuncoid: Oid,
     key_scalar: bool,
 ) -> Result<()> {
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let output = |function: Oid| -> Result<Value> {
         call.oid_function_call(function, INVALID_OID, &[val.to_value()])

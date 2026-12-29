@@ -73,6 +73,7 @@ mod regexp;
 pub(crate) mod regproc;
 pub(crate) mod rowtypes;
 pub(crate) mod ruleutils;
+mod stack_depth;
 mod tid;
 pub(crate) mod timestamp;
 pub(crate) use timestamp::anytimestamp_typmod_check;

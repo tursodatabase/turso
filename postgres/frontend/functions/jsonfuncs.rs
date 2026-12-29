@@ -37,9 +37,8 @@ use crate::functions::error::{
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_UNTRANSLATABLE_CHARACTER,
 };
 use crate::functions::json::jsonapi::{
-    check_stack_depth, json_count_array_elements, json_errdetail,
-    make_json_lex_context_cstring_len, pg_parse_json, JsonLexContext, JsonParseErrorType,
-    JsonSemAction, JsonTokenType,
+    json_count_array_elements, json_errdetail, make_json_lex_context_cstring_len, pg_parse_json,
+    JsonLexContext, JsonParseErrorType, JsonSemAction, JsonTokenType,
 };
 use crate::functions::json::{append_string_info, escape_json_with_len};
 use crate::functions::jsonb::jsonb_util::{
@@ -57,6 +56,7 @@ use crate::functions::lsyscache::{
     RECORDARRAYOID, RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::varlena::NAMEDATALEN;
 use crate::functions::{ports, Port, ResultColumn, Rows};
 
@@ -1734,7 +1734,7 @@ impl PathWalk<'_, '_> {
     /// Each element of the path before the last one must exist. When one
     /// does not exist, the copy has no change.
     fn set_path(&mut self, level: usize) -> Result<()> {
-        check_stack_depth()?;
+        let _depth = check_stack_depth()?;
 
         let Some(pathelem) = self.path[level] else {
             return Err(ereport(
