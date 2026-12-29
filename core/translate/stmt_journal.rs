@@ -101,14 +101,29 @@ fn any_index_method<'a>(mut indexes: impl Iterator<Item = &'a Arc<crate::schema:
     indexes.any(|index| index.index_method.is_some())
 }
 
-/// Check whether the RETURNING clause of a statement that writes `target` can
-/// raise an error. RETURNING evaluates its expressions after the row is
-/// written, so an expression error strikes mid-statement, and the statement
-/// needs a savepoint to undo the row. SQLite gets the same effect because it
-/// implements RETURNING as an internal trigger.
+/// Check whether a statement that writes `target` can raise an error after it
+/// wrote its row. Then the statement needs a savepoint to undo the row.
 ///
-/// A copy of a stored column or of the rowid cannot fail.
-fn returning_may_abort(target: &JoinedTable, returning: &[ResultSetColumn]) -> bool {
+/// RETURNING evaluates its expressions after the row is written. SQLite gets
+/// the same effect because it implements RETURNING as an internal trigger. A
+/// copy of a stored column or of the rowid cannot fail.
+///
+/// Change data capture also writes its record after the row, and this record
+/// can be too large, because it holds the row up to three times. A savepoint
+/// costs half of the time of a statement that writes one row. Thus only a
+/// statement with RETURNING or ON CONFLICT has a savepoint for this rare error.
+/// For another statement that writes one row, the error rolls back the
+/// transaction.
+fn may_abort_after_write(
+    program: &ProgramBuilder,
+    target: &JoinedTable,
+    returning: &[ResultSetColumn],
+    has_upsert: bool,
+) -> bool {
+    let captures_changes = program.capture_data_changes_info().is_some();
+    if captures_changes && (has_upsert || !returning.is_empty()) {
+        return true;
+    }
     !returning
         .iter()
         .all(|result_column| match &result_column.expr {
@@ -192,6 +207,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     has_triggers: bool,
     returning: &[ResultSetColumn],
     has_fks: bool,
+    has_upsert: bool,
     has_upsert_do_update: bool,
     do_update_has_triggers: bool,
     has_autoincrement: bool,
@@ -218,7 +234,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     let has_materialized_views =
         table_has_materialized_views(resolver, namespace, table.name.as_str());
     let has_check = !table.check_constraints.is_empty();
-    let returning_may_abort = returning_may_abort(target, returning);
+    let may_abort_after_write = may_abort_after_write(program, target, returning, has_upsert);
     // Multi-row AUTOINCREMENT inserts taint `may_abort` even when no
     // constraint clause is declared on the table: `op_sequence_compute_next`
     // returns `LimboError::DatabaseFull` on rowid exhaustion, and a second
@@ -236,7 +252,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     // journal — even when e.g. INSERT OR REPLACE alone would never abort.
     // A trigger body that may abort marks the builder when it is compiled
     // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
-    let may_abort = returning_may_abort
+    let may_abort = may_abort_after_write
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -259,7 +275,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers
-        && !returning_may_abort
+        && !may_abort_after_write
         && !has_materialized_views
         && !has_index_method
         && !any_replace
@@ -312,15 +328,15 @@ pub(super) fn set_update_stmt_journal_flags(
 
     // Ephemeral tables (used for key mutation / Halloween protection) always scan all
     // collected rows, so affects_max_1_row() returns false — multi_write stays true.
-    let returning_may_abort =
-        returning_may_abort(target_table, plan.returning.as_deref().unwrap_or_default());
+    let returning = plan.returning.as_deref().unwrap_or_default();
+    let may_abort_after_write = may_abort_after_write(program, target_table, returning, false);
     let has_materialized_views =
         table_has_materialized_views(resolver, namespace, btree_table.name.as_str());
     let has_index_method = any_index_method(plan.indexes_to_update.iter());
     let is_single_row = target_table.op.affects_max_1_row();
     if is_single_row
         && !has_triggers
-        && !returning_may_abort
+        && !may_abort_after_write
         && !has_materialized_views
         && !has_index_method
         && !any_replace
@@ -349,7 +365,7 @@ pub(super) fn set_update_stmt_journal_flags(
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
     // Triggers mark the builder themselves; see set_insert_stmt_journal_flags.
-    let may_abort = returning_may_abort
+    let may_abort = may_abort_after_write
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -414,14 +430,15 @@ pub(super) fn set_delete_stmt_journal_flags(
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.
-    let returning_may_abort = returning_may_abort(target_table, &plan.result_columns);
+    let may_abort_after_write =
+        may_abort_after_write(program, target_table, &plan.result_columns, false);
     let has_materialized_views =
         table_has_materialized_views(resolver, target_table.namespace, btree_table.name.as_str());
     let has_index_method = any_index_method(plan.indexes.iter());
     let is_single_row = target_table.op.affects_max_1_row();
     if is_single_row
         && !has_triggers
-        && !returning_may_abort
+        && !may_abort_after_write
         && !has_materialized_views
         && !has_index_method
         && !has_fks
@@ -433,7 +450,7 @@ pub(super) fn set_delete_stmt_journal_flags(
     // only FK violations, a RETURNING expression, or materialized-view
     // maintenance (both evaluated after the row is deleted) can abort. A
     // trigger body that may abort marks the builder itself.
-    if !returning_may_abort && !has_materialized_views && !has_index_method && !has_fks {
+    if !may_abort_after_write && !has_materialized_views && !has_index_method && !has_fks {
         program.set_may_abort(false);
     }
     Ok(())

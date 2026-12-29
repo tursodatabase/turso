@@ -1303,6 +1303,7 @@ pub(super) fn compile_insert(
             has_triggers,
             &result_columns,
             has_fks,
+            has_upsert,
             has_upsert_do_update,
             do_update_has_triggers,
             btree_table.has_autoincrement,

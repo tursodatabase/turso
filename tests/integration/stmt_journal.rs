@@ -1472,6 +1472,42 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
     Ok(())
 }
 
+/// Change data capture writes its record after the row, and this can fail. The error must undo only
+/// a statement with RETURNING or ON CONFLICT, and not the transaction.
+#[turso_macros::test]
+fn change_data_capture_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a)")?;
+    for captures_changes in [false, true] {
+        if captures_changes {
+            conn.execute("PRAGMA capture_data_changes_conn('full')")?;
+        }
+        assert_journal_decisions(
+            &conn,
+            &[
+                ("INSERT INTO t VALUES (1, 2)", false),
+                ("INSERT INTO t VALUES (1, 2) RETURNING a", captures_changes),
+                (
+                    "INSERT INTO t VALUES (1, 2) ON CONFLICT DO NOTHING",
+                    captures_changes,
+                ),
+                (
+                    "INSERT INTO t VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET a = 3",
+                    captures_changes,
+                ),
+                ("UPDATE t SET a = 3 WHERE id = 1", false),
+                (
+                    "UPDATE t SET a = 3 WHERE id = 1 RETURNING id",
+                    captures_changes,
+                ),
+                ("DELETE FROM t WHERE id = 1", false),
+                ("DELETE FROM t WHERE id = 1 RETURNING id", captures_changes),
+            ],
+        );
+    }
+    Ok(())
+}
+
 /// A statement on the child or the parent table of a foreign key can abort
 /// while foreign keys are on.
 #[test]
