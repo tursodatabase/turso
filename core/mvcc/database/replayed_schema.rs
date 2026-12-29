@@ -6,11 +6,10 @@
 //! Replay reads the definition of only the table that has the index, and builds the
 //! [Schema] of the database one time, after the last transaction.
 
-use super::{
-    DialectState, LogicalClock, MVTableId, MvStore, RowVersionAllocator,
-    SQLITE_SCHEMA_MVCC_TABLE_ID,
-};
+use super::{LogicalClock, MVTableId, MvStore, RowVersionAllocator, SQLITE_SCHEMA_MVCC_TABLE_ID};
+use crate::dialect::catalog::StateRows;
 use crate::dialect::SchemaStateRow;
+use crate::mvcc::index_layouts::IndexLayouts;
 use crate::mvcc::persistent_storage::logical_log::{IndexOpKind, ParsedOp};
 use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
 use crate::schema::ident::IdentRules;
@@ -25,7 +24,7 @@ use std::collections::{BTreeSet, VecDeque};
 /// The schema after the transactions of the log that replay has read.
 pub(super) struct ReplayedSchema {
     rows: SchemaRows,
-    /// The table ids of [`crate::dialect::SchemaFacts::state_tables`].
+    /// The table ids of [`crate::dialect::Catalog::state_tables`].
     state_table_ids: Vec<(MVTableId, &'static str)>,
     /// [Schema::dialect_schema] without the changes of `new_state_rows`.
     dialect_schema: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -163,11 +162,9 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         self.build_schema_from_rows(
             connection,
             schema.rows.all(),
-            DialectState::Loaded(schema.dialect_schema.clone()),
+            StateRows::Applied(schema.dialect_schema.as_ref()),
             schema_cookie,
             table_valued_functions,
-            // Recovery is part of an open, and the open's load steps run after it.
-            crate::schema::StoredBindFailure::of_load(connection.dialect().as_ref()),
         )
         .map(Some)
     }
@@ -189,11 +186,9 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
             let table_schema = self.build_schema_from_rows(
                 connection,
                 schema.rows.table_and_indexes(&table)?,
-                DialectState::Loaded(schema.dialect_schema.clone()),
+                StateRows::Applied(schema.dialect_schema.as_ref()),
                 0,
                 &[],
-                // The order of the keys does not depend on a bound expression.
-                None,
             )?;
             self.keep_index_infos(schema, &table_schema)?;
         }
@@ -207,7 +202,7 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         rowid: i64,
         record: ImmutableRecord,
     ) -> Result<()> {
-        let state_tables = connection.dialect().facts().schema.state_tables;
+        let state_tables = connection.dialect().catalog().state_tables();
         for (table, root_page) in state_table_root_pages(state_tables, [record.get_payload()])? {
             let id = (self.get_table_id_from_root_page(root_page), table);
             if !schema.state_table_ids.contains(&id) {
@@ -234,7 +229,8 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         updated.dialect_schema = schema.dialect_schema.take();
         connection
             .dialect()
-            .apply_schema_state_rows(&mut updated, &schema.new_state_rows)?;
+            .catalog()
+            .apply_state_rows(&mut updated, &schema.new_state_rows)?;
         schema.dialect_schema = updated.dialect_schema;
         schema.new_state_rows.clear();
         Ok(())
@@ -242,10 +238,9 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
 
     /// Keeps the [IndexInfo] of each index of `source`.
     fn keep_index_infos(&self, schema: &mut ReplayedSchema, source: &Schema) -> Result<()> {
-        // An index of a custom index module has no B-tree of its own.
-        for index in source.all_indexes().filter(|index| index.root_page != 0) {
-            let info = IndexInfo::new_from_index_in(index, self.alloc.clone())?;
-            schema.index_infos.insert(index.root_page, Arc::new(info));
+        for layout in source.index_key_layouts_in(self.alloc.clone()) {
+            let (root_page, info) = layout?;
+            schema.index_infos.insert(root_page, Arc::new(info));
         }
         Ok(())
     }

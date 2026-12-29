@@ -3177,17 +3177,21 @@ impl Connection {
                 self.qualifiers
                     .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
             };
+            let dialect = self.db.dialect();
             for (ty, name, table_name, root_page, sql) in &rows_data {
-                match schema.handle_schema_row(
-                    ty,
-                    name,
-                    table_name,
-                    *root_page,
-                    sql.as_deref(),
+                match dialect.catalog().add_stored_row(
+                    schema,
+                    &crate::dialect::StoredSchemaRow {
+                        kind: ty,
+                        name,
+                        table_name,
+                        root_page: *root_page,
+                        definition: sql.as_deref(),
+                    },
                     &syms,
                     &mut unbuilt,
                     &attached_resolver,
-                    self.db.dialect().as_ref(),
+                    dialect.as_ref(),
                 ) {
                     Ok(()) => {}
                     Err(LimboError::DuplicateTable(_)) => {}
@@ -3197,8 +3201,9 @@ impl Connection {
                     Err(e) => return Err(e),
                 }
             }
-            match schema.populate_views_then_indices(
-                &self.dialect(),
+            match dialect.catalog().build_views_and_indexes(
+                schema,
+                &dialect,
                 &syms,
                 unbuilt,
                 false,
@@ -3837,6 +3842,22 @@ impl Connection {
             });
         });
         order
+    }
+
+    /// [`Connection::search_order`], and the root namespace of main, which holds the dialect's
+    /// catalog, at the catalog's place: where a statement looks up a type, function, operator
+    /// or catalog table that is written without a schema.
+    pub fn search_order_with_catalog(&self) -> Vec<NamespaceRef> {
+        let usable = self.search_order();
+        let mut order = self.current_qualifiers().search_order_with_catalog(
+            self.search_path.read().as_deref(),
+            self.db.dialect().facts().schema.catalog_namespace_name,
+        );
+        order.retain(|target| {
+            *target == NamespaceRef::root_of(MAIN_DB_ID)
+                || usable.iter().any(|namespace| namespace.target == *target)
+        });
+        order.into_vec()
     }
 
     pub fn session_role(&self) -> RoleId {

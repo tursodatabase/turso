@@ -29,5 +29,5 @@ test vacuum-rejects-query-only {
     VACUUM;
 }
 expect error {
-    Cannot execute VACUUM in query_only mode
+    readonly
 }

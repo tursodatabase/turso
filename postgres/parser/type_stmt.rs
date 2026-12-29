@@ -2,17 +2,18 @@
 //! the frontend reparses the source text when it writes the catalog rows.
 //! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
+use crate::pg_query;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
 use pg_query::NodeRef;
 use turso_ast as ast;
 
-use crate::names::extract_key_columns;
-use crate::{ParseError, ParseResult};
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_UNDEFINED_TABLE,
 };
+use crate::names::extract_key_columns;
+use crate::{ParseError, ParseResult};
 
 /// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
 #[derive(Debug, Clone)]
@@ -436,7 +437,7 @@ fn type_name_of_names(names: &[pg_query::protobuf::Node]) -> Result<PgTypeName, 
             name: name.clone(),
         }),
         names => Err(ParseError::sqlstate(
-            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "cross-database references are not implemented: {}",
                 names.join(".")
@@ -522,7 +523,7 @@ mod tests {
                     expression: "'a'".into()
                 },
                 PgDomainElement::Refused {
-                    sqlstate: turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    sqlstate: crate::errcodes::ERRCODE_SYNTAX_ERROR,
                     message: "unique constraints not possible for domains",
                 },
             ]

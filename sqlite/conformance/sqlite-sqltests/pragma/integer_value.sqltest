@@ -93,3 +93,76 @@ test pragma-cache-size-float-reads-leading-digits {
 expect {
     1000
 }
+
+# Only a number without a sign can be hexadecimal. SQLite reads -0x10 as the
+# integer at its start, which is 0.
+test pragma-integer-value-negative-hexadecimal {
+    PRAGMA user_version = -0x10;
+    PRAGMA user_version;
+    PRAGMA user_version = +0x10;
+    PRAGMA user_version;
+    PRAGMA application_id = -0x10;
+    PRAGMA application_id;
+}
+expect {
+    0
+    16
+    0
+}
+
+# SQLite reads the text of the value, so a quoted number is a number, and a
+# word is 0.
+test pragma-integer-value-quoted {
+    PRAGMA user_version = '0x10';
+    PRAGMA user_version;
+    PRAGMA user_version = '-5';
+    PRAGMA user_version;
+    PRAGMA application_id = '7';
+    PRAGMA application_id;
+    PRAGMA busy_timeout = '250';
+    PRAGMA wal_autocheckpoint = '10';
+}
+expect {
+    16
+    -5
+    7
+    250
+    10
+}
+
+test pragma-integer-value-word-is-zero {
+    PRAGMA user_version = 5;
+    PRAGMA user_version = abc;
+    PRAGMA user_version;
+}
+expect {
+    0
+}
+
+# UNION, EXCEPT and INTERSECT are reserved words, so they are not a value.
+test pragma-integer-value-refuses-union {
+    PRAGMA user_version = union;
+}
+expect error {
+}
+
+test pragma-integer-value-refuses-except {
+    PRAGMA user_version(EXCEPT);
+}
+expect error {
+}
+
+test pragma-integer-value-refuses-intersect {
+    PRAGMA foreign_keys = intersect;
+}
+expect error {
+}
+
+test pragma-integer-value-quoted-union-is-a-word {
+    PRAGMA user_version = 5;
+    PRAGMA user_version = "union";
+    PRAGMA user_version;
+}
+expect {
+    0
+}

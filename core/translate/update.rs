@@ -361,6 +361,7 @@ pub(super) fn bind_update(
     if !is_internal_schema_change {
         let target = bound.read_scope_tables.joined_tables()[0].internal_id;
         let mut reads = roles::columns_read_of(
+            &resolver.typing,
             target,
             bound.where_clause[bound.where_terms_from_on..]
                 .iter()
@@ -368,12 +369,14 @@ pub(super) fn bind_update(
             &bound.where_queries,
         )?;
         reads.add(&roles::columns_read_of(
+            &resolver.typing,
             target,
             bound.set_clauses.iter().map(|set| set.expr.as_ref()),
             &bound.set_queries,
         )?)?;
         if let Some((_, returning)) = &bound.returning {
             reads.add(&roles::columns_read_of(
+                &resolver.typing,
                 target,
                 returning.columns.iter().map(|column| &column.expr),
                 &returning.subqueries,

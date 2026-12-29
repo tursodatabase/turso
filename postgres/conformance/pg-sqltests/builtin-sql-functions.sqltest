@@ -172,7 +172,6 @@ expect {
 # PostgreSQL binds the names in a built-in body when initdb creates the
 # function, so a function of a user with the name of a function that the body
 # calls does not change the result.
-@compat-gap "syntax:search-path"
 test a-function-of-a-user-does-not-change-a-built-in-body {
     CREATE FUNCTION public.date_part(text, timestamp) RETURNS double precision
       LANGUAGE sql AS 'SELECT 42::float8';
@@ -181,8 +180,4 @@ test a-function-of-a-user-does-not-change-a-built-in-body {
 }
 expect {
     2020
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a search_path that names pg_catalog after another schema is not supported
 }

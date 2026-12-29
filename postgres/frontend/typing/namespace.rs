@@ -3,7 +3,8 @@
 //! Port of namespace.c: looks up the pg_proc, pg_operator, pg_type and pg_collation rows of a
 //! name, with or without a schema.
 
-use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
+use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::INVALID_OID;

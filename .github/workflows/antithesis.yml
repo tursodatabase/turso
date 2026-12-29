@@ -102,7 +102,14 @@ jobs:
           by ${{ github.actor }}${{ inputs.test_name && format(' ({0})', inputs.test_name) || '' }}${{ inputs.diff_base && format(' diff vs {0}', inputs.diff_base) || '' }}
         email_recipients: ${{ inputs.notify_everyone && secrets.ANTITHESIS_EMAIL || '' }}${{ (inputs.notify_everyone && secrets.ANTITHESIS_EMAIL != '' && inputs.notify_email != '') && ';' || '' }}${{ inputs.notify_email }}
         test_name: ${{ inputs.test_name }}
+        # The crash fault kills the container that owns the faulted volume. An
+        # empty node termination list prevents a second kill of that container
+        # by the node kill fault.
         additional_parameters: |-
           antithesis.duration=${{ inputs.duration }}
           antithesis.source=${{ github.ref_name }}
           custom.use_targeted_fuzzing=${{ inputs.diff_base != '' }}
+          custom.disk_fault_crash=true
+          custom.disk_fault_eio=true
+          custom.disk_fault_fsyncgate=true
+          custom.include_for_node_termination=

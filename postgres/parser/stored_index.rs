@@ -2,6 +2,7 @@
 //! `CREATE INDEX` statement, with core's names of the index and its table, such as
 //! `__turso_ns2200_t`.
 
+use crate::pg_query;
 use pg_query::protobuf::{IndexStmt, RangeVar, ScanToken};
 use pg_query::NodeEnum;
 
@@ -306,7 +307,7 @@ mod tests {
             matches!(
                 error,
                 ParseError::Sqlstate {
-                    sqlstate: turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    sqlstate: crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                     ..
                 }
             ),

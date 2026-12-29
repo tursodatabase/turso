@@ -168,15 +168,6 @@ impl Dialect for SqliteDialect {
         Ok(turso_core::dialect::StoredRewrite::ByEngine)
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        _schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.is_empty(), "the SQLite dialect has no state table");
-        Ok(())
-    }
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
@@ -231,6 +222,10 @@ impl Dialect for SqliteDialect {
         _name: &str,
     ) -> Vec<Dependent> {
         Vec::new()
+    }
+
+    fn is_catalog_relation(&self, _name: &str) -> bool {
+        false
     }
 
     fn catalog(&self) -> &dyn Catalog {

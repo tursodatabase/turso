@@ -68,6 +68,16 @@ impl CursorRegistry {
             .collect()
     }
 
+    /// The number of b-tree cursors that are open on this pager.
+    #[cfg(feature = "test_helper")]
+    pub(super) fn open_cursor_count(&self) -> usize {
+        self.cursors
+            .lock()
+            .values()
+            .map(|bucket| bucket.len())
+            .sum()
+    }
+
     /// Keep a retired record buffer for the next cursor on this pager. Extra
     /// buffers beyond the pool size or larger than the largest page are freed.
     pub(crate) fn recycle_record_buf(&self, buf: RecordBuf) {

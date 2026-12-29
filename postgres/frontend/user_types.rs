@@ -19,16 +19,16 @@ use turso_core::{
     ast, CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{
+    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
+    PG_CATALOG_NAMESPACE, PG_PROC,
+};
+use turso_pg_parser::errcodes::{
     ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_NAME,
     ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
-};
-use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
-    PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
 
@@ -2175,21 +2175,21 @@ fn find_type<'a>(
                 .map(FoundType::User),
             None => return Ok(None),
         },
-        // pg_catalog comes first unless the search_path puts it later, which
-        // `session::set_search_path` refuses.
-        None => builtin().or_else(|| {
-            conn.search_order()
-                .into_iter()
-                .filter(|qualifier| {
-                    qualifier.target.database_id == MAIN_DB_ID && !qualifier.target.id.is_root()
-                })
-                .find_map(|qualifier| {
+        // The root namespace of main is pg_catalog, at its place in the search_path.
+        None => conn
+            .search_order_with_catalog()
+            .into_iter()
+            .filter(|namespace| namespace.database_id == MAIN_DB_ID)
+            .find_map(|namespace| {
+                if namespace.id.is_root() {
+                    builtin()
+                } else {
                     state
                         .types
-                        .by_name(pg_namespace_oid(qualifier.target.id), &name.name)
-                })
-                .map(FoundType::User)
-        }),
+                        .by_name(pg_namespace_oid(namespace.id), &name.name)
+                        .map(FoundType::User)
+                }
+            }),
     };
     match found {
         Some(found) => Ok(Some(found)),

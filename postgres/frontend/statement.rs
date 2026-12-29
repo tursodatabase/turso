@@ -668,7 +668,7 @@ impl Statement {
         match types.get(index.get() - 1) {
             Some(ty) => Ok(Some(*ty)),
             None => Err(crate::error::sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_PROTOCOL_VIOLATION,
+                turso_pg_parser::errcodes::ERRCODE_PROTOCOL_VIOLATION,
                 format!(
                     "bind supplies parameter ${index}, but the statement has {} parameters",
                     types.len()

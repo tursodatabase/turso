@@ -6,8 +6,8 @@ pub mod typed;
 
 pub use typed::{
     BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
-    OperatorId, OperatorName, SqlValueFunction, StoredTable, SubscriptIndex, TypeId, TypeMod,
-    Typed, Unresolved, ValueType,
+    OperatorId, OperatorName, RowSource, SqlValueFunction, StoredTable, SubscriptIndex, TypeId,
+    TypeMod, Typed, Unresolved, ValueType, WholeRow,
 };
 
 use std::{num::NonZeroU32, sync::Arc};

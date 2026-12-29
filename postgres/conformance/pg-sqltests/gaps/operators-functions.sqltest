@@ -934,7 +934,6 @@ expect {
 
 # B-112: json_agg of row subquery
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:json_agg"
 test json-agg-of-row-subquery {
     SELECT coalesce(json_agg(_s), '[]') FROM (SELECT id, s FROM t WHERE id < 3 ORDER BY id) _s;
 }
@@ -942,12 +941,9 @@ expect raw {
 [{"id":1,"s":"abc"}, 
  {"id":2,"s":"Abd"}]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # The name of a function in FROM that returns one value for each row is the
-# value in PostgreSQL. tursopg cannot tell it from the row of a subquery.
-@compat-gap "function:to_json"
+# value, not a row.
 test to-json-of-the-name-of-a-function-in-from {
     SELECT to_json(g) FROM generate_series(1, 2) g(n);
 }
@@ -955,10 +951,7 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_jsonb"
 test to-jsonb-of-the-star-of-a-function-in-from {
     SELECT to_jsonb(g.*) FROM generate_series(1, 2) g;
 }
@@ -966,10 +959,7 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_json"
 test to-json-of-the-name-of-unnest-in-from {
     SELECT to_json(x) FROM unnest(ARRAY[1, 2]) x(v);
 }
@@ -977,8 +967,6 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-113: RETURNING with expressions
 @setup t_id_s_n_arr_ia_j_ok_with_rows

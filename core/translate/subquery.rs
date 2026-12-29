@@ -1543,7 +1543,7 @@ fn emit_from_clause_table(
 
     if let Some(execution_mode) = &execution_mode {
         if let Some((from_clause_subquery, internal_id)) =
-            subquery_rows_to_emit(program, table_reference, execution_mode)
+            subquery_rows_to_emit(program, table_reference, execution_mode, &t_ctx.resolver)
         {
             emit_from_clause_subquery_rows(
                 program,
@@ -1616,6 +1616,7 @@ fn subquery_rows_to_emit<'a>(
     program: &mut ProgramBuilder,
     table_reference: &'a mut JoinedTable,
     execution_mode: &FromClauseSubqueryExecutionMode,
+    resolver: &Resolver,
 ) -> Option<(&'a mut FromClauseSubquery, TableInternalId)> {
     let JoinedTable {
         table: Table::FromClauseSubquery(from_clause_subquery),
@@ -1631,7 +1632,19 @@ fn subquery_rows_to_emit<'a>(
     if from_clause_subquery.parenthesized_join_columns.is_some() {
         keep_used_join_group_columns(from_clause_subquery, col_used_mask, execution_mode);
     }
-    if reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id) {
+    let reuses_rows =
+        reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id);
+    // The code of a later LATERAL subquery that reads the row comes before the loop that writes
+    // the register. With a direct index, that code reads the index cursor instead.
+    let reads_index_only = !reuses_rows
+        && matches!(
+            execution_mode,
+            FromClauseSubqueryExecutionMode::DirectMaterializedIndex(_)
+        );
+    if !reads_index_only && resolver.typing.whole_row_columns(*internal_id).is_some() {
+        program.alloc_subquery_row_register(*internal_id);
+    }
+    if reuses_rows {
         None
     } else {
         Some((from_clause_subquery, *internal_id))

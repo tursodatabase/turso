@@ -28,7 +28,7 @@ use turso_core::{
     CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
@@ -274,11 +274,16 @@ fn lookup_relation<'a>(
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
-    if let Some(schema_name) = schema_name {
-        if !crate::catalog::namespace_exists(conn, schema_name) {
-            return Err(crate::session::undefined_schema(schema_name));
+    match schema_name {
+        Some(schema_name) => {
+            if !crate::catalog::namespace_exists(conn, schema_name) {
+                return Err(crate::session::undefined_schema(schema_name));
+            }
+            check_schema_usage(conn, schema_name)?;
         }
-        check_schema_usage(conn, schema_name)?;
+        // pg_class has no rows for the catalogs, so the callers tell them by name.
+        None if crate::session::finds_catalog_relation(conn, name) => return Ok(None),
+        None => {}
     }
     let classes = class_catalog(schema);
     Ok(lookup_namespaces(conn, schema_name)

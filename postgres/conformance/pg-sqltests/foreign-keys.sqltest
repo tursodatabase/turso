@@ -218,7 +218,6 @@ test fk-references-system-catalog-before-user-table-of-same-name {
 @sqlstate 42501
 expect error {permission denied: "pg_class" is a system catalog}
 
-@compat-gap "syntax:search-path"
 test fk-references-user-table-before-pg-catalog-in-search-path {
     CREATE SCHEMA s;
     CREATE TABLE s.pg_class (id int PRIMARY KEY);
@@ -229,8 +228,6 @@ test fk-references-user-table-before-pg-catalog-in-search-path {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test fk-references-information-schema-view-found-through-search-path {
     SET search_path = information_schema, public;

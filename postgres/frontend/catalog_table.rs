@@ -57,7 +57,6 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgAttribute, PgClass,
     PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger,
@@ -65,6 +64,7 @@ use turso_pg_catalog::{
     PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt,
     PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
+use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
 
 use crate::catalog_columns::{typed_schema, ColumnInput};

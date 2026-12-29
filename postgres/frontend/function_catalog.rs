@@ -23,10 +23,10 @@ use turso_core::{
     CatalogApply, CmdContext, CreateFunction, DropFunction, Insn, LimboError, Numeric,
     ProgramBuilder, Value,
 };
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{CatalogTable as _, PgProc};
+use turso_pg_parser::errcodes::{
     ERRCODE_DUPLICATE_FUNCTION, ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_FUNCTION,
 };
-use turso_pg_catalog::{CatalogTable as _, PgProc};
 
 use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};

@@ -277,8 +277,8 @@ pub(super) mod tests {
         assert_eq!(out(short), "(1,,)");
     }
 
-    /// The types of the fields of a `record` are not known, and a type that
-    /// is not composite has no fields.
+    /// A `record` whose type modifier the session did not give has no known
+    /// fields, and a type that is not composite has none.
     #[test]
     fn record_out_refuses_a_value_whose_type_has_no_columns() {
         const RECORD: Oid = 2249;
@@ -286,10 +286,7 @@ pub(super) mod tests {
         let record = heap_form_tuple(RECORD, -1, [datum::int32(1)].iter());
         assert_eq!(
             error_of("record_out", &[record]),
-            (
-                "0A000",
-                "a value of the type record is not supported".to_string()
-            )
+            ("42809", "record type has not been registered".to_string())
         );
         let integer = heap_form_tuple(INT4, -1, [datum::int32(1)].iter());
         assert_eq!(

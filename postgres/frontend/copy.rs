@@ -15,7 +15,7 @@ use crate::values::{value_text, TextType};
 use std::sync::Arc;
 use turso_core::alloc::TursoSliceExt;
 use turso_core::{Connection, LimboError, Result, Row};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_DUPLICATE_COLUMN,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,
@@ -119,6 +119,9 @@ impl CopyTarget {
             if conn.qualifier(schema).is_none() {
                 return Err(crate::session::undefined_schema(schema));
             }
+        } else if crate::session::finds_catalog_relation(conn, table_name) {
+            // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only stored tables.
+            return Err(not_supported("COPY of a catalog table"));
         }
         let mut found = None;
         for namespace in relation_lookup_namespaces(conn, schema) {

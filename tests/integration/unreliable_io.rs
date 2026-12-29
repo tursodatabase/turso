@@ -29,8 +29,10 @@
 //! [`UnreliableIo::crash_now_and_recover`] does this for the strictest
 //! outcome, and [`UnreliableIo::recover_image`] for any image.
 //!
-//! Other kinds of storage misbehavior tests need — injected write or fsync
-//! errors, reordered writeback — belong in this module too.
+//! [`UnreliableIo::fail_next_sync`] and [`UnreliableIo::fail_next_read`]
+//! inject fsync and read errors. Other kinds of storage misbehavior tests
+//! need — injected write errors, reordered writeback — belong in this module
+//! too.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -184,6 +186,8 @@ struct UnreliableIoState {
     /// The fsync that the next `step` fails and its error, for
     /// [`SyncFailure::Deferred`] and [`SyncFailure::Aborted`].
     deferred_sync_failure: Mutex<Option<(Completion, CompletionError)>>,
+    /// When set, the next read of this file fails when the read is issued.
+    failing_read: Mutex<Option<String>>,
 }
 
 /// How an injected fsync failure reaches the caller.
@@ -260,6 +264,7 @@ impl UnreliableIo {
                 snapshot: Mutex::new(None),
                 failing_sync: Mutex::new(None),
                 deferred_sync_failure: Mutex::new(None),
+                failing_read: Mutex::new(None),
             }),
         }
     }
@@ -282,6 +287,17 @@ impl UnreliableIo {
     /// none of the unsynced writes of the file durable.
     pub(crate) fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
         *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
+    }
+
+    /// Makes the next read of `path` fail: `File::pread` returns an I/O error.
+    pub(crate) fn fail_next_read(&self, path: &str) {
+        *self.state.failing_read.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// Returns true when a read failure that [`Self::fail_next_read`] injected
+    /// did not happen yet.
+    pub(crate) fn read_failure_pending(&self) -> bool {
+        self.state.failing_read.lock().unwrap().is_some()
     }
 
     pub(crate) fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
@@ -440,6 +456,19 @@ impl File for UnreliableFile {
     }
 
     fn pread(&self, pos: u64, c: Completion) -> turso_core::Result<Completion> {
+        if self
+            .state
+            .failing_read
+            .lock()
+            .unwrap()
+            .take_if(|path| *path == self.path)
+            .is_some()
+        {
+            return Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "injected read error",
+            )));
+        }
         self.inner.pread(pos, c)
     }
 

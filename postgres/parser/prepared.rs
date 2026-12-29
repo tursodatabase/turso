@@ -4,15 +4,16 @@
 //! Clients such as pg_dump send `PREPARE` and `EXECUTE` as statements. The caller decides
 //! the types and converts each `EXECUTE` argument.
 
+use crate::pg_query;
 use pg_query::{NodeEnum, NodeRef};
 use turso_ast as ast;
 
-use crate::translator::PostgreSQLTranslator;
-use crate::{ParseError, ParseResult};
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_DUPLICATE_PSTATEMENT, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INVALID_SQL_STATEMENT_NAME, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_WINDOWING_ERROR,
 };
+use crate::translator::PostgreSQLTranslator;
+use crate::{ParseError, ParseResult};
 
 /// A prepared statement: its query, as pg_query prints it, and its parameter types.
 #[derive(Debug, Clone)]

@@ -31,12 +31,12 @@ use turso_core::{
 };
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
+use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -315,14 +315,6 @@ impl Dialect for PostgresDialect {
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        crate::schema_state::apply_recovered_rows(schema, rows)
-    }
-
     fn format_index_sql(
         &self,
         index: &turso_core::dialect::CreateIndex<'_>,
@@ -549,6 +541,10 @@ impl Dialect for PostgresDialect {
         relation_dependents(schema, namespace, name)
     }
 
+    fn is_catalog_relation(&self, name: &str) -> bool {
+        is_catalog_relation_name(name)
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
@@ -659,7 +655,7 @@ impl Dialect for PostgresDialect {
     }
 
     /// The typer of `schema`'s frontend state, or the built-in typer before that state loads.
-    /// A load builds only the state tables before the state ([`crate::dialect::SchemaFacts::state_tables`]).
+    /// A load builds only the state tables before the state ([`turso_core::Catalog::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -671,7 +667,7 @@ impl Dialect for PostgresDialect {
 impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
-    /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.
+    /// ([`turso_core::Catalog::state_tables`]) before the state, and they use no other types.
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,
@@ -779,7 +775,7 @@ impl DialectChecks for PostgresDialect {
         };
         if calls_not_immutable()? {
             return Err(sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                turso_pg_parser::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
                 message,
                 None,
             ));
@@ -3787,25 +3783,23 @@ fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
-/// finds: a catalog, since pg_catalog is searched first, or else the first
-/// relation of that name in the search path. Names are compared exactly.
+/// finds: the first relation of that name in the search path, where the root
+/// namespace is pg_catalog at its place. Names are compared exactly.
 fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Option<i64> {
     let catalog = crate::classes::class_catalog(schema)?;
-    if let Some(class) = catalog.get_by_relname(NamespaceId::ROOT, name) {
-        return Some(class.oid);
-    }
-    if let Some(oid) = catalog_oid_by_name(name) {
-        return Some(oid);
-    }
-    conn.search_order()
+    conn.search_order_with_catalog()
         .into_iter()
-        .filter(|qualifier| qualifier.target.database_id == MAIN_DB_ID)
-        .map(|qualifier| qualifier.target.id)
-        .filter(|namespace| !namespace.is_root())
+        .filter(|namespace| namespace.database_id == MAIN_DB_ID)
         .find_map(|namespace| {
+            if namespace.id.is_root() {
+                return catalog
+                    .get_by_relname(NamespaceId::ROOT, name)
+                    .map(|class| class.oid)
+                    .or_else(|| catalog_oid_by_name(name));
+            }
             catalog
                 .classes()
-                .find(|class| class.relnamespace == namespace && is_named(class, name))
+                .find(|class| class.relnamespace == namespace.id && is_named(class, name))
                 .map(|class| class.oid)
         })
 }
@@ -4881,7 +4875,7 @@ mod tests {
                     .expect_err("PostgreSQL must reject ATTACH");
                 assert_eq!(
                     crate::error::sqlstate(&error),
-                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    turso_pg_parser::errcodes::ERRCODE_SYNTAX_ERROR,
                     "{error}"
                 );
                 assert!(!path.exists());
