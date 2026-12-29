@@ -2415,30 +2415,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
     }
 
-    /// Validates commit-time write-write conflicts for one table row key.
-    ///
-    /// Returns [LimboError::WriteWriteConflict] when another transaction committed or is
-    /// preparing a conflicting version according to first-committer-wins.
-    fn check_rowid_for_conflicts(
-        &self,
-        rowid: &RowID,
-        end_ts: u64,
-        tx: &Transaction<A>,
-        mvcc_store: &Arc<MvStore<Clock, A>>,
-    ) -> Result<()> {
-        let row_versions = mvcc_store.rows.get(rowid);
-        if row_versions.is_none() {
-            return Ok(());
-        }
-
-        let row_versions = row_versions.unwrap();
-        let row_versions = row_versions.value();
-        let row_versions = row_versions.read();
-
-        self.check_version_conflicts(end_ts, tx, mvcc_store, &row_versions)?;
-        Ok(())
-    }
-
     /// Validates commit-time write-write conflicts for one index key.
     ///
     /// Returns [LimboError::WriteWriteConflict] when another transaction committed or is
@@ -3653,9 +3629,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
 
-                for (id, _chain) in tx.write_set.lock().iter() {
+                for (id, row_versions) in tx.write_set.lock().iter() {
                     if id.row_id.is_int_key() {
-                        self.check_rowid_for_conflicts(id, *end_ts, tx, mvcc_store)?;
+                        // The chain has a version of this transaction, so GC did not unlink
+                        // it, and all writes to the row are in it.
+                        let row_versions = row_versions.read();
+                        self.check_version_conflicts(*end_ts, tx, mvcc_store, &row_versions)?;
                     } else {
                         self.check_index_for_conflicts(id, *end_ts, tx, mvcc_store)?;
                     }
