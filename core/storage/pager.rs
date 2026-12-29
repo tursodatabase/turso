@@ -2067,17 +2067,12 @@ enum SpillState {
     Idle,
     /// Lazily initializing the WAL header before the first spill write.
     /// Waiting for the header write (and possible truncate) to complete.
-    /// The pinned pages destined for spilling are carried across the yield.
-    PreparingWalStart {
-        pages: Vec<PinGuard>,
-        completion: Completion,
-    },
+    /// The spill holds no pages while it waits: it collects the pages to
+    /// write once the WAL is initialized.
+    PreparingWalStart { completion: Completion },
     /// WAL header written; waiting for the fsync that marks the WAL
     /// initialized before we append spill frames.
-    PreparingWalFinish {
-        pages: Vec<PinGuard>,
-        completion: Completion,
-    },
+    PreparingWalFinish { completion: Completion },
     /// WAL spill in progress, waiting for write completions
     WritingToWal {
         /// Pinned pages being spilled
@@ -4505,13 +4500,17 @@ impl Pager {
                                 // Ensure WAL is initialized. Most of the time this
                                 // is a no-op (returns None). When it does require
                                 // IO we transition through `PreparingWalStart` /
-                                // `PreparingWalFinish` and yield rather than block,
-                                // carrying the pinned `pages` across each yield.
+                                // `PreparingWalFinish` and yield rather than block.
+                                // The spill releases `pages` and collects the
+                                // spillable pages again after that. Another
+                                // statement can run during a yield, and it can
+                                // call `add_dirty` for one of `pages` and change
+                                // the page only after the spill wrote it. The WAL
+                                // must not get such a page without its change.
                                 match wal.prepare_wal_start(page_sz)? {
                                     Some(c) => {
                                         *self.spill_state.write() =
                                             Some(Box::new(SpillState::PreparingWalStart {
-                                                pages,
                                                 completion: c,
                                             }));
                                         // Loop to handle the new state (which will
@@ -4544,7 +4543,7 @@ impl Pager {
                         }
                     }
                 }
-                SpillState::PreparingWalStart { pages, completion } => {
+                SpillState::PreparingWalStart { completion } => {
                     if !completion.succeeded() {
                         io_yield_one!(completion);
                     }
@@ -4553,17 +4552,17 @@ impl Pager {
                     let wal = self.wal.as_ref().expect("PreparingWalStart requires a WAL");
                     let finish_c = wal.prepare_wal_finish(self.get_sync_type())?;
                     *self.spill_state.write() = Some(Box::new(SpillState::PreparingWalFinish {
-                        pages,
                         completion: finish_c,
                     }));
                     continue;
                 }
-                SpillState::PreparingWalFinish { pages, completion } => {
+                SpillState::PreparingWalFinish { completion } => {
                     if !completion.succeeded() {
                         io_yield_one!(completion);
                     }
-                    // WAL is now initialized; write the spill frames.
-                    return self.spill_write_frames_to_wal(pages);
+                    // WAL is now initialized; collect the pages to spill.
+                    *self.spill_state.write() = None;
+                    continue;
                 }
                 SpillState::WritingToWal { pages, completions } => {
                     for c in &completions {
@@ -7024,7 +7023,10 @@ mod tests {
     }
 
     fn pager_with_cache_capacity(cache_capacity: usize, database_pages: u32) -> Arc<Pager> {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        pager_with_io(Arc::new(MemoryIO::new()), cache_capacity, database_pages)
+    }
+
+    fn pager_with_io(io: Arc<dyn IO>, cache_capacity: usize, database_pages: u32) -> Arc<Pager> {
         let buffer_pool = BufferPool::begin_init(&io, 4096 * 128);
 
         let db_file = Arc::new(DatabaseFile::new(
@@ -7128,6 +7130,45 @@ mod tests {
         assert!(
             pager.page_cache.read().len() > CAP,
             "page must have been admitted over capacity"
+        );
+    }
+
+    /// A spill that must first initialize the WAL yields before it writes. A
+    /// statement that runs during the yield can call `add_dirty` for a page and
+    /// change the page only later, so the spill must not write the page from
+    /// before the change.
+    #[cfg(feature = "io_memory_yield")]
+    #[test]
+    fn spill_does_not_take_a_page_that_a_statement_took_during_wal_initialization() {
+        const CAP: usize = 5;
+        let io: Arc<dyn IO> = Arc::new(crate::io::MemoryYieldIO::new());
+        let pager = pager_with_io(io.clone(), CAP, CAP as u32);
+        let wal = pager.wal().unwrap();
+        assert_eq!(wal.get_max_frame(), 0, "the setup must not spill");
+
+        let crate::types::IOResult::IO(_) = pager.try_spill_dirty_pages().unwrap() else {
+            panic!("the spill must yield while it initializes the WAL");
+        };
+        assert_eq!(wal.get_max_frame(), 0, "the spill must not write yet");
+        // The statement holds the page from `add_dirty` until it changes it.
+        let taken = pager.cache_get(3).unwrap().unwrap();
+        pager.add_dirty(&taken).unwrap();
+        while let crate::types::IOResult::IO(_) = pager.try_spill_dirty_pages().unwrap() {
+            io.step().unwrap();
+        }
+
+        assert!(
+            wal.find_frame(2, None).unwrap().is_some(),
+            "the spill must write the pages that no statement holds"
+        );
+        assert_eq!(
+            wal.find_frame(3, None).unwrap(),
+            None,
+            "the spill must not write a page that a statement holds"
+        );
+        assert!(
+            taken.is_dirty(),
+            "a page that a statement holds must stay dirty"
         );
     }
 
