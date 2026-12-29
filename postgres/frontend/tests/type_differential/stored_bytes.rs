@@ -709,22 +709,26 @@ fn user_type_oids(pg: &LivePg, conn: &Connection) -> BTreeMap<u32, u32> {
         }
     };
     add("SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder");
-    for (name, _) in user_types() {
+    for (name, _) in user_types(pg) {
         add(&format!("SELECT '{name}'::regtype::oid"));
     }
     oids
 }
 
-/// The user types and the built-in type whose values each has.
-fn user_types() -> [(&'static str, &'static str); 6] {
-    [
-        ("mood", "mood"),
-        ("small", "int2"),
-        ("label", "text"),
-        ("amount", "numeric"),
-        ("place", "point"),
-        ("ratio", "float4"),
-    ]
+/// The name of each user type on the server, and of the built-in type whose values it has. An enum
+/// has its own values.
+fn user_types(pg: &LivePg) -> Vec<(String, String)> {
+    // `pg_fixture` makes a schema for this test only.
+    let sql = "
+        SELECT t.typname, coalesce(base.typname, t.typname)
+        FROM pg_type t LEFT JOIN pg_type base ON base.oid = t.typbasetype
+        WHERE t.typnamespace = current_schema()::regnamespace AND t.typtype IN ('d', 'e')
+        ORDER BY t.oid";
+    let name = |text: &Option<String>| text.clone().expect("a type has a name");
+    let rows = pg.query(sql).unwrap();
+    rows.iter()
+        .map(|row| (name(&row[0]), name(&row[1])))
+        .collect()
 }
 
 /// The types that a column can have: each type of the server that is not a pseudo-type or a row
@@ -744,8 +748,9 @@ fn column_types(pg: &LivePg) -> Vec<ColumnType> {
         .into_iter()
         .map(|row| row[0].clone().unwrap())
         .collect();
-    for (name, _) in user_types() {
-        names.push(name.to_string());
+    let user_types = user_types(pg);
+    for (name, _) in &user_types {
+        names.push(name.clone());
         names.push(format!("{name}[]"));
     }
     for name in [
@@ -781,7 +786,7 @@ fn column_types(pg: &LivePg) -> Vec<ColumnType> {
                 base: {
                     let typname = column(0);
                     let typname = typname.trim_start_matches('_');
-                    user_types()
+                    user_types
                         .iter()
                         .find(|(name, _)| *name == typname)
                         .map_or(typname, |(_, base)| base)
