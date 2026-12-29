@@ -636,12 +636,7 @@ impl Register {
             Register::Value(Value::Numeric(integer)) => {
                 *integer = Numeric::Float(val);
             }
-            Register::Value(other_value_kind) => {
-                *other_value_kind = Value::Numeric(Numeric::Float(val));
-            }
-            _ => {
-                *self = Register::Value(Value::Numeric(Numeric::Float(val)));
-            }
+            _ => self.set_value(Value::Numeric(Numeric::Float(val))),
         }
     }
 
@@ -702,15 +697,20 @@ impl Register {
         }
     }
 
-    /// Set the register to a generic Value, attempting to reuse backing allocation if compatible.
+    /// Set the register to a generic Value.
+    #[inline]
     pub(crate) fn set_value(&mut self, val: Value) {
         match self {
-            Register::Value(v) => {
-                *v = val;
+            Register::Value(plain @ (Value::Null | Value::Numeric(_))) => {
+                std::mem::forget(std::mem::replace(plain, val));
             }
-            _ => {
-                *self = Register::Value(val);
-            }
+            _ => set_value_over_other(self, val),
+        }
+
+        // less frequent cases kept out of line to keep stack frames small
+        #[inline(never)]
+        fn set_value_over_other(register: &mut Register, val: Value) {
+            *register = Register::Value(val);
         }
     }
 }

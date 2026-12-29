@@ -885,8 +885,7 @@ pub(super) fn op_move(
     let dest_reg = *dest_reg;
     let count = *count;
     for i in 0..count {
-        state.registers.swap(source_reg + i, dest_reg + i);
-        state.registers.set_null(source_reg + i);
+        state.registers.move_register(source_reg + i, dest_reg + i);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -910,27 +909,23 @@ pub(super) fn op_if_pos(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(n)) if *n > 0 => {
-            state.pc = target_pc.as_offset_int();
-            if *decrement_by != 0 {
-                state.registers.set_int(reg, *n - *decrement_by as i64);
-            }
-        }
-        Value::Numeric(Numeric::Integer(_)) => {
-            state.pc += 1;
-        }
-        _ => {
-            mark_unlikely();
-            return Err(LimboError::InternalError(
-                "IfPos: the value in the register is not an integer".into(),
-            )
-            .into());
-        }
+    let Some(value) = state.registers.int_mut(*reg) else {
+        return Err(if_pos_without_integer());
+    };
+    if *value > 0 {
+        *value -= *decrement_by as i64;
+        state.pc = target_pc.as_offset_int();
+    } else {
+        state.pc += 1;
     }
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    #[cold]
+    #[inline(never)]
+    fn if_pos_without_integer() -> Box<LimboError> {
+        LimboError::InternalError("IfPos: the value in the register is not an integer".into())
+            .into()
+    }
 }
 
 pub(super) fn op_not_null(
@@ -944,15 +939,10 @@ pub(super) fn op_not_null(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match &state.registers[reg].get_value() {
-        Value::Null => {
-            state.pc += 1;
-        }
-        _ => {
-            state.pc = target_pc.as_offset_int();
-        }
+    if state.registers[*reg].is_null() {
+        state.pc += 1;
+    } else {
+        state.pc = target_pc.as_offset_int();
     }
     Ok(InsnFunctionStepResult::Step)
 }
@@ -5905,13 +5895,9 @@ pub(super) fn op_real_affinity(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RealAffinity { register }, insn);
-    if let Value::Numeric(Numeric::Integer(i)) = &state.registers[*register].get_value() {
-        state.registers.set_float(
-            *register,
-            Double::non_nan(*i as f64)
-                .expect("i64 passed to op_real_affinity should be a valid Double"),
-        );
-    };
+    if let Some(&mut integer) = state.registers.int_mut(*register) {
+        state.registers.set_float(*register, Double::from(integer));
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -13386,13 +13372,24 @@ pub(super) fn op_copy(
     if *extra_amount == 0 {
         state.registers.copy(*src_reg, *dst_reg)?;
     } else {
-        for i in 0..=*extra_amount {
-            state.registers.copy(*src_reg + i, *dst_reg + i)?;
-        }
+        copy_range(&mut state.registers, *src_reg, *dst_reg, *extra_amount)?;
     }
-
     state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    // not inlined, so that the usual copy of one register needs no stack frame for the loop
+    #[inline(never)]
+    fn copy_range(
+        registers: &mut super::registers::Registers,
+        src_reg: usize,
+        dst_reg: usize,
+        extra_amount: usize,
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        for i in 0..=extra_amount {
+            registers.copy(src_reg + i, dst_reg + i)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reopening a cursor slot invalidates any deferred seek that points to it or
