@@ -1244,10 +1244,9 @@ fn emit_create_domain(
             ))
         }
     }
-    // FIXME(pg-domains): PostgreSQL accepts a domain over a domain, an array, a
-    // composite type or a range. Each needs its own code here.
+    // FIXME(pg-domains): PostgreSQL accepts a domain over an array, a composite type or a
+    // range. Each needs its own code here.
     let refused_base = match base_row.typtype {
-        'd' => Some("another domain"),
         'c' => Some("a composite type"),
         'r' | 'm' => Some("a range type"),
         _ if base_row.typelem != 0 && base_row.typlen == -1 => Some("an array type"),
@@ -1332,6 +1331,11 @@ fn emit_create_domain(
         }
     }
     domain.typnotnull = not_null;
+    // DefineDomain starts with the DEFAULT of the base type, which a DEFAULT element replaces.
+    let default_uses = match default_uses {
+        Some(uses) => uses,
+        None => inherit_default(ctx, namespace, &mut domain, &base_row)?,
+    };
     // The second loop of DefineDomain: the constraints, in statement order.
     let constraint_names = std::cell::OnceCell::new();
     let mut constraints: Vec<DomainConstraint> = Vec::new();
@@ -1423,11 +1427,7 @@ fn emit_create_domain(
     )?;
     // GenerateTypeDependencies: the type depends on what its DEFAULT uses.
     let address = ObjectAddress::of_type(DependOid::Register(type_oid_reg));
-    let uses = default_uses.unwrap_or_default().dependencies(
-        address,
-        DependOid::Value(0),
-        DependencyKind::Normal,
-    );
+    let uses = default_uses.dependencies(address, DependOid::Value(0), DependencyKind::Normal);
     depends::emit_dependencies(program, ctx.schema, uses)?;
 
     let constraint_oid_regs = constraints
@@ -1478,7 +1478,10 @@ fn conflicting_null_constraints() -> LimboError {
 }
 
 /// The stored form of `pg_type.typdefaultbin`.
-// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin.
+// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin. The tree is already
+// converted to the base type, so the checks of `d1` run first for the DEFAULT of `d2 AS d1`. Here
+// the DEFAULT is converted only to `d2`, so the error names `d2`, and a NOT NULL of `d2` fails
+// before a CHECK of `d1`.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDomainDefault {
@@ -1493,6 +1496,26 @@ struct StoredDomainDefault {
 }
 
 impl StoredDomainDefault {
+    /// The DEFAULT of the type `row`. None when it has none.
+    fn of_type(row: &PgType<&str>) -> Option<Self> {
+        let text = row.typdefault?;
+        if PgType::by_oid(row.oid).is_some() {
+            // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault,
+            // which PostgreSQL printed from it, is parsed again. Example:
+            // `CURRENT_TIMESTAMP(2)` of information_schema.time_stamp.
+            return Some(Self {
+                domaindefault: text.to_string(),
+                basetype: row.typbasetype,
+                basetypmod: row.typtypmod,
+                basecollation: row.typcollation,
+            });
+        }
+        let stored = row
+            .typdefaultbin
+            .expect("a domain with typdefault has typdefaultbin");
+        Some(serde_json::from_str(stored).expect("typdefaultbin of a domain is its stored form"))
+    }
+
     fn expr(&self) -> turso_core::Result<ast::Expr> {
         turso_pg_parser::type_stmt::domain_default(&self.domaindefault).map_err(sql_parse_error)
     }
@@ -1517,6 +1540,18 @@ impl StoredDomainDefault {
             collation: ast::CollationId(self.basecollation),
         });
         column
+    }
+
+    /// The DEFAULT bound and typed for the domain `domain_name`, which a new statement stores.
+    fn analyze(
+        &self,
+        ctx: &CmdContext<'_>,
+        namespace: NamespaceId,
+        domain_name: &str,
+    ) -> turso_core::Result<ast::Expr> {
+        let column = self.column(domain_name);
+        let what = turso_core::AnalyzedExpression::Default(&column);
+        ctx.analyze_new_expression(namespace, what, &self.expr()?)
     }
 
     /// The DEFAULT as PostgreSQL prints it.
@@ -1550,17 +1585,45 @@ fn set_domain_default(
         basetypmod: domain.typtypmod,
         basecollation: domain.typcollation,
     };
-    let expr = default.expr()?;
-    let column = default.column(&domain.typname);
-    ctx.check_domain_default(expr.clone(), &column)?;
-    let what = turso_core::AnalyzedExpression::Default(&column);
-    let analyzed = ctx.analyze_new_expression(namespace, what, &expr)?;
+    ctx.check_domain_default(default.expr()?, &default.column(&domain.typname))?;
+    let analyzed = default.analyze(ctx, namespace, &domain.typname)?;
     if is_null_constant(&analyzed) {
         return Ok(crate::depends::ExpressionUses::default());
     }
-    domain.typdefault = Some(default.print(ctx.connection, crate::ruleutils::PrintMode::ONE_LINE)?);
+    let text = default.print(ctx.connection, crate::ruleutils::PrintMode::ONE_LINE)?;
+    store_domain_default(domain, &default, text, analyzed)
+}
+
+/// Gives `domain` the DEFAULT of its base type, and returns what that uses. Example: a column of
+/// `d2` gets 7 after `CREATE DOMAIN d1 AS int DEFAULT 7` and `CREATE DOMAIN d2 AS d1`.
+fn inherit_default(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    domain: &mut StoredType,
+    base: &PgType<&str>,
+) -> turso_core::Result<crate::depends::ExpressionUses> {
+    let Some(default) = StoredDomainDefault::of_type(base) else {
+        return Ok(crate::depends::ExpressionUses::default());
+    };
+    let text = base.typdefault.expect("a type with a DEFAULT has its text");
+    let analyzed = default.analyze(ctx, namespace, &domain.typname)?;
+    // PostgreSQL copies the text. Printing it again could give another text, because a printed
+    // name has its schema only when the current search_path does not find it.
+    store_domain_default(domain, &default, text.to_string(), analyzed)
+}
+
+/// Sets `typdefault` and `typdefaultbin` of `domain`, and returns what the DEFAULT uses.
+/// - `text`: `default` as PostgreSQL prints it.
+/// - `analyzed`: `default` after [`StoredDomainDefault::analyze`].
+fn store_domain_default(
+    domain: &mut StoredType,
+    default: &StoredDomainDefault,
+    text: String,
+    analyzed: ast::Expr,
+) -> turso_core::Result<crate::depends::ExpressionUses> {
+    domain.typdefault = Some(text);
     domain.typdefaultbin =
-        Some(serde_json::to_string(&default).expect("strings and numbers serialize"));
+        Some(serde_json::to_string(default).expect("strings and numbers serialize"));
     // A DEFAULT reads no column.
     let stored = NodeTree::of_analyzed(analyzed, &[], &ColumnNumbers::default())?;
     Ok(crate::depends::ExpressionUses::of(&stored))
@@ -1572,8 +1635,9 @@ fn is_null_constant(expr: &ast::Expr) -> bool {
         if matches!(**typed, ast::Typed::Const { value: ast::Datum::Null, .. }))
 }
 
-/// The domain's constraints for the typer. Checks are sorted by name, as in
-/// PostgreSQL's type cache.
+/// The constraints that a value of `domain` must pass, as `load_domaintype_info` collects them:
+/// those of `domain` and of each domain under it. The checks of a base domain come before
+/// those of the domain over it, and the checks of one domain are sorted by name.
 pub(crate) fn domain_constraints(
     types: &TypeCatalog,
     domain: Oid,
@@ -1585,50 +1649,34 @@ pub(crate) fn domain_constraints(
         .by_oid(domain)
         .filter(|stored| stored.typtype == 'd')
         .unwrap_or_else(|| panic!("a CoerceToDomain node names the domain {domain}"));
-    assert!(
-        types
-            .by_oid(stored.typbasetype)
-            .is_none_or(|base| base.typtype != 'd'),
-        "CREATE DOMAIN refuses a domain over a domain"
-    );
+    let mut constraints = if types.user_or_builtin(stored.typbasetype).typtype == 'd' {
+        domain_constraints(types, stored.typbasetype)?
+    } else {
+        turso_core::dialect::DomainConstraints {
+            not_null: false,
+            checks: Vec::new(),
+        }
+    };
+    constraints.not_null |= stored.typnotnull;
     // FIXME(pg-catalog): PostgreSQL stores a check as a tree with oids. Here each
     // statement parses the text and binds the names again.
-    let checks = types
-        .domain_constraints(domain)
-        .iter()
-        .filter_map(|constraint| {
-            let condition = constraint.check.as_deref()?;
-            Some(domain_check_expr(condition, stored, types).map(|expr| {
-                turso_core::dialect::DomainCheck {
-                    name: constraint.name.clone(),
-                    expr,
-                }
-            }))
-        })
-        .collect::<turso_core::Result<_>>()?;
-    Ok(turso_core::dialect::DomainConstraints {
-        not_null: stored.typnotnull,
-        checks,
-    })
+    for constraint in types.domain_constraints(domain) {
+        let Some(condition) = constraint.check.as_deref() else {
+            continue;
+        };
+        constraints.checks.push(turso_core::dialect::DomainCheck {
+            name: constraint.name.clone(),
+            expr: domain_check_expr(condition, stored, types)?,
+        });
+    }
+    Ok(constraints)
 }
 
 /// Port of `get_typdefault`: the unbound DEFAULT of a type. None when it has no DEFAULT.
 pub(crate) fn type_default(types: &TypeCatalog, ty: Oid) -> turso_core::Result<Option<ast::Expr>> {
-    if let Some(builtin) = PgType::by_oid(ty) {
-        // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault, which
-        // PostgreSQL printed from it, is parsed again. Example: `CURRENT_TIMESTAMP(2)` of
-        // information_schema.time_stamp.
-        return builtin
-            .typdefault
-            .map(|text| turso_pg_parser::type_stmt::domain_default(text).map_err(sql_parse_error))
-            .transpose();
-    }
-    let Some(stored) = types.by_oid(ty).and_then(|ty| ty.typdefaultbin.as_deref()) else {
-        return Ok(None);
-    };
-    let default: StoredDomainDefault =
-        serde_json::from_str(stored).expect("typdefaultbin of a domain is its stored form");
-    default.expr().map(Some)
+    StoredDomainDefault::of_type(&types.user_or_builtin(ty))
+        .map(|default| default.expr())
+        .transpose()
 }
 
 /// The DEFAULT of a domain as PostgreSQL prints it. None when `stored` is not a value of

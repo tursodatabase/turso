@@ -120,6 +120,25 @@ expect {
     0
 }
 
+# The domain of the other schema has the default of s.d, so it uses the sequence of the table
+# too. PostgreSQL drops it with the schema.
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-of-a-serial-column-that-a-domain-of-another-schema-uses {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t (a serial);
+    CREATE DOMAIN s.d AS bigint DEFAULT nextval('s.t_a_seq');
+    CREATE DOMAIN d8 AS s.d;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname = 'd8';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA "s" CASCADE is not supported when an object of another schema depends on an object of the schema
+}
+
 # The functions of the schema have a parameter, a result and a body with its types.
 test drop-schema-cascade-of-types-that-its-functions-use {
     CREATE SCHEMA s;
@@ -246,6 +265,35 @@ test drop-enum-cascade-drops-the-domain-over-it {
 expect {
     0
     0
+}
+
+test drop-domain-cascade-drops-each-domain-of-a-chain {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    CREATE DOMAIN d3 AS d2;
+    DROP DOMAIN d1 CASCADE;
+    CREATE DOMAIN d2 AS text;
+    SELECT 'x'::d2, count(*) FROM pg_type WHERE typname IN ('d1', 'd3', '_d1', '_d3');
+}
+expect {
+    x|0
+}
+
+# PostgreSQL also drops the column. Turso drops no column in a CASCADE.
+@compat-gap "syntax:drop-type"
+test drop-domain-cascade-drops-a-column-of-the-domain-over-it {
+    CREATE DOMAIN d1 AS int;
+    CREATE DOMAIN d2 AS d1;
+    CREATE TABLE t (k int, c d2);
+    DROP DOMAIN d1 CASCADE;
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP TYPE d1 of a type that other objects may depend on is not supported
 }
 
 # PostgreSQL also drops the constraint. Turso drops no constraint of another
