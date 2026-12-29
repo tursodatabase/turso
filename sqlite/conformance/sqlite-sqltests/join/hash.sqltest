@@ -1119,8 +1119,8 @@ expect {
     1|0|0|MATERIALIZE hash build input for b
     3|1|0|SCAN a USING INDEX ia
     4|1|0|SCAN b
-    31|0|0|HASH JOIN c
-    34|0|0|USE SORTER FOR GROUP BY
+    30|0|0|HASH JOIN c
+    33|0|0|USE SORTER FOR GROUP BY
 }
 
 @setup hash_build_prefix_with_expression_index

@@ -44,82 +44,81 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode          p1  p2  p3  p4                                     p5  comment
-   0  Init             0  71   0                                          0  Start at 71
+   0  Init             0  70   0                                          0  Start at 70
    1  Null             0   9  10                                          0  r[9..10]=NULL
    2  SorterOpen       0   2   0  k(1,B)                                  0  cursor=0
    3  Integer          0   6   0                                          0  r[6]=0; clear group by abort flag
    4  Null             0   7   0                                          0  r[7]=NULL; initialize group by comparison registers to NULL
-   5  Gosub           14  67   0                                          0  ; go to clear accumulator subroutine
+   5  Gosub           14  66   0                                          0  ; go to clear accumulator subroutine
    6  OpenRead         2   9   0  k(9,B,B,B,B,B,B,B,B,B)                  0  table=orders, root=9, iDb=0
    7  OpenRead         3  10   0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)   0  table=lineitem, root=10, iDb=0
-   8  Rewind           3  27   0                                          0  Rewind table lineitem
+   8  Rewind           3  26   0                                          0  Rewind table lineitem
    9    Column         3  14  15                                          0  r[15]=lineitem.L_SHIPMODE
   10    Eq            15  16  12  Binary                                  0  if r[15]==r[16] goto 12
-  11    Ne            15  17  26  Binary                                  0  if r[15]!=r[17] goto 26
+  11    Ne            15  17  25  Binary                                  0  if r[15]!=r[17] goto 25
   12    ColumnRange    3  11  19  2                                       0  r[19..20]=lineitem.L_COMMITDATE..L_RECEIPTDATE
-  13    Ge            19  20  26  Binary                                  0  if r[19]>=r[20] goto 26
+  13    Ge            19  20  25  Binary                                  0  if r[19]>=r[20] goto 25
   14    ColumnRange    3  10  22  2                                       0  r[22..23]=lineitem.L_SHIPDATE..L_COMMITDATE
-  15    Ge            22  23  26  Binary                                  0  if r[22]>=r[23] goto 26
-  16    Column         3  12  25                                          0  r[25]=lineitem.L_RECEIPTDATE
-  17    Lt            25  26  26  Binary                                  0  if r[25]<r[26] goto 26
-  18    Column         3  12  28                                          0  r[28]=lineitem.L_RECEIPTDATE
-  19    Ge            28  29  26  Binary                                  0  if r[28]>=r[29] goto 26
-  20    Column         3   0  30                                          0  r[30]=lineitem.L_ORDERKEY
-  21    SeekRowid      2  30  26                                          0  if (r[30]!=cursor 2 for table orders.rowid) goto 26
-  22    Column         3  14  12                                          0  r[12]=lineitem.L_SHIPMODE
-  23    Column         2   5  13                                          0  r[13]=orders.O_ORDERPRIORITY
-  24    MakeRecord    12   2  11                                          0  r[11]=mkrec(r[12..13])
-  25    SorterInsert   0  11   0  0                                       0  key=r[11]
-  26  Next             3   9   0                                          1
-  27  OpenPseudo       1  11   2                                          0  2 columns in r[11]
-  28  SorterSort       0  54   0                                          0
-  29    SorterData     0  11   1                                          0  r[11]=data
-  30    Column         1   0  31                                          0  r[31]=pseudo.column 0
-  31    Compare        7  31   1  k(1, Binary)                            0  r[7..7]==r[31..31]
-  32    Jump          33  37  33                                          0  ; start new group if comparison is not equal
-  33    Gosub          4  58   0                                          0  ; check if ended group had data, and output if so
-  34    Move          31   7   1                                          0  r[7..7]=r[31..31]
-  35    IfPos          6  70   0                                          0  r[6]>0 -> r[6]-=0, goto 70; check abort flag
-  36    Gosub         14  67   0                                          0  ; goto clear accumulator subroutine
-  37    Column         1   1  32                                          0  r[32]=pseudo.column 1
-  38    Eq            32  35  40  Binary                                  0  if r[32]==r[35] goto 40
-  39    Ne            32  37  42  Binary                                  0  if r[32]!=r[37] goto 42
-  40    Integer        1  33   0                                          0  r[33]=1
-  41    Goto           0  43   0                                          0
-  42    Integer        0  33   0                                          0  r[33]=0
-  43    AggStep        0  33   9  sum                                     0  accum=r[9] step(r[33])
-  44    Eq            32  35  48  Binary                                  0  if r[32]==r[35] goto 48
-  45    Eq            32  37  48  Binary                                  0  if r[32]==r[37] goto 48
-  46    Integer        1  38   0                                          0  r[38]=1
-  47    Goto           0  49   0                                          0
-  48    Integer        0  38   0                                          0  r[38]=0
-  49    AggStep        0  38  10  sum                                     0  accum=r[10] step(r[38])
-  50    If             5  52   0                                          0  if r[5] goto 52; don't emit group columns if continuing existing group
-  51    Column         1   0   8                                          0  r[8]=pseudo.column 0
-  52    Integer        1   5   0                                          0  r[5]=1; indicate data in accumulator
-  53  SorterNext       0  29   0                                          0
-  54  Gosub            4  58   0                                          0  ; emit row for final group
-  55  Goto             0  70   0                                          0  ; group by finished
-  56  Integer          1   6   0                                          0  r[6]=1
-  57  Return           4   0   0                                          0
-  58  IfPos            5  60   0                                          0  r[5]>0 -> r[5]-=0, goto 60; output group by row subroutine start
-  59  Return           4   0   0                                          0
-  60  AggFinal         0   9   0  sum                                     0  accum=r[9]
-  61  AggFinal         0  10   0  sum                                     0  accum=r[10]
-  62  Copy             8   1   0                                          0  r[1]=r[8]
-  63  Copy             9   2   0                                          0  r[2]=r[9]
-  64  Copy            10   3   0                                          0  r[3]=r[10]
-  65  ResultRow        1   3   0                                          0  output=r[1..3]
-  66  Return           4   0   0                                          0
-  67  Null             0   8  10                                          0  r[8..10]=NULL; clear accumulator subroutine start
-  68  Integer          0   5   0                                          0  r[5]=0
-  69  Return          14   0   0                                          0
-  70  Halt             0   0   0                                          0
-  71  Transaction      0   1   8                                          0  iDb=0 tx_mode=Read
-  72  String8          0  16   0  FOB                                     0  r[16]='FOB'
-  73  String8          0  17   0  SHIP                                    0  r[17]='SHIP'
-  74  String8          0  26   0  1994-01-01                              0  r[26]='1994-01-01'
-  75  String8          0  29   0  1995-01-01                              0  r[29]='1995-01-01'
-  76  String8          0  35   0  1-URGENT                                0  r[35]='1-URGENT'
-  77  String8          0  37   0  2-HIGH                                  0  r[37]='2-HIGH'
-  78  Goto             0   1   0                                          0
+  15    Ge            22  23  25  Binary                                  0  if r[22]>=r[23] goto 25
+  16    Column         3  12  24                                          0  r[24]=lineitem.L_RECEIPTDATE
+  17    Lt            24  26  25  Binary                                  0  if r[24]<r[26] goto 25
+  18    Ge            24  28  25  Binary                                  0  if r[24]>=r[28] goto 25
+  19    Column         3   0  29                                          0  r[29]=lineitem.L_ORDERKEY
+  20    SeekRowid      2  29  25                                          0  if (r[29]!=cursor 2 for table orders.rowid) goto 25
+  21    Column         3  14  12                                          0  r[12]=lineitem.L_SHIPMODE
+  22    Column         2   5  13                                          0  r[13]=orders.O_ORDERPRIORITY
+  23    MakeRecord    12   2  11                                          0  r[11]=mkrec(r[12..13])
+  24    SorterInsert   0  11   0  0                                       0  key=r[11]
+  25  Next             3   9   0                                          1
+  26  OpenPseudo       1  11   2                                          0  2 columns in r[11]
+  27  SorterSort       0  53   0                                          0
+  28    SorterData     0  11   1                                          0  r[11]=data
+  29    Column         1   0  30                                          0  r[30]=pseudo.column 0
+  30    Compare        7  30   1  k(1, Binary)                            0  r[7..7]==r[30..30]
+  31    Jump          32  36  32                                          0  ; start new group if comparison is not equal
+  32    Gosub          4  57   0                                          0  ; check if ended group had data, and output if so
+  33    Move          30   7   1                                          0  r[7..7]=r[30..30]
+  34    IfPos          6  69   0                                          0  r[6]>0 -> r[6]-=0, goto 69; check abort flag
+  35    Gosub         14  66   0                                          0  ; goto clear accumulator subroutine
+  36    Column         1   1  31                                          0  r[31]=pseudo.column 1
+  37    Eq            31  34  39  Binary                                  0  if r[31]==r[34] goto 39
+  38    Ne            31  36  41  Binary                                  0  if r[31]!=r[36] goto 41
+  39    Integer        1  32   0                                          0  r[32]=1
+  40    Goto           0  42   0                                          0
+  41    Integer        0  32   0                                          0  r[32]=0
+  42    AggStep        0  32   9  sum                                     0  accum=r[9] step(r[32])
+  43    Eq            31  34  47  Binary                                  0  if r[31]==r[34] goto 47
+  44    Eq            31  36  47  Binary                                  0  if r[31]==r[36] goto 47
+  45    Integer        1  37   0                                          0  r[37]=1
+  46    Goto           0  48   0                                          0
+  47    Integer        0  37   0                                          0  r[37]=0
+  48    AggStep        0  37  10  sum                                     0  accum=r[10] step(r[37])
+  49    If             5  51   0                                          0  if r[5] goto 51; don't emit group columns if continuing existing group
+  50    Column         1   0   8                                          0  r[8]=pseudo.column 0
+  51    Integer        1   5   0                                          0  r[5]=1; indicate data in accumulator
+  52  SorterNext       0  28   0                                          0
+  53  Gosub            4  57   0                                          0  ; emit row for final group
+  54  Goto             0  69   0                                          0  ; group by finished
+  55  Integer          1   6   0                                          0  r[6]=1
+  56  Return           4   0   0                                          0
+  57  IfPos            5  59   0                                          0  r[5]>0 -> r[5]-=0, goto 59; output group by row subroutine start
+  58  Return           4   0   0                                          0
+  59  AggFinal         0   9   0  sum                                     0  accum=r[9]
+  60  AggFinal         0  10   0  sum                                     0  accum=r[10]
+  61  Copy             8   1   0                                          0  r[1]=r[8]
+  62  Copy             9   2   0                                          0  r[2]=r[9]
+  63  Copy            10   3   0                                          0  r[3]=r[10]
+  64  ResultRow        1   3   0                                          0  output=r[1..3]
+  65  Return           4   0   0                                          0
+  66  Null             0   8  10                                          0  r[8..10]=NULL; clear accumulator subroutine start
+  67  Integer          0   5   0                                          0  r[5]=0
+  68  Return          14   0   0                                          0
+  69  Halt             0   0   0                                          0
+  70  Transaction      0   1   8                                          0  iDb=0 tx_mode=Read
+  71  String8          0  16   0  FOB                                     0  r[16]='FOB'
+  72  String8          0  17   0  SHIP                                    0  r[17]='SHIP'
+  73  String8          0  26   0  1994-01-01                              0  r[26]='1994-01-01'
+  74  String8          0  28   0  1995-01-01                              0  r[28]='1995-01-01'
+  75  String8          0  34   0  1-URGENT                                0  r[34]='1-URGENT'
+  76  String8          0  36   0  2-HIGH                                  0  r[36]='2-HIGH'
+  77  Goto             0   1   0                                          0

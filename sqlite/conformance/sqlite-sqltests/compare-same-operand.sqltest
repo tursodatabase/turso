@@ -1,0 +1,115 @@
+@database :memory:
+
+# Conditions that compare the same expression with several values read this expression one
+# time for each row. Each comparison keeps its own affinity and collation.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, x TEXT, n TEXT COLLATE NOCASE, r REAL);
+    INSERT INTO t VALUES
+        (1, 1, '1', 'a', 1.0),
+        (2, 20, '20', 'B', 2.5),
+        (3, NULL, NULL, NULL, NULL),
+        (4, 5, '5', 'c', 30.0),
+        (5, 'abc', 'abc', 'ABC', -1.5);
+    CREATE TABLE u(k INTEGER, v INTEGER);
+    INSERT INTO u VALUES (1, 10), (5, 50), (20, NULL);
+}
+
+@setup rows
+test same-operand-between {
+    SELECT id FROM t WHERE i BETWEEN 1 AND 5 ORDER BY id;
+}
+expect {
+    1
+    4
+}
+
+@setup rows
+test same-operand-other-condition-between {
+    SELECT id FROM t WHERE i >= 1 AND r < 10 AND i <= 20 AND i <> 1 ORDER BY id;
+}
+expect {
+    2
+}
+
+@setup rows
+test same-operand-text-and-integer-bounds {
+    SELECT id FROM t WHERE x > 10 AND x < '6' ORDER BY id;
+}
+expect {
+    2
+    4
+}
+
+@setup rows
+test same-operand-other-collation {
+    SELECT id FROM t WHERE n >= 'B' AND n < 'c' COLLATE BINARY ORDER BY id;
+}
+expect {
+    2
+}
+
+@setup rows
+test same-operand-expression {
+    SELECT id FROM t WHERE length(x) + i BETWEEN 2 AND 6 ORDER BY id;
+}
+expect {
+    1
+    4
+    5
+}
+
+@setup rows
+test same-operand-reads-the-inner-row {
+    SELECT t.id, u.v FROM t JOIN u ON u.k BETWEEN t.i AND t.i + 4 AND u.k > 1 ORDER BY 1, 2;
+}
+expect {
+    1|50
+    2|
+    4|50
+}
+
+@setup rows
+test same-operand-left-join {
+    SELECT t.id, u.v FROM t LEFT JOIN u ON u.v >= t.i AND u.v < 40 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|
+    3|
+    4|10
+    5|
+}
+
+@setup rows
+test same-operand-correlated-subquery {
+    SELECT id, (SELECT count(*) FROM u WHERE u.k >= t.i AND u.k < 20) FROM t ORDER BY id;
+}
+expect {
+    1|2
+    2|0
+    3|0
+    4|1
+    5|0
+}
+
+@setup rows
+test same-operand-delete {
+    DELETE FROM t WHERE r BETWEEN 1 AND 2.5;
+    SELECT id FROM t ORDER BY id;
+}
+expect {
+    3
+    4
+    5
+}
+
+# A volatile function has a new value for each comparison.
+test same-operand-volatile-function {
+    CREATE TABLE s(x);
+    INSERT INTO s SELECT value FROM generate_series(1, 400);
+    SELECT count(*) > 0 FROM s WHERE random() % 2 = 0 AND random() % 2 <> 0;
+}
+expect {
+    1
+}
