@@ -77,19 +77,19 @@ def parse_args():
 
 def validate_version(version):
     pattern = r"^\d+\.\d+\.\d+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$"
-    if not re.match(pattern, version):
-        print(f"Error: invalid version format '{version}'", file=sys.stderr)
-        print("Expected format: MAJOR.MINOR.PATCH[-pre.RELEASE] (e.g., 0.6.0, 0.6.0-pre.123)", file=sys.stderr)
-        sys.exit(1)
     if version.startswith("v"):
-        print("Error: version should not start with 'v' (e.g., use 0.6.0, not v0.6.0)", file=sys.stderr)
-        sys.exit(1)
+        fail("version should not start with 'v' (e.g., use 0.6.0, not v0.6.0)")
+    if not re.match(pattern, version):
+        fail(
+            f"invalid version format '{version}'\n"
+            "Expected format: MAJOR.MINOR.PATCH[-pre.RELEASE] (e.g., 0.6.0, 0.6.0-pre.123)"
+        )
 
 def extract_current_version(content):
     """Extract the current version from Cargo.toml content."""
     match = re.search(r'workspace\.package\]\s*\nversion\s*=\s*"([^"]+)"', content)
     if not match:
-        sys.exit(1)
+        fail("could not find the version in [workspace.package] of Cargo.toml")
     return match.group(1)
 
 
@@ -97,10 +97,7 @@ def update_cargo_toml(new_version):
     """Update all version references in Cargo.toml to the new version."""
     try:
         cargo_path = Path("Cargo.toml")
-        if not cargo_path.exists():
-            sys.exit(1)
-
-        content = cargo_path.read_text()
+        content = read_root_manifest()
 
         current_version = extract_current_version(content)
 
@@ -127,8 +124,9 @@ def update_cargo_toml(new_version):
 
         cargo_path.write_text(updated_content)
         return True
-    except Exception:
-        sys.exit(1)
+    except Exception as e:
+        print(f"Error updating Cargo.toml: {e}", file=sys.stderr)
+        return False
 
 
 def update_member_cargo_toml(current_version, new_version):
@@ -191,6 +189,7 @@ def update_package_json(dir_path, new_version):  # noqa: C901
     try:
         package_path = dir_path / "package.json"
         if not package_path.exists():
+            print(f"Error: {package_path} not found", file=sys.stderr)
             return False
 
         # Read and parse the package.json file
@@ -213,7 +212,8 @@ def update_package_json(dir_path, new_version):  # noqa: C901
         # Write updated package.json
         with open(package_path, "w") as f:
             json.dump(package_data, f, indent=2)
-    except Exception:
+    except Exception as e:
+        print(f"Error updating {package_path}: {e}", file=sys.stderr)
         return False
 
     # Update package-lock.json if it exists
@@ -247,17 +247,18 @@ def update_package_json(dir_path, new_version):  # noqa: C901
             json.dump(lock_data, f, indent=2)
 
         return True
-    except Exception:
+    except Exception as e:
+        print(f"Error updating {lock_path}: {e}", file=sys.stderr)
         return False
 
 def run_yarn_install(path):
     """Run yarn install to update yarn-lock.json"""
     try:
-        # Run cargo update showing its output with verbose flag
         print(f"Info: run yarn install at path {path}")
         subprocess.run(["yarn", "install"], check=True, cwd=path)
         return True
-    except Exception:
+    except Exception as e:
+        print(f"Error running yarn install in {path}: {e}", file=sys.stderr)
         return False
 
 def update_all_packages(new_version):
@@ -330,7 +331,8 @@ def run_cargo_update():
         print("Info: run cargo update")
         subprocess.run(["cargo", "update", "--workspace", "--verbose"], check=True)
         return True
-    except Exception:
+    except Exception as e:
+        print(f"Error running cargo update: {e}", file=sys.stderr)
         return False
 
 
@@ -381,9 +383,12 @@ def create_git_commit_and_tag(version):
 
 
 def main():
+    # Show the script's own messages in order with the output of the commands
+    # it runs, also when the output goes to a pipe or a file.
+    sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
     new_version = args.version
-    current_version = extract_current_version(Path("Cargo.toml").read_text())
+    current_version = extract_current_version(read_root_manifest())
 
     if not update_cargo_toml(new_version):
         sys.exit("Error updating Cargo.toml")
@@ -399,6 +404,20 @@ def main():
         sys.exit("Error updating Cargo.lock")
     if not create_git_commit_and_tag(new_version):
         sys.exit("Error creating version commit and tag")
+
+
+def read_root_manifest():
+    """Return the text of the workspace manifest, or stop if it is not here."""
+    cargo_path = Path("Cargo.toml")
+    if not cargo_path.exists():
+        fail("Cargo.toml not found; run this script from the repository root")
+    return cargo_path.read_text()
+
+
+def fail(message):
+    """Stop with a message that says what went wrong."""
+    print(f"update-version: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 if __name__ == "__main__":
