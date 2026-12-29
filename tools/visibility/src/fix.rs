@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Replaces the `pub...` at `bytes` in `file` with `text`.
+/// Replaces the `pub...` at `bytes` in `file` with `text`. For a private field,
+/// `bytes` is the empty range before the field, and `text` ends with a space.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Edit {
     /// The file, relative to the workspace root.
@@ -58,7 +59,7 @@ fn edit_text(text: &str, edits: &[&Edit]) -> Result<String, String> {
         let old = text
             .get(lo..hi)
             .ok_or_else(|| format!("no text at bytes {lo}..{hi}"))?;
-        if !old.starts_with("pub") {
+        if lo != hi && !old.starts_with("pub") {
             return Err(format!("expected `pub` at bytes {lo}..{hi}, found `{old}`"));
         }
         if edit.text.is_empty() {
@@ -75,7 +76,7 @@ mod tests {
 
     #[test]
     fn replaces_and_removes_visibilities() {
-        let text = "pub struct S {\n    pub(crate) a: u8,\n}\npub  fn f() {}\n";
+        let text = "pub struct S {\n    pub(crate) a: u8,\n}\npub  fn f() {}\nstruct T(u8);\n";
         let edit = |lo, hi, text: &str| Edit {
             file: "a.rs".into(),
             bytes: (lo, hi),
@@ -85,9 +86,11 @@ mod tests {
             edit(19, 29, "pub(super)"),
             edit(0, 3, "pub(crate)"),
             edit(39, 42, ""),
+            edit(63, 63, "pub "),
         ];
         let edits: Vec<&Edit> = edits.iter().collect();
-        let expected = "pub(crate) struct S {\n    pub(super) a: u8,\n}\nfn f() {}\n";
+        let expected =
+            "pub(crate) struct S {\n    pub(super) a: u8,\n}\nfn f() {}\nstruct T(pub u8);\n";
         assert_eq!(edit_text(text, &edits), Ok(expected.to_string()));
         let wrong = edit(4, 10, "");
         assert!(edit_text(text, &[&wrong])

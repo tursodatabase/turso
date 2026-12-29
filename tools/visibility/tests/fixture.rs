@@ -40,13 +40,18 @@ edition = "2021"
 proc-macro = true
 "#;
 
-/// Has the name of `turso_macros::keep_visibility`, so the tool sees it as the
-/// same attribute.
+/// Has the names of `turso_macros::keep_visibility` and of
+/// `turso_macros::KeepVisibility`, so the tool sees the same attributes.
 const MARKER: &str = r#"use proc_macro::TokenStream;
 
 #[proc_macro_attribute]
 pub fn keep_visibility(_: TokenStream, item: TokenStream) -> TokenStream {
     item
+}
+
+#[proc_macro_derive(KeepVisibility, attributes(keep_visibility))]
+pub fn derive_keep_visibility(_: TokenStream) -> TokenStream {
+    TokenStream::new()
 }
 "#;
 
@@ -190,7 +195,8 @@ a = { path = "../a" }
 "#;
 
 /// Each item has the lowest visibility that all code needs, but `cargo check`
-/// on Linux does not compile all uses.
+/// on Linux does not compile all uses. The field `y` breaks the struct rule,
+/// because `offset_of!` uses it in an other module.
 const OTHER_A: &str = r#"pub mod m {
     pub(crate) trait T {
         fn go(&self) -> u32;
@@ -220,12 +226,14 @@ pub mod p {
         pub(crate) y: u32,
     }
 
-    pub fn mk() -> P {
-        P { y: 2 }
+    impl P {
+        pub fn get(&self) -> u32 {
+            self.y
+        }
     }
 
-    pub fn get(p: &P) -> u32 {
-        p.y
+    pub fn mk() -> P {
+        P { y: 2 }
     }
 }
 
@@ -349,7 +357,7 @@ pub fn on_windows() -> u32 {
 
 const OTHER_B: &str = r#"fn main() {
     let p = a::p::mk();
-    let sum = a::m::local() + a::n::call_t() + a::p::get(&p) + a::d::user() + a::w::linux();
+    let sum = a::m::local() + a::n::call_t() + p.get() + a::d::user() + a::w::linux();
     let sum = sum + a::platform();
     let numbers: u32 = a::r::Numbers::numbers(&3).sum();
     println!("{} {} {}", sum, a::off(), numbers);
@@ -417,7 +425,8 @@ resolver = "2"
 /// neither does an arm of a `match` that needs the same variant. `rustc`
 /// ignores the code that `#[derive(Debug)]` and `#[derive(Clone)]` make, and
 /// an `impl` block does not use its trait or its self type. Other crates can
-/// expand `call_helper!`.
+/// expand `call_helper!`. The struct `S` has a method, so its fields need the
+/// lowest visibility.
 const DEAD_A: &str = r#"pub enum E {
     A,
     B,
@@ -464,6 +473,12 @@ pub struct S {
     pub y: u32,
 }
 
+impl S {
+    fn total(&self) -> u32 {
+        self.y
+    }
+}
+
 #[derive(Debug)]
 pub struct Never;
 
@@ -489,7 +504,132 @@ pub fn f() -> u32 {
     let (_g, n) = same(G::A);
     let s = S { x: 1, y: 2 };
     let text = format!("{:?}", s.clone());
-    e + n + 1u32.used() + s.y + text.len() as u32 + m::helper()
+    e + n + 1u32.used() + s.total() + text.len() as u32 + m::helper()
+}
+"#;
+
+/// The struct rule. `Counter` has methods in an inherent `impl` block. `Name`
+/// has a method in a trait `impl` block of an other file. The other structs
+/// have no methods: a derive does not count.
+const STRUCT_A: &str = r#"pub mod m {
+    #[derive(marker::KeepVisibility)]
+    pub struct Counter {
+        pub count: u32,
+        pub limit: u32,
+        #[keep_visibility("the crate `b` reads the size of a step")]
+        pub step: u32,
+        total: u32,
+    }
+
+    impl Counter {
+        pub fn start(step: u32) -> Counter {
+            Counter {
+                count: 0,
+                limit: 10,
+                step,
+                total: 0,
+            }
+        }
+
+        pub fn bump(&mut self) -> u32 {
+            self.count += self.step;
+            self.total += 1;
+            self.count + self.total
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct Point {
+        pub x: u32,
+        y: u32,
+        pub(crate) z: u32,
+    }
+
+    pub fn sum(point: &Point) -> u32 {
+        point.x + point.y + point.z
+    }
+
+    pub struct Name {
+        pub text: String,
+    }
+
+    pub struct Pair(pub u32, u32);
+
+    pub fn pair() -> Pair {
+        Pair(1, 2)
+    }
+
+    pub fn second(pair: &Pair) -> u32 {
+        pair.1
+    }
+
+    struct Hidden(u32);
+
+    pub struct Holder {
+        inner: Hidden,
+    }
+
+    pub fn hold() -> Holder {
+        Holder { inner: Hidden(3) }
+    }
+
+    pub fn held(holder: &Holder) -> u32 {
+        holder.inner.0
+    }
+
+    #[derive(marker::KeepVisibility)]
+    pub struct Token {
+        #[keep_visibility("not needed")]
+        pub id: u32,
+        #[keep_visibility("only `token` makes a secret")]
+        secret: u32,
+    }
+
+    pub fn token() -> Token {
+        Token { id: 1, secret: 2 }
+    }
+
+    pub fn check(token: &Token) -> bool {
+        token.secret == 2
+    }
+
+    pub(crate) struct Config {
+        pub depth: u32,
+    }
+}
+
+mod show;
+
+pub fn depth() -> u32 {
+    let config = m::Config { depth: 4 };
+    config.depth
+}
+"#;
+
+const STRUCT_A_SHOW: &str = r#"use crate::m::Name;
+use std::fmt;
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+"#;
+
+const STRUCT_B: &str = r#"use a::m::{Counter, Name, Point};
+
+fn main() {
+    let mut counter = Counter::start(2);
+    let name = Name {
+        text: "n".to_string(),
+    };
+    let pair = a::m::pair();
+    let token = a::m::token();
+    let sum = counter.bump() + counter.limit + counter.step + a::m::sum(&Point::default());
+    let sum = sum + pair.0 + a::m::second(&pair) + a::m::held(&a::m::hold()) + token.id;
+    if a::m::check(&token) {
+        println!("{} {name}", sum + a::depth());
+    }
 }
 "#;
 
@@ -549,7 +689,7 @@ a/src/lib.rs:29: remove `keep_visibility` from function `m::used_by_b`: it needs
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(
         stdout,
-        "The changed items have the lowest visibility that their uses need.\n"
+        "The changed items have the visibility that the rules give them.\n"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -590,8 +730,10 @@ fn keeps_the_items_that_other_code_uses() {
     let (code, stdout) = run_tool(&dir, &[], &cargo_args);
     assert_eq!(code, 1, "{stdout}");
     let expected = "\
-a/src/lib.rs:77: function `w::unrelated` can be private, not `pub`
-a/src/lib.rs:81: function `w::shadowed` can be private, not `pub`
+a/src/lib.rs:27: warning: field `p::P::y` must be private, not `pub(crate)`, because its struct has methods. \
+Use a method in the code of other modules, or write `keep_visibility` on the field.
+a/src/lib.rs:79: function `w::unrelated` can be private, not `pub`
+a/src/lib.rs:83: function `w::shadowed` can be private, not `pub`
 
 To change the visibility of these items, run `scripts/lint/visibility.sh --fix`.
 ";
@@ -622,11 +764,91 @@ fn keeps_the_visibility_that_dead_code_and_macros_need() {
 a/src/lib.rs:37: trait `Marker` is not used. Remove it, or write `keep_visibility` on it.
 a/src/lib.rs:43: field `S::x` is never read. Remove it, or write `keep_visibility` on it.
 a/src/lib.rs:44: field `S::y` can be private, not `pub`
-a/src/lib.rs:48: struct `Never` is not used. Remove it, or write `keep_visibility` on it.
+a/src/lib.rs:54: struct `Never` is not used. Remove it, or write `keep_visibility` on it.
 
 To change the visibility of these items, run `scripts/lint/visibility.sh --fix`.
 ";
     assert_eq!(stdout, expected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The tool makes a field private if its struct has methods and only the
+/// module of the struct uses the field. It gives a field the visibility of its
+/// struct if the struct has no methods. The other fields that break the struct
+/// rule give a warning, and with `--deny-struct-fields` they fail the command.
+#[test]
+fn checks_and_fixes_the_fields_of_structs() {
+    let dir = new_repo(
+        "fixture-struct-fields",
+        &[
+            ("Cargo.toml", WORKSPACE),
+            ("a/Cargo.toml", A_MANIFEST),
+            ("a/src/lib.rs", "pub fn base() {}\n"),
+            ("b/Cargo.toml", B_MANIFEST),
+            ("b/src/main.rs", "fn main() {}\n"),
+            ("marker/Cargo.toml", MARKER_MANIFEST),
+            ("marker/src/lib.rs", MARKER),
+        ],
+    );
+    write(&dir, "a/src/lib.rs", STRUCT_A);
+    write(&dir, "a/src/show.rs", STRUCT_A_SHOW);
+    write(&dir, "b/src/main.rs", STRUCT_B);
+
+    let methods = "because its struct has methods. \
+Use a method in the code of other modules, or write `keep_visibility` on the field.";
+    let hidden = "A type of the field has less visibility than the struct. \
+Give the type the visibility of the struct, or write `keep_visibility` on the field.";
+    let expected = format!(
+        "\
+a/src/lib.rs:4: field `m::Counter::count` can be private, not `pub`
+a/src/lib.rs:5: warning: field `m::Counter::limit` must be private, not `pub`, {methods}
+a/src/lib.rs:31: warning: field `m::Point::y` must be `pub`, not private, because its struct has no methods
+a/src/lib.rs:32: warning: field `m::Point::z` must be `pub`, not `pub(crate)`, because its struct has no methods
+a/src/lib.rs:40: warning: field `m::Name::text` must be private, not `pub`, {methods}
+a/src/lib.rs:43: warning: field `m::Pair::1` must be `pub`, not private, because its struct has no methods
+a/src/lib.rs:56: warning: field `m::Holder::inner` must be `pub`, not private, because its struct has no methods. {hidden}
+a/src/lib.rs:69: warning: remove `keep_visibility` from field `m::Token::id`: it needs `pub` also without it
+a/src/lib.rs:84: warning: field `m::Config::depth` must be `pub(crate)`, not `pub`, because its struct has no methods
+
+To change the visibility of these items, run `scripts/lint/visibility.sh --fix`.
+"
+    );
+    let (code, stdout) = run_tool(&dir, &[], DEFAULT_ARGS);
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(stdout, expected);
+
+    // The findings that `--fix` does not fix are warnings.
+    let (code, stdout) = run_tool(&dir, &["--fix"], DEFAULT_ARGS);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(
+        stdout.contains("Changed the visibility of 5 items."),
+        "{stdout}"
+    );
+    let fixed = std::fs::read_to_string(dir.join("a/src/lib.rs")).unwrap();
+    for line in [
+        "\n        count: u32,",
+        "\n        pub y: u32,",
+        "\n        pub z: u32,",
+        "    pub struct Pair(pub u32, pub u32);",
+        "\n        pub(crate) depth: u32,",
+    ] {
+        assert!(fixed.contains(line), "{fixed}");
+    }
+
+    let warnings = format!(
+        "\
+a/src/lib.rs:5: warning: field `m::Counter::limit` must be private, not `pub`, {methods}
+a/src/lib.rs:40: warning: field `m::Name::text` must be private, not `pub`, {methods}
+a/src/lib.rs:56: warning: field `m::Holder::inner` must be `pub`, not private, because its struct has no methods. {hidden}
+a/src/lib.rs:69: warning: remove `keep_visibility` from field `m::Token::id`: it needs `pub` also without it
+"
+    );
+    let (code, stdout) = run_tool(&dir, &[], DEFAULT_ARGS);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(stdout, warnings);
+    let (code, stdout) = run_tool(&dir, &["--deny-struct-fields"], DEFAULT_ARGS);
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(stdout, warnings.replace("warning: ", ""));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
