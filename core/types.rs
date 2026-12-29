@@ -1479,6 +1479,7 @@ impl<'a> TryFrom<ValueRef<'a>> for &'a str {
 mod immutable_record {
     use super::*;
     use smallvec::SmallVec;
+    use std::mem::MaybeUninit;
 
     /// This struct serves the purpose of not allocating multiple vectors of bytes if not needed.
     /// A value in a record that has already been serialized can stay serialized and what this struct offsers
@@ -1595,37 +1596,79 @@ mod immutable_record {
         }
     }
 
-    /// [`write_varint`] with the one-byte case inline.
+    /// Writes the serial type of `value` to the start of `header` and the bytes of `value` to the
+    /// start of `data`, as [write_bytes] does.
+    // Each arm writes the serial type. With one write before the `match`, the compiler keeps the
+    // parts of the value on the stack and finds the type of the value two times.
     #[inline(always)]
-    fn write_short_varint(out: &mut [u8], value: u64) -> usize {
-        if value <= 0x7f {
-            out[0] = value as u8;
-            return 1;
+    fn write_value(
+        header: &mut &mut [MaybeUninit<u8>],
+        data: &mut &mut [MaybeUninit<u8>],
+        value: ValueRef<'_>,
+    ) {
+        match value {
+            ValueRef::Null => write_serial_type(header, value),
+            ValueRef::Numeric(Numeric::Integer(i)) => {
+                write_serial_type(header, value);
+                let bytes = i.to_be_bytes();
+                // Without the most significant bytes.
+                match SerialType::from(value).kind() {
+                    SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
+                    SerialTypeKind::I8 => write_bytes(data, &bytes[7..]),
+                    SerialTypeKind::I16 => write_bytes(data, &bytes[6..]),
+                    SerialTypeKind::I24 => write_bytes(data, &bytes[5..]),
+                    SerialTypeKind::I32 => write_bytes(data, &bytes[4..]),
+                    SerialTypeKind::I48 => write_bytes(data, &bytes[2..]),
+                    SerialTypeKind::I64 => write_bytes(data, &bytes),
+                    other => panic!("Serial type is not an integer: {other:?}"),
+                }
+            }
+            ValueRef::Numeric(Numeric::Float(f)) => {
+                write_serial_type(header, value);
+                write_bytes(data, &f.to_record_bytes());
+            }
+            ValueRef::Text(t) => {
+                write_serial_type(header, value);
+                write_bytes(data, t.value.as_bytes());
+            }
+            ValueRef::Blob(b) => {
+                write_serial_type(header, value);
+                write_bytes(data, b);
+            }
         }
-        write_varint(out, value)
     }
 
-    /// Appends the bytes of `value` for `serial_type` to `out`.
     #[inline(always)]
-    fn append_value(out: &mut ValueBlob, value: ValueRef<'_>, serial_type: SerialType) {
-        match value {
-            ValueRef::Null => {}
-            ValueRef::Numeric(Numeric::Integer(i)) => match serial_type.kind() {
-                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
-                SerialTypeKind::I8 => out.push(i as u8),
-                SerialTypeKind::I16 => out.extend_from_slice(&(i as i16).to_be_bytes()),
-                // Without the most significant byte.
-                SerialTypeKind::I24 => out.extend_from_slice(&(i as i32).to_be_bytes()[1..]),
-                SerialTypeKind::I32 => out.extend_from_slice(&(i as i32).to_be_bytes()),
-                // Without the two most significant bytes.
-                SerialTypeKind::I48 => out.extend_from_slice(&i.to_be_bytes()[2..]),
-                SerialTypeKind::I64 => out.extend_from_slice(&i.to_be_bytes()),
-                other => panic!("Serial type is not an integer: {other:?}"),
-            },
-            ValueRef::Numeric(Numeric::Float(f)) => out.extend_from_slice(&f.to_record_bytes()),
-            ValueRef::Text(t) => out.extend_from_slice(t.value.as_bytes()),
-            ValueRef::Blob(b) => out.extend_from_slice(b),
+    fn write_serial_type(header: &mut &mut [MaybeUninit<u8>], value: ValueRef<'_>) {
+        write_varint_bytes(header, SerialType::from(value).into());
+    }
+
+    /// Writes `value` as a varint to the start of `out`, as [write_bytes] does.
+    #[inline(always)]
+    fn write_varint_bytes(out: &mut &mut [MaybeUninit<u8>], value: u64) {
+        if value <= 0x7f {
+            write_bytes(out, &[value as u8]);
+        } else {
+            let mut varint = [0; 9];
+            let len = write_varint(&mut varint, value);
+            write_bytes(out, &varint[..len]);
         }
+    }
+
+    /// Writes `bytes` to the start of `out`. After this, `out` is the part after these bytes.
+    #[inline(always)]
+    fn write_bytes(out: &mut &mut [MaybeUninit<u8>], bytes: &[u8]) {
+        let (written, rest) = std::mem::take(out).split_at_mut(bytes.len());
+        // SAFETY: `written` has the length of `bytes`. It is a mutable slice, so it does not
+        // overlap `bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                written.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        *out = rest;
     }
 
     #[inline(always)]
@@ -2092,25 +2135,23 @@ mod immutable_record {
                 return Err(LimboError::TooBig);
             }
             buf.try_reserve_exact(total_size)?;
-            // Only the header is zeroed before the writing pass. The values
-            // are appended after it, so the bytes of a large text or blob are
-            // written once.
-            buf.resize(header_size, 0);
 
-            // Writing pass: each serial type goes into the header and each
-            // value after it, the varints straight into their place.
-            let mut header_pos = write_short_varint(&mut buf[..header_size], header_size as u64);
+            // Writing pass: each serial type goes into the header and each value after it. The
+            // loop writes to the memory of the buffer directly. With an append to the vector, the
+            // compiler reads and writes the length of the vector on the stack for each column.
+            let record = &mut buf.spare_capacity_mut()[..total_size];
+            let (mut header, mut data) = record.split_at_mut(header_size);
+            write_varint_bytes(&mut header, header_size as u64);
             for value in values {
-                let value = value.as_value_ref();
-                let serial_type = SerialType::from(value);
-                header_pos +=
-                    write_short_varint(&mut buf[header_pos..header_size], serial_type.into());
-                append_value(&mut buf, value, serial_type);
+                write_value(&mut header, &mut data, value.as_value_ref());
             }
             crate::turso_assert!(
-                header_pos == header_size && buf.len() == total_size,
+                header.is_empty() && data.is_empty(),
                 "record sizing pass and writing pass disagree"
             );
+            // SAFETY: the vector of a `RecordBuf` is empty. The loop wrote each byte of the header
+            // and of the values, because no part of the two slices is left.
+            unsafe { buf.set_len(total_size) };
             Ok(Self {
                 payload: Value::Blob(buf),
             })
