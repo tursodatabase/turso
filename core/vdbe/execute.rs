@@ -3823,7 +3823,7 @@ pub(super) fn op_transaction(
         Ok(result) => Ok(result),
         Err(err) => {
             state.active_op_state.clear();
-            state.stop_counting_as_reader(connection);
+            state.end_read(connection);
             Err(err)
         }
     }
@@ -4131,11 +4131,7 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
-                let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
-                turso_assert!(
-                    active_writers <= 1,
-                    "n_active_writes must be 0 or 1, got {active_writers}"
-                );
+                let connection_is_writing = conn.is_writing();
                 // One connection may have many active readers, but only one
                 // top-level writer. A second writer on the same connection is
                 // rejected before it opens transaction or savepoint state.
@@ -4147,40 +4143,26 @@ fn op_transaction_inner(
                 // second writer would make reset/drop cleanup hard to get right.
                 if statement_writes_db
                     && !conn.is_nested_stmt()
-                    && !state.is_active_write
-                    && active_writers > 0
+                    && !state.is_writing()
+                    && connection_is_writing
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
                     );
                 }
-                // Like SQLite's OP_Destroy, refuse to free a b-tree while another
-                // statement on this connection reads a database: its cursors
-                // would read the freed pages after they are reused. SQLite checks
-                // at the Destroy itself and undoes the statement's earlier writes
+                // `begin_read` refuses a DROP while another statement reads,
+                // and a read while a DROP is in progress. SQLite checks at the
+                // Destroy itself and undoes the statement's earlier writes
                 // with a statement journal. Turso opens none for an autocommit
                 // statement that shares its transaction with a reader, so the
-                // check is made here, before the statement writes anything.
-                // SQLite never returns to the caller in the middle of a Destroy,
-                // but Turso can suspend there for I/O, so a statement must also
-                // not start reading while a DROP is in progress. A nested
-                // statement (an index method dropping its backing tables) is
-                // part of its parent's DROP, which already passed these checks.
-                // The counts are released if this instruction fails or returns
-                // busy, so a DROP waiting on a lock does not block readers.
-                if !conn.is_nested_stmt() && !state.is_active_read {
-                    let other_readers = conn.n_active_read_statements.load(Ordering::SeqCst);
-                    let other_destroyers = conn.n_active_destroy_statements.load(Ordering::SeqCst);
-                    if (program.destroys_btree && other_readers > 0) || other_destroyers > 0 {
-                        return Err(LimboError::TableLocked.into());
-                    }
-                    conn.n_active_read_statements.fetch_add(1, Ordering::SeqCst);
-                    state.is_active_read = true;
-                    if program.destroys_btree {
-                        conn.n_active_destroy_statements
-                            .fetch_add(1, Ordering::SeqCst);
-                        state.is_active_destroy = true;
-                    }
+                // check is made here, before the statement writes anything. A
+                // nested statement (an index method dropping its backing
+                // tables) is part of its parent's DROP, which already passed
+                // these checks. The read ends if this instruction fails or
+                // returns busy, so a DROP waiting on a lock does not block
+                // readers.
+                if !conn.is_nested_stmt() && state.reading.is_none() {
+                    state.reading = Some(conn.begin_read(program.destroys_btree)?);
                 }
 
                 // Fast path: if checkpoint root publication already replaced the
@@ -4674,17 +4656,12 @@ fn op_transaction_inner(
 
                 let is_top_level_statement = !connection.is_nested_stmt();
                 if statement_writes_db && is_top_level_statement {
-                    if !state.is_active_write {
-                        let previous = connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
-                        turso_assert!(
-                            previous == 0,
-                            "starting a writer while {previous} writer(s) are already active"
-                        );
+                    if !state.is_writing() {
+                        state.writing = Some(connection.begin_write());
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
                         );
-                        state.is_active_write = true;
                         state.tx_read_only_at_start = connection.is_tx_read_only();
                         if is_main_db {
                             state.write_baseline =
@@ -4835,9 +4812,7 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4983,7 +4958,7 @@ pub(super) fn op_savepoint(
     // resume on top of pages restored by ROLLBACK TO would interleave two
     // inconsistent page states. Rejecting all three keeps the rule simple:
     // finish or reset the active writer first.
-    if !conn.is_nested_stmt() && conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+    if !conn.is_nested_stmt() && conn.is_writing() {
         return Err(LimboError::StatementsInProgress(match *op {
             SavepointOp::Begin => "cannot open savepoint",
             SavepointOp::Release => "cannot release savepoint",

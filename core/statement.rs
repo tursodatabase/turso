@@ -549,7 +549,7 @@ impl Statement {
                     .n_active_blob_statements
                     .fetch_sub(1, Ordering::SeqCst);
             }
-            self.state.stop_counting_as_reader(conn);
+            self.state.end_read(conn);
             let previous = self
                 .connection
                 .n_active_root_statements
@@ -875,19 +875,11 @@ impl Statement {
             let had_pending_tx = self.state.pending_fresh_tx.is_some() && !self.has_returned_row;
             self.rollback_pending_fresh_tx_if_needed();
             if had_pending_tx {
-                // reset(None, None) will set is_active_write = false, but the
-                // connection-level n_active_writes counter needs to be
-                // decremented first or the retry will see a spurious "writer
-                // already active" error at Insn::Transaction.
-                if self.state.is_active_write {
-                    let prev = self
-                        .connection
-                        .n_active_writes
-                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    debug_assert_eq!(prev, 1, "writer count mismatch before statement restart");
-                }
-                self.state.stop_counting_as_reader(&self.connection);
-                self.state.reset(None, None);
+                // The retry starts as a new reader and writer at
+                // Insn::Transaction.
+                self.state.end_write(&self.connection);
+                self.state.end_read(&self.connection);
+                self.state.reset(&self.connection, None, None);
             }
         }
 
@@ -1719,7 +1711,7 @@ impl Statement {
     /// fields so the subprogram can run again from the beginning.
     pub(crate) fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
-        self.state.reset(None, None);
+        self.state.reset(&self.connection, None, None);
         self.state
             .n_change
             .store(0, std::sync::atomic::Ordering::Release);
@@ -1849,7 +1841,7 @@ impl Statement {
                 // yielded a Row (DML still in progress or hit Busy/error), or a
                 // write statement without RETURNING. Rollback to avoid committing
                 // partial DML or silently retrying after transient errors (Busy).
-                statement_failed = self.state.is_active_write;
+                statement_failed = self.state.is_writing();
                 if let Err(abort_err) = self.program.abort(
                     &self.connection,
                     &self.pager,
@@ -1880,26 +1872,17 @@ impl Statement {
                 );
             }
         }
-        // Safety net: if end_statement wasn't reached (e.g. statement dropped
-        // mid-execution), ensure n_active_writes is decremented before reset
-        // clears the flag.
-        if self.state.is_active_write {
-            let previous = self
-                .connection
-                .n_active_writes
-                .fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "resetting a writer with {previous} active writer(s)"
-            );
-            self.state.is_active_write = false;
-        }
+        // If end_statement was not reached, for example when the statement is
+        // dropped in the middle of its execution, the statement is still the
+        // writer of the connection.
+        self.state.end_write(&self.connection);
         if self.counted_as_active_root && !preserve_active_root_count {
             self.release_active_root_if_counted(statement_failed);
         }
-        self.state.stop_counting_as_reader(&self.connection);
+        self.state.end_read(&self.connection);
         self.cleanup_orphaned_seq_inner_tx();
-        self.state.reset(max_registers, max_cursors);
+        self.state
+            .reset(&self.connection, max_registers, max_cursors);
         self.busy = false;
         self.busy_handler_state = None;
         self.query_timeout_override = None;

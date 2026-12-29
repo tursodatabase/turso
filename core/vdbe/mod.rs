@@ -1367,14 +1367,11 @@ pub struct ProgramState {
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
     uses_subjournal: bool,
-    /// Whether this statement is an active write inside an explicit transaction.
-    pub(crate) is_active_write: bool,
-    /// Whether this statement has passed a `Transaction` instruction and is
-    /// counted in `Connection::n_active_read_statements`.
-    is_active_read: bool,
-    /// Whether this statement is a DROP that has passed a `Transaction`
-    /// instruction and is counted in `Connection::n_active_destroy_statements`.
-    is_active_destroy: bool,
+    /// Present while this statement is the writer of its connection.
+    writing: Option<crate::connection::Writing>,
+    /// Present after this statement has passed a `Transaction` instruction,
+    /// while the connection counts it as a reader.
+    reading: Option<crate::connection::Reading>,
     /// Write activity on the main database when this statement became an
     /// active write; abort() compares against it to tell whether the
     /// statement wrote anything before failing.
@@ -1498,9 +1495,8 @@ impl ProgramState {
             hash_tables: None,
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
-            is_active_write: false,
-            is_active_read: false,
-            is_active_destroy: false,
+            writing: None,
+            reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
             has_stmt_transaction: false,
@@ -1644,9 +1640,14 @@ impl ProgramState {
             )
     }
 
-    pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
+    pub fn reset(
+        &mut self,
+        connection: &Connection,
+        max_registers: Option<usize>,
+        max_cursors: Option<usize>,
+    ) {
         turso_assert!(
-            !self.is_active_read && !self.is_active_destroy,
+            self.reading.is_none(),
             "resetting a statement still counted as an active reader"
         );
         turso_assert!(
@@ -1753,7 +1754,7 @@ impl ProgramState {
             self.ephemeral_temp_files.clear();
         }
         self.uses_subjournal = false;
-        self.is_active_write = false;
+        self.end_write(connection);
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;
@@ -1855,21 +1856,24 @@ impl ProgramState {
         self.index_methods.get_or_insert_with(Box::default)
     }
 
-    /// Removes this statement from the connection's counts of reading and
-    /// dropping statements. The next `Transaction` instruction counts it again.
-    pub(crate) fn stop_counting_as_reader(&mut self, connection: &Connection) {
-        if self.is_active_read {
-            connection
-                .n_active_read_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            self.is_active_read = false;
+    /// The connection no longer counts this statement as a reader. The next
+    /// `Transaction` instruction counts it again.
+    pub(crate) fn end_read(&mut self, connection: &Connection) {
+        if let Some(reading) = self.reading.take() {
+            reading.end(connection);
         }
-        if self.is_active_destroy {
-            connection
-                .n_active_destroy_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            self.is_active_destroy = false;
+    }
+
+    /// The connection no longer counts this statement as its writer.
+    pub(crate) fn end_write(&mut self, connection: &Connection) {
+        if let Some(writing) = self.writing.take() {
+            writing.end(connection);
         }
+    }
+
+    /// Returns true while this statement is the writer of its connection.
+    pub(crate) fn is_writing(&self) -> bool {
+        self.writing.is_some()
     }
 
     fn record_statement_change(&self) {
@@ -1901,14 +1905,10 @@ impl ProgramState {
         if is_already_committing {
             return true;
         }
-        let active_writers = connection.n_active_writes.load(Ordering::SeqCst);
-        turso_assert!(
-            active_writers <= 1,
-            "n_active_writes must be 0 or 1, got {active_writers}"
-        );
-        if self.is_active_write {
+        let connection_is_writing = connection.is_writing();
+        if self.is_writing() {
             turso_assert!(
-                active_writers == 1,
+                connection_is_writing,
                 "active writer state without an active writer count"
             );
         }
@@ -1926,9 +1926,9 @@ impl ProgramState {
             return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
-                && (self.is_active_write || active_writers == 0);
+                && (self.is_writing() || !connection_is_writing);
         }
-        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_active_write {
+        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_writing() {
             // Pager/WAL writers can finish while sibling readers remain
             // active, like SQLite commits when the halting statement is the
             // only writer (the nVdbeWrite check in sqlite3VdbeHalt). The
@@ -1951,14 +1951,14 @@ impl ProgramState {
             // active statement, like SQLite's btreeEndTransaction keeps the
             // transaction open while db->nVdbeRead > 1.
             return self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-                && active_writers == 0
+                && !connection_is_writing
                 && !attached_txn_open();
         }
         // This is the last active statement: finish its own transaction, or
         // an attached transaction a deferring sibling left behind — SQLite's
         // vdbeCommit visits every database on halt, so leftovers are closed
         // even by a statement that never started a transaction itself.
-        if active_writers != 0 {
+        if connection_is_writing {
             return false;
         }
         self.auto_txn_cleanup == TxnCleanup::RollbackTxn
@@ -2202,15 +2202,8 @@ impl ProgramState {
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
-        let ends_write_statement = self.is_active_write;
-        if self.is_active_write {
-            let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "ending a writer with {previous} active writer(s)"
-            );
-            self.is_active_write = false;
-        }
+        let ends_write_statement = self.is_writing();
+        self.end_write(connection);
         // A write statement that keeps its changes must have applied them to
         // the materialized views first (see
         // `Program::maintain_views_for_kept_changes`). Everything left in the
@@ -3784,7 +3777,7 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
-        if !state.is_active_write || connection.transaction_changes.is_empty() {
+        if !state.is_writing() || connection.transaction_changes.is_empty() {
             return Ok(IOResult::Done(()));
         }
         self.apply_pending_view_deltas(state, false, connection, pager)
@@ -4463,7 +4456,7 @@ impl Program {
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
-            let unfinished_writer = state.is_active_write;
+            let unfinished_writer = state.is_writing();
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 
