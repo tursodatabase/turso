@@ -846,7 +846,7 @@ impl PostgreSQLTranslator {
                         )));
                     }
                     explicit_default = true;
-                    default_expr = Some(self.translate_expr(raw_expr)?);
+                    default_expr = Some(self.translate_default_expr(raw_expr)?);
                 }
                 ConstrType::ConstrCheck => {
                     if let Some(ref raw_expr) = constraint.raw_expr {
@@ -1911,7 +1911,7 @@ impl PostgreSQLTranslator {
                         .as_ref()
                         .ok_or_else(|| ParseError::internal_error("DEFAULT missing expression"))?;
                     Some(ast::ColumnConstraint::Default(Box::new(
-                        self.translate_expr(raw_expr)?,
+                        self.translate_default_expr(raw_expr)?,
                     )))
                 }
                 ConstrType::ConstrGenerated => {
@@ -1952,6 +1952,19 @@ impl PostgreSQLTranslator {
             col_type: Some(col_type),
             constraints,
         })
+    }
+
+    /// Translates the expression of a DEFAULT. A column, a subquery, a parameter and a window
+    /// function fail with the errors that parse_expr.c and parse_agg.c give for
+    /// EXPR_KIND_COLUMN_DEFAULT.
+    fn translate_default_expr(
+        &self,
+        expr: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        crate::type_stmt::refuse_outside_query(&mut expr.clone(), "DEFAULT expression", |_| {
+            Some(crate::type_stmt::column_in_default())
+        })?;
+        self.translate_expr(expr)
     }
 
     fn translate_create_index(
