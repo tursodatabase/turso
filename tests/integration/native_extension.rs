@@ -213,6 +213,7 @@ fn native_scalar_borrows_the_same_registers_across_io() {
     let statement_times = Cell::new(None);
     let context = ScalarFuncContext {
         connection: &conn,
+        limits: conn.get_sql_limits(),
         io: &io,
         clock: &io,
         statement_times: &statement_times,

@@ -432,6 +432,23 @@ impl Connection {
         Ok(())
     }
 
+    /// The embedded Rust driver enforces per-connection byte limits inside its
+    /// VM. This driver sends each statement to a server, which has no
+    /// equivalent setting, so the method reports that it is unsupported.
+    #[turso_macros::keep_visibility("public API parity with the embedded Rust driver")]
+    pub fn set_sql_limits(&self, _limits: crate::SqlLimits) -> Result<()> {
+        Err(Error::Unsupported(
+            "the serverless driver cannot set per-connection SQL byte limits".to_string(),
+        ))
+    }
+
+    /// Return the byte limits of this connection. The serverless driver has
+    /// no such limits, so the result is always the default.
+    #[turso_macros::keep_visibility("public API parity with the embedded Rust driver")]
+    pub fn get_sql_limits(&self) -> Result<crate::SqlLimits> {
+        Ok(crate::SqlLimits::new())
+    }
+
     /// Set a PRAGMA value and return the result rows.
     pub async fn pragma_update<V: std::fmt::Display>(
         &self,
@@ -622,6 +639,21 @@ mod tests {
         ] {
             assert!(!is_transaction_control_statement(sql), "{sql:?}");
         }
+    }
+
+    #[test]
+    fn sql_limits_are_explicitly_unsupported() {
+        let conn = Connection::new("http://localhost", None, None);
+        let limits = crate::SqlLimits {
+            max_value_bytes: Some(64),
+            max_row_bytes: Some(128),
+            max_returning_bytes: Some(256),
+        };
+        assert!(matches!(
+            conn.set_sql_limits(limits),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(conn.get_sql_limits().unwrap(), crate::SqlLimits::new());
     }
 
     #[test]

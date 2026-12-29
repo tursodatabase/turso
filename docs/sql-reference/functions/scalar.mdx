@@ -176,12 +176,18 @@ Returns a formatted string using printf-style format specifiers. `printf` is an 
 | `%d` | Signed integer |
 | `%f` | Floating-point |
 | `%s` | String |
+| `%c` | First character of the text; precision repeats the character |
+| `%q` | SQL string literal without surrounding quotes |
+| `%Q` | SQL string literal with surrounding quotes |
+| `%w` | SQL identifier with doubled double quotes |
 | `%x` | Lowercase hexadecimal integer |
 | `%X` | Uppercase hexadecimal integer |
 | `%o` | Octal integer |
 | `%e` | Scientific notation |
 | `%g` | General floating-point (shortest representation) |
 | `%%` | Literal percent sign |
+
+Width and precision follow SQLite's rules, with one UTF-8 difference: when precision falls inside a multi-byte character, Turso truncates at the previous character boundary and omits the partial character. SQLite emits the partial bytes, so `hex(printf('%.1s', 'é'))` returns `C3` in SQLite and an empty string in Turso. Width pads the output, and for `%c` width counts characters rather than UTF-8 bytes. Precision truncates text and repeats `%c` characters. Text and BLOB arguments end at their first NUL byte; bytes in a BLOB that are not valid UTF-8 become U+FFFD before width and precision are applied.
 
 ```sql
 SELECT format('Hello, %s! You are #%d.', 'Alice', 1);

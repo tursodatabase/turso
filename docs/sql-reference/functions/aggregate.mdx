@@ -119,12 +119,12 @@ group_concat(X)
 group_concat(X, Y)
 ```
 
-Concatenates all non-NULL values of X into a single string. The default separator is a comma (`,`). When Y is provided, it is used as the separator instead.
+Concatenates all non-NULL values of X into a single string. The default separator is a comma (`,`). When Y is provided, it is used as the separator instead. A NULL Y is treated as an empty string.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | X | any | The expression whose values to concatenate |
-| Y | TEXT | Separator string (default: `","`) |
+| Y | TEXT | Separator string (default: `","`; NULL inserts no separator) |
 
 **Return type:** TEXT
 
@@ -156,7 +156,7 @@ Alias for `group_concat(X, Y)`. Provided for compatibility with PostgreSQL.
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | X | any | The expression whose values to concatenate |
-| Y | TEXT | Separator string |
+| Y | TEXT | Separator string (NULL inserts no separator) |
 
 **Return type:** TEXT
 

@@ -642,6 +642,7 @@ pub enum TursoError {
     Busy(String),
     BusySnapshot(String),
     Interrupt(String),
+    TooBig(String),
     Error(String),
     Misuse(String),
     Constraint(String),
@@ -691,7 +692,9 @@ impl TursoError {
             TursoError::Busy(_) => capi::c::turso_status_code_t::TURSO_BUSY,
             TursoError::BusySnapshot(_) => capi::c::turso_status_code_t::TURSO_BUSY_SNAPSHOT,
             TursoError::Interrupt(_) => capi::c::turso_status_code_t::TURSO_INTERRUPT,
-            TursoError::Error(_) => capi::c::turso_status_code_t::TURSO_ERROR,
+            TursoError::TooBig(_) | TursoError::Error(_) => {
+                capi::c::turso_status_code_t::TURSO_ERROR
+            }
             TursoError::Misuse(_) => capi::c::turso_status_code_t::TURSO_MISUSE,
             TursoError::Constraint(_) => capi::c::turso_status_code_t::TURSO_CONSTRAINT,
             TursoError::Readonly(_) => capi::c::turso_status_code_t::TURSO_READONLY,
@@ -710,6 +713,7 @@ impl Display for TursoError {
             TursoError::Busy(s)
             | TursoError::BusySnapshot(s)
             | TursoError::Interrupt(s)
+            | TursoError::TooBig(s)
             | TursoError::Error(s)
             | TursoError::Misuse(s)
             | TursoError::Constraint(s)
@@ -757,6 +761,7 @@ impl From<LimboError> for TursoError {
             e @ (LimboError::DatabaseFull | LimboError::SequenceExhausted(_)) => {
                 TursoError::DatabaseFull(e.to_string())
             }
+            LimboError::TooBig => TursoError::TooBig(value.to_string()),
             LimboError::ReadOnly => TursoError::Readonly("database is readonly".to_string()),
             LimboError::Busy => TursoError::Busy("database is locked".to_string()),
             // Same-connection rejections carry SQLITE_BUSY semantics, but the
@@ -1237,6 +1242,14 @@ impl TursoConnection {
     pub fn set_query_timeout(&self, duration: Duration) {
         self.connection.set_query_timeout(duration);
     }
+    pub fn set_sql_limits(&self, limits: turso_core::SqlLimits) {
+        self.connection.set_sql_limits(limits);
+    }
+
+    pub fn get_sql_limits(&self) -> turso_core::SqlLimits {
+        self.connection.get_sql_limits()
+    }
+
     /// Get the current per-statement query timeout (`Duration::ZERO` when disabled).
     pub fn get_query_timeout(&self) -> Duration {
         Duration::from_millis(self.connection.get_query_timeout_ms())

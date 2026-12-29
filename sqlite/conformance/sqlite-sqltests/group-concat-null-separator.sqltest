@@ -1,0 +1,10 @@
+@database :memory:
+
+test group_concat_null_separator {
+    SELECT group_concat(x, NULL) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3);
+    SELECT group_concat(x, NULL) IS NULL FROM (SELECT NULL AS x);
+}
+expect {
+    123
+    1
+}

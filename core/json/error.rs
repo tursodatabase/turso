@@ -22,6 +22,8 @@ pub enum Error {
         location: Option<usize>,
     },
     OutOfMemory,
+    /// The encoded JSONB value would exceed the caller's byte budget.
+    TooBig,
 }
 
 impl From<crate::alloc::TryReserveError> for Error {
@@ -54,6 +56,7 @@ impl Display for Error {
             Self::Message { ref msg, .. } => write!(formatter, "{msg}"),
             Self::Malformed { .. } => formatter.write_str("malformed JSON"),
             Self::OutOfMemory => formatter.write_str("out of memory"),
+            Self::TooBig => formatter.write_str("JSON value too big"),
         }
     }
 }
@@ -66,6 +69,7 @@ impl From<Error> for crate::LimboError {
             Error::Message { msg, .. } => crate::LimboError::ParseError(msg),
             Error::Malformed { .. } => crate::LimboError::MalformedJson,
             Error::OutOfMemory => crate::LimboError::OutOfMemory,
+            Error::TooBig => crate::LimboError::TooBig,
         }
     }
 }

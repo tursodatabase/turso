@@ -292,11 +292,12 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = vdbe::ProgramState::new_with_nan_policy(
+        let mut state = vdbe::ProgramState::new_with_nan_policy(
             max_registers,
             cursor_count,
             connection.nan_policy(),
         );
+        state.set_sql_limits(connection.get_sql_limits());
         let alloc = connection.db.allocators.statement.clone();
         let state =
             crate::with_statement_allocation_site!(ProgramState, DynBox::try_new_in(state, alloc))?;
@@ -582,6 +583,14 @@ impl Statement {
             ));
         }
         self.stepped = true;
+        // Take the limits once per statement execution, before prepare_step:
+        // a reprepare in that step and every instruction of this execution
+        // must see one snapshot even when the host changes the connection's
+        // limits while the statement waits for I/O.
+        if !self.state.has_sql_limits_snapshot() {
+            self.state
+                .snapshot_sql_limits(self.connection.get_sql_limits());
+        }
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
@@ -592,7 +601,14 @@ impl Statement {
             || !self.counted_as_active_root
             || self.busy_handler_state.is_some()
         {
-            if let Some(result) = self.prepare_step(waker)? {
+            let execution_limits = self.state.sql_limits;
+            let result = self.prepare_step(waker)?;
+            // A reprepare resets ProgramState; keep the limits in effect
+            // when this execution started.
+            if !self.state.has_sql_limits_snapshot() {
+                self.state.snapshot_sql_limits(execution_limits);
+            }
+            if let Some(result) = result {
                 return Ok(result);
             }
         }
@@ -730,6 +746,7 @@ impl Statement {
     ) -> Result<StepResult> {
         const MAX_SCHEMA_RETRY: usize = 50;
         let mut reprepares = 0;
+        let execution_limits = self.state.sql_limits;
         for attempt in 0..MAX_SCHEMA_RETRY {
             // Only reprepare if we still need to update schema
             if !matches!(&res, Err(err) if matches!(**err, LimboError::SchemaUpdated)) {
@@ -756,6 +773,9 @@ impl Statement {
                 self.release_active_root_if_counted(true);
                 return Err(err);
             }
+            // reprepare resets ProgramState; keep the snapshot of this
+            // statement execution for the retry.
+            self.state.snapshot_sql_limits(execution_limits);
             res = self.program.step(
                 &mut self.state,
                 &self.connection,
@@ -888,6 +908,8 @@ impl Statement {
                 }
                 self.state.stop_counting_as_reader(&self.connection);
                 self.state.reset(None, None);
+                // The Busy retry is still the same statement execution.
+                self.state.snapshot_sql_limits(execution_limits);
             }
         }
 
@@ -991,6 +1013,12 @@ impl Statement {
     /// statement that runs it.
     pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {
         self.state.query_deadline = deadline;
+    }
+
+    /// Makes a trigger or foreign key action use the byte limits of the
+    /// statement that runs it, as one snapshot for the whole step.
+    pub(crate) fn set_sql_limits(&mut self, limits: crate::SqlLimits) {
+        self.state.set_sql_limits(limits);
     }
 
     pub(crate) fn abort_subprogram(&mut self, err: Option<&LimboError>) -> Result<()> {
@@ -1615,6 +1643,7 @@ impl Statement {
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        self.connection.get_sql_limits().check_value(&value)?;
         // The first push to a Vec makes room for 4 values, also when the
         // program has one parameter. Thus the first bind makes room for the
         // parameters of the program only. A clear of the bindings keeps the

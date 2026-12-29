@@ -28,6 +28,12 @@ path = "fuzz/pending_byte.rs"
 name = "leak_tests"
 path = "leak/mod.rs"
 
+# Separate binary: installs a failing #[global_allocator] for allocation
+# failure tests that must not affect the other test targets.
+[[test]]
+name = "alloc_failure_tests"
+path = "alloc_failure/mod.rs"
+
 [dependencies]
 turso_sqlite = { workspace = true }
 anyhow.workspace = true
