@@ -7,12 +7,14 @@
 //! Only fixture DDL runs. A mismatch fails the test after all cases are reported.
 //! With COMPARE_VALUES=1, `values::result_values_agree_with_postgres` also compares values
 //! and SQLSTATEs on one row.
+//! `stored_bytes` compares the bytes that tables store.
 
 mod cases;
 mod expressions;
 mod generator;
 mod live_pg;
 mod source;
+mod stored_bytes;
 mod values;
 
 use crate::{Connection, DatabaseOpts, OpenFlags};
