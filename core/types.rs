@@ -5314,6 +5314,30 @@ mod tests {
     }
 
     #[test]
+    fn compare_record_refuses_a_payload_that_is_shorter_than_its_header() {
+        let index_info = create_index_info(1, vec![SortOrder::Asc], vec![CollationSeq::BINARY]);
+        // The size of the header is 127.
+        let mut payload = [0; 15];
+        payload[0] = 127;
+        for key in [
+            Value::from_i64(1),
+            Value::from_f64(2.5),
+            Value::build_text("a"),
+        ] {
+            let result = compare_record(
+                &payload,
+                [key.as_ref()].into_iter(),
+                &index_info,
+                Ordering::Equal,
+            );
+            assert!(
+                matches!(result, Err(LimboError::Corrupt(_))),
+                "{key:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_skip_parameter() {
         let index_info = create_index_info(
             3,
