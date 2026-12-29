@@ -558,7 +558,7 @@ impl Statement {
         // must wait until the commit has removed the transaction. Checked on
         // every step, since a statement started before the commit can be
         // stepped again too.
-        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
+        if self.connection.has_active_mvcc_commit()
             && self.origin.is_top_level()
             && !self.state.has_active_mvcc_commit()
         {

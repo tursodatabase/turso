@@ -846,7 +846,7 @@ pub struct Connection {
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
     /// only the statement stepping the commit may step (see `Statement::_step`).
-    pub(crate) n_active_mvcc_commits: AtomicI32,
+    n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -2652,7 +2652,7 @@ impl Connection {
         }
         // Rolling back a transaction whose commit has built its log record
         // would remove its rows in memory while recovery still replays them.
-        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+        if self.has_active_mvcc_commit() {
             return Err(LimboError::StatementsInProgress(
                 "cannot close a connection while a commit is in progress",
             ));
@@ -5263,6 +5263,25 @@ impl Connection {
             "n_active_writes must be 0 or 1, got {active_writers}"
         );
         active_writers == 1
+    }
+
+    /// An MVCC commit state machine of this connection starts. Its drop calls
+    /// [`Self::end_mvcc_commit`].
+    pub(crate) fn begin_mvcc_commit(&self) {
+        self.n_active_mvcc_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// An MVCC commit state machine that [`Self::begin_mvcc_commit`] counted
+    /// is dropped.
+    pub(crate) fn end_mvcc_commit(&self) {
+        let previous = self.n_active_mvcc_commits.fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(previous > 0, "n_active_mvcc_commits went below 0");
+    }
+
+    /// Returns true while an MVCC commit state machine of this connection
+    /// exists.
+    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+        self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
     }
 
     /// A root statement starts to run. `is_blob_handle` is true for the
