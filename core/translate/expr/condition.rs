@@ -646,6 +646,46 @@ pub fn translate_condition_expr(
     }
 }
 
+/// The expression that `condition` and `next`, a condition that runs after it
+/// for the same row, both compare with another value. For example,
+/// `a BETWEEN x AND y` gives the conditions `a >= x` and `a <= y`. Both can then
+/// use one register for this expression. Returns `None` if it is in a register
+/// already.
+pub(crate) fn shared_operand<'e>(
+    condition: &'e ast::Expr,
+    next: &ast::Expr,
+    resolver: &Resolver,
+) -> Result<Option<&'e ast::Expr>> {
+    let (Some(operand), Some(next_operand)) = (compared_operand(condition), compared_operand(next))
+    else {
+        return Ok(None);
+    };
+    // A cache that is not enabled yet has expressions for registers that this
+    // condition does not write.
+    let cache_is_usable =
+        resolver.expr_to_reg_cache_enabled || resolver.expr_to_reg_cache.is_empty();
+    let can_share = cache_is_usable
+        && exprs_are_equivalent(operand, next_operand)
+        && expr_vector_size(operand)? == 1
+        && !operand.is_constant(resolver)
+        && resolver.resolve_cached_expr_reg(operand).is_none()
+        && !expr_is_volatile(operand, resolver)?;
+    Ok(can_share.then_some(operand))
+}
+
+/// The left operand of `condition` if it is a comparison.
+fn compared_operand(condition: &ast::Expr) -> Option<&ast::Expr> {
+    use ast::Operator::*;
+    match condition {
+        ast::Expr::Binary(
+            operand,
+            Less | LessEquals | Greater | GreaterEquals | Equals | NotEquals,
+            _,
+        ) => Some(operand),
+        _ => None,
+    }
+}
+
 /// `expr` without the operands of AND and OR that a known TRUE or FALSE
 /// operand makes useless, as SQLite's sqlite3ExprSimplifiedAndOr(). For
 /// example, `x OR 1` is `1`, and `x AND 1` is `x`.

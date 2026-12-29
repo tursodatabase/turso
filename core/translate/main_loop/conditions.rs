@@ -1,6 +1,8 @@
 use super::*;
 use crate::translate::{
-    plan::IndexMethodQuery, planner::determine_where_to_eval_term,
+    expr::{resolve_expr, shared_operand},
+    plan::IndexMethodQuery,
+    planner::determine_where_to_eval_term,
     subquery::emit_non_from_clause_subquery,
 };
 
@@ -386,7 +388,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
             self.subqueries,
             self.join_index,
         )?;
-        for cond in placements
+        let mut conditions = placements
             .predicates
             .iter()
             .zip(&placements.terms)
@@ -414,20 +416,43 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 }
             })
             .map(|(cond, _)| cond)
-        {
+            .peekable();
+        // The resolver that has the registers of the shared operands.
+        let mut resolver_with_operands: Option<Resolver> = None;
+        while let Some(cond) = conditions.next() {
             let any_index_method = *placements.any_index_method.get_or_init(|| {
                 crate::translate::optimizer::any_table_has_index_method(
                     placements.table_references,
                     resolver,
                 )
             });
+            let operand = match conditions.peek() {
+                Some(next) if !any_index_method => shared_operand(
+                    &cond.expr,
+                    &next.expr,
+                    resolver_with_operands.as_ref().unwrap_or(resolver),
+                )?,
+                _ => None,
+            };
+            if let Some(operand) = operand {
+                let resolver =
+                    resolver_with_operands.get_or_insert_with(|| resolver.fork_with_expr_cache());
+                let register = resolve_expr(
+                    self.program,
+                    Some(placements.table_references),
+                    operand,
+                    resolver,
+                )?;
+                resolver.enable_expr_to_reg_cache();
+                resolver.cache_expr_reg(Cow::Owned(operand.clone()), register);
+            }
             emit_where_term(
                 self.program,
                 placements.table_references,
                 cond,
                 self.condition_fail_target,
                 any_index_method,
-                resolver,
+                resolver_with_operands.as_ref().unwrap_or(resolver),
             )?;
         }
 
