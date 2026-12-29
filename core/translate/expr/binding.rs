@@ -856,6 +856,96 @@ pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> 
     expr
 }
 
+/// Turns a tree that a catalog saved into the expression that core runs.
+///
+/// `expr` is the saved tree of the expression `what`. The names and the types in it are
+/// already worked out, so this function does not work them out again. It does the two
+/// steps that are left:
+///
+/// 1. A call of an SQL function is saved as the call only, without the body of the
+///    function. This step puts the body back ([ast::Typed::InlinableCall]). It takes the
+///    body that the function has now.
+/// 2. It makes the expression simpler ([simplify]), as it does for a normal statement.
+///
+/// PostgreSQL does the same. It saves the tree of a CHECK in `pg_constraint.conbin`, and
+/// it finishes the tree when a statement uses the table.
+pub(crate) fn finish_stored_analysis(
+    expr: &mut Expr,
+    what: AnalyzedExpression<'_>,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let stored_scope = |kind: SelfReference| self_reference_scope(kind, finish_mode_of(kind), true);
+    let (table, scope) = match what {
+        AnalyzedExpression::Check(table) => (Some(table), stored_scope(SelfReference::Check)),
+        AnalyzedExpression::Generated(table, _) => {
+            (Some(table), stored_scope(SelfReference::GeneratedColumn))
+        }
+        AnalyzedExpression::Default(_) => (
+            None,
+            BindScope {
+                stored_schema: true,
+                completion: FinishMode::ByCaller,
+                ..BindScope::default()
+            },
+        ),
+        AnalyzedExpression::IndexKey(_)
+        | AnalyzedExpression::IndexPredicate(_)
+        | AnalyzedExpression::DomainCheck
+        | AnalyzedExpression::Policy(_)
+        | AnalyzedExpression::PolicySubqueryValue(_) => {
+            unreachable!("no catalog stores the typed tree of an expression of this kind")
+        }
+    };
+    let mut tables = match table {
+        Some(table) => {
+            self_table_references(table, TableInternalId::SELF_TABLE, namespace, resolver)
+        }
+        None => TableReferences::new(vec![], vec![]),
+    };
+    let mut binding = NameBinding {
+        tables: Some(&mut tables),
+        subquery_context: None,
+        error: None,
+        inlinable_calls: 0,
+        inlined_functions: Vec::new(),
+        inlined_arguments: Vec::new(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: false,
+    };
+    let typing = resolver.typing.typer();
+    wrap_calls_of_stored_analysis(&mut binding, expr, &scope, resolver, typing)?;
+    let analyzed = Analyzed {
+        inlinable_calls: binding.inlinable_calls,
+    };
+    if analyzed.inlinable_calls > 0 {
+        // The saved tree already has its collations. The function bodies from step 1 are
+        // new, so they have none. This call gives the bodies their collations.
+        let place = crate::dialect::ExprClauseKind::Stored;
+        typing.finish_expr(expr, place, binding.tables.as_deref())?;
+    }
+    simplify(expr, analyzed, resolver)
+}
+
+/// Puts the body back into each call of an SQL function in `expr`
+/// ([ast::Typed::InlinableCall]). It does the inner calls first and then the calls around
+/// them. A normal bind uses the same order ([bind_and_type]).
+fn wrap_calls_of_stored_analysis(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    for_each_child_mut(expr, &mut |child| {
+        wrap_calls_of_stored_analysis(binding, child, scope, resolver, typing)
+    })?;
+    // The saved tree says exactly which function each call means. So it does not matter
+    // in which schema the call was written.
+    wrap_as_inlinable_call(binding, expr, true, scope, resolver, typing)
+}
+
 /// Stage 1 of binding an expression of `table`'s schema. Returns the table it is bound to.
 fn analyze_self_reference(
     expr: &mut ast::Expr,
@@ -868,29 +958,7 @@ fn analyze_self_reference(
     let kind = scope
         .self_reference
         .expect("the scope of a schema expression has its kind");
-    let mut tables = TableReferences::new(
-        vec![crate::translate::plan::JoinedTable {
-            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
-                iter_dir: crate::translate::plan::IterationDirection::Forwards,
-                index: None,
-            }),
-            unmatched_right_rows_plan: None,
-            table: table.clone(),
-            identifier: resolver.schema().ident_rules().key(table.name()).into(),
-            has_alias: false,
-            internal_id,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-            permissions: None,
-        }],
-        vec![],
-    );
+    let mut tables = self_table_references(table, internal_id, namespace, resolver);
     // SQLite refuses "." in an index expression or generated column, but goes on, so that any
     // other error in the expression is the one reported.
     let place = match kind {
@@ -929,6 +997,39 @@ fn analyze_self_reference(
             })?;
     }
     Ok((tables, analyzed))
+}
+
+/// The tables that an expression of `table` can read. It is only `table` itself, with
+/// the id `internal_id`.
+fn self_table_references(
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> TableReferences {
+    TableReferences::new(
+        vec![crate::translate::plan::JoinedTable {
+            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
+                iter_dir: crate::translate::plan::IterationDirection::Forwards,
+                index: None,
+            }),
+            unmatched_right_rows_plan: None,
+            table: table.clone(),
+            identifier: resolver.schema().ident_rules().key(table.name()).into(),
+            has_alias: false,
+            internal_id,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+            permissions: None,
+        }],
+        vec![],
+    )
 }
 
 /// The scope of a schema expression of `kind`.

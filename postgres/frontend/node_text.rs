@@ -50,7 +50,6 @@ use turso_core::WalkControl;
 /// in one another. The typer can put a conversion around each of them. A
 /// chain of AND or of OR is a list in the text, so the number of its terms
 /// does not count.
-#[turso_macros::keep_visibility("the code that stores expressions in the catalog calls it")]
 pub(crate) const MAX_DEPTH: usize = 512;
 
 /// The most levels of a text that the writer and the reader handle on the
@@ -98,7 +97,6 @@ impl de::Error for Error {
 }
 
 /// The text of `value`.
-#[turso_macros::keep_visibility("the code that stores expressions in the catalog calls it")]
 pub(crate) fn to_text<T: Serialize + Sync>(value: &T) -> Result<String, Error> {
     match write(value, INLINE_DEPTH) {
         Err(Error::TooDeep) => on_deep_stack(|| write(value, MAX_DEPTH)),
@@ -107,7 +105,6 @@ pub(crate) fn to_text<T: Serialize + Sync>(value: &T) -> Result<String, Error> {
 }
 
 /// The value that `text`, a text of [`to_text`], holds.
-#[turso_macros::keep_visibility("the code that stores expressions in the catalog calls it")]
 pub(crate) fn from_text<T: DeserializeOwned + Send>(text: &str) -> Result<T, Error> {
     match read(text, INLINE_DEPTH) {
         Err(Error::TooDeep) => on_deep_stack(|| read(text, MAX_DEPTH)),
@@ -122,7 +119,6 @@ pub(crate) mod chains {
     use serde::{de, ser, Deserialize, Serialize};
 
     /// Writes `tree` with each chain of AND or of OR as one list.
-    #[turso_macros::keep_visibility("the code that stores expressions in the catalog calls it")]
     pub(crate) fn serialize<T: Borrow<Expr>, S: ser::Serializer>(
         tree: &T,
         serializer: S,
@@ -133,7 +129,6 @@ pub(crate) mod chains {
     }
 
     /// Reads a tree that [`serialize`] wrote, with its chains.
-    #[turso_macros::keep_visibility("the code that stores expressions in the catalog calls it")]
     pub(crate) fn deserialize<'de, D: de::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Expr, D::Error> {

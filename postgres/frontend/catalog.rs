@@ -1,7 +1,6 @@
 use crate::attributes::{index_column_type, index_expression_type, AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
-use crate::depends::ExpressionUses;
 use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
@@ -2845,17 +2844,10 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
 // pg_attrdef
 // ──────────────────────────────────────────────────────────────────────
 
-/// The stored form of `pg_attrdef.adbin` and a table CHECK's `pg_constraint.conbin`.
-/// It only names the expression (`{"adbin":<oid>}` or `{"conbin":<oid>}`), so only
-/// the printing functions print it, as for `indexprs` and `indpred`.
+/// What `pg_constraint.conbin` holds for the CHECK of a domain. It is not a
+/// tree yet: it is the SQL text of the condition and the oid of the row.
 #[derive(Deserialize)]
 enum StoredExpression {
-    /// A column's default or generation expression: its pg_attrdef oid.
-    #[serde(rename = "adbin")]
-    Default(i64),
-    /// A table CHECK's condition.
-    #[serde(rename = "conbin")]
-    Check(i64),
     /// A domain CHECK's condition text and its pg_constraint oid. The load of
     /// the catalog of types reads the text.
     #[serde(rename = "domaincheck")]
@@ -2864,27 +2856,23 @@ enum StoredExpression {
 
 /// The `adbin` or `conbin` expression as pg_get_expr prints it. None when `stored` is
 /// not that form. Fails with 0A000 when it cannot be printed or no longer exists.
+/// `adbin` and the `conbin` of a table CHECK hold the whole tree of the
+/// expression. So a copy of such a value still prints after the default or
+/// the constraint is dropped.
 pub(crate) fn stored_expression_text(
     conn: &Connection,
     stored: &str,
     mode: PrintMode,
 ) -> Option<Result<String>> {
+    if let Some(tree) = NodeTree::decode(stored) {
+        return Some(crate::ruleutils::print_node_tree(conn, &tree, None, mode));
+    }
     let stored: StoredExpression = serde_json::from_str(stored).ok()?;
     // FIXME(pg-ruleutils): PostgreSQL prints the node tree, which outlives the
     // expression. The stored form only names it, so a dropped one is refused.
     let gone =
         || crate::environment::unsupported("pg_get_expr of a dropped expression is not supported");
     Some(match stored {
-        StoredExpression::Default(oid) => {
-            let schema = conn.current_schema();
-            crate::attrdefs::column_defaults(&schema)
-                .and_then(|defaults| defaults.get(oid))
-                .and_then(|default| attrdef_entry(&schema, default))
-                .ok_or_else(gone)
-                .and_then(|entry| entry.text(conn, mode))
-        }
-        StoredExpression::Check(oid) => crate::constraints::check_expression_text(conn, oid, mode)
-            .unwrap_or_else(|| Err(gone())),
         StoredExpression::DomainCheck { oid, .. } => domain_check_text(conn, oid, mode)
             .and_then(Result::transpose)
             .unwrap_or_else(|| Err(gone())),
@@ -2904,10 +2892,8 @@ pub(crate) fn stored_domain_check_around_oid(text: &str) -> (String, &'static st
 /// The condition text of a domain CHECK's stored `conbin`. None when `stored`
 /// is not that form.
 pub(crate) fn domain_check_of_stored(stored: &str) -> Option<String> {
-    match serde_json::from_str(stored).ok()? {
-        StoredExpression::DomainCheck { text, .. } => Some(text),
-        _ => None,
-    }
+    let StoredExpression::DomainCheck { text, .. } = serde_json::from_str(stored).ok()?;
+    Some(text)
 }
 
 /// A domain constraint: Some(None) for NOT NULL, the CHECK condition text for a
@@ -2949,47 +2935,40 @@ pub(crate) fn domain_check_text(
 struct AttrdefEntry {
     table_oid: i64,
     column_number: AttrNumber,
-    default: ast::Expr,
+    /// The tree of the expression. It comes from `adbin`.
+    tree: Arc<NodeTree>,
     table: Arc<Table>,
-    /// The position of the column in `table`.
-    position: usize,
-    namespace: NamespaceId,
-    /// True for a generation expression.
-    generated: bool,
+    /// The number of each column of `table`.
+    columns: ColumnNumbers,
 }
 
 impl AttrdefEntry {
     /// The expression as pg_get_expr prints it.
     fn text(&self, conn: &Connection, mode: PrintMode) -> Result<String> {
-        print_stored_expression(conn, self.namespace, self.what(), &self.default, mode)
-    }
-
-    fn what(&self) -> AnalyzedExpression<'_> {
-        if self.generated {
-            AnalyzedExpression::Generated(&self.table, self.position)
-        } else {
-            AnalyzedExpression::Default(&self.table.columns()[self.position])
-        }
+        let own = Some((&*self.table, &self.columns));
+        crate::ruleutils::print_node_tree(conn, &self.tree, own, mode)
     }
 }
 
-/// What the default or generated expression of column `column_number` of
-/// `table` uses. pg_depend records it. `table` is the new form, which the
-/// schema does not have yet, and `columns` has the numbers of its columns.
-pub(crate) fn default_uses(
+/// Makes the tree that `adbin` holds for the column `column_number` of
+/// `table`. The column must have a default, or be a generated column.
+/// pg_depend also reads the tree, to record what the expression uses.
+///
+/// `table` is the table as the statement makes it. The schema does not have
+/// this form yet. `columns` has the number of each column of `table`.
+pub(crate) fn default_tree(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
     column_number: AttrNumber,
-) -> Result<ExpressionUses> {
+) -> Result<NodeTree> {
     let position = columns
         .position(column_number)
         .expect("a column with a default exists");
     let column = &table.columns()[position];
-    let Some(expr) = crate::attrdefs::default_expression(table, columns, column_number) else {
-        return Ok(ExpressionUses::default());
-    };
+    let expr = crate::attrdefs::default_expression(table, columns, column_number)
+        .expect("the column has a default");
     let table_of_column;
     let what = if column.default.is_none() {
         table_of_column = named_as_in_schema(table);
@@ -2998,25 +2977,26 @@ pub(crate) fn default_uses(
         AnalyzedExpression::Default(column)
     };
     let analyzed = ctx.analyze_new_expression(namespace, what, expr)?;
-    let stored = NodeTree::of_analyzed(analyzed, table.columns(), columns)?;
-    Ok(ExpressionUses::of(&stored))
+    NodeTree::of_analyzed(analyzed, table.columns(), columns)
 }
 
-/// What the CHECK expression `expr` of `table` uses. `table` can be the
-/// new form, which the schema does not have yet. `columns` has the numbers
-/// of its columns.
-pub(crate) fn check_uses(
+/// Makes the tree that `conbin` holds for the CHECK condition `expr` of
+/// `table`. pg_depend also reads the tree, to record what the condition
+/// uses.
+///
+/// `table` can be the table as the statement makes it, which the schema does
+/// not have yet. `columns` has the number of each column of `table`.
+pub(crate) fn check_tree(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
     expr: &ast::Expr,
-) -> Result<ExpressionUses> {
+) -> Result<NodeTree> {
     let table = named_as_in_schema(table);
     let analyzed =
         ctx.analyze_new_expression(namespace, AnalyzedExpression::Check(&table), expr)?;
-    let stored = NodeTree::of_analyzed(analyzed, table.columns(), columns)?;
-    Ok(ExpressionUses::of(&stored))
+    NodeTree::of_analyzed(analyzed, table.columns(), columns)
 }
 
 /// `table` with the name that the schema has for it. A table being created
@@ -3047,20 +3027,14 @@ fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
 fn attrdef_entry(schema: &Schema, default: crate::attrdefs::ColumnDefault) -> Option<AttrdefEntry> {
     let classes = crate::classes::class_catalog(schema)?;
     let class = classes.get_by_oid(default.table_oid)?;
-    let namespace = class.relnamespace;
     let table = crate::attrdefs::default_table(schema, classes, default.table_oid)?;
-    let expr =
-        crate::attrdefs::default_expression(&table, &class.columns, default.column_number)?.clone();
-    let position = class.columns.position(default.column_number)?;
-    let generated = table.columns()[position].default.is_none();
+    class.columns.position(default.column_number)?;
     Some(AttrdefEntry {
         table_oid: default.table_oid,
         column_number: default.column_number,
-        default: expr,
+        tree: crate::attrdefs::column_defaults(schema)?.tree(default.oid)?,
         table: Arc::new(Table::BTree(table)),
-        position,
-        namespace,
-        generated,
+        columns: class.columns.clone(),
     })
 }
 

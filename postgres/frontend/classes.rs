@@ -52,7 +52,8 @@ use turso_core::security::roles::RoleId;
 use turso_core::{
     AccessStatement, AnalyzedExpression, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin,
     Connection, CreateIndex, CreateTable, DropColumn, GrantedPrivilege, Insn, LimboError, LoadStep,
-    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
+    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SchemaExpression, SqliteCatalog,
+    Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -1060,13 +1061,55 @@ pub(crate) fn row_security_policies<'a>(
 #[derive(Debug)]
 pub(crate) struct PostgresCatalog;
 
-// FIXME(pg-stored-text): `build_schema` goes to the catalog of SQLite, because tursopg
-// stores the text of each table and of each index in `sqlite_schema`, and the catalog of
-// SQLite builds them from that text. When the rows of `pg_class`, `pg_attribute` and
-// `pg_index` hold the whole definition, write `build_schema` here and build the tables
-// and the indexes from those rows.
+// FIXME(pg-stored-text): tursopg still saves the SQL text of each table and of each
+// index in `sqlite_schema`. The catalog of SQLite knows how to build a table or an index
+// from that text. So `build_schema`, `add_stored_row` and `build_views_and_indexes` are
+// not written here: they go to the catalog of SQLite. When the rows of `pg_class`,
+// `pg_attribute` and `pg_index` hold all that a table and an index need, write the three
+// methods here and build the tables and the indexes from those rows.
+// One part is done: the expressions of a table already come from the catalog rows
+// ([`Catalog::stored_analysis`]).
 #[turso_macros::delegate(to = SqliteCatalog)]
 impl Catalog for PostgresCatalog {
+    /// Gives the saved tree of an expression of `table`. For a default and for a
+    /// generated column, the tree is in `adbin`. For a CHECK, it is in `conbin`.
+    fn stored_analysis(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        expression: SchemaExpression<'_>,
+    ) -> Option<ast::Expr> {
+        let state = schema_state(schema)?;
+        let class = state.classes.get_by_name(namespace, table.name.as_str())?;
+        // While a statement adds or drops a column, there are two forms of the table: the
+        // old one and the new one. The column numbers here can be for the other form, and
+        // then they do not fit `table`. So give no tree. The engine then reads the SQL
+        // text of the expression.
+        if class.columns.numbers().count() != table.columns().len() {
+            return None;
+        }
+        // FIXME(pg-stored-text): from here on, the column numbers fit `table`. So the
+        // catalog rows are damaged in two cases. First, the catalog has no tree for a
+        // CHECK, for a generated column, or for a default that has a row in `pg_attrdef`.
+        // Second, a tree reads a column number that the table does not have. This code
+        // does not say so. It gives no tree, the engine reads the SQL text of the
+        // expression, and nobody sees the damage. Example: the `adbin` of a generated
+        // column names column 99 of a table with 3 columns.
+        // An identity column is not such a case. Its sequence is not a default in
+        // PostgreSQL, so it has no row in `pg_attrdef` and never has a tree.
+        // When the SQL text of the table no longer has the expressions, report the two
+        // cases as corruption, as the load of `pg_attrdef` does for a row that it
+        // cannot read.
+        let tree = match expression {
+            SchemaExpression::Default(position) | SchemaExpression::Generated(position) => state
+                .defaults
+                .tree_of_column(class.oid, class.columns.number(position))?,
+            SchemaExpression::Check(name) => state.constraints.check_condition(class.oid, name)?,
+        };
+        tree.analyzed(&class.columns)
+    }
+
     fn emit(
         &self,
         program: &mut ProgramBuilder,

@@ -3150,6 +3150,39 @@ impl Schema {
                 .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
+            // First ask the catalog of the dialect if it saved a tree for `expression`.
+            // If it did, make the expression that core runs from that tree. If it did
+            // not, the answer is None, and the caller reads the SQL text instead.
+            let catalog = dialect.catalog();
+            let from_stored_analysis = |table: &Table,
+                                        btree: &BTreeTable,
+                                        id: NamespaceId,
+                                        expression: crate::dialect::SchemaExpression<'_>,
+                                        name: &str|
+             -> Result<Option<Expr>> {
+                use crate::dialect::SchemaExpression;
+                let Some(mut expr) = catalog.stored_analysis(self, id, btree, expression) else {
+                    return Ok(None);
+                };
+                let what = match expression {
+                    SchemaExpression::Check(_) => crate::AnalyzedExpression::Check(table),
+                    SchemaExpression::Default(column) => {
+                        crate::AnalyzedExpression::Default(&btree.columns()[column])
+                    }
+                    SchemaExpression::Generated(column) => {
+                        crate::AnalyzedExpression::Generated(table, column)
+                    }
+                };
+                let namespace = crate::namespace::NamespaceRef {
+                    database_id: crate::MAIN_DB_ID,
+                    id,
+                };
+                crate::translate::expr::finish_stored_analysis(
+                    &mut expr, what, namespace, &resolver,
+                )
+                .map_err(|err| malformed(name, err))?;
+                Ok(Some(expr))
+            };
             let binds_defaults = resolver.facts().schema.binds_names_at_create;
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
@@ -3169,8 +3202,24 @@ impl Schema {
                             .map(|c| match c.bound {
                                 Some(_) => Ok(None),
                                 None => {
-                                    let kind = SelfReference::Check;
-                                    bind(&c.expr, table, id, kind, btree.name.as_str()).map(Some)
+                                    let name = btree.name.as_str();
+                                    let stored = match c.name.as_deref() {
+                                        Some(check) => from_stored_analysis(
+                                            table,
+                                            &btree,
+                                            id,
+                                            crate::dialect::SchemaExpression::Check(check),
+                                            name,
+                                        )?,
+                                        None => None,
+                                    };
+                                    match stored {
+                                        Some(expr) => Ok(Some(expr)),
+                                        None => {
+                                            let kind = SelfReference::Check;
+                                            bind(&c.expr, table, id, kind, name).map(Some)
+                                        }
+                                    }
                                 }
                             })
                             .try_collect::<Result<_>>()??;
@@ -3186,7 +3235,12 @@ impl Schema {
                                 Some((pos, column, column.default.as_deref()?))
                             })
                             .map(|(pos, column, expr)| {
-                                bind_default(expr, column, btree.name.as_str()).map(|e| (pos, e))
+                                let name = btree.name.as_str();
+                                let default = crate::dialect::SchemaExpression::Default(pos);
+                                match from_stored_analysis(table, &btree, id, default, name)? {
+                                    Some(stored) => Ok((pos, stored)),
+                                    None => bind_default(expr, column, name).map(|e| (pos, e)),
+                                }
                             })
                             .try_collect::<Result<Vec<_>>>()??;
                         if !defaults.is_empty() {
@@ -3209,8 +3263,14 @@ impl Schema {
                             _ => None,
                         })
                         .map(|(pos, expr)| {
-                            bind_generated(expr, table, pos, id, btree.name.as_str())
-                                .map(|e| (pos, e))
+                            let name = btree.name.as_str();
+                            let generated = crate::dialect::SchemaExpression::Generated(pos);
+                            match from_stored_analysis(table, &btree, id, generated, name)? {
+                                Some(stored) => Ok((pos, stored)),
+                                None => {
+                                    bind_generated(expr, table, pos, id, name).map(|e| (pos, e))
+                                }
+                            }
                         })
                         .try_collect::<Result<Vec<_>>>()??;
                     if !generated.is_empty() {

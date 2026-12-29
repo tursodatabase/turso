@@ -182,9 +182,11 @@ them.
 `pg_attrdef` is a stored table with one row for each column default and for
 each stored generated column. An identity column has no row, as in PostgreSQL.
 A default gets its oid when its column gets the default, and keeps it until
-the column or its table is dropped. `adbin` holds the default in a form that
-only tursopg reads, and `pg_get_expr(adbin, adrelid)` prints the default that
-the column has now.
+the column or its table is dropped. `adbin` holds the typed tree of the
+default in a form that only tursopg reads, as a `pg_node_tree` is a form that
+only PostgreSQL reads. `pg_get_expr(adbin, adrelid)` prints that tree. A copy
+of an `adbin` value still prints after the default or its table is dropped,
+as in PostgreSQL.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
@@ -197,7 +199,9 @@ is made and keeps it. It also shows the rows of the constraints of
 PostgreSQL's system catalogs, which come from the running binary. `conkey` and
 `confkey` are arrays of column numbers, and `conindid` is the index that
 PostgreSQL chooses when it makes the constraint. `conbin` holds the
-expression of a CHECK in a form that only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
+typed tree of the condition of a CHECK in a form that only tursopg reads, and
+`pg_get_expr(conbin, conrelid)` prints that tree. A copy of a `conbin` value
+still prints after the constraint or its table is dropped, as in PostgreSQL.
 `conpfeqop`, `conppeqop` and `conffeqop` of a foreign key are NULL. The oids
 are in the order in which PostgreSQL makes the constraints of a table, but
 the CHECK constraints of a table come before those of its columns. Two

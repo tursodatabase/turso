@@ -40,8 +40,8 @@ pub use catalog::{
     CreateView, CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn,
     DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
     GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, StateRows, StoredSchema, StoredSchemaRow, TableText,
-    TempTriggerOfRenamedTable,
+    RewrittenTrigger, RewrittenView, SchemaExpression, StateRows, StoredSchema, StoredSchemaRow,
+    TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use expression::PreparedExpression;

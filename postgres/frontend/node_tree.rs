@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::attributes::{AttrNumber, ColumnNumbers};
+use crate::node_text;
 use turso_core::ast::{Expr, TableInternalId, Typed, ValueType};
 use turso_core::schema::Column;
 use turso_core::{turso_assert, Result, WalkControl};
@@ -25,6 +26,33 @@ pub(crate) enum Node<'a> {
     /// A column of the table of the expression, as its number.
     Column(AttrNumber),
     Typed(&'a Typed),
+}
+
+/// The version of the text that [NodeTree::encode] writes.
+///
+/// The text has the fields of each node of the tree, in their order. So if
+/// someone changes a node that an expression can have, an old text no longer
+/// means the same. Raise this number then. A text with another number is
+/// refused and never read wrongly. PostgreSQL has the same rule: a major
+/// version reads only the `pg_node_tree` that it wrote itself.
+const VERSION: u32 = 1;
+
+/// The three parts of the text of a [NodeTree], as the writer needs them.
+#[derive(serde::Serialize)]
+struct Written<'a> {
+    version: u32,
+    column_types: &'a BTreeMap<i64, ValueType>,
+    #[serde(with = "node_text::chains")]
+    tree: &'a Expr,
+}
+
+/// The same three parts, as the reader gives them back.
+#[derive(serde::Deserialize)]
+struct Read {
+    version: u32,
+    column_types: BTreeMap<i64, ValueType>,
+    #[serde(with = "node_text::chains")]
+    tree: Expr,
 }
 
 /// An expression in the form that a catalog stores.
@@ -81,6 +109,96 @@ impl NodeTree {
             tree: analyzed,
             column_types,
         })
+    }
+
+    /// Writes the expression as the text that goes into a catalog column of
+    /// the type `pg_node_tree`. [node_text] says how the text looks.
+    ///
+    /// It fails with 0A000 when the expression has too many levels in one
+    /// another, because the reader could not read that text back. A very deep
+    /// text is written on its own thread. If that thread cannot start, the
+    /// error is the same.
+    pub(crate) fn encode(&self) -> Result<String> {
+        let column_types = self
+            .column_types
+            .iter()
+            .map(|(number, ty)| (number.stored(), *ty))
+            .collect();
+        let written = Written {
+            version: VERSION,
+            column_types: &column_types,
+            tree: &self.tree,
+        };
+        match node_text::to_text(&written) {
+            Ok(text) => Ok(text),
+            Err(node_text::Error::TooDeep) => Err(crate::environment::unsupported(format!(
+                "an expression that the catalog stores with more than {} levels is not supported",
+                node_text::MAX_DEPTH
+            ))),
+            Err(node_text::Error::Invalid(reason)) => {
+                unreachable!("a typed tree has a text: {reason}")
+            }
+        }
+    }
+
+    /// Reads back a text that [NodeTree::encode] wrote. The answer is None
+    /// when `stored` is not such a text, or when it has another version
+    /// number.
+    pub(crate) fn decode(stored: &str) -> Option<Self> {
+        let read: Read = node_text::from_text(stored).ok()?;
+        if read.version != VERSION {
+            return None;
+        }
+        let column_types = read
+            .column_types
+            .into_iter()
+            .map(|(number, ty)| Some((AttrNumber::from_stored(number)?, ty)))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        // Check each column that the tree reads: its number must be a column
+        // number, and the text must have its type.
+        let mut has_each_type = true;
+        turso_core::walk_expr(&read.tree, &mut |node: &Expr| {
+            if let Expr::Column { column, .. } = node {
+                has_each_type &= i64::try_from(*column)
+                    .ok()
+                    .and_then(AttrNumber::from_stored)
+                    .is_some_and(|number| column_types.contains_key(&number));
+            }
+            Ok(WalkControl::Continue)
+        })
+        .expect("the walk does not fail");
+        has_each_type.then_some(Self {
+            tree: read.tree,
+            column_types,
+        })
+    }
+
+    /// Gives the tree in the form that the engine uses. In this form a
+    /// column is not its number. It is its position in the table. `columns`
+    /// says which position each column number has in that table.
+    ///
+    /// The answer is None when the tree reads a column number that the table
+    /// does not have.
+    pub(crate) fn analyzed(&self, columns: &ColumnNumbers) -> Option<Expr> {
+        let mut analyzed = self.tree.clone();
+        let mut has_each_column = true;
+        turso_core::walk_expr_mut(&mut analyzed, &mut |node: &mut Expr| {
+            if let Expr::Column { column, .. } = node {
+                match columns.position(Self::column_number(*column)) {
+                    Some(position) => *column = position,
+                    None => has_each_column = false,
+                }
+            }
+            Ok(WalkControl::Continue)
+        })
+        .expect("the walk does not fail");
+        has_each_column.then_some(analyzed)
+    }
+
+    /// The type of each column that the expression reads. The key is the
+    /// number of the column.
+    pub(crate) fn column_types(&self) -> &BTreeMap<AttrNumber, ValueType> {
+        &self.column_types
     }
 
     /// Gives each column and each typed node of the expression to `visit`.
@@ -159,5 +277,72 @@ mod tests {
             .map(|(number, ty)| (number.stored(), ty.ty.id.0))
             .collect();
         assert_eq!(types, [(2, 100), (3, 101)]);
+        assert_eq!(
+            stored.analyzed(&columns),
+            Some(Expr::Parenthesized(vec![
+                Box::new(column(0)),
+                Box::new(column(1))
+            ]))
+        );
+        // The table lost the column 2.
+        let fewer = columns.without(AttrNumber::from_stored(2).unwrap());
+        assert_eq!(stored.analyzed(&fewer), None);
+    }
+
+    #[test]
+    fn the_text_gives_the_same_expression() {
+        let columns = ColumnNumbers::of_new_relation(2);
+        let analyzed = Expr::Parenthesized(vec![Box::new(column(0)), Box::new(column(1))]);
+        let stored = stored(analyzed, &columns);
+
+        let text = stored.encode().unwrap();
+        assert_eq!(
+            text,
+            "(1 [2 1 ((100 -1) 0) 2 ((101 -1) 0)] \
+             <Parenthesized [2 <Column ~ 0 1 f> <Column ~ 0 2 f>]>)"
+        );
+        assert_eq!(NodeTree::decode(&text), Some(stored));
+    }
+
+    #[test]
+    fn a_text_of_another_form_is_not_an_expression() {
+        for other in [
+            "",
+            r#"{"adbin":16390}"#,
+            // Another version.
+            "(0 [0] <Parenthesized [0]>)",
+            // The column 2 has no type.
+            "(1 [1 1 ((100 -1) 0)] <Column ~ 0 2 f>)",
+            // 0 is not the number of a column.
+            "(1 [1 0 ((100 -1) 0)] <Column ~ 0 0 f>)",
+        ] {
+            assert_eq!(NodeTree::decode(other), None, "{other}");
+        }
+    }
+
+    /// An expression that is too deep has no text. So the statement that
+    /// wants to write it into the catalog gets an error, and the catalog
+    /// never holds a text that the reader cannot read.
+    #[test]
+    fn an_expression_that_is_too_deep_is_not_stored() {
+        let nested = |levels: usize| {
+            (0..levels).fold(column(0), |inner, _| {
+                Expr::Parenthesized(vec![Box::new(inner)])
+            })
+        };
+        let columns = ColumnNumbers::of_new_relation(1);
+        // Count the levels. Each pair of parentheses is two levels. The text
+        // has one level around the whole tree. The column is one more.
+        let deepest = (node_text::MAX_DEPTH - 2) / 2;
+        let with = |levels| NodeTree::with_column_types(nested(levels), &columns, &type_of);
+        let stored = with(deepest).unwrap();
+        assert_eq!(NodeTree::decode(&stored.encode().unwrap()), Some(stored));
+        let Err(error) = with(deepest + 1).unwrap().encode() else {
+            panic!("an expression with one more level has a text");
+        };
+        assert!(
+            error.to_string().contains("more than 512 levels"),
+            "{error}"
+        );
     }
 }
