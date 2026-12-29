@@ -1315,9 +1315,10 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
 #[derive(Debug)]
 pub(crate) struct TxSharedState {
     /// Incremented after each write of this transaction to a version chain, and after
-    /// each undo of such writes at `ROLLBACK TO`. Cursors compare it to find out whether
-    /// their MvStore head can be stale. Writes of other transactions do not change it,
-    /// because this transaction does not see them.
+    /// each undo of such writes at `ROLLBACK TO` and `ROLLBACK`. Cursors compare it to
+    /// find out whether their MvStore head or their copy of the current row can be stale.
+    /// Writes of other transactions do not change it, because this transaction does not
+    /// see them.
     pub(super) writes: AtomicU64,
     /// Flag: a depended-on transaction aborted; this transaction must abort too.
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
@@ -7425,6 +7426,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
         }
         self.dec_live_version_count_approx(removed_versions);
+        // A statement can stay open after the rollback, and read its row again.
+        tx.note_write();
 
         // The loop above emptied the chains but left their slots. A table or index this
         // transaction created never existed for anyone else, and its id is never reused,

@@ -798,7 +798,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 versions,
             } => {
                 // Each move of the cursor invalidates the record. While the cursor stays on
-                // the row, only a write of the own transaction can change what it sees.
+                // the row, only a write of the own transaction or a rollback of it can change
+                // what the cursor sees.
                 let has_current_record = self
                     .reusable_immutable_record
                     .as_ref()
