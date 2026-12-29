@@ -27,7 +27,7 @@ impl IOContext {
         }
     }
 
-    pub(crate) fn get_reserved_space_bytes(&self) -> u8 {
+    pub fn get_reserved_space_bytes(&self) -> u8 {
         match &self.page_transform {
             PageTransform::Checksum(ctx) => ctx.required_reserved_bytes(),
             PageTransform::Codec(ctx) => ctx.required_reserved_bytes(),
