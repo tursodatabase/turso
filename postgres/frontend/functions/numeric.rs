@@ -2,8 +2,17 @@
 //!
 //! # The stored form of `numeric`
 //!
-//! A `numeric` is a blob. Its bytes are PostgreSQL's `NumericLong` layout
-//! without the varlena header, in little-endian byte order:
+//! A `numeric` is a blob with the bytes that PostgreSQL has after the varlena
+//! header, in little-endian byte order. Most values have the short form
+//! (`NumericShort`):
+//!
+//! | Bytes | Content |
+//! |-------|---------|
+//! | 0..2 | `0x8000`, the sign (`0x2000` for negative), the display scale (6 bits from bit 7) and the weight (7 low bits, two's complement) |
+//! | 2.. | the digits, as below |
+//!
+//! A value whose display scale is more than 63 or whose weight is not in
+//! -64 to 63 has the long form (`NumericLong`):
 //!
 //! | Bytes | Content |
 //! |-------|---------|
@@ -201,12 +210,24 @@ const NUMERIC_MAX_SCALE: i32 = 1000;
 const NUMERIC_SIGN_MASK: u16 = 0xC000;
 const NUMERIC_POS: u16 = 0x0000;
 const NUMERIC_NEG: u16 = 0x4000;
+const NUMERIC_SHORT: u16 = 0x8000;
 const NUMERIC_SPECIAL: u16 = 0xC000;
 const NUMERIC_NAN: u16 = 0xC000;
 const NUMERIC_PINF: u16 = 0xD000;
 const NUMERIC_NINF: u16 = 0xF000;
 const NUMERIC_INF_SIGN_MASK: u16 = 0x2000;
 const NUMERIC_DSCALE_MASK: u16 = 0x3FFF;
+
+/// The fields in the header of the short form.
+const NUMERIC_SHORT_SIGN_MASK: u16 = 0x2000;
+const NUMERIC_SHORT_DSCALE_MASK: u16 = 0x1F80;
+const NUMERIC_SHORT_DSCALE_SHIFT: u16 = 7;
+const NUMERIC_SHORT_DSCALE_MAX: i32 =
+    (NUMERIC_SHORT_DSCALE_MASK >> NUMERIC_SHORT_DSCALE_SHIFT) as i32;
+const NUMERIC_SHORT_WEIGHT_SIGN_MASK: u16 = 0x0040;
+const NUMERIC_SHORT_WEIGHT_MASK: u16 = 0x003F;
+const NUMERIC_SHORT_WEIGHT_MAX: i32 = NUMERIC_SHORT_WEIGHT_MASK as i32;
+const NUMERIC_SHORT_WEIGHT_MIN: i32 = -(NUMERIC_SHORT_WEIGHT_MAX + 1);
 /// The largest display scale of a stored value.
 const NUMERIC_DSCALE_MAX: i32 = NUMERIC_DSCALE_MASK as i32;
 /// The bytes of the stored form before the digits.
@@ -248,6 +269,11 @@ impl<'a> Numeric<'a> {
         self.header() & NUMERIC_SIGN_MASK == NUMERIC_SPECIAL
     }
 
+    /// `NUMERIC_IS_SHORT`: a finite value in the short form.
+    fn is_short(self) -> bool {
+        self.header() & NUMERIC_SIGN_MASK == NUMERIC_SHORT
+    }
+
     /// `NUMERIC_IS_NAN` (`numeric_is_nan`).
     fn is_nan(self) -> bool {
         self.header() == NUMERIC_NAN
@@ -268,12 +294,22 @@ impl<'a> Numeric<'a> {
         self.header() & !NUMERIC_INF_SIGN_MASK == NUMERIC_PINF
     }
 
+    /// `NUMERIC_HEADER_SIZE`, without the varlena header.
+    fn header_size(self) -> usize {
+        if self.header() & NUMERIC_SHORT != 0 {
+            NUMERIC_HDRSZ_SHORT
+        } else {
+            NUMERIC_HDRSZ
+        }
+    }
+
     /// `NUMERIC_SIGN`.
     fn sign(self) -> Sign {
         match self.header() {
             NUMERIC_NAN => Sign::NaN,
             NUMERIC_PINF => Sign::PInf,
             NUMERIC_NINF => Sign::NInf,
+            header if self.is_short() && header & NUMERIC_SHORT_SIGN_MASK != 0 => Sign::Neg,
             header if header & NUMERIC_SIGN_MASK == NUMERIC_NEG => Sign::Neg,
             _ => Sign::Pos,
         }
@@ -282,19 +318,34 @@ impl<'a> Numeric<'a> {
     /// `NUMERIC_DSCALE` of a finite value.
     fn dscale(self) -> i32 {
         assert!(!self.is_special());
-        i32::from(self.header() & NUMERIC_DSCALE_MASK)
+        let header = self.header();
+        i32::from(if self.is_short() {
+            (header & NUMERIC_SHORT_DSCALE_MASK) >> NUMERIC_SHORT_DSCALE_SHIFT
+        } else {
+            header & NUMERIC_DSCALE_MASK
+        })
     }
 
     /// `NUMERIC_WEIGHT` of a finite value.
     fn weight(self) -> i32 {
         assert!(!self.is_special());
-        i32::from(i16::from_le_bytes([self.bytes[2], self.bytes[3]]))
+        if self.is_short() {
+            let header = self.header();
+            let weight = i32::from(header & NUMERIC_SHORT_WEIGHT_MASK);
+            if header & NUMERIC_SHORT_WEIGHT_SIGN_MASK != 0 {
+                weight + NUMERIC_SHORT_WEIGHT_MIN
+            } else {
+                weight
+            }
+        } else {
+            i32::from(i16::from_le_bytes([self.bytes[2], self.bytes[3]]))
+        }
     }
 
     /// `NUMERIC_DIGITS` of a finite value.
     fn digits(self) -> StoredDigits<'a> {
         assert!(!self.is_special());
-        StoredDigits(&self.bytes[NUMERIC_HDRSZ..])
+        StoredDigits(&self.bytes[self.header_size()..])
     }
 
     /// `NUMERIC_NDIGITS` of a finite value.
@@ -524,8 +575,6 @@ fn numeric_send(call: &Call<'_>) -> Result<Value> {
         // value from the bits of its header where its short form has
         // them. That gives the weight 0 and, for an infinity, the display
         // scale 32.
-        const NUMERIC_SHORT_DSCALE_MASK: u16 = 0x1F80;
-        const NUMERIC_SHORT_DSCALE_SHIFT: u16 = 7;
         let header = num.header();
         sendint16(0);
         sendint16(0);
@@ -535,7 +584,7 @@ fn numeric_send(call: &Call<'_>) -> Result<Value> {
         let digits = num.digits();
         sendint16(digits.ndigits() as u16);
         sendint16(num.weight() as u16);
-        sendint16(num.header() & NUMERIC_SIGN_MASK);
+        sendint16(finite_sign(num));
         sendint16(num.dscale() as u16);
         for i in 0..digits.ndigits() {
             sendint16(digits.digit(i) as u16);
@@ -567,8 +616,16 @@ fn numeric(call: &Call<'_>) -> Result<Value> {
     // When the value is in range for sure and the scale needs no rounding,
     // only the display scale changes.
     let ddigits = (num.weight() + 1) * DEC_DIGITS;
-    if ddigits <= maxdigits && scale >= num.dscale() {
-        let header = (num.header() & NUMERIC_SIGN_MASK) | dscale as u16;
+    if ddigits <= maxdigits
+        && scale >= num.dscale()
+        && (can_be_short(dscale, num.weight()) || !num.is_short())
+    {
+        let header = if num.is_short() {
+            (num.header() & !NUMERIC_SHORT_DSCALE_MASK)
+                | (dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT
+        } else {
+            finite_sign(num) | dscale as u16
+        };
         return Ok(num.with_header(header));
     }
 
@@ -642,7 +699,9 @@ fn numeric_abs(call: &Call<'_>) -> Result<Value> {
 /// with `DirectFunctionCall`.
 pub(super) fn numeric_abs_internal(num: Numeric<'_>) -> Value {
     let header = num.header();
-    let header = if num.is_special() {
+    let header = if num.is_short() {
+        header & !NUMERIC_SHORT_SIGN_MASK
+    } else if num.is_special() {
         // -Infinity becomes Infinity. NaN does not change.
         header & !NUMERIC_INF_SIGN_MASK
     } else {
@@ -663,7 +722,11 @@ fn numeric_uminus(call: &Call<'_>) -> Result<Value> {
     } else if num.ndigits() != 0 {
         // The stored form has no zero digits around its digits, so only
         // zero has no digits. Zero does not change.
-        header ^ NUMERIC_NEG
+        if num.is_short() {
+            header ^ NUMERIC_SHORT_SIGN_MASK
+        } else {
+            header ^ NUMERIC_NEG
+        }
     } else {
         header
     };
@@ -1615,12 +1678,11 @@ pub(super) fn get_numeric(value: &Value) -> Numeric<'_> {
         "{value:?} is not a numeric datum"
     );
     let numeric = Numeric { bytes };
-    // A special value has only its header, and a finite value has its
-    // weight too.
+    // A special value has only its header.
     let valid = if numeric.is_special() {
         bytes.len() == NUMERIC_HDRSZ_SHORT
     } else {
-        bytes.len() >= NUMERIC_HDRSZ
+        bytes.len() >= numeric.header_size()
     };
     assert!(valid, "{value:?} is not a numeric datum");
     numeric
@@ -1973,12 +2035,40 @@ fn make_result(var: &NumericVar) -> Result<Value> {
     };
 
     let mut bytes = Vec::with_capacity(NUMERIC_HDRSZ + 2 * digits.len());
-    bytes.extend_from_slice(&(header | var.dscale as u16).to_le_bytes());
-    bytes.extend_from_slice(&weight.to_le_bytes());
+    if can_be_short(var.dscale, i32::from(weight)) {
+        let sign = match header {
+            NUMERIC_NEG => NUMERIC_SHORT_SIGN_MASK,
+            _ => 0,
+        };
+        // The 7 low bits of a weight in this range are its sign and value.
+        let weight_bits =
+            weight as u16 & (NUMERIC_SHORT_WEIGHT_SIGN_MASK | NUMERIC_SHORT_WEIGHT_MASK);
+        let dscale = (var.dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT;
+        bytes.extend_from_slice(&(NUMERIC_SHORT | sign | dscale | weight_bits).to_le_bytes());
+    } else {
+        bytes.extend_from_slice(&(header | var.dscale as u16).to_le_bytes());
+        bytes.extend_from_slice(&weight.to_le_bytes());
+    }
     for digit in digits {
         bytes.extend_from_slice(&digit.to_le_bytes());
     }
     Ok(datum::blob(bytes))
+}
+
+/// `NUMERIC_CAN_BE_SHORT`: whether the short form has room for a display
+/// scale and a weight.
+fn can_be_short(dscale: i32, weight: i32) -> bool {
+    dscale <= NUMERIC_SHORT_DSCALE_MAX
+        && (NUMERIC_SHORT_WEIGHT_MIN..=NUMERIC_SHORT_WEIGHT_MAX).contains(&weight)
+}
+
+/// `NUMERIC_SIGN` of a finite value, as its bits in the long form.
+fn finite_sign(num: Numeric<'_>) -> u16 {
+    match num.sign() {
+        Sign::Neg => NUMERIC_NEG,
+        Sign::Pos => NUMERIC_POS,
+        other => panic!("{other:?} is not the sign of a finite numeric"),
+    }
 }
 
 fn make_nan() -> Value {
