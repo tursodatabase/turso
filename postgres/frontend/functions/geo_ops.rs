@@ -15,11 +15,13 @@
 //! | `box` | x and y of the high corner, x and y of the low corner | [get_box], [box_datum] |
 //! | `line` | A, B, C of the equation Ax + By + C = 0 | [get_line], [line_datum] |
 //! | `circle` | x and y of the center, the radius | [get_circle], [circle_datum] |
-//! | `path` | one byte, 1 for a closed path and 0 for an open path, then x and y of each point | [get_path], [path_datum] |
-//! | `polygon` | the bounding box in the form of a `box`, then x and y of each point | [get_polygon], [polygon_datum] |
+//! | `path` | the number of points, 1 for a closed path or 0 for an open path, and 0, then x and y of each point | [get_path], [path_datum] |
+//! | `polygon` | the number of points, the bounding box in the form of a `box`, then x and y of each point | [get_polygon], [polygon_datum] |
 //!
-//! The count of points of a `path` or a `polygon` comes from the length of
-//! the blob.
+//! The numbers of a `path` and a `polygon` that are not `float8` are `int32`,
+//! in little-endian order. The third one of a `path` is the field
+//! `dummy` of the C struct. These are the bytes that PostgreSQL has after the
+//! varlena header.
 //!
 //! A `polygon` keeps its bounding box, as in PostgreSQL. The functions that
 //! compare the positions of two polygons read only the box, so their cost
@@ -336,10 +338,14 @@ struct Points<'a> {
 const FLOAT8_LEN: usize = 8;
 /// The count of bytes of a stored point.
 const POINT_LEN: usize = 2 * FLOAT8_LEN;
-/// The count of bytes before the points of a stored `path`.
-const PATH_HEADER_LEN: usize = 1;
-/// The count of bytes before the points of a stored `polygon`.
-const POLYGON_HEADER_LEN: usize = 4 * FLOAT8_LEN;
+/// The size of a stored `int32`.
+const INT32_LEN: usize = 4;
+/// The size of what is before the points of a stored `path`: the fields
+/// `npts`, `closed` and `dummy` of the C struct `PATH`.
+const PATH_HEADER_LEN: usize = 3 * INT32_LEN;
+/// The size of what is before the points of a stored `polygon`: the fields
+/// `npts` and `boundbox` of the C struct `POLYGON`.
+const POLYGON_HEADER_LEN: usize = INT32_LEN + 4 * FLOAT8_LEN;
 
 impl<'a> Points<'a> {
     /// The count of points: `npts` of the C structs.
@@ -358,10 +364,10 @@ impl<'a> Points<'a> {
         self.bytes.chunks_exact(POINT_LEN).map(read_point)
     }
 
-    fn new(bytes: &'a [u8], type_name: &str) -> Self {
+    fn new(bytes: &'a [u8], npts: i32, type_name: &str) -> Self {
         assert!(
-            !bytes.is_empty() && bytes.len() % POINT_LEN == 0,
-            "{} bytes are not the points of a {type_name} datum",
+            npts > 0 && bytes.len() == npts as usize * POINT_LEN,
+            "{} bytes are not the {npts} points of a {type_name} datum",
             bytes.len()
         );
         Self { bytes }
@@ -442,16 +448,20 @@ fn circle_datum(circle: Circle) -> Value {
 /// `DatumGetPathP`.
 fn get_path(value: &Value) -> Path<'_> {
     let bytes = get_blob(value, "path");
-    let (&closed, points) = bytes
-        .split_first()
-        .unwrap_or_else(|| panic!("an empty blob is not a path datum"));
     assert!(
-        closed <= 1,
+        bytes.len() > PATH_HEADER_LEN,
+        "{} bytes are not a path datum",
+        bytes.len()
+    );
+    let (header, points) = bytes.split_at(PATH_HEADER_LEN);
+    let closed = read_int32(header, INT32_LEN);
+    assert!(
+        closed == 0 || closed == 1,
         "{closed} is not the closed flag of a path datum"
     );
     Path {
         closed: closed == 1,
-        p: Points::new(points, "path"),
+        p: Points::new(points, read_int32(header, 0), "path"),
     }
 }
 
@@ -473,13 +483,14 @@ fn get_polygon(value: &Value) -> Polygon<'_> {
         "{} bytes are not a polygon datum",
         bytes.len()
     );
-    let (boundbox, points) = bytes.split_at(POLYGON_HEADER_LEN);
+    let (header, points) = bytes.split_at(POLYGON_HEADER_LEN);
+    let boundbox = &header[INT32_LEN..];
     Polygon {
         boundbox: GeoBox {
             high: read_point(&boundbox[..POINT_LEN]),
             low: read_point(&boundbox[POINT_LEN..]),
         },
-        p: Points::new(points, "polygon"),
+        p: Points::new(points, read_int32(header, 0), "polygon"),
     }
 }
 
@@ -498,8 +509,26 @@ fn polygon_datum(boundbox: &GeoBox, points: &[Point]) -> Value {
 /// points.
 fn new_path(closed: bool, npts: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(PATH_HEADER_LEN + npts * POINT_LEN);
-    bytes.push(u8::from(closed));
+    push_npts(&mut bytes, npts);
+    bytes.resize(PATH_HEADER_LEN, 0);
+    set_closed(&mut bytes, closed);
     bytes
+}
+
+/// Writes whether the stored path `bytes` is closed.
+fn set_closed(bytes: &mut [u8], closed: bool) {
+    bytes[INT32_LEN..2 * INT32_LEN].copy_from_slice(&i32::from(closed).to_le_bytes());
+}
+
+/// Adds the number of points, the first field of a stored path or polygon.
+fn push_npts(bytes: &mut Vec<u8>, npts: usize) {
+    let npts = i32::try_from(npts).expect("the count of points is an int32");
+    bytes.extend_from_slice(&npts.to_le_bytes());
+}
+
+/// The `int32` at the byte `at` of a stored path or polygon.
+fn read_int32(bytes: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(bytes[at..at + INT32_LEN].try_into().expect("4 bytes"))
 }
 
 /// The bytes of a stored polygon before its first point, with room for
@@ -507,13 +536,14 @@ fn new_path(closed: bool, npts: usize) -> Vec<u8> {
 /// are there.
 fn new_polygon(npts: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(POLYGON_HEADER_LEN + npts * POINT_LEN);
+    push_npts(&mut bytes, npts);
     bytes.resize(POLYGON_HEADER_LEN, 0);
     bytes
 }
 
 /// Writes the bounding box of the stored polygon `bytes`.
 fn set_boundbox(bytes: &mut [u8], boundbox: &GeoBox) {
-    for (chunk, float) in bytes[..POLYGON_HEADER_LEN]
+    for (chunk, float) in bytes[INT32_LEN..POLYGON_HEADER_LEN]
         .chunks_exact_mut(FLOAT8_LEN)
         .zip(box_floats(boundbox))
     {
@@ -524,7 +554,11 @@ fn set_boundbox(bytes: &mut [u8], boundbox: &GeoBox) {
 /// The stored polygon `bytes`, which has its points and not yet its
 /// bounding box, as a value with the bounding box of the points.
 fn polygon_with_bound_box(mut bytes: Vec<u8>) -> Value {
-    let boundbox = make_bound_box(Points::new(&bytes[POLYGON_HEADER_LEN..], "polygon"));
+    let boundbox = make_bound_box(Points::new(
+        &bytes[POLYGON_HEADER_LEN..],
+        read_int32(&bytes, 0),
+        "polygon",
+    ));
     set_boundbox(&mut bytes, &boundbox);
     datum::bytea(bytes)
 }
@@ -1018,7 +1052,7 @@ fn path_in(call: &Call<'_>) -> Result<Value> {
         return Err(invalid_syntax());
     }
 
-    bytes[0] = u8::from(!isopen);
+    set_closed(&mut bytes, !isopen);
     Ok(datum::bytea(bytes))
 }
 
@@ -2012,7 +2046,7 @@ fn with_closed(value: &Value, closed: bool) -> Value {
     // The reader tests the form of the value.
     let _ = get_path(value);
     let mut bytes = get_blob(value, "path").to_vec();
-    bytes[0] = u8::from(closed);
+    set_closed(&mut bytes, closed);
     datum::bytea(bytes)
 }
 
