@@ -1355,3 +1355,151 @@ test drop-index-of-a-primary-key-quotes-the-names {
 expect error {
     cannot drop index "Sp Quoted_pkey" because constraint Sp Quoted_pkey on table "Sp Quoted" requires it
 }
+
+# PostgreSQL warns that it cannot change the owner of an index, and changes nothing.
+test alter-table-owner-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_own_tbl_a;
+    CREATE SCHEMA sp_own_tbl_b;
+    CREATE TABLE sp_own_tbl_a.sp_own_tbl_t (i int);
+    CREATE INDEX sp_own_tbl_x ON sp_own_tbl_a.sp_own_tbl_t (i);
+    CREATE TABLE sp_own_tbl_b.sp_own_tbl_x (i int);
+    CREATE ROLE sp_own_tbl_role;
+    SET search_path TO sp_own_tbl_a, sp_own_tbl_b;
+    ALTER TABLE sp_own_tbl_x OWNER TO sp_own_tbl_role;
+    SELECT count(*) FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_tbl_role';
+}
+expect {
+    0
+}
+
+test alter-index-owner-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_own_ix_a;
+    CREATE SCHEMA sp_own_ix_b;
+    CREATE TABLE sp_own_ix_a.sp_own_ix_t (i int);
+    CREATE INDEX sp_own_ix_x ON sp_own_ix_a.sp_own_ix_t (i);
+    CREATE SEQUENCE sp_own_ix_b.sp_own_ix_x;
+    CREATE ROLE sp_own_ix_role;
+    SET search_path TO sp_own_ix_a, sp_own_ix_b;
+    ALTER INDEX sp_own_ix_x OWNER TO sp_own_ix_role;
+    SELECT count(*) FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_ix_role';
+}
+expect {
+    0
+}
+
+test alter-table-owner-takes-a-sequence-before-a-table-in-a-later-schema {
+    CREATE SCHEMA sp_own_seq_a;
+    CREATE SCHEMA sp_own_seq_b;
+    CREATE SEQUENCE sp_own_seq_a.sp_own_seq_x;
+    CREATE TABLE sp_own_seq_b.sp_own_seq_x (i int);
+    CREATE ROLE sp_own_seq_role;
+    SET search_path TO sp_own_seq_a, sp_own_seq_b;
+    ALTER TABLE sp_own_seq_x OWNER TO sp_own_seq_role;
+    SELECT relkind FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_seq_role';
+}
+expect {
+    S
+}
+
+test alter-table-owner-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_own_behind_a;
+    CREATE SCHEMA sp_own_behind_b;
+    CREATE TABLE sp_own_behind_a.sp_own_behind_other (i int);
+    CREATE TABLE sp_own_behind_b.sp_own_behind_x (i int);
+    CREATE ROLE sp_own_behind_role;
+    SET search_path TO sp_own_behind_a, sp_own_behind_b;
+    ALTER TABLE sp_own_behind_x OWNER TO sp_own_behind_role;
+    SELECT relname FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_behind_role';
+}
+expect {
+    sp_own_behind_x
+}
+
+# This frontend cannot give the index of a constraint to core, so it refuses the
+# statement.
+@skip-if postgres "PostgreSQL warns that it cannot change the owner of an index, and changes nothing"
+test alter-table-owner-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_own_pkey_a;
+    CREATE SCHEMA sp_own_pkey_b;
+    CREATE TABLE sp_own_pkey_a.sp_own_pkey_t (id int PRIMARY KEY);
+    CREATE TABLE sp_own_pkey_b.sp_own_pkey_t_pkey (id int);
+    CREATE ROLE sp_own_pkey_role;
+    SET search_path TO sp_own_pkey_a, sp_own_pkey_b;
+    ALTER TABLE sp_own_pkey_t_pkey OWNER TO sp_own_pkey_role;
+}
+@sqlstate 0A000
+expect error {
+    ALTER ... OWNER TO of the index of a constraint is not supported
+}
+
+test grant-on-sequence-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_grant_seq_a;
+    CREATE SCHEMA sp_grant_seq_b;
+    CREATE TABLE sp_grant_seq_a.sp_grant_seq_t (i int);
+    CREATE INDEX sp_grant_seq_x ON sp_grant_seq_a.sp_grant_seq_t (i);
+    CREATE SEQUENCE sp_grant_seq_b.sp_grant_seq_x;
+    CREATE ROLE sp_grant_seq_role;
+    SET search_path TO sp_grant_seq_a, sp_grant_seq_b;
+    GRANT SELECT ON SEQUENCE sp_grant_seq_x TO sp_grant_seq_role;
+}
+@sqlstate 42809
+expect error {
+    "sp_grant_seq_x" is an index
+}
+
+test alter-table-owner-checks-the-owner-of-the-index-that-comes-first {
+    CREATE SCHEMA sp_own_chk_a;
+    CREATE SCHEMA sp_own_chk_b;
+    CREATE TABLE sp_own_chk_a.sp_own_chk_t (i int);
+    CREATE INDEX sp_own_chk_x ON sp_own_chk_a.sp_own_chk_t (i);
+    CREATE TABLE sp_own_chk_b.sp_own_chk_x (i int);
+    CREATE ROLE sp_own_chk_role;
+    GRANT USAGE ON SCHEMA sp_own_chk_a, sp_own_chk_b TO sp_own_chk_role;
+    ALTER TABLE sp_own_chk_b.sp_own_chk_x OWNER TO sp_own_chk_role;
+    SET search_path TO sp_own_chk_a, sp_own_chk_b;
+    SET ROLE sp_own_chk_role;
+    ALTER TABLE sp_own_chk_x OWNER TO sp_own_chk_role;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index sp_own_chk_x
+}
+
+test grant-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_grant_pk_a;
+    CREATE SCHEMA sp_grant_pk_b;
+    CREATE TABLE sp_grant_pk_a.sp_grant_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_grant_pk_b.sp_grant_pk_t_pkey (id int);
+    CREATE ROLE sp_grant_pk_role;
+    SET search_path TO sp_grant_pk_a, sp_grant_pk_b;
+    GRANT SELECT ON sp_grant_pk_t_pkey TO sp_grant_pk_role;
+}
+@sqlstate 42809
+expect error {
+    "sp_grant_pk_t_pkey" is an index
+}
+
+test revoke-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_revoke_pk_a;
+    CREATE SCHEMA sp_revoke_pk_b;
+    CREATE TABLE sp_revoke_pk_a.sp_revoke_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_revoke_pk_b.sp_revoke_pk_t_pkey (id int);
+    CREATE ROLE sp_revoke_pk_role;
+    SET search_path TO sp_revoke_pk_a, sp_revoke_pk_b;
+    REVOKE SELECT ON sp_revoke_pk_t_pkey FROM sp_revoke_pk_role;
+}
+@sqlstate 42809
+expect error {
+    "sp_revoke_pk_t_pkey" is an index
+}
+
+test grant-on-the-index-of-a-primary-key-in-a-named-schema-is-rejected {
+    CREATE SCHEMA sp_grant_pk_named;
+    CREATE TABLE sp_grant_pk_named.t (id int PRIMARY KEY);
+    CREATE ROLE sp_grant_pk_named_role;
+    GRANT SELECT ON sp_grant_pk_named.t_pkey TO sp_grant_pk_named_role;
+}
+@sqlstate 42809
+expect error {
+    "t_pkey" is an index
+}

@@ -2659,24 +2659,43 @@ fn reject_drop_of_other_relation_kind(
 
 /// [`reject_drop_of_other_relation_kind`] for ALTER ... OWNER TO of a relation of
 /// `expected_kind`. PostgreSQL checks the owner before the kind
-/// (RangeVarCallbackForAlterRelation).
+/// (RangeVarCallbackForAlterRelation). Core finds the first relation of any kind for this
+/// statement, so this check is for the errors and for the index of a constraint.
 fn reject_alter_owner_of_other_relation_kind(
     conn: &Arc<Connection>,
     name: &ast::QualifiedName,
     expected_kind: ast::RelationKind,
 ) -> Result<()> {
-    // ALTER TABLE ... OWNER TO accepts every kind of relation, as in PostgreSQL.
-    if expected_kind == ast::RelationKind::Table {
-        return Ok(());
-    }
     let schema = committed_schema(conn);
     let Some(class) = first_relation_named(conn, &schema, name)? else {
         return Ok(());
     };
-    if class.relkind == expected_kind {
+    let is_index = class.relkind == ast::RelationKind::Index;
+    // ALTER TABLE ... OWNER TO accepts every kind of relation, as in PostgreSQL. Core
+    // checks the owner of each kind but an index, which it reports as a table.
+    if !is_index && (class.relkind == expected_kind || expected_kind == ast::RelationKind::Table) {
         return Ok(());
     }
     check_owner(conn, &schema, class, class.relkind.name())?;
+    if is_index
+        && matches!(
+            expected_kind,
+            ast::RelationKind::Table | ast::RelationKind::Index
+        )
+    {
+        // PostgreSQL warns that it cannot change the owner of an index, and changes
+        // nothing. Core changes nothing for an index that it finds. The engine's schema
+        // has the index of a PRIMARY KEY or UNIQUE constraint under another name, so core
+        // would take a relation in a later schema.
+        if class.is_constraint_index() {
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                "ALTER ... OWNER TO of the index of a constraint is not supported",
+                None,
+            ));
+        }
+        return Ok(());
+    }
     Err(sqlstate_error(
         ERRCODE_WRONG_OBJECT_TYPE,
         format!(
@@ -3154,7 +3173,26 @@ fn check_type_statement_privileges(conn: &Connection, stmt: &PgTypeStmt) -> Resu
 fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<DeferredStatement>> {
     let relations = match &stmt.tables {
         PgGrantTables::Schemas(schemas) => return grant_on_schemas_commands(stmt, schemas, conn),
-        PgGrantTables::Named(tables) => tables.clone(),
+        PgGrantTables::Named(tables) => {
+            // PostgreSQL refuses a GRANT on an index. Core does that for an index that it
+            // finds. The engine's schema has the index of a PRIMARY KEY or UNIQUE
+            // constraint under another name, so core would take a relation in a later
+            // schema.
+            let schema = committed_schema(conn);
+            for table in tables {
+                let name = table.name.as_str();
+                let names_constraint_index = first_relation_named(conn, &schema, table)?
+                    .is_some_and(crate::classes::RelationClass::is_constraint_index);
+                if names_constraint_index {
+                    return Err(sqlstate_error(
+                        ERRCODE_WRONG_OBJECT_TYPE,
+                        format!("\"{name}\" is an index"),
+                        None,
+                    ));
+                }
+            }
+            tables.clone()
+        }
         PgGrantTables::AllInSchemas(schemas) => {
             let mut relations = Vec::new();
             for schema in schemas {

@@ -2606,26 +2606,42 @@ fn translate_alter_owner(
 /// The namespace and kind of the relation `qualified_name` names: a table,
 /// view, materialized view, sequence or index, whichever exists. None when
 /// none does.
+///
+/// A name with no schema names the first relation of any kind on the search
+/// path, as in PostgreSQL. So an index in an earlier schema comes before a
+/// table in a later schema.
 pub(super) fn owned_relation(
     resolver: &Resolver,
     qualified_name: &ast::QualifiedName,
     normalized_name: &str,
 ) -> Option<(NamespaceRef, RelationKind)> {
-    let namespace = if qualified_name.namespace.is_some() {
-        resolver.resolve_namespace(qualified_name).ok()?
-    } else {
-        resolver
-            .find_existing_table(qualified_name)
-            .ok()
-            .flatten()
-            .or_else(|| resolver.find_existing_index(qualified_name).ok().flatten())
-            .or_else(|| resolver.find_existing_sequence(normalized_name))?
-    };
-    resolver
-        .with_schema(namespace.database_id, |schema| {
+    let relation_kind = |namespace: NamespaceRef| {
+        resolver.with_schema(namespace.database_id, |schema| {
             schema.relation_kind(namespace.id, normalized_name)
         })
-        .map(|kind| (namespace, kind))
+    };
+    // The lookup of a table also finds a relation that is not in a namespace of
+    // the search path, such as a catalog table of the dialect.
+    let table = || resolver.find_existing_table(qualified_name).ok().flatten();
+    let namespace = if qualified_name.namespace.is_some() {
+        resolver.resolve_namespace(qualified_name).ok()?
+    } else if resolver
+        .catalog
+        .dialect
+        .is_catalog_relation(normalized_name)
+    {
+        table()?
+    } else {
+        resolver
+            .resolve_unqualified_existing(normalized_name, |schema, namespace, name| {
+                schema.relation_kind(namespace, name).is_some()
+            })
+            .ok()
+            // The lookup gives the first namespace when none has the name.
+            .filter(|namespace| relation_kind(*namespace).is_some())
+            .or_else(table)?
+    };
+    relation_kind(namespace).map(|kind| (namespace, kind))
 }
 
 /// The declaration order of the foreign key that ALTER TABLE ADD CONSTRAINT
