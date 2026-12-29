@@ -197,3 +197,74 @@ expect {
     2|12
     3|13
 }
+
+setup dqs_dml_on {
+    .dbconfig dqs_dml on
+}
+
+setup dqs_dml_off {
+    .dbconfig dqs_dml off
+}
+
+# As in SQLite, LIMIT and OFFSET name no column, so with double-quoted strings
+# on, a name in double quotes there is a string.
+@backend cli
+@setup dqs_dml_on
+test limit-and-offset-read-a-name-in-double-quotes-as-a-string {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a FROM t ORDER BY a LIMIT "2" OFFSET "1";
+}
+expect {
+    2
+    3
+}
+
+@backend cli
+@setup dqs_dml_on
+test limit-with-a-string-in-double-quotes-that-is-no-number {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t LIMIT "a";
+}
+expect error {
+    datatype mismatch
+}
+
+@backend cli
+@setup dqs_dml_off
+test limit-with-a-name-in-double-quotes-without-double-quoted-strings {
+    CREATE TABLE t(a);
+    SELECT a FROM t LIMIT "a";
+}
+expect error {
+    no such column: "?a
+}
+
+# A view keeps the string in double quotes. A DROP COLUMN of another column
+# keeps the view working.
+@backend cli
+@setup dqs_dml_on
+test limit-of-a-view-with-a-string-in-double-quotes {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    CREATE VIEW v AS SELECT b FROM t ORDER BY b LIMIT "1";
+    ALTER TABLE t DROP COLUMN a;
+    SELECT * FROM v;
+}
+expect {
+    2
+}
+
+@backend cli
+@setup dqs_dml_on
+test limit-of-a-temp-view-with-a-string-in-double-quotes {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    CREATE TEMP VIEW v AS SELECT b FROM t ORDER BY b LIMIT "1";
+    ALTER TABLE t DROP COLUMN a;
+    SELECT * FROM v;
+}
+expect {
+    2
+}

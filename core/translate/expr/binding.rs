@@ -3442,6 +3442,12 @@ fn bind_id(
     };
     crate::stack::trace_stack!("bind_id");
     let Some(referenced_tables) = referenced_tables else {
+        // Like SQLite, LIMIT and OFFSET name no column, so a name in double
+        // quotes there is a string when DQS is enabled.
+        if is_double_quoted_string(id, scope, resolver) {
+            *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
+            return Ok(WalkControl::Continue);
+        }
         return Err(resolver.catalog.dialect.refusal_error(
             crate::dialect::Refusal::MissingColumn {
                 table: None,
@@ -3598,12 +3604,7 @@ fn bind_id(
         return Ok(WalkControl::Continue);
     }
 
-    // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
-    // when DQS is enabled for DML statements. SQLite always does it in a
-    // stored schema expression, and in a new one when DQS is enabled for
-    // DDL, its library default (resolve.c areDoubleQuotedStringsEnabled).
-    // Turso has no DDL setting, so a schema expression always does it.
-    if id.quoted_with('"') && (scope.self_reference.is_some() || resolver.dqs_dml.is_enabled()) {
+    if is_double_quoted_string(id, scope, resolver) {
         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
         Ok(WalkControl::Continue)
     } else {
@@ -3621,6 +3622,16 @@ fn bind_id(
         }
         Err(dialect.refusal_error(missing_column))
     }
+}
+
+/// Whether `id`, a name without a qualifier that names no column, is a string.
+/// SQLite DQS misfeature: double-quoted identifiers fall back to string literals
+/// when DQS is enabled for DML statements. SQLite always does it in a stored
+/// schema expression, and in a new one when DQS is enabled for DDL, its library
+/// default (resolve.c areDoubleQuotedStringsEnabled). Turso has no DDL setting,
+/// so a schema expression always does it.
+fn is_double_quoted_string(id: &ast::Name, scope: &BindScope<'_>, resolver: &Resolver<'_>) -> bool {
+    id.quoted_with('"') && (scope.self_reference.is_some() || resolver.dqs_dml.is_enabled())
 }
 
 /// Whether `name` names a table of the query or of an enclosing query, except `excluded`.
