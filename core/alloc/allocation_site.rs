@@ -110,6 +110,7 @@ pub enum VectorAllocationSite {
     Convert,
     Concat,
     Slice,
+    Normalize,
     Serialize,
     SparseConstruction,
     Float8Construction,

@@ -465,9 +465,13 @@ pub enum VectorFunc {
     Vector1Bit,
     VectorExtract,
     VectorDistanceCos,
+    VectorDistanceL1,
     VectorDistanceL2,
     VectorDistanceJaccard,
     VectorDistanceDot,
+    VectorDims,
+    VectorNorm,
+    VectorNormalize,
     VectorConcat,
     VectorSlice,
 }
@@ -487,13 +491,17 @@ impl VectorFunc {
             | Self::Vector64
             | Self::Vector8
             | Self::Vector1Bit
+            | Self::VectorNormalize
             | Self::VectorConcat
             | Self::VectorSlice => ReturnType::Blob,
             Self::VectorExtract => ReturnType::Text,
+            Self::VectorDims => ReturnType::Integer,
             Self::VectorDistanceCos
+            | Self::VectorDistanceL1
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
-            | Self::VectorDistanceDot => ReturnType::Real,
+            | Self::VectorDistanceDot
+            | Self::VectorNorm => ReturnType::Real,
         })
     }
 }
@@ -509,9 +517,13 @@ impl Display for VectorFunc {
             Self::Vector1Bit => "vector1bit",
             Self::VectorExtract => "vector_extract",
             Self::VectorDistanceCos => "vector_distance_cos",
+            Self::VectorDistanceL1 => "vector_distance_l1",
             Self::VectorDistanceL2 => "vector_distance_l2",
             Self::VectorDistanceJaccard => "vector_distance_jaccard",
             Self::VectorDistanceDot => "vector_distance_dot",
+            Self::VectorDims => "vector_dims",
+            Self::VectorNorm => "vector_norm",
+            Self::VectorNormalize => "vector_normalize",
             Self::VectorConcat => "vector_concat",
             Self::VectorSlice => "vector_slice",
         };
@@ -528,8 +540,12 @@ impl VectorFunc {
             | Self::Vector64
             | Self::Vector8
             | Self::Vector1Bit
-            | Self::VectorExtract => &[1],
+            | Self::VectorExtract
+            | Self::VectorDims
+            | Self::VectorNorm
+            | Self::VectorNormalize => &[1],
             Self::VectorDistanceCos
+            | Self::VectorDistanceL1
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
             | Self::VectorDistanceDot

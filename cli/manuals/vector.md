@@ -64,11 +64,15 @@ INSERT INTO embeddings VALUES
 
 ### Distance Functions
 
+- **`vector_distance_l1(v1, v2)`** - Manhattan (L1) distance between vectors
 - **`vector_distance_l2(v1, v2)`** - Euclidean (L2) distance between vectors
 - **`vector_distance_cos(v1, v2)`** - Cosine distance (1 - cosine similarity)
 
 ### Utility Functions
 
+- **`vector_dims(v)`** - Return the dimension count of a vector
+- **`vector_norm(v)`** - Compute the Euclidean (L2) norm of a vector
+- **`vector_normalize(v)`** - Scale a vector to unit Euclidean length
 - **`vector_extract(blob)`** - Convert vector BLOB back to JSON text
 - **`vector_concat(v1, v2)`** - Concatenate two vectors
 - **`vector_slice(v, start, end)`** - Extract a portion of a vector

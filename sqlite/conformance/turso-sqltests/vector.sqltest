@@ -316,3 +316,173 @@ expect {
     2|2
     3|1
 }
+
+test vector-dims {
+    SELECT vector_dims(vector32('[1, 2, 3]'));
+    SELECT vector_dims(vector64('[1, 2, 3, 4]'));
+    SELECT vector_dims(vector32_sparse('[0, 1, 0, 2, 0]'));
+    SELECT vector_dims(vector8('[10, 20, 30]'));
+    SELECT vector_dims(vector1bit('[1, -1, 1, 1, -1, 0, 0.5]'));
+    SELECT vector_dims(vector32('[]'));
+    SELECT vector_dims(vector64('[]'));
+    SELECT vector_dims(vector32_sparse('[]'));
+    SELECT vector_dims('[1, 2]');
+    SELECT vector_dims(NULL);
+}
+expect {
+    3
+    4
+    5
+    3
+    7
+    0
+    0
+    0
+    2
+    
+}
+
+test vector-norm {
+    SELECT vector_norm(vector32('[3, 4]'));
+    SELECT vector_norm(vector64('[3, 4]'));
+    SELECT vector_norm(vector32_sparse('[0, 3, 0, 4]'));
+    SELECT round(vector_norm(vector8('[3, 4]')), 4);
+    SELECT vector_norm(vector1bit('[1, -1, 1, -1]'));
+    SELECT vector_norm(vector32('[0, 0, 0]'));
+    SELECT vector_norm(vector32('[]'));
+    SELECT vector_norm(NULL);
+}
+expect {
+    5.0
+    5.0
+    5.0
+    5.0
+    2.0
+    0.0
+    0.0
+    
+}
+expect @js {
+    5
+    5
+    5
+    5
+    2
+    0
+    0
+    
+}
+
+test vector-normalize {
+    SELECT vector_extract(vector_normalize(vector32('[3, 4]')));
+    SELECT vector_extract(vector_normalize(vector64('[3, 4]')));
+    SELECT vector_extract(vector_normalize(vector32_sparse('[0, 3, 0, 4]')));
+    SELECT round(vector_norm(vector_normalize(vector8('[3, 4]'))), 4);
+    SELECT vector_normalize(vector32('[0, 0]')) IS NULL;
+    SELECT vector_normalize(vector64('[0, 0]')) IS NULL;
+    SELECT vector_normalize(vector32_sparse('[0, 0]')) IS NULL;
+    SELECT vector_normalize(vector8('[0, 0]')) IS NULL;
+    SELECT vector_normalize(vector32('[]')) IS NULL;
+    SELECT vector_normalize(NULL) IS NULL;
+}
+expect {
+    [0.6,0.8]
+    [0.6,0.8]
+    [0,0.6,0,0.8]
+    1.0
+    1
+    1
+    1
+    1
+    1
+    1
+}
+expect @js {
+    [0.6,0.8]
+    [0.6,0.8]
+    [0,0.6,0,0.8]
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+}
+
+test vector-normalize-1bit-error {
+    SELECT vector_normalize(vector1bit('[1, -1]'));
+}
+expect error {
+    vector_normalize is not supported for float1bit vectors
+}
+
+test vector-distance-l1 {
+    SELECT vector_distance_l1(vector32('[1, 2, 3]'), vector32('[4, 0, 3]'));
+    SELECT vector_distance_l1(vector64('[1.5, -2.5]'), vector64('[-0.5, 2.5]'));
+    SELECT vector_distance_l1(vector32_sparse('[1, 0, 3, 0]'), vector32_sparse('[0, 2, 1, 0]'));
+    SELECT round(vector_distance_l1(vector8('[0, 0, 20]'), vector8('[0, 20, 0]')), 4);
+    SELECT abs(vector_distance_l1(vector8('[0, 10, 20]'), vector8('[5, 10, 15]')) - 10.0) < 0.1;
+    SELECT vector_distance_l1(vector1bit('[1, -1, 1, -1]'), vector1bit('[1, 1, -1, -1]'));
+    SELECT vector_distance_l1(vector32('[]'), vector32('[]'));
+}
+expect {
+    5.0
+    7.0
+    5.0
+    40.0
+    1
+    4.0
+    0.0
+}
+expect @js {
+    5
+    7
+    5
+    40
+    1
+    4
+    0
+}
+
+test vector-distance-l1-mismatch-error {
+    SELECT vector_distance_l1(vector32('[1, 2]'), vector32('[1, 2, 3]'));
+}
+expect error {
+    Vectors must have the same dimensions
+}
+
+test vector-distance-l1-type-mismatch-error {
+    SELECT vector_distance_l1(vector32('[1, 2]'), vector64('[1, 2]'));
+}
+expect error {
+    Vectors must be of the same type
+}
+
+test vector-norm-and-normalize-non-finite {
+    SELECT vector_norm(x'0000c07f') IS NULL;
+    SELECT vector_normalize(x'0000c07f') IS NULL;
+    SELECT vector_normalize(x'0000807f') IS NULL;
+    SELECT abs(vector_norm(vector64('[1.6e-162]')) - 1.6e-162) <= 1e-175;
+    SELECT round(vector_norm(vector_normalize(vector64('[5e-324, 5e-324]'))), 6);
+    SELECT round(vector_norm(vector_normalize(x'ff0000008180803b000080bf000304')), 4);
+    SELECT vector_distance_l1(x'000f03', x'800f03');
+}
+expect {
+    1
+    1
+    1
+    1
+    1.0
+    1.0
+    0.0
+}
+expect @js {
+    1
+    1
+    1
+    1
+    1
+    1
+    0
+}

@@ -4,8 +4,10 @@ pub mod concat;
 pub(super) mod convert;
 pub(super) mod distance_cos;
 pub(super) mod distance_dot;
+pub(super) mod distance_l1;
 pub(super) mod distance_l2;
 pub(crate) mod jaccard;
+pub(super) mod norm;
 pub mod serialize;
 pub mod slice;
 pub mod text;
@@ -52,11 +54,20 @@ fn check_distance_operands(v1: &Vector, v2: &Vector) -> Result<()> {
     Ok(())
 }
 
-/// Number of bits that differ between two 1-bit vectors.
+/// Number of bits that differ between two 1-bit vectors, ignoring unused
+/// trailing bits past `dims` in the final byte.
 fn hamming_distance(v1: &Vector, v2: &Vector) -> u32 {
+    let data1 = v1.as_1bit_data();
+    let data2 = v2.as_1bit_data();
+    let full_bytes = v1.dims / 8;
     let mut hamming = 0u32;
-    for (&a, &b) in v1.as_1bit_data().iter().zip(v2.as_1bit_data().iter()) {
+    for (&a, &b) in data1[..full_bytes].iter().zip(data2[..full_bytes].iter()) {
         hamming += (a ^ b).count_ones();
+    }
+    let rem = v1.dims % 8;
+    if rem != 0 {
+        let mask = (1u8 << rem) - 1;
+        hamming += ((data1[full_bytes] ^ data2[full_bytes]) & mask).count_ones();
     }
     hamming
 }

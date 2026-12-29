@@ -182,6 +182,29 @@ SELECT vector_distance_cos(
 -- 0.0 (identical vectors)
 ```
 
+### vector_distance_l1
+
+Computes the Manhattan (L1) distance between two vectors as the sum of absolute element differences. A result of 0 means the vectors are identical.
+
+```sql
+vector_distance_l1(v1, v2)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `v1` | BLOB | First vector |
+| `v2` | BLOB | Second vector (must have the same type and number of dimensions as `v1`) |
+
+**Returns:** REAL -- the Manhattan (L1) distance between the two vectors.
+
+```sql
+SELECT vector_distance_l1(
+    vector32('[1.0, 2.0, 3.0]'),
+    vector32('[4.0, 0.0, 3.0]')
+);
+-- 5.0
+```
+
 ### vector_distance_l2
 
 Computes the Euclidean (L2) distance between two vectors. A result of 0 means the vectors are identical.
@@ -252,6 +275,63 @@ vector_distance_jaccard(v1, v2)
 ---
 
 ## Utility Functions
+
+### vector_dims
+
+Returns the number of dimensions of a vector. Supports `vector32`, `vector64`, `vector32_sparse`, `vector8`, `vector1bit`, and JSON array text. Returns `NULL` when the input is `NULL`.
+
+```sql
+vector_dims(vector_blob)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `vector_blob` | BLOB | The vector to inspect |
+
+**Returns:** INTEGER -- the dimension count of the vector, or `NULL` if the input is `NULL`.
+
+```sql
+SELECT vector_dims(vector32('[1.0, 2.0, 3.0]'));
+-- 3
+```
+
+### vector_norm
+
+Computes the Euclidean (L2) norm of a vector. Returns `0.0` for empty or zero vectors, and `NULL` when the input is `NULL`.
+
+```sql
+vector_norm(vector_blob)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `vector_blob` | BLOB | The vector to measure |
+
+**Returns:** REAL -- the Euclidean (L2) norm of the vector, or `NULL` if the input is `NULL`.
+
+```sql
+SELECT vector_norm(vector32('[3.0, 4.0]'));
+-- 5.0
+```
+
+### vector_normalize
+
+Scales a vector to unit Euclidean length (`vector_norm(result) = 1.0`) while preserving its vector encoding (`vector32`, `vector64`, `vector32_sparse`, or `vector8`). Returns `NULL` when the input is `NULL`, empty, or has zero norm. Not supported for `vector1bit`.
+
+```sql
+vector_normalize(vector_blob)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `vector_blob` | BLOB | The vector to normalize |
+
+**Returns:** BLOB -- a unit-length vector in the same encoding, or `NULL` for `NULL`, empty, or zero vectors.
+
+```sql
+SELECT vector_extract(vector_normalize(vector32('[3.0, 4.0]')));
+-- [0.6,0.8]
+```
 
 ### vector_extract
 

@@ -1092,7 +1092,11 @@ The `vector` extension is compatible with libSQL native vector search.
 | vector64(x)                                    | ✅ Yes    |         |
 | vector_extract(x)                              | ✅ Yes    |         |
 | vector_distance_cos(x, y)                      | ✅ Yes    |         |
+| vector_distance_l1(x, y)                       | ✅ Yes    |Manhattan distance|
 | vector_distance_l2(x, y)                              | ✅ Yes    |Euclidean distance|
+| vector_dims(x)                                 | ✅ Yes    |         |
+| vector_norm(x)                                 | ✅ Yes    |Euclidean (L2) norm|
+| vector_normalize(x)                            | ✅ Yes    |Unit L2 normalization|
 | vector_concat(x, y)                            | ✅ Yes    |         |
 | vector_slice(x, start_index, end_index)        | ✅ Yes    |         |
 
