@@ -1360,8 +1360,8 @@ pub struct ProgramState {
     /// none.
     bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
     /// The state that the connection gets back when the statement subtransaction
-    /// rolls back.
-    rollback_state_when_stmt_started: crate::connection::RollbackState,
+    /// or the transaction in `pending_fresh_tx` rolls back.
+    pub(crate) rollback_state_when_stmt_started: crate::connection::RollbackState,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,

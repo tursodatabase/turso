@@ -4382,6 +4382,10 @@ fn op_transaction_inner(
                                             TransactionState::Pending { concurrent: true }
                                         );
                                         state.pending_fresh_tx = Some((*db, concurrent));
+                                        // Not every statement opens a statement
+                                        // subtransaction, which also saves this state.
+                                        state.rollback_state_when_stmt_started =
+                                            conn.rollback_state();
                                     }
                                 }
                                 Err(err) => {

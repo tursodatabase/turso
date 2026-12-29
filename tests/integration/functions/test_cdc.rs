@@ -2369,6 +2369,90 @@ fn test_cdc_mvcc_busy_commit_can_be_repeated(db: TempDatabase) {
     );
 }
 
+/// The first statement of a transaction that returns Busy after it wrote rows
+/// leaves no CDC transaction id and no foreign key violation behind, whether it
+/// is dropped or stepped again.
+#[turso_macros::test]
+fn test_cdc_mvcc_busy_first_statement_leaves_no_changes(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    let blocker = db.connect_limbo();
+    let observer = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    for sql in [
+        "CREATE TABLE p (x INTEGER PRIMARY KEY)",
+        "CREATE TABLE c (x INTEGER PRIMARY KEY, y REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        "PRAGMA capture_data_changes_conn('full')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    // Only an INSERT of more than one row opens a statement savepoint.
+    for (insert, inserted) in [
+        ("INSERT INTO c VALUES (1, 7)", 1),
+        ("INSERT INTO c VALUES (1, 7), (2, 7)", 2),
+    ] {
+        let mut busy_after_row = 0;
+        for pause in 0.. {
+            // Blocks the paused INSERT. Returns it, whether it returned Busy, and
+            // the number of rows that it wrote before the pause.
+            let blocked_insert = || {
+                let mut stmt = pause_statement(&conn, insert, pause)?;
+                let rows_written = stmt.n_change();
+                let mut busy = false;
+                // The BEGIN is refused while the change id is committed.
+                if blocker.execute("BEGIN IMMEDIATE").is_ok() {
+                    let result = step_until_busy_or_done(&mut stmt).unwrap();
+                    busy = matches!(result, StepResult::Busy);
+                    blocker.execute("COMMIT").unwrap();
+                }
+                Some((stmt, busy, rows_written))
+            };
+
+            // The transaction has no changes, so it commits without a record.
+            conn.execute("BEGIN CONCURRENT").unwrap();
+            let Some((stmt, busy, rows_written)) = blocked_insert() else {
+                conn.execute("ROLLBACK").unwrap();
+                break;
+            };
+            drop(stmt);
+            if !busy {
+                conn.execute("ROLLBACK").unwrap();
+                continue;
+            }
+            busy_after_row += usize::from(rows_written > 0);
+            conn.execute("COMMIT").unwrap();
+            assert!(
+                limbo_exec_rows(&observer, CDC_TXN_ROWS).is_empty(),
+                "{insert}, pause {pause}"
+            );
+
+            // The second run counts the violations of its rows one time.
+            conn.execute("BEGIN CONCURRENT").unwrap();
+            let (mut stmt, busy, _) = blocked_insert().unwrap();
+            assert!(busy, "{insert}, pause {pause}");
+            stmt.run_ignore_rows().unwrap();
+            drop(stmt);
+            conn.execute("INSERT INTO p VALUES (7)").unwrap();
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(
+                limbo_exec_rows(
+                    &observer,
+                    "SELECT change_type, count(*), count(DISTINCT change_txn_id) FROM turso_cdc
+                 GROUP BY change_type ORDER BY change_type"
+                ),
+                [[1, inserted + 1, 1], [2, 1, 1]].map(|row| row.map(Value::Integer).to_vec()),
+                "{insert}, pause {pause}"
+            );
+
+            for table in ["c", "p", "turso_cdc"] {
+                conn.execute(format!("DELETE FROM {table}")).unwrap();
+            }
+        }
+        assert!(busy_after_row > 0, "{insert}: no Busy came after a row");
+    }
+}
+
 /// A write statement in a transaction that is interrupted at any instruction,
 /// or dropped at any yield point, leaves no rows and no CDC rows. In MVCC mode,
 /// some of these points are in the separate transaction that allocates the

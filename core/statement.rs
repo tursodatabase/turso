@@ -1653,6 +1653,7 @@ impl Statement {
                 self.pager.end_read_tx();
             }
         }
+        conn.restore_rollback_state(self.state.rollback_state_when_stmt_started);
         conn.set_tx_state(TransactionState::Pending { concurrent });
     }
 
