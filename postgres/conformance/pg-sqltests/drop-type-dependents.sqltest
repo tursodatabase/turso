@@ -83,6 +83,83 @@ expect @tursopg error {
     DROP SCHEMA "s" CASCADE is not supported when an object of another schema depends on an object of the schema
 }
 
+# The default of the domain uses a sequence of the same schema.
+test drop-schema-cascade-of-a-domain-with-a-sequence-default {
+    CREATE SCHEMA s;
+    CREATE SEQUENCE s.sq;
+    CREATE DOMAIN s.d AS bigint DEFAULT nextval('s.sq');
+    CREATE TABLE s.t (a int, x s.d);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 's';
+    SELECT count(*) FROM pg_type WHERE typname = 'd';
+    SELECT count(*) FROM pg_class WHERE relname IN ('sq', 't');
+}
+expect {
+    0
+    0
+    0
+}
+
+# The tables are dropped before the domains that use them or their sequences.
+test drop-schema-cascade-of-domains-that-use-its-tables {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t (a serial);
+    CREATE DOMAIN s.d AS bigint DEFAULT nextval('s.t_a_seq');
+    CREATE DOMAIN s.d2 AS s.d;
+    CREATE DOMAIN s.r AS oid DEFAULT 's.t'::regclass;
+    CREATE DOMAIN s.c AS oid CHECK (VALUE <> 's.t'::regclass);
+    CREATE TABLE s.u (x s.d2, y s.r, z s.c);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 's';
+    SELECT count(*) FROM pg_type WHERE typname IN ('d', 'd2', 'r', 'c');
+    SELECT count(*) FROM pg_class WHERE relname IN ('t', 'u', 't_a_seq');
+}
+expect {
+    0
+    0
+    0
+}
+
+# The functions of the schema have a parameter, a result and a body with its types.
+test drop-schema-cascade-of-types-that-its-functions-use {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.d AS int CHECK (VALUE > 0);
+    CREATE TYPE s.e AS ENUM ('a', 'b');
+    CREATE FUNCTION s.takes(s.d) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION s.gives() RETURNS s.e LANGUAGE sql AS $$ SELECT 'a'::s.e $$;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 's';
+    SELECT count(*) FROM pg_type WHERE typname IN ('d', 'e');
+    SELECT count(*) FROM pg_proc WHERE proname IN ('takes', 'gives');
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.d AS int;
+    CREATE FUNCTION s.takes(s.d) RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SELECT s.takes(1::s.d);
+}
+expect {
+    0
+    0
+    0
+    2
+}
+
+# PostgreSQL drops the function of the other schema.
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-of-a-type-that-a-function-of-another-schema-uses {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.d AS int;
+    CREATE FUNCTION takes(s.d) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_proc WHERE proname = 'takes';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA "s" CASCADE is not supported when an object of another schema depends on an object of the schema
+}
+
 test drop-enum-of-a-column-default {
     CREATE TYPE e AS ENUM ('a', 'b');
     CREATE TABLE t (x text DEFAULT ('a'::e)::text);

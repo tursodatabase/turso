@@ -49,7 +49,8 @@
 
 use turso_core::schema::{Column, Schema};
 use turso_core::{
-    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
+    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, RemovalScope,
+    Result, Value,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgExtension, PgNamespace, PgOperator,
@@ -895,14 +896,95 @@ pub(crate) fn refuse_drop_of_used_relation(
         target.column_number = Some(class.columns.number(position));
     }
     let mut dependents = state.depends.dependents(&[target]);
-    if let Some(scope) = conn.removal_scope() {
-        dependents.normal.retain(|(object, _)| {
-            !object_relation(state, *object)
-                .is_some_and(|class| scope.removes(class.relnamespace, &class.relname))
-        });
-    }
+    ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
     // A DROP of several relations turns this error into its own.
     refuse_drop_with_dependents(conn, state, &[target], &dependents)
+}
+
+/// Takes the objects that the running statement removes too out of `dependents`, because they do
+/// not stop the removal. Example: DROP SCHEMA ... CASCADE drops a table before a domain of the same
+/// schema whose default uses the sequence of the table.
+pub(crate) fn ignore_objects_of_removal_scope(
+    conn: &Connection,
+    state: &SchemaState,
+    dependents: &mut Dependents,
+) -> Result<()> {
+    let Some(scope) = conn.removal_scope() else {
+        return Ok(());
+    };
+    let mut remaining = Vec::new();
+    for (object, referenced) in std::mem::take(&mut dependents.normal) {
+        let removed = match &scope {
+            RemovalScope::Namespace(namespace) => {
+                object_namespace_oid(state, object)? == crate::namespace::namespace_oid(*namespace)
+            }
+            RemovalScope::Relations(_) => object_relation(state, object)
+                .is_some_and(|class| scope.removes(class.relnamespace, &class.relname)),
+        };
+        if !removed {
+            remaining.push((object, referenced));
+        }
+    }
+    dependents.normal = remaining;
+    Ok(())
+}
+
+/// The oid of the schema of `object`, an object that pg_depend names as a
+/// dependent: for a part of a table, the schema of the table.
+fn object_namespace_oid(state: &SchemaState, object: Address) -> Result<i64> {
+    let missing =
+        || LimboError::InternalError(format!("pg_depend names {object:?}, which does not exist"));
+    let catalog = u32::try_from(object.catalog_oid).map_err(|_| missing())?;
+    let oid = object.oid;
+    let table_namespace = |table_oid: i64| {
+        state
+            .classes
+            .get_by_oid(table_oid)
+            .map(|class| crate::namespace::namespace_oid(class.relnamespace))
+            .ok_or_else(missing)
+    };
+    match catalog {
+        PgClass::OID => table_namespace(oid),
+        PgAttrdef::OID => table_namespace(state.defaults.get(oid).ok_or_else(missing)?.table_oid),
+        PgConstraint::OID => {
+            if let Some(constraint) = state.constraints.get(oid) {
+                return Ok(constraint.namespace_oid);
+            }
+            // A constraint of a domain.
+            state
+                .types
+                .domains_with_constraints()
+                .find(|(_, constraints)| {
+                    constraints
+                        .iter()
+                        .any(|constraint| i64::from(constraint.oid) == oid)
+                })
+                .map(|(domain, _)| i64::from(domain.typnamespace))
+                .ok_or_else(missing)
+        }
+        PgPolicy::OID => Ok(crate::namespace::namespace_oid(
+            policy_table(state, oid).ok_or_else(missing)?.relnamespace,
+        )),
+        PgType::OID => state
+            .types
+            .by_oid(typing_oid(oid).ok_or_else(missing)?)
+            .map(|stored| i64::from(stored.typnamespace))
+            .ok_or_else(missing),
+        PgProc::OID => state
+            .functions
+            .by_oid(typing_oid(oid).ok_or_else(missing)?)
+            .map(|function| crate::namespace::namespace_oid(function.namespace()))
+            .ok_or_else(missing),
+        PgTrigger::OID => crate::triggers::trigger_by_oid(&state.classes, oid)
+            .map(|(class, ..)| crate::namespace::namespace_oid(class.relnamespace))
+            .ok_or_else(missing),
+        PgExtension::OID => state
+            .extensions
+            .by_oid(oid)
+            .map(|extension| crate::namespace::namespace_oid(extension.namespace))
+            .ok_or_else(missing),
+        _ => Err(missing()),
+    }
 }
 
 /// The table or view that `object` is a part of, or None when it is not a

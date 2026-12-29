@@ -3072,7 +3072,7 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                                 (!stmt.on_sequences).then_some(name)
                             }
                             SchemaObject::Sequence(name) => stmt.on_sequences.then_some(name),
-                            SchemaObject::Type(_) => None,
+                            SchemaObject::Types(_) => None,
                         })
                         .map(|name| {
                             ast::QualifiedName::fullname(
@@ -3908,7 +3908,7 @@ fn views_of_other_schemas_that_read(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::View(name) | SchemaObject::Table(name) => Some((namespace, name.clone())),
-            SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+            SchemaObject::Sequence(_) | SchemaObject::Types(_) => None,
         })
         .collect();
     in_drop_order(&current, &relations, true)
@@ -3932,7 +3932,7 @@ fn sequences_owned_by_tables(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::Table(table) => Some(table),
-            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Types(_) => None,
         })
         .flat_map(|table| {
             crate::classes::owned_sequences(&current, namespace.target.id, table, None)
@@ -3953,10 +3953,9 @@ fn unsupported_cascade_to_other_schemas(schema: &str, error: LimboError) -> Limb
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP SCHEMA \"{schema}\" CASCADE is not supported when an object of another schema \
-             depends on an object of the schema: {}",
-            report.detail.unwrap_or(report.message)
+             depends on an object of the schema"
         ),
-        None,
+        Some(report.detail.unwrap_or(report.message)),
     )
 }
 
@@ -3965,8 +3964,9 @@ enum SchemaObject {
     View(String),
     Table(String),
     Sequence(String),
-    /// A user type, by name.
-    Type(String),
+    /// All user types of the schema, by name. One statement drops them, because the CHECK of a
+    /// domain can use any other type of the schema.
+    Types(Vec<String>),
 }
 
 impl SchemaObject {
@@ -3985,23 +3985,32 @@ impl SchemaObject {
                 if_exists: false,
                 seq_name: relation_name(schema, name),
             }),
-            SchemaObject::Type(name) => {
+            SchemaObject::Types(names) => {
+                let quoted_schema = turso_pg_parser::quote_identifier(schema);
+                let written: Vec<String> = names
+                    .iter()
+                    .map(|name| {
+                        format!(
+                            "{quoted_schema}.{}",
+                            turso_pg_parser::quote_identifier(name)
+                        )
+                    })
+                    .collect();
                 let drop = PgTypeStmt::DropType {
-                    names: vec![ast::Type {
-                        namespace: Some(schema.to_string()),
-                        name: name.clone(),
-                        size: None,
-                        array_dimensions: 0,
-                    }],
+                    names: names
+                        .iter()
+                        .map(|name| ast::Type {
+                            namespace: Some(schema.to_string()),
+                            name: name.clone(),
+                            size: None,
+                            array_dimensions: 0,
+                        })
+                        .collect(),
                     if_exists: false,
-                    cascade: false,
+                    cascade: true,
                     domain: false,
                 };
-                let sql = format!(
-                    "DROP TYPE {}.{}",
-                    turso_pg_parser::quote_identifier(schema),
-                    turso_pg_parser::quote_identifier(name)
-                );
+                let sql = format!("DROP TYPE {} CASCADE", written.join(", "));
                 DeferredCommand::Ast(CatalogStatement::Type(drop).into_stmt(sql))
             }
         }
@@ -4026,7 +4035,7 @@ fn relation_name(schema: &str, name: &str) -> ast::QualifiedName {
 }
 
 /// The objects of schema `schema`, in the order that DROP SCHEMA drops them:
-/// views, tables, sequences, and types last.
+/// views, tables, types and sequences. The default of a domain can use a sequence.
 fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObject>> {
     let Some(namespace) = conn.qualifier(schema) else {
         return Ok(Vec::new());
@@ -4072,8 +4081,8 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
         .into_iter()
         .map(SchemaObject::View)
         .chain(tables.into_iter().map(SchemaObject::Table))
+        .chain((!types.is_empty()).then_some(SchemaObject::Types(types)))
         .chain(sequences.into_iter().map(SchemaObject::Sequence))
-        .chain(types.into_iter().map(SchemaObject::Type))
         .collect())
 }
 

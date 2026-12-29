@@ -239,10 +239,9 @@ impl TypeCatalog {
     }
 
     /// The types that DROP SCHEMA drops in `namespace`. Array types and row types are
-    /// left out, because they go with their owner. Domains come first, because a
-    /// domain depends on its base type.
+    /// left out, because they go with their owner.
     pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
-        let mut names: Vec<(bool, String)> = self
+        let mut names: Vec<String> = self
             .by_oid
             .values()
             .filter(|stored| stored.typnamespace == namespace && stored.typrelid == 0)
@@ -251,10 +250,10 @@ impl TypeCatalog {
                     .get(&stored.typelem)
                     .is_none_or(|element| element.typarray != stored.oid)
             })
-            .map(|stored| (stored.typtype != 'd', stored.typname.clone()))
+            .map(|stored| stored.typname.clone())
             .collect();
         names.sort();
-        names.into_iter().map(|(_, name)| name).collect()
+        names
     }
 
     pub(crate) fn by_name(&self, namespace: Oid, name: &str) -> Option<&StoredType> {
@@ -2305,7 +2304,8 @@ fn with_dependent_domains<'a>(
         .iter()
         .map(|stored| type_address(stored.oid))
         .collect();
-    let dependents = state.depends.dependents(&targets);
+    let mut dependents = state.depends.dependents(&targets);
+    depends::ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
     let as_domain = |object: Address| {
         if object.catalog_oid != i64::from(PgType::OID) {
             return None;
@@ -2322,7 +2322,9 @@ fn with_dependent_domains<'a>(
         .iter()
         .map(|(object, _)| as_domain(*object))
         .collect();
-    if !cascade {
+    // DROP SCHEMA ... CASCADE runs this statement in a removal scope, and replaces a 2BP01 error
+    // with an error that names the schema.
+    if !cascade || (domains.is_none() && conn.removal_scope().is_some()) {
         depends::refuse_drop_with_dependents(conn, state, named, &dependents)?;
     }
     let Some(domains) = domains else {
