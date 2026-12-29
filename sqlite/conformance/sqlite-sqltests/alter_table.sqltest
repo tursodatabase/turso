@@ -4708,3 +4708,44 @@ test alter-table-drop-column-keeps-trigger-having-and-order-by-alias-after-the-d
 expect {
     1|7|7
 }
+
+# A column name can have a dot. The name `[t.a]` of such a column is not the
+# name `t.a` of the column `a` of the table `t`. Turso writes the name of the
+# error with its quotes, and SQLite without them.
+test alter-table-drop-column-refuses-trigger-name-of-a-column-with-a-dot {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a);
+    CREATE TABLE q(z, [t.a]);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT (SELECT z + [t.a] FROM q) FROM t; END;
+    ALTER TABLE q DROP COLUMN [t.a];
+}
+expect error {
+    no such column: \[?t\.a\]?
+}
+
+test alter-table-drop-column-refuses-trigger-name-of-a-column-with-a-dot-that-a-table-has {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE u([t.b], d);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT [t.b] FROM t, u; END;
+    ALTER TABLE u DROP COLUMN [t.b];
+}
+expect error {
+    no such column: \[?t\.b\]?
+}
+
+test alter-table-drop-column-keeps-trigger-name-of-a-column-with-a-dot {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a);
+    CREATE TABLE q(z, [t.a], y);
+    CREATE TABLE log(m);
+    INSERT INTO t VALUES (1);
+    INSERT INTO q VALUES (2, 3, 4);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT (SELECT z + [t.a] + t.a FROM q) FROM t; END;
+    ALTER TABLE q DROP COLUMN y;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    6
+}

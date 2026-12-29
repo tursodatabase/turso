@@ -5290,7 +5290,7 @@ struct DropColumnCheck<'a> {
 }
 
 impl DropColumnCheck<'_> {
-    fn expr(&self, expr: &ast::Expr, visible_columns: &[String]) -> Result<Option<String>> {
+    fn expr(&self, expr: &ast::Expr, visible_columns: &[VisibleColumn]) -> Result<Option<String>> {
         let mut bad = None;
         walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
             if bad.is_some() {
@@ -5330,7 +5330,7 @@ impl DropColumnCheck<'_> {
     fn select(
         &self,
         select: &ast::Select,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
     ) -> Result<Option<String>> {
         let Some(with_clause) = &select.with else {
             return self.select_body(select, outer_visible_columns);
@@ -5437,7 +5437,7 @@ impl DropColumnCheck<'_> {
     fn select_body(
         &self,
         select: &ast::Select,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
     ) -> Result<Option<String>> {
         if let Some(bad) = self.one_select(&select.body.select, outer_visible_columns)? {
             return Ok(Some(bad));
@@ -5472,9 +5472,15 @@ impl DropColumnCheck<'_> {
                         .as_ref()
                         .map(|from| self.columns_visible_in_from(from))
                         .unwrap_or_default();
+                    let aliases: Vec<VisibleColumn> = self
+                        .clause_aliases(columns)?
+                        .all_names()
+                        .into_iter()
+                        .map(VisibleColumn::bare)
+                        .collect();
                     visible_columns = merge_column_lists(
                         &merge_column_lists(&visible_columns, &from_columns),
-                        &self.clause_aliases(columns)?.all_names(),
+                        &aliases,
                     );
                 }
                 visible_columns
@@ -5538,11 +5544,10 @@ impl DropColumnCheck<'_> {
                 alias.is_explicit() && normalize_ident(rules, alias.name().as_str()) == name
             }
             ast::ResultColumn::Expr(_, None) => false,
-            ast::ResultColumn::Star => from_columns.contains(&name),
-            ast::ResultColumn::TableStar(qualifier) => from_columns.contains(&format!(
-                "{}.{name}",
-                normalize_ident(rules, qualifier.as_str())
-            )),
+            ast::ResultColumn::Star => from_columns.contains(&VisibleColumn::bare(name.clone())),
+            ast::ResultColumn::TableStar(qualifier) => from_columns.contains(
+                &VisibleColumn::qualified(&normalize_ident(rules, qualifier.as_str()), &name),
+            ),
         })
     }
 
@@ -5554,9 +5559,9 @@ impl DropColumnCheck<'_> {
     fn upsert(&self, upsert: &ast::Upsert, table_name: &str) -> Result<Option<String>> {
         let rules = self.resolver.schema().ident_rules();
         let table_columns = self.table_columns(table_name, None).unwrap_or_default();
-        let mut visible_columns: Vec<String> = table_columns
+        let mut visible_columns: Vec<VisibleColumn> = table_columns
             .iter()
-            .map(|column| format!("excluded.{column}"))
+            .map(|column| VisibleColumn::qualified("excluded", column))
             .collect();
         visible_columns.extend(with_qualified_names(
             table_columns,
@@ -5588,7 +5593,7 @@ impl DropColumnCheck<'_> {
     fn one_select(
         &self,
         one_select: &ast::OneSelect,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
     ) -> Result<Option<String>> {
         match one_select {
             ast::OneSelect::Select {
@@ -5731,7 +5736,7 @@ impl DropColumnCheck<'_> {
     fn clause_expr(
         &self,
         expr: &ast::Expr,
-        visible_columns: &[String],
+        visible_columns: &[VisibleColumn],
         aliases: &ClauseAliases,
     ) -> Result<Option<String>> {
         let rules = self.resolver.schema().ident_rules();
@@ -5778,7 +5783,7 @@ impl DropColumnCheck<'_> {
                 continue;
             };
             let name = normalize_ident(rules, name.as_str());
-            if from_columns.contains(&name) {
+            if from_columns.contains(&VisibleColumn::bare(name.clone())) {
                 continue;
             }
             // SQLite reads the first alias with the name.
@@ -5855,10 +5860,10 @@ impl DropColumnCheck<'_> {
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
         aliases: Option<&ClauseAliases>,
-        table_call_visible_columns: &[String],
-        left_of_first: &[String],
+        table_call_visible_columns: &[VisibleColumn],
+        left_of_first: &[VisibleColumn],
     ) -> Result<Option<String>> {
         let on_scope = self.clause_scope(outer_visible_columns, left_of_first, Some(from_clause));
         self.list_items(
@@ -5877,10 +5882,10 @@ impl DropColumnCheck<'_> {
     fn list_items(
         &self,
         from_clause: &ast::FromClause,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
         aliases: Option<&ClauseAliases>,
-        table_call_visible_columns: &[String],
-        left_of_first: &[String],
+        table_call_visible_columns: &[VisibleColumn],
+        left_of_first: &[VisibleColumn],
         on_scope: &FromScope,
     ) -> Result<Option<String>> {
         let bad = match (
@@ -5954,14 +5959,14 @@ impl DropColumnCheck<'_> {
     fn using_column_error(
         &self,
         names: &[ast::Name],
-        left: &[String],
-        right: &[String],
+        left: &[VisibleColumn],
+        right: &[VisibleColumn],
     ) -> Option<String> {
         let rules = self.resolver.schema().ident_rules();
         names
             .iter()
             .find(|name| {
-                let name = normalize_ident(rules, name.as_str());
+                let name = VisibleColumn::bare(normalize_ident(rules, name.as_str()));
                 !left.contains(&name) || !right.contains(&name)
             })
             .map(|name| {
@@ -5975,8 +5980,8 @@ impl DropColumnCheck<'_> {
     fn select_table(
         &self,
         select_table: &ast::SelectTable,
-        outer_visible_columns: &[String],
-        table_call_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
+        table_call_visible_columns: &[VisibleColumn],
     ) -> Result<Option<String>> {
         match select_table {
             // As in SQLite, a subquery in FROM sees the columns of the query
@@ -6011,8 +6016,8 @@ impl DropColumnCheck<'_> {
     /// items, as the table of an UPDATE, which is one of the FROM items here.
     fn clause_scope(
         &self,
-        outer_visible_columns: &[String],
-        left_of_first: &[String],
+        outer_visible_columns: &[VisibleColumn],
+        left_of_first: &[VisibleColumn],
         from: Option<&ast::FromClause>,
     ) -> FromScope {
         let ambiguous = from
@@ -6025,7 +6030,11 @@ impl DropColumnCheck<'_> {
                 .unwrap_or_default(),
         )
         .into_iter()
-        .filter(|name| !ambiguous.contains(name))
+        .filter(|name| {
+            !name
+                .bare_column()
+                .is_some_and(|column| ambiguous.iter().any(|ambiguous| ambiguous == column))
+        })
         .collect();
         FromScope { names, ambiguous }
     }
@@ -6034,7 +6043,7 @@ impl DropColumnCheck<'_> {
     /// as the planner reads the groups in parentheses among them
     /// ([super::expand::from_scope_items]). So in `FROM x, (t) AS k`, `k.a`
     /// names the column `a` of `t`, and `t.a` names no column, as in SQLite.
-    fn columns_visible_in_from(&self, from_clause: &ast::FromClause) -> Vec<String> {
+    fn columns_visible_in_from(&self, from_clause: &ast::FromClause) -> Vec<VisibleColumn> {
         super::expand::from_scope_items(from_clause, from_clause.joins.len())
             .iter()
             .fold(Vec::new(), |visible, (item, _)| {
@@ -6051,14 +6060,14 @@ impl DropColumnCheck<'_> {
     fn ambiguous_columns_in_from(
         &self,
         from_clause: &ast::FromClause,
-        left_of_first: &[String],
+        left_of_first: &[VisibleColumn],
     ) -> Vec<String> {
         let rules = self.resolver.schema().ident_rules();
         // A name with a table name, as `t.a`, is no name without one.
         let mut seen: Vec<String> = left_of_first
             .iter()
-            .filter(|name| !name.contains('.'))
-            .cloned()
+            .filter_map(VisibleColumn::bare_column)
+            .map(str::to_string)
             .collect();
         let mut ambiguous: Vec<String> = Vec::new();
         for (item, join) in super::expand::from_scope_items(from_clause, from_clause.joins.len()) {
@@ -6066,8 +6075,9 @@ impl DropColumnCheck<'_> {
             // table name that the check adds, as `t.a`.
             let columns: Vec<String> = self
                 .select_table_visible_columns(&item)
-                .into_iter()
-                .filter(|name| !name.contains('.'))
+                .iter()
+                .filter_map(VisibleColumn::bare_column)
+                .map(str::to_string)
                 .collect();
             let natural = join.is_some_and(|join| {
                 matches!(
@@ -6094,7 +6104,7 @@ impl DropColumnCheck<'_> {
         ambiguous
     }
 
-    fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<String> {
+    fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<VisibleColumn> {
         match select_table {
             ast::SelectTable::Table(qualified_name, alias, _) => {
                 match self.cte_columns(qualified_name) {
@@ -6127,7 +6137,7 @@ impl DropColumnCheck<'_> {
                             alias.name().as_str(),
                         ),
                     ),
-                    None => columns,
+                    None => columns.into_iter().map(VisibleColumn::bare).collect(),
                 }
             }
             // A group of more items in parentheses keeps the names of its
@@ -6156,7 +6166,7 @@ impl DropColumnCheck<'_> {
         &self,
         qualified_name: &ast::QualifiedName,
         alias: Option<&ast::As>,
-    ) -> Vec<String> {
+    ) -> Vec<VisibleColumn> {
         let columns = self
             .table_columns(
                 qualified_name.name.as_str(),
@@ -6179,9 +6189,9 @@ impl DropColumnCheck<'_> {
                     normalize_ident(self.resolver.schema().ident_rules(), db_name.as_str());
                 // Without an alias, the qualifier is the name of the table.
                 visible.extend(
-                    columns
-                        .iter()
-                        .map(|column| format!("{database}.{qualifier}.{column}")),
+                    columns.iter().map(|column| {
+                        VisibleColumn::doubly_qualified(&database, &qualifier, column)
+                    }),
                 );
             }
         }
@@ -6214,13 +6224,13 @@ impl DropColumnCheck<'_> {
 
     /// Checks one expression node for a column reference that does not resolve
     /// after the DROP COLUMN, and returns that reference as written.
-    fn column_ref(&self, e: &ast::Expr, valid_columns: &[String]) -> Option<String> {
+    fn column_ref(&self, e: &ast::Expr, valid_columns: &[VisibleColumn]) -> Option<String> {
         let owning_table_columns = &self.owning_table_columns;
         let allow_bare_owning_columns = self.allow_bare_owning_columns;
         match e {
             ast::Expr::Id(col) | ast::Expr::Name(col) => {
                 let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
-                let is_visible = valid_columns.contains(&col_norm)
+                let is_visible = valid_columns.contains(&VisibleColumn::bare(col_norm.clone()))
                     || (allow_bare_owning_columns
                         && owning_table_columns
                             .as_ref()
@@ -6246,14 +6256,12 @@ impl DropColumnCheck<'_> {
                         }
                     }
                 } else {
-                    let qualified_col = format!("{ns_norm}.{col_norm}");
-                    if valid_columns.contains(&qualified_col) {
+                    if valid_columns.contains(&VisibleColumn::qualified(&ns_norm, &col_norm)) {
                         return None;
                     }
-                    let qualifier_prefix = format!("{ns_norm}.");
                     if valid_columns
                         .iter()
-                        .any(|valid| valid.starts_with(&qualifier_prefix))
+                        .any(|valid| valid.has_qualifier(None, &ns_norm))
                     {
                         return Some(format!("{ns}.{col}"));
                     }
@@ -6272,14 +6280,16 @@ impl DropColumnCheck<'_> {
                 let table_norm =
                     normalize_ident(self.resolver.schema().ident_rules(), table_name.as_str());
                 let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
-                let qualifier_prefix = format!("{database_norm}.{table_norm}.");
-                let qualified_col = format!("{qualifier_prefix}{col_norm}");
-                if valid_columns.contains(&qualified_col) {
+                if valid_columns.contains(&VisibleColumn::doubly_qualified(
+                    &database_norm,
+                    &table_norm,
+                    &col_norm,
+                )) {
                     return None;
                 }
                 if valid_columns
                     .iter()
-                    .any(|valid| valid.starts_with(&qualifier_prefix))
+                    .any(|valid| valid.has_qualifier(Some(&database_norm), &table_norm))
                 {
                     return Some(format!("{db_name}.{table_name}.{col}"));
                 }
@@ -6300,7 +6310,7 @@ impl DropColumnCheck<'_> {
     /// lookupName, a name such as `t.a` in a subquery names the column of
     /// the table also when a FROM item of the subquery is named `t` and has
     /// no column `a`.
-    fn command_table_visible_columns(&self, tbl_name: &ast::Name) -> Vec<String> {
+    fn command_table_visible_columns(&self, tbl_name: &ast::Name) -> Vec<VisibleColumn> {
         self.table_columns(tbl_name.as_str(), None)
             .map(|columns| {
                 with_qualified_names(
@@ -6385,7 +6395,7 @@ impl DropColumnCheck<'_> {
 struct FromScope {
     /// The names of the FROM items and of the queries around, without the
     /// names in `ambiguous`.
-    names: Vec<String>,
+    names: Vec<VisibleColumn>,
     /// The names without a table name that two FROM items have. As in
     /// SQLite's lookupName, such a name is ambiguous in the SELECT and in its
     /// subqueries that do not have it, also when a query around them has it.
@@ -6398,26 +6408,80 @@ impl FromScope {
     /// sees, as WHERE or an ON term. SQLite's lookupName reads an alias only
     /// for a name that no FROM item has, so an alias does not make an
     /// ambiguous name visible.
-    fn with_aliases(&self, aliases: &[String]) -> Vec<String> {
-        let aliases: Vec<String> = aliases
+    fn with_aliases(&self, aliases: &[String]) -> Vec<VisibleColumn> {
+        let aliases: Vec<VisibleColumn> = aliases
             .iter()
             .filter(|alias| !self.ambiguous.contains(alias))
             .cloned()
+            .map(VisibleColumn::bare)
             .collect();
         merge_column_lists(&self.names, &aliases)
     }
 }
 
+/// A name that reads a column in the DROP COLUMN check of a trigger, with
+/// its parts normalized: `a`, `t.a` or `main.t.a`. The parts stay apart, so
+/// the name `[t.a]` of a column named `t.a` is not the name `t.a` of the
+/// column `a` of the table `t`.
+#[derive(Clone, PartialEq, Eq)]
+struct VisibleColumn {
+    /// The database name of a name such as `main.t.a`. Only a name with a
+    /// table qualifier has one.
+    database: Option<String>,
+    /// The table qualifier of a name such as `t.a` or `main.t.a`.
+    table: Option<String>,
+    column: String,
+}
+
+impl VisibleColumn {
+    fn bare(column: String) -> Self {
+        Self {
+            database: None,
+            table: None,
+            column,
+        }
+    }
+
+    fn qualified(table: &str, column: &str) -> Self {
+        Self {
+            database: None,
+            table: Some(table.to_string()),
+            column: column.to_string(),
+        }
+    }
+
+    fn doubly_qualified(database: &str, table: &str, column: &str) -> Self {
+        Self {
+            database: Some(database.to_string()),
+            table: Some(table.to_string()),
+            column: column.to_string(),
+        }
+    }
+
+    /// The column name of a name without a table qualifier.
+    fn bare_column(&self) -> Option<&str> {
+        self.table.is_none().then_some(self.column.as_str())
+    }
+
+    /// Whether the name has the table qualifier `table`, and the database
+    /// name `database`.
+    fn has_qualifier(&self, database: Option<&str>, table: &str) -> bool {
+        self.table.as_deref() == Some(table) && self.database.as_deref() == database
+    }
+}
+
 /// `columns`, the names of the columns of a FROM item, and each of them with
 /// the qualifier `qualifier`, as `t.a`: the names that read these columns.
-fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<String> {
-    let qualified: Vec<String> = columns
+fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<VisibleColumn> {
+    let qualified: Vec<VisibleColumn> = columns
         .iter()
-        .map(|column| format!("{qualifier}.{column}"))
+        .map(|column| VisibleColumn::qualified(qualifier, column))
         .collect();
-    let mut names = columns;
-    names.extend(qualified);
-    names
+    columns
+        .into_iter()
+        .map(VisibleColumn::bare)
+        .chain(qualified)
+        .collect()
 }
 
 fn trigger_table_namespace(
@@ -6516,7 +6580,7 @@ fn has_window_function(expr: &ast::Expr) -> Result<bool> {
     Ok(found)
 }
 
-fn merge_column_lists(left: &[String], right: &[String]) -> Vec<String> {
+fn merge_column_lists(left: &[VisibleColumn], right: &[VisibleColumn]) -> Vec<VisibleColumn> {
     let mut result = left.to_vec();
     for col in right {
         if !result.contains(col) {
