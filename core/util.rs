@@ -1293,6 +1293,21 @@ pub(crate) fn trim_ascii_whitespace(s: &str) -> &str {
     }
 }
 
+/// Coerces a `Value` to an `i64` using SQLite's `MustBeInt` rules.
+pub(crate) fn value_to_integer(value: &Value) -> Option<i64> {
+    use crate::numeric::Numeric;
+    match value {
+        Value::Numeric(Numeric::Integer(i)) => Some(*i),
+        Value::Numeric(Numeric::Float(f)) => cast_real_to_integer(f64::from(*f)).ok(),
+        Value::Text(text) => match checked_cast_text_to_numeric(text.as_str(), true) {
+            Ok(Value::Numeric(Numeric::Integer(i))) => Some(i),
+            Ok(Value::Numeric(Numeric::Float(f))) => cast_real_to_integer(f64::from(f)).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// NUMERIC Casting a TEXT or BLOB value into NUMERIC yields either an INTEGER or a REAL result.
 /// If the input text looks like an integer (there is no decimal point nor exponent) and the value
 /// is small enough to fit in a 64-bit signed integer, then the result will be INTEGER.

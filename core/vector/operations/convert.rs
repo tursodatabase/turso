@@ -5,7 +5,7 @@ use crate::{
 };
 
 #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::Convert)]
-pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> Result<Vector> {
+pub(crate) fn vector_convert(v: Vector, target_type: VectorType) -> Result<Vector> {
     if v.vector_type == target_type {
         return Ok(v);
     }

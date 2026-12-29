@@ -6,7 +6,7 @@ use crate::types::IOResultOr;
 use crate::numeric::Numeric;
 use crate::{
     index_method::{
-        parse_patterns, BackingIndex, BackingSchema, BackingStoreOp, IndexMethod,
+        parse_patterns, BackingIndex, BackingSchema, BackingStoreOp, FloatOrd, IndexMethod,
         IndexMethodAttachment, IndexMethodConfiguration, IndexMethodContext, IndexMethodCursor,
         IndexMethodDefinition, TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME,
     },
@@ -77,21 +77,6 @@ enum RowWriteStep {
     ReadStats,
     /// Write the stats row `key` and move to the next component.
     UpdateStats,
-}
-
-#[derive(Debug, PartialEq)]
-struct FloatOrd(f64);
-
-impl Eq for FloatOrd {}
-impl PartialOrd for FloatOrd {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for FloatOrd {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
 }
 
 #[derive(Debug)]

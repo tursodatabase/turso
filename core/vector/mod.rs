@@ -10,7 +10,7 @@ pub mod operations;
 pub mod vector_types;
 use vector_types::*;
 
-fn parse_vector<'a>(
+pub(crate) fn parse_vector<'a>(
     value: &'a (impl AsValueRef + 'a),
     type_hint: Option<VectorType>,
 ) -> Result<Vector<'a>> {

@@ -412,7 +412,7 @@ SELECT vector_extract(
 ```
 
 <Note>
-By default, similarity searches use a linear scan over the table. An experimental sparse vector index method is available behind the `--experimental-index-method` flag; without it, consider limiting search to a subset of rows with a WHERE clause for large datasets.
+By default, similarity searches use a linear scan over the table. Experimental vector index methods (`USING diskann` for dense vectors and `USING toy_vector_sparse_ivf` for sparse vectors) are available behind the `--experimental-index-method` flag. See [CREATE INDEX](/docs/sql-reference/statements/create-index#using-method).
 </Note>
 
 ## See Also

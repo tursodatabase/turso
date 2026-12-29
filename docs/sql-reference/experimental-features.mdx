@@ -15,7 +15,7 @@ Some Turso features are still experimental and must be explicitly enabled before
 | Views | `views` | [CREATE VIEW](/docs/sql-reference/statements/create-view) and [CREATE MATERIALIZED VIEW](/docs/sql-reference/statements/create-materialized-view) |
 | Encryption | `encryption` | At-rest encryption using [open-time cipher/key options](/docs/sql-reference/pragmas#encryption) |
 | Sync Encryption | `sync_encryption` | Local encryption of synced replicas; also enables `encryption`. See [encrypted sync configuration](https://github.com/tursodatabase/turso/blob/main/sync/ENCRYPTION.md). |
-| Index Methods | `index_method` | [CREATE INDEX ... USING](/docs/sql-reference/statements/create-index#using-clause) for FTS and custom index types |
+| Index Methods | `index_method` | [CREATE INDEX ... USING](/docs/sql-reference/statements/create-index#using-method) for FTS, DiskANN dense vector search, and custom index types |
 | Autovacuum | `autovacuum` | Automatic database file compaction |
 | Vacuum | `vacuum` | In-place [VACUUM](/docs/sql-reference/statements/vacuum) compaction |
 | Attach | `attach` | [ATTACH DATABASE](/docs/sql-reference/statements/attach-database) and [DETACH DATABASE](/docs/sql-reference/statements/detach-database) |

@@ -1,3 +1,4 @@
+mod diskann;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 mod fts;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]

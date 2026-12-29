@@ -1095,6 +1095,7 @@ The `vector` extension is compatible with libSQL native vector search.
 | vector_distance_l2(x, y)                              | ✅ Yes    |Euclidean distance|
 | vector_concat(x, y)                            | ✅ Yes    |         |
 | vector_slice(x, start_index, end_index)        | ✅ Yes    |         |
+| CREATE INDEX ... USING diskann                 | ✅ Yes    | Experimental dense ANN vector index (`--experimental-index-method`) |
 
 ### Time
 
