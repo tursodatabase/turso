@@ -150,7 +150,7 @@ pub(crate) fn create_statement(
         }
         // As in PostgreSQL's ProcedureCreate, only an owner may replace the
         // function, and that comes before the checks of the new definition.
-        check_owner(conn, &schema, existing)?;
+        check_owner(conn, &schema, existing.owner, &existing.name)?;
         if existing_definition.return_type != definition.return_type {
             return Err(crate::error::sqlstate_error_with_hint(
                 ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -433,7 +433,7 @@ pub(crate) fn drop_statement(
             Some(function) => {
                 // PostgreSQL checks the owner of each function when it has
                 // found the function, before it looks for dependent objects.
-                check_owner(conn, &schema, &function)?;
+                check_owner(conn, &schema, function.owner, &function.name)?;
                 dropped.push(function);
             }
             None if stmt.if_exists => {}
@@ -489,21 +489,22 @@ pub(crate) fn drop_statement(
     }))
 }
 
-/// Fails when the current role is not an owner of `function`, as DROP
-/// FUNCTION and COMMENT ON FUNCTION need.
+/// Fails when the current role is not an owner of the function `name`, as DROP FUNCTION and
+/// COMMENT ON FUNCTION need.
 pub(crate) fn check_owner(
     conn: &Connection,
     schema: &Schema,
-    function: &SqlFunction,
+    owner: RoleId,
+    name: &str,
 ) -> turso_core::Result<()> {
     if conn.current_role_is_superuser()
-        || crate::roles::schema_roles(schema).has_privileges_of(conn.current_role(), function.owner)
+        || crate::roles::schema_roles(schema).has_privileges_of(conn.current_role(), owner)
     {
         return Ok(());
     }
     Err(sqlstate_error(
         ERRCODE_INSUFFICIENT_PRIVILEGE,
-        format!("must be owner of function {}", function.name),
+        format!("must be owner of function {name}"),
         None,
     ))
 }
@@ -847,34 +848,16 @@ impl SqlFunction {
         })
     }
 
-    /// The function, which is in `schema`, as an error message for `conn`
-    /// names it, as PostgreSQL's format_procedure does: its name and the
-    /// types of its parameters with a comma and no space between them. The
-    /// name has the schema when a name without one does not find the
-    /// function on the search path of `conn`, so that a statement with the
-    /// name from the message finds the function.
+    /// The function as an error message names it: see [function_signature].
     fn signature(&self, conn: &Connection, schema: &Schema) -> turso_core::Result<String> {
-        let definition = &self.definition;
-        let types = definition
-            .argument_types
-            .iter()
-            .map(|&oid| type_name(conn, schema, oid))
-            .collect::<turso_core::Result<Vec<String>>>()?;
-        let is_visible = find_function(
+        function_signature(
             conn,
             schema,
-            None,
+            self.oid,
+            self.namespace,
             &self.name,
-            Some(definition.argument_types.clone()),
-            true,
-        )?
-        .is_some_and(|found| found.oid == self.oid);
-        let name = if is_visible {
-            self.name.clone()
-        } else {
-            format!("{}.{}", self.schema_name(schema)?, self.name)
-        };
-        Ok(format!("{name}({})", types.join(",")))
+            &self.definition.argument_types,
+        )
     }
 
     /// Whether the parameter types are `types`.
@@ -1033,6 +1016,43 @@ fn numbered_parameters(
         Ok(WalkControl::Continue)
     })?;
     Ok(body)
+}
+
+/// The function `oid`, which is in schema `namespace` of `schema`, as an error message for
+/// `conn` names it, as PostgreSQL's format_procedure does: its name and the types of its
+/// parameters with a comma and no space between them. The name has the schema when a name
+/// without one does not find the function on the search path of `conn`, so that a statement with
+/// the name from the message finds the function.
+fn function_signature(
+    conn: &Connection,
+    schema: &Schema,
+    oid: i64,
+    namespace: NamespaceId,
+    name: &str,
+    argument_types: &[Oid],
+) -> turso_core::Result<String> {
+    let types = argument_types
+        .iter()
+        .map(|&oid| type_name(conn, schema, oid))
+        .collect::<turso_core::Result<Vec<String>>>()?;
+    let is_visible = find_function(
+        conn,
+        schema,
+        None,
+        name,
+        Some(argument_types.to_vec()),
+        true,
+    )?
+    .is_some_and(|found| found.oid == oid);
+    let name = if is_visible {
+        name.to_string()
+    } else {
+        let schema_name = schema.namespace_name(namespace).ok_or_else(|| {
+            LimboError::InternalError(format!("function {name} is in a schema without a name"))
+        })?;
+        format!("{schema_name}.{name}")
+    };
+    Ok(format!("{name}({})", types.join(",")))
 }
 
 /// The name of type `oid` for a message: schema-qualified when the search path does not find
