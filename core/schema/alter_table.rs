@@ -10,6 +10,7 @@ use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
 use crate::translate::plan::{
     left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
+    UnqualifiedColumnSources,
 };
 use crate::util::normalize_ident;
 use crate::{
@@ -1227,8 +1228,19 @@ mod rename_column_view {
                 name.qualifier,
                 &self.old_column_norm,
             );
-            let FoundFromItem::Item(item) = found else {
-                return Ok(false);
+            let item = match found {
+                FoundFromItem::Item(item) => item,
+                FoundFromItem::Ambiguous => {
+                    check_merged_name(
+                        rules,
+                        &scopes,
+                        &name,
+                        &self.old_column_norm,
+                        &self.new_column_norm,
+                    )?;
+                    return Ok(false);
+                }
+                FoundFromItem::NotFound => return Ok(false),
             };
             check_renamed_name(
                 rules,
@@ -1920,6 +1932,47 @@ pub(crate) fn check_renamed_name(
     }
 }
 
+/// Refuses the rename of the column `old_column` to `new_column` when
+/// `name`, a name of `old_column` among `scopes`, as [check_renamed_name] has
+/// them, names the value that a FULL JOIN merges from the columns of more
+/// items, as `c` in `SELECT c FROM u NATURAL FULL JOIN u AS k`, and each of
+/// these items gives the column the new name. SQLite's rename does not change
+/// such a name, which then names no column, so SQLite refuses the rename. Both
+/// column names are normalized.
+pub(crate) fn check_merged_name(
+    rules: &dyn IdentRules,
+    scopes: &[&[RenameFromItem]],
+    name: &RenamedName,
+    old_column: &str,
+    new_column: &str,
+) -> Result<()> {
+    let names_merged_value = first_column_sources(
+        rules,
+        scopes.iter().copied(),
+        name.database,
+        name.qualifier,
+        old_column,
+    )
+    .is_some_and(|(_, found)| !found.ambiguous && found.sources.len() > 1);
+    if !names_merged_value {
+        return Ok(());
+    }
+    let renamed = renamed_scopes(rules, scopes, old_column, new_column);
+    match find_from_item(
+        rules,
+        renamed.iter().map(Vec::as_slice),
+        name.database,
+        name.qualifier,
+        old_column,
+    ) {
+        FoundFromItem::NotFound => Err(LimboError::UndefinedColumn(format!(
+            "no such column: {}",
+            name.written
+        ))),
+        FoundFromItem::Item(_) | FoundFromItem::Ambiguous => Ok(()),
+    }
+}
+
 /// Checks `name`, a name of the column `new_column` among `scopes`, as
 /// [check_renamed_name] has them, in a rename of the column `old_column` to
 /// `new_column`. Both column names are normalized. SQLite looks each name up
@@ -2330,30 +2383,13 @@ pub(crate) fn find_from_item<'a>(
     column: &str,
 ) -> FoundFromItem<'a> {
     let scopes: Vec<&'a [RenameFromItem]> = scopes.into_iter().collect();
-    for scope in &scopes {
-        // The qualifiers choose the items first, as in lookupName, and the
-        // rule of the merged columns decides between them.
-        let found = unqualified_column_sources(
-            rules,
-            scope,
-            column,
-            |item| item.join_info.as_ref(),
-            |item| {
-                if item.can_name(database, qualifier, column) {
-                    ColumnLookup::Found(0)
-                } else {
-                    ColumnLookup::Missing
-                }
-            },
-        );
-        if found.ambiguous {
-            return FoundFromItem::Ambiguous;
-        }
-        match found.sources.as_slice() {
-            [] => {}
-            &[(index, _)] => return FoundFromItem::Item(&scope[index]),
-            _ => return FoundFromItem::Ambiguous,
-        }
+    if let Some((scope, found)) =
+        first_column_sources(rules, scopes.iter().copied(), database, qualifier, column)
+    {
+        return match found.sources.as_slice() {
+            &[(index, _)] if !found.ambiguous => FoundFromItem::Item(&scope[index]),
+            _ => FoundFromItem::Ambiguous,
+        };
     }
     if qualifier.is_some() {
         for scope in &scopes {
@@ -2377,6 +2413,36 @@ pub(crate) fn find_from_item<'a>(
         }
     }
     FoundFromItem::NotFound
+}
+
+/// The first scope of `scopes` where a name of the column `column`, with the
+/// table qualifier `qualifier` and the database qualifier `database`, names an
+/// item, and what it names there, see [find_from_item]: the qualifiers choose
+/// the items first, as in lookupName, and the rule of the merged columns
+/// decides between them. None when no scope has such an item.
+fn first_column_sources<'a>(
+    rules: &dyn IdentRules,
+    scopes: impl IntoIterator<Item = &'a [RenameFromItem]>,
+    database: Option<&str>,
+    qualifier: Option<&str>,
+    column: &str,
+) -> Option<(&'a [RenameFromItem], UnqualifiedColumnSources)> {
+    scopes.into_iter().find_map(|scope| {
+        let found = unqualified_column_sources(
+            rules,
+            scope,
+            column,
+            |item| item.join_info.as_ref(),
+            |item| {
+                if item.can_name(database, qualifier, column) {
+                    ColumnLookup::Found(0)
+                } else {
+                    ColumnLookup::Missing
+                }
+            },
+        );
+        (found.ambiguous || !found.sources.is_empty()).then_some((scope, found))
+    })
 }
 
 /// The result aliases of a SELECT with the result columns `columns`, as one

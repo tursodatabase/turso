@@ -1517,6 +1517,29 @@ expect {
     7
 }
 
+# When each table of a FULL JOIN gives the column of the value that the join
+# merges the new name, a name of that value names no column after the rename,
+# and the rename fails, as in SQLite.
+test rename-column-fails-when-each-table-of-a-full-join-value-takes-the-new-name {
+    CREATE TABLE u(c, d);
+    CREATE VIEW v AS SELECT c FROM u NATURAL FULL JOIN u AS k;
+    ALTER TABLE u RENAME COLUMN c TO q;
+}
+expect error {
+    error in view v after rename: no such column: c
+}
+
+test rename-column-fails-when-each-table-of-a-full-join-value-of-a-trigger-takes-the-new-name {
+    CREATE TABLE u(c, d);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON ev BEGIN INSERT INTO log SELECT c FROM u NATURAL FULL JOIN u AS k; END;
+    ALTER TABLE u RENAME COLUMN c TO q;
+}
+expect error {
+    error in trigger tr after rename: no such column: c
+}
+
 # The ORDER BY terms of a view and a trigger find a column that a NATURAL
 # join shares in the same way.
 test rename-column-renames-order-by-terms-over-a-natural-join {

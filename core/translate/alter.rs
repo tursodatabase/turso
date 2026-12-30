@@ -23,8 +23,8 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        check_name_of_new_column, check_renamed_name, find_from_item, item_qualifier,
-        order_by_term_looks_up_names, rename_identifiers, result_alias_item,
+        check_merged_name, check_name_of_new_column, check_renamed_name, find_from_item,
+        item_qualifier, order_by_term_looks_up_names, rename_identifiers, result_alias_item,
         rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
         FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
     },
@@ -4709,7 +4709,22 @@ impl TriggerColumnRename<'_> {
                         }
                         return Ok(());
                     }
-                    FoundFromItem::Ambiguous => return Ok(()),
+                    FoundFromItem::Ambiguous => {
+                        if let Some(new_col_norm) = mode.rewritten_name() {
+                            check_merged_name(
+                                rules,
+                                &from_target_qualifiers.lookup_scopes(),
+                                &RenamedName {
+                                    database: database.as_deref(),
+                                    qualifier: Some(&ns_norm),
+                                    written: &error_column_ref,
+                                },
+                                old_col_norm,
+                                new_col_norm,
+                            )?;
+                        }
+                        return Ok(());
+                    }
                     FoundFromItem::NotFound => {}
                 }
 
@@ -4802,7 +4817,22 @@ impl TriggerColumnRename<'_> {
                         }
                         item.renames_column
                     }
-                    FoundFromItem::Ambiguous => false,
+                    FoundFromItem::Ambiguous => {
+                        if let Some(new_col_norm) = mode.rewritten_name() {
+                            check_merged_name(
+                                rules,
+                                &from_target_qualifiers.lookup_scopes(),
+                                &RenamedName {
+                                    database: None,
+                                    qualifier: None,
+                                    written: col.as_str(),
+                                },
+                                old_col_norm,
+                                new_col_norm,
+                            )?;
+                        }
+                        false
+                    }
                     FoundFromItem::NotFound => {
                         names_without_item_read_trigger_table
                             && is_renaming_trigger_table
