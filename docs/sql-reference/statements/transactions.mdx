@@ -47,6 +47,12 @@ BEGIN IMMEDIATE;
 BEGIN IMMEDIATE TRANSACTION;
 ```
 
+<Info>
+While `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` waits for I/O or for a lock, a write statement on the same connection returns `SQLITE_BUSY`.
+
+When a write statement on the same connection is still in progress, for example an `INSERT ... RETURNING` that has more rows to return, `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` use the transaction of that statement and lock the databases that it has not locked. The changes of that statement then become part of the new transaction. While `BEGIN` waits for I/O to do this, every other statement on the same connection returns `SQLITE_BUSY`. `BEGIN` itself returns `SQLITE_BUSY` if that statement has not opened its transaction yet.
+</Info>
+
 ## COMMIT / END
 
 The COMMIT statement (or its alias END) finalizes the transaction and writes all changes to the database. Once committed, changes are durable and visible to other connections.

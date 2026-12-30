@@ -57,6 +57,16 @@ fn finish(io: &QueuedIo, stmt: &mut Statement) {
     assert!(finish_rows(io, stmt).is_empty(), "expected no row");
 }
 
+fn step_to_row(io: &QueuedIo, stmt: &mut Statement) {
+    let result = step_past_io(io, stmt).unwrap();
+    assert!(matches!(result, StepResult::Row), "got {result:?}");
+}
+
+fn step_to_busy(io: &QueuedIo, stmt: &mut Statement) {
+    let result = step_past_io(io, stmt).unwrap();
+    assert!(matches!(result, StepResult::Busy), "got {result:?}");
+}
+
 /// Runs the statement to its end and returns the first column of its rows.
 fn finish_rows(io: &QueuedIo, stmt: &mut Statement) -> Vec<i64> {
     let mut rows = Vec::new();
@@ -78,6 +88,20 @@ fn step_past_io(io: &QueuedIo, stmt: &mut Statement) -> turso_core::Result<StepR
             result => return result,
         }
     }
+}
+
+/// Steps the statement to its I/O point number `wait`, counted from 1. Returns
+/// false if the statement has fewer I/O points.
+fn step_to_wait(io: &QueuedIo, stmt: &mut Statement, wait: usize) -> bool {
+    for waits in 1..=wait {
+        if !matches!(stmt.step().unwrap(), StepResult::IO) {
+            return false;
+        }
+        if waits < wait {
+            io.step_one().unwrap();
+        }
+    }
+    true
 }
 
 /// Two write statements take turns, and one queued request runs between the
@@ -318,5 +342,328 @@ fn ended_commit_does_not_block_other_statements() {
         conn.execute("INSERT INTO seed VALUES (2)").unwrap();
         let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM seed");
         assert_eq!(rows, [(2,)], "fail={fail}");
+    }
+}
+
+/// BEGIN IMMEDIATE is the one writer of its connection from its first I/O
+/// point to its end. It opens a write transaction on each attached database
+/// too, and creates page 1 of a new one.
+#[test]
+fn begin_immediate_is_the_one_writer() {
+    let cases: [(&[&str], &str, &str); 6] = [
+        (&[], "BEGIN IMMEDIATE", "BEGIN IMMEDIATE"),
+        (&[], "BEGIN IMMEDIATE", "CREATE TABLE aux.u(x)"),
+        (&[], "CREATE TABLE aux.u(x)", "BEGIN IMMEDIATE"),
+        (&[], "BEGIN IMMEDIATE", "SAVEPOINT s"),
+        (&["BEGIN"], "BEGIN IMMEDIATE", "COMMIT"),
+        (&["BEGIN"], "BEGIN IMMEDIATE", "ROLLBACK"),
+    ];
+    for seed in [true, false] {
+        for (case, (setup, first, second)) in cases.into_iter().enumerate() {
+            let io = Arc::new(QueuedIo::new());
+            let path = format!("begin-immediate-{seed}-{case}.db");
+            let (db, conn) = open(&io, &path);
+            if seed {
+                conn.execute("CREATE TABLE seed(x)").unwrap();
+            }
+            conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
+            for sql in setup {
+                conn.execute(sql).unwrap();
+            }
+            let mut first_stmt = conn.prepare(first).unwrap();
+            let mut second_stmt = conn.prepare(second).unwrap();
+            let mut rejected = false;
+            loop {
+                match first_stmt.step() {
+                    Ok(StepResult::IO) => {}
+                    Ok(StepResult::Done) => break,
+                    Err(LimboError::TransactionAlreadyActive) if !setup.is_empty() => break,
+                    result => panic!("{first} before {second}: {result:?}"),
+                }
+                let result = second_stmt.step();
+                assert!(is_rejected(&result), "{second} in {first}: {result:?}");
+                rejected = true;
+                io.step_one().unwrap();
+            }
+            assert!(rejected, "{first} never waited for I/O");
+
+            // The first statement ended but is not reset. It no longer
+            // blocks the writes of the connection.
+            conn.execute("CREATE TABLE IF NOT EXISTS aux.u(x)").unwrap();
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            if !conn.get_auto_commit() {
+                conn.execute("COMMIT").unwrap();
+            }
+            let observer = connect(&db);
+            observer.execute("INSERT INTO t VALUES (1)").unwrap();
+        }
+    }
+}
+
+/// Opens a database with two attached ones, and creates `table`. Nothing is in
+/// `empty`, so BEGIN IMMEDIATE must create its page 1.
+fn open_with_attached(
+    io: &Arc<QueuedIo>,
+    path: &str,
+    table: &str,
+) -> (Arc<Connection>, Arc<Connection>) {
+    let (db, conn) = open(io, path);
+    let observer = connect(&db);
+    for conn in [&conn, &observer] {
+        conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
+        conn.execute(format!("ATTACH '{path}-empty' AS empty"))
+            .unwrap();
+    }
+    conn.execute(format!("CREATE TABLE {table}(x)")).unwrap();
+    (conn, observer)
+}
+
+/// Another connection cannot write to a database that `open_with_attached` opens.
+fn assert_databases_are_locked(other: &Arc<Connection>, path: &str) {
+    for schema in ["main", "aux", "empty"] {
+        let result = other.execute(format!("CREATE TABLE {schema}.other(x)"));
+        assert!(
+            matches!(result, Err(LimboError::Busy)),
+            "{path}: {schema} is not locked: {result:?}"
+        );
+    }
+}
+
+/// BEGIN IMMEDIATE uses the transaction of an INSERT that has more rows to
+/// return, and locks the databases that the INSERT has not locked. The INSERT
+/// cannot end the transaction while BEGIN waits for I/O.
+#[test]
+fn begin_immediate_locks_the_databases_that_the_active_writer_did_not_lock() {
+    for begin_sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        for table in ["main.t", "aux.t", "temp.t"] {
+            let io = Arc::new(QueuedIo::new());
+            let path = format!("begin-joins-{begin_sql}-{table}.db");
+            let (conn, observer) = open_with_attached(&io, &path, table);
+            let insert_sql = format!("INSERT INTO {table} VALUES (1), (2) RETURNING x");
+            let mut insert = conn.prepare(insert_sql).unwrap();
+            step_to_row(&io, &mut insert);
+
+            let mut begin = conn.prepare(begin_sql).unwrap();
+            let mut select = conn.prepare(format!("SELECT x FROM {table}")).unwrap();
+            let mut waited = false;
+            while matches!(begin.step().unwrap(), StepResult::IO) {
+                for (name, stmt) in [("INSERT", &mut insert), ("SELECT", &mut select)] {
+                    let result = stmt.step();
+                    assert!(is_rejected(&result), "{path}: {name} got {result:?}");
+                }
+                waited = true;
+                io.step_one().unwrap();
+            }
+            assert!(waited, "{path}: BEGIN never waited for I/O");
+            assert!(!conn.get_auto_commit());
+            assert_eq!(finish_rows(&io, &mut insert), [2], "{path}");
+
+            assert_databases_are_locked(&observer, &path);
+            if table != "temp.t" {
+                let count: Vec<(i64,)> =
+                    observer.exec_rows(&format!("SELECT count(*) FROM {table}"));
+                assert_eq!(count, [(0,)], "{path}: the INSERT must not commit");
+            }
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(finish_rows(&io, &mut select), [1, 2], "{path}");
+            for schema in ["main", "aux", "empty"] {
+                observer
+                    .execute(format!("CREATE TABLE {schema}.other(x)"))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// The caller resets the INSERT or the BEGIN at each I/O point of a BEGIN
+/// IMMEDIATE that uses the transaction of the INSERT.
+#[test]
+fn reset_while_begin_immediate_uses_the_transaction_of_a_writer() {
+    for table in ["main.t", "aux.t", "temp.t"] {
+        for reset_begin in [false, true] {
+            for wait in 1.. {
+                let io = Arc::new(QueuedIo::new());
+                let path = format!("begin-joins-reset-{table}-{reset_begin}-{wait}.db");
+                let (conn, observer) = open_with_attached(&io, &path, table);
+                let insert_sql = format!("INSERT INTO {table} VALUES (1), (2) RETURNING x");
+                let mut insert = conn.prepare(insert_sql).unwrap();
+                step_to_row(&io, &mut insert);
+                let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
+                if !step_to_wait(&io, &mut begin, wait) {
+                    assert!(wait > 1, "{path}: BEGIN never waited for I/O");
+                    break;
+                }
+
+                if reset_begin {
+                    begin.reset().unwrap();
+                    assert_eq!(finish_rows(&io, &mut insert), [2], "{path}");
+                    assert!(conn.get_auto_commit());
+                } else {
+                    // The INSERT has returned a row, so its reset commits it.
+                    insert.reset().unwrap();
+                    finish(&io, &mut begin);
+                    assert!(!conn.get_auto_commit());
+                    assert_databases_are_locked(&observer, &path);
+                    conn.execute("ROLLBACK").unwrap();
+                }
+                let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT x FROM {table}"));
+                assert_eq!(rows, [(1,), (2,)], "{path}");
+                for schema in ["main", "aux", "empty"] {
+                    observer
+                        .execute(format!("CREATE TABLE {schema}.other(x)"))
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// The caller resets an INSERT that has written nothing or only a part of its
+/// rows, while a BEGIN IMMEDIATE that uses its transaction waits for I/O. The
+/// INSERT rolls back, and BEGIN opens its own transaction.
+#[test]
+fn begin_immediate_continues_after_the_active_writer_rolls_back() {
+    let mut joined = 0;
+    for insert_waits in 1.. {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("begin-joins-rollback-{insert_waits}.db");
+        let (setup, observer) = open_with_attached(&io, &path, "main.t");
+        setup.execute("CREATE TABLE u(x)").unwrap();
+        setup.execute("INSERT INTO u VALUES (1), (2)").unwrap();
+        // The page cache of this connection is empty.
+        let conn = observer;
+        let mut insert = conn.prepare("INSERT INTO t SELECT x FROM u").unwrap();
+        conn.get_pager().clear_page_cache(false);
+        if !step_to_wait(&io, &mut insert, insert_waits) {
+            break;
+        }
+        let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
+        match begin.step() {
+            Ok(StepResult::IO) => joined += 1,
+            Err(LimboError::StatementsInProgress(_)) => continue,
+            result => panic!("{path}: BEGIN got {result:?}"),
+        }
+        insert.reset().unwrap();
+        finish(&io, &mut begin);
+        assert_databases_are_locked(&setup, &path);
+        conn.execute("INSERT INTO t VALUES (3)").unwrap();
+        conn.execute("COMMIT").unwrap();
+        let rows: Vec<(i64,)> = setup.exec_rows("SELECT x FROM t");
+        assert_eq!(rows, [(3,)], "{path}");
+    }
+    assert!(joined > 0, "BEGIN never used the transaction of the INSERT");
+}
+
+/// BEGIN IMMEDIATE is busy on an attached database while it uses the
+/// transaction of an INSERT. The INSERT then commits and releases its locks,
+/// so BEGIN must lock every database again when it retries.
+#[test]
+fn busy_begin_immediate_locks_again_after_the_active_writer_commits() {
+    for next_writer in [false, true] {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("begin-joins-busy-{next_writer}.db");
+        let (conn, blocker) = open_with_attached(&io, &path, "main.t");
+        conn.execute("CREATE TABLE aux.u(x)").unwrap();
+        blocker.execute("BEGIN").unwrap();
+        blocker.execute("INSERT INTO aux.u VALUES (1)").unwrap();
+
+        let insert_sql = "INSERT INTO t VALUES (1), (2) RETURNING x";
+        let mut insert = conn.prepare(insert_sql).unwrap();
+        step_to_row(&io, &mut insert);
+        let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
+        step_to_busy(&io, &mut begin);
+        assert_eq!(finish_rows(&io, &mut insert), [2]);
+        assert!(conn.get_auto_commit());
+        blocker.execute("COMMIT").unwrap();
+        let rows: Vec<(i64,)> = blocker.exec_rows("SELECT x FROM t");
+        assert_eq!(rows, [(1,), (2,)], "the INSERT committed");
+
+        // The retry can use the transaction of another write statement.
+        let mut next = conn
+            .prepare("INSERT INTO aux.u VALUES (3), (4) RETURNING x")
+            .unwrap();
+        if next_writer {
+            step_to_row(&io, &mut next);
+        }
+        finish(&io, &mut begin);
+        for table in ["t", "aux.u"] {
+            let result = blocker.execute(format!("INSERT INTO {table} VALUES (5)"));
+            assert!(
+                matches!(result, Err(LimboError::Busy)),
+                "{path}: {table} is not locked: {result:?}"
+            );
+        }
+        if next_writer {
+            assert_eq!(finish_rows(&io, &mut next), [4]);
+        }
+        conn.execute("COMMIT").unwrap();
+        blocker.execute("INSERT INTO t VALUES (5)").unwrap();
+    }
+}
+
+/// BEGIN IMMEDIATE that is busy on an attached database keeps its write
+/// transaction on the main database, so it is still the one writer.
+#[test]
+fn busy_begin_immediate_is_the_one_writer() {
+    for retry in [true, false] {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("busy-begin-immediate-{retry}.db");
+        let (db, conn) = open(&io, &path);
+        let blocker = connect(&db);
+        for conn in [&conn, &blocker] {
+            conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
+        }
+        conn.execute("CREATE TABLE seed(x)").unwrap();
+        conn.execute("CREATE TABLE aux.seed(x)").unwrap();
+        blocker.execute("BEGIN").unwrap();
+        blocker.execute("INSERT INTO aux.seed VALUES (1)").unwrap();
+
+        let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
+        step_to_busy(&io, &mut begin);
+        let mut insert = conn.prepare("INSERT INTO seed VALUES (1)").unwrap();
+        let result = insert.step();
+        assert!(is_rejected(&result), "INSERT got {result:?}");
+        blocker.execute("ROLLBACK").unwrap();
+
+        if retry {
+            finish(&io, &mut begin);
+            // The main database is locked since the first attempt.
+            assert!(matches!(
+                blocker.execute("INSERT INTO seed VALUES (2)"),
+                Err(LimboError::Busy)
+            ));
+            finish(&io, &mut insert);
+            conn.execute("COMMIT").unwrap();
+        } else {
+            begin.reset().unwrap();
+        }
+        blocker.execute("INSERT INTO seed VALUES (2)").unwrap();
+    }
+}
+
+/// COMMIT and ROLLBACK are rejected while a statement of the transaction
+/// waits for its write transaction. BEGIN IMMEDIATE fails in the end, because
+/// a transaction is open, but it opens the write transaction first.
+#[test]
+fn commit_while_a_write_transaction_starts() {
+    for start in ["CREATE TABLE t(x)", "BEGIN IMMEDIATE"] {
+        for end in ["COMMIT", "ROLLBACK"] {
+            let io = Arc::new(QueuedIo::new());
+            let (_db, conn) = open(&io, &format!("{end}-and-{start}.db"));
+            conn.execute("BEGIN").unwrap();
+            let mut start_stmt = conn.prepare(start).unwrap();
+            step_to_first_write(&io, &mut start_stmt);
+            let mut end_stmt = conn.prepare(end).unwrap();
+            let result = end_stmt.step();
+            assert!(is_rejected(&result), "{end} in {start}: {result:?}");
+            match step_past_io(&io, &mut start_stmt) {
+                Ok(StepResult::Done) | Err(LimboError::TransactionAlreadyActive) => {}
+                result => panic!("{start}: {result:?}"),
+            }
+            drop(end_stmt);
+            conn.execute(end).unwrap();
+            conn.execute("CREATE TABLE IF NOT EXISTS t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        }
     }
 }
