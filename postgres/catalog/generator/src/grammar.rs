@@ -12,6 +12,7 @@ pub(crate) enum Statement<'src> {
         name: &'src str,
         /// The oid of the catalog, its row in `pg_class`.
         oid: u32,
+        shared: bool,
         columns: Vec<Column>,
     },
     Open(&'src str),
@@ -63,17 +64,28 @@ pub(crate) fn file_parser<'src>(
 /// ```
 ///
 /// The number after the catalog name is its oid. The words after the oid
-/// are storage options, which the generator does not use.
+/// are options. `shared_relation` marks a catalog that all databases of a
+/// server share. The generator does not use the others.
 fn create_parser<'src>() -> impl Parser<'src, &'src str, Statement<'src>, ParseError<'src>> {
+    let shared = none_of('\n')
+        .repeated()
+        .to_slice()
+        .map(|options: &str| options.split(' ').any(|option| option == "shared_relation"));
+
     just("create ")
         .ignore_then(word())
         .then_ignore(just(' '))
         .then(text::int(10).from_str::<u32>().unwrapped())
-        .then_ignore(none_of('\n').repeated())
+        .then(shared)
         .then_ignore(just("\n (\n"))
         .then(column_parser().then_ignore(just('\n')).repeated().collect())
         .then_ignore(just(" )"))
-        .map(|((name, oid), columns)| Statement::Create { name, oid, columns })
+        .map(|(((name, oid), shared), columns)| Statement::Create {
+            name,
+            oid,
+            shared,
+            columns,
+        })
 }
 
 /// One line of a column list: `name = type`, then `FORCE NOT NULL` or
