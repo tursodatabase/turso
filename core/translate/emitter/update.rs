@@ -1390,10 +1390,9 @@ fn emit_update_insns<'a>(
             // Only read OLD row values when triggers or FK cascades need them
             let columns = target_table.table.columns();
             let old_registers: Option<Vec<usize>> = if needs_old_registers {
-                // A virtual column allocates more registers to compute its
-                // value, so allocate the registers of all columns first. The
-                // foreign key actions read the OLD row as one register for each
-                // column, in declaration order.
+                // A virtual column allocates more registers to compute its value, so
+                // allocate the registers of all columns first. The foreign key actions
+                // read the OLD row as one register for each column, in declaration order.
                 let first_reg = program.alloc_registers(col_len);
                 let mut regs: Vec<usize> = (first_reg..first_reg + col_len).collect();
                 emit_row_from_cursor(
@@ -1423,9 +1422,9 @@ fn emit_update_insns<'a>(
                     &layout,
                     StatementValues::Given,
                 )?;
-                // NEW row values are already in 'start' registers. If the rowid
-                // is being updated (INTEGER PRIMARY KEY in SET clause), use the
-                // new rowid register; otherwise use the current rowid (beg).
+                // NEW row values are already in 'start' registers.
+                // If the rowid is being updated (INTEGER PRIMARY KEY in SET clause),
+                // use the new rowid register; otherwise use the current rowid (beg).
                 let new_rowid_reg = effective_rowid_reg;
 
                 // Compute virtual columns for NEW values.
@@ -1461,8 +1460,7 @@ fn emit_update_insns<'a>(
                     &row,
                 )?;
 
-                // BEFORE UPDATE Triggers may have altered the btree so we need
-                // to seek again.
+                // BEFORE UPDATE Triggers may have altered the btree so we need to seek again.
                 program.emit_insn(Insn::NotExists {
                 cursor: target_table_cursor_id,
                 rowid_reg: beg,
@@ -1472,9 +1470,8 @@ fn emit_update_insns<'a>(
             });
 
                 if has_after_triggers {
-                    // Preserve pseudo-row 'OLD' for AFTER triggers by copying
-                    // to new registers (since registers might be overwritten
-                    // during trigger execution)
+                    // Preserve pseudo-row 'OLD' for AFTER triggers by copying to new registers
+                    // (since registers might be overwritten during trigger execution)
                     let preserved: Vec<usize> = old_registers
                         .iter()
                         .map(|old_reg| {
@@ -1494,23 +1491,25 @@ fn emit_update_insns<'a>(
                     Some(old_registers)
                 }
             } else {
-                // No BEFORE triggers — pass through whatever old_registers we
-                // have
+                // No BEFORE triggers — pass through whatever old_registers we have
                 old_registers
             }
         } else {
             None
         };
 
-    // If BEFORE UPDATE triggers fired, they may have modified the row being
-    // updated. According to the SQLite documentation, the behavior in these
-    // cases is undefined: https://sqlite.org/lang_createtrigger.html However,
-    // based on fuzz testing and observations, the logic seems to be: The values
-    // that are NOT referred to in SET clauses will be evaluated again, and
-    // values in SET clauses are evaluated using the old values. sqlite> create
-    // table t(c0,c1,c2); sqlite> create trigger tu before update on t begin
-    // update t set c1=666, c2=666; end; sqlite> insert into t values (1,1,1);
-    // sqlite> update t set c0 = c1+1; sqlite> select * from t; 2|666|666
+    // If BEFORE UPDATE triggers fired, they may have modified the row being updated.
+    // According to the SQLite documentation, the behavior in these cases is undefined:
+    // https://sqlite.org/lang_createtrigger.html
+    // However, based on fuzz testing and observations, the logic seems to be:
+    // The values that are NOT referred to in SET clauses will be evaluated again,
+    // and values in SET clauses are evaluated using the old values.
+    // sqlite> create table t(c0,c1,c2);
+    // sqlite> create trigger tu before update on t begin update t set c1=666, c2=666; end;
+    // sqlite> insert into t values (1,1,1);
+    // sqlite> update t set c0 = c1+1;
+    // sqlite> select * from t;
+    // 2|666|666
     if target_table.table.btree().is_some() && has_before_triggers {
         let skip_set_clauses = true;
         // Re-read non-SET columns (triggers may have changed them).
