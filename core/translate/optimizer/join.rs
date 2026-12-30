@@ -673,8 +673,9 @@ fn join_lhs_and_rhs(
     //   filters by materializing rowids.
     // - The probe table does not use a selective seek that we prefer to keep
     //   (see [InnerBtreeRead::SelectiveSeek]).
-    // - No seek of the probe table has a bound that is the same for each row,
-    //   such as `b.id > 10`.
+    // - The best read of the probe table does not seek with a bound that is
+    //   the same for each row, such as `b.id > 10`, also when a temporary
+    //   index replaced that read.
     // - The build table has no remaining constraints from prior tables that are
     //   not already consumed as hash-join keys in earlier hash joins.
     if let Some(lhs) = lhs {
@@ -704,21 +705,20 @@ fn join_lhs_and_rhs(
         );
         let log_hash_join_checks = tracing::enabled!(tracing::Level::DEBUG);
         // A hash join reads every row of the probe table. A seek with constant
-        // bounds reads only the rows between them, and so does the build of a
-        // temporary index that can seek with the rowid or a covering index. The
-        // estimate of such a range is `sel_range` of the table, whether the
-        // range holds 10 rows or all of them, so it cannot show which plan reads
-        // less. Thus a hash join replaces no such seek.
-        let probe_has_constant_bound_seek = (!rhs_has_selective_seek || log_hash_join_checks)
-            && rhs_constraints.candidates.iter().any(|candidate| {
-                !usable_constraints_for_lhs_mask(
-                    &rhs_constraints.constraints,
-                    &candidate.refs,
-                    &TableMask::default(),
-                    rhs_table_idx,
-                )
-                .is_empty()
-            });
+        // bounds reads only the rows between them, for each outer row, and so
+        // does the build of a temporary index that seeks with the rowid or a
+        // covering index, once. The estimate of such a range is `sel_range` of
+        // the table, whether the range holds 10 rows or all of them, so it
+        // cannot show which plan reads less. Thus a hash join replaces no such
+        // read. When the best read does not use the bound, as when the only
+        // index with it lacks a column, the hash join competes on cost.
+        let probe_has_constant_bound_seek = matches!(
+            best_access_method.params,
+            AccessMethodParams::BTreeTable {
+                constant_bound_seek: true,
+                ..
+            }
+        );
         // The probe table must NOT be the build table of any earlier hash join,
         // otherwise we would need to re-probe a table that is already being
         // produced by a hash build.

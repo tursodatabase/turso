@@ -84,6 +84,11 @@ pub(crate) enum AccessMethodParams {
         /// An empty list of constraint refs means a scan (full table or index);
         /// a non-empty list means a search.
         constraint_refs: Vec<RangeConstraintRef>,
+        /// Whether this read, or the read that its temporary index replaces,
+        /// seeks with a value that is the same for each row, such as
+        /// `b.id > 10`. A hash join reads every row of the table, so it does
+        /// not replace such a read.
+        constant_bound_seek: bool,
     },
     /// Boxed, as the query of `IndexMethod`: these two variants are the
     /// largest, and the planner moves many access methods of other tables.
@@ -1001,6 +1006,8 @@ impl AccessMethodSearch<'_, '_> {
             &best.constraint_refs,
             &rhs_constraints.constraints,
         );
+        let constant_bound_seek =
+            seeks_with_constant_bound(&best.constraint_refs, &rhs_constraints.constraints);
         let mut best_access_method = AccessMethod {
             cost: best.cost,
             estimated_rows_per_outer_row,
@@ -1009,6 +1016,7 @@ impl AccessMethodSearch<'_, '_> {
                 iter_dir: best.iter_dir,
                 index: best.index,
                 build_index: false,
+                constant_bound_seek,
                 // For refs that the `SmallVec` keeps inline, `into_vec` moves the
                 // `SmallVec` into an iterator and collects the refs one at a time
                 // into a `Vec` with space for four. A copy of the slice allocates
@@ -1123,6 +1131,7 @@ impl AccessMethodSearch<'_, '_> {
                         index: None,
                         build_index: true,
                         constraint_refs: Vec::new(),
+                        constant_bound_seek,
                     },
                 };
                 replace_if_cheaper(
@@ -1325,6 +1334,25 @@ pub(super) enum InnerBtreeRead {
     /// show it: each bound counts as `sel_range`. So the planner keeps this
     /// seek.
     SelectiveSeek,
+}
+
+/// Whether the seek key `constraint_refs` has an equality or a bound from a
+/// constraint that reads no table of the join, so that the seek reads the
+/// same rows for each row of the tables before it.
+fn seeks_with_constant_bound(
+    constraint_refs: &[RangeConstraintRef],
+    constraints: &[Constraint],
+) -> bool {
+    constraint_refs.iter().any(|cref| {
+        [
+            cref.eq.as_ref().map(|eq| eq.constraint_pos),
+            cref.lower_bound,
+            cref.upper_bound,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|pos| constraints[pos].lhs_mask.is_empty())
+    })
 }
 
 /// Classify a read of a B-tree table with `index` (`None` for the rowid) and

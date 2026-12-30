@@ -2389,6 +2389,19 @@ expect {
 }
 
 @setup narrow-constant-range
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test constant-rowid-bound-without-automatic-index-keeps-seek-plan {
+    PRAGMA automatic_index = OFF;
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM narrow_outer a
+    LEFT JOIN narrow_inner b ON b.k = a.k AND b.id > 199990;
+}
+expect {
+    1|0|0|SCAN narrow_outer AS a
+    2|0|0|SEARCH b USING INTEGER PRIMARY KEY (rowid>?) LEFT-JOIN
+}
+
+@setup narrow-constant-range
 test constant-rowid-bound-keeps-seek-instead-of-hash-join {
     SELECT a.k, b.id FROM narrow_outer a
     LEFT JOIN narrow_inner b ON b.k = a.k AND b.id > 199990
@@ -2400,4 +2413,40 @@ expect {
     2|199995
     3|200000
     4|
+}
+
+# The index on v can search `b.v > 10`, but the best read of b is a table
+# scan, because the join key `b.k + 1` is no column. Thus no read uses the
+# constant bound, and the hash join stays possible.
+setup bound-on-unused-index {
+    CREATE TABLE bound_outer(id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE TABLE bound_inner(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+    CREATE INDEX bound_inner_v ON bound_inner(v);
+    INSERT INTO bound_outer VALUES (1, 1), (2, 2), (3, 3), (4, 30);
+    INSERT INTO bound_inner VALUES (1, 0, 5), (2, 1, 11), (3, 2, 20), (4, 2, 9), (5, 29, 40), (6, 7, 50);
+}
+
+@setup bound-on-unused-index
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test constant-bound-on-unused-index-allows-hash-join-plan {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM bound_outer a
+    LEFT JOIN bound_inner b ON b.k + 1 = a.k AND b.v > 10;
+}
+expect {
+    1|0|0|HASH JOIN bound_inner AS b
+    2|0|0|SCAN bound_outer AS a
+}
+
+@setup bound-on-unused-index
+test constant-bound-on-unused-index-allows-hash-join {
+    SELECT a.k, b.id FROM bound_outer a
+    LEFT JOIN bound_inner b ON b.k + 1 = a.k AND b.v > 10
+    ORDER BY a.k, b.id;
+}
+expect {
+    1|
+    2|2
+    3|3
+    30|5
 }

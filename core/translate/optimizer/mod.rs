@@ -3661,6 +3661,7 @@ fn operation_for_unmatched_right_rows(
             index,
             build_index,
             constraint_refs,
+            constant_bound_seek: _,
         } => {
             turso_assert!(
                 !build_index,
@@ -3949,6 +3950,7 @@ fn apply_table_access_plan(
                 index,
                 build_index,
                 constraint_refs,
+                constant_bound_seek: _,
             } => {
                 if *build_index {
                     turso_assert!(index.is_none(), "a new temporary index must not exist yet");
