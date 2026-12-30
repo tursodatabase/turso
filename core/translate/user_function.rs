@@ -36,11 +36,7 @@ pub(super) fn translate_create_function(
             "the statement declares the type of each parameter"
         );
         if let Some(expression) = inlined_expression {
-            // Each call types the text of the body again, so `SELECT 'today'::date` in it is the
-            // day of the call.
-            resolver.typing.with_clock(Some(connection), || {
-                check_typed_sql_function_body(expression, types, resolver)
-            })?;
+            check_sql_function_body(expression, types, resolver, connection)?;
         }
     }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
@@ -107,4 +103,18 @@ fn translate_function_cmd(
         .emit(program, &cmd_context, cmd)?;
     emit_schema_cookie(resolver, program);
     Ok(())
+}
+
+/// Binds and types the body of a new SQL function with the declared types.
+pub(crate) fn check_sql_function_body(
+    body: &ast::Expr,
+    types: &ast::FunctionTypes,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    // Each call types the text of the body again, so `SELECT 'today'::date` in it is the
+    // day of the call.
+    resolver.typing.with_clock(Some(connection), || {
+        check_typed_sql_function_body(body, types, resolver)
+    })
 }

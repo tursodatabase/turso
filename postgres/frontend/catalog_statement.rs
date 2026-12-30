@@ -7,10 +7,15 @@
 
 use turso_core::{ast, CatalogEffect, CmdContext, ProgramBuilder};
 use turso_pg_parser::extension_stmt::PgExtensionStmt;
+use turso_pg_parser::translator::{PgCreateFunctionStmt, PgDropFunctionStmt};
 use turso_pg_parser::type_stmt::PgTypeStmt;
+
+use crate::{extension_catalog, function_catalog, user_types};
 
 /// A parsed statement about an object that only the frontend's catalog knows.
 pub(crate) enum CatalogStatement {
+    CreateFunction(Box<PgCreateFunctionStmt>),
+    DropFunction(PgDropFunctionStmt),
     Extension(PgExtensionStmt),
     Type(PgTypeStmt),
 }
@@ -30,10 +35,160 @@ impl CatalogStatement {
         sql: &str,
     ) -> turso_core::Result<CatalogEffect> {
         match self {
-            Self::Extension(stmt) => {
-                crate::extension_catalog::emit_extension_statement(program, ctx, stmt)
+            Self::CreateFunction(stmt) => {
+                function_catalog::emit_create_function(program, ctx, stmt)?;
+                Ok(CatalogEffect::ChangesCatalog)
             }
-            Self::Type(stmt) => crate::user_types::emit_type_statement(program, ctx, stmt, sql),
+            Self::DropFunction(stmt) => function_catalog::emit_drop_function(program, ctx, stmt),
+            Self::Extension(stmt) => {
+                extension_catalog::emit_extension_statement(program, ctx, stmt)
+            }
+            Self::Type(stmt) => user_types::emit_type_statement(program, ctx, stmt, sql),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use turso_pg_parser::translator::{frontend_stmt, FrontendStmt};
+
+    use super::*;
+    use crate::error::sqlstate;
+    use crate::PgConnection;
+
+    const REPLACE: &str =
+        "CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 1000'";
+
+    /// Core prepares `sql` on a connection that ran `before`. Then another connection runs
+    /// `meanwhile`, and then `sql` runs. Returns the first connection, and the SQLSTATE of the
+    /// error of `sql`.
+    fn run_after_a_change(
+        before: &[&str],
+        sql: &str,
+        meanwhile: &[&str],
+    ) -> (PgConnection, Option<&'static str>) {
+        let (_, db) = crate::open_database(
+            ":memory:",
+            None,
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let conn = PgConnection::connect(&db).unwrap();
+        for sql in before {
+            conn.execute(*sql).unwrap();
+        }
+        let mut stmt = conn.inner().prepare_ast_stmt(catalog_stmt(sql)).unwrap();
+        let other = PgConnection::connect(&db).unwrap();
+        for sql in meanwhile {
+            other.execute(*sql).unwrap();
+        }
+        let result = stmt.run_ignore_rows();
+        (conn, result.err().map(|error| sqlstate(&error)))
+    }
+
+    fn catalog_stmt(sql: &str) -> ast::Stmt {
+        let parse_result = turso_pg_parser::parse(sql).unwrap();
+        let stmt = match frontend_stmt(sql, &parse_result).unwrap() {
+            Some(FrontendStmt::CreateFunction(stmt)) => CatalogStatement::CreateFunction(stmt),
+            Some(FrontendStmt::DropFunction(stmt)) => CatalogStatement::DropFunction(stmt),
+            _ => unreachable!("the tests are about functions"),
+        };
+        stmt.into_stmt(sql.to_string())
+    }
+
+    fn count(conn: &PgConnection, from: &str) -> i64 {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {from}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        rows[0][0].as_int().unwrap()
+    }
+
+    #[test]
+    fn replace_function_sees_a_new_index_that_uses_the_function() {
+        let (conn, error) = run_after_a_change(
+            &[
+                "CREATE TABLE t (a int)",
+                "INSERT INTO t VALUES (5)",
+                "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
+            ],
+            REPLACE,
+            &["CREATE INDEX i ON t (f(a))"],
+        );
+
+        assert_eq!(error, Some("0A000"));
+        // The index has the keys that the function computes.
+        assert_eq!(count(&conn, "t WHERE f(a) = 6"), 1);
+        conn.execute("DELETE FROM t WHERE a = 5").unwrap();
+    }
+
+    #[test]
+    fn replace_function_sees_a_new_function_of_another_role() {
+        let (conn, error) = run_after_a_change(
+            &[
+                "CREATE ROLE alice",
+                "CREATE ROLE bob",
+                "GRANT CREATE ON SCHEMA public TO alice",
+                "GRANT CREATE ON SCHEMA public TO bob",
+                "SET ROLE alice",
+            ],
+            REPLACE,
+            &[
+                "SET ROLE bob",
+                "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'",
+            ],
+        );
+
+        assert_eq!(error, Some("42501"));
+        assert_eq!(count(&conn, "generate_series(1, 1) x WHERE f(x) = 2"), 1);
+    }
+
+    #[test]
+    fn create_function_sees_that_the_schema_lost_a_type() {
+        let create = "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        let mood = "CREATE TYPE mood AS ENUM ('ok')";
+        let (conn, error) = run_after_a_change(&[mood], create, &["DROP TYPE mood"]);
+
+        assert_eq!(error, Some("42704"));
+        conn.execute(mood).unwrap();
+        conn.execute(create).unwrap();
+        conn.execute("DROP FUNCTION f(mood)").unwrap();
+    }
+
+    #[test]
+    fn create_function_sees_that_the_role_lost_a_privilege() {
+        let (_, error) = run_after_a_change(
+            &[
+                "CREATE ROLE alice",
+                "GRANT CREATE ON SCHEMA public TO alice",
+                "SET ROLE alice",
+            ],
+            REPLACE,
+            &["REVOKE CREATE ON SCHEMA public FROM alice"],
+        );
+
+        assert_eq!(error, Some("42501"));
+    }
+
+    #[test]
+    fn drop_function_if_exists_drops_a_new_function() {
+        let (conn, error) = run_after_a_change(&[], "DROP FUNCTION IF EXISTS f(int)", &[REPLACE]);
+
+        assert_eq!(error, None);
+        assert_eq!(count(&conn, "pg_proc WHERE proname = 'f'"), 0);
+    }
+
+    #[test]
+    fn drop_function_sees_a_new_table_that_uses_the_function() {
+        let (conn, error) = run_after_a_change(
+            &["CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"],
+            "DROP FUNCTION f()",
+            &["CREATE TABLE t (a int DEFAULT public.f())"],
+        );
+
+        assert_eq!(error, Some("2BP01"));
+        conn.execute("INSERT INTO t DEFAULT VALUES").unwrap();
     }
 }

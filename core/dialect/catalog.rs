@@ -316,6 +316,16 @@ impl<'a> CmdContext<'a> {
         bind_column_default(&mut default, DefaultBind::Definition, column, self.resolver)
     }
 
+    /// Binds and types the body of a new SQL function with the declared types, as PostgreSQL
+    /// does with check_function_bodies on, and returns the first error.
+    pub fn check_sql_function_body(
+        &self,
+        body: &ast::Expr,
+        types: &ast::FunctionTypes,
+    ) -> Result<()> {
+        crate::translate::check_sql_function_body(body, types, self.resolver, self.connection)
+    }
+
     /// Binds and types an expression that the statement will store, and keeps each SQL
     /// function call as a call. Catalogs read it to find dependencies, such as `f` in
     /// `DEFAULT f(1)`. Like [Connection::analyze_stored_expression], but with the statement's

@@ -742,6 +742,13 @@ fn functions_cannot_change_in_a_read_only_transaction() {
     conn.execute("BEGIN READ ONLY").unwrap();
     assert_eq!(sqlstate_of(&conn, "DROP FUNCTION answer()"), "25006");
     conn.execute("ROLLBACK").unwrap();
+    // PostgreSQL also refuses a statement that changes nothing.
+    conn.execute("BEGIN READ ONLY").unwrap();
+    assert_eq!(
+        sqlstate_of(&conn, "DROP FUNCTION IF EXISTS missing()"),
+        "25006"
+    );
+    conn.execute("ROLLBACK").unwrap();
     assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
 }
 

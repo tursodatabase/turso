@@ -81,6 +81,7 @@ use rollback::{translate_release, translate_rollback, translate_savepoint};
 use schema::{translate_create_table, translate_create_virtual_table, translate_drop_table};
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
+pub(crate) use user_function::check_sql_function_body;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 #[turso_macros::trace_stack]

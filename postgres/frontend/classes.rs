@@ -1114,11 +1114,10 @@ impl Catalog for PostgresCatalog {
                 function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
                 return crate::namespace::emit_drop_schema(program, ctx, schema);
             }
-            CatalogCmd::CreateFunction(create) => {
-                return function_catalog::emit_create_function(program, ctx, create)
-            }
-            CatalogCmd::DropFunction(drop) => {
-                return function_catalog::emit_drop_function(program, ctx, drop)
+            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
+                unreachable!(
+                    "the frontend gives a statement about a function as a CatalogStatement"
+                )
             }
             // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {

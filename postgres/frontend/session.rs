@@ -1687,16 +1687,15 @@ impl DeferredOperation {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        vec![ast_statement(sql_functions::create_statement(conn, stmt)?)]
+                        let statement = CatalogStatement::CreateFunction(stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::DropFunction(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        sql_functions::drop_statement(conn, stmt)?
-                            .map(ast_statement)
-                            .into_iter()
-                            .collect()
+                        let statement = CatalogStatement::DropFunction(stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::TypeCatalog(stmt) => {
                         if conn.is_tx_read_only() {
@@ -2957,7 +2956,7 @@ fn may_lock_in_access_share_mode(
 
 /// Checks that the current role may run a statement that the frontend runs
 /// itself, outside the privilege checks of core. Only a superuser may create
-/// or drop schemas or read files. A function needs CREATE on its schema.
+/// or drop schemas or read files.
 fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<()> {
     if conn.current_role_is_superuser() {
         return Ok(());
@@ -2987,13 +2986,11 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
-        FrontendStmt::CreateFunction(stmt) => {
-            return check_create_function_in(conn, stmt.schema.as_deref())
-        }
-        // Who may drop a function is decided when the function is found.
-        FrontendStmt::DropFunction(_) => return Ok(()),
         // The catalog checks the privileges with the other rules of the statement.
-        FrontendStmt::TypeCatalog(_) | FrontendStmt::ExtensionCatalog(_) => return Ok(()),
+        FrontendStmt::CreateFunction(_)
+        | FrontendStmt::DropFunction(_)
+        | FrontendStmt::ExtensionCatalog(_)
+        | FrontendStmt::TypeCatalog(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }
@@ -3010,7 +3007,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 
 /// Fails unless the current role has CREATE on the schema that CREATE
 /// FUNCTION makes a function of `schema` in.
-fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
+pub(crate) fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
     let schema = sql_functions::creation_schema_name(conn, schema)?;
     check_schema_privilege(conn, &schema, ast::Privilege::Create)
 }
