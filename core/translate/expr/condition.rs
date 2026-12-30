@@ -348,6 +348,10 @@ fn translate_schema_condition_expr(
 
 /// Which operands of AND and OR a condition skips in a dialect with
 /// [crate::dialect::ValueFacts::and_or_stop_only_at_deciding_operand].
+// FIXME(pg-canonicalize-qual): PostgreSQL's planner makes a clause into a list of terms
+// (canonicalize_qual and make_ands_implicit), and a NULL ends the clause only between these terms.
+// Such a list replaces this enum. Then `(x AND 10 / a > 1) OR y` fails if x is NULL and a is 0, and
+// `DO UPDATE ... WHERE x AND 10 / a > 1` does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConditionKind {
     /// A WHERE, ON or HAVING clause, or a CHECK. The jumps skip each operand that cannot change
@@ -469,7 +473,7 @@ pub(super) fn translate_condition(
         );
     }
     if kind == ConditionKind::Operand
-        && null_skips_a_computed_operand(expr, referenced_tables, condition_metadata, resolver)?
+        && skips_a_computed_operand(expr, referenced_tables, condition_metadata, resolver)?
     {
         let reg = program.alloc_register();
         translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
@@ -487,9 +491,6 @@ pub(super) fn translate_condition(
             let jump_target_when_true = program.allocate_label();
             let null_is_false = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_false;
-            if kind == ConditionKind::Operand {
-                emit_constants_that_can_fail(program, Some(referenced_tables), rhs, resolver)?;
-            }
             translate_condition(
                 program,
                 referenced_tables,
@@ -529,9 +530,6 @@ pub(super) fn translate_condition(
             let jump_target_when_false = program.allocate_label();
             let null_is_true = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_true;
-            if kind == ConditionKind::Operand {
-                emit_constants_that_can_fail(program, Some(referenced_tables), rhs, resolver)?;
-            }
             translate_condition(
                 program,
                 referenced_tables,
@@ -595,9 +593,10 @@ pub(super) fn translate_condition(
     }
 }
 
-/// Whether the jumps of the AND or OR `expr` skip its second operand after a NULL, although the
-/// dialect computes this operand and that can be observed: the operand can fail, or it is volatile.
-fn null_skips_a_computed_operand(
+/// Whether the jumps of the AND or OR `expr` skip its second operand in a case in which the dialect
+/// computes this operand or a constant in it, and that can be observed: the operand can fail, or it
+/// is volatile.
+fn skips_a_computed_operand(
     expr: &ast::Expr,
     referenced_tables: &TableReferences,
     condition_metadata: ConditionMetadata,
@@ -612,12 +611,16 @@ fn null_skips_a_computed_operand(
         }
         _ => return Ok(false),
     };
-    Ok(resolver.facts().values.and_or_stop_only_at_deciding_operand
-        && condition_metadata.jump_target_when_null == deciding_target
-        && (expression_can_fail_on_input(
-            rhs,
-            &ExprContext::new(Some(referenced_tables), resolver),
-        ) || expr_is_volatile(rhs, resolver)?))
+    if !resolver.facts().values.and_or_stop_only_at_deciding_operand {
+        return Ok(false);
+    }
+    let ctx = ExprContext::new(Some(referenced_tables), resolver);
+    let skips_after_null = condition_metadata.jump_target_when_null == deciding_target;
+    Ok(if skips_after_null {
+        expression_can_fail_on_input(rhs, &ctx) || expr_is_volatile(rhs, resolver)?
+    } else {
+        has_constant_that_can_fail(rhs, &ctx)
+    })
 }
 
 /// The operand of the AND or OR `expr` that has the same result as `expr`, because the truth value
