@@ -7300,6 +7300,12 @@ pub fn create_table(
         &table.primary_key_columns,
         table.has_rowid,
     );
+    // The schema keeps the table while the database is open, so its lists keep
+    // no room that they do not use.
+    table.primary_key_columns.shrink_to_fit();
+    table.unique_sets.shrink_to_fit();
+    table.foreign_keys.shrink_to_fit();
+    table.check_constraints.shrink_to_fit();
     Ok(table)
 }
 
