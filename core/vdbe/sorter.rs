@@ -22,7 +22,9 @@ use crate::types::{cmp_in_column, try_cmp_in_column, IOCompletions, ValueIterato
 use crate::{
     error::LimboError,
     io::{start_in_group, Buffer, Completion, CompletionGroup, File, IO},
-    storage::sqlite3_ondisk::{read_varint, try_read_integer, varint_len, write_varint},
+    storage::sqlite3_ondisk::{
+        read_value_serial_type, read_varint, try_read_integer, varint_len, write_varint,
+    },
     translate::collate::CollationSeq,
     types::{IOResult, ImmutableRecord, KeyInfo, RecordBuf, TextRef, TextSubtype, ValueRef},
     Result,
@@ -1056,7 +1058,6 @@ struct KeyColumn {
 
 /// Where the key columns start in the block of an [ArenaSortableRecord].
 const KEY_COLUMNS_OFFSET: usize = size_of::<RecordHeader>();
-const _: () = assert!(KEY_COLUMNS_OFFSET % align_of::<KeyColumn>() == 0);
 const _: () = assert!(align_of::<RecordHeader>() >= align_of::<KeyColumn>());
 
 impl ArenaSortableRecord {
@@ -1268,14 +1269,8 @@ impl KeyColumn {
             return ValueRef::Text(TextRef::new(text, TextSubtype::Text));
         }
         let data = &payload[self.offset as usize..];
-        match self.serial_type {
-            7 => {
-                let bytes = data.first_chunk();
-                ValueRef::from_record_real(*bytes.expect("the payload has all 8 bytes of the real"))
-            }
-            serial_type @ 12.. => ValueRef::Blob(&data[..(serial_type as usize - 12) / 2]),
-            _ => ValueRef::Null,
-        }
+        let decoded = read_value_serial_type(data, self.serial_type.into());
+        decoded.expect("the first decode found no error").0
     }
 
     /// The value, if it is an integer.
