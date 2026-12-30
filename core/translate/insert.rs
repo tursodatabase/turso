@@ -331,11 +331,10 @@ pub(super) fn bind_insert_statement(
                 crate::util::table_name_for_error(&tbl_name)
             );
         }
-        if !overriding_system_value && !connection.writes_stored_values() {
-            ensure_no_always_identity_values(&table, &columns, &body)?;
-        }
         false
     };
+    let default_positions = positions_of_only_defaults(&table, &body);
+    let is_default = |position: usize| default_positions.get(position).copied().unwrap_or(false);
     let BoundInsertValues {
         values,
         value_subqueries,
@@ -487,6 +486,14 @@ pub(super) fn bind_insert_statement(
         _ => values.len(),
     };
     let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
+    if !overriding_system_value && !connection.writes_stored_values() {
+        for (position, target) in targets.iter().enumerate() {
+            match target.column(&table) {
+                Some(column) if !is_default(position) => column.ensure_insert_value_allowed()?,
+                _ => {}
+            }
+        }
+    }
     if let InsertSource::Query(query) = &mut source {
         // The typer converts each value to its column's type, for any table.
         resolver
@@ -2366,61 +2373,30 @@ pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     found_subquery
 }
 
-/// Returns an error if the INSERT writes a value other than DEFAULT to a
-/// `GENERATED ALWAYS AS IDENTITY` column.
-fn ensure_no_always_identity_values(
-    table: &Table,
-    columns: &[ast::Name],
-    body: &InsertBody,
-) -> Result<()> {
-    if !table
+/// Tells for each position of a VALUES list whether every row has DEFAULT there. Empty when no
+/// column of `table` needs to know: a `GENERATED ALWAYS AS IDENTITY` column takes no other
+/// value.
+fn positions_of_only_defaults(table: &Table, body: &InsertBody) -> Vec<bool> {
+    let InsertBody::Select(select, _) = body else {
+        return Vec::new();
+    };
+    let OneSelect::Values(rows) = &select.body.select else {
+        return Vec::new();
+    };
+    let needs_defaults = table
         .columns()
         .iter()
-        .any(|column| column.identity == Some(ast::IdentityKind::Always))
-    {
-        return Ok(());
+        .any(|column| column.identity == Some(ast::IdentityKind::Always));
+    if !needs_defaults || !select.body.compounds.is_empty() {
+        return Vec::new();
     }
-    let InsertBody::Select(select, _) = body else {
-        return Ok(());
+    let is_default = |row: &Vec<Box<Expr>>, position: usize| {
+        row.get(position)
+            .is_some_and(|value| matches!(**value, Expr::Default))
     };
-    let selects = std::iter::once(&select.body.select).chain(
-        select
-            .body
-            .compounds
-            .iter()
-            .map(|compound| &compound.select),
-    );
-    for one_select in selects {
-        match one_select {
-            OneSelect::Values(rows) => {
-                for row in rows {
-                    for (position, value) in row.iter().enumerate() {
-                        if !matches!(value.as_ref(), Expr::Default) {
-                            ensure_value_allowed_at(table, columns, position)?;
-                        }
-                    }
-                }
-            }
-            OneSelect::Select { .. } => {
-                let value_count = if columns.is_empty() {
-                    table.columns().len()
-                } else {
-                    columns.len()
-                };
-                for position in 0..value_count {
-                    ensure_value_allowed_at(table, columns, position)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_value_allowed_at(table: &Table, columns: &[ast::Name], position: usize) -> Result<()> {
-    match insert_target_column(table, columns, position) {
-        Some(column) => column.ensure_insert_value_allowed(),
-        None => Ok(()),
-    }
+    (0..rows.first().map_or(0, Vec::len))
+        .map(|position| rows.iter().all(|row| is_default(row, position)))
+        .collect()
 }
 
 /// Resolve `Expr::Default` in a VALUES row by replacing it with the column's
