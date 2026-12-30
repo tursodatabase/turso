@@ -108,20 +108,33 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
     Ok(element_len)
 }
 
-/// The array or object of a JSON aggregate. `elements` is the state of the
-/// aggregate: a header byte without the size, and then the elements. The
-/// document uses its buffer. Returns JSONB when `binary` is true, else text.
-pub(crate) fn json_from_agg_elements(elements: ValueBlob, binary: bool) -> crate::Result<Value> {
+/// The text of the array or object of a JSON aggregate. `elements` is the state
+/// of the aggregate: a header byte without the size, and then the elements. It
+/// keeps its content, also after an error. `is_last_use` tells that the
+/// aggregate adds no more elements to it.
+pub(crate) fn json_text_from_agg_elements(
+    elements: &mut ValueBlob,
+    is_last_use: bool,
+) -> crate::Result<Value> {
+    let mut json = Jsonb::from_owned_raw_data(std::mem::replace(elements, crate::alloc::vec![]));
+    if is_last_use {
+        // The state doubled its buffer each time that it was full.
+        json.drop_spare_room();
+    }
+    let text = json.unsized_container_to_string();
+    *elements = json.data();
+    Ok(Value::Text(Text::json(text?)))
+}
+
+/// The JSONB of the array or object of a JSON aggregate, in the buffer of
+/// `elements`. See [json_text_from_agg_elements] for its content.
+pub(crate) fn jsonb_from_agg_elements(elements: ValueBlob) -> crate::Result<Value> {
     let mut json = Jsonb::from_owned_raw_data(elements);
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type)?;
     // The state doubled its buffer each time that it was full.
     json.drop_spare_room();
-    if binary {
-        json_string_to_db_type(json, el_type, OutputVariant::Binary)
-    } else {
-        json_string_to_db_type(json, el_type, OutputVariant::ElementType)
-    }
+    Ok(Value::Blob(json.data()))
 }
 
 pub fn convert_dbtype_to_jsonb(val: impl AsValueRef, strict: Conv) -> crate::Result<Jsonb> {

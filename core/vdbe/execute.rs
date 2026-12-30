@@ -164,10 +164,10 @@ use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
     json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_agg_elements, json::json_object,
-    json::json_patch, json::json_quote, json::json_remove, json::json_type, json::jsonb,
-    json::raw_jsonb_element_len, json::Conv, json::OutputVariant, json::PathOperationMode,
-    vdbe::value::sqlite_text_prefix,
+    json::json_error_position, json::json_extract, json::json_object, json::json_patch,
+    json::json_quote, json::json_remove, json::json_text_from_agg_elements, json::json_type,
+    json::jsonb, json::jsonb_from_agg_elements, json::raw_jsonb_element_len, json::Conv,
+    json::OutputVariant, json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -7746,35 +7746,33 @@ fn finalize_agg_payload(
             ));
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => {
-            let binary = matches!(func, AggFunc::JsonbGroupObject);
-            let elements = json_agg_elements(payload, take_first);
-            if !elements.is_empty() {
-                json_from_agg_elements(elements, binary)?
-            } else if binary {
-                Value::Blob(json::jsonb::Jsonb::make_empty_obj(1)?.data())
-            } else {
+        AggFunc::JsonGroupObject | AggFunc::JsonGroupArray => {
+            let Value::Blob(elements) = &mut payload[0] else {
+                unreachable!("a JSON aggregate collects its elements in a blob")
+            };
+            if matches!(func, AggFunc::JsonGroupObject) && elements.is_empty() {
                 Value::Text(Text::json("{}".to_string()))
+            } else {
+                json_text_from_agg_elements(elements, take_first)?
             }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
-            let binary = matches!(func, AggFunc::JsonbGroupArray);
-            json_from_agg_elements(json_agg_elements(payload, take_first), binary)?
+        AggFunc::JsonbGroupObject | AggFunc::JsonbGroupArray => {
+            let Value::Blob(elements) = first_payload_value(payload, take_first) else {
+                mark_unlikely();
+                return Err(LimboError::InternalError(
+                    "an earlier step used the elements of this JSON aggregate".to_string(),
+                ));
+            };
+            if matches!(func, AggFunc::JsonbGroupObject) && elements.is_empty() {
+                Value::Blob(json::jsonb::Jsonb::make_empty_obj(1)?.data())
+            } else {
+                jsonb_from_agg_elements(elements)?
+            }
         }
     };
 
     Ok(val)
-}
-
-/// The elements that a JSON aggregate collected; `take` is as in
-/// [first_payload_value].
-#[cfg(feature = "json")]
-fn json_agg_elements(payload: &mut [Value], take: bool) -> crate::types::ValueBlob {
-    let Value::Blob(elements) = first_payload_value(payload, take) else {
-        unreachable!("a JSON aggregate collects its elements in a blob")
-    };
-    elements
 }
 
 /// The first value of an aggregate payload: moved out of the payload when

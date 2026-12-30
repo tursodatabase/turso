@@ -1161,8 +1161,27 @@ impl Jsonb {
     }
 
     pub fn to_string(&self) -> Result<String> {
+        self.make_string(|result, indent| self.serialize_value(result, 0, 0, indent))
+    }
+
+    /// Returns the JSON text of an array or object whose header is one byte that
+    /// does not have the size. All the bytes after it are its elements.
+    pub(super) fn unsized_container_to_string(&self) -> Result<String> {
+        let element_type = self.element_type()?;
+        let len = self.data.len() - 1;
+        self.make_string(|result, indent| match element_type {
+            ElementType::OBJECT => self.serialize_object(result, 1, len, 0, indent),
+            ElementType::ARRAY => self.serialize_array(result, 1, len, 0, indent),
+            _ => unreachable!("only an array or an object has elements"),
+        })
+    }
+
+    fn make_string(
+        &self,
+        serialize: impl FnOnce(&mut String, &JsonIndentation) -> Result<usize>,
+    ) -> Result<String> {
         let mut result = String::with_capacity(self.data.len() * 2);
-        self.serialize_value(&mut result, 0, 0, &JsonIndentation::None)?;
+        serialize(&mut result, &JsonIndentation::None)?;
         // The text of most documents is much shorter than the estimate, and
         // the result keeps its buffer.
         if result.capacity() - result.len() >= MIN_ROOM_TO_SHRINK {
