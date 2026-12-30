@@ -240,6 +240,18 @@ jobs:
           fi
           cargo nextest run "${packages[@]}" --all-features --locked --no-fail-fast "${args[@]}" --failure-output=final
         timeout-minutes: 30
+      # Without a server (PG_DSN) this test does nothing in the step above. The
+      # packages and features are the same as there, so nothing compiles again.
+      # The seed is fixed. Reproduce a failure locally with:
+      #   make -C postgres/conformance run-storage-fuzzer
+      - name: Compare stored bytes with PostgreSQL
+        if: runner.os == 'Linux' && matrix.suite == 'rest'
+        run: |
+          postgres/conformance/with-postgres.sh cargo nextest run --workspace \
+            --exclude memory-benchmark --exclude turso_core --exclude core_tester \
+            --all-features --locked -E 'package(turso_pg) and test(stored_bytes_agree_with_postgres)' \
+            --run-ignored only --no-tests=fail --failure-output=final
+        timeout-minutes: 10
       # On main, report-flaky-tests reads these reports. cargo llvm-cov builds
       # in its own target directory, hence the glob. job-name.txt lets the
       # report name and link the job a flaky test ran in.

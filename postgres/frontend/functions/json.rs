@@ -922,7 +922,8 @@ pub(super) fn extract_variadic_args<'a>(call: &Call<'a>) -> Result<Option<Vec<Va
 fn json_object(call: &Call<'_>) -> Result<Value> {
     let in_array = getarg_arraytype(call, 0);
     check_pairs_array(in_array)?;
-    let pairs = (0..in_array.nitems() / 2).map(|i| (in_array.get(i * 2), in_array.get(i * 2 + 1)));
+    let mut elements = in_array.iter();
+    let pairs = std::iter::from_fn(|| Some((elements.next()?, elements.next()?)));
     json_object_of_pairs(pairs)
 }
 

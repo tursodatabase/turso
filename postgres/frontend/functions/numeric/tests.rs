@@ -97,13 +97,10 @@ fn numeric_in_reads_other_white_space_and_refuses_other_characters() {
     }
 }
 
-/// The stored form is not a form of PostgreSQL, so the server has no bytes
-/// to compare with. These are the bytes that the documentation of the
-/// module gives. The fields of the first value are those that
-/// `numeric_send` gives on the reference server:
-/// `\x0003000140000003000109291a7c`.
+/// The bytes that `heap_page_items` shows on the reference server, without
+/// the varlena header.
 #[test]
-fn the_stored_form_is_the_layout_of_the_documentation() {
+fn the_stored_form_is_the_form_of_postgresql() {
     let stored = |text: &str| {
         let value = numeric_in_internal(text, -1).unwrap();
         datum::get_bytea(&value).to_vec()
@@ -111,14 +108,16 @@ fn the_stored_form_is_the_layout_of_the_documentation() {
     // The sign and the scale 3, the weight 1, the digits 1, 2345 and 6780.
     assert_eq!(
         stored("-12345.678"),
-        [0x03, 0x40, 0x01, 0x00, 0x01, 0x00, 0x29, 0x09, 0x7c, 0x1a]
+        [0x81, 0xa1, 0x01, 0x00, 0x29, 0x09, 0x7c, 0x1a]
     );
     // No zero digit is stored: 1000000.0 is the digit 100 with the weight 1.
-    assert_eq!(stored("1000000.0"), [0x01, 0x00, 0x01, 0x00, 0x64, 0x00]);
-    assert_eq!(stored("0.0001"), [0x04, 0x00, 0xff, 0xff, 0x01, 0x00]);
+    assert_eq!(stored("1000000.0"), [0x81, 0x80, 0x64, 0x00]);
+    assert_eq!(stored("0.0001"), [0x7f, 0x82, 0x01, 0x00]);
     // Zero has only its scale.
-    assert_eq!(stored("0.00"), [0x02, 0x00, 0x00, 0x00]);
-    assert_eq!(stored("-0"), [0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(stored("0.00"), [0x00, 0x81]);
+    assert_eq!(stored("-0"), [0x00, 0x80]);
+    // The weight 75 is too large for the short form.
+    assert_eq!(stored("1e300"), [0x00, 0x00, 0x4b, 0x00, 0x01, 0x00]);
     assert_eq!(stored("NaN"), [0x00, 0xc0]);
     assert_eq!(stored("Infinity"), [0x00, 0xd0]);
     assert_eq!(stored("-Infinity"), [0x00, 0xf0]);
