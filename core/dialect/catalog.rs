@@ -3,7 +3,7 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
-use crate::dialect::{ConstraintIndexName, Dialect, SchemaStateRow};
+use crate::dialect::{ConstraintIndexName, Dialect, SchemaStateRow, TableChange};
 use crate::schema::{StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
@@ -119,6 +119,39 @@ pub trait Catalog: Send + Sync {
         table: &crate::schema::BTreeTable,
         expression: SchemaExpression<'_>,
     ) -> Option<ast::Expr>;
+
+    /// Applies `change` of `ALTER TABLE` to the definition that this catalog keeps for
+    /// `table` in the place of the engine's table
+    /// ([`crate::schema::BTreeTable::stored_definition`]). Nothing changes when the
+    /// catalog keeps none. `dialect` is the dialect of the database. It must not run SQL.
+    fn change_table_definition(
+        &self,
+        dialect: &dyn Dialect,
+        table: &mut BTreeTable,
+        change: &TableChange<'_>,
+    ) -> Result<()>;
+
+    /// `table` as a load reads the definition that this catalog keeps for it in the
+    /// place of the engine's table. None when the catalog keeps none: the engine's table
+    /// is then the definition. It must not run SQL.
+    fn own_definition_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+    ) -> Result<Option<BTreeTable>>;
+
+    /// `table` as a load reads what this catalog stores for it, when the catalog stores
+    /// the table under the name `stored_name`. A load can read fewer constraints than
+    /// `table` has: for example, it keeps only the first of two UNIQUE constraints with
+    /// the same columns. It must not run SQL.
+    fn table_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored_name: &str,
+    ) -> Result<BTreeTable>;
 
     /// The tables that hold the rows of this catalog that a schema needs before its other
     /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for
