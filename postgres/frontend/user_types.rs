@@ -41,6 +41,7 @@ use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, O
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
+use crate::node_tree::NodeTree;
 use crate::oids::emit_allocate_oid;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state, SchemaState};
 
@@ -1389,15 +1390,14 @@ fn emit_create_domain(
         let check = match check {
             Some(condition) => {
                 let expr = domain_check_expr(condition, &domain)?;
-                check_uses.push(crate::depends::ExpressionUses::of(
-                    ctx.analyze_new_expression(
-                        namespace,
-                        turso_core::AnalyzedExpression::DomainCheck,
-                        &expr,
-                    )?,
-                    // A domain CHECK reads no column.
-                    &ColumnNumbers::default(),
-                )?);
+                let analyzed = ctx.analyze_new_expression(
+                    namespace,
+                    turso_core::AnalyzedExpression::DomainCheck,
+                    &expr,
+                )?;
+                // A domain CHECK reads no column.
+                let stored = NodeTree::of_analyzed(analyzed, &[], &ColumnNumbers::default())?;
+                check_uses.push(crate::depends::ExpressionUses::of(&stored));
                 ctx.check_domain_constraint(expr)?;
                 Some(condition.clone())
             }
@@ -1566,7 +1566,8 @@ fn set_domain_default(
     domain.typdefaultbin =
         Some(serde_json::to_string(&default).expect("strings and numbers serialize"));
     // A DEFAULT reads no column.
-    crate::depends::ExpressionUses::of(analyzed, &ColumnNumbers::default())
+    let stored = NodeTree::of_analyzed(analyzed, &[], &ColumnNumbers::default())?;
+    Ok(crate::depends::ExpressionUses::of(&stored))
 }
 
 /// Whether `expr` is a NULL constant, as the DEFAULT `NULL` of a domain over int is.

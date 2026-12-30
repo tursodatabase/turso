@@ -1764,7 +1764,7 @@ impl Statement {
                 && self.has_returned_row
             {
                 // Write statement with RETURNING, user got at least one Row.
-                // With ephemeral-buffered RETURNING, ALL DML completed before any
+                // The RETURNING rows are buffered, so ALL DML completed before any
                 // rows were yielded. The remaining work is just the scan-back
                 // (in-memory) + Halt. Commit the transaction via halt().
                 let mut halt_completed = false;

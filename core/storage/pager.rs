@@ -24,7 +24,7 @@ use crate::sync::atomic::{
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
-use crate::types::IOResultOr;
+use crate::types::{read_short_varint, IOResultOr};
 use crate::types::{IOCompletions, WalState};
 use crate::util::IOExt as _;
 use crate::{
@@ -302,14 +302,12 @@ fn payload_without_overflow(
 ) -> Option<(&[u8], usize)> {
     let cell = u16::from_be_bytes(*page.get(cell_pointer..)?.first_chunk()?) as usize;
     let size_start = cell + child_pointer_size;
-    let (size, mut start) = match *page.get(size_start..)? {
-        [b0, ..] if b0 < 0x80 => (b0 as usize, size_start + 1),
-        [b0, b1, ..] if b1 < 0x80 => (((b0 & 0x7f) as usize) << 7 | b1 as usize, size_start + 2),
-        _ => return None,
-    };
+    let (size, varint_len) = read_short_varint(page.get(size_start..)?)?;
+    let size = size as usize;
     if size > max_local {
         return None;
     }
+    let mut start = size_start + varint_len;
     if has_rowid {
         start += read_varint_len(page.get(start..)?).ok()?;
     }
@@ -349,7 +347,6 @@ impl PageInner {
     /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[self.offset() + pos] = value;
     }
@@ -357,19 +354,13 @@ impl PageInner {
     /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_u16_no_offset(self.offset() + pos, value);
     }
 
     /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_u32_no_offset(self.offset() + pos, value);
     }
 
     #[inline]
@@ -395,17 +386,24 @@ impl PageInner {
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
     }
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
+    }
+
+    /// Write `bytes` at the given absolute offset (no db header offset).
+    // An insert writes four fields of a page. The compiler does not inline the index with a range,
+    // but it inlines `get_mut`.
+    #[inline(always)]
+    fn write_array_no_offset<const N: usize>(&self, pos: usize, bytes: [u8; N]) {
+        let Some(field) = self.as_ptr().get_mut(pos..pos + N) else {
+            panic!("a write of {N} bytes at offset {pos} is not in the page");
+        };
+        field.copy_from_slice(&bytes);
     }
 
     pub(super) fn write_page_type(&self, value: u8) {
@@ -900,85 +898,91 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let mut overflows = false;
-        let len = match page_type {
-            PageType::IndexInterior => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    4 + local_size + n_payload
-                } else {
-                    4 + len_payload as usize + n_payload
-                }
+        let len = buf
+            .get(start..)
+            .and_then(|cell| Self::size_of_usual_cell(cell, max_local, page_type))
+            .filter(|len| start + len <= buf.len());
+        match len {
+            Some(len) => Ok((start, len, None)),
+            None => {
+                Self::unusual_cell_region(buf, start, usable_size, max_local, min_local, page_type)
             }
-            PageType::TableInterior => {
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                4 + n_rowid
-            }
+        }
+    }
+
+    /// The size of the cell at the start of `cell`. `None` for a cell with
+    /// overflow pages, with a payload of 16 KiB or more, or with a corrupt
+    /// size. [Self::unusual_cell_region] has the rules for these cells.
+    #[inline(always)]
+    fn size_of_usual_cell(cell: &[u8], max_local: usize, page_type: PageType) -> Option<usize> {
+        // The sizes of the payload and of the varint before it.
+        let local_payload = |bytes: &[u8]| {
+            let (size, varint_len) = read_short_varint(bytes)?;
+            (size as usize <= max_local).then_some((size as usize, varint_len))
+        };
+        let size = match page_type {
             PageType::IndexLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload
-                } else {
-                    let mut size = len_payload as usize + n_payload;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + payload
+            }
+            PageType::IndexInterior => {
+                let (payload, varint_len) = local_payload(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?)?;
+                LEFT_CHILD_PTR_SIZE_BYTES + varint_len + payload
             }
             PageType::TableLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + n_payload..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload + n_rowid
-                } else {
-                    let mut size = len_payload as usize + n_payload + n_rowid;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + read_varint_len(cell.get(varint_len..)?).ok()? + payload
+            }
+            PageType::TableInterior => {
+                LEFT_CHILD_PTR_SIZE_BYTES
+                    + read_varint_len(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?).ok()?
             }
         };
+        Some(size.max(MINIMUM_CELL_SIZE))
+    }
+
+    /// [Self::cell_raw_region] of a cell for which [Self::size_of_usual_cell]
+    /// has no size.
+    #[cold]
+    #[inline(never)]
+    fn unusual_cell_region(
+        buf: &[u8],
+        start: usize,
+        usable_size: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let mut end = start;
+        if matches!(page_type, PageType::IndexInterior | PageType::TableInterior) {
+            end += LEFT_CHILD_PTR_SIZE_BYTES;
+        }
+        // An interior cell of a table has a rowid here and no payload.
+        let (payload_size, varint_len) =
+            read_varint(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        end += varint_len;
+        if page_type == PageType::TableLeaf {
+            end += read_varint_len(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        }
+        let mut overflows = false;
+        if page_type != PageType::TableInterior {
+            let payload_size = payload_size as usize;
+            let local_size =
+                sqlite3_ondisk::payload_overflows(payload_size, max_local, min_local, usable_size);
+            overflows = local_size.is_some();
+            end += local_size.unwrap_or(payload_size);
+        }
+        end = end.max(start + MINIMUM_CELL_SIZE);
         crate::assert_or_bail_corrupt!(
-            start + len <= buf.len(),
+            end <= buf.len(),
             "cell region {}..{} out of bounds for page size {}",
             start,
-            start + len,
+            end,
             buf.len()
         );
-        let first_overflow_page = if overflows {
-            let at = start + len - 4;
-            Some(u32::from_be_bytes(
-                buf[at..at + 4].try_into().expect("four bytes"),
-            ))
-        } else {
-            None
-        };
-        Ok((start, len, first_overflow_page))
+        let first_overflow_page = overflows
+            .then(|| u32::from_be_bytes(buf[end - 4..end].try_into().expect("four bytes")));
+        Ok((start, end - start, first_overflow_page))
     }
 
     #[inline(always)]
@@ -1612,7 +1616,7 @@ enum HeaderRefState {
     Start,
     CreateHeader {
         page: PageRef,
-        completion: Option<Completion>,
+        completion: Completion,
     },
 }
 
@@ -2255,44 +2259,43 @@ impl Pager {
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
     fn read_header_page(&self) -> IOResultOr<PageRef> {
-        loop {
-            let state = self.header_ref_state.read().clone();
-            tracing::trace!("read_header_page - {:?}", state);
-            match state {
-                HeaderRefState::Start => {
-                    // If db is not initialized, return the in-memory page
-                    if let Some(page1) = self.shared.initial_page_1() {
-                        return Ok(IOResult::Done(page1));
-                    }
+        let state = self.header_ref_state.read().clone();
+        tracing::trace!("read_header_page - {:?}", state);
+        match state {
+            HeaderRefState::Start => {
+                // If db is not initialized, return the in-memory page
+                if let Some(page1) = self.shared.initial_page_1() {
+                    return Ok(IOResult::Done(page1));
+                }
 
-                    // On spill `return_if_io!` propagates IO up unchanged so
-                    // re-entry resumes here via the pager's `pending_reads`
-                    // memoization (no duplicate disk read).
-                    let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
-                    *self.header_ref_state.write() = HeaderRefState::CreateHeader {
-                        page,
-                        completion: c.clone(),
-                    };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
-                }
-                HeaderRefState::CreateHeader { page, completion } => {
-                    // Check if the read failed (e.g., due to checksum/decryption error)
-                    if let Some(ref c) = completion {
-                        if let Some(err) = c.get_error() {
-                            *self.header_ref_state.write() = HeaderRefState::Start;
-                            return Err(err.into());
-                        }
-                    }
+                // On spill `return_if_io!` propagates IO up unchanged so
+                // re-entry resumes here via the pager's `pending_reads`
+                // memoization (no duplicate disk read).
+                let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
+                // Each statement reads the header, and page 1 usually is in the cache.
+                let Some(c) = c else {
                     turso_assert!(page.is_loaded(), "page should be loaded");
-                    turso_assert!(
-                        page.get().id() == DatabaseHeader::PAGE_ID,
-                        "incorrect header page id"
-                    );
-                    *self.header_ref_state.write() = HeaderRefState::Start;
                     return Ok(IOResult::Done(page));
+                };
+                *self.header_ref_state.write() = HeaderRefState::CreateHeader {
+                    page,
+                    completion: c.clone(),
+                };
+                io_yield_one!(c);
+            }
+            HeaderRefState::CreateHeader { page, completion } => {
+                // Check if the read failed (e.g., due to checksum/decryption error)
+                if let Some(err) = completion.get_error() {
+                    *self.header_ref_state.write() = HeaderRefState::Start;
+                    return Err(err.into());
                 }
+                turso_assert!(page.is_loaded(), "page should be loaded");
+                turso_assert!(
+                    page.get().id() == DatabaseHeader::PAGE_ID,
+                    "incorrect header page id"
+                );
+                *self.header_ref_state.write() = HeaderRefState::Start;
+                Ok(IOResult::Done(page))
             }
         }
     }
@@ -3486,7 +3489,8 @@ impl Pager {
 
     pub(crate) fn get_schema_cookie(&self) -> IOResultOr<u32> {
         self.with_header(|header| {
-            if self.db_initialized() {
+            // Each statement reads the cookie, and the reserved space almost never changes.
+            if self.get_reserved_space() != Some(header.reserved_space) && self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
             }
             header.schema_cookie.get()
@@ -6947,8 +6951,53 @@ mod tests {
     use crate::storage::wal::{Wal, WalFile, WalFileShared};
     use crate::util::IOExt;
 
-    use super::{default_page1, CacheFlushState, Page, PageRef, Pager, SharedPagerState};
+    use super::{
+        default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min,
+        CacheFlushState, Page, PageInner, PageRef, PageType, Pager, SharedPagerState,
+    };
     use crate::{Buffer, Completion, CompletionError, LimboError};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// `cell_raw_region` has a short path for a usual cell. It must give the same region as the
+    /// complete rules, also for a cell at the end of a page and for a corrupt cell.
+    #[test]
+    fn short_path_of_cell_raw_region_agrees_with_the_complete_rules() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        for page_size in [512, 4096, 65536] {
+            let mut buf = vec![0; page_size];
+            for page_type in [
+                PageType::IndexInterior,
+                PageType::TableInterior,
+                PageType::IndexLeaf,
+                PageType::TableLeaf,
+            ] {
+                let max_local = payload_overflow_threshold_max(page_type, page_size);
+                let min_local = payload_overflow_threshold_min(page_type, page_size);
+                for _ in 0..20_000 {
+                    let bytes_after_start = if rng.random_bool(0.5) { 12 } else { page_size };
+                    let start = page_size - rng.random_range(1..=bytes_after_start);
+                    // Many varints of the cell have one or two bytes, and some have more.
+                    for byte in buf[start..].iter_mut().take(20) {
+                        let is_last_of_varint = rng.random_bool(0.6);
+                        *byte = rng.random_range(0..0x80) | u8::from(!is_last_of_varint) << 7;
+                    }
+                    assert_eq!(
+                        PageInner::cell_raw_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        PageInner::unusual_cell_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        "{page_type:?} at {start} of {page_size}: {:?}",
+                        &buf[start..page_size.min(start + 20)]
+                    );
+                }
+            }
+        }
+    }
 
     /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
     /// field once. Their results must be the results of the separate checks
@@ -7008,7 +7057,7 @@ mod tests {
         completion.abort();
         *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
             page: default_page1(None),
-            completion: Some(completion),
+            completion,
         };
         pager.reset_checkpoint_state();
         pager.io.block(|| pager.with_header(|_| ())).unwrap();

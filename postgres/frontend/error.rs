@@ -557,10 +557,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("cannot INSERT into generated column ")
-        || msg.starts_with("cannot UPDATE generated column ")
-        || is_identity_write_error(msg)
-    {
+    if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -788,10 +785,6 @@ mod tests {
             (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "cannot INSERT into generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
             ),
             (
                 "cannot UPDATE generated column \"b\"",

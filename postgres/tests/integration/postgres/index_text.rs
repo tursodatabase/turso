@@ -361,6 +361,135 @@ fn integrity_check_is_ok_with_an_expression_index() {
     }
 }
 
+/// `indexprs` and `indpred` hold the trees of the expressions of an index, and
+/// a tree names a column by its number. So the row does not change when the
+/// column gets a new name or the table loses a column before it, also after a
+/// reopen, in both journal modes.
+#[test]
+fn indexprs_and_indpred_hold_trees_that_name_each_column_by_its_number() {
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder().build();
+        let conn = connect(&db, mvcc);
+        for sql in [
+            "CREATE TABLE t (z int, a int, b int, name text)",
+            "CREATE INDEX i ON t (a, lower(name), (a + b)) WHERE b > 1",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let stored = "SELECT indexprs::text, indpred::text FROM pg_index \
+                      WHERE indexrelid = 'i'::regclass";
+        let trees = rows(&conn, stored);
+        let (keys, predicate) = trees[0].split_once('|').unwrap();
+        // `indexprs` is a list of two texts, and `indpred` is one text.
+        assert!(keys.starts_with("[2 "), "{keys}");
+        assert!(predicate.starts_with("(1 ["), "{predicate}");
+        let printed = "SELECT pg_get_expr(indexprs, indrelid), pg_get_expr(indpred, indrelid), \
+                       pg_get_indexdef(indexrelid) FROM pg_index \
+                       WHERE indexrelid = 'i'::regclass";
+        assert_eq!(
+            rows(&conn, printed),
+            [
+                "lower(name), (a + b)|(b > 1)|CREATE INDEX i ON public.t USING btree \
+              (a, lower(name), ((a + b))) WHERE (b > 1)"
+            ],
+            "mvcc {mvcc}"
+        );
+
+        for sql in [
+            "ALTER TABLE t DROP COLUMN z",
+            "ALTER TABLE t RENAME COLUMN b TO c",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let after = [
+            "lower(name), (a + c)|(c > 1)|CREATE INDEX i ON public.t USING btree \
+                      (a, lower(name), ((a + c))) WHERE (c > 1)",
+        ];
+        assert_eq!(rows(&conn, stored), trees, "mvcc {mvcc}");
+        assert_eq!(rows(&conn, printed), after, "mvcc {mvcc}");
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        assert_eq!(rows(&conn, stored), trees, "mvcc {mvcc}, reopened");
+        assert_eq!(rows(&conn, printed), after, "mvcc {mvcc}, reopened");
+        conn.execute("INSERT INTO t VALUES (1, 2, 'A'), (1, 0, 'b')")
+            .unwrap();
+        let query = "SELECT a FROM t WHERE a + c = 3";
+        assert_eq!(rows(&conn, query), ["1"], "mvcc {mvcc}, reopened");
+        assert_eq!(integrity_check(&conn), ["ok"], "mvcc {mvcc}, reopened");
+    }
+}
+
+/// An index whose key and predicate nest many operators is stored and read
+/// back: the database opens again, in both journal modes.
+#[test]
+fn a_deeply_nested_index_key_and_predicate_are_read_back() {
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder().build();
+        let conn = connect(&db, mvcc);
+        let sum = vec!["a"; 45].join(" + ");
+        for sql in [
+            "CREATE TABLE t (a int)".to_string(),
+            "INSERT INTO t VALUES (1), (2)".to_string(),
+            format!("CREATE UNIQUE INDEX i ON t (({sum})) WHERE {sum} > 0"),
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        assert_eq!(rows(&conn, "SELECT count(*) FROM t"), ["2"], "mvcc {mvcc}");
+        assert!(conn.execute("INSERT INTO t VALUES (2)").is_err());
+        conn.execute("INSERT INTO t VALUES (3)").unwrap();
+        assert_eq!(integrity_check(&conn), ["ok"], "mvcc {mvcc}");
+    }
+}
+
+/// The engine makes the predicate of a partial index from the tree in
+/// `indpred`, and not from the SQL text of the index. The test gives each of
+/// two indexes the tree of the other one, which the text does not show. Only
+/// one of the two is unique, so the rows that the unique index refuses change.
+#[test]
+fn the_engine_makes_the_predicate_of_an_index_from_indpred() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, b int)",
+        "CREATE UNIQUE INDEX i ON t (a) WHERE b > 0",
+        "CREATE INDEX j ON t (a) WHERE b < 0",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let indpred = |index: &str| {
+        let sql =
+            format!("SELECT indpred::text FROM pg_index WHERE indexrelid = '{index}'::regclass");
+        rows(&conn, &sql).remove(0)
+    };
+    let oid =
+        |index: &str| rows(&conn, &format!("SELECT '{index}'::regclass::oid::bigint")).remove(0);
+    for (index, tree) in [("i", indpred("j")), ("j", indpred("i"))] {
+        let update = format!(
+            "UPDATE pg_index SET indpred = '{tree}' WHERE indexrelid = {}",
+            oid(index)
+        );
+        conn.inner()
+            .prepare_engine_schema_statement(&update)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    // The unique index now has the rows with a negative `b`.
+    conn.execute("INSERT INTO t VALUES (1, 5), (1, 6)").unwrap();
+    conn.execute("INSERT INTO t VALUES (2, -5)").unwrap();
+    assert!(conn.execute("INSERT INTO t VALUES (2, -6)").is_err());
+}
+
 fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
     if mvcc {
         switch_to_mvcc_journal_mode(db);

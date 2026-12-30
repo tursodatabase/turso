@@ -297,7 +297,7 @@ fn open_recursive_cte_cursors(
                 prefilter: None,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             });
             let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
@@ -342,7 +342,7 @@ fn open_recursive_cte_cursors(
             prefilter: None,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(seen_row_index.clone()));

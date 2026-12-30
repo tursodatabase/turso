@@ -490,7 +490,7 @@ fn prepare_update_write_phase(
     let target_tables =
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     let returning_buffer = match plan.returning.as_deref() {
         Some(returning) if !returning.is_empty() => Some(ReturningBufferCtx::open(
@@ -498,6 +498,7 @@ fn prepare_update_write_phase(
             &plan.target_table.table.legacy_name_ref(),
             returning,
             &target_tables,
+            plan.write_set_plan.is_none() && plan.target_table.op.affects_max_1_row(),
         )?),
         _ => None,
     };
@@ -1744,46 +1745,36 @@ fn emit_update_insns<'a>(
         }
     }
 
-    emit_update_index_and_fk_checks(
-        connection,
-        program,
-        t_ctx,
-        table_references,
-        &target_table,
-        indexes_to_update,
-        index_cursors,
-        all_index_cursors,
-        target_table_cursor_id,
-        internal_id,
-        &layout,
-        beg,
-        start,
-        effective_rowid_reg,
-        rowid_set_clause_reg,
-        rowid_alias_index,
-        updates_rowid,
-        effective_rowid_alias_conflict,
-        statement_or_conflict,
-        skip_row_label,
-        check_rowid_not_exists_label,
-        &table_name,
-        update_namespace,
-        update_database_id,
-        &affected_columns,
-        &affected_parent_fks,
-    )?;
-
     match &target_table.table {
         Table::BTree(ref table) => {
-            let record_reg = program.alloc_register();
-            // The values already have the affinity of their columns.
-            program.emit_insn(Insn::MakeRecord {
-                start_reg: to_u32(start),
-                count: to_u32(layout.num_non_virtual_cols()),
-                dest_reg: to_u32(record_reg),
-                index_name: None,
-                affinity_str: None,
-            });
+            let record_reg = emit_update_index_and_fk_checks(
+                connection,
+                program,
+                t_ctx,
+                table_references,
+                &target_table,
+                indexes_to_update,
+                index_cursors,
+                all_index_cursors,
+                target_table_cursor_id,
+                internal_id,
+                &layout,
+                beg,
+                start,
+                effective_rowid_reg,
+                rowid_set_clause_reg,
+                rowid_alias_index,
+                updates_rowid,
+                effective_rowid_alias_conflict,
+                statement_or_conflict,
+                skip_row_label,
+                check_rowid_not_exists_label,
+                &table_name,
+                update_namespace,
+                update_database_id,
+                &affected_columns,
+                &affected_parent_fks,
+            )?;
 
             if updates_rowid {
                 program.emit_insn(Insn::NotExists {
@@ -2140,7 +2131,7 @@ fn emit_row_type_check(program: &mut ProgramBuilder, table: &Arc<BTreeTable>, st
 
 /// Emits the index updates and the foreign key checks of one row of an UPDATE,
 /// for [emit_update_insns]: the three phases of the index update, and the checks
-/// of the parent and child keys.
+/// of the parent and child keys. Returns the register of the new table record.
 ///
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [emit_update_insns], which is on the recursive path of nested programs
@@ -2174,7 +2165,7 @@ fn emit_update_index_and_fk_checks(
     update_database_id: usize,
     affected_columns: &ColumnMask,
     affected_parent_fks: &[crate::schema::ResolvedFkRef],
-) -> Result<()> {
+) -> Result<usize> {
     let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
@@ -2564,6 +2555,18 @@ fn emit_update_index_and_fk_checks(
         program.preassign_label_to_next_insn(recheck_done);
     }
 
+    // A row that is too large gives an error, and a statement that writes one row has no savepoint.
+    // Thus, as in SQLite, the table record is ready before the first write.
+    let table_record_reg = program.alloc_register();
+    // The values already have the affinity of their columns.
+    program.emit_insn(Insn::MakeRecord {
+        start_reg: to_u32(start),
+        count: to_u32(layout.num_non_virtual_cols()),
+        dest_reg: to_u32(table_record_reg),
+        index_name: None,
+        affinity_str: None,
+    });
+
     // This is the first point where FK counter changes are safe:
     //
     // * `ON CONFLICT IGNORE` no-op paths for CHECK/PK/UNIQUE have already
@@ -2670,7 +2673,7 @@ fn emit_update_index_and_fk_checks(
         }
     }
 
-    Ok(())
+    Ok(table_record_reg)
 }
 
 /// Delete the row that holds the new rowid, if it is not the row under update,

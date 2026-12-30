@@ -1,9 +1,98 @@
-# The count of values of an INSERT.
+# The count of values of an INSERT (transformInsertRow in analyze.c).
+# Without a column list, fewer values than columns go to the first columns,
+# and the other columns get their defaults. With a column list, the counts
+# must be equal. SQLite refuses each INSERT whose counts differ.
 
 @database :memory:
 
 setup tables {
     CREATE TABLE t (a int, b int DEFAULT 7, c int);
+}
+
+@setup tables
+test fewer-values-without-column-list-take-the-defaults {
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (2, 3);
+    SELECT a, b, c IS NULL FROM t ORDER BY a;
+}
+expect {
+    1|7|t
+    2|3|t
+}
+
+@setup tables
+test fewer-values-in-several-rows-take-the-defaults {
+    INSERT INTO t VALUES (1), (2);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|7
+    2|7
+}
+
+@setup tables
+test fewer-columns-of-select-take-the-defaults {
+    INSERT INTO t SELECT 9;
+    SELECT a, b FROM t;
+}
+expect {
+    9|7
+}
+
+test fewer-values-give-the-default-of-a-primary-key {
+    CREATE TABLE k (a int, id int PRIMARY KEY DEFAULT 5, s serial);
+    INSERT INTO k VALUES (1);
+    INSERT INTO k VALUES (2, 6);
+    SELECT a, id, s FROM k ORDER BY id;
+}
+expect {
+    1|5|1
+    2|6|2
+}
+
+@setup tables
+test more-values-than-columns {
+    INSERT INTO t VALUES (1, 2, 3, 4);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+@setup tables
+test more-values-than-listed-columns {
+    INSERT INTO t (a) VALUES (1, 2);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+@setup tables
+test fewer-values-than-listed-columns {
+    INSERT INTO t (a, b) VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more target columns than expressions
+}
+
+@setup tables
+test fewer-select-columns-than-listed-columns {
+    INSERT INTO t (a, b) SELECT 1;
+}
+@sqlstate 42601
+expect error {
+    INSERT has more target columns than expressions
+}
+
+@setup tables
+test more-select-columns-than-columns {
+    INSERT INTO t SELECT 1, 2, 3, 4;
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
 }
 
 @setup tables
@@ -13,4 +102,82 @@ test rows-of-values-of-different-lengths {
 @sqlstate 42601
 expect error {
     VALUES lists must all be the same length
+}
+
+# An identity column that gets no value from the query takes its sequence.
+setup identity {
+    CREATE TABLE i (a int, id int GENERATED ALWAYS AS IDENTITY, c text);
+}
+
+@setup identity
+test fewer-columns-of-select-before-an-identity-column {
+    INSERT INTO i SELECT 5;
+    INSERT INTO i SELECT DISTINCT 6;
+    INSERT INTO i SELECT 7 UNION SELECT 7;
+    INSERT INTO i VALUES (8), (9);
+    INSERT INTO i OVERRIDING SYSTEM VALUE SELECT 10;
+    SELECT a, id, c IS NULL FROM i ORDER BY id;
+}
+expect {
+    5|1|t
+    6|2|t
+    7|3|t
+    8|4|t
+    9|5|t
+    10|6|t
+}
+
+@setup identity
+test fewer-columns-of-select-with-an-identity-column {
+    INSERT INTO i SELECT 5, 6;
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "id"
+}
+
+@setup identity
+test fewer-columns-of-union-with-an-identity-column {
+    INSERT INTO i SELECT 5, 6 UNION SELECT 7, 8;
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "id"
+}
+
+@setup identity
+test fewer-columns-of-select-overriding-system-value {
+    INSERT INTO i OVERRIDING SYSTEM VALUE SELECT 5, 6;
+    SELECT a, id, c IS NULL FROM i;
+}
+expect {
+    5|6|t
+}
+
+# DEFAULT counts as a value.
+@setup tables
+test default-after-the-last-listed-column {
+    INSERT INTO t (a) VALUES (1, DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+@setup tables
+test only-defaults-and-more-than-the-listed-columns {
+    INSERT INTO t (a) VALUES (DEFAULT, DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+@setup tables
+test default-for-fewer-than-the-listed-columns {
+    INSERT INTO t (a, b) VALUES (DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more target columns than expressions
 }

@@ -100,6 +100,26 @@ pub trait Catalog: Send + Sync {
         bind: Option<StoredBindFailure>,
     ) -> Result<()>;
 
+    /// Asks the catalog: "Did you save this expression of `table`, ready to use?"
+    ///
+    /// When a table is created, the dialect works out what each name and each operator
+    /// in an expression means ([`CmdContext::analyze_new_expression`]). The result is
+    /// the typed tree. PostgreSQL saves this tree in its catalog, in a column of the
+    /// type `pg_node_tree`. A catalog that saved the tree of `expression` returns it
+    /// here. Core then uses the tree, and does not read the SQL text of the expression
+    /// again.
+    ///
+    /// In the tree that is returned, a column is its position in `table`.
+    /// The answer is None when the catalog saved no tree. Core then reads the SQL text.
+    /// This method must not run SQL.
+    fn stored_analysis(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &crate::schema::BTreeTable,
+        expression: SchemaExpression<'_>,
+    ) -> Option<ast::Expr>;
+
     /// The tables that hold the rows of this catalog that a schema needs before its other
     /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for
     /// `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and gives their
@@ -150,6 +170,22 @@ pub struct StoredSchema<'a> {
     /// The table-valued functions of the schema.
     #[keep_visibility("a catalog outside core reads it to build the schema")]
     pub table_valued_functions: &'a [crate::sync::Arc<VirtualTable>],
+}
+
+/// Says which expression of a table [`Catalog::stored_analysis`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaExpression<'a> {
+    /// The condition of the CHECK constraint with this name.
+    Check(&'a str),
+    /// The DEFAULT of the column at this position.
+    Default(usize),
+    /// The expression of the generated column at this position.
+    Generated(usize),
+    /// A key of the index with the name `index` that is an expression.
+    /// `expression` counts only such keys: 0 is the first of them.
+    IndexKey { index: &'a str, expression: usize },
+    /// The predicate of the partial index with this name.
+    IndexPredicate(&'a str),
 }
 
 /// A row of `sqlite_schema`. That table has the root page of each B-tree, so each table

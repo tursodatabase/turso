@@ -91,8 +91,8 @@ use crate::functions::varlena::enlarge_string_info;
 use crate::functions::{ports, Port};
 use jsonb_util::{
     convert_open_array, convert_open_object, jsonb_iterator_init, jsonb_iterator_next, jsonb_str,
-    jsonb_value_to_jsonb, numeric_text, push_jsonb_value, with_numeric_datum, JbvType,
-    JsonbContainer, JsonbIteratorToken, JsonbParseState, JsonbValue, JENTRY_OFFLENMASK,
+    jsonb_value_to_jsonb, numeric_datum, numeric_text, push_jsonb_value, JbvType, JsonbContainer,
+    JsonbIteratorToken, JsonbParseState, JsonbValue, JENTRY_OFFLENMASK,
 };
 
 pub(super) const PORTS: &[Port] = ports![
@@ -1291,9 +1291,9 @@ fn scalar_to_cast<'a>(call: &Call<'a>, sqltype: &str) -> Result<Option<JsonbValu
 fn cast_of_numeric(call: &Call<'_>, sqltype: &str, function: Oid) -> Result<Value> {
     match scalar_to_cast(call, sqltype)? {
         None => Ok(Value::Null),
-        Some(JsonbValue::Numeric(ref bytes)) => with_numeric_datum(bytes, |datum| {
-            call.oid_function_call(function, INVALID_OID, std::slice::from_ref(datum))
-        }),
+        Some(JsonbValue::Numeric(ref bytes)) => {
+            call.oid_function_call(function, INVALID_OID, &[numeric_datum(bytes)])
+        }
         Some(ref v) => Err(cannot_cast_jsonb_value(v.type_(), sqltype)),
     }
 }

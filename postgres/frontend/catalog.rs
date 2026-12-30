@@ -1,10 +1,10 @@
 use crate::attributes::{index_column_type, index_expression_type, AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
-use crate::depends::ExpressionUses;
 use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
+use crate::node_tree::NodeTree;
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use crate::typing::Oid;
@@ -52,9 +52,6 @@ pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 /// The owner of the public schema, which PostgreSQL makes for every database.
 /// It is listed in pg_roles but is not a role of the engine.
 pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
-
-/// The name prefix of a table's automatic indexes.
-const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 
 /// The PostgreSQL dialect: core's `Dialect` and `DialectChecks` for the PostgreSQL frontend.
 /// A bound value must already be in the stored form of the parameter's type.
@@ -659,7 +656,7 @@ impl Dialect for PostgresDialect {
     /// A load builds only the state tables before the state ([`turso_core::Catalog::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
-            Some(state) => state.typer(),
+            Some(state) => &**state.typer(),
             None => crate::typer::PgTyper::of_no_database(),
         })
     }
@@ -716,7 +713,7 @@ impl PostgresDialect {
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
                 let typer: &dyn DialectTyper = match state {
-                    Some(state) => state.typer(),
+                    Some(state) => &**state.typer(),
                     None => crate::typer::PgTyper::of_no_database(),
                 };
                 let mut table = BTreeTable::from_create_table_ast(
@@ -828,6 +825,10 @@ impl DialectChecks for PostgresDialect {
                 "for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn check_insert_fewer_values(&self, _refusal: turso_core::dialect::Refusal<'_>) -> Result<()> {
         Ok(())
     }
 
@@ -2844,17 +2845,10 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
 // pg_attrdef
 // ──────────────────────────────────────────────────────────────────────
 
-/// The stored form of `pg_attrdef.adbin` and a table CHECK's `pg_constraint.conbin`.
-/// It only names the expression (`{"adbin":<oid>}` or `{"conbin":<oid>}`), so only
-/// the printing functions print it, as for `indexprs` and `indpred`.
+/// What `pg_constraint.conbin` holds for the CHECK of a domain. It is not a
+/// tree yet: it is the SQL text of the condition and the oid of the row.
 #[derive(Deserialize)]
 enum StoredExpression {
-    /// A column's default or generation expression: its pg_attrdef oid.
-    #[serde(rename = "adbin")]
-    Default(i64),
-    /// A table CHECK's condition.
-    #[serde(rename = "conbin")]
-    Check(i64),
     /// A domain CHECK's condition text and its pg_constraint oid. The load of
     /// the catalog of types reads the text.
     #[serde(rename = "domaincheck")]
@@ -2863,27 +2857,23 @@ enum StoredExpression {
 
 /// The `adbin` or `conbin` expression as pg_get_expr prints it. None when `stored` is
 /// not that form. Fails with 0A000 when it cannot be printed or no longer exists.
+/// `adbin` and the `conbin` of a table CHECK hold the whole tree of the
+/// expression. So a copy of such a value still prints after the default or
+/// the constraint is dropped.
 pub(crate) fn stored_expression_text(
     conn: &Connection,
     stored: &str,
     mode: PrintMode,
 ) -> Option<Result<String>> {
+    if let Some(tree) = NodeTree::decode(stored) {
+        return Some(crate::ruleutils::print_node_tree(conn, &tree, None, mode));
+    }
     let stored: StoredExpression = serde_json::from_str(stored).ok()?;
     // FIXME(pg-ruleutils): PostgreSQL prints the node tree, which outlives the
     // expression. The stored form only names it, so a dropped one is refused.
     let gone =
         || crate::environment::unsupported("pg_get_expr of a dropped expression is not supported");
     Some(match stored {
-        StoredExpression::Default(oid) => {
-            let schema = conn.current_schema();
-            crate::attrdefs::column_defaults(&schema)
-                .and_then(|defaults| defaults.get(oid))
-                .and_then(|default| attrdef_entry(&schema, default))
-                .ok_or_else(gone)
-                .and_then(|entry| entry.text(conn, mode))
-        }
-        StoredExpression::Check(oid) => crate::constraints::check_expression_text(conn, oid, mode)
-            .unwrap_or_else(|| Err(gone())),
         StoredExpression::DomainCheck { oid, .. } => domain_check_text(conn, oid, mode)
             .and_then(Result::transpose)
             .unwrap_or_else(|| Err(gone())),
@@ -2903,10 +2893,8 @@ pub(crate) fn stored_domain_check_around_oid(text: &str) -> (String, &'static st
 /// The condition text of a domain CHECK's stored `conbin`. None when `stored`
 /// is not that form.
 pub(crate) fn domain_check_of_stored(stored: &str) -> Option<String> {
-    match serde_json::from_str(stored).ok()? {
-        StoredExpression::DomainCheck { text, .. } => Some(text),
-        _ => None,
-    }
+    let StoredExpression::DomainCheck { text, .. } = serde_json::from_str(stored).ok()?;
+    Some(text)
 }
 
 /// A domain constraint: Some(None) for NOT NULL, the CHECK condition text for a
@@ -2948,47 +2936,40 @@ pub(crate) fn domain_check_text(
 struct AttrdefEntry {
     table_oid: i64,
     column_number: AttrNumber,
-    default: ast::Expr,
+    /// The tree of the expression. It comes from `adbin`.
+    tree: Arc<NodeTree>,
     table: Arc<Table>,
-    /// The position of the column in `table`.
-    position: usize,
-    namespace: NamespaceId,
-    /// True for a generation expression.
-    generated: bool,
+    /// The number of each column of `table`.
+    columns: ColumnNumbers,
 }
 
 impl AttrdefEntry {
     /// The expression as pg_get_expr prints it.
     fn text(&self, conn: &Connection, mode: PrintMode) -> Result<String> {
-        print_stored_expression(conn, self.namespace, self.what(), &self.default, mode)
-    }
-
-    fn what(&self) -> AnalyzedExpression<'_> {
-        if self.generated {
-            AnalyzedExpression::Generated(&self.table, self.position)
-        } else {
-            AnalyzedExpression::Default(&self.table.columns()[self.position])
-        }
+        let own = Some((&*self.table, &self.columns));
+        crate::ruleutils::print_node_tree(conn, &self.tree, own, mode)
     }
 }
 
-/// What the default or generated expression of column `column_number` of
-/// `table` uses. pg_depend records it. `table` is the new form, which the
-/// schema does not have yet, and `columns` has the numbers of its columns.
-pub(crate) fn default_uses(
+/// Makes the tree that `adbin` holds for the column `column_number` of
+/// `table`. The column must have a default, or be a generated column.
+/// pg_depend also reads the tree, to record what the expression uses.
+///
+/// `table` is the table as the statement makes it. The schema does not have
+/// this form yet. `columns` has the number of each column of `table`.
+pub(crate) fn default_tree(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
     column_number: AttrNumber,
-) -> Result<ExpressionUses> {
+) -> Result<NodeTree> {
     let position = columns
         .position(column_number)
         .expect("a column with a default exists");
     let column = &table.columns()[position];
-    let Some(expr) = crate::attrdefs::default_expression(table, columns, column_number) else {
-        return Ok(ExpressionUses::default());
-    };
+    let expr = crate::attrdefs::default_expression(table, columns, column_number)
+        .expect("the column has a default");
     let table_of_column;
     let what = if column.default.is_none() {
         table_of_column = named_as_in_schema(table);
@@ -2996,23 +2977,27 @@ pub(crate) fn default_uses(
     } else {
         AnalyzedExpression::Default(column)
     };
-    ExpressionUses::of(ctx.analyze_new_expression(namespace, what, expr)?, columns)
+    let analyzed = ctx.analyze_new_expression(namespace, what, expr)?;
+    NodeTree::of_analyzed(analyzed, table.columns(), columns)
 }
 
-/// What the CHECK expression `expr` of `table` uses. `table` can be the
-/// new form, which the schema does not have yet. `columns` has the numbers
-/// of its columns.
-pub(crate) fn check_uses(
+/// Makes the tree that `conbin` holds for the CHECK condition `expr` of
+/// `table`. pg_depend also reads the tree, to record what the condition
+/// uses.
+///
+/// `table` can be the table as the statement makes it, which the schema does
+/// not have yet. `columns` has the number of each column of `table`.
+pub(crate) fn check_tree(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
     expr: &ast::Expr,
-) -> Result<ExpressionUses> {
+) -> Result<NodeTree> {
     let table = named_as_in_schema(table);
     let analyzed =
         ctx.analyze_new_expression(namespace, AnalyzedExpression::Check(&table), expr)?;
-    ExpressionUses::of(analyzed, columns)
+    NodeTree::of_analyzed(analyzed, table.columns(), columns)
 }
 
 /// `table` with the name that the schema has for it. A table being created
@@ -3043,20 +3028,14 @@ fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
 fn attrdef_entry(schema: &Schema, default: crate::attrdefs::ColumnDefault) -> Option<AttrdefEntry> {
     let classes = crate::classes::class_catalog(schema)?;
     let class = classes.get_by_oid(default.table_oid)?;
-    let namespace = class.relnamespace;
     let table = crate::attrdefs::default_table(schema, classes, default.table_oid)?;
-    let expr =
-        crate::attrdefs::default_expression(&table, &class.columns, default.column_number)?.clone();
-    let position = class.columns.position(default.column_number)?;
-    let generated = table.columns()[position].default.is_none();
+    class.columns.position(default.column_number)?;
     Some(AttrdefEntry {
         table_oid: default.table_oid,
         column_number: default.column_number,
-        default: expr,
+        tree: crate::attrdefs::column_defaults(schema)?.tree(default.oid)?,
         table: Arc::new(Table::BTree(table)),
-        position,
-        namespace,
-        generated,
+        columns: class.columns.clone(),
     })
 }
 
@@ -3931,38 +3910,19 @@ pub(crate) fn pg_get_indexdef(
     }))
 }
 
-/// `pg_index.indexprs` or `indpred` as pg_get_expr prints it. None when `stored`
-/// is not that form ([crate::indexes::StoredExpression]).
+/// `pg_index.indexprs` as pg_get_expr prints it: the keys joined by commas.
+/// None when `stored` is not that form. `indpred` holds one tree, which
+/// [stored_expression_text] prints.
 pub(crate) fn index_expression_text(
     conn: &Connection,
     stored: &str,
     mode: PrintMode,
 ) -> Option<Result<String>> {
-    use crate::indexes::StoredExpression;
-    let stored = StoredExpression::parse(stored)?;
-    let (StoredExpression::Expressions(oid) | StoredExpression::Predicate(oid)) = stored;
-    let schema = conn.current_schema();
-    // FIXME(pg-ruleutils): PostgreSQL prints the node tree, which outlives the index.
-    // The stored form only names the index, so a dropped one is refused.
-    let Some(index) = catalog_index_by_oid(&schema, oid) else {
-        return Some(Err(crate::environment::unsupported(
-            "pg_get_expr of an expression of a dropped index is not supported",
-        )));
-    };
-    Some(match stored {
-        StoredExpression::Expressions(_) => {
-            let table = Table::BTree(Arc::clone(&index.table));
-            let keys: Vec<&ast::Expr> = index
-                .columns
-                .iter()
-                .filter_map(|column| column.expression.as_deref())
-                .collect();
-            crate::ruleutils::print_index_expressions(conn, index.namespace, &table, &keys, mode)
-        }
-        StoredExpression::Predicate(_) => index.predicate_text(conn, mode).map(|predicate| {
-            predicate.expect("the row of an index has indpred only when the index is partial")
-        }),
-    })
+    let keys: Vec<NodeTree> = NodeTree::decode_list(stored)?
+        .iter()
+        .map(NodeTree::without_collate)
+        .collect();
+    Some(crate::ruleutils::print_node_trees(conn, &keys, None, mode))
 }
 
 fn index_definition(
@@ -4000,10 +3960,11 @@ fn index_key(
     column: &CatalogIndexColumn,
     mode: PrintMode,
 ) -> Result<String> {
-    match column.expression.as_deref() {
+    match &column.expression {
         Some(expression) => {
             let table = Table::BTree(Arc::clone(&index.table));
-            crate::ruleutils::print_index_key(conn, index.namespace, &table, expression, mode)
+            let own = (&table, &index.table_columns);
+            crate::ruleutils::print_index_key_tree(conn, expression, own, mode)
         }
         None => Ok(quote_identifier(&column.name)),
     }
@@ -4061,12 +4022,14 @@ pub(crate) struct CatalogIndex {
     table_oid: i64,
     namespace: NamespaceId,
     table: Arc<BTreeTable>,
+    /// The numbers of the columns of `table`.
+    table_columns: ColumnNumbers,
     name: String,
     columns: Vec<CatalogIndexColumn>,
     unique: bool,
     pub(crate) primary: bool,
-    /// The predicate, as the engine keeps it.
-    where_clause: Option<Box<ast::Expr>>,
+    /// The predicate: `indpred`.
+    predicate: Option<NodeTree>,
 }
 
 impl CatalogIndex {
@@ -4074,7 +4037,7 @@ impl CatalogIndex {
     /// that has no WHERE clause and no expression: an index that a foreign
     /// key can reference. None for any other index.
     pub(crate) fn plain_unique_key(&self) -> Option<Vec<usize>> {
-        if !self.unique || self.where_clause.is_some() {
+        if !self.unique || self.predicate.is_some() {
             return None;
         }
         self.key_positions().collect()
@@ -4090,12 +4053,12 @@ impl CatalogIndex {
 
     /// The predicate as pg_get_expr prints it. None when the index is not partial.
     fn predicate_text(&self, conn: &Connection, mode: PrintMode) -> Result<Option<String>> {
-        let Some(predicate) = self.where_clause.as_deref() else {
+        let Some(predicate) = &self.predicate else {
             return Ok(None);
         };
         let table = Table::BTree(Arc::clone(&self.table));
-        let what = AnalyzedExpression::IndexPredicate(&table);
-        print_stored_expression(conn, self.namespace, what, predicate, mode).map(Some)
+        let own = Some((&table, &self.table_columns));
+        crate::ruleutils::print_node_tree(conn, predicate, own, mode).map(Some)
     }
 }
 
@@ -4228,6 +4191,10 @@ fn catalog_index(
     btree: &Arc<BTreeTable>,
     table_oid: i64,
 ) -> CatalogIndex {
+    let table_columns = crate::classes::class_catalog(schema)
+        .and_then(|classes| classes.get_by_oid(table_oid))
+        .map(|table| table.columns.clone())
+        .expect("the table of an index has a class row");
     let Some(engine_name) = &class.engine_name else {
         let (position, column) = btree
             .get_rowid_alias_column()
@@ -4237,6 +4204,7 @@ fn catalog_index(
             table_oid,
             namespace,
             table: btree.clone(),
+            table_columns,
             name: class.relname.clone(),
             columns: vec![CatalogIndexColumn {
                 name: column.name.clone(),
@@ -4248,32 +4216,23 @@ fn catalog_index(
             }],
             unique: true,
             primary: true,
-            where_clause: None,
+            predicate: None,
         };
     };
     let index = schema
         .get_indices(namespace, btree.name.as_str())
         .find(|index| index.name.is(engine_name))
         .expect("every index class row has an index in the schema");
-    let for_constraint = index
-        .name
-        .as_str()
-        .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
-    let primary = btree.get_rowid_alias_column().is_none()
-        && for_constraint
-        && index
-            .columns
-            .iter()
-            .map(|column| column.pos_in_table)
-            .eq(btree
-                .primary_key_columns
-                .iter()
-                .map(|(name, _)| btree.get_column(name).expect("primary key columns exist").0));
+    let primary = btree.is_primary_key_index(index);
+    // `indexprs` has the expression of each key that is not a column, in the
+    // order of the keys.
+    let mut expressions = class.index_expressions.keys.iter();
     CatalogIndex {
         oid: class.oid,
         table_oid,
         namespace,
         table: btree.clone(),
+        table_columns,
         name: class.relname.clone(),
         columns: index
             .columns
@@ -4288,17 +4247,25 @@ fn catalog_index(
                         btree.columns()[column.pos_in_table].name.clone()
                     },
                     position: column.pos_in_table,
-                    expression: expression
-                        .map(|expression| Box::new(without_collate(expression).clone())),
+                    expression: expression.map(|_| {
+                        expressions
+                            .next()
+                            .expect("the row of an index has each expression of its key")
+                            .without_collate()
+                    }),
                     collation: key_collation(schema, btree, index, key),
                     order: column.order,
-                    nulls_order: index_columns_nulls_order(column, btree, for_constraint),
+                    nulls_order: index_columns_nulls_order(
+                        column,
+                        btree,
+                        index.enforces_constraint(),
+                    ),
                 }
             })
             .collect(),
         unique: index.unique,
         primary,
-        where_clause: index.where_clause.clone(),
+        predicate: class.index_expressions.predicate.clone(),
     }
 }
 
@@ -4366,9 +4333,8 @@ fn index_columns_nulls_order(
 struct CatalogIndexColumn {
     name: String,
     position: usize,
-    /// The expression of the key, as the engine keeps it, without its COLLATE. None for a
-    /// column.
-    expression: Option<Box<ast::Expr>>,
+    /// The expression of the key, without its COLLATE. None for a column.
+    expression: Option<NodeTree>,
     /// The COLLATE that pg_get_indexdef prints after the key.
     collation: Option<ast::Name>,
     order: SortOrder,

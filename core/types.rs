@@ -15,8 +15,7 @@ use crate::pseudo::PseudoCursor;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
-    read_integer, read_value, read_value_serial_type, read_varint, try_read_integer, varint_len,
-    write_varint,
+    read_value, read_value_serial_type, read_varint, try_read_integer, varint_len, write_varint,
 };
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
@@ -1479,6 +1478,7 @@ impl<'a> TryFrom<ValueRef<'a>> for &'a str {
 mod immutable_record {
     use super::*;
     use smallvec::SmallVec;
+    use std::mem::MaybeUninit;
 
     /// This struct serves the purpose of not allocating multiple vectors of bytes if not needed.
     /// A value in a record that has already been serialized can stay serialized and what this struct offsers
@@ -1595,37 +1595,79 @@ mod immutable_record {
         }
     }
 
-    /// [`write_varint`] with the one-byte case inline.
+    /// Writes the serial type of `value` to the start of `header` and the bytes of `value` to the
+    /// start of `data`, as [write_bytes] does.
+    // Each arm writes the serial type. With one write before the `match`, the compiler keeps the
+    // parts of the value on the stack and finds the type of the value two times.
     #[inline(always)]
-    fn write_short_varint(out: &mut [u8], value: u64) -> usize {
-        if value <= 0x7f {
-            out[0] = value as u8;
-            return 1;
+    fn write_value(
+        header: &mut &mut [MaybeUninit<u8>],
+        data: &mut &mut [MaybeUninit<u8>],
+        value: ValueRef<'_>,
+    ) {
+        match value {
+            ValueRef::Null => write_serial_type(header, value),
+            ValueRef::Numeric(Numeric::Integer(i)) => {
+                write_serial_type(header, value);
+                let bytes = i.to_be_bytes();
+                // Without the most significant bytes.
+                match SerialType::from(value).kind() {
+                    SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
+                    SerialTypeKind::I8 => write_bytes(data, &bytes[7..]),
+                    SerialTypeKind::I16 => write_bytes(data, &bytes[6..]),
+                    SerialTypeKind::I24 => write_bytes(data, &bytes[5..]),
+                    SerialTypeKind::I32 => write_bytes(data, &bytes[4..]),
+                    SerialTypeKind::I48 => write_bytes(data, &bytes[2..]),
+                    SerialTypeKind::I64 => write_bytes(data, &bytes),
+                    other => panic!("Serial type is not an integer: {other:?}"),
+                }
+            }
+            ValueRef::Numeric(Numeric::Float(f)) => {
+                write_serial_type(header, value);
+                write_bytes(data, &f.to_record_bytes());
+            }
+            ValueRef::Text(t) => {
+                write_serial_type(header, value);
+                write_bytes(data, t.value.as_bytes());
+            }
+            ValueRef::Blob(b) => {
+                write_serial_type(header, value);
+                write_bytes(data, b);
+            }
         }
-        write_varint(out, value)
     }
 
-    /// Appends the bytes of `value` for `serial_type` to `out`.
     #[inline(always)]
-    fn append_value(out: &mut ValueBlob, value: ValueRef<'_>, serial_type: SerialType) {
-        match value {
-            ValueRef::Null => {}
-            ValueRef::Numeric(Numeric::Integer(i)) => match serial_type.kind() {
-                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
-                SerialTypeKind::I8 => out.push(i as u8),
-                SerialTypeKind::I16 => out.extend_from_slice(&(i as i16).to_be_bytes()),
-                // Without the most significant byte.
-                SerialTypeKind::I24 => out.extend_from_slice(&(i as i32).to_be_bytes()[1..]),
-                SerialTypeKind::I32 => out.extend_from_slice(&(i as i32).to_be_bytes()),
-                // Without the two most significant bytes.
-                SerialTypeKind::I48 => out.extend_from_slice(&i.to_be_bytes()[2..]),
-                SerialTypeKind::I64 => out.extend_from_slice(&i.to_be_bytes()),
-                other => panic!("Serial type is not an integer: {other:?}"),
-            },
-            ValueRef::Numeric(Numeric::Float(f)) => out.extend_from_slice(&f.to_record_bytes()),
-            ValueRef::Text(t) => out.extend_from_slice(t.value.as_bytes()),
-            ValueRef::Blob(b) => out.extend_from_slice(b),
+    fn write_serial_type(header: &mut &mut [MaybeUninit<u8>], value: ValueRef<'_>) {
+        write_varint_bytes(header, SerialType::from(value).into());
+    }
+
+    /// Writes `value` as a varint to the start of `out`, as [write_bytes] does.
+    #[inline(always)]
+    fn write_varint_bytes(out: &mut &mut [MaybeUninit<u8>], value: u64) {
+        if value <= 0x7f {
+            write_bytes(out, &[value as u8]);
+        } else {
+            let mut varint = [0; 9];
+            let len = write_varint(&mut varint, value);
+            write_bytes(out, &varint[..len]);
         }
+    }
+
+    /// Writes `bytes` to the start of `out`. After this, `out` is the part after these bytes.
+    #[inline(always)]
+    fn write_bytes(out: &mut &mut [MaybeUninit<u8>], bytes: &[u8]) {
+        let (written, rest) = std::mem::take(out).split_at_mut(bytes.len());
+        // SAFETY: `written` has the length of `bytes`. It is a mutable slice, so it does not
+        // overlap `bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                written.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        *out = rest;
     }
 
     #[inline(always)]
@@ -2092,25 +2134,23 @@ mod immutable_record {
                 return Err(LimboError::TooBig);
             }
             buf.try_reserve_exact(total_size)?;
-            // Only the header is zeroed before the writing pass. The values
-            // are appended after it, so the bytes of a large text or blob are
-            // written once.
-            buf.resize(header_size, 0);
 
-            // Writing pass: each serial type goes into the header and each
-            // value after it, the varints straight into their place.
-            let mut header_pos = write_short_varint(&mut buf[..header_size], header_size as u64);
+            // Writing pass: each serial type goes into the header and each value after it. The
+            // loop writes to the memory of the buffer directly. With an append to the vector, the
+            // compiler reads and writes the length of the vector on the stack for each column.
+            let record = &mut buf.spare_capacity_mut()[..total_size];
+            let (mut header, mut data) = record.split_at_mut(header_size);
+            write_varint_bytes(&mut header, header_size as u64);
             for value in values {
-                let value = value.as_value_ref();
-                let serial_type = SerialType::from(value);
-                header_pos +=
-                    write_short_varint(&mut buf[header_pos..header_size], serial_type.into());
-                append_value(&mut buf, value, serial_type);
+                write_value(&mut header, &mut data, value.as_value_ref());
             }
             crate::turso_assert!(
-                header_pos == header_size && buf.len() == total_size,
+                header.is_empty() && data.is_empty(),
                 "record sizing pass and writing pass disagree"
             );
+            // SAFETY: the vector of a `RecordBuf` is empty. The loop wrote each byte of the header
+            // and of the values, because no part of the two slices is left.
+            unsafe { buf.set_len(total_size) };
             Ok(Self {
                 payload: Value::Blob(buf),
             })
@@ -2951,6 +2991,9 @@ pub(crate) enum RecordCompare {
     Generic,
 }
 
+// `IdxGT` calls this for each entry of a range. It is inlined, because the call costs as much as the
+// compare of an integer or of a short text.
+#[inline(always)]
 pub(crate) fn compare_record<V, I>(
     left_payload: &[u8],
     right_values: I,
@@ -2961,8 +3004,12 @@ where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V> + Clone,
 {
-    let comparer = find_compare(right_values.clone().peekable(), index_info);
-    comparer.compare_payload(left_payload, right_values, index_info, tie_breaker)
+    match find_compare(right_values.clone().peekable(), index_info) {
+        RecordCompare::String => {
+            compare_payload_string(left_payload, right_values, index_info, tie_breaker)
+        }
+        comparer => comparer.compare_payload(left_payload, right_values, index_info, tie_breaker),
+    }
 }
 
 impl RecordCompare {
@@ -2988,7 +3035,7 @@ impl RecordCompare {
                 rhs_first_value: key,
             } => compare_payload_int(left_payload, right_values, index_info, tie_breaker, *key),
             RecordCompare::String => {
-                compare_payload_string(left_payload, right_values, index_info, tie_breaker)
+                compare_payload_string_in_seek(left_payload, right_values, index_info, tie_breaker)
             }
             RecordCompare::Generic => {
                 compare_payload_generic(left_payload, right_values, index_info, 0, tie_breaker)
@@ -2997,6 +3044,7 @@ impl RecordCompare {
     }
 }
 
+#[inline(always)]
 pub(crate) fn find_compare<V, I>(
     mut right_values: Peekable<I>,
     index_info: &IndexInfo,
@@ -3088,7 +3136,7 @@ pub(crate) fn is_after_seek(cell_vs_key: std::cmp::Ordering, seek_op: SeekOp) ->
 /// 3. **Native comparison**: Uses Rust's built-in `i64::cmp()` for speed
 /// 4. **Sort order**: Applies ascending/descending order to comparison result
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
-///    delegates to `compare_payload_generic()` with `skip=1`
+///    delegates to `compare_payload_after_first()`
 #[inline(always)]
 #[turso_macros::spec(
     captures: right_unpacked.clone() as right_copy,
@@ -3105,51 +3153,36 @@ where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V> + Clone,
 {
-    if left_packed.len() < 2 {
+    let Some(lhs_int) = first_integer(left_packed) else {
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
-    }
-
-    let (header_size, offset_1st_serialtype) = read_varint(left_packed)?;
-    let header_size = header_size as usize;
-
-    if left_packed.len() < header_size {
-        return Err(LimboError::Corrupt(format!(
-            "Record payload too short: claimed header size {} but payload only {} bytes",
-            header_size,
-            left_packed.len()
-        )));
-    }
-
-    let (first_serial_type, _) = read_varint(&left_packed[offset_1st_serialtype..])?;
-
-    let serialtype_is_integer = matches!(first_serial_type, 1..=6 | 8 | 9);
-    if !serialtype_is_integer {
-        return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
-    }
-
-    let data_start = header_size;
-
-    let lhs_int = read_integer(&left_packed[data_start..], first_serial_type as u8)?;
+    };
     let comparison = match index_info.key_info[0].sort_order {
         SortOrder::Asc => lhs_int.cmp(&rhs_int),
-        SortOrder::Desc => lhs_int.cmp(&rhs_int).reverse(),
+        SortOrder::Desc => rhs_int.cmp(&lhs_int),
     };
     match comparison {
-        std::cmp::Ordering::Equal => {
-            // First fields equal, compare remaining fields if any
-            if right_unpacked.len() > 1 {
-                return compare_payload_generic(
-                    left_packed,
-                    right_unpacked,
-                    index_info,
-                    1,
-                    tie_breaker,
-                );
-            }
-            Ok(tie_breaker)
+        std::cmp::Ordering::Equal if right_unpacked.len() > 1 => {
+            compare_payload_after_first(left_packed, right_unpacked, index_info, tie_breaker)
         }
+        std::cmp::Ordering::Equal => Ok(tie_breaker),
         other => Ok(other),
     }
+}
+
+/// [compare_payload_string] for the seek loops. It is not inlined: the text
+/// comparison would give the loops a larger stack frame, also for integer keys.
+#[inline(never)]
+fn compare_payload_string_in_seek<V, I>(
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> Result<std::cmp::Ordering>
+where
+    V: AsValueRef,
+    I: ExactSizeIterator<Item = V> + Clone,
+{
+    compare_payload_string(left_packed, right_unpacked, index_info, tie_breaker)
 }
 
 /// This function is an optimized version of `compare_payload_generic()` for the
@@ -3190,6 +3223,7 @@ where
 /// 4. **Length comparison**: If strings are equal, compares lengths
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
+#[inline(always)]
 #[turso_macros::spec(
     captures: right_unpacked.clone() as right_copy,
     ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
@@ -3261,7 +3295,7 @@ where
 
 /// Compares the fields after the first one of `left_packed` and
 /// `right_unpacked`, for a first field that is equal. It is not inlined, so
-/// that [compare_payload_string] keeps a small stack frame.
+/// that the fast paths for the first field keep a small stack frame.
 #[inline(never)]
 fn compare_payload_after_first<V, I>(
     left_packed: &[u8],
@@ -3271,9 +3305,79 @@ fn compare_payload_after_first<V, I>(
 ) -> Result<std::cmp::Ordering>
 where
     V: AsValueRef,
-    I: ExactSizeIterator<Item = V>,
+    I: ExactSizeIterator<Item = V> + Clone,
 {
-    compare_payload_generic(left_packed, right_unpacked, index_info, 1, tie_breaker)
+    match compare_plain_fields_after_first(left_packed, right_unpacked.clone(), index_info) {
+        Some(comparison) => Ok(comparison.then(tie_breaker)),
+        None => compare_payload_generic(left_packed, right_unpacked, index_info, 1, tie_breaker),
+    }
+}
+
+/// Compares the fields after the first one if they are numbers, as the rowid
+/// at the end of an index entry is, or TEXT with the BINARY collation.
+/// Returns `None` in all other cases, and [compare_payload_generic] then
+/// compares the record or returns its error.
+#[inline(always)]
+fn compare_plain_fields_after_first<V, I>(
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+) -> Option<std::cmp::Ordering>
+where
+    V: AsValueRef,
+    I: Iterator<Item = V>,
+{
+    let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
+    let header_size = header_size as usize;
+    let header = left_packed.get(first_serial_type_offset..header_size)?;
+    let (first_serial_type, len) = read_short_varint(header)?;
+    let first_field_size = get_serial_type_size(first_serial_type).ok()?;
+    let mut serial_types = &header[len..];
+    let mut data = left_packed.get(header_size + first_field_size..)?;
+
+    let mut right_fields = right_unpacked.zip(&index_info.key_info);
+    right_fields.next();
+    for (rhs_value, key_info) in right_fields {
+        let Some(&serial_type) = serial_types.first() else {
+            break;
+        };
+        let (comparison, serial_type_len, size) = match rhs_value.as_value_ref() {
+            ValueRef::Numeric(rhs) if matches!(key_info.collation, CollationSeq::Text(_)) => {
+                let (lhs, size) = read_number(data, serial_type)?;
+                (lhs.cmp(&rhs), 1, size)
+            }
+            ValueRef::Text(rhs) if key_info.collation == CollationSeq::BINARY => {
+                let (serial_type, serial_type_len) = read_short_varint(serial_types)?;
+                let lhs = validate_utf8(text_bytes(data, serial_type)?)?;
+                (lhs.cmp(rhs.as_str()), serial_type_len, lhs.len())
+            }
+            _ => return None,
+        };
+        if comparison.is_ne() {
+            return Some(match key_info.sort_order {
+                SortOrder::Asc => comparison,
+                SortOrder::Desc => comparison.reverse(),
+            });
+        }
+        serial_types = &serial_types[serial_type_len..];
+        data = &data[size..];
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+/// The number at the start of `data` and its size. A `REAL` column stores a
+/// number without a fraction as an integer. `None` for a value of another type,
+/// and for a `data` that is too short.
+#[inline(always)]
+fn read_number(data: &[u8], serial_type: u8) -> Option<(Numeric, usize)> {
+    if serial_type != 7 {
+        let (value, size) = try_read_integer(data, serial_type)?;
+        return Some((Numeric::Integer(value), size));
+    }
+    match ValueRef::from_record_real(*data.first_chunk()?) {
+        ValueRef::Numeric(value) => Some((value, 8)),
+        _ => None,
+    }
 }
 
 /// Compares the first column of the record `left_packed` with `rhs` byte by
@@ -3289,23 +3393,26 @@ pub(crate) fn compare_first_text_binary(
 ) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
+    let lhs = text_bytes(left_packed.get(header_size as usize..)?, serial_type)?;
+    is_ascii(lhs).then(|| lhs.cmp(rhs))
+}
+
+/// The bytes of the TEXT value with the serial type `serial_type` at the start
+/// of `data`. `None` for a value of another type, and for a value that is
+/// longer than `data`.
+#[inline(always)]
+fn text_bytes(data: &[u8], serial_type: u64) -> Option<&[u8]> {
     if serial_type < 13 || serial_type & 1 == 0 {
         return None;
     }
-    let start = header_size as usize;
-    let len = ((serial_type - 13) / 2) as usize;
-    let lhs = left_packed.get(start..start + len)?;
-    if !is_ascii(lhs) {
-        return None;
-    }
-    Some(lhs.cmp(rhs))
+    data.get(..((serial_type - 13) / 2) as usize)
 }
 
 /// The value and the length of a varint of one or two bytes at the start of
 /// `buf`, as [read_varint] reads it. `None` for a longer varint, and for a
 /// `buf` that is too short.
 #[inline(always)]
-fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
     match *buf {
         [b0, ..] if b0 < 0x80 => Some((b0 as u64, 1)),
         [b0, b1, ..] if b1 < 0x80 => Some(((((b0 & 0x7f) as u64) << 7) | b1 as u64, 2)),
@@ -3449,9 +3556,15 @@ where
 
     let (header_size, mut header_pos) = read_varint(left_packed)?;
     let header_end = header_size as usize;
-    turso_debug_assert!(header_end <= left_packed.len());
+    if header_end > left_packed.len() {
+        return Err(LimboError::Corrupt(format!(
+            "Record payload too short: claimed header size {} but payload only {} bytes",
+            header_end,
+            left_packed.len()
+        )));
+    }
 
-    let mut data_pos = header_size as usize;
+    let mut data_pos = header_end;
 
     // Skip over `skip` number of fields
     for _ in 0..skip {
@@ -5190,6 +5303,51 @@ mod tests {
     }
 
     #[test]
+    fn compare_record_agrees_on_the_fields_after_an_equal_first_field() {
+        // The serial type of the long text has two bytes.
+        let long = "b".repeat(80);
+        let values: Vec<Value> = vec![
+            Value::Null,
+            Value::from_i64(1),
+            Value::from_i64(300),
+            Value::from_i64((1 << 53) + 1),
+            Value::from_f64(1.5),
+            Value::from_f64(300.0),
+            Value::from_f64((1i64 << 53) as f64),
+            Value::build_text(""),
+            Value::build_text("a"),
+            Value::build_text("B"),
+            Value::build_text("é"),
+            Value::build_text(long),
+            Value::from_slice(b"a").expect(crate::alloc::ALLOC_ERR_MSG),
+        ];
+        let pairs: Vec<[&Value; 2]> = values
+            .iter()
+            .flat_map(|second| values.iter().map(move |third| [second, third]))
+            .try_collect()
+            .unwrap();
+        for (sort_order, collation) in [
+            (SortOrder::Asc, CollationSeq::BINARY),
+            (SortOrder::Desc, CollationSeq::BINARY),
+            (SortOrder::Asc, CollationSeq::NOCASE),
+        ] {
+            let index_info = create_index_info(3, vec![sort_order; 3], vec![collation; 3]);
+            for first in [Value::from_i64(7), Value::build_text("key")] {
+                for left in &pairs {
+                    for right in &pairs {
+                        assert_compare_matches_full_comparison(
+                            vec![first.clone(), left[0].clone(), left[1].clone()],
+                            vec![first.as_ref(), right[0].as_ref(), right[1].as_ref()],
+                            &index_info,
+                            "fields after an equal first field",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compare_record_preserves_prefix_tie_breakers() {
         let index_info =
             create_index_info(2, vec![SortOrder::Asc; 2], vec![CollationSeq::BINARY; 2]);
@@ -5208,6 +5366,30 @@ mod tests {
                     tie_breaker,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compare_record_refuses_a_payload_that_is_shorter_than_its_header() {
+        let index_info = create_index_info(1, vec![SortOrder::Asc], vec![CollationSeq::BINARY]);
+        // The size of the header is 127.
+        let mut payload = [0; 15];
+        payload[0] = 127;
+        for key in [
+            Value::from_i64(1),
+            Value::from_f64(2.5),
+            Value::build_text("a"),
+        ] {
+            let result = compare_record(
+                &payload,
+                [key.as_ref()].into_iter(),
+                &index_info,
+                Ordering::Equal,
+            );
+            assert!(
+                matches!(result, Err(LimboError::Corrupt(_))),
+                "{key:?}: {result:?}"
+            );
         }
     }
 
@@ -5785,7 +5967,7 @@ mod tests {
             prefilter: None,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         };
         let variant = |change: fn(&mut Index)| {

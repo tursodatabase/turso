@@ -2396,7 +2396,7 @@ impl PostgreSQLTranslator {
             }
             // VALUES clause — compute which columns are DEFAULT in ALL rows.
             let (rows, default_mask) =
-                self.translate_values(&select_stmt.values_lists, has_explicit_columns)?;
+                self.translate_values(&select_stmt.values_lists, columns.len())?;
             // Strip columns that use DEFAULT in every row. The INSERT still
             // needs the INSERT privilege on them, as in PostgreSQL.
             let mut filtered_columns: Vec<ast::Name> = Vec::new();
@@ -2489,15 +2489,16 @@ impl PostgreSQLTranslator {
     }
 
     /// Translate VALUES lists, returning both the translated rows and a bitmask of
-    /// which column positions contain DEFAULT in every row. When `strip_defaults` is set
-    /// these positions are left out of the rows, and should be stripped from the INSERT
-    /// column list too — omitting the column achieves the same effect.
+    /// which column positions contain DEFAULT in every row. These positions are left out of
+    /// the rows, and should be stripped from the INSERT column list too — omitting the column
+    /// achieves the same effect. When a row does not have `column_list_len` values, nothing is
+    /// left out: `INSERT INTO t (a) VALUES (1, DEFAULT)` has too many values.
     // The Box<Expr> is required by ast::OneSelect::Values(Vec<Vec<Box<Expr>>>)
     #[allow(clippy::vec_box, clippy::type_complexity)]
     fn translate_values(
         &self,
         values_lists: &[pg_query::protobuf::Node],
-        strip_defaults: bool,
+        column_list_len: usize,
     ) -> Result<(Vec<Vec<Box<ast::Expr>>>, Vec<bool>), ParseError> {
         use pg_query::protobuf::node::Node;
 
@@ -2535,7 +2536,7 @@ impl PostgreSQLTranslator {
             }
         }
 
-        if !strip_defaults {
+        if expected_len != Some(column_list_len) {
             default_mask.clear();
         }
 
@@ -2717,9 +2718,7 @@ impl PostgreSQLTranslator {
         // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
         if is_values(select) {
             let body = ast::SelectBody {
-                select: ast::OneSelect::Values(
-                    self.translate_values(&select.values_lists, false)?.0,
-                ),
+                select: ast::OneSelect::Values(self.translate_values(&select.values_lists, 0)?.0),
                 compounds: vec![],
             };
             let order_by = self.translate_select_order_by(&select.sort_clause)?;
@@ -2961,7 +2960,7 @@ impl PostgreSQLTranslator {
 
         if is_values(select) {
             return Ok(ast::OneSelect::Values(
-                self.translate_values(&select.values_lists, false)?.0,
+                self.translate_values(&select.values_lists, 0)?.0,
             ));
         }
 

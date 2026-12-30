@@ -690,27 +690,6 @@ fn translate_parsed<'a>(
                 })
         })
         .unwrap_or_default();
-    if let Some((schema, table)) = turso_pg_parser::positional_insert_table(&parse_result) {
-        let has_generated = relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
-            .into_iter()
-            .find_map(|ns| {
-                pg_conn.conn.with_schema(ns.database_id(), |s| {
-                    s.get_btree_table(ns.target.id, &table)
-                        .map(|t| t.columns().iter().any(|c| c.is_generated()))
-                })
-            })
-            .unwrap_or(false);
-        if has_generated {
-            return Err(sqlstate_error(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "positional INSERT into table \"{table}\" with generated columns \
-                     requires an explicit column list"
-                ),
-                None,
-            ));
-        }
-    }
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
     // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
@@ -4164,6 +4143,59 @@ mod tests {
             }
         };
         PgConnection::connect(&db).unwrap()
+    }
+
+    /// Fails if the session has no valid cached cast to the domain `pos`.
+    fn kept_cast(connection: &PgConnection) -> Result<(), turso_core::LimboError> {
+        let inner = connection.inner();
+        let mut oid = connection.prepare("SELECT 'pos'::regtype::oid").unwrap();
+        let oid = oid.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+        let state = super::session_state(inner).unwrap();
+        let compile = || {
+            Err(turso_core::LimboError::InternalError(
+                "compiles".to_string(),
+            ))
+        };
+        state
+            .domain_cast(inner, oid.try_into().unwrap(), compile)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn session_keeps_the_check_of_a_domain_until_the_catalog_or_a_setting_changes() {
+        let connection = connect_without_mvcc();
+        let read = || connection.execute("SELECT '{1}'::pos[]").unwrap();
+        connection
+            .execute("CREATE DOMAIN pos AS int CHECK (VALUE > 0)")
+            .unwrap();
+        connection.execute("CREATE TABLE t (a int)").unwrap();
+        assert!(kept_cast(&connection).is_err());
+        read();
+        connection.execute("INSERT INTO t VALUES (1)").unwrap();
+        kept_cast(&connection).unwrap();
+        for change in [
+            "CREATE DOMAIN other AS int",
+            "SET search_path TO public",
+            "SET ROLE postgres",
+        ] {
+            connection.execute(change).unwrap();
+            assert!(kept_cast(&connection).is_err(), "{change}");
+            read();
+            kept_cast(&connection).unwrap();
+        }
+    }
+
+    #[test]
+    fn kept_check_of_a_domain_does_not_keep_the_connection() {
+        let connection = connect_without_mvcc();
+        connection
+            .execute("CREATE DOMAIN pos AS int CHECK (VALUE > 0)")
+            .unwrap();
+        connection.execute("SELECT '{1}'::pos[]").unwrap();
+        kept_cast(&connection).unwrap();
+        let inner = Arc::downgrade(connection.inner());
+        drop(connection);
+        assert!(inner.upgrade().is_none());
     }
 
     /// The atttypid, atttypmod and attcollation of each column of `t`, before and after a reopen.

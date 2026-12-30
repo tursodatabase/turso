@@ -54,9 +54,8 @@ use crate::{
         execute::{
             OpAttachState, OpClearBtreeState, OpColumnState, OpDeleteState, OpDeleteSubState,
             OpDestroyState, OpIdxInsertState, OpInitCdcVersionState, OpInsertState,
-            OpInsertSubState, OpJournalModeState, OpNewRowidState, OpNoConflictState,
-            OpParseSchemaState, OpProgramState, OpSeekState, OpTransactionState,
-            VacuumIntoOpContext,
+            OpInsertSubState, OpJournalModeState, OpNewRowidState, OpParseSchemaState,
+            OpProgramState, OpSeekState, OpTransactionState, VacuumIntoOpContext,
         },
         hash_table::HashTable,
         metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, StatementMetrics},
@@ -637,12 +636,7 @@ impl Register {
             Register::Value(Value::Numeric(integer)) => {
                 *integer = Numeric::Float(val);
             }
-            Register::Value(other_value_kind) => {
-                *other_value_kind = Value::Numeric(Numeric::Float(val));
-            }
-            _ => {
-                *self = Register::Value(Value::Numeric(Numeric::Float(val)));
-            }
+            _ => self.set_value(Value::Numeric(Numeric::Float(val))),
         }
     }
 
@@ -703,15 +697,20 @@ impl Register {
         }
     }
 
-    /// Set the register to a generic Value, attempting to reuse backing allocation if compatible.
+    /// Set the register to a generic Value.
+    #[inline]
     pub(crate) fn set_value(&mut self, val: Value) {
         match self {
-            Register::Value(v) => {
-                *v = val;
+            Register::Value(plain @ (Value::Null | Value::Numeric(_))) => {
+                std::mem::forget(std::mem::replace(plain, val));
             }
-            _ => {
-                *self = Register::Value(val);
-            }
+            _ => set_value_over_other(self, val),
+        }
+
+        // less frequent cases kept out of line to keep stack frames small
+        #[inline(never)]
+        fn set_value_over_other(register: &mut Register, val: Value) {
+            *register = Register::Value(val);
         }
     }
 }
@@ -814,7 +813,6 @@ enum ActiveOpState {
     NewRowid(OpNewRowidState),
     IdxInsert(OpIdxInsertState),
     Insert(OpInsertState),
-    NoConflict(OpNoConflictState),
     Column(OpColumnState),
     Transaction(OpTransactionState),
     Attach(OpAttachState),
@@ -840,7 +838,6 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::NewRowid(_) => "NewRowid",
             ActiveOpState::IdxInsert(_) => "IdxInsert",
             ActiveOpState::Insert(_) => "Insert",
-            ActiveOpState::NoConflict(_) => "NoConflict",
             ActiveOpState::Column(_) => "Column",
             ActiveOpState::Transaction(_) => "Transaction",
             ActiveOpState::Attach(_) => "Attach",
@@ -970,14 +967,8 @@ impl ActiveOpStateSlot {
             sub_state: OpInsertSubState::MaybeCaptureRecord,
             route: None,
             old_record: None,
-            is_noop_update: false,
+            is_noop_update: None,
         }
-    );
-    active_state_accessor!(
-        no_conflict,
-        NoConflict,
-        OpNoConflictState,
-        OpNoConflictState::Start
     );
     active_state_accessor!(column, Column, OpColumnState, OpColumnState::Start);
     active_state_accessor!(
@@ -3567,7 +3558,7 @@ impl Program {
         // a sequence flush — keeping the commit within the vdbe async
         // contract.
         let mv_store = state.mv_store(connection).cloned();
-        return_if_io!(self.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false));
+        return_if_io!(self.commit_txn(connection, pager, state, mv_store.as_ref(), false));
         execute::index_method_on_transaction_committed_all(state, connection);
         // Apply deferred CDC state and reset CDC txn ID after successful commit
         if let Some(cdc_info) = state.pending_cdc_info.take() {
@@ -3751,6 +3742,12 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
+        // Most statements have no changes for views, and the runner makes a tracing span.
+        if matches!(state.view_delta_state, ViewDeltaApplyState::NotStarted)
+            && connection.transaction_changes.is_empty()
+        {
+            return Ok(IOResult::Done(()));
+        }
         match step_view_delta_batch(connection, &mut state.view_delta_state, rollback, pager)? {
             IOResult::IO(io) => Ok(IOResult::IO(io)),
             IOResult::Done(()) => {
@@ -3786,7 +3783,7 @@ impl Program {
     fn commit_txn(
         &self,
         connection: &Arc<Connection>,
-        pager: Arc<Pager>,
+        pager: &Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: Option<&Arc<MvStore>>,
         rollback: bool,
@@ -3802,7 +3799,7 @@ impl Program {
         }
 
         // Apply any view deltas not already consumed at statement completion.
-        match self.apply_pending_view_deltas(program_state, rollback, connection, &pager)? {
+        match self.apply_pending_view_deltas(program_state, rollback, connection, pager)? {
             IOResult::IO(io) => return Ok(IOResult::IO(io)),
             IOResult::Done(_) => {}
         }
@@ -3877,11 +3874,10 @@ impl Program {
     fn commit_txn_wal(
         &self,
         connection: &Arc<Connection>,
-        pager: Arc<Pager>,
+        pager: &Arc<Pager>,
         program_state: &mut ProgramState,
         rollback: bool,
     ) -> IOResultOr<()> {
-        let connection = connection.clone();
         let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
         let tx_state = connection.get_tx_state();
         tracing::debug!(
@@ -3903,16 +3899,16 @@ impl Program {
                 ),
                 "invalid state for write commit step: {tx_state:?}"
             );
-            self.step_end_write_txn(&pager, &connection, program_state, rollback)
+            self.step_end_write_txn(pager, connection, program_state, rollback)
         } else if matches!(program_state.commit_state, CommitState::CommittingAttached) {
             // Re-entry after IO yield from attached pager commit.
-            match self.end_attached_write_txns(&connection, rollback)? {
+            match self.end_attached_write_txns(connection, rollback)? {
                 IOResult::Done(_) => {
                     program_state.commit_state = CommitState::Ready;
                     if pager.holds_read_lock() {
                         pager.end_read_tx();
                     }
-                    self.end_attached_read_txns(&connection);
+                    self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 IOResult::IO(io) => Ok(IOResult::IO(io)),
@@ -3920,7 +3916,7 @@ impl Program {
         } else if auto_commit {
             match tx_state {
                 TransactionState::Write { .. } => {
-                    self.step_end_write_txn(&pager, &connection, program_state, rollback)
+                    self.step_end_write_txn(pager, connection, program_state, rollback)
                 }
                 TransactionState::Read => {
                     connection.set_tx_state(TransactionState::None);
@@ -3928,7 +3924,7 @@ impl Program {
                     // independently of the main connection's transaction state.
                     // (e.g., UPDATE aux0.t SET ... only needs Read on main DB
                     // but holds a write lock on the attached pager.)
-                    match self.end_attached_write_txns(&connection, rollback)? {
+                    match self.end_attached_write_txns(connection, rollback)? {
                         IOResult::Done(_) => {}
                         IOResult::IO(io) => {
                             program_state.commit_state = CommitState::CommittingAttached;
@@ -3936,19 +3932,19 @@ impl Program {
                         }
                     }
                     pager.end_read_tx();
-                    self.end_attached_read_txns(&connection);
+                    self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::None | TransactionState::Pending { .. } => {
                     connection.set_tx_state(TransactionState::None);
-                    match self.end_attached_write_txns(&connection, rollback)? {
+                    match self.end_attached_write_txns(connection, rollback)? {
                         IOResult::Done(_) => {}
                         IOResult::IO(io) => {
                             program_state.commit_state = CommitState::CommittingAttached;
                             return Ok(IOResult::IO(io));
                         }
                     }
-                    self.end_attached_read_txns(&connection);
+                    self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::PendingUpgrade { .. } => {
@@ -3975,7 +3971,7 @@ impl Program {
     fn commit_txn_mvcc(
         &self,
         connection: &Arc<Connection>,
-        pager: Arc<Pager>,
+        pager: &Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: &Arc<MvStore>,
         rollback: bool,
@@ -4007,7 +4003,7 @@ impl Program {
             match self.step_end_mvcc_txn(state_machine, mv_store)? {
                 IOResult::Done(_) => {
                     assert!(state_machine.is_finalized());
-                    conn.end_committed_main_mvcc_tx(&pager);
+                    conn.end_committed_main_mvcc_tx(pager);
                     program_state.commit_state = CommitState::Ready;
                     // Fall through to attached phase
                 }
@@ -4332,7 +4328,7 @@ impl Program {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
-        crate::native_ext::abort_aggregates(&mut state.registers.write(..));
+        state.registers.clear_native_aggregates();
         state.explicit_checkpoint_guard = None;
         // PRAGMA journal_mode owns its MVCC checkpoint in active_op_state rather
         // than commit_state. Clean it before transaction abort logic inspects
@@ -5435,7 +5431,7 @@ mod tests {
             sub_state: OpInsertSubState::Seek,
             route: None,
             old_record: None,
-            is_noop_update: false,
+            is_noop_update: None,
         };
         state.seek_state = OpSeekState::MoveLast;
 

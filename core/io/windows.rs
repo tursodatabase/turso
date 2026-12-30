@@ -31,6 +31,7 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED
 // per thread (rather than per file or per call) so concurrent I/O on the
 // same WindowsFile from different threads doesn't race on a shared event,
 // and we don't pay CreateEventW cost per page read.
+// ast-grep-ignore: no-thread-local
 thread_local! {
     static IO_EVENT: Cell<HANDLE> = const { Cell::new(ptr::null_mut()) };
 }

@@ -102,60 +102,41 @@ impl Numeric {
 
     #[inline]
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_add(rhs) {
-                None => Numeric::Float(lhs.into()).checked_add(Numeric::Float(rhs.into())),
-                Some(i) => Some(Numeric::Integer(i)),
-            },
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs + rhs)),
-            (f @ Numeric::Float(_), Numeric::Integer(i))
-            | (Numeric::Integer(i), f @ Numeric::Float(_)) => {
-                f.checked_add(Numeric::Float(i.into()))
-            }
-        }
+        Some(self.arithmetic(rhs, i64::checked_add, |lhs, rhs| lhs + rhs))
     }
 
     #[inline]
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs - rhs)),
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_sub(rhs) {
-                None => Numeric::Float(lhs.into()).checked_sub(Numeric::Float(rhs.into())),
-                Some(i) => Some(Numeric::Integer(i)),
-            },
-            (f @ Numeric::Float(_), Numeric::Integer(i)) => f.checked_sub(Numeric::Float(i.into())),
-            (Numeric::Integer(i), f @ Numeric::Float(_)) => Numeric::Float(i.into()).checked_sub(f),
-        }
+        Some(self.arithmetic(rhs, i64::checked_sub, |lhs, rhs| lhs - rhs))
     }
 
     #[inline]
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs * rhs)),
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_mul(rhs) {
-                None => Numeric::Float(lhs.into()).checked_mul(Numeric::Float(rhs.into())),
-                Some(i) => Some(Numeric::Integer(i)),
-            },
-            (f @ Numeric::Float(_), Numeric::Integer(i))
-            | (Numeric::Integer(i), f @ Numeric::Float(_)) => {
-                f.checked_mul(Numeric::Float(i.into()))
-            }
-        }
+        Some(self.arithmetic(rhs, i64::checked_mul, |lhs, rhs| lhs * rhs))
     }
 
+    /// `None` for a zero divisor.
     #[inline]
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => {
-                (rhs != 0.0).then(|| Numeric::Float(lhs / rhs))
+        rhs.to_bool()
+            .then(|| self.arithmetic(rhs, i64::checked_div, |lhs, rhs| lhs / rhs))
+    }
+
+    /// Two integers have an integer result if it fits in an i64. All other results are REAL.
+    /// This function does not call itself, so that the compiler can inline it.
+    #[inline(always)]
+    fn arithmetic(
+        self,
+        rhs: Self,
+        integers: fn(i64, i64) -> Option<i64>,
+        reals: fn(f64, f64) -> f64,
+    ) -> Self {
+        if let (Numeric::Integer(lhs), Numeric::Integer(rhs)) = (self, rhs) {
+            if let Some(result) = integers(lhs, rhs) {
+                return Numeric::Integer(result);
             }
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_div(rhs) {
-                None => Numeric::Float(lhs.into()).checked_div(Numeric::Float(rhs.into())),
-                Some(v) => Some(Numeric::Integer(v)),
-            },
-            (f @ Numeric::Float(_), Numeric::Integer(i)) => f.checked_div(Numeric::Float(i.into())),
-            (Numeric::Integer(i), f @ Numeric::Float(_)) => Numeric::Float(i.into()).checked_div(f),
         }
+        Numeric::Float(Double::new(reals(self.to_f64(), rhs.to_f64())))
     }
 }
 
