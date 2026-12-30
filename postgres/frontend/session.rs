@@ -779,6 +779,13 @@ fn translate_parsed<'a>(
             let owner_table = owner.as_ref().map(|(table, _)| table);
             reject_alter_sequence_of_other_relation_kind(&pg_conn.conn, seq_name, owner_table)?;
         }
+        // A TRUNCATE of one table. A TRUNCATE of several tables runs as one of these for
+        // each table, after the check of every name (resolve_removal_targets).
+        ast::Stmt::Delete {
+            tbl_name,
+            truncate: true,
+            ..
+        } => reject_truncate_of_other_relation_kind(&pg_conn.conn, tbl_name)?,
         _ => {}
     }
     Ok(Translation::Translated(Box::new(TranslatedStatement {
@@ -2657,6 +2664,23 @@ fn reject_drop_of_other_relation_kind(
     Ok(())
 }
 
+/// [`reject_drop_of_other_relation_kind`] for TRUNCATE, which is for tables only.
+/// PostgreSQL reports the kind before it checks the privilege (truncate_check_rel).
+fn reject_truncate_of_other_relation_kind(
+    conn: &Arc<Connection>,
+    name: &ast::QualifiedName,
+) -> Result<()> {
+    let schema = committed_schema(conn);
+    match first_relation_named(conn, &schema, name)? {
+        Some(class) if class.relkind != ast::RelationKind::Table => Err(sqlstate_error(
+            ERRCODE_WRONG_OBJECT_TYPE,
+            format!("\"{}\" is not a table", name.name.as_str()),
+            None,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// [`reject_drop_of_other_relation_kind`] for ALTER ... OWNER TO of a relation of
 /// `expected_kind`. PostgreSQL checks the owner before the kind
 /// (RangeVarCallbackForAlterRelation). Core finds the first relation of any kind for this
@@ -3854,16 +3878,17 @@ struct RelationTargets {
 
 /// Resolves the names of a DROP or TRUNCATE, and checks the privileges as
 /// PostgreSQL checks them while it resolves the names, in the order
-/// written: USAGE on a schema that a name writes, then for a DROP the kind
-/// of the first relation with the name, then `needed` on the relation that
+/// written: USAGE on a schema that a name writes, then the kind of the
+/// first relation with the name, then `needed` on the relation that
 /// the name finds, with core's own check of it. So a missing privilege on a
 /// later relation wins over a dependent of an earlier one, which the
 /// statements of the relations report. A name that finds nothing ends the
 /// checks, because its statement runs first and fails, unless the statement
 /// skips such names.
 ///
-/// The kind is checked here, before the first DROP runs: the DROP of a table
-/// removes its indexes, so a later name would then find another relation.
+/// The kind is checked here, before the first statement runs: the DROP of a
+/// table removes its indexes, so a later name would then find another
+/// relation.
 fn resolve_removal_targets(
     conn: &Arc<Connection>,
     names: &[Vec<String>],
@@ -3896,10 +3921,15 @@ fn resolve_removal_targets(
             [schema_name, relation] => Some(relation_name(schema_name, relation)),
             _ => None,
         };
-        if let (false, RemovalPrivilege::Owner(kind), Some(qualified_name)) =
-            (fails_at_missing_name, needed, &qualified_name)
-        {
-            reject_drop_of_other_relation_kind(conn, qualified_name, kind)?;
+        if let (false, Some(qualified_name)) = (fails_at_missing_name, &qualified_name) {
+            match needed {
+                RemovalPrivilege::Owner(kind) => {
+                    reject_drop_of_other_relation_kind(conn, qualified_name, kind)?
+                }
+                RemovalPrivilege::Truncate => {
+                    reject_truncate_of_other_relation_kind(conn, qualified_name)?
+                }
+            }
         }
 
         match find_relation(conn, name) {

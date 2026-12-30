@@ -1503,3 +1503,99 @@ test grant-on-the-index-of-a-primary-key-in-a-named-schema-is-rejected {
 expect error {
     "t_pkey" is an index
 }
+
+test truncate-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_trunc_a;
+    CREATE SCHEMA sp_trunc_b;
+    CREATE TABLE sp_trunc_a.sp_trunc_t (i int);
+    CREATE INDEX sp_trunc_x ON sp_trunc_a.sp_trunc_t (i);
+    CREATE TABLE sp_trunc_b.sp_trunc_x (i int);
+    SET search_path TO sp_trunc_a, sp_trunc_b;
+    TRUNCATE sp_trunc_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_x" is not a table
+}
+
+test truncate-of-several-tables-takes-the-first-relation-for-each-name {
+    CREATE SCHEMA sp_trunc_two_a;
+    CREATE SCHEMA sp_trunc_two_b;
+    CREATE TABLE sp_trunc_two_a.sp_trunc_two_t (i int);
+    CREATE INDEX sp_trunc_two_x ON sp_trunc_two_a.sp_trunc_two_t (i);
+    CREATE TABLE sp_trunc_two_b.sp_trunc_two_x (i int);
+    SET search_path TO sp_trunc_two_a, sp_trunc_two_b;
+    TRUNCATE sp_trunc_two_t, sp_trunc_two_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_two_x" is not a table
+}
+
+test truncate-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_trunc_pk_a;
+    CREATE SCHEMA sp_trunc_pk_b;
+    CREATE TABLE sp_trunc_pk_a.sp_trunc_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_trunc_pk_b.sp_trunc_pk_t_pkey (id int);
+    SET search_path TO sp_trunc_pk_a, sp_trunc_pk_b;
+    TRUNCATE sp_trunc_pk_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_pk_t_pkey" is not a table
+}
+
+test truncate-of-a-sequence-is-rejected {
+    CREATE SEQUENCE sp_trunc_seq;
+    TRUNCATE sp_trunc_seq;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_seq" is not a table
+}
+
+test truncate-of-an-index-in-a-named-schema-is-rejected {
+    CREATE SCHEMA sp_trunc_named;
+    CREATE TABLE sp_trunc_named.t (i int);
+    CREATE INDEX x ON sp_trunc_named.t (i);
+    TRUNCATE sp_trunc_named.x;
+}
+@sqlstate 42809
+expect error {
+    "x" is not a table
+}
+
+test truncate-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_trunc_behind_a;
+    CREATE SCHEMA sp_trunc_behind_b;
+    CREATE TABLE sp_trunc_behind_a.sp_trunc_behind_other (i int);
+    CREATE TABLE sp_trunc_behind_b.sp_trunc_behind_x (i int);
+    INSERT INTO sp_trunc_behind_b.sp_trunc_behind_x VALUES (1);
+    SET search_path TO sp_trunc_behind_a, sp_trunc_behind_b;
+    TRUNCATE sp_trunc_behind_x;
+    SELECT count(*) FROM sp_trunc_behind_b.sp_trunc_behind_x;
+}
+expect {
+    0
+}
+
+test truncate-reports-a-missing-name-before-a-wrong-kind {
+    CREATE TABLE sp_trunc_missing_t (i int);
+    CREATE INDEX sp_trunc_missing_ix ON sp_trunc_missing_t (i);
+    TRUNCATE sp_trunc_missing_nope, sp_trunc_missing_ix;
+}
+@sqlstate 42P01
+expect error {
+    sp_trunc_missing_nope
+}
+
+test truncate-of-an-index-in-a-read-only-transaction-fails {
+    CREATE TABLE sp_trunc_ro_t (i int);
+    CREATE INDEX sp_trunc_ro_ix ON sp_trunc_ro_t (i);
+    BEGIN READ ONLY;
+    TRUNCATE sp_trunc_ro_ix;
+}
+@sqlstate 25006
+expect error {
+    cannot execute TRUNCATE TABLE in a read-only transaction
+}
