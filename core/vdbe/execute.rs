@@ -1202,9 +1202,17 @@ fn sort_registers(registers: &mut [Register], collation: &CollationSeq) {
     registers.sort_unstable_by(|a, b| value_order(a.get_value(), b.get_value(), collation));
 }
 
+/// The order of two values of an IN list. Most lists have only integers or only texts, and for these
+/// the general comparison needs several times as many instructions.
 #[inline(always)]
 fn value_order(a: &Value, b: &Value, collation: &CollationSeq) -> std::cmp::Ordering {
-    collation.compare(a.as_value_ref(), b.as_value_ref())
+    match (a, b, collation) {
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b)), _) => a.cmp(b),
+        (Value::Text(a), Value::Text(b), CollationSeq::Text(collation)) => {
+            collation.compare_strings(a.as_str(), b.as_str())
+        }
+        _ => collation.compare(a.as_value_ref(), b.as_value_ref()),
+    }
 }
 
 /// The comparison opcodes for every operand pair that is not two integers, two

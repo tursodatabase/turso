@@ -343,11 +343,11 @@ fn translate_in_literals(
         condition_metadata.jump_target_when_false
     };
     let collation = in_list_collation(lhs, rhs, &metadata)?;
-    let (min_sorted_items, tests_before_sort) = sort_limits(&collation);
-    let tests_before_sort_reg = (rhs.len() >= min_sorted_items).then(|| {
+    let sort_limit = sort_limit(&collation);
+    let tests_before_sort_reg = (rhs.len() >= sort_limit).then(|| {
         let dest = program.alloc_register();
         program.emit_insn(Insn::Integer {
-            value: tests_before_sort,
+            value: sort_limit as i64,
             dest,
         });
         program.mark_last_insn_constant();
@@ -382,18 +382,17 @@ fn translate_in_literals(
     Ok(())
 }
 
-/// The limits for the sort of an [Insn::NotIn] list: the length of the shortest list that it sorts,
-/// and how many rows it compares with each item before the sort.
+/// [Insn::NotIn] sorts a list with this number of items or more, after this number of rows.
 ///
 /// In a shorter list, a loop over all items is faster than a binary search. The number of rows is
-/// not known, so a statement that reads few rows must not pay for the sort. With BINARY, the sort
-/// takes as long as the loop for 16 to 70 rows. With the other collations, it is 3 to 20 rows,
+/// not known, so a statement that reads few rows must not pay for the sort. With BINARY, one sort
+/// takes as long as the loop for 10 to 50 rows. With the other collations, it is 2 to 17 rows,
 /// because each comparison of two texts in the loop takes longer.
-fn sort_limits(collation: &CollationSeq) -> (usize, i64) {
+fn sort_limit(collation: &CollationSeq) -> usize {
     if *collation == CollationSeq::BINARY {
-        (50, 32)
+        32
     } else {
-        (8, 8)
+        8
     }
 }
 
