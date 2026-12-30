@@ -2298,6 +2298,13 @@ impl Connection {
         }
         let current_schema = self.schema.read().clone();
         let schema = self.db.schema.lock().clone();
+        // The same rule for an MVCC transaction: another connection can have
+        // published a newer schema after the transaction took its snapshot.
+        if self.get_mv_tx().is_some()
+            && self.read_current_schema_cookie()? == current_schema.schema_version
+        {
+            return Ok(());
+        }
         if current_schema.schema_version < schema.schema_version
             || (self.has_no_open_transaction_state()
                 && self

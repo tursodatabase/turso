@@ -1542,6 +1542,28 @@ fn test_busy_second_returning_writer_does_not_block_first_reset_commit() {
     assert_eq!(env.observer_ids(), vec![1]);
 }
 
+/// A stale statement in a transaction must still run when another connection
+/// published a newer schema after the transaction took its snapshot.
+#[test]
+fn test_mvcc_stale_statement_reprepares_against_the_schema_of_its_transaction() {
+    let env = SameConnectionMvcc::new(":memory:mvcc-reprepare-older-snapshot");
+    env.setup_rows_table();
+    let mut stale = env.conn.prepare("SELECT count(*) FROM rows").unwrap();
+    env.conn.execute("CREATE TABLE t1(x)").unwrap();
+    env.conn.execute("BEGIN").unwrap();
+    assert_eq!(scalar_i64(&env.conn, "SELECT count(*) FROM rows"), 0);
+    env.observer.execute("CREATE TABLE t2(x)").unwrap();
+    env.observer
+        .execute("INSERT INTO rows VALUES (1, 'a')")
+        .unwrap();
+
+    assert_eq!(step_returning_id(&mut stale), 0);
+    finish_without_rows(&mut stale);
+    env.conn.execute("COMMIT").unwrap();
+    assert_eq!(scalar_i64(&env.conn, "SELECT count(*) FROM rows"), 1);
+    env.conn.execute("INSERT INTO t2 VALUES (1)").unwrap();
+}
+
 #[test]
 fn test_plain_insert_done_does_not_commit_while_returning_writer_active() {
     let env = SameConnectionMvcc::new(":memory:plain-insert-waits-for-returning");
