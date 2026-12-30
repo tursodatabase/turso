@@ -1,0 +1,299 @@
+diff --git a/core/translate/expr/condition.rs b/core/translate/expr/condition.rs
+index 8938cf86..db25a04d 100644
+--- a/core/translate/expr/condition.rs
++++ b/core/translate/expr/condition.rs
+@@ -1,4 +1,7 @@
+ use super::*;
++use crate::translate::main_loop::open_in_values_index;
++use crate::vdbe::insn::{to_u32, IdxInsertFlags};
++use compact_str::CompactString;
+ 
+ /// Core implementation of IN expression logic that can be used in both conditional and expression contexts.
+ /// This follows SQLite's approach where a single core function handles all InList cases.
+@@ -15,10 +18,10 @@ use super::*;
+ /// means that it cannot be determined if the LHS is contained in the RHS due
+ /// to the presence of NULL values.
+ ///
+-/// Currently, we do a simple full-scan, yet it's not ideal when there are many rows
+-/// on RHS. (Check sqlite's in-operator.md)
++/// A long list of literals is searched in an ephemeral index, see
++/// [translate_in_list_with_index]. For the other lists we do a simple full-scan.
+ ///
+-/// Algorithm:
++/// Algorithm of the full-scan:
+ /// 1. Set the null-flag to false
+ /// 2. For each row in the RHS:
+ ///     - Compare LHS and RHS
+@@ -51,6 +54,16 @@ pub(super) fn translate_in_list(
+     // dest if null should be in ConditionMetadata
+     resolver: &Resolver,
+ ) -> Result<()> {
++    if in_list_uses_index(program, lhs, rhs) {
++        return translate_in_list_with_index(
++            program,
++            referenced_tables,
++            lhs,
++            rhs,
++            condition_metadata,
++            resolver,
++        );
++    }
+     let lhs_arity = expr_vector_size(lhs)?;
+     let lhs_reg = program.alloc_registers(lhs_arity);
+     translate_row_value(
+@@ -262,6 +275,157 @@ pub(super) fn translate_in_list(
+     Ok(())
+ }
+ 
++/// Whether the test `lhs IN (rhs)` searches the list in an ephemeral index, as SQLite does for
++/// each list with more than two values.
++fn in_list_uses_index(program: &ProgramBuilder, lhs: &ast::Expr, rhs: &[Box<ast::Expr>]) -> bool {
++    let is_literal = |value: &ast::Expr| match value {
++        ast::Expr::Unary(ast::UnaryOperator::Negative, value) => {
++            matches!(value.as_ref(), ast::Expr::Literal(_))
++        }
++        _ => matches!(value, ast::Expr::Literal(_) | ast::Expr::Parameter(_)),
++    };
++    rhs.len() > 2
++        && !matches!(lhs, ast::Expr::Parenthesized(exprs) if exprs.len() > 1)
++        && !program.constants_in_place()
++        && rhs.iter().all(|value| is_literal(value))
++}
++
++/// Translates `lhs IN (rhs)` for a long list of literals. As in SQLite, the first test writes the
++/// list to an ephemeral index, and each test is one search in this index.
++fn translate_in_list_with_index(
++    program: &mut ProgramBuilder,
++    referenced_tables: Option<&TableReferences>,
++    lhs: &ast::Expr,
++    rhs: &[Box<ast::Expr>],
++    condition_metadata: ConditionMetadata,
++    resolver: &Resolver,
++) -> Result<()> {
++    let metadata = ExprContext::new(referenced_tables, resolver);
++    let affinity = match in_expr_affinity(lhs, &metadata) {
++        // As in SQLite, because REAL rounds a large integer of the list.
++        Affinity::Real => Affinity::Numeric,
++        affinity => affinity,
++    };
++    let affinities: CompactString = std::iter::once(affinity.aff_mask()).collect();
++
++    let is_filled = program.allocate_label();
++    program.emit_insn(Insn::Once {
++        target_pc_when_reentered: is_filled,
++    });
++    let collation = in_list_collation(lhs, rhs, &metadata)?;
++    // The filter hashes the bytes of a text, so it is correct only for BINARY.
++    let use_filter = collation == CollationSeq::BINARY;
++    let cursor_id = open_in_values_index(program, collation)?;
++    let value_reg = program.alloc_register();
++    let record_reg = program.alloc_register();
++    program.reserve_insns(rhs.len() * 3);
++    for value in rhs {
++        translate_expr_no_constant_opt(
++            program,
++            referenced_tables,
++            value,
++            value_reg,
++            resolver,
++            NoConstantOptReason::InListEphemeral,
++        )?;
++        if use_filter {
++            // The filter must see the value that the index has.
++            if affinity != Affinity::Blob {
++                program.emit_insn(Insn::Affinity {
++                    start_reg: value_reg,
++                    count: std::num::NonZeroUsize::MIN,
++                    affinities: affinities.clone(),
++                });
++            }
++            program.emit_insn(Insn::FilterAdd {
++                cursor_id,
++                key_reg: value_reg,
++                num_keys: 1,
++            });
++        }
++        program.emit_insn(Insn::MakeRecord {
++            start_reg: to_u32(value_reg),
++            count: 1,
++            dest_reg: to_u32(record_reg),
++            index_name: None,
++            affinity_str: Some(affinities.clone()),
++        });
++        program.emit_insn(Insn::IdxInsert {
++            cursor_id,
++            record_reg,
++            unpacked_start: Some(value_reg),
++            unpacked_count: Some(1),
++            flags: IdxInsertFlags::new().no_op_duplicate(),
++        });
++    }
++    program.preassign_label_to_next_insn(is_filled);
++
++    let lhs_reg = program.alloc_register();
++    translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
++    program.emit_insn(Insn::IsNull {
++        reg: lhs_reg,
++        target_pc: condition_metadata.jump_target_when_null,
++    });
++    program.emit_insn(Insn::Affinity {
++        start_reg: lhs_reg,
++        count: std::num::NonZeroUsize::MIN,
++        affinities,
++    });
++    // If the list has a NULL and not the value, the result is NULL and not FALSE.
++    let must_find_null = condition_metadata.jump_target_when_false
++        != condition_metadata.jump_target_when_null
++        && rhs.iter().any(|value| value.can_be_null());
++    let is_true = program.allocate_label();
++    let is_not_found = if must_find_null {
++        program.allocate_label()
++    } else {
++        condition_metadata.jump_target_when_false
++    };
++    if use_filter {
++        program.emit_insn(Insn::Filter {
++            cursor_id,
++            target_pc: is_not_found,
++            key_reg: lhs_reg,
++            num_keys: 1,
++        });
++    }
++    program.emit_insn(Insn::NotFound {
++        cursor_id,
++        target_pc: is_not_found,
++        record_reg: lhs_reg,
++        num_regs: 1,
++    });
++    if must_find_null {
++        program.emit_insn(Insn::Goto { target_pc: is_true });
++        program.preassign_label_to_next_insn(is_not_found);
++        // NULL is the first entry of the index.
++        program.emit_insn(Insn::Rewind {
++            cursor_id,
++            pc_if_empty: condition_metadata.jump_target_when_false,
++        });
++        program.emit_insn(Insn::Column {
++            cursor_id,
++            column: 0,
++            dest: value_reg,
++            default: None,
++        });
++        program.emit_insn(Insn::IsNull {
++            reg: value_reg,
++            target_pc: condition_metadata.jump_target_when_null,
++        });
++        program.emit_insn(Insn::Goto {
++            target_pc: condition_metadata.jump_target_when_false,
++        });
++    }
++    program.preassign_label_to_next_insn(is_true);
++    if condition_metadata.jump_if_condition_is_true {
++        program.emit_insn(Insn::Goto {
++            target_pc: condition_metadata.jump_target_when_true,
++        });
++    }
++    Ok(())
++}
++
+ /// Sets `dest_reg` to 1 when the schema condition `expr` is true, and to 0
+ /// when it is false or NULL. As in SQLite, the condition is coded as jumps, so
+ /// an AND or OR does not run an operand that cannot change its result.
+diff --git a/core/translate/main_loop/in_seek.rs b/core/translate/main_loop/in_seek.rs
+index a7ab95fa..3dec6b05 100644
+--- a/core/translate/main_loop/in_seek.rs
++++ b/core/translate/main_loop/in_seek.rs
+@@ -152,35 +152,7 @@ pub(super) fn open_in_seek_source_cursor(
+                 .as_ref()
+                 .and_then(|idx| idx.columns.get(key_pos))
+                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
+-            let ephemeral_index = Arc::new(Index {
+-                name: Ident::internal(String::new()),
+-                table_name: String::new(),
+-                root_page: 0,
+-                columns: crate::alloc::try_vec![IndexColumn {
+-                    name: String::new(),
+-                    order: SortOrder::Asc,
+-                    nulls_order: None,
+-                    pos_in_table: 0,
+-                    collation,
+-                    explicit_collation: None,
+-                    default: None,
+-                    expr: None,
+-                }]?,
+-                unique: true,
+-                ephemeral: true,
+-                has_rowid: false,
+-                where_clause: None,
+-                prefilter: None,
+-                index_method: None,
+-                on_conflict: None,
+-                constraint: None,
+-                bound: None,
+-            });
+-            let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
+-            program.emit_insn(Insn::OpenEphemeral {
+-                cursor_id: eph_cursor,
+-                is_table: false,
+-            });
++            let eph_cursor = open_in_values_index(program, collation)?;
+             let val_reg = program.alloc_register();
+             let record_reg = program.alloc_register();
+             let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
+@@ -227,6 +199,44 @@ pub(super) fn open_in_seek_source_cursor(
+     }
+ }
+ 
++/// Opens an ephemeral index for the values of an IN list. It has one column, and holds equal
++/// values one time.
++pub(in crate::translate) fn open_in_values_index(
++    program: &mut ProgramBuilder,
++    collation: CollationSeq,
++) -> Result<CursorID> {
++    let index = Arc::new(Index {
++        name: Ident::internal(String::new()),
++        table_name: String::new(),
++        root_page: 0,
++        columns: crate::alloc::try_vec![IndexColumn {
++            name: String::new(),
++            order: SortOrder::Asc,
++            nulls_order: None,
++            pos_in_table: 0,
++            collation,
++            explicit_collation: None,
++            default: None,
++            expr: None,
++        }]?,
++        unique: true,
++        ephemeral: true,
++        has_rowid: false,
++        where_clause: None,
++        prefilter: None,
++        index_method: None,
++        on_conflict: None,
++        constraint: None,
++        bound: None,
++    });
++    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index));
++    program.emit_insn(Insn::OpenEphemeral {
++        cursor_id,
++        is_table: false,
++    });
++    Ok(cursor_id)
++}
++
+ /// Emit the end of the two-level loop for an `IN` search.
+ pub(super) fn emit_in_seek_end(
+     program: &mut ProgramBuilder,
+diff --git a/core/translate/main_loop/mod.rs b/core/translate/main_loop/mod.rs
+index 8c4f50fa..18821997 100644
+--- a/core/translate/main_loop/mod.rs
++++ b/core/translate/main_loop/mod.rs
+@@ -59,6 +59,7 @@ pub(crate) use body::LoopBodyEmitter;
+ pub(super) use close::emit_null_rows;
+ pub(crate) use close::CloseLoop;
+ use close::{emit_autoindex, AutoIndexResult};
++pub(super) use in_seek::open_in_values_index;
+ use in_seek::{
+     emit_in_seek_end, emit_in_seek_key, emit_in_seek_start, emit_in_values_loop_start,
+     open_in_seek_source_cursor,
