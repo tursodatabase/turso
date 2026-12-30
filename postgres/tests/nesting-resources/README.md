@@ -1,5 +1,9 @@
 # Measuring PostgreSQL nesting resources
 
+The measured comparison with current `main` and the Prost-fork branch is in
+[`RESULTS.md`](RESULTS.md). Its `results/` directory holds the medians and
+all seven samples for each case.
+
 Run the same SQL on each revision with a 2 MiB worker stack. Each sample runs
 in a fresh process. The probe warms the operation once, then measures its
 second run. The two builds use the same source for the probe. The runner
