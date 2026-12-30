@@ -4504,6 +4504,15 @@ impl Program {
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
             let unfinished_writer = state.can_have_written();
+            if inside_explicit_transaction
+                && !unfinished_writer
+                && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
+            {
+                // A SELECT opened the transaction in autocommit mode, and then
+                // a BEGIN or a SAVEPOINT took it over. Only its COMMIT or
+                // ROLLBACK, or an error that rolls it back, can end it now.
+                state.auto_txn_cleanup = TxnCleanup::None;
+            }
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 
