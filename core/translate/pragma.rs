@@ -1968,7 +1968,7 @@ fn without_rowid_primary_key_index(
         (
             format!(
                 "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
-                table.name.key()
+                table.name.as_str()
             ),
             table.root_page,
         ),

@@ -709,6 +709,26 @@ pub enum ForeignKeyOrder {
     OldestFirst,
 }
 
+/// The name of the index that the engine makes for a PRIMARY KEY or UNIQUE
+/// constraint of a table ([SchemaFacts::constraint_index_name]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintIndexName {
+    /// `sqlite_autoindex_<table>_<n>`, as in SQLite. `<n>` counts the indexes
+    /// of the constraints of the table from 1, in the order of the
+    /// constraints. The name follows the table when the table is renamed. The
+    /// load of the schema gives the constraints of a table their indexes in
+    /// the order of the schema rows.
+    TableAndNumber,
+    /// The name of the constraint, as in PostgreSQL: `t_pkey` or `t_a_key`.
+    /// The index keeps its name when its table is renamed. The load of the
+    /// schema gives a constraint the index that has its name.
+    ///
+    /// The dialect gives a name to each PRIMARY KEY and UNIQUE constraint
+    /// before the engine sees the statement. No other index, table, view or
+    /// sequence of the namespace has that name.
+    OfConstraint,
+}
+
 /// How the counts of LIMIT and OFFSET are computed
 /// ([QueryFacts::limit_offset_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
