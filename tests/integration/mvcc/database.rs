@@ -6948,11 +6948,23 @@ fn test_scan_follows_rollback_to_savepoint_ahead_of_the_scan() {
     }
 }
 
-/// A statement that stays open after the end of its transaction can read its current row
-/// again. After `ROLLBACK`, it must not get a value that the transaction wrote.
+/// A statement that stays open can read its current row again. It must see the later changes
+/// of its own transaction, and what `ROLLBACK TO` and `ROLLBACK` undo.
 #[test]
-fn test_open_select_reads_its_row_again_after_the_transaction() {
-    for (setup, write, end, expected) in [
+fn test_open_select_reads_its_row_again() {
+    for (setup, write, write_while_open, expected) in [
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'",
+            "UPDATE t SET v = 'new2'",
+            "new|1,new2|2",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'; SAVEPOINT p; UPDATE t SET v = 'new2'",
+            "ROLLBACK TO p",
+            "new2|1,new|2",
+        ),
         (
             "INSERT INTO t VALUES (1, 'old')",
             "UPDATE t SET v = 'new'",
@@ -6984,9 +6996,9 @@ fn test_open_select_reads_its_row_again_after_the_transaction() {
         // The outer row stays the current row for both rows of `s`.
         let scan_sql = "SELECT t.v, s.x FROM t CROSS JOIN s";
         assert_eq!(
-            scan_with_write_after_rows(conn, scan_sql, 1, conn, end),
+            scan_with_write_after_rows(conn, scan_sql, 1, conn, write_while_open),
             expected,
-            "{write}; {end}"
+            "{write}; {write_while_open}"
         );
     }
 }
