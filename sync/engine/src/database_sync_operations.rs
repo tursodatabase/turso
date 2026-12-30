@@ -1345,7 +1345,8 @@ fn decode_recovery_ops_to_logical_txn(
     let origin_client_id = portable_origin_client_id(&portable_txn)?;
     let mut cursor = 0usize;
     let mut schema_deltas = BTreeMap::<i64, SchemaRowDelta>::new();
-    let mut row_ops = Vec::new();
+    let mut row_deletes = Vec::new();
+    let mut row_upserts = Vec::new();
     let mut header_ops = Vec::new();
 
     for _ in 0..op_count {
@@ -1409,7 +1410,7 @@ fn decode_recovery_ops_to_logical_txn(
                 if table_id == MVCC_SQLITE_SCHEMA_TABLE_ID {
                     schema_deltas.entry(rowid).or_default().new = Some(decode_schema_row(record)?);
                 } else if let Some(table_name) = object_names.get(&table_id) {
-                    row_ops.push(LogicalOp {
+                    row_upserts.push(LogicalOp {
                         op_type: LogicalOpType::UpsertRow as i32,
                         table_name: table_name.clone(),
                         rowid,
@@ -1445,7 +1446,7 @@ fn decode_recovery_ops_to_logical_txn(
                         portable_extension,
                         MVCC_DELETE_EXT_PK_RECORD_FIELD,
                     )?;
-                    row_ops.push(LogicalOp {
+                    row_deletes.push(LogicalOp {
                         op_type: LogicalOpType::DeleteRow as i32,
                         table_name: table_name.clone(),
                         rowid,
@@ -1479,7 +1480,7 @@ fn decode_recovery_ops_to_logical_txn(
 
     let mut ops = header_ops;
     append_schema_ops(schema_deltas, &mut ops)?;
-    // Sort row_ops so that deletes appear before upserts.
+    // Put the row deletes before the row upserts.
     //
     // We do this because we replay upserts using the PK as the conflict target, but the logical log
     // emits upserts using rowid as the conflict target. Replaying ops in order could therefore
@@ -1513,11 +1514,14 @@ fn decode_recovery_ops_to_logical_txn(
     //   2. delete a = 2    -- []
     //   3. upsert (2, 1)   -- [(2, 1)]
     //   4. upsert (3, 2)   -- [(2, 1), (3, 2)]
-    let (row_deletes, row_upserts): (Vec<_>, Vec<_>) = row_ops
-        .into_iter()
-        .partition(|op| op.op_type == LogicalOpType::DeleteRow as i32);
-    ops.extend(row_deletes);
-    ops.extend(row_upserts);
+    for row_ops in [row_deletes, row_upserts] {
+        if ops.is_empty() {
+            // Most transactions have only one kind of operation, so do not copy the list.
+            ops = row_ops;
+        } else {
+            ops.extend(row_ops);
+        }
+    }
 
     Ok(LogicalTxnData {
         end_offset: portable_txn.end_offset,
