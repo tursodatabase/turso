@@ -41,6 +41,7 @@ use turso_pg_parser::translator::{
 
 use crate::depends::{self, Address};
 use crate::error::{not_supported, sqlstate_error};
+use crate::function_catalog::Function;
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::schema_state;
@@ -122,7 +123,7 @@ pub(crate) fn create_statement(
     let schema = conn.current_schema();
     let existing = schema_state::schema_state(&schema)
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
-    if let Some(existing) = existing {
+    if let Some(Function::Sql(existing)) = existing {
         let existing_definition = &existing.definition;
         // FIXME(pg-catalog): the engine's CREATE FUNCTION and DROP FUNCTION statements name a
         // function by schema, name and number of parameters, and `FunctionCatalog` finds it by
@@ -195,7 +196,7 @@ pub(crate) fn create_statement(
         }
         None => false,
     };
-    if let Some(existing) = existing {
+    if let Some(Function::Sql(existing)) = existing {
         refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
     }
     let types = (!has_polymorphic_argument).then(|| ast::FunctionTypes {
@@ -260,6 +261,7 @@ fn refuse_replace_of_function_that_an_index_uses(
     while found_more {
         found_more = false;
         for function in state.functions.iter() {
+            let Function::Sql(function) = function;
             if changed.iter().any(|known| known.oid == function.oid) {
                 continue;
             }
@@ -430,8 +432,8 @@ pub(crate) fn drop_statement(
         match find_named_function(conn, &schema, target, stmt.if_exists)? {
             // PostgreSQL drops a function once when the statement names it
             // more than once.
-            Some(function) if dropped.iter().any(|dropped| dropped.oid == function.oid) => {}
-            Some(function) => {
+            Some(function) if dropped.iter().any(|dropped| dropped.oid == function.oid()) => {}
+            Some(Function::Sql(function)) => {
                 // PostgreSQL checks the owner of each function when it has
                 // found the function, before it looks for dependent objects.
                 check_owner(conn, &schema, function.owner, &function.name)?;
@@ -550,7 +552,7 @@ fn find_built_in_function(
     };
     // A function of a user with the same arguments in a schema that the search_path names
     // before pg_catalog hides the built-in function.
-    let earlier_functions: Vec<Arc<SqlFunction>> =
+    let earlier_functions: Vec<Function> =
         match (&target.schema, schema_state::schema_state(schema)) {
             (None, Some(state)) => {
                 let earlier = search_namespaces(
@@ -562,7 +564,7 @@ fn find_built_in_function(
                     .functions
                     .iter()
                     .filter(|function| {
-                        earlier.contains(&function.namespace) && function.name == target.name
+                        earlier.contains(&function.namespace()) && function.name() == target.name
                     })
                     .cloned()
                     .collect()
@@ -579,7 +581,7 @@ fn find_built_in_function(
                 .is_none_or(|types| types.as_slice() == function.proargtypes)
             && !earlier_functions
                 .iter()
-                .any(|earlier| earlier.has_argument_types(function.proargtypes))
+                .any(|earlier| earlier.argument_types() == function.proargtypes)
     });
     let Some(function) = built_in.next() else {
         return Ok(None);
@@ -661,7 +663,7 @@ pub(crate) fn find_named_function(
     schema: &Schema,
     target: &PgFunctionTarget,
     if_exists: bool,
-) -> turso_core::Result<Option<Arc<SqlFunction>>> {
+) -> turso_core::Result<Option<Function>> {
     let argument_types = match &target.argument_types {
         Some(types) => Some(type_oids(&searching_typer(conn, schema), types)?),
         None => None,
@@ -686,7 +688,7 @@ fn find_function(
     name: &str,
     argument_types: Option<Vec<Oid>>,
     if_exists: bool,
-) -> turso_core::Result<Option<Arc<SqlFunction>>> {
+) -> turso_core::Result<Option<Function>> {
     let Some(state) = schema_state::schema_state(schema) else {
         return Ok(None);
     };
@@ -706,11 +708,11 @@ fn find_function(
         let mut functions = state
             .functions
             .iter()
-            .filter(|function| function.namespace == namespace && function.name == name)
+            .filter(|function| function.namespace() == namespace && function.name() == name)
             .filter(|function| {
                 argument_types
                     .as_ref()
-                    .is_none_or(|types| function.has_argument_types(types))
+                    .is_none_or(|types| function.argument_types() == types.as_slice())
             });
         let Some(function) = functions.next() else {
             continue;
@@ -722,7 +724,7 @@ fn find_function(
                 None,
             ));
         }
-        return Ok(Some(Arc::clone(function)));
+        return Ok(Some(function.clone()));
     }
     Ok(None)
 }
@@ -743,7 +745,7 @@ pub(crate) fn dependent_on_schema_functions(
     let functions: Vec<Address> = state
         .functions
         .in_namespace(namespace)
-        .map(|function| Address::whole(i64::from(PgProc::OID), function.oid))
+        .map(|function| Address::whole(i64::from(PgProc::OID), function.oid()))
         .collect();
     let namespace_oid = crate::namespace::namespace_oid(namespace);
     for (object, referenced) in state.depends.dependents(&functions).normal {
@@ -761,8 +763,12 @@ pub(crate) fn dependent_on_schema_functions(
 /// Whether a user function in any schema is named `name`.
 pub(crate) fn user_function_is_named(conn: &Connection, name: &str) -> bool {
     let schema = conn.current_schema();
-    schema_state::schema_state(&schema)
-        .is_some_and(|state| state.functions.iter().any(|function| function.name == name))
+    schema_state::schema_state(&schema).is_some_and(|state| {
+        state
+            .functions
+            .iter()
+            .any(|function| function.name() == name)
+    })
 }
 
 pub(crate) fn schema_has_functions(conn: &Connection, namespace: NamespaceId) -> bool {
@@ -811,11 +817,6 @@ impl SqlFunction {
             &self.name,
             &self.definition.argument_types,
         )
-    }
-
-    /// Whether the parameter types are `types`.
-    fn has_argument_types(&self, types: &[Oid]) -> bool {
-        self.definition.argument_types == types
     }
 }
 
@@ -1032,7 +1033,7 @@ fn function_signature(
         Some(argument_types.to_vec()),
         true,
     )?
-    .is_some_and(|found| found.oid == oid);
+    .is_some_and(|found| found.oid() == oid);
     let name = if is_visible {
         name.to_string()
     } else {

@@ -67,10 +67,55 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         })
 }
 
+/// A function of a database.
+#[derive(Debug, Clone)]
+pub(crate) enum Function {
+    Sql(Arc<SqlFunction>),
+}
+
+impl Function {
+    pub(crate) fn oid(&self) -> i64 {
+        match self {
+            Self::Sql(function) => function.oid,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Sql(function) => &function.name,
+        }
+    }
+
+    pub(crate) fn namespace(&self) -> NamespaceId {
+        match self {
+            Self::Sql(function) => function.namespace,
+        }
+    }
+
+    pub(crate) fn owner(&self) -> RoleId {
+        match self {
+            Self::Sql(function) => function.owner,
+        }
+    }
+
+    fn argument_count(&self) -> usize {
+        match self {
+            Self::Sql(function) => function.argument_count,
+        }
+    }
+
+    /// The types of the parameters, as `pg_proc.proargtypes` lists them.
+    pub(crate) fn argument_types(&self) -> &[crate::typing::Oid] {
+        match self {
+            Self::Sql(function) => &function.definition.argument_types,
+        }
+    }
+}
+
 /// The functions of a database.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FunctionCatalog {
-    by_oid: BTreeMap<i64, Arc<SqlFunction>>,
+    by_oid: BTreeMap<i64, Function>,
     oids_by_name: HashMap<(NamespaceId, String, usize), i64>,
 }
 
@@ -91,60 +136,57 @@ impl FunctionCatalog {
         namespace: NamespaceId,
         name: &str,
         argument_count: usize,
-    ) -> Option<&Arc<SqlFunction>> {
+    ) -> Option<&Function> {
         self.oids_by_name
             .get(&(namespace, name.to_string(), argument_count))
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Arc<SqlFunction>> {
+    pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Function> {
         self.by_oid.get(&i64::from(oid))
     }
 
     /// The functions in the order of their oids.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<SqlFunction>> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Function> {
         self.by_oid.values()
     }
 
     /// The functions of schema `namespace`.
-    pub(crate) fn in_namespace(
-        &self,
-        namespace: NamespaceId,
-    ) -> impl Iterator<Item = &Arc<SqlFunction>> {
+    pub(crate) fn in_namespace(&self, namespace: NamespaceId) -> impl Iterator<Item = &Function> {
         self.iter()
-            .filter(move |function| function.namespace == namespace)
+            .filter(move |function| function.namespace() == namespace)
     }
 
-    fn add(&mut self, function: SqlFunction) -> turso_core::Result<()> {
+    fn add(&mut self, function: Function) -> turso_core::Result<()> {
         let key = (
-            function.namespace,
-            function.name.clone(),
-            function.argument_count,
+            function.namespace(),
+            function.name().to_string(),
+            function.argument_count(),
         );
-        if self.by_oid.contains_key(&function.oid) || self.oids_by_name.contains_key(&key) {
+        if self.by_oid.contains_key(&function.oid()) || self.oids_by_name.contains_key(&key) {
             return Err(LimboError::Corrupt(format!(
                 "{} has a duplicate function: {function:?}",
                 PgProc::NAME
             )));
         }
-        self.oids_by_name.insert(key, function.oid);
-        self.by_oid.insert(function.oid, Arc::new(function));
+        self.oids_by_name.insert(key, function.oid());
+        self.by_oid.insert(function.oid(), function);
         Ok(())
     }
 
-    fn remove(&mut self, oid: i64) -> Option<Arc<SqlFunction>> {
+    fn remove(&mut self, oid: i64) -> Option<Function> {
         let function = self.by_oid.remove(&oid)?;
         self.oids_by_name.remove(&(
-            function.namespace,
-            function.name.clone(),
-            function.argument_count,
+            function.namespace(),
+            function.name().to_string(),
+            function.argument_count(),
         ));
         Some(function)
     }
 }
 
 /// The function of a row read with [`schema_state_query`].
-fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
+fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgProc::NAME));
     let [oid, name, namespace, owner, language, cost, leakproof, strict, volatility, parallel, argument_count, return_type, argument_types, argument_names, source] =
         row
@@ -236,7 +278,9 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
         text(source).ok_or_else(corrupt)?.to_string(),
         hints,
     )?;
-    Ok(SqlFunction::new(oid, name, namespace, owner, definition))
+    Ok(Function::Sql(Arc::new(SqlFunction::new(
+        oid, name, namespace, owner, definition,
+    ))))
 }
 
 fn flag(value: i64) -> Option<bool> {
@@ -281,7 +325,7 @@ pub(crate) fn emit_create_function(
             None,
         )),
         // The function keeps its oid, name, schema and owner.
-        Some(function) => {
+        Some(Function::Sql(function)) => {
             let row = emit_seek_function(program, &writer, function.oid);
             writer.update(program, &row, &DEFINITION_COLUMNS, |program| {
                 emit_definition_columns(program, &row, &definition)
@@ -502,7 +546,7 @@ pub(crate) fn emit_drop_function(
         let function = schema_state(ctx.schema)
             .and_then(|state| state.functions.get(namespace, name, argument_count));
         match function {
-            Some(function) => oids.push(function.oid),
+            Some(function) => oids.push(function.oid()),
             None if drop.if_exists => {}
             None => {
                 return Err(sqlstate_error(
@@ -528,7 +572,7 @@ pub(crate) fn emit_drop_schema_functions(
             state
                 .functions
                 .in_namespace(namespace)
-                .map(|function| function.oid)
+                .map(Function::oid)
                 .collect()
         })
         .unwrap_or_default();
@@ -601,13 +645,13 @@ impl CatalogApply for FunctionCreated {
                 "CREATE FUNCTION read back {values:?} where the function's oid was written"
             )));
         };
-        let function = SqlFunction::new(
+        let function = Function::Sql(Arc::new(SqlFunction::new(
             *oid,
             self.name.clone(),
             self.namespace,
             self.owner,
             self.definition.clone(),
-        );
+        )));
         change_schema_state(schema, |state| {
             Arc::make_mut(&mut state.functions).add(function)
         })
@@ -626,16 +670,19 @@ impl CatalogApply for FunctionReplaced {
     fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
         change_schema_state(schema, |state| {
             let functions = Arc::make_mut(&mut state.functions);
-            let old = functions.remove(self.oid).ok_or_else(|| {
-                LimboError::InternalError(format!("no function with oid {}", self.oid))
-            })?;
-            functions.add(SqlFunction::new(
+            let Some(Function::Sql(old)) = functions.remove(self.oid) else {
+                return Err(LimboError::InternalError(format!(
+                    "no function with oid {}",
+                    self.oid
+                )));
+            };
+            functions.add(Function::Sql(Arc::new(SqlFunction::new(
                 old.oid,
                 old.name.clone(),
                 old.namespace,
                 old.owner,
                 self.definition.clone(),
-            ))
+            ))))
         })
     }
 }

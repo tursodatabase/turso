@@ -209,9 +209,9 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
                 .ok_or_else(|| crate::sql_functions::undefined_function(conn, &schema, target))?;
-            crate::sql_functions::check_owner(conn, &schema, function.owner, &function.name)?;
+            crate::sql_functions::check_owner(conn, &schema, function.owner(), function.name())?;
             Ok(DescribedObject {
-                objoid: function.oid,
+                objoid: function.oid(),
                 classoid: PG_PROC_OID,
                 objsubid: 0,
             })

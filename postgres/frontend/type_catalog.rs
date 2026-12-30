@@ -10,7 +10,7 @@ use turso_pg_catalog::PG_PUBLIC_NAMESPACE;
 use turso_pg_parser::translator::FunctionVolatility;
 
 use crate::classes::ClassCatalog;
-use crate::function_catalog::FunctionCatalog;
+use crate::function_catalog::{Function, FunctionCatalog};
 use crate::namespace::acl::{role_has_privilege_in, NamespaceAcls, UsageCheck};
 use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::roles::RoleCatalog;
@@ -89,12 +89,21 @@ impl PgCatalog {
     }
 
     pub(crate) fn sql_function(&self, oid: Oid) -> Option<&Arc<SqlFunction>> {
-        self.functions.by_oid(oid)
+        self.functions
+            .by_oid(oid)
+            .map(|Function::Sql(function)| function)
     }
 }
 
 pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {
     Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
+}
+
+/// The `pg_proc` row of `function`, in the form that the typer reads.
+fn function_proc_row(function: &Function) -> ProcRow {
+    match function {
+        Function::Sql(function) => user_proc_row(function),
+    }
 }
 
 /// The `pg_proc` row of a function that CREATE FUNCTION made, in the form that the
@@ -190,7 +199,7 @@ impl Catalog for PgCatalog {
 
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {
         match self.functions.by_oid(oid) {
-            Some(function) => Some(user_proc_row(function)),
+            Some(function) => Some(function_proc_row(function)),
             None => Builtins.proc_by_oid(oid),
         }
     }
@@ -200,8 +209,8 @@ impl Catalog for PgCatalog {
         rows.extend(
             self.functions
                 .iter()
-                .filter(|function| function.name == name)
-                .map(|function| user_proc_row(function)),
+                .filter(|function| function.name() == name)
+                .map(function_proc_row),
         );
         rows
     }

@@ -775,7 +775,7 @@ pub(crate) fn object_namespace_oid(state: &SchemaState, object: Address) -> Resu
         PgProc::OID => state
             .functions
             .by_oid(typing_oid(oid).ok_or_else(missing)?)
-            .map(|function| crate::namespace::namespace_oid(function.namespace))
+            .map(|function| crate::namespace::namespace_oid(function.namespace()))
             .ok_or_else(missing),
         _ => Err(missing()),
     }
