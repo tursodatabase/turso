@@ -91,6 +91,10 @@ impl PgCatalog {
     pub(crate) fn sql_function(&self, oid: Oid) -> Option<&Arc<SqlFunction>> {
         self.functions.by_oid(oid)?.as_sql()
     }
+
+    pub(crate) fn function(&self, oid: Oid) -> Option<&Function> {
+        self.functions.by_oid(oid)
+    }
 }
 
 pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {

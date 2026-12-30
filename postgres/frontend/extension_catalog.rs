@@ -2,7 +2,8 @@
 //!
 //! An installed extension is one row of the stored `pg_extension` table. Each function that it
 //! made is a row of the stored `pg_proc` table with the language `c`, and a `pg_depend` row of
-//! type `e` names the extension.
+//! type `e` names the extension. The list of extensions of this build says what an extension
+//! makes; a stored row is what it made, and stays when a later build has another registry.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

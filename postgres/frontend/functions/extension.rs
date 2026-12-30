@@ -10,13 +10,40 @@ use turso_core::Result;
 
 use crate::functions::call::Call;
 use crate::functions::datum;
-use crate::functions::{ports, Extension, Port, Rows};
+use crate::functions::{pgcrypto, ports, Extension, Port, Rows};
 
-const EXTENSIONS: &[Extension] = &[Extension {
-    name: "plpgsql",
-    default_version: "1.0",
-    comment: "PL/pgSQL procedural language",
-}];
+pub(crate) const EXTENSIONS: &[Extension] = &[
+    pgcrypto::EXTENSION,
+    Extension {
+        name: "plpgsql",
+        default_version: "1.0",
+        comment: "PL/pgSQL procedural language",
+        members: &[],
+    },
+];
+
+// FIXME(pg-extension-members): a member with OUT parameters or defaults, such as pgcrypto's
+// pgp_armor_headers, needs function_from_row to read proallargtypes, proargmodes and
+// proargdefaults. Until a port of such a member is added, the build refuses it.
+const _: () = {
+    let mut extension = 0;
+    while extension < EXTENSIONS.len() {
+        let members = EXTENSIONS[extension].members;
+        let mut member = 0;
+        while member < members.len() {
+            let row = &members[member];
+            assert!(
+                row.pronargdefaults == 0
+                    && row.proallargtypes.is_none()
+                    && row.proargmodes.is_none()
+                    && row.proargdefaults.is_none(),
+                "a member has OUT parameters or defaults"
+            );
+            member += 1;
+        }
+        extension += 1;
+    }
+};
 
 pub(super) const PORTS: &[Port] = ports![; set: pg_available_extensions];
 

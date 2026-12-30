@@ -66,7 +66,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
             "SELECT oid, proname, pronamespace, proowner, prolang, procost, proleakproof, \
              proisstrict, provolatile, proparallel, pronargs, prorettype, proargtypes, \
              proargnames, prosrc, provariadic, prokind, proretset, pronargdefaults, \
-             proallargtypes, proargmodes, proargdefaults FROM pg_proc"
+             proallargtypes, proargmodes, proargdefaults, probin FROM pg_proc"
                 .to_string()
         })
 }
@@ -131,7 +131,8 @@ impl Function {
     }
 }
 
-/// A function that an extension made, with its row of `pg_proc`.
+/// A function that an extension made. `row` is its row of `pg_proc`, and `code` is the row of
+/// the extension that this build runs, which is None when the build does not have it.
 #[derive(Debug)]
 pub(crate) struct NativeFunction {
     pub(crate) oid: i64,
@@ -139,6 +140,7 @@ pub(crate) struct NativeFunction {
     pub(crate) namespace: NamespaceId,
     pub(crate) owner: RoleId,
     pub(crate) row: ProcRow,
+    pub(crate) code: Option<&'static PgProc>,
 }
 
 /// The functions of a database.
@@ -222,7 +224,7 @@ impl FunctionCatalog {
 /// The function of a row read with [`schema_state_query`].
 fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgProc::NAME));
-    let [oid, name, namespace, owner, language, cost, leakproof, strict, volatility, parallel, argument_count, return_type, argument_types, argument_names, source, variadic, kind, returns_set, default_count, all_argument_types, argument_modes, argument_defaults] =
+    let [oid, name, namespace, owner, language, cost, leakproof, strict, volatility, parallel, argument_count, return_type, argument_types, argument_names, source, variadic, kind, returns_set, default_count, all_argument_types, argument_modes, argument_defaults, library] =
         row
     else {
         return Err(corrupt());
@@ -324,6 +326,9 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
             ) {
                 return Err(corrupt());
             }
+            let symbol = text(source).ok_or_else(corrupt)?;
+            let library = text(library).ok_or_else(corrupt)?;
+            let code = crate::extensions::member(library, symbol, &argument_types);
             let row = ProcRow {
                 oid: crate::typing::Oid::try_from(oid).map_err(|_| corrupt())?,
                 proname: Cow::Owned(name.clone()),
@@ -350,6 +355,7 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
                 namespace,
                 owner,
                 row,
+                code,
             })))
         }
         _ => Err(corrupt()),

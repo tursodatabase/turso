@@ -1,7 +1,12 @@
 //! The functions that an extension made, read from the stored catalog rows of a database.
 
 use crate::common::TempDatabase;
+use turso_core::Value;
 use turso_pg::PgConnection;
+
+fn query(conn: &PgConnection, sql: &str) -> Vec<Vec<Value>> {
+    conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+}
 
 fn error_of(conn: &PgConnection, sql: &str) -> turso_pg::Error {
     match conn.prepare(sql) {
@@ -37,6 +42,26 @@ fn write_stored_rows(db: &TempDatabase, extension: &str, rows: &[(&str, &str, &s
             .run_ignore_rows()
             .unwrap();
     }
+}
+
+#[turso_macros::test(mvcc)]
+fn a_stored_row_of_pgcrypto_runs_the_port_of_this_build(db: TempDatabase) {
+    write_stored_rows(
+        &db,
+        "pgcrypto",
+        &[("gen_random_bytes", "pg_random_bytes", "23", 17)],
+    );
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query(&conn, "SELECT length(gen_random_bytes(8))"),
+        [[Value::from_i64(8)]]
+    );
+    assert_eq!(
+        error_of(&conn, "SELECT gen_random_bytes(0)").sqlstate,
+        "39000"
+    );
 }
 
 #[turso_macros::test(mvcc)]
