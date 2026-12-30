@@ -2924,10 +2924,10 @@ impl BTreeCursor {
         }
     }
 
-    /// Does an insert in one step if it needs no I/O and no balance: it overwrites a payload of the
-    /// same size, or it puts a new cell into a leaf page that has room for it. A cell with overflow
-    /// pages is not possible. If one step is not sufficient, it returns false, and the B-tree has
-    /// no changes.
+    /// Does an insert in one step if it needs no I/O and no balance: it replaces the cell with the
+    /// same rowid, or it puts a new cell into a leaf page that has room for it. An entry that the
+    /// index has already needs no write. A cell with overflow pages is not possible. If one step is
+    /// not sufficient, it returns false, and the B-tree has no changes.
     #[spec(
         requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
         ensures: |out| !matches!(out, Ok(true)) || self.index_insert_landed(bkey),
@@ -2939,7 +2939,7 @@ impl BTreeCursor {
         }
         let page = self.stack.top_ref();
         let contents = page.get_contents();
-        let header = contents.btree_free_space_fields();
+        let mut header = contents.btree_free_space_fields();
         // The cursor of an empty table can be before the first cell.
         let cell_idx = self.stack.current_cell_index().max(0) as usize;
         let is_last = cell_idx >= header.cell_count;
@@ -2948,11 +2948,10 @@ impl BTreeCursor {
             BTreeKey::TableRowId((rowid, Some(record))) => {
                 (Some(*rowid), record.get_payload(), limits.max_local_table)
             }
-            BTreeKey::NewIndexKey(record) => (None, record.get_payload(), limits.max_local_index),
-            BTreeKey::IndexKey(record) if is_last => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 (None, record.get_payload(), limits.max_local_index)
             }
-            BTreeKey::IndexKey(_) | BTreeKey::TableRowId((_, None)) => return Ok(false),
+            BTreeKey::TableRowId((_, None)) => return Ok(false),
         };
         if header.header_size != LEAF_PAGE_HEADER_SIZE_BYTES
             || !contents.overflow_cells.is_empty()
@@ -2961,22 +2960,28 @@ impl BTreeCursor {
             return Ok(false);
         }
         let mut cell_size = varint_len(payload.len() as u64) + payload.len();
+        self.pager.add_dirty(page)?;
         if let Some(rowid) = rowid {
+            cell_size += varint_len(rowid as u64);
             if !is_last {
                 let old_cell = contents.cell_table_leaf_read_header(cell_idx)?;
                 if old_cell.rowid == rowid {
-                    if old_cell.payload_size != payload.len() as u64 {
+                    if old_cell.payload_size == payload.len() as u64 {
+                        Self::overwrite_content(page, old_cell.payload_start, payload)?;
+                        return Ok(true);
+                    }
+                    if !self.drop_cell_to_replace(contents, cell_idx, cell_size)? {
                         return Ok(false);
                     }
-                    self.pager.add_dirty(page)?;
-                    Self::overwrite_content(page, old_cell.payload_start, payload)?;
-                    return Ok(true);
+                    header = contents.btree_free_space_fields();
                 }
             }
-            cell_size += varint_len(rowid as u64);
+        } else if !is_last && matches!(bkey, BTreeKey::IndexKey(_)) {
+            // The index often has the same entry already, for example in a UNION.
+            let cells = contents.index_cells(limits)?;
+            return Ok(cells.payload_without_overflow(cell_idx) == Some(payload));
         }
 
-        self.pager.add_dirty(page)?;
         let usable_space = self.usable_space();
         let Some(cell) = add_cell(contents, header, cell_idx, cell_size, usable_space)? else {
             return Ok(false);
@@ -2988,6 +2993,31 @@ impl BTreeCursor {
         cell[payload_start..].copy_from_slice(payload);
         debug_validate_cells!(contents, usable_space);
         self.stack.set_cell_index(cell_idx as i32);
+        Ok(true)
+    }
+
+    /// Drops the cell at `cell_idx`, so that a cell of `new_size` bytes can replace it. If the old
+    /// cell has overflow pages, or if the page needs a balance with the new cell, it changes nothing
+    /// and returns false.
+    fn drop_cell_to_replace(
+        &self,
+        contents: &mut PageContent,
+        cell_idx: usize,
+        new_size: usize,
+    ) -> Result<bool> {
+        let usable_space = self.usable_space();
+        let (cell_start, cell_len, first_overflow_page) =
+            contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
+        let free_space = compute_free_space(contents, usable_space)? + cell_len;
+        let new_size = new_size.max(MINIMUM_CELL_SIZE);
+        if first_overflow_page.is_some() || new_size > free_space {
+            return Ok(false);
+        }
+        // A page without a parent has no siblings, so it can be almost empty.
+        if page_is_underfull(free_space - new_size, usable_space) && self.stack.has_parent() {
+            return Ok(false);
+        }
+        drop_cell_in_region(contents, cell_idx, (cell_start, cell_len), usable_space)?;
         Ok(true)
     }
 
@@ -3192,7 +3222,7 @@ impl BTreeCursor {
                     let overflows = !page.get_contents().overflow_cells.is_empty();
                     let underflows = !overflows && {
                         let free_space = compute_free_space(page.get_contents(), usable_space)?;
-                        free_space * 3 > usable_space * 2
+                        page_is_underfull(free_space, usable_space)
                     };
                     let CursorState::Write(write_state) = &mut self.state else {
                         panic!("expected write state");
@@ -3373,7 +3403,8 @@ impl BTreeCursor {
                         let page = current_page.get_contents();
                         let free_space = compute_free_space(page, usable_space)?;
                         let this_level_is_already_balanced = page.overflow_cells.is_empty()
-                            && (!self.stack.has_parent() || free_space * 3 <= usable_space * 2);
+                            && (!self.stack.has_parent()
+                                || !page_is_underfull(free_space, usable_space));
                         if this_level_is_already_balanced {
                             if self.stack.current() > next_balance_depth {
                                 while self.stack.current() > next_balance_depth {
@@ -7433,7 +7464,7 @@ impl CursorTrait for BTreeCursor {
                     let leaf_underflows = {
                         let leaf_contents = page.get_contents();
                         let free_space = compute_free_space(leaf_contents, usable_space)?;
-                        free_space * 3 > usable_space * 2
+                        page_is_underfull(free_space, usable_space)
                     };
 
                     let interior_overflows_or_underflows = {
@@ -7450,7 +7481,7 @@ impl CursorTrait for BTreeCursor {
                             true
                         } else {
                             let free_space = compute_free_space(interior_contents, usable_space)?;
-                            free_space * 3 > usable_space * 2
+                            page_is_underfull(free_space, usable_space)
                         }
                     };
 
@@ -10874,7 +10905,9 @@ fn add_cell(
     }
     page.write_u16_no_offset(pointer, cell_start as u16);
     page.write_cell_count((header.cell_count + 1) as u16);
-    Ok(Some(&mut buf[cell_start..cell_start + size]))
+    let cell = buf.get_mut(cell_start..cell_start + size);
+    turso_assert!(cell.is_some(), "the new cell must be in the page");
+    Ok(cell)
 }
 
 /// Normally in [insert_into_cell()], if a page already has overflow cells, all
@@ -11345,7 +11378,14 @@ fn delete_may_need_balancing(
     // A root page also needs this calculation, because it finds a corrupt list of free blocks
     // before the delete changes the page.
     let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
-    Ok(!is_root && free_space_after_delete * 3 > usable_space * 2)
+    Ok(!is_root && page_is_underfull(free_space_after_delete, usable_space))
+}
+
+/// Returns true if more than two thirds of a page are free. As in SQLite's `balance()`, such a page
+/// needs a balance if it has siblings.
+#[inline]
+const fn page_is_underfull(free_space: usize, usable_space: usize) -> bool {
+    free_space * 3 > usable_space * 2
 }
 
 /// Drop a cell from a page.

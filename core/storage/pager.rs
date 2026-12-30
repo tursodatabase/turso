@@ -349,7 +349,6 @@ impl PageInner {
     /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[self.offset() + pos] = value;
     }
@@ -357,19 +356,13 @@ impl PageInner {
     /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_u16_no_offset(self.offset() + pos, value);
     }
 
     /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_u32_no_offset(self.offset() + pos, value);
     }
 
     #[inline]
@@ -395,17 +388,24 @@ impl PageInner {
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
     }
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
+    }
+
+    /// Write `bytes` at the given absolute offset (no db header offset).
+    // An insert writes four fields of a page. The compiler does not inline the index with a range,
+    // but it inlines `get_mut`.
+    #[inline(always)]
+    fn write_array_no_offset<const N: usize>(&self, pos: usize, bytes: [u8; N]) {
+        let Some(field) = self.as_ptr().get_mut(pos..pos + N) else {
+            panic!("a write of {N} bytes at offset {pos} is not in the page");
+        };
+        field.copy_from_slice(&bytes);
     }
 
     pub(super) fn write_page_type(&self, value: u8) {
