@@ -87,6 +87,16 @@ expect error {
     (?-i)duplicate key value violates unique constraint "kp_pkey1"
 }
 
+test primary-key-error-of-a-do-update-names-the-index {
+    CREATE TABLE kd (id int PRIMARY KEY, a int);
+    INSERT INTO kd VALUES (1, 1), (2, 2);
+    INSERT INTO kd VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET id = 2;
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "kd_pkey"
+}
+
 test composite-primary-key-error-names-the-index-with-a-number-suffix {
     CREATE TABLE kc_pkey (x int);
     CREATE TABLE kc (a text, b text, PRIMARY KEY (a, b));
