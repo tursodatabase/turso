@@ -1876,8 +1876,16 @@ impl ProgramState {
     }
 
     /// Returns true while this statement is the writer of its connection.
-    pub(crate) fn is_writing(&self) -> bool {
+    fn is_writing(&self) -> bool {
         self.writing.is_some()
+    }
+
+    /// Returns true if this statement is the writer of its connection and has
+    /// passed a `Transaction` instruction of a database that it writes.
+    pub(crate) fn can_have_written(&self) -> bool {
+        self.writing
+            .as_ref()
+            .is_some_and(|writing| writing.can_have_written)
     }
 
     fn record_statement_change(&self) {
@@ -1916,7 +1924,7 @@ impl ProgramState {
             return false;
         }
         let connection_is_writing = connection.is_writing();
-        if self.is_writing() {
+        if self.can_have_written() {
             turso_assert!(
                 connection_is_writing,
                 "active writer state without an active writer count"
@@ -1936,9 +1944,9 @@ impl ProgramState {
             return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
-                && (self.is_writing() || !connection_is_writing);
+                && (self.can_have_written() || !connection_is_writing);
         }
-        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_writing() {
+        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.can_have_written() {
             // Pager/WAL writers can finish while sibling readers remain
             // active, like SQLite commits when the halting statement is the
             // only writer (the nVdbeWrite check in sqlite3VdbeHalt). The
@@ -2217,7 +2225,7 @@ impl ProgramState {
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
-        let ends_write_statement = self.is_writing();
+        let ends_write_statement = self.can_have_written();
         self.end_write(connection);
         // A write statement that keeps its changes must have applied them to
         // the materialized views first (see
@@ -3798,7 +3806,7 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
-        if !state.is_writing() || connection.transaction_changes.is_empty() {
+        if !state.can_have_written() || connection.transaction_changes.is_empty() {
             return Ok(IOResult::Done(()));
         }
         self.apply_pending_view_deltas(state, false, connection, pager)
@@ -4476,10 +4484,15 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            if !state.can_have_written() {
+                // The statement ended before it could write. It is no sibling
+                // writer that must keep the transaction.
+                state.end_write(connection);
+            }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
-            let unfinished_writer = state.is_writing();
+            let unfinished_writer = state.can_have_written();
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 

@@ -3824,6 +3824,12 @@ pub(super) fn op_transaction(
         Err(err) => {
             state.active_op_state.clear();
             state.end_read(connection);
+            if !state.can_have_written() {
+                // Once an earlier Transaction instruction has opened a write
+                // transaction, the statement keeps it while it is busy here,
+                // so no other statement may write.
+                state.end_write(connection);
+            }
             Err(err)
         }
     }
@@ -4131,7 +4137,6 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
-                let connection_is_writing = conn.is_writing();
                 // One connection may have many active readers, but only one
                 // top-level writer. A second writer on the same connection is
                 // rejected before it opens transaction or savepoint state.
@@ -4141,14 +4146,19 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
-                if statement_writes_db
-                    && !conn.is_nested_stmt()
-                    && !state.is_writing()
-                    && connection_is_writing
-                {
-                    return Err(
-                        LimboError::StatementsInProgress("cannot start a write statement").into(),
-                    );
+                //
+                // The statement counts from here, because opening the write
+                // transaction can already suspend: the first write to a new
+                // database creates page 1. The write ends if this
+                // instruction fails or returns busy.
+                if statement_writes_db && !conn.is_nested_stmt() && !state.is_writing() {
+                    if conn.is_writing() {
+                        return Err(LimboError::StatementsInProgress(
+                            "cannot start a write statement",
+                        )
+                        .into());
+                    }
+                    state.writing = Some(conn.begin_write());
                 }
                 // `begin_read` refuses a DROP while another statement reads,
                 // and a read while a DROP is in progress. SQLite checks at the
@@ -4655,9 +4665,9 @@ fn op_transaction_inner(
                 }
 
                 let is_top_level_statement = !connection.is_nested_stmt();
-                if statement_writes_db && is_top_level_statement {
-                    if !state.is_writing() {
-                        state.writing = Some(connection.begin_write());
+                if let Some(writing) = state.writing.as_mut().filter(|_| statement_writes_db) {
+                    if !writing.can_have_written {
+                        writing.can_have_written = true;
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"

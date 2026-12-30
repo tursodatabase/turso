@@ -356,11 +356,15 @@ impl Drop for Reading {
     }
 }
 
-/// A top-level statement holds this value while it writes a database. The
-/// connection has one writer at most, and it counts the statement as that
-/// writer until the value is dropped.
+/// A top-level statement holds this value while it writes a database: from the
+/// start of its first write `Transaction` instruction, which can wait for I/O
+/// before the write transaction is open. The connection has one writer at most,
+/// and it counts the statement as that writer until the value is dropped.
 pub(crate) struct Writing {
     connection: Arc<Connection>,
+    /// Whether the statement has passed a write `Transaction` instruction, so
+    /// it can have written something.
+    pub(crate) can_have_written: bool,
 }
 
 impl Writing {
@@ -836,7 +840,10 @@ pub struct Connection {
     /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
-    /// Number of active top-level write statements on this connection.
+    /// Number of active top-level write statements on this connection. A
+    /// statement counts from the start of its first write `Transaction`
+    /// instruction, which can wait for I/O before the write transaction is
+    /// open.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
     /// second same-connection writer to start. Each [`Writing`] counts as one.
@@ -5282,6 +5289,7 @@ impl Connection {
         );
         Writing {
             connection: self.clone(),
+            can_have_written: false,
         }
     }
 

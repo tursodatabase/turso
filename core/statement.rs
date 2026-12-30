@@ -1844,7 +1844,7 @@ impl Statement {
                 // yielded a Row (DML still in progress or hit Busy/error), or a
                 // write statement without RETURNING. Rollback to avoid committing
                 // partial DML or silently retrying after transient errors (Busy).
-                statement_failed = self.state.is_writing();
+                statement_failed = self.state.can_have_written();
                 if let Err(abort_err) = self.program.abort(
                     &self.connection,
                     &self.pager,
