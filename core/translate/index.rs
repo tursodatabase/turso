@@ -242,7 +242,7 @@ pub(super) fn translate_create_index(
         // SQLite's sqlite3StringToId: a string alone names a column.
         let mut expr = match base_expr {
             Expr::Literal(ast::Literal::String(name)) => {
-                Expr::Id(ast::Name::exact(crate::util::dequote(name)))
+                Expr::Id(ast::Name::exact(crate::util::dequote(name).into_owned()))
             }
             // The key's own COLLATE is no part of the expression, as in PostgreSQL's IndexElem.
             _ => match term.expr.as_ref() {

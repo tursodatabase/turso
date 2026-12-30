@@ -16,8 +16,10 @@ use crate::{
     types::{Value, ValueType},
     EncryptionOpts, LimboError, OpenFlags, Result,
 };
+use compact_str::CompactString;
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::future::Future;
 use turso_macros::match_ignore_ascii_case;
@@ -160,10 +162,10 @@ pub(crate) fn identifier_token_for_error(name: &crate::ast::Name) -> String {
 /// `sqlite3AddColumn` does: a name that starts with a quote and has no other
 /// quote characters before its last character loses its first and last
 /// characters, so `[x] INT` becomes `x] IN`. Other names go through [dequote].
-pub(crate) fn column_declared_type(type_name: &str) -> String {
+pub(crate) fn column_declared_type(type_name: &str) -> CompactString {
     match strip_type_name_quotes(type_name) {
-        Some(stripped) => stripped.to_string(),
-        None => dequote(type_name),
+        Some(stripped) => stripped.into(),
+        None => dequote(type_name).into(),
     }
 }
 
@@ -189,12 +191,12 @@ pub(crate) fn is_builtin_strict_type(written_type_name: &str) -> bool {
 /// Removes the quotes around the start of `source` the way SQLite's
 /// `sqlite3Dequote` does: when it starts with a quote character, only the
 /// first quoted token survives, so `"x" < +5` becomes just `x`.
-pub(crate) fn dequote(source: &str) -> String {
+pub(crate) fn dequote(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let close = match bytes.first() {
         Some(&c @ (b'"' | b'\'' | b'`')) => c,
         Some(b'[') => b']',
-        _ => return source.to_string(),
+        _ => return Cow::Borrowed(source),
     };
     let mut i = 1;
     while i < bytes.len() {
@@ -210,10 +212,10 @@ pub(crate) fn dequote(source: &str) -> String {
     }
     let inner = &source[1..i.min(source.len())];
     if close == b']' {
-        inner.to_string()
+        Cow::Borrowed(inner)
     } else {
         let quote = (close as char).to_string();
-        inner.replace(&format!("{quote}{quote}"), &quote)
+        Cow::Owned(inner.replace(&format!("{quote}{quote}"), &quote))
     }
 }
 

@@ -141,6 +141,7 @@ use crate::Result;
 use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
+use compact_str::CompactString;
 use core::fmt;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
@@ -7735,7 +7736,7 @@ impl ResolvedFkRef {
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
-    pub ty_str: String,
+    pub ty_str: CompactString,
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
     /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`. A boxed `str`,
@@ -7940,13 +7941,14 @@ impl Column {
     #[inline]
     pub fn new(
         name: String,
-        ty_str: String,
+        ty_str: impl Into<CompactString>,
         default: Option<Box<Expr>>,
         generated: Option<GeneratedType>,
         ty: Type,
         col: Option<TextCollation>,
         coldef: ColDef,
     ) -> Self {
+        let ty_str = ty_str.into();
         let generated_type = generated.unwrap_or(GeneratedType::NotGenerated);
         let mut info = ColumnInfo::new(NewColumnInfoParams {
             ty,
@@ -8299,9 +8301,9 @@ impl Column {
         // SQLite keeps the type names that STRICT tables accept in upper case.
         let mut declared_type = if self.ty_params.is_empty() && is_builtin_strict_type(written_type)
         {
-            self.ty_str.to_ascii_uppercase()
+            self.ty_str.as_str().to_ascii_uppercase()
         } else {
-            self.ty_str.clone()
+            self.ty_str.to_string()
         };
         if !self.ty_params.is_empty()
             && !matches!(
