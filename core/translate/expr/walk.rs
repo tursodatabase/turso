@@ -144,6 +144,8 @@ macro_rules! define_walk_expr {
                                 }
                             }
                             ast::Expr::InList { lhs, rhs, .. } => {
+                                // The list can be long, so the stack grows only one time.
+                                stack.reserve_exact(rhs.len() + 1);
                                 for expr in rhs.$iter().rev() {
                                     stack.push(WalkItem::Expr(expr));
                                 }
