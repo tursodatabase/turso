@@ -560,7 +560,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     if msg == turso_ast::stack::LIMIT_EXCEEDED {
         ERRCODE_STATEMENT_TOO_COMPLEX
     } else if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
-
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE

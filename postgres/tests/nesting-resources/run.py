@@ -58,7 +58,11 @@ def main():
             for sha, rows in groups.items():
                 states = {state for state, _ in rows}
                 if len(states) != 1:
-                    raise RuntimeError(f"inconsistent outcomes {sha} {phase} {shape} {depth}: {states}")
+                    # The raw samples retain each outcome. A median across
+                    # different outcomes would mix incomparable work.
+                    medians.writerow([sha, phase, shape, depth, ",".join(sorted(states)),
+                                      *([""] * len(METRICS))])
+                    continue
                 metrics = zip(*(values for _, values in rows))
                 medians.writerow([sha, phase, shape, depth, states.pop(),
                                   *(statistics.median(col) if col[0] != "" else "" for col in metrics)])
