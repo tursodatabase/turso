@@ -557,10 +557,7 @@ expect @tursopg {
 }
 
 # PostgreSQL types the whole VALUES row before it converts the values to
-# their columns, so the two uses of $1 want two types. tursopg converts each
-# value before it binds the next one. See FIXME(pg-insert-row) in
-# core/translate/insert.rs.
-@compat-gap "syntax:parameter used for two column types"
+# their columns, so the two uses of $1 want two types.
 test parameter-for-an-integer-and-a-text-column {
     CREATE TABLE pt (a int4, b text);
     PREPARE p AS INSERT INTO pt VALUES ($1, $1);
@@ -570,8 +567,25 @@ test parameter-for-an-integer-and-a-text-column {
 expect error {
     inconsistent types deduced for parameter \$1
 }
-expect @tursopg {
-    1
+
+test parameter-for-an-integer-column-and-a-text-subquery {
+    CREATE TABLE pt (a int4, b text);
+    PREPARE p AS INSERT INTO pt VALUES ($1, (SELECT $1));
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    inconsistent types deduced for parameter \$1
+}
+
+test parameter-for-two-integer-columns {
+    CREATE TABLE pt (a int4, b int4);
+    PREPARE p AS INSERT INTO pt VALUES ($1, $1);
+    EXECUTE p(3);
+    SELECT a, b FROM pt;
+}
+expect {
+    3|3
 }
 
 # The first use of $1 leaves it unknown, and the second gives it the type

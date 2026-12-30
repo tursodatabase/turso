@@ -2541,35 +2541,34 @@ fn bind_insert_values(
                             ctes: source_ctes.as_ref().or(scope.ctes),
                             ..*scope
                         };
-                        // FIXME(pg-insert-row): PostgreSQL types the whole row before it
-                        // casts, so `VALUES ($1, $1)` into int and text columns fails with
-                        // 42P08. Bind the whole row first, then cast.
-                        for row in values_expr.iter_mut() {
-                            for (position, expr) in row.iter_mut().enumerate() {
-                                bind_names_and_subqueries(
-                                    expr,
-                                    Some(&mut no_tables),
-                                    &value_scope,
-                                    resolver,
-                                    binder,
-                                    connection,
-                                )?;
-                                // Convert each value to its target column's type.
-                                resolver.typing.assign_insert_value(
-                                    expr,
-                                    || {
-                                        insert_target_column(
-                                            table,
-                                            columns,
-                                            position,
-                                            &*resolver.catalog.dialect,
-                                        )
-                                    },
-                                    Some(&no_tables),
-                                )?;
-                            }
+                        let mut row = values_expr.pop().expect("VALUES has one row");
+                        for expr in &mut row {
+                            bind_names_and_subqueries(
+                                expr,
+                                Some(&mut no_tables),
+                                &value_scope,
+                                resolver,
+                                binder,
+                                connection,
+                            )?;
                         }
-                        values = values_expr.pop().unwrap_or_else(Vec::new);
+                        // PostgreSQL types the whole row before it converts a value to the type
+                        // of its column. So `VALUES ($1, $1)` into int and text columns fails.
+                        for (position, expr) in row.iter_mut().enumerate() {
+                            resolver.typing.assign_insert_value(
+                                expr,
+                                || {
+                                    insert_target_column(
+                                        table,
+                                        columns,
+                                        position,
+                                        &*resolver.catalog.dialect,
+                                    )
+                                },
+                                Some(&no_tables),
+                            )?;
+                        }
+                        values = row;
                     }
                     _ => inserting_multiple_rows = true,
                 }
