@@ -4406,7 +4406,8 @@ mod tests {
             .unwrap();
             assert_eq!(
                 stored_table_sql(&conn, "u"),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u (id int PRIMARY KEY, \
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u (id int CONSTRAINT t_pkey \
+                 PRIMARY KEY, \
                  title text, cost numeric(10, 2) CONSTRAINT positive_price CHECK (cost > 0), \
                  qty int, \
                  CONSTRAINT u_qty_check CHECK (qty < 100), CONSTRAINT u_title_key UNIQUE (title))"
@@ -4506,7 +4507,8 @@ mod tests {
             );
             assert_eq!(
                 stored_table_sql(&conn, "t"),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t (id int PRIMARY KEY, \
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t (id int CONSTRAINT t_pkey \
+                 PRIMARY KEY, \
                  n int NOT NULL DEFAULT 7, price numeric(10, 2) DEFAULT 1.5, \
                  day date DEFAULT '2024-02-28', note text DEFAULT 'none', \
                  nothing int DEFAULT NULL)"

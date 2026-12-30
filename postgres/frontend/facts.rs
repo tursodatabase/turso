@@ -94,10 +94,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
         registers_engine_table_modules: false,
         binds_names_at_create: true,
-        // FIXME(pg-constraint-index): PostgreSQL names the index after its constraint. The
-        // frontend still takes the name of SQLite, and finds the index of a constraint by its
-        // key columns. `ConstraintIndexName::OfConstraint` replaces that when the frontend
-        // names each constraint before the engine sees the statement.
-        constraint_index_name: ConstraintIndexName::TableAndNumber,
+        constraint_index_name: ConstraintIndexName::OfConstraint,
     },
 };
