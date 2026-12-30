@@ -1277,8 +1277,13 @@ impl ProgramBuilder {
         if !self.constants_are_reusable() {
             return None;
         }
+        // A statement can have thousands of constants, for example in a CASE with a WHEN for each
+        // row to update. So compare `expr` only with the newest ones.
+        const MAX_COMPARED: usize = 64;
         self.reusable_constants
             .iter()
+            .rev()
+            .take(MAX_COMPARED)
             .find(|(constant, _)| constant == expr)
             .map(|(_, reg)| *reg)
     }
