@@ -9755,7 +9755,10 @@ fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
 
 /// A dialect with one state table, `st`. Its state is the number of rows of `st`. The
 /// table `w` can only be built when the state is loaded.
-struct DialectWithAStateTable;
+#[derive(Default)]
+struct DialectWithAStateTable {
+    catalog: CatalogWithAStateTable,
+}
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for DialectWithAStateTable {
@@ -9764,7 +9767,7 @@ impl Dialect for DialectWithAStateTable {
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
-        &CatalogWithAStateTable
+        &self.catalog
     }
 
     fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
@@ -9790,12 +9793,24 @@ impl turso_core::dialect::StoredSql for DialectWithAStateTable {
 }
 
 /// The catalog of [`DialectWithAStateTable`]. It stores what SQLite's stores.
-struct CatalogWithAStateTable;
+#[derive(Default)]
+struct CatalogWithAStateTable {
+    /// How many times core gave rows of `st` to the catalog.
+    applied: std::sync::atomic::AtomicUsize,
+}
 
 #[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for CatalogWithAStateTable {
     fn state_tables(&self) -> &'static [&'static str] {
         &["st"]
+    }
+
+    fn existing_index_needs_state_row(
+        &self,
+        _dialect_schema: Option<&(dyn std::any::Any + Send + Sync)>,
+        _row: &SchemaStateRow,
+    ) -> bool {
+        false
     }
 
     fn apply_state_rows(
@@ -9804,6 +9819,7 @@ impl turso_core::Catalog for CatalogWithAStateTable {
         rows: &[SchemaStateRow],
     ) -> Result<()> {
         assert!(rows.iter().all(|row| row.table == "st"));
+        self.applied.fetch_add(1, Ordering::Relaxed);
         schema.dialect_schema = Some(Arc::new(rows.len()));
         Ok(())
     }
@@ -9815,7 +9831,7 @@ impl turso_core::Catalog for CatalogWithAStateTable {
 fn a_load_gives_the_state_rows_to_the_dialect_before_it_builds_other_tables() {
     let open = |builder: crate::common::TempDatabaseBuilder| {
         builder
-            .with_dialect(Arc::new(DialectWithAStateTable))
+            .with_dialect(Arc::new(DialectWithAStateTable::default()))
             .build()
     };
     let state_of = |conn: &Arc<Connection>| {
@@ -9850,6 +9866,49 @@ fn a_load_gives_the_state_rows_to_the_dialect_before_it_builds_other_tables() {
         stmt.run_collect_rows().unwrap(),
         vec![vec![Value::from_i64(7)]]
     );
+}
+
+/// The replay of the log does not give rows of a state table to the dialect for each write to an
+/// index that exists. Else the time of an open grows with the square of the number of schema
+/// changes in the log.
+#[test]
+fn log_replay_applies_state_rows_once_for_many_writes_to_an_index() {
+    let applied_at_open = |writes: usize| {
+        let open = |builder: crate::common::TempDatabaseBuilder| {
+            let dialect = Arc::new(DialectWithAStateTable::default());
+            let db = builder
+                .with_dialect(dialect.clone())
+                .with_opts(DatabaseOpts::new().with_mvcc(true))
+                .build();
+            (dialect, db)
+        };
+        let (_dialect, db) = open(crate::common::TempDatabase::builder());
+        let path = db.path.clone();
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE st (x)",
+            "INSERT INTO st VALUES (0)",
+            "CREATE TABLE w (x)",
+            "CREATE INDEX wi ON w (x)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        for _ in 0..writes {
+            conn.execute("INSERT INTO st VALUES (1)").unwrap();
+            conn.execute("INSERT INTO w VALUES (7)").unwrap();
+        }
+        conn.close().unwrap();
+        drop(conn);
+        drop(db);
+
+        let (dialect, db) = open(crate::common::TempDatabase::builder().with_db_path(&path));
+        let conn = db.connect_limbo();
+        let mut stmt = conn.prepare("SELECT count(*) FROM w WHERE x = 7").unwrap();
+        let count = Value::from_i64(writes as i64);
+        assert_eq!(stmt.run_collect_rows().unwrap(), vec![vec![count]]);
+        dialect.catalog.applied.load(Ordering::Relaxed)
+    };
+    assert_eq!(applied_at_open(20), applied_at_open(2));
 }
 
 /// The typer does not see the engine's own statements, such as the MVCC metadata

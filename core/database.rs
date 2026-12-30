@@ -7,6 +7,7 @@ use crate::ast;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
+use crate::schema::OpenDatabaseValue;
 use crate::security::roles::{RoleId, SessionRole};
 use crate::statement::StatementOrigin;
 use crate::types::IOResultOr;
@@ -875,6 +876,8 @@ pub struct Database<
     /// and shared by all connections because the parsed [`Schema`] is
     /// shared per database.
     dialect: Arc<dyn Dialect>,
+    /// [Database::new_schema] gives it to each schema.
+    dialect_value: OpenDatabaseValue,
     pub(crate) opts: DatabaseOpts,
     pub(crate) n_connections: AtomicUsize,
     /// Process-unique id minted at construction. Unlike the `Arc`'s heap
@@ -1023,6 +1026,7 @@ impl Database {
             None
         };
 
+        let dialect_value = OpenDatabaseValue::default();
         let db = Database {
             mv_store,
             allocators: options.allocators.clone(),
@@ -1030,7 +1034,7 @@ impl Database {
             wal_path,
             schema: Arc::new(Mutex::new(Arc::new({
                 let mut schema = dialect.new_schema()?;
-                schema.set_dialect(Arc::clone(&dialect));
+                schema.set_dialect(Arc::clone(&dialect), dialect_value.clone());
                 schema
             }))),
             _shared_page_cache: shared_page_cache,
@@ -1040,6 +1044,7 @@ impl Database {
             db_file,
             builtin_syms: parking_lot::RwLock::new(syms),
             dialect,
+            dialect_value,
             io: io.clone(),
             open_flags: flags,
             opts,
@@ -3910,7 +3915,7 @@ impl Database {
 
     pub(crate) fn new_schema(&self) -> Result<Schema> {
         let mut schema = self.dialect.new_schema()?;
-        schema.set_dialect(Arc::clone(&self.dialect));
+        schema.set_dialect(Arc::clone(&self.dialect), self.dialect_value.clone());
         Ok(schema)
     }
 

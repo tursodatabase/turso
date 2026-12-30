@@ -38,6 +38,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::enum_labels::EnumLabelOrder;
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
@@ -65,7 +66,7 @@ const CONTYPID_COLUMN: usize = column_position(PgConstraint::COLUMNS, "contypid"
 const CONBIN_COLUMN: usize = column_position(PgConstraint::COLUMNS, "conbin");
 
 /// A database's user types, with each enum's labels.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TypeCatalog {
     by_oid: BTreeMap<Oid, StoredType>,
     oids_by_name: HashMap<(Oid, String), Oid>,
@@ -77,6 +78,8 @@ pub(crate) struct TypeCatalog {
     label_types: HashMap<Oid, Oid>,
     /// Each domain's constraints, by name.
     domain_constraints: HashMap<Oid, Vec<DomainConstraint>>,
+    /// Shared by all catalogs of the open database.
+    enum_label_order: Arc<EnumLabelOrder>,
 }
 
 /// A pg_constraint row of a domain.
@@ -96,6 +99,24 @@ struct EnumLabel {
 }
 
 impl TypeCatalog {
+    pub(crate) fn with_enum_label_order(enum_label_order: Arc<EnumLabelOrder>) -> Self {
+        Self {
+            enum_label_order,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `row` is a pg_enum row that adds or changes a label of an enum of this catalog.
+    pub(crate) fn has_enum_of_label_row(&self, row: &SchemaStateRow) -> bool {
+        row.table == PgEnum::NAME
+            && row
+                .values
+                .as_deref()
+                .and_then(|values| values.get(ENUMTYPID_COLUMN)?.as_int())
+                .and_then(|oid| Oid::try_from(oid).ok())
+                .is_some_and(|oid| self.by_oid.contains_key(&oid))
+    }
+
     /// Applies the type rows that a logical log transaction wrote or deleted, in
     /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
@@ -151,7 +172,7 @@ impl TypeCatalog {
                 }
             }
         }
-        let mut catalog = Self::default();
+        let mut catalog = Self::with_enum_label_order(self.enum_label_order.clone());
         for stored in types.into_values() {
             catalog.add_type(stored)?;
         }
@@ -272,6 +293,10 @@ impl TypeCatalog {
         self.labels.get(&type_oid).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn enum_label_order(&self) -> &EnumLabelOrder {
+        &self.enum_label_order
+    }
+
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
         self.label_types.get(&oid).copied()
     }
@@ -295,7 +320,9 @@ impl TypeCatalog {
         Ok(())
     }
 
-    /// Adds `new_labels` to an enum.
+    /// Adds `new_labels` to an enum, also to the label order that all connections share. The enum
+    /// must then have all its labels, because [EnumLabelOrder::set_order] needs them all. So a
+    /// caller with more than one label gives them in one call.
     fn add_labels(
         &mut self,
         type_oid: Oid,
@@ -322,6 +349,8 @@ impl TypeCatalog {
             let position = labels.partition_point(|other| other.sort_order < label.sort_order);
             labels.insert(position, label);
         }
+        let order: Vec<Oid> = labels.iter().map(|label| label.oid).collect();
+        self.enum_label_order.set_order(&order);
         Ok(())
     }
 
@@ -1830,7 +1859,7 @@ fn emit_add_enum_value(
     }
     let sort_order = new_label_sort_order(labels, neighbor)?;
     // The new oid is the largest, so it sorts right unless an even label sorts after
-    // it. Then it gets an odd oid, and enum_cmp compares by sort order.
+    // it. Then it gets an odd oid, and enum_cmp reads the order of the labels.
     let misorders = labels
         .iter()
         .any(|existing| existing.oid & 1 == 0 && existing.sort_order >= sort_order);
@@ -2611,7 +2640,6 @@ pub(crate) fn enum_type(
             .iter()
             .map(|label| crate::functions::EnumLabel {
                 oid: label.oid,
-                sort_order: label.sort_order,
                 label: label.label.clone(),
             })
             .collect(),
@@ -2690,11 +2718,26 @@ mod tests {
             let conn = crate::session::PgConnection::connect(&db).unwrap();
             (db, conn)
         };
+        // Everything in the catalog that comes from stored rows.
         let types = |conn: &crate::session::PgConnection| {
-            schema_state(&conn.inner().current_schema())
-                .unwrap()
-                .types
-                .clone()
+            let schema = conn.inner().current_schema();
+            let TypeCatalog {
+                by_oid,
+                oids_by_name,
+                oids_by_relation,
+                labels,
+                label_types,
+                domain_constraints,
+                enum_label_order: _,
+            } = TypeCatalog::clone(&schema_state(&schema).unwrap().types);
+            (
+                by_oid,
+                oids_by_name,
+                oids_by_relation,
+                labels,
+                label_types,
+                domain_constraints,
+            )
         };
         let statements = [
             "CREATE TYPE mood AS ENUM ('sad', 'ok')",

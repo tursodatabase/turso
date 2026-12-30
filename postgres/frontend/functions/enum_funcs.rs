@@ -21,8 +21,9 @@ use crate::functions::arrayfuncs::construct_array;
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
 use crate::functions::error::{
-    ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_BINARY_REPRESENTATION,
-    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
 };
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::pqformat::pq_getmsgtext;
@@ -140,34 +141,15 @@ fn enum_cmp_internal(call: &Call<'_>, arg1: Oid, arg2: Oid) -> Result<Ordering> 
     if arg1 & 1 == 0 && arg2 & 1 == 0 {
         return Ok(arg1.cmp(&arg2));
     }
-    let enum_type = call
-        .session()
-        .enum_type_of_label(arg1)
-        .ok_or_else(|| invalid_internal_value(arg1))?;
-    compare_values_of_enum(&enum_type, arg1, arg2)
-}
-
-/// `compare_values_of_enum` of `typcache.c`: the order of the sort orders
-/// of the two labels.
-fn compare_values_of_enum(enum_type: &EnumType, arg1: Oid, arg2: Oid) -> Result<Ordering> {
-    let sort_order = |arg: Oid| {
-        enum_type
-            .label_by_oid(arg)
-            .map(|label| label.sort_order)
-            .ok_or_else(|| {
-                ereport(
-                    crate::functions::error::ERRCODE_INTERNAL_ERROR,
-                    format!(
-                        "enum value {arg} not found in cache for enum {}",
-                        enum_type.name
-                    ),
-                )
-            })
-    };
-    let (order1, order2) = (sort_order(arg1)?, sort_order(arg2)?);
-    Ok(order1
-        .partial_cmp(&order2)
-        .expect("the sort order of an enum label is a number"))
+    // `compare_values_of_enum` of `typcache.c`.
+    call.session()
+        .compare_enum_labels(arg1, arg2)
+        .ok_or_else(|| {
+            ereport(
+                ERRCODE_INTERNAL_ERROR,
+                format!("enum value {arg1} or {arg2} not found in cache"),
+            )
+        })
 }
 
 fn enum_lt(call: &Call<'_>) -> Result<Value> {
@@ -324,17 +306,14 @@ mod tests {
             labels: vec![
                 EnumLabel {
                     oid: 20002,
-                    sort_order: 1.0,
                     label: "sad".to_string(),
                 },
                 EnumLabel {
                     oid: 20007,
-                    sort_order: 1.5,
                     label: "ok".to_string(),
                 },
                 EnumLabel {
                     oid: 20004,
-                    sort_order: 2.0,
                     label: "happy".to_string(),
                 },
             ],

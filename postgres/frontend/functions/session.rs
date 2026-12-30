@@ -1,6 +1,7 @@
 //! What a port can read of the session that runs it: PostgreSQL's settings
 //! (GUC variables), the clock of the transaction and the catalog.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -187,6 +188,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// row has the oid.
     fn enum_type_of_label(&self, label: Oid) -> Option<Arc<EnumType>>;
 
+    /// The order of two labels of one enum. Unlike [Self::enum_type_of_label], it also knows a
+    /// label that is newer than this session's catalog. None when one of them is not a label.
+    fn compare_enum_labels(&self, a: Oid, b: Oid) -> Option<Ordering>;
+
     /// The columns of the relation `relid` in the order of `attnum`: the
     /// rows of pg_attribute with `attnum` > 0, as the tuple descriptor of
     /// `relation_open(relid)` has them. The functions of
@@ -248,7 +253,6 @@ pub(crate) struct EnumType {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumLabel {
     pub(crate) oid: Oid,
-    pub(crate) sort_order: f32,
     pub(crate) label: String,
 }
 
@@ -486,6 +490,12 @@ impl CatalogLookup for FixedSession {
             .iter()
             .find(|enum_type| enum_type.label_by_oid(label).is_some())
             .cloned()
+    }
+
+    fn compare_enum_labels(&self, a: Oid, b: Oid) -> Option<Ordering> {
+        let enum_type = self.enum_type_of_label(a)?;
+        let place = |oid: Oid| enum_type.labels.iter().position(|label| label.oid == oid);
+        Some(place(a)?.cmp(&place(b)?))
     }
 
     fn domain_has_check(&self, _domain: Oid) -> Result<bool> {

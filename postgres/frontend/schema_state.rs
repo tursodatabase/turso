@@ -29,6 +29,7 @@ use crate::catalog_table::TOMBSTONE_TABLE_NAME;
 use crate::classes::{self, ClassCatalog};
 use crate::constraints::{self, ConstraintCatalog};
 use crate::depends::{self, DependCatalog};
+use crate::enum_labels::EnumLabelOrder;
 use crate::facts::POSTGRES_FACTS;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes::{self, IndexKey};
@@ -307,7 +308,12 @@ pub(crate) fn apply_recovered_rows(
                 roles: Arc::default(),
                 functions: Arc::default(),
                 namespace_acls: Arc::default(),
-                types: Arc::default(),
+                types: Arc::new(TypeCatalog::with_enum_label_order(
+                    schema
+                        .open_database_value()
+                        .get_or_default::<Arc<EnumLabelOrder>>()
+                        .clone(),
+                )),
                 depends: Arc::default(),
                 namespaces: Arc::default(),
                 typer: Arc::new(PgTyper::new(PgCatalog::default())),
