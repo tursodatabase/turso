@@ -2703,6 +2703,10 @@ impl BTreeCursor {
     /// this page. The keys that a join seeks and the keys that a statement inserts are often in the
     /// order of the index, so that the next key is on the same page as the last one.
     ///
+    /// The cursor must be registered with the pager. Only then does it learn that another cursor
+    /// writes to the tree or that a savepoint rolls back, and its page can have old contents
+    /// otherwise. The cursors of index methods are not registered.
+    ///
     /// These checks of the cursor state are inlined, as in
     /// [Self::try_start_seek_on_current_table_leaf].
     #[inline(always)]
@@ -2717,6 +2721,9 @@ impl BTreeCursor {
             || !self.has_record
             || !matches!(self.move_to_state, MoveToState::Start)
             || !self.stack.has_parent()
+            || !self
+                .did_register
+                .load(crate::sync::atomic::Ordering::Relaxed)
         {
             return Ok(None);
         }
