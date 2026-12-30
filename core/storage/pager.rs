@@ -1914,6 +1914,11 @@ pub struct Pager {
     /// Note that schema cookie is 32-bits, but we use 64-bit field so we can
     /// represent case where value is not set.
     schema_cookie: AtomicU64,
+    /// True if the current write transaction changed the schema cookie. A
+    /// rollback of the transaction, or to one of its savepoints, can then give
+    /// a root page to a different b-tree. The value has no meaning without a
+    /// write transaction. Only the connection that owns the pager uses it.
+    schema_changed: AtomicBool,
     free_page_state: RwLock<FreePageState>,
     /// State machine for async cache spilling. None while no spill runs, the
     /// state [SpillState::Idle], so that most pagers keep no room for it.
@@ -2186,6 +2191,7 @@ impl Pager {
             allocate_page1_state,
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
+            schema_changed: AtomicBool::new(false),
             free_page_state: RwLock::new(FreePageState::Start),
             spill_state: RwLock::new(None),
             cacheflush_state: RwLock::new(CacheFlushState::default()),
@@ -2566,6 +2572,8 @@ impl Pager {
         let journal_end_offset = savepoint.write_offset();
         let savepoint = savepoint.snapshot();
 
+        // Another statement cannot read a b-tree that the failed statement
+        // created, so each root page stays.
         self.rollback_to_snapshot(&savepoint, journal_end_offset)?;
 
         if let Some(parent) = savepoints.last() {
@@ -2606,6 +2614,7 @@ impl Pager {
             )
         };
 
+        self.invalidate_cursors_for_rollback();
         self.rollback_to_snapshot(&target.1, target.2)?;
 
         let mut savepoints = self.savepoints.write();
@@ -2690,6 +2699,8 @@ impl Pager {
         savepoint: &SavepointSnapshot,
         journal_end_offset: u64,
     ) -> Result<()> {
+        // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
+        self.cursors.invalidate_all();
         self.reset_internal_states();
 
         let subjournal = self.subjournal.read();
@@ -2746,9 +2757,6 @@ impl Pager {
             truncate_completion.succeeded(),
             "memory IO should complete immediately"
         );
-
-        // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
-        self.cursors.invalidate_all();
 
         // Discard all dirty pages allocated after the savepoint. These pages
         // are never subjournaled (see subjournal_page_if_required), so the loop
@@ -3592,6 +3600,9 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(IOResult::Done(()));
         };
+        if !wal.holds_write_lock() {
+            self.schema_changed.store(false, Ordering::Relaxed);
+        }
         wal.begin_write_tx(allowed_auto_actions)?;
         // Must run after the upgrade (and any log restart it performed) so
         // the positions belong to the current WAL generation.
@@ -5830,7 +5841,8 @@ impl Pager {
     }
 
     pub fn clear_page_cache(&self, clear_dirty: bool) {
-        self.cursors.invalidate_all();
+        // The next snapshot can have a different schema.
+        self.cursors.lose_all_positions();
         // A statement that waits for page 1 must read it again: its page is no
         // longer in the cache, and can be from an older snapshot.
         *self.header_ref_state.write() = HeaderRefState::Start;
@@ -6552,13 +6564,25 @@ impl Pager {
             self.wal.as_ref().is_none_or(|wal| wal.holds_write_lock()),
             "rollback must discard pages while holding the WAL write lock"
         );
-        self.cursors.invalidate_all();
+        self.invalidate_cursors_for_rollback();
         let committed_max_frame = self.wal.as_ref().map_or(0, |wal| wal.get_max_frame());
         let mut dirty_pages = self.dirty_pages.write();
         self.page_cache
             .write()
             .discard_uncommitted_pages(&dirty_pages, committed_max_frame);
         dirty_pages.clear();
+    }
+
+    /// Invalidates the cursors before a rollback of the write transaction or to
+    /// a named savepoint. A schema change makes their saved positions unusable:
+    /// the rolled back statements can have created the b-tree that a SELECT
+    /// reads (cf. `isSchemaChange` of OP_Savepoint in vdbe.c).
+    fn invalidate_cursors_for_rollback(&self) {
+        if self.holds_write_lock() && self.schema_changed.load(Ordering::Relaxed) {
+            self.cursors.lose_all_positions();
+        } else {
+            self.cursors.invalidate_all();
+        }
     }
 
     fn reset_internal_states(&self) {
@@ -6604,6 +6628,9 @@ impl Pager {
             .into());
         }
         self.add_dirty(&header_ref.0)?;
+        if header.schema_cookie != header_ref.borrow().schema_cookie {
+            self.schema_changed.store(true, Ordering::Relaxed);
+        }
         header_ref.0.get_contents().write_database_header(&header);
         // Update cached schema cookie after modification
         self.set_schema_cookie(Some(header.schema_cookie.get()));

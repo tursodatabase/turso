@@ -5024,7 +5024,7 @@ pub(super) fn op_savepoint(
     // (vdbe.c, OP_Savepoint: "cannot open/release savepoint - SQL statements
     // in progress"). SQLite does allow ROLLBACK TO there because it trips all
     // open cursors so the affected statements abort instead of resuming;
-    // Turso has no cursor-tripping mechanism, and letting a suspended writer
+    // Turso trips only the cursors of readers, and letting a suspended writer
     // resume on top of pages restored by ROLLBACK TO would interleave two
     // inconsistent page states. Rejecting all three keeps the rule simple:
     // finish or reset the active writer first.

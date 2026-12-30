@@ -81,11 +81,12 @@ fn finish_rows(io: &QueuedIo, stmt: &mut Statement) -> Vec<i64> {
 }
 
 /// Steps the statement, and runs the requests that it waits for, until it
-/// returns something other than `IO`.
+/// returns something other than `IO` or `Yield`.
 fn step_past_io(io: &QueuedIo, stmt: &mut Statement) -> turso_core::Result<StepResult> {
     loop {
         match stmt.step() {
-            Ok(StepResult::IO) => drop(io.step_one().unwrap()),
+            // `Yield` can wait for a page that another statement has requested.
+            Ok(StepResult::IO | StepResult::Yield) => drop(io.step_one().unwrap()),
             result => return result,
         }
     }
@@ -661,7 +662,11 @@ fn page_cache_is_cleared_while_a_statement_reads_the_header_page() {
         conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
         let other = connect(&db);
 
-        let mut first = conn.prepare(select).unwrap();
+        // This SELECT has no b-tree cursor that is between two rows, so it can
+        // end after the cache is cleared. Its end ends the read transaction.
+        let mut first = conn
+            .prepare("SELECT value, (SELECT count(*) FROM t) FROM generate_series(1, 2)")
+            .unwrap();
         assert!(matches!(first.step().unwrap(), StepResult::Row));
         other.execute("UPDATE t SET x = x + 10").unwrap();
         // This SELECT runs to its end, which ends the read transaction. The
@@ -680,6 +685,31 @@ fn page_cache_is_cleared_while_a_statement_reads_the_header_page() {
         }
         assert_eq!(finish_rows(&io, &mut waiting), [21, 22], "{next}");
     }
+}
+
+/// A SELECT loses its snapshot, because another SELECT of the connection ends
+/// the read transaction and a third one starts a transaction on newer data.
+/// The first SELECT fails, because the new data can have a different schema.
+#[test]
+fn new_snapshot_fails_a_scan_of_the_old_snapshot() {
+    let io = Arc::new(QueuedIo::new());
+    let (db, conn) = open(&io, "new-snapshot-in-scan.db");
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    let other = connect(&db);
+
+    let mut first = conn.prepare("SELECT x FROM t").unwrap();
+    step_to_row(&io, &mut first);
+    other.execute("UPDATE t SET x = x + 10").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t");
+    assert_eq!(rows, [(1,), (2,)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t");
+    assert_eq!(rows, [(11,), (12,)]);
+    let result = step_past_io(&io, &mut first);
+    assert!(
+        matches!(result, Err(LimboError::CursorPositionLost)),
+        "{result:?}"
+    );
 }
 
 /// BEGIN IMMEDIATE that is busy on an attached database keeps its write
@@ -1278,4 +1308,320 @@ fn failed_spill_in_a_select_prevents_the_commit() {
             conn.execute("DELETE FROM u WHERE rowid % 2").unwrap();
         }
     }
+}
+
+/// Rows of the b-trees that the tests below scan. Each has several levels.
+const SCAN_ROWS: i64 = 60;
+
+/// A scan forward and backward through a table and through an index.
+const SCANS: [&str; 4] = [
+    "SELECT x FROM t",
+    "SELECT x FROM t ORDER BY x DESC",
+    "SELECT x FROM t INDEXED BY t_y ORDER BY y",
+    "SELECT x FROM t INDEXED BY t_y ORDER BY y DESC",
+];
+
+fn create_scan_table(conn: &Arc<Connection>, schema: &str) {
+    conn.execute("PRAGMA page_size = 512").unwrap();
+    conn.execute(format!("CREATE TABLE {schema}.t(x INTEGER PRIMARY KEY, y)"))
+        .unwrap();
+    conn.execute(format!("CREATE TABLE {schema}.u(x CHECK (x < 3))"))
+        .unwrap();
+    conn.execute(format!(
+        "INSERT INTO {schema}.t SELECT value * 10, printf('%05d%050d', value * 10, 0) FROM generate_series(1, {SCAN_ROWS})"
+    ))
+    .unwrap();
+    conn.execute(format!("CREATE INDEX {schema}.t_y ON t(y)"))
+        .unwrap();
+}
+
+fn scan_result(sql: &str) -> Vec<i64> {
+    let rows = (1..=SCAN_ROWS).map(|x| x * 10);
+    if sql.ends_with("DESC") {
+        rows.rev().collect()
+    } else {
+        rows.collect()
+    }
+}
+
+/// What a scan did after another statement ran in one of its waits.
+enum ScanEnd {
+    /// The scan has fewer waits than the test asked for.
+    NotReached,
+    Rows(Vec<i64>),
+    Error(LimboError),
+}
+
+/// Steps the scan to its I/O point number `wait`, runs `other`, and then runs
+/// the scan to its end.
+fn scan_with_statement_in_wait(
+    io: &QueuedIo,
+    select: &mut Statement,
+    wait: usize,
+    other: impl FnOnce(),
+) -> ScanEnd {
+    let mut rows = Vec::new();
+    let mut waits = 0;
+    let mut other = Some(other);
+    loop {
+        match select.step() {
+            Ok(StepResult::IO) => {
+                waits += 1;
+                if waits == wait {
+                    other.take().unwrap()();
+                }
+                io.step_one().unwrap();
+            }
+            Ok(StepResult::Yield) => drop(io.step_one().unwrap()),
+            Ok(StepResult::Row) => rows.push(select.row().unwrap().get(0).unwrap()),
+            Ok(StepResult::Done) if other.is_some() => return ScanEnd::NotReached,
+            Ok(StepResult::Done) => return ScanEnd::Rows(rows),
+            Ok(result) => panic!("unexpected result {result:?}"),
+            Err(error) => return ScanEnd::Error(error),
+        }
+    }
+}
+
+/// Another statement of the connection runs in each wait of a scan. The scan
+/// returns all its rows, or it fails: it never ends early without an error.
+fn statement_in_each_wait_of_a_scan(
+    path: &str,
+    other: impl Fn(&QueuedIo, &Arc<Connection>),
+    is_complete: impl Fn(&str, &[i64]) -> bool,
+) {
+    for (case, sql) in SCANS.into_iter().enumerate() {
+        let (mut complete, mut failed) = (0, 0);
+        for wait in 1.. {
+            let io = Arc::new(QueuedIo::new());
+            let (db, setup) = open(&io, &format!("{path}-{case}-{wait}.db"));
+            create_scan_table(&setup, "main");
+            // The page cache of a new connection is empty.
+            let conn = connect(&db);
+            let mut select = conn.prepare(sql).unwrap();
+            match scan_with_statement_in_wait(&io, &mut select, wait, || other(&io, &conn)) {
+                ScanEnd::NotReached => break,
+                ScanEnd::Rows(rows) => {
+                    assert!(is_complete(sql, &rows), "{sql}, wait {wait}: {rows:?}");
+                    complete += 1;
+                }
+                ScanEnd::Error(error) => {
+                    assert!(
+                        matches!(error, LimboError::CursorPositionLost),
+                        "{sql}, wait {wait}: {error:?}"
+                    );
+                    failed += 1;
+                }
+            }
+            drop(select);
+            // The statement can run again, and the connection holds no lock.
+            let mut select = conn.prepare(sql).unwrap();
+            let rows = finish_rows(&io, &mut select);
+            assert!(is_complete(sql, &rows), "{sql}, wait {wait}: {rows:?}");
+            drop(select);
+            assert!(!conn.get_pager().holds_read_lock());
+            setup.execute("INSERT INTO u VALUES (1)").unwrap();
+        }
+        // The scan waits on its way to the first row and between two rows.
+        assert!(complete > 1 && failed > 1, "{sql}: {complete}, {failed}");
+    }
+}
+
+#[test]
+fn rollback_in_each_wait_of_a_scan() {
+    let other = |io: &QueuedIo, conn: &Arc<Connection>| {
+        let mut insert = conn
+            .prepare("INSERT INTO u SELECT value FROM generate_series(1, 3)")
+            .unwrap();
+        let result = step_past_io(io, &mut insert);
+        assert!(
+            matches!(result, Err(LimboError::Constraint(_))),
+            "{result:?}"
+        );
+    };
+    statement_in_each_wait_of_a_scan("rollback-in-scan", other, |sql, rows| {
+        rows == scan_result(sql)
+    });
+}
+
+/// The write adds rows between the rows of the scan, so it splits the pages
+/// that the scan has visited and adds a level to the tree.
+#[test]
+fn write_to_the_table_in_each_wait_of_a_scan() {
+    let other = |io: &QueuedIo, conn: &Arc<Connection>| {
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO t SELECT value * 2 + 1, printf('%05d%050d', value * 2 + 1, 0) FROM generate_series(1, 400)",
+            )
+            .unwrap();
+        finish(io, &mut insert);
+    };
+    statement_in_each_wait_of_a_scan("write-in-scan", other, |sql, rows| {
+        // It is not defined which of the new rows the scan returns.
+        let old_rows: Vec<i64> = rows.iter().copied().filter(|x| x % 2 == 0).collect();
+        old_rows == scan_result(sql)
+            && (rows.is_sorted_by(|a, b| a < b) || rows.is_sorted_by(|a, b| a > b))
+    });
+}
+
+/// `DELETE` without `WHERE` frees all pages of the table. A scan that is on a
+/// row ends without an error, also if the index key has overflow pages. A scan
+/// that waits for a page can fail.
+#[test]
+fn delete_of_all_rows_in_a_scan() {
+    for sql in SCANS {
+        let io = Arc::new(QueuedIo::new());
+        let (_db, conn) = open(&io, "delete-all-at-row.db");
+        conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y)")
+            .unwrap();
+        conn.execute("CREATE INDEX t_y ON t(y)").unwrap();
+        for stop in 1..=3 {
+            conn.execute("INSERT INTO t VALUES (10, zeroblob(9000)), (20, zeroblob(9001)), (30, zeroblob(9002))")
+                .unwrap();
+            let mut select = conn.prepare(sql).unwrap();
+            for _ in 0..stop {
+                step_to_row(&io, &mut select);
+            }
+            conn.execute("DELETE FROM t").unwrap();
+            assert!(
+                finish_rows(&io, &mut select).is_empty(),
+                "{sql}, row {stop}"
+            );
+        }
+        for wait in 1.. {
+            let io = Arc::new(QueuedIo::new());
+            let (db, setup) = open(&io, &format!("delete-all-{wait}.db"));
+            create_scan_table(&setup, "main");
+            let conn = connect(&db);
+            let mut select = conn.prepare(sql).unwrap();
+            let delete = || finish(&io, &mut conn.prepare("DELETE FROM t").unwrap());
+            match scan_with_statement_in_wait(&io, &mut select, wait, delete) {
+                ScanEnd::NotReached => break,
+                ScanEnd::Rows(rows) => assert!(scan_result(sql).starts_with(&rows), "{rows:?}"),
+                ScanEnd::Error(error) => {
+                    assert!(matches!(error, LimboError::CursorPositionLost), "{error:?}")
+                }
+            }
+            drop(select);
+            let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+            assert_eq!(rows, [(0,)]);
+            let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+            assert_eq!(rows, [("ok".to_string(),)]);
+        }
+    }
+}
+
+/// Runs `others` while each row of a scan is the current row. Unlike in a wait
+/// for a page, the scan has a position, and it continues after that.
+#[test]
+fn rollback_at_each_row_of_a_scan() {
+    // The first case has no write transaction, and the last one that the
+    // connection had is the CREATE INDEX of the setup.
+    let others: [&[&str]; 5] = [
+        &["BEGIN", "SAVEPOINT s", "ROLLBACK TO s", "ROLLBACK"],
+        &["INSERT INTO u VALUES (1), (2), (3)"],
+        &["BEGIN", "INSERT INTO u VALUES (1), (2), (3)", "ROLLBACK"],
+        &["BEGIN", "INSERT INTO u VALUES (1)", "ROLLBACK"],
+        &[
+            "BEGIN",
+            "SAVEPOINT s",
+            "INSERT INTO u VALUES (1)",
+            "ROLLBACK TO s",
+            "ROLLBACK",
+        ],
+    ];
+    for schema in ["main", "aux", "temp"] {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("rollback-at-row-{schema}.db");
+        let (_db, conn) = open(&io, &path);
+        conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
+        create_scan_table(&conn, schema);
+        for others in others {
+            for sql in SCANS {
+                for stop in 1..=SCAN_ROWS as usize {
+                    let mut select = conn.prepare(sql).unwrap();
+                    let mut rows = Vec::new();
+                    for _ in 0..stop {
+                        step_to_row(&io, &mut select);
+                        rows.push(select.row().unwrap().get(0).unwrap());
+                    }
+                    for other in others {
+                        let result = conn.execute(other);
+                        assert_eq!(result.is_err(), other.contains("(3)"), "{result:?}");
+                    }
+                    rows.extend(finish_rows(&io, &mut select));
+                    assert_eq!(
+                        rows,
+                        scan_result(sql),
+                        "{schema}, {sql}, {others:?}, row {stop}"
+                    );
+                }
+            }
+        }
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM u");
+        assert_eq!(rows, [(0,)]);
+    }
+}
+
+/// ROLLBACK removes the table that a SELECT reads. The root page of the table
+/// can then belong to a different b-tree, so the SELECT must not continue.
+#[test]
+fn rollback_of_the_scanned_table_fails_the_scan() {
+    for (schema, rollback) in ["main", "aux", "temp"]
+        .into_iter()
+        .flat_map(|schema| [(schema, "ROLLBACK"), (schema, "ROLLBACK TO s")])
+    {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("rollback-table-{schema}-{}.db", rollback.len());
+        let (_db, conn) = open(&io, &path);
+        conn.execute(format!("ATTACH '{path}-aux' AS aux")).unwrap();
+        conn.execute(format!("CREATE TABLE {schema}.seed(x)"))
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        conn.execute(format!("CREATE TABLE {schema}.t(x)")).unwrap();
+        conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+        let mut select = conn.prepare("SELECT x FROM t").unwrap();
+        step_to_row(&io, &mut select);
+        // This saves the position of the SELECT.
+        conn.execute("INSERT INTO t VALUES (4)").unwrap();
+        conn.execute(rollback).unwrap();
+        let result = step_past_io(&io, &mut select);
+        assert!(
+            matches!(result, Err(LimboError::CursorPositionLost)),
+            "{schema}, {rollback}: {result:?}"
+        );
+        drop(select);
+        if rollback != "ROLLBACK" {
+            conn.execute("ROLLBACK").unwrap();
+        }
+        conn.execute("INSERT INTO seed VALUES (1)").unwrap();
+    }
+}
+
+/// A rollback must not read pages to save the position of a scan. If the index
+/// key of the current row has overflow pages, the scan fails after a rollback.
+#[test]
+fn rollback_fails_a_scan_whose_position_is_not_saved() {
+    let sql = "SELECT x FROM t INDEXED BY t_y ORDER BY y";
+    let io = Arc::new(QueuedIo::new());
+    let (_db, conn) = open(&io, "position-not-saved.db");
+    for setup in [
+        "CREATE TABLE t(x, y)",
+        "CREATE TABLE u(x)",
+        "CREATE INDEX t_y ON t(y)",
+        "INSERT INTO t VALUES (1, zeroblob(9000)), (2, zeroblob(9001))",
+    ] {
+        conn.execute(setup).unwrap();
+    }
+    let mut select = conn.prepare(sql).unwrap();
+    step_to_row(&io, &mut select);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO u VALUES (1)").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    let result = step_past_io(&io, &mut select);
+    assert!(
+        matches!(result, Err(LimboError::CursorPositionLost)),
+        "{result:?}"
+    );
+    assert_eq!(finish_rows(&io, &mut conn.prepare(sql).unwrap()), [1, 2]);
 }

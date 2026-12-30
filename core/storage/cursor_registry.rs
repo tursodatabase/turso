@@ -3,6 +3,7 @@
 
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::PageSize;
+use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::Mutex;
 use crate::types::RecordBuf;
 
@@ -15,6 +16,8 @@ pub(crate) struct CursorRegistry {
     /// has one cursor at a time, so a bucket keeps one cursor inline and needs
     /// no allocation for it.
     cursors: Mutex<rustc_hash::FxHashMap<i64, smallvec::SmallVec<[RegisteredCursor; 1]>>>,
+    /// See [`Self::root_epoch`].
+    root_epoch: AtomicU64,
     /// Record buffers retired by closed cursors, kept for the next cursor so
     /// each statement execution does not allocate and free a page-sized
     /// buffer per cursor.
@@ -30,6 +33,7 @@ impl CursorRegistry {
     pub(crate) fn new() -> Self {
         Self {
             cursors: Mutex::new(rustc_hash::FxHashMap::default()),
+            root_epoch: AtomicU64::new(0),
             record_pool: Mutex::new(Vec::new()),
             cursor_allocations: Mutex::new(Vec::new()),
         }
@@ -151,8 +155,8 @@ impl CursorRegistry {
             .collect()
     }
 
-    /// Invalidate every cursor's page stack. Called from rollback — pinned
-    /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
+    /// Invalidate every cursor's page stack, because the cached pages are about
+    /// to change. Each cursor saves its position first (cf. saveAllCursors in
     /// sqlite3BtreeRollback, btree.c:4485).
     pub(super) fn invalidate_all(&self) {
         let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
@@ -163,6 +167,23 @@ impl CursorRegistry {
             // SAFETY: see RegisteredCursor's invariant.
             unsafe { peer.as_mut().invalidate_btree_cache() };
         }
+    }
+
+    /// Invalidate every cursor, and make the positions that they saved
+    /// unusable. Call this when the root page of a b-tree can now belong to a
+    /// different b-tree.
+    pub(super) fn lose_all_positions(&self) {
+        self.invalidate_all();
+        self.root_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Changes when the root pages of the b-trees can have changed. A position
+    /// that a cursor saved in an earlier epoch is lost: a statement that still
+    /// needs it fails, so that its scan does not end early without an error
+    /// (cf. sqlite3BtreeTripAllCursors, btree.c). Only the statements of the
+    /// connection that owns the pager read and change it.
+    pub(super) fn root_epoch(&self) -> u64 {
+        self.root_epoch.load(Ordering::Relaxed)
     }
 
     /// Invalidate the page stacks of every peer on `except`'s btree. Used

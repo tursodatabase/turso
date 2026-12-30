@@ -410,6 +410,11 @@ pub enum LimboError {
     /// SQLITE_ABORT until the handle is closed.
     #[error("blob handle expired")]
     BlobHandleExpired,
+    /// A write, a rollback or a new snapshot on the same connection changed
+    /// the pages that a statement was reading, and the statement cannot find
+    /// its row again. SQLite reports SQLITE_ABORT_ROLLBACK for such a statement.
+    #[error("query aborted: another statement of the connection changed the pages that it reads")]
+    CursorPositionLost,
     #[error("Planning error: {0}")]
     PlanningError(String),
     #[error("Checkpoint failed: {0}")]
@@ -495,7 +500,7 @@ impl LimboError {
             Self::DatatypeMismatch => 20,
             Self::PermissionDenied(_) => 23,
             Self::NotADB => 26,
-            Self::BlobHandleExpired => 4,
+            Self::BlobHandleExpired | Self::CursorPositionLost => 4,
             _ => 1,
         }
     }
@@ -879,6 +884,7 @@ impl LimboError {
             | Self::InvalidColumnType
             | Self::InvalidBlobSize(..)
             | Self::BlobHandleExpired
+            | Self::CursorPositionLost
             | Self::PlanningError(..)
             | Self::CheckpointFailed(..)
             | Self::UnsupportedEncoding(..)
@@ -982,6 +988,7 @@ impl LimboError {
             | Self::InvalidColumnType
             | Self::InvalidBlobSize(..)
             | Self::BlobHandleExpired
+            | Self::CursorPositionLost
             | Self::PlanningError(..)
             | Self::CheckpointFailed(..)
             | Self::UnsupportedEncoding(..)
