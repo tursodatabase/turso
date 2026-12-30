@@ -11949,8 +11949,7 @@ fn write_table_row(
                     == Some(insert_key(&state.registers, *key_reg))
                 && {
                     let record = insert_record(&state.registers, *record_reg)?;
-                    crate::return_if_io!(cursor.record_payload())
-                        .is_some_and(|payload| payload == record.get_payload())
+                    crate::return_if_io!(cursor.payload_equals(record.get_payload()))
                 },
         );
     }

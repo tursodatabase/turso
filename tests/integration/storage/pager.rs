@@ -117,10 +117,10 @@ fn record_pool_frees_buffers_of_rows_larger_than_a_page() {
     conn.execute("INSERT INTO t VALUES (2, CAST(zeroblob(5000) AS TEXT), 'small')")
         .unwrap();
     conn.execute("SELECT body FROM t WHERE id = 1").unwrap();
-    conn.execute("UPDATE t SET tag = 'updated' WHERE id = 1")
-        .unwrap();
-    conn.execute("UPDATE t SET tag = 'updated' WHERE id = 2")
-        .unwrap();
+    // To find that a row does not change, an UPDATE reads the complete row into
+    // a buffer.
+    conn.execute("UPDATE t SET tag = tag WHERE id = 1").unwrap();
+    conn.execute("UPDATE t SET tag = tag WHERE id = 2").unwrap();
 
     let capacities = conn.get_pager().record_pool_capacities();
     assert!(!capacities.is_empty());

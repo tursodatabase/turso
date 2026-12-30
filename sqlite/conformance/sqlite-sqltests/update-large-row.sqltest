@@ -1,0 +1,65 @@
+@database :memory:
+
+# An UPDATE that does not change a row does not write it. For a row that has
+# overflow pages, this check first compares the size of the row and the part
+# of the row on the B-tree page.
+
+setup large_row {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT, data TEXT);
+    INSERT INTO t VALUES (1, 'aa', printf('%020000d', 7)), (2, 'bb', printf('%020000d', 8));
+}
+
+@setup large_row
+test update-large-row-change-of-size {
+    UPDATE t SET tag = 'changed' WHERE id = 1;
+    SELECT id, tag, length(data), substr(data, -3) FROM t;
+}
+expect {
+    1|changed|20000|007
+    2|bb|20000|008
+}
+
+@setup large_row
+test update-large-row-same-size-other-start {
+    UPDATE t SET tag = 'zz' WHERE id = 1;
+    SELECT id, tag, length(data), substr(data, -3) FROM t;
+}
+expect {
+    1|zz|20000|007
+    2|bb|20000|008
+}
+
+@setup large_row
+test update-large-row-same-size-same-start-other-end {
+    UPDATE t SET data = printf('%020000d', 9) WHERE id = 1;
+    SELECT id, tag, length(data), substr(data, -3) FROM t;
+}
+expect {
+    1|aa|20000|009
+    2|bb|20000|008
+}
+
+@setup large_row
+test update-large-row-without-change {
+    UPDATE t SET tag = 'aa', data = printf('%020000d', 7) WHERE id = 1;
+    SELECT changes();
+    SELECT id, tag, length(data), substr(data, -3) FROM t;
+}
+expect {
+    1
+    1|aa|20000|007
+    2|bb|20000|008
+}
+
+@setup large_row
+test update-large-row-to-small-row-and-back {
+    UPDATE t SET data = 'small' WHERE id = 1;
+    UPDATE t SET data = printf('%020000d', 5) WHERE id = 1;
+    SELECT id, tag, length(data), substr(data, -3) FROM t;
+    PRAGMA integrity_check;
+}
+expect {
+    1|aa|20000|005
+    2|bb|20000|008
+    ok
+}

@@ -909,6 +909,12 @@ pub trait CursorTrait: Any + Send + Sync {
             IOResult::IO(io) => IOResult::IO(io),
         })
     }
+    /// True when the serialized record of the entry the cursor points to is
+    /// `payload`.
+    fn payload_equals(&mut self, payload: &[u8]) -> IOResultOr<bool> {
+        let stored = return_if_io!(self.record_payload());
+        Ok(IOResult::Done(stored == Some(payload)))
+    }
     /// Move the cursor based on the key and the type of operation (op).
     fn seek(&mut self, key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult>;
     /// Seek using registers directly without serializing them into an ImmutableRecord first.
@@ -7140,6 +7146,26 @@ impl CursorTrait for BTreeCursor {
         }
         let record = return_if_io!(self.record());
         Ok(IOResult::Done(record.map(ImmutableRecord::get_payload)))
+    }
+
+    /// Reads the overflow pages of the entry only when its size and the part
+    /// on the page are the same as those of `payload`. The read keeps the whole
+    /// record in memory, and most rows that an UPDATE changes differ before.
+    #[inline(always)]
+    fn payload_equals(&mut self, payload: &[u8]) -> IOResultOr<bool> {
+        let Some((local, payload_size)) = return_if_io!(self.fetch_payload_static()) else {
+            return Ok(IOResult::Done(false));
+        };
+        if payload_size != payload.len() || !payload.starts_with(local) {
+            return Ok(IOResult::Done(false));
+        }
+        if local.len() == payload_size {
+            return Ok(IOResult::Done(true));
+        }
+        let record = return_if_io!(self.record());
+        Ok(IOResult::Done(
+            record.is_some_and(|record| record.get_payload() == payload),
+        ))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
