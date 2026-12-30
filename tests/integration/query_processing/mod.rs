@@ -9,6 +9,7 @@ mod test_join_order;
 mod test_materialized_view_commit;
 mod test_multi_index_scan;
 mod test_read_path;
+mod test_search_cost;
 mod test_stored_schema_exprs;
 mod test_vacuum;
 mod test_vacuum_into_mvcc;

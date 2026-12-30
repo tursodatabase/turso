@@ -724,7 +724,10 @@ mod tests {
 
     /// 13 tables with a join condition for each pair of tables: the memo of
     /// each join order has 2^13 groups. The stages near the best quick plan
-    /// never give a plan that costs more than it.
+    /// never give a plan that costs more than it. The quick plans of this
+    /// join cost about 10^15, and plans that add the same costs in a
+    /// different order differ in the last digit. The comparison permits
+    /// that difference.
     #[test]
     fn large_join_gets_a_plan_that_is_not_worse_than_each_quick_plan() -> Result<()> {
         let each_pair = (0..13)
@@ -739,7 +742,8 @@ mod tests {
             let mut tables = plan.table_numbers().collect::<Vec<_>>();
             tables.sort_unstable();
             assert_eq!(tables, (0..13).collect::<Vec<_>>());
-            assert!(plan.cost <= lowest_cost_of_quick_plans(join)?);
+            let lowest_cost = lowest_cost_of_quick_plans(join)?;
+            assert!(plan.cost.0 <= lowest_cost.0 * (1.0 + 4.0 * f64::EPSILON));
             Ok(())
         })
     }

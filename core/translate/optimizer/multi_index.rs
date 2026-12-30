@@ -19,8 +19,8 @@ use crate::translate::optimizer::constraints::{
     RangeConstraintRef, TableConstraints,
 };
 use crate::translate::optimizer::cost::{
-    estimate_rows_per_seek, estimate_seek_cost, rows_per_leaf_page_for_index, where_expr_steps,
-    AnalyzeCtx, Cost, IndexInfo, RowCountEstimate,
+    estimate_rows_per_seek, estimate_seek_cost, rows_per_leaf_page_for_index, search_cpu_cost,
+    where_expr_steps, AnalyzeCtx, Cost, IndexInfo, RowCountEstimate, StatementTables,
 };
 use crate::translate::optimizer::cost_params::CostModelParams;
 use crate::translate::optimizer::join::JoinPlanningContext;
@@ -177,6 +177,7 @@ fn estimate_multi_index_scan_cost(
     base_row_count: RowCountEstimate,
     input_cardinality: f64,
     params: &CostModelParams,
+    statement_tables: StatementTables,
 ) -> (Cost, f64) {
     let base_row_count = *base_row_count;
     // Total cost of all branch scans.
@@ -198,10 +199,14 @@ fn estimate_multi_index_scan_cost(
 
     // Table fetch cost mirrors single-index lookup costing, assuming some
     // locality benefit from rowid-ordered access after RowSet deduplication.
+    // As there, each row is one search of the table.
     let table_pages = (base_row_count / params.rows_per_table_page).max(1.0);
     let selectivity = estimated_unique_rows / base_row_count.max(1.0);
     let table_fetch_cost = selectivity * table_pages;
-    let total_cost = (branch_scan_cost + rowset_ops_cost + table_fetch_cost) * input_cardinality;
+    let total_cost = (branch_scan_cost + rowset_ops_cost + table_fetch_cost) * input_cardinality
+        + statement_tables.searches_with_measured_cpu(input_cardinality)
+            * estimated_unique_rows
+            * search_cpu_cost(base_row_count, params);
 
     (Cost(total_cost), estimated_unique_rows)
 }
@@ -219,6 +224,7 @@ fn estimate_multi_index_intersection_cost(
     base_row_count: RowCountEstimate,
     input_cardinality: f64,
     params: &CostModelParams,
+    statement_tables: StatementTables,
 ) -> (Cost, f64) {
     let base_row_count = *base_row_count;
     // Total cost of all branch scans.
@@ -241,10 +247,14 @@ fn estimate_multi_index_intersection_cost(
 
     // Table fetch cost mirrors single-index lookup costing, assuming some
     // locality benefit from rowid-ordered access after intersection.
+    // As there, each row is one search of the table.
     let table_pages = (base_row_count / params.rows_per_table_page).max(1.0);
     let selectivity = estimated_intersection_rows / base_row_count.max(1.0);
     let table_fetch_cost = selectivity * table_pages;
-    let total_cost = (branch_scan_cost + rowset_ops_cost + table_fetch_cost) * input_cardinality;
+    let total_cost = (branch_scan_cost + rowset_ops_cost + table_fetch_cost) * input_cardinality
+        + statement_tables.searches_with_measured_cpu(input_cardinality)
+            * estimated_intersection_rows
+            * search_cpu_cost(base_row_count, params);
 
     (Cost(total_cost), estimated_intersection_rows)
 }
@@ -401,7 +411,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         turso_debug_assert!(branch_can_seek(table_constraints));
         let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
         let chosen_seek = self
-            .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, &mut chosen)?
+            .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, None, &mut chosen)?
             .then_some(&chosen);
 
         let mut best_branch = chosen_seek
@@ -429,6 +439,8 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                     false,
                     params,
                     Some(&analyze_ctx),
+                    self.planning_context.statement_tables,
+                    1.0,
                 );
                 MultiIdxBranch {
                     index: chosen.index.clone(),
@@ -682,6 +694,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 self.table_rows.rows,
                 self.input_cardinality,
                 params,
+                self.planning_context.statement_tables,
             ),
             SetOperation::Intersection { .. } => estimate_multi_index_intersection_cost(
                 &branch_costs,
@@ -689,6 +702,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 self.table_rows.rows,
                 self.input_cardinality,
                 params,
+                self.planning_context.statement_tables,
             ),
         };
 
@@ -1120,6 +1134,8 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                         false,
                         params,
                         Some(&analyze_ctx),
+                        self.planning_context.statement_tables,
+                        1.0,
                     ),
                     estimated_rows: estimate_rows_per_seek(
                         index_info,
@@ -1182,7 +1198,7 @@ mod tests {
             optimizer::{
                 access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
                 constraints::TableConstraints,
-                cost::{Cost, RowCountEstimate, TableRows},
+                cost::{Cost, RowCountEstimate, StatementTables, TableRows},
                 cost_params::DEFAULT_PARAMS,
                 join::JoinPlanningContext,
                 AvailableIndexes,
@@ -1323,6 +1339,7 @@ mod tests {
                 subqueries: &[],
                 where_clause,
                 params: &DEFAULT_PARAMS,
+                statement_tables: StatementTables::new(&[], &DEFAULT_PARAMS),
             },
             rhs_table,
             rhs_constraints: &TableConstraints {
@@ -1340,6 +1357,7 @@ mod tests {
                 &DEFAULT_PARAMS,
             ),
             multi_index_work: None,
+            key_containment: None,
         })
     }
 

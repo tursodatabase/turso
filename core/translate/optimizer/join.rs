@@ -25,13 +25,13 @@ use crate::{
         expr::expr_references_subquery_id,
         optimizer::{
             access_method::{
-                estimate_hash_join_cost, tables_in_hashable_equal_test,
+                estimate_hash_join_cost, seek_key_has_hash_join_key, tables_in_hashable_equal_test,
                 try_hash_join_access_method, AccessMethodParams,
             },
             cost::{
-                estimate_rows_per_seek, index_access_is_unique_point_lookup,
+                estimate_rows_per_seek, estimate_scan_cost, index_access_is_unique_point_lookup,
                 rows_per_leaf_page_for_index, where_expr_steps, AnalyzeCtx, Cost, IndexInfo,
-                RowCountEstimate, TableRows,
+                RowCountEstimate, StatementTables, TableRows,
             },
         },
         plan::{
@@ -63,6 +63,8 @@ pub(crate) struct JoinPlanningContext<'a> {
     /// terms.
     pub(super) where_clause: &'a [WhereTerm],
     pub params: &'a CostModelParams,
+    /// The cache that the tables of the statement share.
+    pub(super) statement_tables: StatementTables,
 }
 
 // Upper bound on rowids to materialize for a hash build input.
@@ -595,6 +597,9 @@ pub(super) fn join_lhs_and_rhs(
         input_cardinality,
         table_rows: rhs_table_rows,
         multi_index_work: Some(&multi_index_work[rhs_table_number]),
+        key_containment: lhs.and_then(|_| {
+            cardinality.key_containment(rhs_table_number, lhs_mask, input_cardinality, output_rows)
+        }),
     };
     let Some(mut best_access_method) = search.find_best_access_method()? else {
         return Ok(None);
@@ -625,24 +630,47 @@ pub(super) fn join_lhs_and_rhs(
     //
     // - The would-be build table is accessed via a scan, or we can preserve its
     //   filters by materializing rowids.
-    // - The probe table is not using a selective index seek we’d prefer to keep.
+    // - The best access method costs more than one scan of the probe table.
     // - The build table has no remaining constraints from prior tables that are
     //   not already consumed as hash-join keys in earlier hash joins.
     if let Some(lhs) = lhs {
         let rhs_table_idx = join_order.last().unwrap().original_idx;
         let last_lhs_table_idx = join_order[join_order.len() - 2].original_idx;
 
-        let rhs_has_selective_seek = matches!(
-            best_access_method.params,
-            AccessMethodParams::BTreeTable {
-                ref index,
-                build_index,
-                ref constraint_refs,
-                ..
-            } if !constraint_refs.is_empty()
-                && !build_index
-                && index.as_ref().is_none_or(|index| !index.ephemeral)
-        );
+        // A hash join scans the probe table one time or more
+        // ([estimate_hash_join_cost]). Thus it cannot cost less than an
+        // access method that costs at most one scan of the probe table, and
+        // the cost decides in each other case.
+        let hash_join_cannot_cost_less =
+            best_access_method.cost <= estimate_scan_cost(*rhs_base_rows, 1.0, params);
+        // The two tables of the equality term at `index`, if the term can be
+        // a key of a hash join with the RHS as the probe table.
+        let equal_term = |index: usize| {
+            let (left, right, owner) = where_terms.terms[index].equal_tables?;
+            // An outer join condition belongs to that join only.
+            owner
+                .is_none_or(|owner| owner == rhs_table_reference.internal_id)
+                .then_some((index, left, right))
+        };
+        // try_hash_join_access_method makes no hash join when an index of the
+        // RHS can seek a join key. The seek key of the best access method
+        // shows this without the checks of the build table.
+        let hash_join_is_refused = hash_join_cannot_cost_less
+            || match &best_access_method.params {
+                AccessMethodParams::BTreeTable {
+                    build_index: false,
+                    constraint_refs,
+                    ..
+                } => seek_key_has_hash_join_key(
+                    &joined_tables[last_lhs_table_idx],
+                    rhs_table_reference,
+                    rhs_constraints,
+                    constraint_refs,
+                    where_clause,
+                    equal_term,
+                ),
+                _ => false,
+            };
         let rhs_builds_index = matches!(
             best_access_method.params,
             AccessMethodParams::BTreeTable {
@@ -654,11 +682,11 @@ pub(super) fn join_lhs_and_rhs(
         // The probe table must NOT be the build table of any earlier hash join,
         // otherwise we would need to re-probe a table that is already being
         // produced by a hash build.
-        // With a selective seek, no hash join is possible, and only the debug
-        // log reads this value. Thus the access methods of the LHS are read
-        // only when a hash join is possible or the log is on.
+        // When a hash join is refused, only the debug log reads this value.
+        // Thus the access methods of the LHS are read only when a hash join
+        // is possible or the log is on.
         let arena = &access_methods_arena;
-        let probe_table_is_prior_build = (!rhs_has_selective_seek || log_hash_join_checks)
+        let probe_table_is_prior_build = (!hash_join_is_refused || log_hash_join_checks)
             && lhs.data.iter().any(|(_, am_idx)| {
                 arena.get(*am_idx).is_some_and(|am| {
                     if let AccessMethodParams::HashJoin {
@@ -674,7 +702,7 @@ pub(super) fn join_lhs_and_rhs(
         // Without these two conditions, allow_hash_join below is false for
         // every build table, and the checks of the build table only give
         // values to the debug log.
-        let hash_join_is_possible = !rhs_has_selective_seek && !probe_table_is_prior_build;
+        let hash_join_is_possible = !hash_join_is_refused && !probe_table_is_prior_build;
 
         for build_table_idx in lhs_mask {
             if !hash_join_is_possible && !log_hash_join_checks {
@@ -880,10 +908,9 @@ pub(super) fn join_lhs_and_rhs(
                         .is_some_and(JoinInfo::keeps_right_rows)
                 });
 
-            // Eligibility gate: prefer nested-loop when uses a selective probe seek.
-            // Probe->build chaining is only allowed when the
+            // Eligibility gate. Probe->build chaining is only allowed when the
             // build input is materialized from the join prefix.
-            let allow_hash_join = !rhs_has_selective_seek
+            let allow_hash_join = !hash_join_is_refused
                 && !probe_table_is_prior_build
                 && (!build_has_prior_constraints || build_has_rowid)
                 && !chaining_across_outer
@@ -897,7 +924,8 @@ pub(super) fn join_lhs_and_rhs(
                 lhs_table = build_table.table.name(),
                 rhs_table = rhs_table_reference.table.name(),
                 allow_hash_join,
-                rhs_has_selective_seek,
+                hash_join_cannot_cost_less,
+                hash_join_is_refused,
                 rhs_builds_index,
                 hash_can_replace_build_index,
                 build_read_is_unique_seek,
@@ -920,17 +948,7 @@ pub(super) fn join_lhs_and_rhs(
                     rhs_constraints,
                     lhs_mask,
                     where_clause,
-                    where_terms
-                        .terms
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, term)| {
-                            let (left, right, owner) = term.equal_tables?;
-                            // An outer join condition belongs to that join only.
-                            owner
-                                .is_none_or(|owner| owner == rhs_table_reference.internal_id)
-                                .then_some((index, left, right))
-                        }),
+                    (0..where_terms.terms.len()).filter_map(equal_term),
                     max_distinct_build_keys,
                     build_cardinality,
                     probe_cardinality,
@@ -2244,6 +2262,7 @@ pub(super) mod tests {
             subqueries,
             where_clause,
             params,
+            statement_tables: StatementTables::new(base_table_rows, params),
         };
         let cardinality = JoinCardinality::new(
             planning_context,
@@ -2369,6 +2388,7 @@ pub(super) mod tests {
             subqueries: &[],
             where_clause: &where_clause,
             params: &DEFAULT_PARAMS,
+            statement_tables: StatementTables::new(&base_table_rows, &DEFAULT_PARAMS),
         };
         let cardinality = JoinCardinality::new(
             planning_context,

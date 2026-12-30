@@ -69,6 +69,23 @@
 //! It does the same when constants give a value to a part of the columns and
 //! another table gives a value to the other part.
 //!
+//! # The searches of an index that find rows
+//!
+//! An index estimates the rows of one search value from its own statistics:
+//! the rows of the table, divided by the number of values of the key. That
+//! number is right for a value that is in the index. By the containment
+//! assumption, when the other tables of the join have more values than the
+//! index, only a part of their values are in the index: `d2 / max(d1, d2)`
+//! for an index with `d2` values and other tables with `d1` values. The
+//! searches for the other values find no rows. [KeyContainment] gives this
+//! part to the cost of an index search. The searches then read the rows that
+//! the estimate of the join has: `n1 * n2 / max(d1, d2)` rows for `n1`
+//! searches. This rule is a decision of this module. PostgreSQL does not
+//! have it: for the cost of an index scan, it estimates a join clause as a
+//! comparison with an unknown constant (the `varRelid` argument of
+//! clauselist_selectivity()), which gives the rows of one value of the
+//! index for each search.
+//!
 //! # Estimates that access methods had
 //!
 //! Before this module, the access method of a table gave the rows of the
@@ -95,7 +112,8 @@ use super::access_method::{
     table_function_argument_reads_a_later_table,
 };
 use super::constraints::{
-    table_constraints_from_where_clause, Constraint, ConstraintOperator, TableConstraints,
+    table_constraints_from_where_clause, Constraint, ConstraintOperator, RangeConstraintRef,
+    TableConstraints,
 };
 use super::cost::{RowCountEstimate, DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX};
 use super::join::{
@@ -144,6 +162,11 @@ pub(super) struct JoinCardinality<'a, 'p> {
     equal_columns: Vec<EqualColumn>,
     /// The WHERE terms that make two columns equal.
     equalities: Vec<Equality>,
+    /// For each table, in the order of `joined_tables`: for each side of an
+    /// equality that is a column of the table, the position of that column
+    /// in `equal_columns` and the table of the other column.
+    /// [Self::key_containment] reads them for each join step.
+    equalities_of_table: Vec<SmallVec<[(usize, usize); 4]>>,
     /// The pairs of tables that can join on a set of two or more columns: in
     /// the join of all tables, two columns of each table are equal to
     /// different columns of the other table. A pair that is not in this list
@@ -223,6 +246,40 @@ struct OwnEstimate {
     rows: Option<(f64, BitSet)>,
 }
 
+/// The part of the rows of the tables before a table whose values are in
+/// the table, by the containment assumption.
+pub(super) struct KeyContainment {
+    /// The columns of the table that a term makes equal to a column of a
+    /// table before it. `None` is the rowid.
+    columns: SmallVec<[Option<usize>; 4]>,
+    /// The part of the input rows that have values of these columns that
+    /// are in the table. It is more than 0 and at most 1.
+    pub(super) part_of_inputs: f64,
+}
+
+impl KeyContainment {
+    /// Whether the seek key `seek_key` has an equality with a table before
+    /// the table for each column of [Self::columns]. `part_of_inputs` is for
+    /// a search with the values of all these columns, so it says nothing
+    /// about a search that has the value of only a part of them.
+    pub(super) fn is_of_seek_key(
+        &self,
+        constraints: &[Constraint],
+        seek_key: &[RangeConstraintRef],
+    ) -> bool {
+        self.columns.iter().all(|column| {
+            seek_key.iter().any(|key_column| {
+                key_column.eq.as_ref().is_some_and(|eq| {
+                    let constraint = &constraints[eq.constraint_pos];
+                    constraint.table_col_pos == *column
+                        && !constraint.lhs_mask.is_empty()
+                        && is_column_equality(constraint)
+                })
+            })
+        })
+    }
+}
+
 /// The least and the greatest number of values that a set of columns of a
 /// table can have.
 struct ValuesOfColumns {
@@ -286,6 +343,7 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             own_estimates: RefCell::default(),
             equal_columns: Vec::new(),
             equalities: Vec::new(),
+            equalities_of_table: vec![SmallVec::new(); joined_tables.len()],
             pairs_with_column_sets: Vec::new(),
             other_terms: Vec::new(),
         };
@@ -295,6 +353,13 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             cardinality.tables.push(table_in_join);
         }
         cardinality.add_join_terms()?;
+        for equality in &cardinality.equalities {
+            let (left, right) = equality.columns;
+            let left_table = cardinality.equal_columns[left].table;
+            let right_table = cardinality.equal_columns[right].table;
+            cardinality.equalities_of_table[left_table].push((left, right_table));
+            cardinality.equalities_of_table[right_table].push((right, left_table));
+        }
         cardinality.find_pairs_with_column_sets()?;
         Ok(cardinality)
     }
@@ -361,6 +426,72 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
     pub(super) fn rows_of_table(&self, table: usize) -> Result<f64> {
         let own_selectivity = self.own_selectivity(table, &BitSet::default())?;
         Ok((self.base_rows[table] * own_selectivity).max(1.0))
+    }
+
+    /// The [KeyContainment] of the table at position `table` in the join of
+    /// this table with the tables `lhs`. `input_rows` is the estimate of the
+    /// join of `lhs`, and `output_rows` is the estimate of the join of `lhs`
+    /// and the table.
+    ///
+    /// The two estimates differ by the rows of the table, the selectivity of
+    /// the conditions that read only the table, and the selectivity of the
+    /// terms that read the table and tables of `lhs`. The function divides
+    /// `output_rows` by each number that is not the selectivity of an
+    /// equality of two columns. The result is the rows of the table that
+    /// one input row finds through these equalities. One value of the
+    /// columns of the table has `rows * selectivity of each column` rows,
+    /// so the quotient of the two numbers is the part of the input rows
+    /// that find rows.
+    ///
+    /// The function returns `None` when no term makes a column of the table
+    /// equal to a column of `lhs`, or when the estimate of the table is not
+    /// a product of these numbers.
+    pub(super) fn key_containment(
+        &self,
+        table: usize,
+        lhs: &TableMask,
+        input_rows: f64,
+        output_rows: f64,
+    ) -> Option<KeyContainment> {
+        let TableInJoin::Inner(rows_of_table) = self.tables[table] else {
+            return None;
+        };
+        // A virtual table can estimate its own rows again for each join.
+        if !self.virtual_tables.is_empty() || input_rows <= 0.0 {
+            return None;
+        }
+        let mut columns: SmallVec<[Option<usize>; 4]> = SmallVec::new();
+        let mut selectivity_of_one_value = 1.0;
+        for &(column, other_table) in &self.equalities_of_table[table] {
+            let column = &self.equal_columns[column];
+            if lhs.get(other_table) && !columns.contains(&column.column) {
+                columns.push(column.column);
+                selectivity_of_one_value *= column.selectivity;
+            }
+        }
+        if columns.is_empty() {
+            return None;
+        }
+        let other_terms: f64 = self
+            .other_terms
+            .iter()
+            .filter(|term| {
+                term.tables.get(table)
+                    && term
+                        .tables
+                        .iter()
+                        .all(|other| other == table || lhs.get(other))
+            })
+            .map(|term| term.selectivity)
+            .product();
+        let base_rows = self.base_rows[table].max(1.0);
+        let own_selectivity = rows_of_table / base_rows;
+        let rows_per_input = output_rows / input_rows / own_selectivity / other_terms;
+        let part_of_inputs = rows_per_input / (base_rows * selectivity_of_one_value);
+        (part_of_inputs > 0.0).then_some(KeyContainment {
+            columns,
+            part_of_inputs: part_of_inputs.min(1.0),
+        })
     }
 
     /// How the table at position `table` changes the number of rows of a
@@ -1372,7 +1503,11 @@ mod tests {
     use crate::translate::collate::CollationSeq;
     use crate::translate::emitter::Resolver;
     use crate::translate::optimizer::{
-        constraints::{add_implied_column_equalities, constraints_from_where_clause},
+        constraints::{
+            add_implied_column_equalities, constraints_from_where_clause,
+            usable_constraints_for_lhs_mask,
+        },
+        cost::StatementTables,
         cost_params::DEFAULT_PARAMS,
         join::tests::{
             _create_binary_expr, _create_btree_table, _create_column_expr, _create_column_list,
@@ -1487,6 +1622,28 @@ mod tests {
         index_methods: &[(usize, usize, u64)],
         joins: &[&[usize]],
     ) -> Result<Vec<f64>> {
+        with_cardinality(tables, keys, terms, index_methods, |cardinality, _| {
+            joins
+                .iter()
+                .map(|join| cardinality.rows(&tables_of(join)?))
+                .collect()
+        })
+    }
+
+    fn tables_of(tables: &[usize]) -> Result<TableMask> {
+        Ok(tables.iter().copied().try_collect()?)
+    }
+
+    /// Call `check` with the estimate of the statement that
+    /// [estimated_rows_with_index_methods] describes, and with the
+    /// constraints of each table.
+    fn with_cardinality<T>(
+        tables: &[(Option<JoinType>, f64)],
+        keys: &[Key],
+        terms: &[Term],
+        index_methods: &[(usize, usize, u64)],
+        check: impl FnOnce(&JoinCardinality, &[TableConstraints]) -> Result<T>,
+    ) -> Result<T> {
         // The constraints read the statistics of the schema.
         let mut schema = Schema::default();
         let resolver = Resolver::empty_for_tests();
@@ -1693,6 +1850,7 @@ mod tests {
                 subqueries: &[],
                 where_clause: &where_clause,
                 params: &DEFAULT_PARAMS,
+                statement_tables: StatementTables::new(&base_table_rows, &DEFAULT_PARAMS),
             },
             table_references.joined_tables(),
             &constraints,
@@ -1700,13 +1858,24 @@ mod tests {
             &index_method_candidates,
             1.0,
         )?;
-        joins
-            .iter()
-            .map(|join| {
-                let tables: TableMask = join.iter().copied().try_collect()?;
-                cardinality.rows(&tables)
-            })
-            .collect()
+        check(&cardinality, &constraints)
+    }
+
+    /// The [KeyContainment] of `table` in its join with the tables `lhs`.
+    fn key_containment(
+        cardinality: &JoinCardinality,
+        table: usize,
+        lhs: &[usize],
+    ) -> Result<Option<KeyContainment>> {
+        let lhs = tables_of(lhs)?;
+        let mut joined = lhs.try_clone()?;
+        joined.set(table)?;
+        Ok(cardinality.key_containment(
+            table,
+            &lhs,
+            cardinality.rows(&lhs)?,
+            cardinality.rows(&joined)?,
+        ))
     }
 
     fn assert_rows(estimate: f64, expected: f64) {
@@ -1960,6 +2129,132 @@ mod tests {
         )?;
         assert_rows(rows[0], 5000.0);
         Ok(())
+    }
+
+    /// The column `a` of the second table has an index and no statistics,
+    /// so it has 1,000 values of 1,000 rows. The rowid of the first table
+    /// has 1,000,000 values. A thousandth of them are in the index, and each
+    /// value of the index is a rowid.
+    #[test]
+    fn index_has_a_part_of_the_values_of_a_column_with_more_values() -> Result<()> {
+        let index_on_a = Key {
+            table: 1,
+            columns: &[A],
+            unique: false,
+            statistics: None,
+        };
+        let terms = [Term::Equal((0, ID), (1, A)), Term::IsNumber((1, KEY))];
+        with_cardinality(
+            &[(None, ROWS); 2],
+            &[index_on_a],
+            &terms,
+            &[],
+            |cardinality, _| {
+                // The condition on `key` reads only the second table. It
+                // changes the rows of the join and not the part.
+                let of_index = key_containment(cardinality, 1, &[0])?.expect("a join on a column");
+                assert_rows(of_index.part_of_inputs, 0.001);
+                let of_rowid = key_containment(cardinality, 0, &[1])?.expect("a join on a column");
+                assert_rows(of_rowid.part_of_inputs, 1.0);
+                Ok(())
+            },
+        )
+    }
+
+    /// The first two tables join on the rowid of the first table and the
+    /// column `a` of the second table. The rows of their join have the 1,000
+    /// values of that column, and the index of the third table has each of
+    /// them.
+    #[test]
+    fn index_has_each_value_that_an_equal_column_of_the_join_has() -> Result<()> {
+        let index_on_a = |table| Key {
+            table,
+            columns: &[A],
+            unique: false,
+            statistics: None,
+        };
+        let terms = [Term::Equal((0, ID), (1, A)), Term::Equal((0, ID), (2, A))];
+        with_cardinality(
+            &[(None, ROWS); 3],
+            &[index_on_a(1), index_on_a(2)],
+            &terms,
+            &[],
+            |cardinality, _| {
+                let after_rowid =
+                    key_containment(cardinality, 2, &[0])?.expect("a join on a column");
+                assert_rows(after_rowid.part_of_inputs, 0.001);
+                let after_index =
+                    key_containment(cardinality, 2, &[0, 1])?.expect("a join on a column");
+                assert_rows(after_index.part_of_inputs, 1.0);
+                Ok(())
+            },
+        )
+    }
+
+    /// The estimate has no part of the inputs for a table that no term makes
+    /// equal to the tables before it, and for the table of an outer join.
+    #[test]
+    fn table_without_an_inner_equality_has_no_key_containment() -> Result<()> {
+        let terms = [Term::Equal((0, ID), (1, A))];
+        with_cardinality(&[(None, ROWS); 3], &[], &terms, &[], |cardinality, _| {
+            assert!(key_containment(cardinality, 2, &[0, 1])?.is_none());
+            Ok(())
+        })?;
+        let terms = [Term::OnEqual(1, (0, ID), (1, A))];
+        let tables = [(None, ROWS), (Some(JoinType::LeftOuter), ROWS)];
+        with_cardinality(&tables, &[], &terms, &[], |cardinality, _| {
+            assert!(key_containment(cardinality, 1, &[0])?.is_none());
+            Ok(())
+        })
+    }
+
+    /// The second table joins the first table on its columns `a` and `b`.
+    /// The part of the inputs is for a search with the values of the two
+    /// columns: the seek key of the index on `a` and `b` has them, and the
+    /// seek key of the index on `a` does not.
+    #[test]
+    fn key_containment_is_for_a_seek_key_with_each_equal_column() -> Result<()> {
+        let index = |columns| Key {
+            table: 1,
+            columns,
+            unique: false,
+            statistics: None,
+        };
+        let terms = [Term::Equal((0, A), (1, A)), Term::Equal((0, B), (1, B))];
+        with_cardinality(
+            &[(None, ROWS); 2],
+            &[index(&[A]), index(&[A, B])],
+            &terms,
+            &[],
+            |cardinality, constraints| {
+                let containment =
+                    key_containment(cardinality, 1, &[0])?.expect("a join on two columns");
+                let lhs = tables_of(&[0])?;
+                let is_of_seek_key_of = |index_name: &str| {
+                    let candidate = constraints[1]
+                        .candidates
+                        .iter()
+                        .find(|candidate| {
+                            candidate
+                                .index
+                                .as_ref()
+                                .is_some_and(|index| index.name.as_str() == index_name)
+                        })
+                        .expect("the table has the index");
+                    let seek_key = usable_constraints_for_lhs_mask(
+                        &constraints[1].constraints,
+                        &candidate.refs,
+                        &lhs,
+                        1,
+                    );
+                    assert!(!seek_key.is_empty());
+                    containment.is_of_seek_key(&constraints[1].constraints, &seek_key)
+                };
+                assert!(!is_of_seek_key_of("key_0"));
+                assert!(is_of_seek_key_of("key_1"));
+                Ok(())
+            },
+        )
     }
 
     /// The two columns of the key of the first table get their values from

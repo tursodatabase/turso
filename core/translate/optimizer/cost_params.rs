@@ -51,10 +51,17 @@ pub struct CostModelParams {
     pub(super) in_subquery_rows: f64,
 
     // === Scan/Seek Cost Weights ===
-    /// Cost multiplier for repeated page reads during scans and index searches.
+    /// Cost multiplier for repeated page reads during repeated scans of all
+    /// rows of a table or of an index.
     /// Range: [0, 1). Lower values assume more cache reuse.
     /// A value of 0.2 charges a repeated page read at 20% of its first-read cost.
     pub(super) cache_reuse_factor: f64,
+
+    /// The pages of the database that the cache can hold, for the page reads
+    /// of repeated index searches (see `StatementTables` in cost.rs). The cache is
+    /// the page cache of Turso and the file cache of the operating system
+    /// together, as `effective_cache_size` of PostgreSQL is.
+    pub(super) effective_cache_pages: f64,
 
     /// CPU cost per row processed (relative to page IO = 1.0).
     pub(super) cpu_cost_per_row: f64,
@@ -62,7 +69,10 @@ pub struct CostModelParams {
     /// CPU cost for one extra operation in a `WHERE` condition.
     pub(super) cpu_cost_per_where_step: f64,
 
-    /// CPU cost per index seek (key comparisons).
+    /// CPU cost of one search of a B-tree of 1,000 rows. The cost of a
+    /// search grows with the logarithm of the rows (`search_cpu_cost` in
+    /// cost.rs). Some estimates also use this number for one start of a
+    /// scan, or for one key comparison.
     pub(super) cpu_cost_per_seek: f64,
 
     /// Bonus subtracted from cost when using an index (encourages index usage).
@@ -113,6 +123,9 @@ impl CostModelParams {
 
             // Scan/Seek costs
             cache_reuse_factor: 0.2,
+            // 4 GiB of pages of 4 KiB. The default of `effective_cache_size`
+            // of PostgreSQL is also 4 GB.
+            effective_cache_pages: 1_048_576.0,
             cpu_cost_per_row: 0.003,
             cpu_cost_per_where_step: 0.003,
             cpu_cost_per_seek: 0.01,
@@ -233,6 +246,9 @@ impl CostModelParams {
         }
         if self.in_subquery_rows <= 0.0 {
             return Err("in_subquery_rows must be positive".into());
+        }
+        if self.effective_cache_pages <= 0.0 {
+            return Err("effective_cache_pages must be positive".into());
         }
 
         // Cache reuse factor must be in [0, 1)

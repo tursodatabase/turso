@@ -74,9 +74,11 @@ snapshot hash-inner-table-column {
     SELECT DISTINCT u.y FROM t JOIN u ON u.x = t.d;
 }
 
+# u.y is not the first column of an index, so the join is a hash join. A join
+# on u.id searches the rowid of u for each row of t, in the order of t_ab.
 @setup schema
 snapshot hash-join {
-    SELECT DISTINCT t.a FROM t JOIN u ON u.id = t.b;
+    SELECT DISTINCT t.a FROM t JOIN u ON u.y = t.b;
 }
 
 @setup schema
