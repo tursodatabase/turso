@@ -992,7 +992,6 @@ impl AccessMethodSearch<'_, '_> {
                 &mut consumed_where_terms,
                 index,
                 rhs_table,
-                self.planning_context.table_references,
                 where_clause,
             )?;
         }
@@ -1124,7 +1123,6 @@ impl AccessMethodSearch<'_, '_> {
                             &mut in_seek_method.consumed_where_terms,
                             index,
                             rhs_table,
-                            self.planning_context.table_references,
                             where_clause,
                         )?;
                     }
@@ -1368,12 +1366,10 @@ fn consume_partial_index_predicate_terms(
     consumed: &mut BitSet<usize>,
     index: &Index,
     rhs_table: &JoinedTable,
-    table_references: &TableReferences,
     where_clause: &[WhereTerm],
 ) -> Result<()> {
-    let predicate_terms =
-        partial_index_predicate_terms(index, rhs_table, table_references, where_clause)
-            .expect("selected partial index predicate must be implied by query");
+    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
+        .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         consumed.set(term_idx)?;
     }

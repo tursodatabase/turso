@@ -1131,7 +1131,6 @@ fn build_materialized_build_input_plan(
             mark_partial_index_predicate_terms_consumed(
                 index,
                 joined_table,
-                &plan.table_references,
                 &mut where_clause,
                 is_outer_join,
             );

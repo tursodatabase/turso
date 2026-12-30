@@ -805,6 +805,13 @@ fn rewrite_as_semi_or_anti_join(
 
     // The terms now run in the outer plan, so prior access choices do not apply.
     for mut term in inner_plan.where_clause {
+        if join_type == JoinType::Anti {
+            let origin = JoinOrigin::Anti(inner_table_ids[0]);
+            term.origin = match term.origin {
+                WhereTermOrigin::TableFunction(_) => WhereTermOrigin::TableFunction(origin),
+                WhereTermOrigin::Where | WhereTermOrigin::Join(_) => WhereTermOrigin::Join(origin),
+            };
+        }
         term.consumed = false;
         plan.where_clause.push(term);
     }
@@ -1896,7 +1903,7 @@ fn is_inner_outer_comparison(
 }
 
 /// Return each table used by an expression.
-pub(in crate::translate) fn collect_table_refs(expr: &Expr) -> SmallVec<[TableInternalId; 2]> {
+fn collect_table_refs(expr: &Expr) -> SmallVec<[TableInternalId; 2]> {
     let mut tables = SmallVec::new();
     walk_expr(expr, &mut |expr: &Expr| -> Result<WalkControl> {
         if let Expr::Column { table, .. } | Expr::RowId { table, .. } = expr {

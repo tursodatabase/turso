@@ -2999,7 +2999,6 @@ fn enforce_indexed_by_hints(
                         || partial_index_predicate_terms(
                             forced_index.as_ref(),
                             table_ref,
-                            table_references,
                             where_clause,
                         )
                         .is_none());
@@ -3553,7 +3552,6 @@ fn plan_unmatched_right_rows(
                     partial_index_predicate_terms(
                         index,
                         unmatched_table,
-                        &tables_for_unmatched_rows,
                         &where_clause_for_unmatched_rows,
                     )
                     .is_none()
@@ -3622,7 +3620,7 @@ fn plan_unmatched_right_rows(
             .collect();
         let operation = operation_for_unmatched_right_rows(
             resolver,
-            &tables_for_unmatched_rows,
+            table_references,
             unmatched_table,
             where_clause,
             &mut where_clause_for_unmatched_rows,
@@ -3674,7 +3672,6 @@ fn operation_for_unmatched_right_rows(
                 mark_partial_index_predicate_terms_consumed(
                     index,
                     unmatched_table,
-                    table_references,
                     where_clause_for_unmatched_rows,
                     false,
                 );
@@ -3987,7 +3984,6 @@ fn apply_table_access_plan(
                         mark_partial_index_predicate_terms_consumed(
                             index,
                             &table_references.joined_tables()[table_idx],
-                            table_references,
                             where_clause,
                             is_outer_join,
                         );
@@ -4008,7 +4004,6 @@ fn apply_table_access_plan(
                         mark_partial_index_predicate_terms_consumed(
                             index,
                             &table_references.joined_tables()[table_idx],
-                            table_references,
                             where_clause,
                             is_outer_join,
                         );
@@ -4167,7 +4162,6 @@ fn apply_table_access_plan(
                     mark_partial_index_predicate_terms_consumed(
                         index,
                         &table_references.joined_tables()[table_idx],
-                        table_references,
                         where_clause,
                         is_outer_join,
                     );
@@ -4532,13 +4526,11 @@ fn mark_seek_constraints_consumed(
 pub(super) fn mark_partial_index_predicate_terms_consumed(
     index: &Index,
     table_reference: &JoinedTable,
-    table_references: &TableReferences,
     where_clause: &mut [WhereTerm],
     is_outer_join: bool,
 ) {
-    let predicate_terms =
-        partial_index_predicate_terms(index, table_reference, table_references, where_clause)
-            .expect("selected partial index predicate must be implied by query");
+    let predicate_terms = partial_index_predicate_terms(index, table_reference, where_clause)
+        .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         let where_term = &mut where_clause[term_idx];
         if where_term.consumed {
