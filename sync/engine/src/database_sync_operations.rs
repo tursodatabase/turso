@@ -506,15 +506,15 @@ impl LogicalReplayTableMap {
 
 pub fn logical_txn_to_tape_operations(txn: &LogicalTxnData) -> Result<Vec<DatabaseTapeOperation>> {
     let mut table_map = LogicalReplayTableMap::default();
-    logical_txn_to_tape_operations_with_table_map(txn, &mut table_map)
+    logical_txn_to_tape_operations_with_table_map(txn.clone(), &mut table_map)
 }
 
 fn logical_txn_to_tape_operations_with_table_map(
-    txn: &LogicalTxnData,
+    txn: LogicalTxnData,
     table_map: &mut LogicalReplayTableMap,
 ) -> Result<Vec<DatabaseTapeOperation>> {
-    let mut operations = Vec::new();
-    for op in txn.ops.iter().cloned() {
+    let mut operations = Vec::with_capacity(txn.ops.len());
+    for op in txn.ops {
         let op_type = LogicalOpType::try_from(op.op_type).map_err(|_| {
             Error::DatabaseSyncEngineError(format!("unknown logical op type: {}", op.op_type))
         })?;
@@ -572,23 +572,7 @@ fn logical_txn_to_tape_operations_with_table_map(
 
 #[derive(Debug, Default)]
 pub struct LogicalReplayApplyStats {
-    pub(crate) touched_rows: std::collections::BTreeSet<(String, i64)>,
-}
-
-fn logical_operations_touched_rows(
-    operations: &[DatabaseTapeOperation],
-) -> std::collections::BTreeSet<(String, i64)> {
-    operations
-        .iter()
-        .filter_map(|operation| match operation {
-            DatabaseTapeOperation::RowChange(change)
-                if is_logically_replayable_table(&change.table_name) =>
-            {
-                Some((change.table_name.clone(), change.id))
-            }
-            _ => None,
-        })
-        .collect()
+    pub(crate) row_changes: usize,
 }
 
 fn logical_txn_acknowledges_client(txn: &LogicalTxnData, client_id: &str) -> Result<bool> {
@@ -674,7 +658,7 @@ async fn replay_logical_transactions_from_file<Ctx>(
             replay_logical_transaction(
                 coro,
                 replay,
-                &txn,
+                txn,
                 excluded_client_id,
                 &mut table_map,
                 &mut stats,
@@ -698,22 +682,24 @@ async fn replay_logical_transactions_from_file<Ctx>(
 async fn replay_logical_transaction<Ctx>(
     coro: &Coro<Ctx>,
     replay: &mut DatabaseReplaySession,
-    txn: &LogicalTxnData,
+    txn: LogicalTxnData,
     excluded_client_id: Option<&str>,
     table_map: &mut LogicalReplayTableMap,
     stats: &mut LogicalReplayApplyStats,
 ) -> Result<()> {
+    let is_excluded = excluded_client_id
+        .map(|client_id| logical_txn_acknowledges_client(&txn, client_id))
+        .unwrap_or(Ok(false));
+    // This frees the transaction, which has a second copy of its rows, before the replay.
     let mut decoded_table_map = table_map.clone();
     let operations = logical_txn_to_tape_operations_with_table_map(txn, &mut decoded_table_map)?;
-    if let Some(excluded_client_id) = excluded_client_id {
-        if logical_txn_acknowledges_client(txn, excluded_client_id)? {
-            return Ok(());
-        }
+    if is_excluded? {
+        return Ok(());
     }
     *table_map = decoded_table_map;
     for operation in operations {
-        for row in logical_operations_touched_rows(std::slice::from_ref(&operation)) {
-            stats.touched_rows.insert(row);
+        if matches!(operation, DatabaseTapeOperation::RowChange(_)) {
+            stats.row_changes += 1;
         }
         replay.replay(coro, operation).await?;
     }
@@ -732,7 +718,8 @@ pub(crate) async fn apply_logical_transactions_staging_without_commit<Ctx>(
     let mut table_map =
         LogicalReplayTableMap::from_persisted(std::mem::take(table_names_by_stable_id));
     while let Some(record) = reader.next_record(coro).await? {
-        let mut bytes = record.as_slice();
+        // The decoded rows are slices of the record.
+        let mut bytes = Bytes::from(record);
         let txn = LogicalTxnData::decode(&mut bytes).map_err(|error| {
             Error::DatabaseSyncEngineError(format!("invalid staged logical transaction: {error}"))
         })?;
@@ -744,7 +731,7 @@ pub(crate) async fn apply_logical_transactions_staging_without_commit<Ctx>(
         replay_logical_transaction(
             coro,
             replay,
-            &txn,
+            txn,
             Some(excluded_client_id),
             &mut table_map,
             &mut stats,
@@ -1358,7 +1345,8 @@ fn decode_recovery_ops_to_logical_txn(
     let origin_client_id = portable_origin_client_id(&portable_txn)?;
     let mut cursor = 0usize;
     let mut schema_deltas = BTreeMap::<i64, SchemaRowDelta>::new();
-    let mut row_ops = Vec::new();
+    let mut row_deletes = Vec::new();
+    let mut row_upserts = Vec::new();
     let mut header_ops = Vec::new();
 
     for _ in 0..op_count {
@@ -1422,7 +1410,7 @@ fn decode_recovery_ops_to_logical_txn(
                 if table_id == MVCC_SQLITE_SCHEMA_TABLE_ID {
                     schema_deltas.entry(rowid).or_default().new = Some(decode_schema_row(record)?);
                 } else if let Some(table_name) = object_names.get(&table_id) {
-                    row_ops.push(LogicalOp {
+                    row_upserts.push(LogicalOp {
                         op_type: LogicalOpType::UpsertRow as i32,
                         table_name: table_name.clone(),
                         rowid,
@@ -1458,7 +1446,7 @@ fn decode_recovery_ops_to_logical_txn(
                         portable_extension,
                         MVCC_DELETE_EXT_PK_RECORD_FIELD,
                     )?;
-                    row_ops.push(LogicalOp {
+                    row_deletes.push(LogicalOp {
                         op_type: LogicalOpType::DeleteRow as i32,
                         table_name: table_name.clone(),
                         rowid,
@@ -1492,7 +1480,7 @@ fn decode_recovery_ops_to_logical_txn(
 
     let mut ops = header_ops;
     append_schema_ops(schema_deltas, &mut ops)?;
-    // Sort row_ops so that deletes appear before upserts.
+    // Put the row deletes before the row upserts.
     //
     // We do this because we replay upserts using the PK as the conflict target, but the logical log
     // emits upserts using rowid as the conflict target. Replaying ops in order could therefore
@@ -1526,11 +1514,14 @@ fn decode_recovery_ops_to_logical_txn(
     //   2. delete a = 2    -- []
     //   3. upsert (2, 1)   -- [(2, 1)]
     //   4. upsert (3, 2)   -- [(2, 1), (3, 2)]
-    let (row_deletes, row_upserts): (Vec<_>, Vec<_>) = row_ops
-        .into_iter()
-        .partition(|op| op.op_type == LogicalOpType::DeleteRow as i32);
-    ops.extend(row_deletes);
-    ops.extend(row_upserts);
+    for row_ops in [row_deletes, row_upserts] {
+        if ops.is_empty() {
+            // Most transactions have only one kind of operation, so do not copy the list.
+            ops = row_ops;
+        } else {
+            ops.extend(row_ops);
+        }
+    }
 
     Ok(LogicalTxnData {
         end_offset: portable_txn.end_offset,
@@ -2521,10 +2512,10 @@ fn convert_to_args(
                 value: f64::from(value),
             },
             Value::Text(value) => server_proto::Value::Text {
-                value: value.as_str().to_string(),
+                value: value.value.into_owned(),
             },
             Value::Blob(value) => server_proto::Value::Blob {
-                value: Bytes::copy_from_slice(&value),
+                value: Bytes::from_owner(value),
             },
         })
         .collect()
@@ -2853,7 +2844,8 @@ async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     };
 
     let no_ignored_steps = std::collections::HashSet::new();
-    let response = match sql_execute_http(ctx, init_hrana_request, &no_ignored_steps).await {
+    let body = serde_json::to_vec(&init_hrana_request)?;
+    let response = match sql_execute_http(ctx, body, &no_ignored_steps).await {
         Ok(response) => response,
         Err(Error::DatabaseSyncEngineError(err)) if err.contains("no such table") => {
             return Ok((source_pull_gen, None));
@@ -2978,7 +2970,7 @@ pub(crate) async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                     ctx,
                     &generator,
                     opts,
-                    &batch,
+                    std::mem::take(&mut batch),
                     client_id,
                     source_pull_gen,
                     last_change_id,
@@ -2986,7 +2978,6 @@ pub(crate) async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                 .await?;
                 total_rows_changed += rows_changed;
                 last_change_id = Some(next_change_id);
-                batch.clear();
             }
         }
     }
@@ -3018,13 +3009,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     generator: &DatabaseReplayGenerator,
     opts: &DatabaseSyncEngineOpts,
-    batch_changes: &[DatabaseTapeRowChange],
+    batch_changes: Vec<DatabaseTapeRowChange>,
     client_id: &str,
     source_pull_gen: i64,
     mut last_change_id: Option<i64>,
 ) -> Result<(i64, i64)> {
     let mut transformed = if opts.use_transform {
-        Some(apply_transformation(ctx, batch_changes, generator).await?)
+        Some(apply_transformation(ctx, &batch_changes, generator).await?)
     } else {
         None
     };
@@ -3057,9 +3048,12 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         },
         step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()),
     ];
+    // Usually one step for each change, and up to three steps that end the transaction.
+    sql_over_http_requests.reserve_exact(batch_changes.len() + 3);
 
+    let mut replay_infos = Default::default();
     let mut rows_changed: i64 = 0;
-    for (i, change) in batch_changes.iter().enumerate() {
+    for (i, change) in batch_changes.into_iter().enumerate() {
         let change_id = change.change_id;
         let transform_result = if let Some(transformed) = transformed.as_mut() {
             std::mem::replace(&mut transformed[i], DatabaseRowTransformResult::Skip)
@@ -3094,7 +3088,9 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                 sql_over_http_requests.push(step(replay.sql, convert_to_args(replay.values)))
             }
             DatabaseRowTransformResult::Keep => {
-                let mut replay_info = generator.replay_info(ctx.coro, change).await?;
+                let mut replay_info = generator
+                    .cached_replay_info(ctx.coro, &change, &mut replay_infos)
+                    .await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
                 // as ALTER TABLE has no such syntax - we send a probe step before it which
                 // fails only if the remote table has no such column, and run ADD COLUMN
@@ -3120,22 +3116,18 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // COLUMN above) is the only available lever
                     if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
                     {
-                        replay_info.query = rewritten;
+                        Arc::make_mut(&mut replay_info).query = rewritten;
                     }
                 }
-                match &change.change {
+                match change.change {
                     DatabaseTapeRowChangeType::Delete { before, key } => {
-                        let values = generator.replay_delete_values(
-                            &replay_info,
-                            change.id,
-                            before.clone(),
-                            key.clone(),
-                        )?;
+                        let values =
+                            generator.replay_delete_values(&replay_info, change.id, before, key)?;
                         sql_over_http_requests
                             .push(step(replay_info.query.clone(), convert_to_args(values)))
                     }
                     DatabaseTapeRowChangeType::Insert { after } => {
-                        if generator.upsert_needs_null_safe_predelete(&replay_info, after) {
+                        if generator.upsert_needs_null_safe_predelete(&replay_info, &after) {
                             // ON CONFLICT cannot resolve a key with a NULL
                             // component, so remove the remote row by its
                             // NULL-safe identity before inserting the new image.
@@ -3157,7 +3149,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
+                            after,
                             None,
                             None,
                         );
@@ -3173,9 +3165,9 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
-                            Some(updates.clone()),
-                            Some(before.clone()),
+                            after,
+                            Some(updates),
+                            Some(before),
                         );
                         sql_over_http_requests
                             .push(step(replay_info.query.clone(), convert_to_args(values)));
@@ -3189,7 +3181,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
+                            after,
                             None,
                             None,
                         );
@@ -3265,16 +3257,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     });
 
     tracing::debug!("hrana request: {:?}", sql_over_http_requests);
-    let replay_hrana_request = server_proto::PipelineReqBody {
-        baton: None,
-        requests: vec![StreamRequest::Batch(BatchStreamReq {
-            batch: Batch {
-                steps: sql_over_http_requests.into(),
-                replication_index: None,
-            },
-        })]
-        .into(),
-    };
+    let replay_hrana_request = batch_request_body(sql_over_http_requests)?;
 
     let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_probe_indices).await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
@@ -3318,8 +3301,11 @@ pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
         Ok(())
     };
 
+    let mut replay_infos = Default::default();
     for change in changes {
-        let replay_info = generator.replay_info(ctx.coro, change).await?;
+        let replay_info = generator
+            .cached_replay_info(ctx.coro, change, &mut replay_infos)
+            .await?;
         if !replay_info.is_ddl_replay {
             mutations.push(generator.create_mutation(&replay_info, change)?);
         } else {
@@ -3904,13 +3890,41 @@ pub(crate) async fn reset_wal_file<Ctx>(
     Ok(())
 }
 
+/// Makes the body of a pipeline request that runs `steps` in one batch. Each step is freed when
+/// its text is complete, because the steps of a push have all the values of the changed rows.
+fn batch_request_body(steps: Vec<BatchStep>) -> Result<Vec<u8>> {
+    let request_without_steps = serde_json::to_string(&server_proto::PipelineReqBody {
+        baton: None,
+        requests: vec![StreamRequest::Batch(BatchStreamReq {
+            batch: Batch {
+                steps: Default::default(),
+                replication_index: None,
+            },
+        })]
+        .into(),
+    })?;
+    let (before_steps, after_steps) = request_without_steps
+        .split_once("[]")
+        .expect("the empty list of steps must be in the request");
+    let mut body = before_steps.as_bytes().to_vec();
+    body.push(b'[');
+    for (i, step) in steps.into_iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, &step)?;
+    }
+    body.push(b']');
+    body.extend_from_slice(after_steps.as_bytes());
+    Ok(body)
+}
+
+/// Sends `body`, the JSON text of a [server_proto::PipelineReqBody].
 async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
-    request: server_proto::PipelineReqBody,
+    body: Vec<u8>,
     ignored_step_indices: &std::collections::HashSet<usize>,
 ) -> Result<Vec<StmtResult>> {
-    let body = serde_json::to_vec(&request)?;
-
     ctx.io.network_stats.write(body.len());
     let completion = ctx.http(
         "POST",
@@ -6205,10 +6219,10 @@ mod tests {
                 while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
                     rows.push(row.get_values().cloned().collect::<Vec<_>>());
                 }
-                (stats.touched_rows, table_names_by_stable_id, rows)
+                (stats.row_changes, table_names_by_stable_id, rows)
             }
         });
-        let (touched_rows, table_names_by_stable_id, rows) = loop {
+        let (row_changes, table_names_by_stable_id, rows) = loop {
             match gen.resume_with(Ok(())) {
                 genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
                 genawaiter::GeneratorState::Complete(result) => break result,
@@ -6217,8 +6231,7 @@ mod tests {
 
         assert_eq!(table_names_by_stable_id.get(&7).unwrap(), "items");
         assert!(!table_names_by_stable_id.contains_key(&99));
-        assert!(touched_rows.contains(&("items".to_string(), 2)));
-        assert!(!touched_rows.contains(&("items".to_string(), 1)));
+        assert_eq!(row_changes, 1);
         assert_eq!(
             rows,
             vec![vec![
@@ -6613,6 +6626,56 @@ mod tests {
             .map(|name| is_logically_replayable_table(name))
             .collect::<Vec<_>>();
         assert_eq!(matched, expected);
+    }
+
+    #[test]
+    fn batch_request_body_is_the_json_of_the_request() {
+        use super::batch_request_body;
+        use server_proto::{Batch, BatchCond, BatchStep, BatchStreamReq, Stmt, StreamRequest};
+
+        let step = |sql: &str, args, condition| BatchStep {
+            stmt: Stmt {
+                sql: Some(sql.to_string()),
+                sql_id: None,
+                args,
+                named_args: Vec::new(),
+                want_rows: Some(false),
+                replication_index: None,
+            },
+            condition,
+        };
+        let steps = [
+            step("BEGIN IMMEDIATE", Vec::new(), None),
+            step(
+                "INSERT INTO \"t[]\" VALUES (?,?,?)",
+                vec![
+                    server_proto::Value::Integer { value: 1 },
+                    server_proto::Value::Text {
+                        value: "\"steps\":[]".to_string(),
+                    },
+                    server_proto::Value::Blob {
+                        value: Bytes::from(vec![7; 1000]),
+                    },
+                ],
+                Some(BatchCond::IsAutocommit {}),
+            ),
+            step("COMMIT", Vec::new(), None),
+        ];
+        let body = batch_request_body(steps.to_vec()).unwrap();
+        let request = server_proto::PipelineReqBody {
+            baton: None,
+            requests: vec![StreamRequest::Batch(BatchStreamReq {
+                batch: Batch {
+                    steps: steps.into(),
+                    replication_index: None,
+                },
+            })]
+            .into(),
+        };
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            serde_json::to_string(&request).unwrap()
+        );
     }
 
     fn push_test_opts() -> DatabaseSyncEngineOpts {

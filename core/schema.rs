@@ -141,6 +141,7 @@ use crate::Result;
 use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
+use compact_str::CompactString;
 use core::fmt;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
@@ -3385,8 +3386,9 @@ impl Schema {
             };
             let mut columns = Arc::make_mut(btree).columns_mut();
             for (pos, expr) in generated {
-                if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
-                    &mut columns[pos].generated_type
+                if let Some(
+                    GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. },
+                ) = columns[pos].generated_type.as_deref_mut()
                 {
                     *bound = Some(Box::new(expr));
                 }
@@ -3415,7 +3417,7 @@ impl Schema {
                 .indexes
                 .of_table_mut(&table_name)
                 .expect("index was read above");
-            Arc::make_mut(&mut indexes[pos]).bound = Some(bound);
+            Arc::make_mut(&mut indexes[pos]).bound = Some(Box::new(bound));
         }
         // A schema load and each ALTER TABLE end here, so debug builds check
         // here that no change of the indexes skipped the index name map.
@@ -4586,8 +4588,8 @@ fn forget_bound_expressions(btree: &mut BTreeTable, indexes: &mut [Arc<Index>]) 
         check.bound = None;
     }
     for column in &mut btree.columns {
-        if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
-            &mut column.generated_type
+        if let Some(GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. }) =
+            column.generated_type.as_deref_mut()
         {
             *bound = None;
         }
@@ -5446,7 +5448,7 @@ pub struct BTreeTable {
     // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
     // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
     pub dialect_sql: Option<Arc<str>>,
-    column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
+    column_dependencies: ResetOnClone<OnceLock<Box<GeneratedColGraph>>>,
 }
 
 pub(crate) struct ColumnsMut<'a> {
@@ -5801,8 +5803,20 @@ impl BTreeTable {
             }
 
             if column.unique() {
+                let unique_set = self.inline_unique_set(column_name);
+                // The set of the PRIMARY KEY has the name of the PRIMARY KEY.
+                let name = unique_set
+                    .filter(|unique_set| !unique_set.is_primary_key)
+                    .and_then(|unique_set| unique_set.constraint_name.as_ref());
+                if let Some(name) = name {
+                    sql.push_str(" CONSTRAINT ");
+                    sql.push_str(&quote_ident(name));
+                }
                 sql.push_str(" UNIQUE");
-                push_on_conflict_clause(&mut sql, self.inline_unique_conflict_clause(column_name));
+                push_on_conflict_clause(
+                    &mut sql,
+                    unique_set.and_then(|unique_set| unique_set.conflict_clause),
+                );
             }
             if needs_pk_inline && column.primary_key() {
                 if let Some(name) = &self.primary_key_constraint_name {
@@ -5995,7 +6009,11 @@ impl BTreeTable {
         sql
     }
 
-    fn inline_unique_conflict_clause(&self, column_name: &str) -> Option<ResolveType> {
+    /// The constraint that the UNIQUE of the definition of column
+    /// `column_name` stands for: the UNIQUE constraint of this one column. A
+    /// table keeps only the first of two constraints with the same columns,
+    /// so this can be the PRIMARY KEY.
+    fn inline_unique_set(&self, column_name: &str) -> Option<&UniqueSet> {
         let is_single_column_set = |unique_set: &&UniqueSet| {
             unique_set.columns.len() == 1
                 && crate::schema::ident::same(
@@ -6009,7 +6027,6 @@ impl BTreeTable {
             .filter(is_single_column_set)
             .find(|unique_set| !unique_set.is_primary_key)
             .or_else(|| self.unique_sets.iter().find(is_single_column_set))
-            .and_then(|unique_set| unique_set.conflict_clause)
     }
 
     fn primary_key_conflict_clause(&self) -> Option<ResolveType> {
@@ -6251,8 +6268,9 @@ impl BTreeTable {
             if column.default_bound.is_none() {
                 column.bind_default(resolver)?;
             }
-            if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
-                &mut column.generated_type
+            if let Some(
+                GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound },
+            ) = column.generated_type.as_deref_mut()
             {
                 if bound.is_none() {
                     let mut expr = expr.as_ref().clone();
@@ -6282,7 +6300,7 @@ impl BTreeTable {
         }
         let graph = GeneratedColGraph::build(self.name.rules(), &self.columns)?;
         // we ignore a concurrent initialization, because OnceLock::get_or_try_init is still nightly-only
-        let _ = self.column_dependencies.0.set(graph);
+        let _ = self.column_dependencies.0.set(Box::new(graph));
         Ok(self
             .column_dependencies
             .0
@@ -6303,7 +6321,7 @@ impl BTreeTable {
 
     #[cfg(test)]
     fn peek_column_dependencies(&self) -> Option<&GeneratedColGraph> {
-        self.column_dependencies.0.get()
+        self.column_dependencies.0.get().map(Box::as_ref)
     }
 
     pub(crate) fn columns_affected_by_update(
@@ -7299,6 +7317,12 @@ pub fn create_table(
         &table.primary_key_columns,
         table.has_rowid,
     );
+    // The schema keeps the table while the database is open, so its lists keep
+    // no room that they do not use.
+    table.primary_key_columns.shrink_to_fit();
+    table.unique_sets.shrink_to_fit();
+    table.foreign_keys.shrink_to_fit();
+    table.check_constraints.shrink_to_fit();
     Ok(table)
 }
 
@@ -7735,7 +7759,7 @@ impl ResolvedFkRef {
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
-    pub ty_str: String,
+    pub ty_str: CompactString,
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
     /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`. A boxed `str`,
@@ -7749,7 +7773,9 @@ pub struct Column {
     /// statement that creates the column. None until then, and for a column
     /// with no DEFAULT.
     pub(crate) default_bound: Bound<Box<Expr>>,
-    generated_type: GeneratedType,
+    /// None for a column that is not generated. The type is in a box, because
+    /// few columns are generated. See [Column::generated_type].
+    generated_type: Option<Box<GeneratedType>>,
     generated_always: bool,
     pub identity: Option<ast::IdentityKind>,
     info: ColumnInfo,
@@ -7940,14 +7966,14 @@ impl Column {
     #[inline]
     pub fn new(
         name: String,
-        ty_str: String,
+        ty_str: impl Into<CompactString>,
         default: Option<Box<Expr>>,
         generated: Option<GeneratedType>,
         ty: Type,
         col: Option<TextCollation>,
         coldef: ColDef,
     ) -> Self {
-        let generated_type = generated.unwrap_or(GeneratedType::NotGenerated);
+        let ty_str = ty_str.into();
         let mut info = ColumnInfo::new(NewColumnInfoParams {
             ty,
             coldef: &coldef,
@@ -7965,7 +7991,7 @@ impl Column {
             ty_params: Box::default(),
             default,
             default_bound: None,
-            generated_type,
+            generated_type: generated.map(Box::new),
             generated_always: false,
             identity: None,
             info,
@@ -8165,7 +8191,7 @@ impl Column {
     /// Returns an error if this column is a generated column.
     /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
     pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
-        if !matches!(self.generated_type, GeneratedType::NotGenerated) {
+        if !matches!(self.generated_type(), GeneratedType::NotGenerated) {
             bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
         }
         Ok(())
@@ -8197,28 +8223,30 @@ impl Column {
 
     #[inline]
     pub fn generated_type(&self) -> &GeneratedType {
-        &self.generated_type
+        self.generated_type
+            .as_deref()
+            .unwrap_or(&GeneratedType::NotGenerated)
     }
 
     #[inline]
     pub fn is_generated(&self) -> bool {
-        !matches!(self.generated_type, GeneratedType::NotGenerated)
+        !matches!(self.generated_type(), GeneratedType::NotGenerated)
     }
 
     #[inline]
     pub(crate) fn is_virtual_generated(&self) -> bool {
-        matches!(self.generated_type, GeneratedType::Virtual { .. })
+        matches!(self.generated_type(), GeneratedType::Virtual { .. })
     }
 
     #[inline]
     pub fn is_stored_generated(&self) -> bool {
-        matches!(self.generated_type, GeneratedType::Stored { .. })
+        matches!(self.generated_type(), GeneratedType::Stored { .. })
     }
 
     /// The generation expression as the column definition writes it.
     #[inline]
     pub(crate) fn generated_expr(&self) -> Option<&Expr> {
-        match &self.generated_type {
+        match self.generated_type() {
             GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_ref())
             }
@@ -8228,7 +8256,7 @@ impl Column {
 
     #[inline]
     pub(crate) fn generated_expr_mut(&mut self) -> Option<&mut Expr> {
-        match &mut self.generated_type {
+        match self.generated_type.as_deref_mut()? {
             GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_mut())
             }
@@ -8275,7 +8303,7 @@ impl Column {
     /// The generation expression bound by [Schema::bind_schema_expressions].
     /// Each generated column that a statement can see is bound.
     pub(crate) fn bound_generated_expr(&self) -> Option<&Expr> {
-        match &self.generated_type {
+        match self.generated_type() {
             GeneratedType::Virtual { bound: b, .. } | GeneratedType::Stored { bound: b, .. } => {
                 Some(bound(b).as_ref())
             }
@@ -8299,9 +8327,9 @@ impl Column {
         // SQLite keeps the type names that STRICT tables accept in upper case.
         let mut declared_type = if self.ty_params.is_empty() && is_builtin_strict_type(written_type)
         {
-            self.ty_str.to_ascii_uppercase()
+            self.ty_str.as_str().to_ascii_uppercase()
         } else {
-            self.ty_str.clone()
+            self.ty_str.to_string()
         };
         if !self.ty_params.is_empty()
             && !matches!(
@@ -8578,7 +8606,8 @@ pub struct Index {
     /// for an index of CREATE INDEX.
     pub(crate) constraint: Option<IndexConstraint>,
     /// The expressions of the index. None for an index that has no expression.
-    pub(crate) bound: Bound<BoundIndexExpressions>,
+    /// Boxed, because the schema keeps each index and few have an expression.
+    pub(crate) bound: Bound<Box<BoundIndexExpressions>>,
 }
 
 /// The index expressions and the WHERE clause of an index, bound to
@@ -8608,7 +8637,7 @@ pub struct IndexColumn {
     /// The collation name in the COLLATE that the index or constraint SQL gives this column, if any.
     /// Reading the schema again keeps it even when the column's own
     /// collation has changed since, as after ALTER COLUMN.
-    pub(crate) explicit_collation: Option<ast::Name>,
+    pub(crate) explicit_collation: Option<Box<ast::Name>>,
     pub default: Option<Box<Expr>>,
     /// Expression for expression indexes, as written. None for simple column
     /// indexes. A column that is a virtual generated column also has its
@@ -8663,7 +8692,7 @@ impl IndexColumn {
 
     /// The collation name in the COLLATE that the index SQL gives this key, if any.
     pub fn explicit_collation(&self) -> Option<&ast::Name> {
-        self.explicit_collation.as_ref()
+        self.explicit_collation.as_deref()
     }
 
     /// The expression of an expression index column such as `lower(name)`.
@@ -8893,7 +8922,7 @@ impl Index {
                     pos_in_table,
                     collation,
                     explicit_collation: explicit_collation
-                        .map(|collation| ast::Name::exact(collation.name())),
+                        .map(|collation| Box::new(ast::Name::exact(collation.name()))),
                     default: column.default.clone(),
                     expr: None,
                 })
@@ -8961,7 +8990,7 @@ impl Index {
                     pos_in_table,
                     collation,
                     explicit_collation: explicit_collation
-                        .map(|collation| ast::Name::exact(collation.name())),
+                        .map(|collation| Box::new(ast::Name::exact(collation.name()))),
                     default: col.default.clone(),
                     expr: None,
                 })

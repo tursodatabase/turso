@@ -253,7 +253,7 @@ impl TextCollation {
     }
 
     #[inline(always)]
-    fn compare_strings(self, lhs: &str, rhs: &str) -> Ordering {
+    pub(crate) fn compare_strings(self, lhs: &str, rhs: &str) -> Ordering {
         match self {
             Self::Binary => binary_cmp(lhs, rhs),
             Self::NoCase => nocase_cmp(lhs, rhs),

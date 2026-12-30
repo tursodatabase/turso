@@ -682,14 +682,35 @@ impl TryClone for Value {
         }
     }
 
+    /// [Value::try_clone_from_ref] for a `Value`.
+    #[inline]
+    fn try_clone_from(&mut self, source: &Self) -> Result<(), Self::Error> {
+        self.try_clone_from_ref(source.as_ref())
+    }
+}
+
+impl Value {
     /// Fallibly copies `source` into `self`, reusing the existing Text/Blob
     /// allocation when the variants match, so hot per-row copies are
     /// allocation-free once buffers have grown to the row size. On allocation
     /// failure `self` is left valid but unspecified (an empty Text/Blob).
+    #[inline]
+    pub(crate) fn try_clone_from_ref(
+        &mut self,
+        source: ValueRef<'_>,
+    ) -> Result<(), TryReserveError> {
+        // A copy of a number over a number is frequent, so it does not need a call.
+        if let (Self::Numeric(dst), ValueRef::Numeric(src)) = (&mut *self, source) {
+            *dst = src;
+            return Ok(());
+        }
+        self.try_clone_from_any(source)
+    }
+
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::CloneFrom)]
-    fn try_clone_from(&mut self, source: &Self) -> Result<(), Self::Error> {
+    fn try_clone_from_any(&mut self, source: ValueRef<'_>) -> Result<(), TryReserveError> {
         match (self, source) {
-            (Self::Text(dst), Self::Text(src)) => {
+            (Self::Text(dst), ValueRef::Text(src)) => {
                 let src_str = src.as_str();
                 match &mut dst.value {
                     Cow::Owned(s) => {
@@ -706,14 +727,14 @@ impl TryClone for Value {
                 }
                 dst.subtype = src.subtype;
             }
-            (Self::Blob(dst), Self::Blob(src)) => {
+            (Self::Blob(dst), ValueRef::Blob(src)) => {
                 dst.clear();
                 dst.try_extend(src.iter().copied())?;
             }
-            (dst, Self::Null) => *dst = Self::Null,
-            (dst, Self::Numeric(n)) => *dst = Self::Numeric(*n),
+            (dst, ValueRef::Null) => *dst = Self::Null,
+            (dst, ValueRef::Numeric(n)) => *dst = Self::Numeric(n),
             (dst, src) => {
-                *dst = src.try_clone()?;
+                *dst = src.to_owned()?;
             }
         }
         Ok(())

@@ -49,7 +49,7 @@ use crate::{
     schema::Trigger,
     state_machine::StateMachine,
     translate::plan::TableReferences,
-    types::{IOCompletions, IOResult},
+    types::{AsValueRef, IOCompletions, IOResult},
     vdbe::{
         execute::{
             OpAttachState, OpClearBtreeState, OpColumnState, OpDeleteState, OpDeleteSubState,
@@ -574,14 +574,14 @@ impl Register {
     }
 
     /// Fallibly sets the register to a copy of `val`, reusing the register's
-    /// existing allocation when possible; see [Value::try_clone_from].
+    /// existing allocation when possible; see [Value::try_clone_from_ref].
     #[inline]
-    fn try_clone_value_from(&mut self, val: &Value) -> crate::Result<()> {
+    fn try_clone_value_from(&mut self, val: ValueRef<'_>) -> crate::Result<()> {
         match self {
-            Register::Value(v) => v.try_clone_from(val)?,
+            Register::Value(v) => v.try_clone_from_ref(val)?,
             _ => {
                 let mut value = Value::Null;
-                value.try_clone_from(val)?;
+                value.try_clone_from_ref(val)?;
                 *self = Register::Value(value);
             }
         }
@@ -766,21 +766,6 @@ impl ProgramExecutionState {
     }
 }
 
-/// Re-entrant state for [Insn::HashBuild].
-/// Allows HashBuild to resume cleanly after async I/O without re-reading the row.
-#[derive(Debug)]
-pub struct OpHashBuildState {
-    /// The join key values of the row, then its payload values.
-    pub values: crate::alloc::Vec<Value>,
-    key_idx: usize,
-    payload_idx: usize,
-    pub rowid: Option<i64>,
-    pub cursor_id: CursorID,
-    hash_table_id: usize,
-    key_start_reg: usize,
-    num_keys: usize,
-}
-
 /// Re-entrant state for [Insn::HashProbe].
 /// Allows HashProbe to resume cleanly after async probe-row buffering I/O.
 #[derive(Debug)]
@@ -819,7 +804,8 @@ enum ActiveOpState {
     // Boxed for the reason of `IntegrityCheck`.
     JournalMode(Box<OpJournalModeState>),
     ParseSchema(OpParseSchemaState),
-    HashBuild(Option<OpHashBuildState>),
+    /// The rowid of the row that waits until the hash table writes to its file.
+    HashBuild(Option<i64>),
     HashProbe(Option<OpHashProbeState>),
     InitCdcVersion(OpInitCdcVersionState),
 }
@@ -985,7 +971,7 @@ impl ActiveOpStateSlot {
         OpJournalModeState::default()
     );
     active_state_accessor!(parse_schema, ParseSchema, OpParseSchemaState, None);
-    active_state_accessor!(hash_build, HashBuild, Option<OpHashBuildState>, None);
+    active_state_accessor!(hash_build, HashBuild, Option<i64>, None);
     active_state_accessor!(hash_probe, HashProbe, Option<OpHashProbeState>, None);
     active_state_accessor!(
         init_cdc_version,
@@ -1293,9 +1279,6 @@ pub struct ProgramState {
     /// prepared statement keeps its program state for as long as it exists, so the first
     /// EXPLAIN step makes it.
     explain_state: RwLock<Option<Box<ExplainState>>>,
-    /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations. It has the
-    /// type of the probe keys of a hash table, because one function refills both.
-    distinct_key_values: crate::alloc::Vec<Value>,
     /// The hash tables of the hash joins, keyed by hash table id. None until
     /// the first hash table is made, because most programs have none.
     hash_tables: Option<Box<FxHashMap<usize, HashTable>>>,
@@ -1472,7 +1455,6 @@ impl ProgramState {
             seek_state: OpSeekState::Start,
             metrics: StatementMetrics::new(),
             cursor_work: new_cursor_work_handle(),
-            distinct_key_values: crate::alloc::vec![],
             op_vacuum_state: VacuumOpState::None,
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
@@ -1749,7 +1731,6 @@ impl ProgramState {
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;
-        self.distinct_key_values.clear();
         self.attached_savepoint_pagers.clear();
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
@@ -2575,6 +2556,13 @@ enum EndStatement {
     /// Rollback (abort) to the newest savepoint: read pages from the subjournal and restore them to the page cache.
     /// This is used to undo the changes made by the statement.
     RollbackSavepoint,
+}
+
+impl AsValueRef for Register {
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        self.get_value().as_ref()
+    }
 }
 
 impl Register {
@@ -5522,7 +5510,7 @@ mod tests {
             _ => unreachable!(),
         };
 
-        register.try_clone_value_from(&value).unwrap();
+        register.try_clone_value_from(value.as_ref()).unwrap();
         assert_eq!(register, Register::Value(value));
         match &register {
             Register::Value(Value::Text(text)) => assert_eq!(text.as_str().as_ptr(), ptr),

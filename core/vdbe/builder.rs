@@ -254,7 +254,7 @@ pub struct ProgramBuilder {
     /// The list keeps four spans inline: a statement with a few parameters or
     /// literals, such as a one-row INSERT, then needs no allocation for it.
     constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
-    /// Constant expressions that `resolve_expr` moved to the init section, with
+    /// The first constant expressions that `resolve_expr` moved to the init section, with
     /// the register that holds the value of each. An equal constant reads that
     /// register instead of loading the value again, as SQLite's
     /// `sqlite3ExprCodeRunJustOnce()` does.
@@ -331,6 +331,9 @@ pub struct ProgramBuilder {
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
     emitted_abort: bool,
+    /// True once code that writes something else than the row of the statement was emitted. See
+    /// [`Self::mark_extra_write`].
+    emitted_extra_write: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -385,6 +388,9 @@ struct BuilderMaps {
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
     hash_tables_to_keep_open: BitSet,
+    /// The hash tables of the copied code that is emitted at this time, keyed by build table. See
+    /// [ProgramBuilder::with_own_hash_tables].
+    copy_hash_tables: Option<HashMap<TableInternalId, usize>>,
     /// Schema cookies for attached databases at prepare time. The main
     /// database is not in it: its cookie comes from the schema.
     write_database_cookies: HashMap<usize, u32>,
@@ -904,6 +910,7 @@ impl ProgramBuilder {
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
             emitted_abort: false,
+            emitted_extra_write: false,
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
@@ -961,6 +968,33 @@ impl ProgramBuilder {
     /// should use this conflict resolution instead of their own OR clauses.
     pub(crate) const fn set_trigger_conflict_override(&mut self, resolve_type: ResolveType) {
         self.trigger_conflict_override = Some(resolve_type);
+    }
+
+    /// The id of the hash table that a hash join fills from `build_table`.
+    pub(crate) fn hash_join_table_id(&mut self, build_table: TableInternalId) -> usize {
+        let copy_hash_tables = self
+            .maps
+            .as_deref_mut()
+            .and_then(|maps| maps.copy_hash_tables.as_mut());
+        match copy_hash_tables {
+            Some(ids) => *ids
+                .entry(build_table)
+                .or_insert_with(|| self.table_reference_counter.next().into()),
+            None => build_table.into(),
+        }
+    }
+
+    /// Emit a copy of code that the program has already. The hash joins of the copy fill their
+    /// own hash tables. They cannot read the hash tables of the original code, because it fills
+    /// them only when it runs.
+    pub(crate) fn with_own_hash_tables<T>(
+        &mut self,
+        emit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = self.maps_mut().copy_hash_tables.replace(HashMap::default());
+        let result = emit(self);
+        self.maps_mut().copy_hash_tables = outer;
+        result
     }
 
     /// Returns true if the given hash table id should be kept open across subplans.
@@ -1061,6 +1095,18 @@ impl ProgramBuilder {
         self.flags.set_is_multi_write(is_multi_write);
     }
 
+    /// Record that code emitted into this program writes something else than the row of the
+    /// statement. `nextval()` and `setval()` write the state row of the sequence before the
+    /// statement writes its row, and a trigger body can write any row.
+    pub(crate) const fn mark_extra_write(&mut self) {
+        self.emitted_extra_write = true;
+    }
+
+    /// Whether [`Self::mark_extra_write`] recorded a write.
+    pub(crate) const fn has_extra_write(&self) -> bool {
+        self.emitted_extra_write
+    }
+
     /// Mark that this statement may throw an ABORT exception (mirrors SQLite's sqlite3MayAbort).
     pub(crate) const fn set_may_abort(&mut self, may_abort: bool) {
         self.flags.set_may_abort(may_abort);
@@ -1138,11 +1184,14 @@ impl ProgramBuilder {
 
     /// Make room for at least `additional` more instructions. The capacity
     /// grows to a power of two, as repeated doubling of the `Vec` would make
-    /// it, but the instructions are copied only once.
+    /// it, but the instructions are copied only once. A long list of values
+    /// gives almost all the instructions of its program. Then the capacity is
+    /// only an eighth more, because a power of two can be twice the need.
     pub(crate) fn reserve_insns(&mut self, additional: usize) {
         let needed = self.insns.len() + additional;
         if needed > self.insns.capacity() {
-            self.move_insns_to_capacity(needed.next_power_of_two());
+            let capacity = needed.next_power_of_two().min(needed + needed / 8 + 256);
+            self.move_insns_to_capacity(capacity);
         }
     }
 
@@ -1289,7 +1338,13 @@ impl ProgramBuilder {
     /// are in that span: only then do they move to the init section, which
     /// runs before any instruction that can read `reg`.
     pub(crate) fn add_reusable_constant(&mut self, expr: &ast::Expr, reg: usize, span_idx: usize) {
-        if !self.constants_are_reusable() || self.constant_spans.len() != span_idx + 1 {
+        // A statement can have thousands of constants, for example in a CASE with a WHEN for each
+        // row to update, and each new constant is compared with all the recorded ones.
+        const MAX_REUSABLE_CONSTANTS: usize = 64;
+        if !self.constants_are_reusable()
+            || self.reusable_constants.len() == MAX_REUSABLE_CONSTANTS
+            || self.constant_spans.len() != span_idx + 1
+        {
             return;
         }
         let (start, end) = self.constant_spans[span_idx];

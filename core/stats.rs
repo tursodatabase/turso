@@ -2,6 +2,7 @@ use crate::namespace::NamespaceId;
 use crate::sync::Arc;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::{smallvec, SmallVec};
 
 use crate::alloc::TursoVecExt;
 use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
@@ -426,7 +427,10 @@ pub struct StatAccum {
     n_row: u64,
     /// Distinct counts for each column prefix.
     /// distinct[i] = number of distinct values for columns 0..=i
-    distinct: Vec<u64>,
+    ///
+    /// ANALYZE reads the accumulator from its blob for each row of the index,
+    /// so the counts of most indexes stay on the stack.
+    distinct: SmallVec<[u64; 4]>,
 }
 
 impl StatAccum {
@@ -434,7 +438,7 @@ impl StatAccum {
         Self {
             n_col,
             n_row: 0,
-            distinct: vec![0; n_col],
+            distinct: smallvec![0; n_col],
         }
     }
 
@@ -496,7 +500,7 @@ impl StatAccum {
         if bytes.len() < 16 + 8 * n_col {
             return None;
         }
-        let mut distinct = Vec::with_capacity(n_col);
+        let mut distinct = SmallVec::with_capacity(n_col);
         for i in 0..n_col {
             let start = 16 + i * 8;
             let d = u64::from_le_bytes(bytes[start..start + 8].try_into().ok()?);

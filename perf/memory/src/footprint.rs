@@ -3,6 +3,15 @@
 //! such a workload grows with the memory that one database, connection,
 //! statement, sorted row or joined row keeps, so the CodSpeed benchmarks in
 //! `codspeed/benches/footprint.rs` show changes of that memory.
+//!
+//! Two more workloads write a large transaction and a large row. Their peak
+//! shows how many copies of the pages and of the row the engine keeps. One
+//! workload opens a database that has many tables, so its peak shows the
+//! memory of the schema. One workload prepares statements that have a long
+//! list of values, so its peak shows the memory of one value while the engine
+//! compiles a statement.
+
+use std::fmt::Write;
 
 use anyhow::Result;
 use turso::{Connection, Database};
@@ -15,6 +24,10 @@ const ROWS: usize = 100;
 /// Page cache size of [FootprintFixture::sort_rows_spilled], the smallest
 /// that a connection accepts.
 const SPILL_CACHE_PAGES: i64 = 200;
+
+/// BLOB size of the rows of [FootprintFixture::write_pages]. One such row fits
+/// on a page of 4096 bytes, and two do not.
+const PAGE_BLOB_BYTES: i64 = 3900;
 
 /// A WAL database with one table of [ROWS] rows.
 pub struct FootprintFixture {
@@ -52,6 +65,19 @@ impl FootprintFixture {
         Ok(fixture)
     }
 
+    /// As [Self::create], with an empty table `blobs` for [Self::write_pages]
+    /// and [Self::write_large_row].
+    pub async fn with_blob_table(path: &str) -> Result<Self> {
+        let fixture = Self::create(path).await?;
+        let conn = fixture.db().connect()?;
+        conn.execute(
+            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, tag TEXT, data BLOB)",
+            (),
+        )
+        .await?;
+        Ok(fixture)
+    }
+
     /// Opens `count` connections and reads the table with each of them, so
     /// that each connection has started its pager and its WAL. All the
     /// connections stay open until the end. Returns the number of rows read.
@@ -81,6 +107,23 @@ impl FootprintFixture {
             statements.push(conn.prepare(&sql).await?);
         }
         Ok(statements.len())
+    }
+
+    /// Prepares an INSERT of `count` rows, and then a SELECT with an IN list of
+    /// `count` values. All the values are in the text of the statements.
+    /// Returns the number of values of the SELECT.
+    pub async fn prepare_value_lists(&self, count: usize) -> Result<usize> {
+        let conn = self.db().connect()?;
+        let mut insert = "INSERT INTO t (name, value) VALUES ('name', 0)".to_string();
+        let mut select = "SELECT name FROM t WHERE value IN (0".to_string();
+        for i in 1..count {
+            write!(insert, ", ('name {i}', {i})")?;
+            write!(select, ", {i}")?;
+        }
+        select.push(')');
+        conn.prepare(&insert).await?;
+        conn.prepare(&select).await?;
+        Ok(count)
     }
 
     /// Reads all the rows of the table in the order of a column that has no
@@ -117,6 +160,36 @@ impl FootprintFixture {
         .await
     }
 
+    /// Writes `count` rows in one transaction. Each row fills one page, so the
+    /// transaction has `count` leaf pages. When they do not fit in the page
+    /// cache, the pager writes the oldest ones to the WAL before the commit.
+    /// Returns the number of rows.
+    pub async fn write_pages(&self, count: usize) -> Result<usize> {
+        let conn = self.db().connect()?;
+        conn.execute(
+            "INSERT INTO blobs (data) SELECT zeroblob(?) FROM generate_series(1, ?)",
+            (PAGE_BLOB_BYTES, count as i64),
+        )
+        .await?;
+        Ok(count)
+    }
+
+    /// Inserts a row with a BLOB of `size` bytes, and then changes only its
+    /// `tag` column. Returns the number of changed rows.
+    pub async fn write_large_row(&self, size: usize) -> Result<u64> {
+        let conn = self.db().connect()?;
+        let inserted = conn
+            .execute(
+                "INSERT INTO blobs (id, tag, data) VALUES (1, 'new', zeroblob(?))",
+                (size as i64,),
+            )
+            .await?;
+        let updated = conn
+            .execute("UPDATE blobs SET tag = 'changed' WHERE id = 1", ())
+            .await?;
+        Ok(inserted + updated)
+    }
+
     fn db(&self) -> &Database {
         self.db.as_ref().expect("the database is open until drop")
     }
@@ -147,6 +220,49 @@ impl DatabaseFiles {
             files.paths.push(path.clone());
             create_database(&path, ROWS).await?;
         }
+        Ok(files)
+    }
+
+    /// Creates one database at the path `{prefix}-0.db` that also has `count`
+    /// empty tables, each with ten columns and three indexes. The WAL is empty,
+    /// so the open reads only the schema.
+    pub async fn with_tables(prefix: &str, count: usize) -> Result<Self> {
+        let files = Self::create(prefix, 1).await?;
+        let db = turso::Builder::new_local(&files.paths[0]).build().await?;
+        let conn = db.connect()?;
+        conn.execute("BEGIN", ()).await?;
+        for i in 0..count {
+            conn.execute(
+                &format!(
+                    "CREATE TABLE table_{i} (
+                        id INTEGER PRIMARY KEY,
+                        email VARCHAR(255) UNIQUE,
+                        first_name TEXT NOT NULL,
+                        last_name TEXT,
+                        status INTEGER DEFAULT 0,
+                        amount REAL,
+                        note TEXT,
+                        parent_id INTEGER REFERENCES t(id),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP
+                    )"
+                ),
+                (),
+            )
+            .await?;
+            conn.execute(
+                &format!("CREATE INDEX table_{i}_parent ON table_{i} (parent_id)"),
+                (),
+            )
+            .await?;
+            conn.execute(
+                &format!("CREATE INDEX table_{i}_name ON table_{i} (last_name, first_name)"),
+                (),
+            )
+            .await?;
+        }
+        conn.execute("COMMIT", ()).await?;
+        read_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
         Ok(files)
     }
 

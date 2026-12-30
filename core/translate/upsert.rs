@@ -53,7 +53,8 @@ use crate::{
         },
         expr::{
             bind_names_and_subqueries, emit_table_column, emit_typed_constraint_values_output,
-            translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
+            translate_expr_no_constant_opt, translate_jump_if_not_true, ConditionKind,
+            NoConstantOptReason,
         },
         insert::Insertion,
         plan::{
@@ -695,13 +696,14 @@ pub(super) fn emit_upsert(
                     &mut do_update.subqueries,
                     SubqueryOrigin::DmlWhere,
                 )?;
-                let pr = program.alloc_register();
-                translate_expr(program, Some(&do_update.tables), pred, pr, resolver)?;
-                program.emit_insn(Insn::IfNot {
-                    reg: pr,
-                    target_pc: ctx.loop_labels.row_done,
-                    jump_if_null: true,
-                });
+                translate_jump_if_not_true(
+                    program,
+                    Some(&do_update.tables),
+                    pred,
+                    ConditionKind::Operand,
+                    ctx.loop_labels.row_done,
+                    resolver,
+                )?;
                 Ok(())
             },
         )?;

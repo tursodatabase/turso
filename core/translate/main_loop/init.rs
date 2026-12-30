@@ -146,9 +146,7 @@ impl InitLoop {
                     t_ctx.meta_right_joins[table_index] =
                         Some(right_join_metadata(program, table)?);
                 }
-                let is_hash_anti = matches!(table.op, Operation::HashJoin(ref hj) if
-                    hj.join_type == HashJoinType::LeftAnti);
-                if join_info.is_semi_or_anti() && !is_hash_anti {
+                if table.is_nested_semi_or_anti_join() {
                     let join_idx = join_order
                         .iter()
                         .position(|m| m.original_idx == table_index)
@@ -547,19 +545,16 @@ impl InitLoop {
         for cond in where_clause.iter().filter(|c| {
             c.should_eval_before_loop(join_order, subqueries, Some(tables), &t_ctx.resolver)
         }) {
-            let jump_target = program.allocate_label();
-            let meta = ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: jump_target,
-                jump_target_when_false: t_ctx.label_main_loop_end.expect(
+            translate_jump_if_not_true(
+                program,
+                Some(tables),
+                &cond.expr,
+                ConditionKind::Clause,
+                t_ctx.label_main_loop_end.expect(
                     "main_loop_end label should be set before emitting condition expressions",
                 ),
-                jump_target_when_null: t_ctx.label_main_loop_end.expect(
-                    "main_loop_end label should be set before emitting condition expressions",
-                ),
-            };
-            translate_condition_expr(program, tables, &cond.expr, meta, &t_ctx.resolver)?;
-            program.preassign_label_to_next_insn(jump_target);
+                &t_ctx.resolver,
+            )?;
         }
 
         Ok(())

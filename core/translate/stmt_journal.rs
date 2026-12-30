@@ -16,6 +16,8 @@
 //!   Thus the code of such a statement must do everything that can fail before
 //!   its first write: the constraint checks, the key expressions and the
 //!   conditions of the indexes, and the records of the indexes and of the table.
+//!   If the database is full, the write itself fails. Then the transaction rolls
+//!   back, as in SQLite.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
@@ -227,7 +229,14 @@ pub(super) fn set_insert_stmt_journal_flags(
             has_unique,
         );
 
-    // UPSERT is multi-write because DO UPDATE modifies an existing row.
+    // A DO UPDATE arm writes its row only after all constraint checks, like an
+    // UPDATE of one row. But its triggers and foreign key actions can write
+    // more rows, and nextval() writes the state of the sequence before the row.
+    // Change data capture writes a record after the row, and this record can be
+    // too large.
+    let captures_changes = program.capture_data_changes_info().is_some();
+    let upsert_is_multi_write = has_upsert && (captures_changes || program.has_extra_write())
+        || has_upsert_do_update && has_fks;
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers
@@ -235,7 +244,7 @@ pub(super) fn set_insert_stmt_journal_flags(
         && !has_materialized_views
         && !has_index_method
         && !any_replace
-        && !has_upsert
+        && !upsert_is_multi_write
         && !has_autoincrement
     {
         program.set_multi_write(false);

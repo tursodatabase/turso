@@ -2716,7 +2716,7 @@ fn reject_change_of_indexed_column_order(
                 index_column.collation
                     != crate::translate::index::column_key_collation(
                         new_column,
-                        index_column.explicit_collation.as_ref(),
+                        index_column.explicit_collation(),
                         dialect.typer(Some(schema)),
                         Some(&resolver.catalog),
                     )?

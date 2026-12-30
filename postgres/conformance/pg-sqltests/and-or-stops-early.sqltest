@@ -1,8 +1,7 @@
 # PostgreSQL stops the evaluation of AND at the first false operand and of
-# OR at the first true operand, also outside a WHERE clause. tursopg
-# computes both operands of AND, OR and BETWEEN in a result column, so an
-# error in the second operand occurs. The differential fuzzer found these
-# gaps. PostgreSQL 18 gave every expected result.
+# OR at the first true operand, also outside a WHERE clause. A NULL operand
+# does not stop it. PostgreSQL 18 gave every expected result, and PostgreSQL
+# 16 gave the results for NULL operands.
 
 @database :memory:
 
@@ -11,7 +10,6 @@ setup zero {
     INSERT INTO t VALUES (0);
 }
 
-@compat-gap "syntax:and"
 @setup zero
 test and-in-a-result-column-stops-at-false {
     SELECT a > 0 AND 1 / a > 0 FROM t;
@@ -19,12 +17,7 @@ test and-in-a-result-column-stops-at-false {
 expect {
     f
 }
-@sqlstate 22012
-expect @tursopg error {
-    division by zero
-}
 
-@compat-gap "syntax:or"
 @setup zero
 test or-in-a-result-column-stops-at-true {
     SELECT a = 0 OR 1 / a > 0 FROM t;
@@ -32,13 +25,8 @@ test or-in-a-result-column-stops-at-true {
 expect {
     t
 }
-@sqlstate 22012
-expect @tursopg error {
-    division by zero
-}
 
 # PostgreSQL makes x BETWEEN y AND z into x >= y AND x <= z.
-@compat-gap "syntax:between"
 @setup zero
 test between-in-a-result-column-stops-at-the-lower-bound {
     SELECT 5 BETWEEN 10 AND 1 / a FROM t;
@@ -46,7 +34,303 @@ test between-in-a-result-column-stops-at-the-lower-bound {
 expect {
     f
 }
+
+# The conditions of CASE and FILTER stop early, also in a truth test.
+@setup zero
+test condition-of-case-stops-early {
+    SELECT CASE WHEN a > 0 AND 1 / a > 0 THEN 1 ELSE 0 END,
+           CASE WHEN a = 0 OR 1 / a > 0 THEN 1 ELSE 0 END,
+           CASE WHEN 5 BETWEEN 10 AND 1 / a THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    0|1|0
+}
+
+@setup zero
+test condition-of-filter-stops-early {
+    SELECT count(*) FILTER (WHERE a > 0 AND 1 / a > 0) FROM t;
+}
+expect {
+    0
+}
+
+@setup zero
+test truth-test-of-a-condition-stops-early {
+    SELECT CASE WHEN (a > 0 AND 1 / a > 0) IS TRUE THEN 1 ELSE 0 END,
+           CASE WHEN (a > 0 AND 1 / a > 0) IS NOT TRUE THEN 1 ELSE 0 END,
+           CASE WHEN (a > 0 AND 1 / a > 0) IS FALSE THEN 1 ELSE 0 END,
+           CASE WHEN (a = 0 OR 1 / a > 0) IS NOT FALSE THEN 1 ELSE 0 END FROM t;
+    SELECT count(*) FROM t WHERE (a > 0 AND 1 / a > 0) IS NOT TRUE;
+}
+expect {
+    0|1|1|1
+    1
+}
+
+test truth-test-of-null-in-a-condition {
+    CREATE TABLE b (id int, x bool);
+    INSERT INTO b VALUES (1, true), (2, false), (3, NULL);
+    SELECT id, CASE WHEN x IS TRUE THEN 1 ELSE 0 END, CASE WHEN x IS NOT TRUE THEN 1 ELSE 0 END,
+           CASE WHEN x IS FALSE THEN 1 ELSE 0 END, CASE WHEN x IS NOT FALSE THEN 1 ELSE 0 END FROM b ORDER BY id;
+}
+expect {
+    1|1|0|0|1
+    2|0|1|1|0
+    3|0|1|0|1
+}
+
+test condition-of-do-update-stops-early {
+    CREATE TABLE u (id int PRIMARY KEY, a int);
+    INSERT INTO u VALUES (1, 0), (2, 1), (3, NULL);
+    INSERT INTO u VALUES (1, 9), (2, 9), (3, 9) ON CONFLICT (id) DO UPDATE SET a = excluded.a WHERE u.a > 0 AND 1 / u.a > 0;
+    SELECT * FROM u ORDER BY id;
+}
+expect {
+    1|0
+    2|9
+    3|
+}
+
+# PostgreSQL computes a constant when it plans the statement. So a constant that fails gives an
+# error also if the first operand decides the result.
+@setup zero
+test constant-that-fails-in-a-result-column {
+    SELECT a = 0 OR a < 1 / 0 FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup zero
+test constant-that-fails-in-a-case-condition {
+    SELECT CASE WHEN a > 0 AND a < 1 / 0 THEN 1 ELSE 0 END FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup zero
+test constant-that-fails-in-a-filter-condition {
+    SELECT count(*) FILTER (WHERE a BETWEEN 10 AND 1 / 0) FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test constant-argument-that-fails-in-a-case-condition {
+    CREATE FUNCTION always_true(bool) RETURNS bool LANGUAGE sql AS 'SELECT true OR $1';
+    SELECT CASE WHEN always_true(1 / 0 = 1) THEN 1 ELSE 0 END;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup zero
+test constant-that-fails-in-a-case-in-the-second-operand {
+    SELECT a = 0 OR CASE WHEN a = 5 THEN 1 ELSE 1 / 0 END = 1 FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# PostgreSQL does not compute a constant in a WHEN that is never true.
+@setup zero
+test constant-that-fails-in-a-when-that-is-never-true {
+    SELECT CASE WHEN a = 0 THEN a = 0 OR CASE WHEN false THEN a < 1 / 0 ELSE a > 5 END END FROM t;
+}
+expect {
+    t
+}
+
+# The time for this statement must not double with each level.
+test nested-constant-operands {
+    SELECT 1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1))))))))))))))))))))))));
+}
+expect {
+    t
+}
+
+# tursopg computes the complete second operand if it has a constant that can fail.
+@compat-gap "syntax:and"
+@setup zero
+test constant-that-does-not-fail-in-the-second-operand {
+    SELECT CASE WHEN a = 0 OR 1 / a < 10 / 5 THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    1
+}
 @sqlstate 22012
 expect @tursopg error {
     division by zero
+}
+
+@setup zero
+test constant-that-does-not-fail-in-the-second-operand-of-a-clause {
+    SELECT count(*) FROM t WHERE a = 0 OR 1 / a < 10 / 5;
+    SELECT a FROM t GROUP BY a HAVING a = 0 OR 1 / a < 10 / 5;
+    CREATE TABLE c (a int CHECK (a = 0 OR 1 / a < 10 / 5));
+    INSERT INTO c VALUES (0) RETURNING a;
+}
+expect {
+    1
+    0
+    0
+}
+
+# PostgreSQL computes the second operand also if the first one is NULL.
+setup null-and-zero {
+    CREATE TABLE n (id int, x bool, a int);
+    INSERT INTO n VALUES (1, NULL, 0), (2, false, 0), (3, true, 5);
+}
+
+@setup null-and-zero
+test case-condition-does-not-stop-at-null {
+    SELECT CASE WHEN x AND 10 / a > 1 THEN 1 ELSE 0 END FROM n WHERE id = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup null-and-zero
+test case-condition-with-not-and-or-does-not-stop-at-null {
+    SELECT CASE WHEN NOT (x OR 10 / a > 1) THEN 1 ELSE 0 END FROM n WHERE id = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup null-and-zero
+test case-condition-with-between-does-not-stop-at-null {
+    SELECT CASE WHEN nullif(a, 0) BETWEEN 1 AND 10 / a THEN 1 ELSE 0 END FROM n WHERE id = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup null-and-zero
+test filter-condition-does-not-stop-at-null {
+    SELECT count(*) FILTER (WHERE x AND 10 / a > 1) FROM n WHERE id = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup null-and-zero
+test truth-test-does-not-stop-at-null {
+    SELECT id FROM n WHERE id = 1 AND (x AND 10 / a > 1) IS TRUE;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# tursopg skips an operand after a NULL in the complete WHERE clause.
+@compat-gap "syntax:and"
+@setup null-and-zero
+test operand-in-a-where-clause-does-not-stop-at-null {
+    SELECT id FROM n WHERE (x AND 10 / a > 1) OR id = 3;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+    3
+}
+
+# The operand after a NULL runs, so nextval() takes a value for the rows 1 and 3.
+@setup null-and-zero
+test case-condition-calls-nextval-after-null {
+    CREATE SEQUENCE s;
+    SELECT id, CASE WHEN x AND nextval('s') > 0 THEN 1 ELSE 0 END FROM n ORDER BY id;
+    SELECT nextval('s');
+}
+expect {
+    1|0
+    2|0
+    3|1
+    3
+}
+
+# The first term of a WHERE clause that is not true ends the clause, also if it is NULL.
+@setup null-and-zero
+test where-clause-stops-at-null {
+    SELECT id FROM n WHERE x AND 10 / a > 1;
+}
+expect {
+    3
+}
+
+# PostgreSQL makes NOT (a OR b) into NOT a AND NOT b, so these are two terms of the clause.
+setup null-and-true {
+    CREATE TABLE m (id int, x bool, a int);
+    INSERT INTO m VALUES (1, NULL, 0), (2, true, 0);
+}
+
+@setup null-and-true
+test negated-or-in-a-clause-stops-at-null {
+    SELECT count(*) FROM m WHERE NOT (x OR 10 / a > 9);
+    SELECT id FROM m GROUP BY id, x, a HAVING NOT (x OR 10 / a > 9);
+    SELECT count(*) FROM m WHERE NOT (NOT (x AND NOT x AND 10 / a > 9));
+}
+expect {
+    0
+    0
+}
+
+# PostgreSQL makes a constant NULL in a clause into FALSE, so it stops an AND.
+@setup null-and-true
+test constant-null-in-a-clause-stops-and {
+    SELECT count(*) FROM m WHERE (NULL::bool OR x) OR (NULL::bool AND 10 / a > 1);
+    SELECT id FROM m WHERE id = 1 GROUP BY id, x, a HAVING (x AND 10 / a > 1) OR NOT (NULL::bool);
+}
+expect {
+    1
+}
+
+@setup null-and-zero
+test where-of-a-partial-index-stops-at-null {
+    CREATE INDEX n_i ON n (id) WHERE x AND 10 / a > 1;
+    INSERT INTO n VALUES (4, NULL, 0), (5, true, 2);
+    SELECT id FROM n WHERE x AND 10 / a > 1 ORDER BY id;
+}
+expect {
+    3
+    5
+}
+
+# tursopg computes the second operand also if the first one is NULL.
+@compat-gap "syntax:and"
+test where-of-do-update-stops-at-null {
+    CREATE TABLE d (id int PRIMARY KEY, x bool, a int);
+    INSERT INTO d VALUES (1, NULL, 0), (2, true, 1);
+    INSERT INTO d VALUES (1, true, 7), (2, true, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.a WHERE d.x AND 10 / d.a > 1;
+    SELECT id, a FROM d ORDER BY id;
+}
+expect {
+    1|0
+    2|7
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@setup null-and-zero
+test value-of-and-and-or {
+    SELECT id, x AND a > 1, x OR a > 1, x AND NULL, x OR NULL, (x AND a > 1) IS UNKNOWN FROM n ORDER BY id;
+}
+expect {
+    1|f||||f
+    2|f|f|f||f
+    3|t|t||t|f
 }

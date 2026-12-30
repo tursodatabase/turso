@@ -1,0 +1,361 @@
+@database :memory:
+
+# A comparison and a NULL test in a WHEN term, in iif() and in a FILTER clause jump
+# directly. A result that is NULL counts as not true.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE NOCASE);
+    INSERT INTO t VALUES (1, 1, 'x'), (2, NULL, 'Y'), (3, 7, NULL), (4, 10, '10');
+}
+
+@setup rows
+test case-when-comparison-with-null {
+    SELECT id, CASE WHEN a < 5 THEN 'low' WHEN a >= 10 THEN 'high' WHEN a IS NULL THEN 'null' ELSE 'mid' END FROM t;
+}
+expect {
+    1|low
+    2|null
+    3|mid
+    4|high
+}
+
+@setup rows
+test case-when-comparison-uses-affinity-and-collation {
+    SELECT id, CASE WHEN b = 'X' THEN 'x' WHEN b = a THEN 'same' END, CASE WHEN (a, b) = (1, 'X') THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    1|x|1
+    2||0
+    3||0
+    4|same|0
+}
+
+@setup rows
+test case-when-is-null-and-is-not {
+    SELECT id, CASE WHEN b IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN a IS NOT 1 THEN 1 ELSE 0 END, CASE WHEN (a < 5) IS TRUE THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    1|1|0|1
+    2|1|1|0
+    3|0|1|0
+    4|1|1|0
+}
+
+@setup rows
+test iif-comparison {
+    SELECT id, iif(a > 5, 'big', 'small'), iif(b IS NULL, 'none'), iif(a = 1, 'one', a = 10, 'ten', 'other') FROM t;
+}
+expect {
+    1|small||one
+    2|small||other
+    3|big|none|other
+    4|big||ten
+}
+
+@setup rows
+test filter-comparison {
+    SELECT count(*) FILTER (WHERE a > 5), sum(id) FILTER (WHERE b IS NULL), count(*) FILTER (WHERE a <> 1) FROM t;
+}
+expect {
+    2|3|2
+}
+
+@setup rows
+test filter-comparison-group-by {
+    SELECT id % 2, count(*) FILTER (WHERE a > 5), group_concat(id) FILTER (WHERE a IS NOT NULL) FROM t GROUP BY id % 2;
+}
+expect {
+    0|1|4
+    1|1|1,3
+}
+
+@setup rows
+test case-when-comparison-reads-expression-index {
+    CREATE INDEX t_small ON t(a < 5);
+    SELECT count(*), CASE WHEN a < 5 THEN 'low' ELSE 'other' END FROM t GROUP BY a < 5;
+}
+expect {
+    1|other
+    2|other
+    1|low
+}
+
+# A term that is skipped must not run, so a function call of it cannot give an error.
+@setup rows
+test case-when-skipped-term-does-not-run {
+    SELECT CASE WHEN id = 1 THEN 'first' WHEN 0 < abs(-9223372036854775808) THEN 'never' END FROM t WHERE id = 1;
+}
+expect {
+    first
+}
+
+# As in SQLite, an operand of AND, OR, NOT and BETWEEN does not run if it cannot change the result.
+# Here abs(b) gives an error for the first row.
+setup rows-with-an-error {
+    CREATE TABLE e(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    INSERT INTO e VALUES (1, 0, -9223372036854775808), (2, 1, -5), (3, 7, 9);
+}
+
+@setup rows-with-an-error
+test case-when-does-not-run-an-operand-that-cannot-change-the-result {
+    SELECT id, CASE WHEN a > 0 AND abs(b) = 5 THEN 1 ELSE 0 END, CASE WHEN a = 0 OR abs(b) = 5 THEN 1 ELSE 0 END, CASE WHEN NOT (a = 0 OR abs(b) = 5) THEN 1 ELSE 0 END FROM e;
+}
+expect {
+    1|0|1|0
+    2|1|1|0
+    3|0|0|1
+}
+
+@setup rows-with-an-error
+test case-when-does-not-run-a-bound-that-cannot-change-the-result {
+    SELECT id, CASE WHEN a BETWEEN 1 AND abs(b) THEN 1 ELSE 0 END, CASE WHEN a NOT BETWEEN 1 AND abs(b) THEN 1 ELSE 0 END, iif((a, b) BETWEEN (1, -9) AND (7, abs(b)), 1, 0) FROM e;
+}
+expect {
+    1|0|1|0
+    2|1|0|1
+    3|1|0|1
+}
+
+@setup rows-with-an-error
+test case-when-truth-test-does-not-run-an-operand-that-cannot-change-the-result {
+    SELECT id, CASE WHEN (a > 0 AND abs(b) = 5) IS TRUE THEN 1 ELSE 0 END, CASE WHEN (a = 0 OR abs(b) = 5) IS NOT FALSE THEN 1 ELSE 0 END, iif((a > 0 AND abs(b) = 5) IS NOT TRUE, 1, 0), iif((a = 0 OR abs(b) = 5) IS FALSE, 1, 0) FROM e;
+}
+expect {
+    1|0|1|1|0
+    2|1|1|0|0
+    3|0|0|1|1
+}
+
+@setup rows-with-an-error
+test iif-and-filter-do-not-run-an-operand-that-cannot-change-the-result {
+    SELECT id, iif(a > 0 AND abs(b) = 5, 'yes', 'no') FROM e;
+    SELECT count(*) FILTER (WHERE a > 0 AND abs(b) = 5), sum(id) FILTER (WHERE a = 0 OR abs(b) > 5) FROM e;
+    SELECT a > 0, count(*) FILTER (WHERE a > 0 AND abs(b) = 5) FROM e GROUP BY a > 0;
+}
+expect {
+    1|no
+    2|yes
+    3|no
+    1|4
+    0|0
+    1|1
+}
+
+# The value of a constant AND or OR in parentheses is known too, so the other operand does not run.
+@setup rows-with-an-error
+test constant-and-in-parentheses-decides-the-result {
+    SELECT CASE WHEN abs(b) > 1 AND (0 AND 1) THEN 'yes' ELSE 'no' END FROM e;
+    SELECT count(*) FROM e WHERE (abs(b) > 1 OR (0 OR 1)) AND a > 0;
+}
+expect {
+    no
+    no
+    no
+    2
+}
+
+test case-when-without-a-table-does-not-run-an-operand-that-cannot-change-the-result {
+    CREATE TABLE r(x);
+    INSERT INTO r VALUES (CASE WHEN 0 AND abs(-9223372036854775808) THEN 1 ELSE 2 END), (iif(1 = 1 OR abs(-9223372036854775808), 3, 4));
+    SELECT x FROM r;
+}
+expect {
+    2
+    3
+}
+
+# The WHEN clause of a trigger and the WHERE clause of a DO UPDATE are conditions too.
+@requires trigger "uses CREATE TRIGGER"
+test trigger-when-does-not-run-an-operand-that-cannot-change-the-result {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(a);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.a > 0 AND abs(NEW.b) = 5 BEGIN INSERT INTO log VALUES (NEW.a); END;
+    INSERT INTO t VALUES (0, -9223372036854775808), (3, -5), (4, 6), (NULL, 5);
+    SELECT * FROM log;
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+    4
+}
+
+test do-update-where-does-not-run-an-operand-that-cannot-change-the-result {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
+    INSERT INTO t VALUES (1, 0, -9223372036854775808), (2, 3, 5), (3, NULL, 5);
+    INSERT INTO t VALUES (1, 9, 9), (2, 9, 9), (3, 9, 9) ON CONFLICT(id) DO UPDATE SET a = excluded.a WHERE t.a > 0 AND abs(t.b) = 5;
+    SELECT * FROM t;
+}
+expect {
+    1|0|-9223372036854775808
+    2|9|5
+    3||5
+}
+
+# A NULL operand of a truth test is not true and not false.
+@setup rows
+test truth-test-of-a-null-operand {
+    SELECT id, iif(a > 5 IS TRUE, 1, 0), iif((a > 5) IS NOT TRUE, 1, 0), iif((a > 5) IS FALSE, 1, 0), iif((a > 5) IS NOT FALSE, 1, 0), iif(NOT ((a > 5 AND b IS NOT NULL) IS TRUE), 1, 0) FROM t;
+    SELECT id FROM t WHERE (a > 5) IS NOT TRUE;
+    SELECT id FROM t WHERE (a > 5 OR b = 'y') IS TRUE;
+    SELECT id FROM t WHERE ((a > 5) IS NOT FALSE) IS FALSE;
+}
+expect {
+    1|0|1|1|0|1
+    2|0|1|0|1|1
+    3|1|0|0|1|1
+    4|1|0|0|1|0
+    1
+    2
+    2
+    3
+    4
+    1
+}
+
+# An expression with a collation is a condition too.
+@setup rows
+test collate-expression-as-a-condition {
+    SELECT id, iif(b COLLATE BINARY AND a, 1, 0) FROM t;
+    SELECT id FROM t WHERE b COLLATE BINARY;
+    SELECT id FROM t WHERE NOT b COLLATE BINARY OR a IS NULL;
+    SELECT id FROM t GROUP BY id HAVING b COLLATE BINARY;
+}
+expect {
+    1|0
+    2|0
+    3|0
+    4|1
+    4
+    1
+    2
+    4
+}
+
+# RAISE() is a condition too. It runs only for a row with a > 5.
+@setup rows
+test raise-as-a-condition-in-a-trigger {
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1 WHERE NEW.a > 5 AND RAISE(ABORT, 'a is too big'); END;
+    INSERT INTO t VALUES (5, 1, 'z');
+    SELECT count(*) FROM t;
+}
+expect {
+    5
+}
+
+@setup rows
+test raise-as-a-condition-in-a-trigger-gives-the-error {
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1 WHERE NEW.a > 5 AND RAISE(ABORT, 'a is too big'); END;
+    INSERT INTO t VALUES (5, 9, 'z');
+}
+expect error {
+    a is too big
+}
+
+# A constant after WHEN is computed one time, also if it has a sign, an operator or a function.
+@setup rows
+test case-with-base-compares-with-constants {
+    INSERT INTO t VALUES (5, -7, 'x-7'), (6, 4, NULL);
+    SELECT id, CASE a WHEN -7 THEN 'minus' WHEN +1 THEN 'plus' WHEN 3 + 4 THEN 'sum' WHEN abs(-10) THEN 'abs' WHEN NULL THEN 'null' WHEN id - 2 THEN 'id' ELSE 'else' END FROM t;
+    SELECT id, CASE b WHEN lower('Y') THEN 'y' WHEN 'x' || -7 THEN 'x-7' WHEN CAST(10 AS TEXT) THEN 'ten' WHEN 'X' THEN CASE a WHEN 1 THEN 'x1' WHEN -7 THEN 'x7' END END FROM t;
+    SELECT CASE max(a) WHEN -10 THEN 'minus' WHEN 2 * 5 THEN 'ten' END, count(*) FROM t GROUP BY CASE a WHEN -7 THEN -1 WHEN 7 THEN 1 END ORDER BY 2;
+}
+expect {
+    1|plus
+    2|else
+    3|sum
+    4|abs
+    5|minus
+    6|id
+    1|x1
+    2|y
+    3|
+    4|ten
+    5|x-7
+    6|
+    |1
+    |1
+    ten|4
+}
+
+# A constant that gives an error runs only if no WHEN before it is equal.
+@setup rows
+test case-with-base-does-not-run-a-constant-that-is-not-necessary {
+    SELECT CASE id WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' WHEN 4 THEN 'four' WHEN abs(-9223372036854775808) THEN 'five' END FROM t;
+}
+expect {
+    one
+    two
+    three
+    four
+}
+
+@setup rows
+test case-with-base-gives-the-error-of-a-constant {
+    SELECT CASE id WHEN 1 THEN 'one' WHEN abs(-9223372036854775808) THEN 'two' END FROM t;
+}
+expect error {
+    integer overflow
+}
+
+# As in SQLite, an AND or OR does not read a virtual column that cannot change the result. Here the
+# column g gives an error for the first row.
+test case-when-does-not-read-a-virtual-column-with-an-error {
+    CREATE TABLE v(a, b);
+    INSERT INTO v VALUES (0, -9223372036854775808), (1, -5);
+    ALTER TABLE v ADD COLUMN g AS (abs(b));
+    SELECT CASE WHEN a > 0 AND g = 5 THEN 'yes' ELSE 'no' END, iif(a = 0 OR g > 9, 'yes', 'no') FROM v;
+    SELECT count(*) FILTER (WHERE a > 0 AND g = 5) FROM v;
+}
+expect {
+    no|yes
+    yes|no
+    1
+}
+
+# The constant operand has no effect on the condition. But after GROUP BY, only the complete
+# condition has a value.
+@setup rows
+test condition-with-a-constant-operand-is-a-group-key {
+    SELECT a > 5 AND 1, iif(a > 5 AND 1, 'yes', 'no'), count(*) FILTER (WHERE a > 5 AND 1) FROM t GROUP BY a > 5 AND 1;
+    SELECT 0 OR a > 5, CASE WHEN 0 OR a > 5 OR 0 THEN 'yes' ELSE 'no' END FROM t GROUP BY 0 OR a > 5;
+    SELECT count(*) FROM t GROUP BY a > 5 OR 0 HAVING a > 5 OR 0 OR count(*) > 5;
+}
+expect {
+    |no|0
+    0|no|0
+    1|yes|2
+    |no
+    0|no
+    1|yes
+    2
+}
+
+# The index has only the value of the complete condition, and the query does not read the table.
+@setup rows
+test condition-with-a-constant-operand-is-in-a-covering-index {
+    CREATE INDEX i ON t(a > 5 AND 1);
+    SELECT iif(a > 5 AND 1, 'yes', 'no') FROM t;
+    SELECT count(*) FILTER (WHERE (a > 5 AND 1) OR 0) FROM t;
+}
+expect {
+    no
+    no
+    yes
+    yes
+    2
+}
+
+@setup rows
+test case-when-comparison-in-trigger {
+    CREATE TABLE log(what, old_a);
+    CREATE TRIGGER tr AFTER UPDATE ON t WHEN CASE WHEN NEW.a > 5 THEN 1 END BEGIN
+        INSERT INTO log VALUES (CASE WHEN NEW.a > 10 THEN 'big' ELSE 'mid' END, iif(OLD.a IS NULL, 'null', OLD.a));
+    END;
+    UPDATE t SET a = coalesce(a, 50) + 1;
+    SELECT * FROM log;
+}
+expect {
+    big|null
+    mid|7
+    big|10
+}

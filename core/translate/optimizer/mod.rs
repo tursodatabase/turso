@@ -25,8 +25,7 @@ use crate::{
     namespace::NamespaceId,
     numeric::Numeric,
     schema::{
-        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, Column, Index, IndexColumn,
-        Schema, Table, ROWID_SENTINEL,
+        BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table, ROWID_SENTINEL,
     },
     stats::STATS_TABLE,
     translate::{
@@ -5039,12 +5038,6 @@ fn ephemeral_index_build(
         where_clause,
         resolver,
     );
-    // An automatic index has no key expression and no partial index WHERE
-    // clause. The prefilter is in Index::prefilter.
-    let bound = BoundIndexExpressions {
-        keys: ephemeral_columns.iter().map(|_| None).try_collect()?,
-        where_clause: None,
-    };
     let ephemeral_index = Index {
         name: Ident::internal(format!(
             "ephemeral_{}_{}",
@@ -5065,7 +5058,9 @@ fn ephemeral_index_build(
         index_method: None,
         on_conflict: None,
         constraint: None,
-        bound: Some(bound),
+        // An automatic index has no key expression and no partial index WHERE
+        // clause. The prefilter is in Index::prefilter.
+        bound: None,
     };
 
     Ok(ephemeral_index)

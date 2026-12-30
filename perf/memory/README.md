@@ -258,8 +258,21 @@ rows in memory. `spilled_sorted_rows[100000]` does the same sort with the
 smallest page cache (200 pages), so the sorter writes the rows to a file in
 three sorted runs and merges them. `joined_rows[10000]` joins two tables of
 10,000 rows on a column that has no index, so the join keeps the rows of one
-table in a hash table and probes it once for each row of the other table. The
-workloads are in `src/footprint.rs`.
+table in a hash table and probes it once for each row of the other table.
+`written_pages[N]` writes 1,500 or 6,000 pages in one transaction. The pages
+of the larger one do not fit in the page cache (2,000 pages), so the pager
+writes a part of them to the WAL before the commit. `large_row_writes[1000000]`
+inserts a row with a BLOB of 1 MB and then updates another column of the row.
+The peaks of these two show how many copies of the pages and of the row a
+write keeps. `schema_tables[200]` opens a database that has 200 tables with ten
+columns and three indexes each, so its peak shows the memory of the schema.
+`value_lists[1000]` prepares an `INSERT` of 1,000 rows and a `SELECT` with an
+`IN` list of 1,000 values, so its peak shows the memory of one value while the
+engine compiles a statement. `pushed_rows[10000]` and `pushed_blob[1000000]`
+push 10,000 new rows, and one new row with a BLOB of 1 MB, from a synced
+database to a remote that is a stub. Their peaks show how many copies of the
+changed rows the sync engine keeps. The workloads are in `src/footprint.rs` and
+`src/sync_push.rs`.
 
 ```bash
 cargo test -p memory-benchmark-codspeed --bench footprint -- --test

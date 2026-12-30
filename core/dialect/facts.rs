@@ -108,6 +108,14 @@ pub struct ValueFacts {
     /// it. Example: `SELECT abs(-9223372036854775808) FROM t` returns no rows in SQLite when `t`
     /// is empty. PostgreSQL computes constants when it plans the statement, and fails.
     pub evaluates_failing_constants_when_reached: bool,
+
+    /// Whether AND and OR compute their operands from left to right and stop only at an operand
+    /// that decides the result: FALSE for AND, and TRUE for OR. Example: for
+    /// `CASE WHEN x AND 1 / a > 0 THEN 1 END` with `x` NULL and `a` 0, PostgreSQL divides by zero
+    /// and fails. SQLite stops at the NULL, because the condition cannot be true. In a result
+    /// column, SQLite computes both operands. The first term of a WHERE clause that is not true
+    /// ends the clause in both.
+    pub and_or_stop_only_at_deciding_operand: bool,
 }
 
 /// When foreign keys are checked, and in which order they apply.
@@ -269,6 +277,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     values: ValueFacts {
         nan_is_a_value: false,
         evaluates_failing_constants_when_reached: true,
+        and_or_stop_only_at_deciding_operand: false,
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: false,

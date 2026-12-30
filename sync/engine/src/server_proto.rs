@@ -451,13 +451,14 @@ mod i64_as_str {
 }
 
 mod bytes_as_base64 {
-    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    use base64::{display::Base64Display, engine::general_purpose::STANDARD_NO_PAD, Engine as _};
     use bytes::Bytes;
+    use serde::de::Error as _;
     use serde::{de, ser};
-    use serde::{de::Error as _, Serialize as _};
 
+    /// Writes the text directly to `ser`, because a blob can be large.
     pub(super) fn serialize<S: ser::Serializer>(value: &Bytes, ser: S) -> Result<S::Ok, S::Error> {
-        STANDARD_NO_PAD.encode(value).serialize(ser)
+        ser.collect_str(&Base64Display::new(value, &STANDARD_NO_PAD))
     }
 
     pub(super) fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<Bytes, D::Error> {
@@ -622,5 +623,25 @@ mod pull_updates_tests {
             mvcc_log.ranges[0].crc_seed.as_deref(),
             Some(&[1, 2, 3, 4][..])
         );
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::Value;
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+
+    #[test]
+    fn blob_is_base64_text_without_padding() {
+        for len in [0, 1, 2, 3, 767, 768, 769, 5000] {
+            let bytes = (0..len).map(|i| (i * 7) as u8).collect::<Vec<_>>();
+            let value = Value::Blob {
+                value: bytes.clone().into(),
+            };
+            let json = serde_json::to_string(&value).unwrap();
+            let base64 = STANDARD_NO_PAD.encode(&bytes);
+            assert_eq!(json, format!(r#"{{"type":"blob","base64":"{base64}"}}"#));
+            assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), value);
+        }
     }
 }

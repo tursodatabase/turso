@@ -847,9 +847,9 @@ fn insert_or_replace_expr_index_error_restores_row(tmp_db: TempDatabase) -> anyh
     Ok(())
 }
 
-/// A statement that writes one row has no statement journal, except with RETURNING or ON CONFLICT.
-/// The key of an index and the condition of a partial index can give an error, so they must run
-/// before the first write, also if the statement writes the entry of another index first.
+/// A statement that writes one row and has no RETURNING clause has no statement journal. The key of
+/// an index and the condition of a partial index can give an error, so they must run before the
+/// first write, also if the statement writes the entry of another index first.
 #[turso_macros::test(mvcc)]
 fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -869,8 +869,8 @@ fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> a
             "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1",
             "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1 RETURNING id",
         ] {
-            let has_journal = sql.contains("RETURNING") || sql.contains("ON CONFLICT");
-            assert_eq!(needs_stmt_journal(&conn, sql), has_journal, "{sql}");
+            let has_returning = sql.contains("RETURNING");
+            assert_eq!(needs_stmt_journal(&conn, sql), has_returning, "{sql}");
             let err = conn.execute(sql).expect_err(sql);
             assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
             assert_eq!(
@@ -910,8 +910,8 @@ fn row_that_is_too_large_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result
         "UPDATE t SET a = 5, b = ? WHERE id = 1 RETURNING id",
         "UPDATE t SET a = 5, b = ?",
     ] {
-        let has_journal = sql.contains("RETURNING") || sql.contains("ON CONFLICT");
-        assert_eq!(needs_stmt_journal(&conn, sql), has_journal, "{sql}");
+        let has_returning = sql.contains("RETURNING");
+        assert_eq!(needs_stmt_journal(&conn, sql), has_returning, "{sql}");
         let mut stmt = conn.prepare(sql)?;
         stmt.bind_at(NonZero::<usize>::MIN, Value::from_slice(&largest_value)?)?;
         let err = stmt.run_ignore_rows().expect_err(sql);
@@ -948,7 +948,8 @@ fn failed_index_expression_of_one_row_leaves_no_foreign_key_violation(
     for clause in ["", " RETURNING id", " ON CONFLICT DO NOTHING"] {
         conn.execute("BEGIN")?;
         let sql = format!("INSERT INTO t VALUES (1, -9223372036854775808, 9){clause}");
-        assert_eq!(needs_stmt_journal(&conn, &sql), !clause.is_empty(), "{sql}");
+        let has_returning = clause.contains("RETURNING");
+        assert_eq!(needs_stmt_journal(&conn, &sql), has_returning, "{sql}");
         let err = conn.execute(&sql).expect_err(&sql);
         assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
         conn.execute("COMMIT")?;
@@ -1048,6 +1049,114 @@ fn upsert_or_replace_do_update_unique_failure_no_index_corruption(
     Ok(())
 }
 
+/// An upsert of one row has no statement journal. Its DO UPDATE arm must check
+/// all constraints before it changes an index or the table.
+#[turso_macros::test]
+fn failed_upsert_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE, a TEXT UNIQUE, b INT NOT NULL CHECK (b < 9))",
+    )?;
+    conn.execute("CREATE INDEX t_b ON t(b)")?;
+    conn.execute("INSERT INTO t VALUES(1,'u1','a1',1),(2,'u2','a2',2)")?;
+    conn.execute("BEGIN")?;
+    for (set, message) in [
+        ("b = 5, a = 'a2'", "UNIQUE constraint failed: t.a"),
+        ("u = 'u3', id = 2", "UNIQUE constraint failed: t.id"),
+        ("u = 'u3', b = NULL", "NOT NULL constraint failed: t.b"),
+        ("u = 'u3', b = 10", "CHECK constraint failed: b < 9"),
+    ] {
+        let sql = format!("INSERT INTO t VALUES(9,'u1','a9',3) ON CONFLICT(u) DO UPDATE SET {set}");
+        assert!(!needs_stmt_journal(&conn, &sql), "{sql}");
+        let err = conn.execute(&sql).expect_err(&sql);
+        assert!(format!("{err}").contains(message), "{sql}: {err}");
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+            vec!["1|u1|a1|1", "2|u2|a2|2"],
+            "{sql}"
+        );
+        assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    }
+    conn.execute(
+        "INSERT INTO t VALUES(9,'u1','a9',3) ON CONFLICT(u) DO UPDATE SET b = 8, a = 'a3'",
+    )?;
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+        vec!["1|u1|a3|8", "2|u2|a2|2"]
+    );
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+/// The rollback of a statement journal ends the open SELECTs of the connection. These statements
+/// write one row, so they have no journal and nothing to undo. An open SELECT returns all of its
+/// rows after them.
+#[turso_macros::test(mvcc)]
+fn open_select_continues_after_a_failed_statement_without_a_journal(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE SEQUENCE q")?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)")?;
+    conn.execute("CREATE TABLE s(id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES(1, 1), (2, 2), (3, 3)")?;
+    conn.execute("INSERT INTO s VALUES(1), (2), (3)")?;
+    for failing in [
+        "INSERT INTO t VALUES(1, 9) ON CONFLICT(id) DO UPDATE SET a = 2",
+        "INSERT INTO t VALUES(nextval('q') + 9, 2)",
+        "UPDATE t SET a = nextval('q') * 0 + 2 WHERE id = 1",
+    ] {
+        for sql in ["SELECT id FROM t", "SELECT id FROM s"] {
+            conn.execute("BEGIN")?;
+            conn.execute("UPDATE t SET a = 30 WHERE id = 3")?;
+            let mut select = conn.prepare(sql)?;
+            let mut ids = Vec::new();
+            select.run_with_row_callback(|row| {
+                if ids.is_empty() {
+                    let err = conn.execute(failing).expect_err("a = 2 has a conflict");
+                    assert!(
+                        format!("{err}").contains("UNIQUE constraint failed: t.a"),
+                        "{failing}: {err}"
+                    );
+                }
+                ids.push(row.get::<i64>(0)?);
+                Ok(())
+            })?;
+            assert_eq!(ids, vec![1, 2, 3], "{failing}: {sql}");
+            conn.execute("ROLLBACK")?;
+        }
+    }
+    Ok(())
+}
+
+/// The triggers and the foreign key actions of a DO UPDATE arm run after the
+/// arm wrote its row, so an upsert of one row that has them needs a statement
+/// journal.
+#[turso_macros::test]
+fn upsert_of_one_row_undoes_its_row_after_a_trigger_error(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")?;
+    conn.execute("INSERT INTO t VALUES(1, 1, 1)")?;
+    conn.execute("CREATE TRIGGER tr AFTER UPDATE OF a ON t BEGIN SELECT RAISE(ABORT, 'no'); END")?;
+    let set_a = "INSERT INTO t VALUES(1, 2, 2) ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+    let set_b = "INSERT INTO t VALUES(1, 2, 2) ON CONFLICT(id) DO UPDATE SET b = excluded.b";
+    assert!(needs_stmt_journal(&conn, set_a));
+    // The trigger is not for this column.
+    assert!(!needs_stmt_journal(&conn, set_b));
+    conn.execute("BEGIN")?;
+    conn.execute(set_b)?;
+    let err = conn
+        .execute(set_a)
+        .expect_err("the trigger raises an error");
+    assert!(format!("{err}").contains("no"), "{err}");
+    conn.execute("COMMIT")?;
+    assert_eq!(query_rows(&conn, "SELECT * FROM t"), vec!["1|1|2"]);
+    Ok(())
+}
+
 /// A multi-row upsert that fails on a later row undoes the row that its DO
 /// UPDATE arm changed before, as SQLite 3.54 does. The bundled SQLite 3.50.2
 /// keeps the change, so the differential fuzzer avoids these statements (sql_gen
@@ -1089,7 +1198,8 @@ fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
 /// `Insn::Function`, so it must taint `may_abort` explicitly. Every multi-write
 /// statement that calls `nextval()` — directly, through a column DEFAULT, or
 /// inside a trigger — must require a statement journal, while a single-row
-/// INSERT without triggers still skips it (matching `Insn::Function`).
+/// INSERT without triggers and without ON CONFLICT still skips it (matching
+/// `Insn::Function`).
 #[turso_macros::test(mvcc)]
 fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -1130,6 +1240,83 @@ fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> any
         &conn,
         "INSERT INTO t VALUES (nextval('s'))"
     ));
+    // The write of the sequence comes before the write of the row.
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (nextval('s')) ON CONFLICT DO NOTHING"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t_def(b) VALUES (1) ON CONFLICT DO NOTHING"
+    ));
+    assert!(!needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING"
+    ));
+    Ok(())
+}
+
+/// If an immediate foreign key stops an INSERT, its deferred keys must not count a violation: the
+/// row does not exist, and COMMIT must succeed. An INSERT of one row has no statement journal that
+/// restores the counter.
+#[turso_macros::test(mvcc)]
+fn failed_immediate_foreign_key_leaves_no_deferred_violation(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE p(x PRIMARY KEY)")?;
+    conn.execute("CREATE TABLE other(k)")?;
+    for keys in [
+        "a REFERENCES p DEFERRABLE INITIALLY DEFERRED, b REFERENCES p",
+        "b REFERENCES p, a REFERENCES p DEFERRABLE INITIALLY DEFERRED",
+    ] {
+        conn.execute(format!("CREATE TABLE t({keys})"))?;
+        for on_conflict in ["", " ON CONFLICT DO NOTHING"] {
+            conn.execute("BEGIN")?;
+            conn.execute("INSERT INTO other VALUES (1)")?;
+            let insert = format!("INSERT INTO t(a, b) VALUES (8, 8){on_conflict}");
+            assert!(conn.execute(&insert).is_err(), "{keys}: {insert}");
+            conn.execute("COMMIT")?;
+        }
+        assert!(query_rows(&conn, "SELECT * FROM t").is_empty());
+        conn.execute("DROP TABLE t")?;
+    }
+    assert_eq!(query_rows(&conn, "SELECT count(*) FROM other"), vec!["4"]);
+    Ok(())
+}
+
+/// `nextval()` and `setval()` write the state of the sequence before an upsert writes its row. If
+/// the upsert fails after this write, the transaction keeps the changes of its earlier statements.
+#[turso_macros::test(mvcc)]
+fn upsert_error_after_a_sequence_write_undoes_only_the_upsert(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE SEQUENCE s")?;
+    conn.execute("CREATE TABLE t(x UNIQUE, y, z)")?;
+    conn.execute("INSERT INTO t VALUES (1, 0, 0)")?;
+
+    let failing = "abs(-9223372036854775807 - 1)";
+    for upsert in [
+        format!("INSERT INTO t VALUES (2, nextval('s'), {failing}) ON CONFLICT DO NOTHING"),
+        format!("INSERT INTO t VALUES (2, setval('s', 5), {failing}) ON CONFLICT DO NOTHING"),
+        format!(
+            "INSERT INTO t VALUES (1, 0, 0) ON CONFLICT(x) DO UPDATE \
+             SET z = nextval('s'), y = {failing}"
+        ),
+    ] {
+        conn.execute("BEGIN")?;
+        conn.execute("INSERT INTO t VALUES (10, 0, 0)")?;
+        assert!(conn.execute(&upsert).is_err(), "{upsert}");
+        conn.execute("COMMIT")?;
+        assert_eq!(
+            query_rows(&conn, "SELECT x, y, z FROM t ORDER BY x"),
+            vec!["1|0|0", "10|0|0"],
+            "{upsert}"
+        );
+        conn.execute("DELETE FROM t WHERE x = 10")?;
+    }
     Ok(())
 }
 
@@ -1323,10 +1510,15 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
             ("INSERT INTO t VALUES (1, 2) RETURNING a", true),
             ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING a", true),
             ("INSERT INTO t SELECT a, b FROM t", false),
-            // A DO UPDATE always runs with ABORT.
+            // A DO UPDATE always runs with ABORT. It checks all constraints
+            // before it writes its row, so only an earlier row needs a journal.
             (
                 "INSERT INTO k VALUES (1, 2) ON CONFLICT(x) DO UPDATE SET y = excluded.y",
-                true,
+                false,
+            ),
+            (
+                "INSERT INTO u VALUES (1, 'a') ON CONFLICT(x) DO UPDATE SET y = excluded.y",
+                false,
             ),
             (
                 "INSERT INTO k VALUES (1, 2), (3, 4) ON CONFLICT(x) DO UPDATE SET y = excluded.y",
@@ -1336,7 +1528,14 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 "INSERT INTO k VALUES (1, 2), (3, 4) ON CONFLICT DO NOTHING",
                 true,
             ),
-            ("INSERT INTO u VALUES (1, 'a') ON CONFLICT DO NOTHING", true),
+            (
+                "INSERT INTO u VALUES (1, 'a') ON CONFLICT DO NOTHING",
+                false,
+            ),
+            (
+                "INSERT INTO u VALUES (1, 'a'), (2, 'b') ON CONFLICT DO NOTHING",
+                true,
+            ),
             ("INSERT OR IGNORE INTO k VALUES (1, 2), (3, 4)", false),
             ("INSERT OR FAIL INTO k VALUES (1, 2), (3, 4)", false),
             ("INSERT OR ROLLBACK INTO k VALUES (1, 2), (3, 4)", false),
@@ -1381,6 +1580,33 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
     Ok(())
 }
 
+/// Change data capture writes its record after the row, and this can fail. The error must undo only
+/// the INSERT with ON CONFLICT, and not the transaction.
+#[turso_macros::test]
+fn change_data_capture_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a)")?;
+    for captures_changes in [false, true] {
+        if captures_changes {
+            conn.execute("PRAGMA capture_data_changes_conn('full')")?;
+        }
+        assert_journal_decisions(
+            &conn,
+            &[
+                (
+                    "INSERT INTO t VALUES (1, 2) ON CONFLICT DO NOTHING",
+                    captures_changes,
+                ),
+                (
+                    "INSERT INTO t VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET a = 3",
+                    captures_changes,
+                ),
+            ],
+        );
+    }
+    Ok(())
+}
+
 /// A statement on the child or the parent table of a foreign key can abort
 /// while foreign keys are on.
 #[test]
@@ -1398,6 +1624,12 @@ fn foreign_key_journal_decisions() {
         ("UPDATE parent SET v = 0", true, false),
         // A new rowid can be the rowid of another row.
         ("UPDATE parent SET id = id + 1", true, true),
+        // A foreign key action changes other rows after the DO UPDATE wrote its row.
+        (
+            "INSERT INTO parent VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET id = 3",
+            true,
+            false,
+        ),
         ("DELETE FROM parent", true, false),
         ("DELETE FROM parent WHERE id = 1", true, false),
     ] {

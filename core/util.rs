@@ -16,8 +16,10 @@ use crate::{
     types::{Value, ValueType},
     EncryptionOpts, LimboError, OpenFlags, Result,
 };
+use compact_str::CompactString;
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::future::Future;
 use turso_macros::match_ignore_ascii_case;
@@ -160,10 +162,10 @@ pub(crate) fn identifier_token_for_error(name: &crate::ast::Name) -> String {
 /// `sqlite3AddColumn` does: a name that starts with a quote and has no other
 /// quote characters before its last character loses its first and last
 /// characters, so `[x] INT` becomes `x] IN`. Other names go through [dequote].
-pub(crate) fn column_declared_type(type_name: &str) -> String {
+pub(crate) fn column_declared_type(type_name: &str) -> CompactString {
     match strip_type_name_quotes(type_name) {
-        Some(stripped) => stripped.to_string(),
-        None => dequote(type_name),
+        Some(stripped) => stripped.into(),
+        None => dequote(type_name).into(),
     }
 }
 
@@ -189,12 +191,12 @@ pub(crate) fn is_builtin_strict_type(written_type_name: &str) -> bool {
 /// Removes the quotes around the start of `source` the way SQLite's
 /// `sqlite3Dequote` does: when it starts with a quote character, only the
 /// first quoted token survives, so `"x" < +5` becomes just `x`.
-pub(crate) fn dequote(source: &str) -> String {
+pub(crate) fn dequote(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let close = match bytes.first() {
         Some(&c @ (b'"' | b'\'' | b'`')) => c,
         Some(b'[') => b']',
-        _ => return source.to_string(),
+        _ => return Cow::Borrowed(source),
     };
     let mut i = 1;
     while i < bytes.len() {
@@ -210,10 +212,10 @@ pub(crate) fn dequote(source: &str) -> String {
     }
     let inner = &source[1..i.min(source.len())];
     if close == b']' {
-        inner.to_string()
+        Cow::Borrowed(inner)
     } else {
         let quote = (close as char).to_string();
-        inner.replace(&format!("{quote}{quote}"), &quote)
+        Cow::Owned(inner.replace(&format!("{quote}{quote}"), &quote))
     }
 }
 
@@ -587,8 +589,10 @@ pub(crate) fn try_capture_parameters_column_agnostic(
 /// This function is used to determine whether two expressions are logically
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
+#[inline]
 pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, true, None)
+    // The check of the kinds answers most lookups in the cache of expressions without a call.
+    kinds_can_match(expr1, expr2) && exprs_match(expr1, expr2, true, None)
 }
 
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
@@ -610,6 +614,7 @@ pub(crate) fn schema_expr_is_equivalent(
 
 /// When `self_table` is set, the columns of SELF_TABLE in `expr1` are columns
 /// of `self_table`, as in `bound_to_table(expr1, self_table)`.
+#[turso_macros::spec(ensures: |matches| !*matches || kinds_can_match(expr1, expr2))]
 fn exprs_match(
     expr1: &Expr,
     expr2: &Expr,
@@ -918,6 +923,15 @@ fn exprs_match(
             expr1 == expr2
         }
     }
+}
+
+/// Whether [exprs_match] can match two expressions of these kinds. Different kinds match only
+/// through parentheses.
+#[inline]
+fn kinds_can_match(expr1: &Expr, expr2: &Expr) -> bool {
+    std::mem::discriminant(expr1) == std::mem::discriminant(expr2)
+        || matches!(expr1, Expr::Parenthesized(_))
+        || matches!(expr2, Expr::Parenthesized(_))
 }
 
 /// Whether `typed1` and `typed2` are the same node and their sub-expressions match

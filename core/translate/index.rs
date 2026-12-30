@@ -16,9 +16,9 @@ use crate::translate::{
     emitter::Resolver,
     expr::emit_typed_constraint_values_output,
     expr::{
-        bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
-        translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
-        SelfReference, WalkControl,
+        bind_self_reference, bound_to_table, emit_stored_column, emit_table_column, translate_expr,
+        translate_jump_if_not_true, unwrap_parens, walk_expr_mut, ConditionKind, SelfReference,
+        WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -242,7 +242,7 @@ pub(super) fn translate_create_index(
         // SQLite's sqlite3StringToId: a string alone names a column.
         let mut expr = match base_expr {
             Expr::Literal(ast::Literal::String(name)) => {
-                Expr::Id(ast::Name::exact(crate::util::dequote(name)))
+                Expr::Id(ast::Name::exact(crate::util::dequote(name).into_owned()))
             }
             // The key's own COLLATE is no part of the expression, as in PostgreSQL's IndexElem.
             _ => match term.expr.as_ref() {
@@ -349,7 +349,7 @@ pub(super) fn translate_create_index(
         index_method: index_method.clone(),
         on_conflict: None,
         constraint: None,
-        bound: Some(bound),
+        bound: Some(Box::new(bound)),
     });
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -604,20 +604,14 @@ pub(super) fn emit_refill_index(
         let mut skip_row_label = None;
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
+                ConditionKind::Clause,
+                label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
 
@@ -713,20 +707,14 @@ pub(super) fn emit_refill_index(
         let mut skip_row_label = None;
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
+                ConditionKind::Clause,
+                label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
 
@@ -1208,7 +1196,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: pos,
                 collation,
-                explicit_collation: collation_name.cloned(),
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: column.default.clone(),
                 expr,
             }
@@ -1228,7 +1216,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: EXPR_INDEX_SENTINEL,
                 collation,
-                explicit_collation: collation_name.cloned(),
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: None,
                 expr: Some(expr),
             }
