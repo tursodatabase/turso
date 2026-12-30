@@ -231,7 +231,7 @@ fn plan_of_small_join(
     // has a cheap plan early. "Algorithms for Efficient Top-Down Join
     // Enumeration" (Fender, 2014), section 4.3, gets the first limit from a
     // greedy heuristic in the same way.
-    let order_rules = TableOrderRules::new(join.joined_tables)?;
+    let order_rules = TableOrderRules::new(join)?;
     let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
     let mut quick_plan = written_plan;
     let mut quick_plan_is_greedy = false;
@@ -323,7 +323,7 @@ fn plan_of_large_join(
     members: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<JoinN>> {
-    let order_rules = TableOrderRules::new(join.joined_tables)?;
+    let order_rules = TableOrderRules::new(join)?;
     let mut stages = Stages {
         join,
         members,
@@ -614,7 +614,7 @@ mod tests {
             Ok(())
         }
 
-        let order_rules = TableOrderRules::new(join.joined_tables)?;
+        let order_rules = TableOrderRules::new(join)?;
         let mut lowest_cost = None;
         cost_join_orders(join, &order_rules, &mut Vec::new(), None, &mut lowest_cost)?;
         Ok(lowest_cost)
@@ -675,7 +675,7 @@ mod tests {
     /// The best plan of the search of each join order of `join`.
     fn best_plan_of_each_join_order(join: &JoinSearch) -> Result<Option<JoinN>> {
         let members = join_order_members(join.joined_tables);
-        let order_rules = TableOrderRules::new(join.joined_tables)?;
+        let order_rules = TableOrderRules::new(join)?;
         let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
         let mut access_methods = Vec::new();
         let mut search = Search::new(join, &members, &guidance, &mut access_methods, u64::MAX)?;

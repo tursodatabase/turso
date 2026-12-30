@@ -448,7 +448,7 @@ mod tests {
     ) -> Result<Option<Guidance>> {
         with_join_search(join_types, &[], equal_columns, |join| {
             Guidance::with_limit(
-                &TableOrderRules::new(join.joined_tables)?,
+                &TableOrderRules::new(join)?,
                 &join.where_terms.table_connections,
                 band,
                 max_tasks,

@@ -19,8 +19,8 @@ use compact_str::CompactString;
 
 use super::{
     expr::{
-        bind_names_and_subqueries, find_unqualified_column, for_each_outer_read, walk_expr,
-        BindScope, QueryBindContext, WalkControl,
+        bind_names_and_subqueries, find_unqualified_column, walk_expr, BindScope, QueryBindContext,
+        WalkControl,
     },
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
@@ -2992,36 +2992,7 @@ fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Res
         .joined_tables()
         .split_last()
         .expect("the joined table was just added");
-    if let (Table::Virtual(table), Operation::Scan(Scan::VirtualTable { constraints, .. })) =
-        (&last_table.table, &last_table.op)
-    {
-        if matches!(table.vtab_type, VirtualTableType::Function(_)) {
-            // A function in FROM reads the tables that its arguments name.
-            let mut read_table_ids = Vec::new();
-            for argument in constraints {
-                walk_expr(argument, &mut |expr| {
-                    if let Expr::Column { table, .. } | Expr::RowId { table, .. } = expr {
-                        read_table_ids.push(*table);
-                    }
-                    Ok(WalkControl::Continue)
-                })?;
-            }
-            return Ok(tables_on_its_left
-                .iter()
-                .find(|table| read_table_ids.contains(&table.internal_id))
-                .map(|table| table.identifier.as_str()));
-        }
-    }
-    let Table::FromClauseSubquery(subquery) = &last_table.table else {
-        return Ok(None);
-    };
-    // The subquery is only bound, so the reads of the subqueries in it are not
-    // in its own outer tables yet.
-    let mut read_table_ids = Vec::new();
-    for_each_outer_read(&subquery.plan, &mut |read| {
-        read_table_ids.push(read.internal_id);
-        Ok(())
-    })?;
+    let read_table_ids = last_table.tables_read_by_from_item()?;
     Ok(tables_on_its_left
         .iter()
         .find(|table| read_table_ids.contains(&table.internal_id))

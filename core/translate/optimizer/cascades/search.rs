@@ -613,7 +613,7 @@ mod tests {
     ) -> Result<Option<MemoSummary>> {
         with_join_search(join_types, &[], equal_columns, |join| {
             let members = join_order_members(join.joined_tables);
-            let order_rules = TableOrderRules::new(join.joined_tables)?;
+            let order_rules = TableOrderRules::new(join)?;
             let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
             let size = guidance.memo_size();
             let mut access_methods = Vec::new();
@@ -770,6 +770,23 @@ mod tests {
         Ok(())
     }
 
+    /// `table_0 JOIN table_1 ON table_1.key = table_0.key LEFT JOIN table_2
+    /// ON table_2.key = table_0.key`: the predicate of the outer join reads
+    /// only table 0. Thus table 2 can come before table 1, which is before
+    /// it in the FROM clause.
+    #[test]
+    fn memo_has_the_outer_join_before_a_table_that_its_predicate_does_not_read() -> Result<()> {
+        let memo = search_without_limit(
+            &[None, Some(JoinType::Inner), Some(JoinType::LeftOuter)],
+            &[(0, 1), (0, 2)],
+        )?;
+        assert_eq!(memo.last_tables(&[0, 2]), [2]);
+        assert_eq!(memo.last_tables(&[0, 1]), [0, 1]);
+        assert_eq!(memo.last_tables(&[0, 1, 2]), [1, 2]);
+        assert_eq!(memo.last_tables(&[1, 2]), [] as [usize; 0]);
+        Ok(())
+    }
+
     /// `table_0.key = table_1.key AND table_1.key = table_2.key`: tables 0
     /// and 2 have no join condition, and table 1 has one with each of them.
     /// Thus the memo has no join of tables 0 and 2, and table 1 is not the
@@ -805,7 +822,7 @@ mod tests {
     fn best_plan_of_plans_with_the_same_cost_does_not_depend_on_the_search() -> Result<()> {
         with_join_search(&[None; 3], &[], &[], |join| {
             let members = join_order_members(join.joined_tables);
-            let order_rules = TableOrderRules::new(join.joined_tables)?;
+            let order_rules = TableOrderRules::new(join)?;
             let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
             let mut access_methods = Vec::new();
             let written_plan = plan_in_written_order(join, &members, &mut access_methods)?
@@ -836,7 +853,7 @@ mod tests {
         let equal_columns = [(0, 1), (0, 2), (0, 3), (0, 4)];
         with_join_search(&[None; 5], &rows, &equal_columns, |join| {
             let members = join_order_members(join.joined_tables);
-            let order_rules = TableOrderRules::new(join.joined_tables)?;
+            let order_rules = TableOrderRules::new(join)?;
             let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
             let mut access_methods = Vec::new();
             let mut search = Search::new(join, &members, &guidance, &mut access_methods, u64::MAX)?;

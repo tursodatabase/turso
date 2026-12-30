@@ -73,7 +73,14 @@ Thus the rule makes each left-deep table order, and it makes each expression one
 
 Guidance limits the expressions that the rule makes:
 
-- Outer joins, semi-joins, anti-joins, and `CROSS JOIN` can restrict table movement.
+- The table of a `LEFT JOIN`, a semi-join or an anti-join comes after the tables that its condition reads.
+  A `LATERAL` subquery and a function in `FROM` come after the tables that they read.
+  Such a table can thus come before a table that is before it in the `FROM` clause.
+  These rules come from the conflict detector CD-C of "On the Correct and Complete Enumeration of the Core Search Space" (Moerkotte, Fender and Eich, SIGMOD 2013).
+  A plan that adds one table at each step obeys the conflict rules of CD-C when each table comes after the tables that its condition reads, so the search does not test the conflict rules.
+- If the condition of such a join does not read a table on each side of the join, the table keeps its place after each table that is before it in the `FROM` clause.
+- The right table of a `CROSS JOIN` keeps its place after each table that is before it in the `FROM` clause, as in SQLite.
+- A `RIGHT JOIN` or a `FULL JOIN` keeps its place: the tables before it stay before it, and the tables after it stay after it.
 - Each prefix finishes an available connected component before it starts a cross join.
   This rule prevents repeated scans of unrelated small tables.
   The rule still permits a cross join after the current component is complete.

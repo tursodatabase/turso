@@ -1272,8 +1272,50 @@ fn build_prior_constraint_selectivity(
 }
 
 /// The rules of the joins of a statement about the order of its tables in a
-/// join order. Tables of inner joins can come in each order. A LEFT, RIGHT or
-/// FULL JOIN, a semi join and an anti join keep some tables before others.
+/// join order.
+///
+/// The rules come from the conflict detector CD-C of "On the Correct and
+/// Complete Enumeration of the Core Search Space" (Moerkotte, Fender and
+/// Eich, SIGMOD 2013), section 5.4. The FROM clause is the initial operator
+/// tree of that paper. It is left-deep, and the right input of each operator
+/// is one table. CD-C gives each operator two things:
+///
+/// - Its total eligibility set (TES): the tables that a plan must have
+///   before it can apply the operator. In CD-C this is the syntactic
+///   eligibility set, which has the tables that the predicate of the
+///   operator reads.
+/// - Its conflict rules `T1 -> T2`: a plan that has a table of `T1` must have
+///   each table of `T2`. An operator gets one rule for each operator below
+///   it with which it is not associative (table 2 of the paper), and one for
+///   each with which it is not left-asscom (table 3).
+///
+/// A join order of Turso is left-deep, and each step adds one table. For the
+/// operators that Turso can move, a plan then obeys each conflict rule, so
+/// the search does not test them:
+///
+/// - The operators are the inner join and the cross product, the left outer
+///   join, the semi join and the anti join. Each pair of them is left-asscom,
+///   so that property gives no rule.
+/// - A rule that comes from associativity says: a plan that has the right
+///   table of the operator below also has the tables on the left that the
+///   predicate of that operator reads. These tables are in the TES of that
+///   operator, so the plan added them before that right table.
+///
+/// Thus the table of a left outer join, a semi join or an anti join can
+/// follow the tables that its predicate reads. The same is true for a table
+/// that reads tables on its left (LATERAL): section 6.3 of the paper gives a
+/// dependent join the properties of its join, but it is not commutative.
+/// The table of an inner join can be at each place. The reason is not in
+/// the paper: an inner join of Turso is a cross product and a filter. Each
+/// loop applies the conditions whose tables it has, and it applies them
+/// after it decides the unmatched rows of an outer join. A filter on the
+/// tables that an outer join, a semi join or an anti join keeps gives the
+/// same rows before and after that join.
+///
+/// A search that joins two sets of tables (a bushy plan) must test the
+/// conflict rules.
+///
+/// [required_lhs_by_table] gives the tables that keep a fixed place.
 pub(super) struct TableOrderRules {
     /// For each table, the tables that must come before it. `None` when no
     /// table has such a rule.
@@ -1284,8 +1326,8 @@ pub(super) struct TableOrderRules {
 }
 
 impl TableOrderRules {
-    pub(super) fn new(joined_tables: &[JoinedTable]) -> Result<Self> {
-        let required_before = required_lhs_by_table(joined_tables)?;
+    pub(super) fn new(search: &JoinSearch) -> Result<Self> {
+        let required_before = required_lhs_by_table(search)?;
         if required_before.iter().all(TableMask::is_empty) {
             return Ok(Self {
                 required_before: None,
@@ -1381,7 +1423,7 @@ pub(super) fn greedy_join_plan(
     } = *search;
     let num_tables = joined_tables.len();
 
-    let left_join_deps: HashMap<usize, TableMask> = required_lhs_by_table(joined_tables)?
+    let left_join_deps: HashMap<usize, TableMask> = required_lhs_by_table(search)?
         .into_iter()
         .enumerate()
         .filter(|(_, required)| !required.is_empty())
@@ -1503,12 +1545,16 @@ pub(super) fn greedy_join_plan(
 }
 
 /// For each table, the union of the table masks of the WHERE terms that read it.
+///
+/// A LATERAL table reads tables on its left without a term. This connects it
+/// to these tables as a term does: its join is a dependent join, not a cross
+/// product.
 fn table_connections(
-    num_tables: usize,
+    joined_tables: &[JoinedTable],
     where_terms: &[WhereTermInfo],
 ) -> Result<SmallVec<[TableMask; 1]>> {
     let mut connections: SmallVec<[TableMask; 1]> =
-        smallvec::smallvec![TableMask::default(); num_tables];
+        smallvec::smallvec![TableMask::default(); joined_tables.len()];
     for term in where_terms {
         for table in term.table_mask.iter() {
             if let Some(connected) = connections.get_mut(table) {
@@ -1516,28 +1562,84 @@ fn table_connections(
             }
         }
     }
+    for table in 0..joined_tables.len() {
+        let mut dependent_join = tables_read_by_lateral_table(joined_tables, table)?;
+        if dependent_join.is_empty() {
+            continue;
+        }
+        dependent_join.set(table)?;
+        for connected in dependent_join.iter() {
+            connections[connected].union_with(&dependent_join)?;
+        }
+    }
     Ok(connections)
 }
 
+/// The tables of the FROM clause that the table at position `table` reads,
+/// if it is a LATERAL subquery or a function in FROM that reads tables on
+/// its left. Any other table reads none.
+fn tables_read_by_lateral_table(joined_tables: &[JoinedTable], table: usize) -> Result<TableMask> {
+    let mut read_tables = TableMask::default();
+    let joined_table = &joined_tables[table];
+    if joined_table
+        .join_info
+        .as_ref()
+        .is_some_and(|join_info| join_info.lateral)
+    {
+        for read_table_id in joined_table.tables_read_by_from_item()? {
+            if let Some(read_table) = joined_tables
+                .iter()
+                .position(|table| table.internal_id == read_table_id)
+            {
+                read_tables.set(read_table)?;
+            }
+        }
+    }
+    Ok(read_tables)
+}
+
 /// For each table, the tables that must come before it in any join order.
+/// See [TableOrderRules] for the source of these rules.
+///
+/// - The table of a LEFT JOIN, a semi join or an anti join, and a LATERAL
+///   table, come after the tables of [left_tables_read_by_join].
+/// - If the predicate of such a join is degenerate, the table comes after
+///   each table that is before it in the FROM clause. The paper (section
+///   6.2) wants only a correct plan for such a join.
+/// - The right table of a CROSS JOIN comes after each table that is before
+///   it in the FROM clause, as in SQLite.
+/// - A RIGHT or FULL JOIN keeps its place: each table before it in the FROM
+///   clause comes before its right table, and each table after it comes
+///   after.
 #[turso_macros::spec(ensures: |out| match out {
     // A table that must come after itself or after a later table has no join order.
-    Ok(masks) => masks.len() == joined_tables.len()
+    Ok(masks) => masks.len() == search.joined_tables.len()
         && masks.iter().enumerate().all(|(j, mask)| mask.iter().all(|i| i < j)),
     Err(_) => true,
 })]
-fn required_lhs_by_table(joined_tables: &[JoinedTable]) -> Result<Vec<TableMask>> {
+fn required_lhs_by_table(search: &JoinSearch) -> Result<Vec<TableMask>> {
+    let joined_tables = search.joined_tables;
     let mut required_lhs_by_table = vec![TableMask::default(); joined_tables.len()];
     for (j, joined_table) in joined_tables.iter().enumerate() {
-        // LEFT/FULL OUTER, SEMI, and ANTI joins all require the RHS table
-        // to appear after the LHS table in the join order.
-        if joined_table
+        let Some(join_info) = joined_table
             .join_info
             .as_ref()
-            .is_some_and(|j| j.is_ordering_constrained())
-        {
-            for i in 0..j {
-                required_lhs_by_table[j].set(i)?;
+            .filter(|join_info| join_info.is_ordering_constrained())
+        else {
+            continue;
+        };
+        let keeps_its_place = join_info.no_reorder || join_info.keeps_right_rows();
+        let read_tables = if keeps_its_place {
+            None
+        } else {
+            left_tables_read_by_join(search, j, join_info)?
+        };
+        match read_tables {
+            Some(read_tables) => required_lhs_by_table[j] = read_tables,
+            None => {
+                for i in 0..j {
+                    required_lhs_by_table[j].set(i)?;
+                }
             }
         }
     }
@@ -1553,6 +1655,52 @@ fn required_lhs_by_table(joined_tables: &[JoinedTable]) -> Result<Vec<TableMask>
         }
     }
     Ok(required_lhs_by_table)
+}
+
+/// The tables on the left of the table at position `table` that its join
+/// reads: the tables of the terms of its predicate, and the tables that a
+/// LATERAL subquery or a function in FROM reads. This is the left part of
+/// the TES of the join (see [TableOrderRules]).
+///
+/// `None` if the predicate is degenerate (definition 2 of the paper): it
+/// does not read a table on each side of the join. Also `None` if the join
+/// reads a table that is after its table in the FROM clause, which no
+/// statement does.
+fn left_tables_read_by_join(
+    search: &JoinSearch,
+    table: usize,
+    join_info: &JoinInfo,
+) -> Result<Option<TableMask>> {
+    let JoinSearch {
+        joined_tables,
+        where_terms,
+        planning_context: JoinPlanningContext { where_clause, .. },
+        ..
+    } = *search;
+    let joined_table = &joined_tables[table];
+    let mut read_tables = TableMask::default();
+    for (term, term_info) in where_clause.iter().zip(where_terms.terms.iter()) {
+        let is_of_predicate = if join_info.is_semi_or_anti() {
+            // The conditions of the subquery are the predicate of its join,
+            // and each of them reads the table of the subquery. No loop
+            // tests a consumed term: it is an equality that the optimizer
+            // inferred.
+            !term.consumed && term_info.table_mask.get(table)
+        } else {
+            term.origin.join_origin().and_then(JoinOrigin::outer_table)
+                == Some(joined_table.internal_id)
+        };
+        if is_of_predicate {
+            read_tables.union_with(&term_info.table_mask)?;
+        }
+    }
+    // The right side of a dependent join reads its left side.
+    let reads_both_sides = read_tables.get(table) || join_info.lateral;
+    read_tables.union_with(&tables_read_by_lateral_table(joined_tables, table)?)?;
+    read_tables.clear(table);
+    let is_degenerate = read_tables.is_empty() || !reads_both_sides;
+    let reads_only_left_tables = read_tables.iter().all(|read_table| read_table < table);
+    Ok((!is_degenerate && reads_only_left_tables).then_some(read_tables))
 }
 
 /// The tables that can be the first table of a greedy join order, the one
@@ -1583,7 +1731,7 @@ pub(super) fn first_tables_by_promise(search: &JoinSearch) -> Result<Vec<usize>>
     } = *search;
     let num_tables = joined_tables.len();
     turso_assert_greater_than!(num_tables, 0);
-    let left_join_deps: HashMap<usize, TableMask> = required_lhs_by_table(joined_tables)?
+    let left_join_deps: HashMap<usize, TableMask> = required_lhs_by_table(search)?
         .into_iter()
         .enumerate()
         .filter(|(_, required)| !required.is_empty())
@@ -1911,7 +2059,8 @@ impl WhereTermsInfo {
         num_tables: usize,
     ) -> Result<Self> {
         let terms = build_where_term_info(where_clause, table_references, subqueries, resolver)?;
-        let table_connections = table_connections(num_tables, &terms)?;
+        let joined_tables = &table_references.joined_tables()[..num_tables];
+        let table_connections = table_connections(joined_tables, &terms)?;
         let terms_with_extra_work = where_clause
             .iter()
             .zip(&terms)
@@ -2124,8 +2273,9 @@ pub(super) mod tests {
     /// each entry of `join_types`, in this order. `None` is the join type of
     /// a table after a comma. `table_rows` has the number of rows of each
     /// table, and a table without an entry has no statistics. Each pair of
-    /// `equal_columns` is a WHERE term that makes the columns of two tables
-    /// equal.
+    /// `equal_columns` is a term that makes the columns of two tables equal.
+    /// It is an ON term of the later table of the pair if that table has an
+    /// outer join, and a WHERE term if not.
     pub(in crate::translate::optimizer) fn with_join_search<R>(
         join_types: &[Option<JoinType>],
         table_rows: &[f64],
@@ -2159,11 +2309,20 @@ pub(super) mod tests {
         let where_clause = equal_columns
             .iter()
             .map(|(first, second)| {
-                _create_binary_expr(
+                let mut term = _create_binary_expr(
                     _create_column_expr(joined_tables[*first].internal_id, 0, false),
                     Operator::Equals,
                     _create_column_expr(joined_tables[*second].internal_id, 0, false),
-                )
+                );
+                let later_table = &joined_tables[*first.max(second)];
+                if later_table
+                    .join_info
+                    .as_ref()
+                    .is_some_and(JoinInfo::is_outer)
+                {
+                    term.origin = WhereTermOrigin::Join(JoinOrigin::Outer(later_table.internal_id));
+                }
+                term
             })
             .collect::<Vec<_>>();
         let table_references = TableReferences::new(joined_tables, vec![]);
@@ -2231,6 +2390,86 @@ pub(super) mod tests {
             index_method_candidates: &[],
             cardinality: &cardinality,
         })
+    }
+
+    /// For each table of the statement that [with_join_search] makes, the
+    /// tables that must come before it in a join order.
+    fn tables_before_each_table(
+        join_types: &[Option<JoinType>],
+        equal_columns: &[(usize, usize)],
+    ) -> Result<Vec<Vec<usize>>> {
+        with_join_search(join_types, &[], equal_columns, |join| {
+            let required = required_lhs_by_table(join)?;
+            Ok(required
+                .iter()
+                .map(|tables| tables.iter().collect())
+                .collect())
+        })
+    }
+
+    /// `table_0 JOIN table_1 LEFT JOIN table_2 ON table_2.key = table_0.key`:
+    /// the predicate of the outer join reads only table 0, so table 2 can
+    /// come before table 1.
+    #[test]
+    fn outer_join_table_comes_after_the_tables_that_its_predicate_reads() -> Result<()> {
+        let inner = Some(JoinType::Inner);
+        let left = Some(JoinType::LeftOuter);
+        assert_eq!(
+            tables_before_each_table(&[None, inner, left], &[(0, 2)])?,
+            [vec![], vec![], vec![0]]
+        );
+        // The predicate of the second outer join reads the table of the
+        // first outer join.
+        assert_eq!(
+            tables_before_each_table(&[None, inner, left, left], &[(0, 2), (2, 3)])?,
+            [vec![], vec![], vec![0], vec![2]]
+        );
+        Ok(())
+    }
+
+    /// The conditions of the subquery of a semi join or an anti join are
+    /// WHERE terms that read its table. The table comes after the other
+    /// tables that these terms read.
+    #[test]
+    fn semi_join_table_comes_after_the_tables_that_its_conditions_read() -> Result<()> {
+        let inner = Some(JoinType::Inner);
+        for join_type in [JoinType::Semi, JoinType::Anti] {
+            assert_eq!(
+                tables_before_each_table(&[None, inner, Some(join_type)], &[(1, 2)])?,
+                [vec![], vec![], vec![1]]
+            );
+        }
+        Ok(())
+    }
+
+    /// A join whose predicate reads no table on its left is degenerate. Its
+    /// table comes after each table that is before it in the FROM clause.
+    #[test]
+    fn join_with_a_degenerate_predicate_keeps_its_place() -> Result<()> {
+        let inner = Some(JoinType::Inner);
+        for join_type in [JoinType::LeftOuter, JoinType::Semi, JoinType::Anti] {
+            assert_eq!(
+                tables_before_each_table(&[None, inner, Some(join_type)], &[])?,
+                [vec![], vec![], vec![0, 1]]
+            );
+        }
+        Ok(())
+    }
+
+    /// Each table before a RIGHT or FULL JOIN comes before its right table,
+    /// and each table after it comes after. The predicate of the LEFT JOIN
+    /// that follows reads only table 0.
+    #[test]
+    fn right_and_full_joins_keep_their_place() -> Result<()> {
+        let inner = Some(JoinType::Inner);
+        let left = Some(JoinType::LeftOuter);
+        for join_type in [JoinType::RightOuter, JoinType::FullOuter] {
+            assert_eq!(
+                tables_before_each_table(&[None, inner, Some(join_type), left], &[(0, 2), (0, 3)])?,
+                [vec![], vec![], vec![0, 1], vec![0, 2]]
+            );
+        }
+        Ok(())
     }
 
     /// The table that gives the fewest rows has the most promise as the
