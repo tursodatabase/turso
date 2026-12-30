@@ -483,8 +483,15 @@ impl HashBucket {
         Self { entries: vec![] }
     }
 
+    /// Adds `entry`. A full bucket gets room for half as many entries more, and
+    /// at least for four. The list would double its room, thus the buckets of a
+    /// large table would have room for many entries that never come.
     fn insert(&mut self, entry: HashEntry) -> Result<()> {
-        self.entries.try_push(entry)?;
+        let len = self.entries.len();
+        if len == self.entries.capacity() {
+            self.entries.try_reserve_exact((len / 2).max(4))?;
+        }
+        self.entries.push(entry);
         Ok(())
     }
 
