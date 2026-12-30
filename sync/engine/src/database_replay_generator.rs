@@ -19,7 +19,7 @@ pub struct DatabaseReplayGenerator {
 }
 
 /// SQL and ancillary info required to replay a change type (insert, update, delete) on a given table.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayInfo {
     pub(crate) change_type: DatabaseChangeType,
     pub query: String,

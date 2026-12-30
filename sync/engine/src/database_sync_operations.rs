@@ -19,7 +19,7 @@ use crate::{
     client_proto::{
         LogicalOp, LogicalOpType, LogicalSchemaAction, LogicalSchemaKind, LogicalTxnData,
     },
-    database_replay_generator::{DatabaseReplayGenerator, ReplayInfoCache},
+    database_replay_generator::DatabaseReplayGenerator,
     database_sync_engine::{DataStats, DatabaseSyncEngineOpts},
     database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo},
     database_tape::{
@@ -3035,21 +3035,24 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     };
 
     let mut add_column_step_indices = std::collections::HashSet::new();
-    let mut request = BatchRequestBody::new()?;
-    request.push(&BatchStep {
-        stmt: Stmt {
-            sql: Some("BEGIN IMMEDIATE".to_string()),
-            sql_id: None,
-            args: Vec::new(),
-            named_args: Vec::new(),
-            want_rows: Some(false),
-            replication_index: None,
+    let mut sql_over_http_requests = vec![
+        BatchStep {
+            stmt: Stmt {
+                sql: Some("BEGIN IMMEDIATE".to_string()),
+                sql_id: None,
+                args: Vec::new(),
+                named_args: Vec::new(),
+                want_rows: Some(false),
+                replication_index: None,
+            },
+            condition: None,
         },
-        condition: None,
-    })?;
-    request.push(&step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()))?;
+        step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()),
+    ];
+    // Usually one step for each change, and up to three steps that end the transaction.
+    sql_over_http_requests.reserve_exact(batch_changes.len() + 3);
 
-    let mut replay_infos = ReplayInfoCache::default();
+    let mut replay_infos = Default::default();
     let mut rows_changed: i64 = 0;
     for (i, change) in batch_changes.into_iter().enumerate() {
         let change_id = change.change_id;
@@ -3083,17 +3086,17 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         match transform_result {
             DatabaseRowTransformResult::Skip => panic!("Skip must be handled earlier"),
             DatabaseRowTransformResult::Rewrite(replay) => {
-                request.push(&step(replay.sql, convert_to_args(replay.values)))?
+                sql_over_http_requests.push(step(replay.sql, convert_to_args(replay.values)))
             }
             DatabaseRowTransformResult::Keep => {
-                let replay_info = generator
+                let mut replay_info = generator
                     .cached_replay_info(ctx.coro, &change, &mut replay_infos)
                     .await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
                 // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
                 let is_alter_add_column =
                     replay_info.is_ddl_replay && is_alter_table_add_column(&replay_info.query);
-                let rewritten = if replay_info.is_ddl_replay {
+                if replay_info.is_ddl_replay {
                     // the remote may already have this schema object because another
                     // client pushed its own version of the DDL first - replay CREATE
                     // statements with IF NOT EXISTS so the push stays idempotent.
@@ -3107,14 +3110,17 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // remote schema before choosing what to send, so rewriting the
                     // SQL text (or ignoring specific step errors, as done for ALTER
                     // TABLE ADD COLUMN above) is the only available lever
-                    rewrite_create_ddl_as_if_not_exists(&replay_info.query)
-                } else {
-                    None
-                };
-                let query = rewritten.unwrap_or_else(|| replay_info.query.clone());
-                let values = match change.change {
+                    if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
+                    {
+                        Arc::make_mut(&mut replay_info).query = rewritten;
+                    }
+                }
+                match change.change {
                     DatabaseTapeRowChangeType::Delete { before, key } => {
-                        generator.replay_delete_values(&replay_info, change.id, before, key)?
+                        let values =
+                            generator.replay_delete_values(&replay_info, change.id, before, key)?;
+                        sql_over_http_requests
+                            .push(step(replay_info.query.clone(), convert_to_args(values)))
                     }
                     DatabaseTapeRowChangeType::Insert { after } => {
                         if generator.upsert_needs_null_safe_predelete(&replay_info, &after) {
@@ -3130,46 +3136,57 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                                 after.clone(),
                                 None,
                             )?;
-                            request
-                                .push(&step(delete_info.query, convert_to_args(delete_values)))?;
+                            sql_over_http_requests.push(step(
+                                delete_info.query.clone(),
+                                convert_to_args(delete_values),
+                            ));
                         }
-                        generator.replay_values(
+                        let values = generator.replay_values(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
                             after,
                             None,
                             None,
-                        )
+                        );
+                        sql_over_http_requests
+                            .push(step(replay_info.query.clone(), convert_to_args(values)));
                     }
                     DatabaseTapeRowChangeType::Update {
                         before,
                         after,
                         updates: Some(updates),
-                    } => generator.replay_values(
-                        &replay_info,
-                        replay_info.change_type,
-                        change.id,
-                        after,
-                        Some(updates),
-                        Some(before),
-                    ),
+                    } => {
+                        let values = generator.replay_values(
+                            &replay_info,
+                            replay_info.change_type,
+                            change.id,
+                            after,
+                            Some(updates),
+                            Some(before),
+                        );
+                        sql_over_http_requests
+                            .push(step(replay_info.query.clone(), convert_to_args(values)));
+                    }
                     DatabaseTapeRowChangeType::Update {
                         after,
                         updates: None,
                         ..
-                    } => generator.replay_values(
-                        &replay_info,
-                        replay_info.change_type,
-                        change.id,
-                        after,
-                        None,
-                        None,
-                    ),
-                };
-                request.push(&step(query, convert_to_args(values)))?;
+                    } => {
+                        let values = generator.replay_values(
+                            &replay_info,
+                            replay_info.change_type,
+                            change.id,
+                            after,
+                            None,
+                            None,
+                        );
+                        sql_over_http_requests
+                            .push(step(replay_info.query.clone(), convert_to_args(values)));
+                    }
+                }
                 if is_alter_add_column {
-                    add_column_step_indices.insert(request.steps - 1);
+                    add_column_step_indices.insert(sql_over_http_requests.len() - 1);
                 }
             }
         }
@@ -3180,7 +3197,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         // update turso_sync_last_change_id table with new value before commit
         let next_change_id = last_change_id.unwrap_or(0);
         tracing::info!("push_logical_changes: client_id={client_id}, set pull_gen={source_pull_gen}, change_id={next_change_id}, rows_changed={rows_changed}");
-        request.push(&step(
+        sql_over_http_requests.push(step(
             TURSO_SYNC_UPSERT_LAST_CHANGE_ID.to_string(),
             vec![
                 server_proto::Value::Text {
@@ -3193,59 +3210,15 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     value: next_change_id,
                 },
             ],
-        ))?;
+        ));
     }
-    request.push(&step("COMMIT".to_string(), Vec::new()))?;
+    sql_over_http_requests.push(step("COMMIT".to_string(), Vec::new()));
 
-    let body = request.finish();
-    tracing::debug!("hrana request: {}", String::from_utf8_lossy(&body));
-    let _ = sql_execute_http(ctx, body, &add_column_step_indices).await?;
+    tracing::debug!("hrana request: {:?}", sql_over_http_requests);
+    let replay_hrana_request = batch_request_body(sql_over_http_requests)?;
+
+    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
-}
-
-/// The body of a pipeline request that has one batch of steps. The body has each step only as
-/// JSON text, because the steps of a push have a copy of each value of the changed rows.
-struct BatchRequestBody {
-    json: Vec<u8>,
-    /// The JSON text after the list of steps.
-    tail: String,
-    steps: usize,
-}
-
-impl BatchRequestBody {
-    fn new() -> Result<Self> {
-        let empty = serde_json::to_string(&server_proto::PipelineReqBody {
-            baton: None,
-            requests: vec![StreamRequest::Batch(BatchStreamReq {
-                batch: Batch {
-                    steps: Default::default(),
-                    replication_index: None,
-                },
-            })]
-            .into(),
-        })?;
-        let (head, tail) = empty
-            .split_once("[]")
-            .expect("the list of steps must be in the request");
-        Ok(Self {
-            json: head.as_bytes().to_vec(),
-            tail: tail.to_string(),
-            steps: 0,
-        })
-    }
-
-    fn push(&mut self, step: &BatchStep) -> Result<()> {
-        self.json.push(if self.steps == 0 { b'[' } else { b',' });
-        serde_json::to_writer(&mut self.json, step)?;
-        self.steps += 1;
-        Ok(())
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.json.push(b']');
-        self.json.extend_from_slice(self.tail.as_bytes());
-        self.json
-    }
 }
 
 pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
@@ -3286,7 +3259,7 @@ pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
         Ok(())
     };
 
-    let mut replay_infos = ReplayInfoCache::default();
+    let mut replay_infos = Default::default();
     for change in changes {
         let replay_info = generator
             .cached_replay_info(ctx.coro, change, &mut replay_infos)
@@ -3873,6 +3846,35 @@ pub(crate) async fn reset_wal_file<Ctx>(
     // watermark, which would corrupt the next rollback.
     sync_file(coro, &wal).await?;
     Ok(())
+}
+
+/// Makes the body of a pipeline request that runs `steps` in one batch. Each step is freed when
+/// its text is complete, because the steps of a push have all the values of the changed rows.
+fn batch_request_body(steps: Vec<BatchStep>) -> Result<Vec<u8>> {
+    let request_without_steps = serde_json::to_string(&server_proto::PipelineReqBody {
+        baton: None,
+        requests: vec![StreamRequest::Batch(BatchStreamReq {
+            batch: Batch {
+                steps: Default::default(),
+                replication_index: None,
+            },
+        })]
+        .into(),
+    })?;
+    let (before_steps, after_steps) = request_without_steps
+        .split_once("[]")
+        .expect("the empty list of steps must be in the request");
+    let mut body = before_steps.as_bytes().to_vec();
+    body.push(b'[');
+    for (i, step) in steps.into_iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, &step)?;
+    }
+    body.push(b']');
+    body.extend_from_slice(after_steps.as_bytes());
+    Ok(body)
 }
 
 /// Sends `body`, the JSON text of a [server_proto::PipelineReqBody].
@@ -6579,7 +6581,7 @@ mod tests {
 
     #[test]
     fn batch_request_body_is_the_json_of_the_request() {
-        use super::BatchRequestBody;
+        use super::batch_request_body;
         use server_proto::{Batch, BatchCond, BatchStep, BatchStreamReq, Stmt, StreamRequest};
 
         let step = |sql: &str, args, condition| BatchStep {
@@ -6610,10 +6612,7 @@ mod tests {
             ),
             step("COMMIT", Vec::new(), None),
         ];
-        let mut body = BatchRequestBody::new().unwrap();
-        for step in &steps {
-            body.push(step).unwrap();
-        }
+        let body = batch_request_body(steps.to_vec()).unwrap();
         let request = server_proto::PipelineReqBody {
             baton: None,
             requests: vec![StreamRequest::Batch(BatchStreamReq {
@@ -6625,7 +6624,7 @@ mod tests {
             .into(),
         };
         assert_eq!(
-            String::from_utf8(body.finish()).unwrap(),
+            String::from_utf8(body).unwrap(),
             serde_json::to_string(&request).unwrap()
         );
     }
