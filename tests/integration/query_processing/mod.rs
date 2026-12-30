@@ -6,6 +6,7 @@ mod test_hash_join_materialization;
 mod test_in_seek;
 mod test_is_seek;
 mod test_join_order;
+mod test_large_join;
 mod test_materialized_view_commit;
 mod test_multi_index_scan;
 mod test_read_path;

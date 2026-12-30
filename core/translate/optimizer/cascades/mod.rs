@@ -107,6 +107,31 @@ const TASKS_PER_COST_UNIT: f64 = 2.0;
 /// The width of the [Band] of a stage of [plan_of_large_join].
 const BAND_WIDTH: usize = 2;
 
+/// The width of the [Band] of one stage of [plan_of_large_join]: the stage
+/// after the first stage of [BAND_WIDTH] that finds no better plan.
+///
+/// "Adaptive Optimization of Very Large Join Queries" (Neumann and Radke,
+/// SIGMOD 2018), section 4.3, gives the reason for a larger width: the
+/// search cannot move a table more than `k` places, and with a larger `k`
+/// it "has much more freedom to correct mistakes the greedy phase has
+/// introduced". The same section says that `k` controls the time of the
+/// search. A stage of this width does 1.2 to 3.5 times the tasks of a stage
+/// of [BAND_WIDTH].
+///
+/// The width, and the rule that one stage has it, are from this
+/// implementation. Queries 33a and 33b of the Join Order Benchmark show the
+/// need: their stages of [BAND_WIDTH] end at a plan that costs 2.7 and 3.9
+/// times the plan that the stages find with one stage of this width.
+///
+/// Two larger searches gave no better plan for the nine queries of that
+/// benchmark with more than [GREEDY_JOIN_THRESHOLD] tables: a stage of this
+/// width after each stage that finds no better plan, and stages of a width
+/// of 4 and more for the tasks that remain. With statistics, the plans were
+/// the same. Without statistics, where only [MAX_TASKS_OF_STAGES] limits
+/// the stages, the best plan cost at most 0.06% less, and the stages did
+/// 1.3 and 3.8 times the tasks.
+const WIDE_BAND_WIDTH: usize = 3;
+
 /// Find the best plan that joins `joined_tables`. `planning_context` holds
 /// the inputs of the statement, and the choices that change the cost of a
 /// table read, such as an order target for sort elimination or simple MIN/MAX
@@ -289,7 +314,8 @@ fn plan_of_small_join(
 ///    memo of the join orders near the quick plan for better plans. Neumann
 ///    and Radke (section 4.3) start from one greedy plan and make it better
 ///    in the same way, with a more expensive algorithm on a part of the
-///    plan. The [Band] is that part.
+///    plan. The [Band] is that part. A wider band follows a stage that
+///    finds no better plan ([WIDE_BAND_WIDTH]).
 /// 3. The stage of each join order, when its memo is small enough for the
 ///    tasks that remain. "Adaptive Optimization of Very Large Join Queries"
 ///    (Neumann and Radke, SIGMOD 2018), section 4.1, decides in the same
@@ -371,8 +397,7 @@ fn plan_of_large_join(
             tasks_left,
         )?;
         if let Some(guidance) = guidance {
-            let (plan, _) =
-                stages.better_plan(&guidance, false, &best_plan, access_methods_arena)?;
+            let (plan, _) = stages.better_plan(&guidance, 0, &best_plan, access_methods_arena)?;
             if let Some(plan) = plan {
                 best_plan = plan;
             }
@@ -424,9 +449,11 @@ impl Stages<'_, '_, '_> {
     /// plan so far as its guidance, and the cost of that plan as its cost
     /// limit. The monograph (section 2.4) gives guidance as the way to make
     /// stages. Thus the best plan never becomes worse. When a stage finds a
-    /// better plan, the next stage looks around that plan. The stages end
-    /// when a stage finds no better plan, or when the stages did the tasks
-    /// that the cost of the best plan so far permits.
+    /// better plan, the next stage looks around that plan with a band of
+    /// [BAND_WIDTH]. The first time that a stage finds no better plan, one
+    /// stage of [WIDE_BAND_WIDTH] looks around the same plan. The stages
+    /// end the next time that a stage finds no better plan, or when the
+    /// stages did the tasks that the cost of the best plan so far permits.
     ///
     /// The arena ends with the access methods of the returned plan after
     /// [Stages::arena_base].
@@ -437,39 +464,51 @@ impl Stages<'_, '_, '_> {
     ) -> Result<(JoinN, bool)> {
         let mut looked_at_each_order = false;
         let mut is_done = false;
+        let mut width = BAND_WIDTH;
+        let mut used_wide_band = false;
         loop {
             // A stage adds the access methods of each plan that it keeps.
             keep_only_plan(access_methods_arena, self.arena_base, &mut plan);
             if is_done || self.tasks_done >= max_tasks_of_stages(&plan) {
                 break;
             }
-            let band = Band::new(plan.table_numbers(), BAND_WIDTH)?;
+            let band = Band::new(plan.table_numbers(), width)?;
             let guidance = Guidance::new(
                 self.order_rules,
                 &self.join.where_terms.table_connections,
                 Some(&band),
             )?;
             let (better_plan, has_ended) =
-                self.better_plan(&guidance, true, &plan, access_methods_arena)?;
+                self.better_plan(&guidance, width, &plan, access_methods_arena)?;
             // A band that refused no join did not limit the stage.
             looked_at_each_order = has_ended && !band.refused_tables();
-            is_done = looked_at_each_order || better_plan.is_none();
-            if let Some(better_plan) = better_plan {
-                plan = better_plan;
+            match better_plan {
+                Some(better_plan) => {
+                    plan = better_plan;
+                    width = BAND_WIDTH;
+                }
+                // The stage looked at each join order of its band. A wider
+                // band has more join orders.
+                None if has_ended && !used_wide_band => {
+                    width = WIDE_BAND_WIDTH;
+                    used_wide_band = true;
+                }
+                None => is_done = true,
             }
+            is_done |= looked_at_each_order;
         }
         Ok((plan, looked_at_each_order))
     }
 
     /// One stage: search the memo of the join orders that `guidance` permits
-    /// for a plan that costs less than `plan`. `is_near_plan` tells if these
-    /// are only the join orders near `plan`. The tasks that remain are the
-    /// limit of the stage. Return the better plan, and `false` if the limit
-    /// stopped the stage.
+    /// for a plan that costs less than `plan`. `band_width` is the width of
+    /// the band of the guidance, or 0 when the guidance permits each join
+    /// order. The tasks that remain are the limit of the stage. Return the
+    /// better plan, and `false` if the limit stopped the stage.
     fn better_plan(
         &mut self,
         guidance: &Guidance,
-        is_near_plan: bool,
+        band_width: usize,
         plan: &JoinN,
         access_methods_arena: &mut Vec<AccessMethod>,
     ) -> Result<(Option<JoinN>, bool)> {
@@ -491,7 +530,8 @@ impl Stages<'_, '_, '_> {
         let better_plan = search.best_plan(all_tables, None, limit);
         tracing::debug!(
             tables = self.members.len(),
-            is_near_best_plan = is_near_plan,
+            is_near_best_plan = band_width > 0,
+            band_width,
             tasks = search.tasks_done(),
             has_ended,
             cost = limit.0,

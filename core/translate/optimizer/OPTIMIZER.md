@@ -124,8 +124,12 @@ A join of more than 12 tables has these stages:
    The memo search looks at the table orders near the best plan so far.
    A table of such a table order is at most two places from its place in that plan.
    When a stage finds a better plan, the next stage looks near that plan.
+   The first time that a stage finds no better plan, one stage looks at the table orders in which a table is at most three places from its place.
+   The stages end the next time that a stage finds no better plan.
    This is the idea of Iterative Dynamic Programming, as "Adaptive Optimization of Very Large Join Queries" (Neumann and Radke, SIGMOD 2018) uses it.
-   The limit of two places for a left-deep plan is a decision of this optimizer.
+   That paper says that a larger limit gives the search more freedom to correct the mistakes of the greedy plan, and that it costs more time.
+   The limits of two and three places for a left-deep plan, and the rule that one stage has the larger limit, are decisions of this optimizer.
+   The comment of `WIDE_BAND_WIDTH` in `cascades/mod.rs` has the measurements.
 3. The memo search of each table order, when its memo is small enough for the tasks that remain.
    Thus a join of many tables with few join conditions gets the complete search.
 
