@@ -36,11 +36,19 @@ fn scalar_subqueries_run_on_a_worker_stack() {
 #[test]
 fn long_union_chain_runs_on_a_worker_stack() {
     on_stack(WORKER_STACK, |conn| {
-        let sql = format!(
+        for terms in [120, 512] {
+            let sql = format!(
+                "SELECT count(*) FROM ({}) AS terms",
+                vec!["SELECT 1"; terms].join(" UNION ALL ")
+            );
+            conn.execute(sql).unwrap();
+        }
+        let too_long = format!(
             "SELECT count(*) FROM ({}) AS terms",
-            vec!["SELECT 1"; 120].join(" UNION ALL ")
+            vec!["SELECT 1"; 1000].join(" UNION ALL ")
         );
-        conn.execute(sql).unwrap();
+        assert_eq!(conn.execute(too_long).unwrap_err().sqlstate, "54001");
+        conn.execute("SELECT 42::bigint").unwrap();
     });
 }
 

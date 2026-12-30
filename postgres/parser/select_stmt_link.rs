@@ -39,10 +39,11 @@ impl Message for SelectStmtLink {
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
         // A chain of SelectStmt.larg messages has no Node at which the
-        // decoder can renew Prost's count budget. Check the stack before
-        // either child can descend into another SelectStmt.
+        // decoder can renew Prost's count budget. Check the actual stack at
+        // each link. The later translation flattens this chain, so it does
+        // not need extra reserve for each link.
         if tag == 19 || tag == 20 {
-            let guard = turso_ast::stack::Guard::reserve(2 * 1024).map_err(DecodeError::new)?;
+            let guard = turso_ast::stack::Guard::enter().map_err(DecodeError::new)?;
             let ctx = if guard.measured() {
                 DecodeContext::default()
             } else {
