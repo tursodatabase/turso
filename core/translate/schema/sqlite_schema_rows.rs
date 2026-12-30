@@ -179,7 +179,11 @@ impl Catalog for SqliteCatalog {
         table: &BTreeTable,
         stored_name: &str,
     ) -> Result<BTreeTable> {
-        dialect.parse_table_sql(schema, &table.stored_sql_as(stored_name), table.root_page)
+        dialect.stored_sql().parse_table_sql(
+            schema,
+            &table.stored_sql_as(stored_name),
+            table.root_page,
+        )
     }
 
     /// Builds each object from the text of its row, which the dialect of `connection`
@@ -352,13 +356,21 @@ fn table_sql(
     };
     match table.text {
         TableText::FromSelect(sql) => Ok(sql.to_string()),
-        TableText::Rewritten => dialect.format_rewritten_table_sql(&ast::Stmt::CreateTable {
-            temporary: table.temporary,
-            if_not_exists: table.if_not_exists,
-            tbl_name: name_in_sql,
-            body: table.body.clone(),
-        }),
-        TableText::Statement(input) => dialect.format_table_sql(input, &name_in_sql, table.body),
+        TableText::Rewritten => {
+            dialect
+                .stored_sql()
+                .format_rewritten_table_sql(&ast::Stmt::CreateTable {
+                    temporary: table.temporary,
+                    if_not_exists: table.if_not_exists,
+                    tbl_name: name_in_sql,
+                    body: table.body.clone(),
+                })
+        }
+        TableText::Statement(input) => {
+            dialect
+                .stored_sql()
+                .format_table_sql(input, &name_in_sql, table.body)
+        }
     }
 }
 
@@ -383,6 +395,7 @@ fn emit_create_index_row(
     let sql = resolver
         .catalog
         .dialect
+        .stored_sql()
         .format_index_sql(index, sql, &idx_name, &tbl_name)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);

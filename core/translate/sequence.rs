@@ -129,7 +129,11 @@ fn emit_sequence_initial_row(
     // Open the newly-created table by its root page register and insert the initial row.
     // This is a SQLite table, so the dialect reads its SQL with engine types.
     let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
-        resolver.catalog.dialect.parse_table_sql(schema, &sql, 0)
+        resolver
+            .catalog
+            .dialect
+            .stored_sql()
+            .parse_table_sql(schema, &sql, 0)
     })?);
     let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
     program.emit_insn(Insn::OpenWrite {

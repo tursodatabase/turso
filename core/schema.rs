@@ -3659,7 +3659,7 @@ impl Schema {
                     };
                     self.add_virtual_table(NamespaceId::ROOT, vtab)?;
                 } else {
-                    let table = dialect.parse_table_sql(self, sql, root_page)?;
+                    let table = dialect.stored_sql().parse_table_sql(self, sql, root_page)?;
                     self.add_stored_table(table, name, root_page, unbuilt)?;
                 }
             }
@@ -8390,7 +8390,7 @@ impl Index {
         table: &BTreeTable,
         schema: &Schema,
     ) -> Result<Index> {
-        let cmd = dialect.parse_index_sql(sql)?;
+        let cmd = dialect.stored_sql().parse_index_sql(sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateIndex {
                 idx_name,

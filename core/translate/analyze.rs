@@ -219,7 +219,11 @@ pub(super) fn translate_analyze(
         // The root_page==0 is false, but we don't rely on it, and there's no
         // way to initialize it with a correct value.
         sqlite_stat1_btreetable = Arc::new(resolver.with_schema(database_id, |schema| {
-            resolver.catalog.dialect.parse_table_sql(schema, sql, 0)
+            resolver
+                .catalog
+                .dialect
+                .stored_sql()
+                .parse_table_sql(schema, sql, 0)
         })?);
         sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
 

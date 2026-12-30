@@ -1085,7 +1085,7 @@ fn prepare_on_target(
 }
 
 fn table_sql_for_vacuum_replay(target_conn: &Arc<Connection>, sql: &str) -> Result<String> {
-    target_conn.dialect().table_sql_for_replay(sql)
+    target_conn.dialect().stored_sql().table_sql_for_replay(sql)
 }
 
 // Build the SELECT and INSERT SQL strings for copying a table's data.

@@ -68,6 +68,28 @@ impl Dialect for TestDialect {
         }
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        if name.eq_ignore_ascii_case("nvl") {
+            return turso_core::dialect::resolve_builtin_function("coalesce", arg_count);
+        }
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
+        options.native_module(
+            "test_catalog",
+            VTabKind::TableValuedFunction,
+            TestCatalogTable,
+        )
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for TestDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -104,21 +126,6 @@ impl Dialect for TestDialect {
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        if name.eq_ignore_ascii_case("nvl") {
-            return turso_core::dialect::resolve_builtin_function("coalesce", arg_count);
-        }
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
-
-    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
-        options.native_module(
-            "test_catalog",
-            VTabKind::TableValuedFunction,
-            TestCatalogTable,
-        )
-    }
 }
 
 /// Stores table definitions in syntax that SQLite cannot parse and always
@@ -139,6 +146,17 @@ impl Dialect for StrictTestDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for StrictTestDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -173,10 +191,6 @@ impl Dialect for StrictTestDialect {
         stmt: &turso_core::ast::Stmt,
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
 }
 
@@ -560,6 +574,17 @@ impl Dialect for NoFunctionsDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
+        Ok(None)
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for NoFunctionsDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -596,10 +621,6 @@ impl Dialect for NoFunctionsDialect {
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
-
-    fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
-        Ok(None)
-    }
 }
 
 /// A dialect that resolves the built-in names but runs `upper` its own
@@ -617,6 +638,30 @@ impl Dialect for ShoutingUpperDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn call_scalar(
+        &self,
+        context: &ScalarFuncContext<'_>,
+        func: &ScalarFunc,
+        args: &[Register],
+    ) -> Result<Value> {
+        let value = turso_core::dialect::call_builtin_scalar(context, func, args)?;
+        if !matches!(func, ScalarFunc::Upper) {
+            return Ok(value);
+        }
+        Ok(Value::build_text(format!("{value}!")))
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for ShoutingUpperDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -648,23 +693,6 @@ impl Dialect for ShoutingUpperDialect {
         stmt: &turso_core::ast::Stmt,
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
-
-    fn call_scalar(
-        &self,
-        context: &ScalarFuncContext<'_>,
-        func: &ScalarFunc,
-        args: &[Register],
-    ) -> Result<Value> {
-        let value = turso_core::dialect::call_builtin_scalar(context, func, args)?;
-        if !matches!(func, ScalarFunc::Upper) {
-            return Ok(value);
-        }
-        Ok(Value::build_text(format!("{value}!")))
     }
 }
 
@@ -968,6 +996,17 @@ impl Dialect for OwnTextDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for OwnTextDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -1033,10 +1072,6 @@ impl Dialect for OwnTextDialect {
         };
         Ok(StoredRewrite::Text(format!("{}{rewritten}", Self::PREFIX)))
     }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
 }
 
 /// An ALTER TABLE fails when the dialect's new text does not parse, and the old text stays.
@@ -1085,6 +1120,13 @@ struct UnreadableRewriteDialect;
 
 #[turso_macros::delegate(to = OwnTextDialect)]
 impl Dialect for UnreadableRewriteDialect {
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = OwnTextDialect)]
+impl turso_core::dialect::StoredSql for UnreadableRewriteDialect {
     fn rewrite_stored_table_sql(
         &self,
         sql: &str,
@@ -3100,6 +3142,17 @@ mod typing {
             Ok(statement.to_string())
         }
 
+        fn checks(&self) -> &dyn DialectChecks {
+            self
+        }
+
+        fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+            self
+        }
+    }
+
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+    impl turso_core::dialect::StoredSql for TypingDialect {
         // Stored tables get their column types from this dialect, not the forwarded one.
         // SQLite tables keep engine types, because untyped engine statements read them.
         fn parse_table_sql(
@@ -3115,10 +3168,6 @@ mod typing {
                 return SqliteDialect.parse_table_sql(schema, sql, root_page);
             }
             BTreeTable::from_stored_sql(self, sql, root_page, false)
-        }
-
-        fn checks(&self) -> &dyn DialectChecks {
-            self
         }
     }
 
@@ -9718,6 +9767,13 @@ impl Dialect for DialectWithAStateTable {
         &CatalogWithAStateTable
     }
 
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for DialectWithAStateTable {
     fn parse_table_sql(
         &self,
         schema: &turso_core::schema::Schema,

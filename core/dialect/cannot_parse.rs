@@ -82,30 +82,6 @@ impl Dialect for DialectThatCannotParse {
         error.into_sqlite_error()
     }
 
-    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        reject_postgres_table_sql(sql)?;
-        BTreeTable::from_stored_sql(self, sql, root_page, false)
-    }
-
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        reject_postgres_table_sql(sql)?;
-        parse_table_sql_ast(self, sql)
-    }
-
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        reject_postgres_table_sql(sql)?;
-        table_sql_for_replay(self, sql)
-    }
-
-    fn format_table_sql(
-        &self,
-        _input: &str,
-        tbl_name: &QualifiedName,
-        body: &CreateTableBody,
-    ) -> Result<String> {
-        format_table_sql(tbl_name, body)
-    }
-
     fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
@@ -113,42 +89,6 @@ impl Dialect for DialectThatCannotParse {
         _typer: &dyn DialectTyper,
     ) -> Result<String> {
         unreachable!("a dialect without a typer records no calls")
-    }
-
-    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
-        crate::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    // Every stored table is SQLite text.
-    fn rewrite_stored_table_sql(
-        &self,
-        _sql: &str,
-        _change: &crate::dialect::TableChange<'_>,
-    ) -> Result<crate::dialect::StoredRewrite> {
-        Ok(crate::dialect::StoredRewrite::ByEngine)
-    }
-
-    fn format_index_sql(
-        &self,
-        _index: &crate::dialect::CreateIndex<'_>,
-        engine_sql: String,
-        _idx_name: &ast::Name,
-        _tbl_name: &ast::Name,
-    ) -> Result<String> {
-        Ok(engine_sql)
-    }
-
-    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
-        crate::dialect::parse_statement(self, sql)
-    }
-
-    // Every stored index is SQLite text.
-    fn rewrite_stored_index_sql(
-        &self,
-        _sql: &str,
-        _change: &crate::dialect::TableChange<'_>,
-    ) -> Result<crate::dialect::StoredRewrite> {
-        Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
@@ -310,6 +250,72 @@ impl Dialect for DialectThatCannotParse {
 
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
+    }
+
+    fn stored_sql(&self) -> &dyn crate::dialect::StoredSql {
+        self
+    }
+}
+
+impl crate::dialect::StoredSql for DialectThatCannotParse {
+    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
+        reject_postgres_table_sql(sql)?;
+        BTreeTable::from_stored_sql(self, sql, root_page, false)
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        reject_postgres_table_sql(sql)?;
+        parse_table_sql_ast(self, sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        reject_postgres_table_sql(sql)?;
+        table_sql_for_replay(self, sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        _input: &str,
+        tbl_name: &QualifiedName,
+        body: &CreateTableBody,
+    ) -> Result<String> {
+        format_table_sql(tbl_name, body)
+    }
+
+    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
+        crate::dialect::format_rewritten_table_sql(self, stmt)
+    }
+
+    // Every stored table is SQLite text.
+    fn rewrite_stored_table_sql(
+        &self,
+        _sql: &str,
+        _change: &crate::dialect::TableChange<'_>,
+    ) -> Result<crate::dialect::StoredRewrite> {
+        Ok(crate::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn format_index_sql(
+        &self,
+        _index: &crate::dialect::CreateIndex<'_>,
+        engine_sql: String,
+        _idx_name: &ast::Name,
+        _tbl_name: &ast::Name,
+    ) -> Result<String> {
+        Ok(engine_sql)
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        crate::dialect::parse_statement(self, sql)
+    }
+
+    // Every stored index is SQLite text.
+    fn rewrite_stored_index_sql(
+        &self,
+        _sql: &str,
+        _change: &crate::dialect::TableChange<'_>,
+    ) -> Result<crate::dialect::StoredRewrite> {
+        Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 }
 

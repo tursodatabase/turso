@@ -1,0 +1,29 @@
+# Bans a call of Dialect::stored_sql outside the code of the catalog that keeps SQL text.
+# The SQL text of a table or an index is how the catalog of SQLite stores it. A dialect
+# with a catalog of its own, such as the PostgreSQL frontend, must be able to store no
+# text. Code that needs a stored object asks the catalog (Catalog in
+# core/dialect/catalog.rs), which decides how it reads and writes the object.
+#
+# The files under `ignores` are the code of the catalog of SQLite, and four files that
+# still read the text themselves.
+# FIXME(pg-stored-text): core/schema.rs, core/translate/analyze.rs,
+# core/translate/sequence.rs and core/vdbe/vacuum.rs still call it. Give each a method
+# of the catalog, and remove the file from `ignores`.
+id: stored-sql-only-in-catalog
+language: rust
+severity: error
+message: "Ask the catalog of the dialect (Catalog in core/dialect/catalog.rs) for the stored object; do not read or write its SQL text here."
+files:
+  - core/**
+ignores:
+  - core/dialect/**
+  - core/schema/stored_text.rs
+  - core/translate/schema/sqlite_schema_rows.rs
+  - core/translate/schema/sqlite_schema_alter_rows.rs
+  - core/translate/schema/sqlite_schema_alter_text.rs
+  - core/schema.rs
+  - core/translate/analyze.rs
+  - core/translate/sequence.rs
+  - core/vdbe/vacuum.rs
+rule:
+  pattern: "$D.stored_sql()"
