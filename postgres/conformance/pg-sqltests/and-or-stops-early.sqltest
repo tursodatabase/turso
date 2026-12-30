@@ -51,7 +51,7 @@ expect @tursopg error {
     division by zero
 }
 
-# The conditions of CASE and FILTER stop early.
+# The conditions of CASE and FILTER stop early, also in a truth test.
 @setup zero
 test condition-of-case-stops-early {
     SELECT CASE WHEN a > 0 AND 1 / a > 0 THEN 1 ELSE 0 END,
@@ -68,4 +68,29 @@ test condition-of-filter-stops-early {
 }
 expect {
     0
+}
+
+@setup zero
+test truth-test-of-a-condition-stops-early {
+    SELECT CASE WHEN (a > 0 AND 1 / a > 0) IS TRUE THEN 1 ELSE 0 END,
+           CASE WHEN (a > 0 AND 1 / a > 0) IS NOT TRUE THEN 1 ELSE 0 END,
+           CASE WHEN (a > 0 AND 1 / a > 0) IS FALSE THEN 1 ELSE 0 END,
+           CASE WHEN (a = 0 OR 1 / a > 0) IS NOT FALSE THEN 1 ELSE 0 END FROM t;
+    SELECT count(*) FROM t WHERE (a > 0 AND 1 / a > 0) IS NOT TRUE;
+}
+expect {
+    0|1|1|1
+    1
+}
+
+test truth-test-of-null-in-a-condition {
+    CREATE TABLE b (id int, x bool);
+    INSERT INTO b VALUES (1, true), (2, false), (3, NULL);
+    SELECT id, CASE WHEN x IS TRUE THEN 1 ELSE 0 END, CASE WHEN x IS NOT TRUE THEN 1 ELSE 0 END,
+           CASE WHEN x IS FALSE THEN 1 ELSE 0 END, CASE WHEN x IS NOT FALSE THEN 1 ELSE 0 END FROM b ORDER BY id;
+}
+expect {
+    1|1|0|0|1
+    2|0|1|1|0
+    3|0|1|0|1
 }
