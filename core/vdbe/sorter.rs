@@ -298,6 +298,11 @@ impl Sorter {
                         // Sort ascending then reverse - we pop from end so this gives ascending output.
                         // NOTE: We can't just sort descending because stable sort preserves insertion
                         // order for equal elements, and descending sort doesn't reverse equal elements.
+                        //
+                        // The list has room for up to two times as many records. No record comes
+                        // after the sort starts, so the list gives this room back before the sort
+                        // allocates memory for its work.
+                        self.records.shrink_to_fit();
                         self.sort_records()?;
                         self.records.reverse();
                         self.sort_state = SortState::Next;
