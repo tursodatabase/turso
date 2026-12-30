@@ -1540,6 +1540,63 @@ expect error {
     error in trigger tr after rename: no such column: c
 }
 
+# With a RIGHT or FULL join, two tables on the left of the join that have the
+# column of its USING clause or NATURAL join make the join ambiguous, unless a
+# join merges them. When the rename gives the column of a table on that side
+# the name of such a column, the rename fails, as in SQLite.
+test rename-column-fails-when-a-using-column-of-a-full-join-becomes-ambiguous {
+    CREATE TABLE u(c, d);
+    CREATE TABLE x(b);
+    CREATE TABLE w(b);
+    CREATE VIEW v AS SELECT u.c FROM u JOIN x ON 1 FULL JOIN w USING (b);
+    ALTER TABLE u RENAME COLUMN d TO b;
+}
+expect error {
+    error in view v after rename: ambiguous reference to b in USING()
+}
+
+test rename-column-fails-when-a-natural-full-join-joins-on-an-ambiguous-column {
+    CREATE TABLE u(c, d);
+    CREATE TABLE w(e);
+    CREATE VIEW v AS SELECT u.c FROM u, u AS k NATURAL FULL JOIN w;
+    ALTER TABLE u RENAME COLUMN d TO e;
+}
+expect error {
+    error in view v after rename: ambiguous reference to e in USING()
+}
+
+test rename-column-fails-when-a-using-column-of-a-right-join-of-a-trigger-becomes-ambiguous {
+    CREATE TABLE u(c, d);
+    CREATE TABLE x(b);
+    CREATE TABLE w(b);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(y);
+    CREATE TRIGGER tr AFTER INSERT ON ev BEGIN INSERT INTO log SELECT u.c FROM u JOIN x ON 1 RIGHT JOIN w USING (b); END;
+    ALTER TABLE u RENAME COLUMN d TO b;
+}
+expect error {
+    error in trigger tr after rename: ambiguous reference to b in USING()
+}
+
+# A LEFT join takes the column from the first table on its left that has it,
+# so after the rename it joins on the renamed column, as in SQLite.
+test rename-column-makes-a-left-join-read-the-renamed-column {
+    CREATE TABLE u(c, d);
+    CREATE TABLE x(b);
+    CREATE TABLE w(b);
+    INSERT INTO u VALUES (1, 2);
+    INSERT INTO x VALUES (3);
+    INSERT INTO w VALUES (3), (2);
+    CREATE VIEW v AS SELECT u.c, w.b FROM u JOIN x ON 1 LEFT JOIN w USING (b);
+    SELECT * FROM v;
+    ALTER TABLE u RENAME COLUMN d TO b;
+    SELECT * FROM v;
+}
+expect {
+    1|3
+    1|2
+}
+
 # The ORDER BY terms of a view and a trigger find a column that a NATURAL
 # join shares in the same way.
 test rename-column-renames-order-by-terms-over-a-natural-join {

@@ -96,6 +96,7 @@ A column rename fails if:
 - The new column name conflicts with an existing column in the same table.
 - A trigger's WHEN clause names the column without `NEW.` or `OLD.`, and no FROM item of a subquery around that name has the column. SQLite also refuses such a name, because it refers to no column.
 - A view or a trigger names, without a table name, the value that a FULL JOIN merges from columns that each take the new name, as `c` in `SELECT c FROM u NATURAL FULL JOIN u AS k`. As in SQLite, the rename does not change such a name, which would then name no column.
+- A RIGHT or FULL join of a view or a trigger would become ambiguous: after the rename, two tables on the left of the join would have the column of its USING clause or NATURAL join, and no join would merge them, as `u` and `x` in `u JOIN x ON 1 FULL JOIN w USING (b)` when a column of `u` takes the name `b`. SQLite refuses this rename too.
 - A view or a trigger reads the column through a view, a subquery or a CTE that already has another column with the new name. A name of the renamed column would then read that other column. SQLite refuses this rename too, because it does not change a name that reads the column through a view or a subquery.
 - A view or a trigger names the column through a view, a subquery or a CTE, and with the new name, that name would read another column. This occurs when:
   - A NATURAL join joins that item on the column, which it would no longer do, or on the new name, which it did not do before.

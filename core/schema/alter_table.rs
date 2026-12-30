@@ -151,15 +151,12 @@ mod rename_column_view {
     }
 
     /// The error of the view `view_name` when the rename leaves a name of it
-    /// without a column, or makes a name ambiguous, as SQLite's
-    /// renameColumnParseError writes it: `error in view v after rename: ...`.
-    /// Other errors stay as they are.
+    /// without a column, or makes a name ambiguous (see
+    /// [is_error_after_rename]), as SQLite's renameColumnParseError writes it:
+    /// `error in view v after rename: ...`. Other errors stay as they are.
     fn view_error_after_rename(view_name: &str, error: LimboError) -> LimboError {
         match error {
-            LimboError::UndefinedColumn(message)
-                if message.starts_with("no such column: ")
-                    || message.starts_with("ambiguous column name: ") =>
-            {
+            LimboError::UndefinedColumn(message) if is_error_after_rename(&message) => {
                 LimboError::UndefinedColumn(format!(
                     "error in view {view_name} after rename: {message}"
                 ))
@@ -637,7 +634,7 @@ mod rename_column_view {
                 &self.old_column_norm,
                 &self.new_column_norm,
                 &self.new_name_checks,
-            );
+            )?;
             check_using_columns_of_groups(
                 self.rules(),
                 &sources,
@@ -1308,6 +1305,21 @@ mod rename_column_view {
 
 pub(crate) use rename_column_view::rewrite_views_in_schemas;
 pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
+
+/// Whether `message`, the message of an UndefinedColumn error of the rename
+/// of the names of a view or a trigger, says that the rename leaves a name
+/// without a column or makes a name or a join ambiguous. SQLite finds these
+/// errors when it tests the schema after the rename, so its error names the
+/// view or trigger "after rename".
+pub(crate) fn is_error_after_rename(message: &str) -> bool {
+    [
+        "no such column: ",
+        "ambiguous column name: ",
+        "ambiguous reference to ",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
 
 /// Rewrite table-qualified column references in a CHECK constraint expression,
 /// replacing the table name from `from` to `to`. For example, `t1.a > 0` becomes
@@ -2189,13 +2201,20 @@ fn joins_naturally_on(scope: &[RenameFromItem], index: usize, column: &str) -> b
 /// which then joins on this other data. It refuses the rename only when it
 /// also changes a name that SQLite does not change, see
 /// [NewNameChecks::check].
+///
+/// Returns an error when the rename makes the column of a join ambiguous:
+/// with a RIGHT or FULL join, two items on the left of the join have the
+/// column and one of them does not merge it, as `u` and `x` in `u JOIN x ON
+/// 1 FULL JOIN w USING (b)` when the column of `u` takes the name `b`. SQLite
+/// does not change the join, which then fails, so SQLite refuses the rename
+/// with this error.
 pub(crate) fn note_join_changes(
     rules: &dyn IdentRules,
     items: &[RenameFromItem],
     old_column: &str,
     new_column: &str,
     checks: &NewNameChecks,
-) {
+) -> Result<()> {
     if !items.iter().any(|item| {
         item.natural
             || item
@@ -2203,7 +2222,7 @@ pub(crate) fn note_join_changes(
                 .as_ref()
                 .is_some_and(|join| !join.using.is_empty())
     }) {
-        return;
+        return Ok(());
     }
     let join_columns = |item: &RenameFromItem| -> HashSet<String> {
         item.join_info
@@ -2213,14 +2232,6 @@ pub(crate) fn note_join_changes(
             .collect()
     };
     let renamed = renamed_items(rules, items, old_column, new_column);
-    if items
-        .iter()
-        .zip(&renamed)
-        .any(|(before, after)| before.natural && join_columns(before) != join_columns(after))
-    {
-        checks.reads_other_data.set(true);
-        return;
-    }
     let has_right_or_full_join = items.iter().any(|item| {
         item.join_info.as_ref().is_some_and(|join| {
             matches!(join.join_type, JoinType::RightOuter | JoinType::FullOuter)
@@ -2244,30 +2255,44 @@ pub(crate) fn note_join_changes(
         let (Some(join_before), Some(join_after)) = (&before.join_info, &after.join_info) else {
             continue;
         };
-        // A NATURAL join here joins on the same columns before and after the
-        // rename. [renamed_items] gives a USING clause its names in order.
-        let changes_source = |(name_before, name_after): (&ast::Name, &ast::Name)| {
-            left_sources(items, index, name_before.as_str())
-                != left_sources(&renamed, index, name_after.as_str())
-        };
-        let changes = if before.natural {
-            join_before
-                .using
-                .iter()
-                .map(|name| (name, name))
-                .any(changes_source)
-        } else {
-            join_before
-                .using
-                .iter()
-                .zip(&join_after.using)
-                .any(changes_source)
-        };
-        if changes {
+        if before.natural && join_columns(before) != join_columns(after) {
             checks.reads_other_data.set(true);
-            return;
+        }
+        // [renamed_items] gives a USING clause its names in order, and a
+        // NATURAL join the columns that it joins on after the rename.
+        for (position, name_after) in join_after.using.iter().enumerate() {
+            let name_before = if before.natural {
+                join_before
+                    .using
+                    .iter()
+                    .find(|name| name.as_str() == name_after.as_str())
+            } else {
+                join_before.using.get(position)
+            };
+            let sources_after = left_sources(&renamed, index, name_after.as_str());
+            let sources_before =
+                name_before.map(|name_before| left_sources(items, index, name_before.as_str()));
+            match (sources_before, sources_after) {
+                // The join was already ambiguous before the rename.
+                (Some(None), None) => {}
+                (_, None) => {
+                    return Err(LimboError::UndefinedColumn(format!(
+                        "ambiguous reference to {} in USING()",
+                        name_after.as_str()
+                    )));
+                }
+                // A NATURAL join that joins on the column only after the
+                // rename joins on other columns, which the check above notes.
+                (None, Some(_)) => {}
+                (Some(sources_before), sources_after) => {
+                    if sources_before != sources_after {
+                        checks.reads_other_data.set(true);
+                    }
+                }
+            }
         }
     }
+    Ok(())
 }
 
 /// The items of `scope` after the rename of `old_column` to `new_column`,

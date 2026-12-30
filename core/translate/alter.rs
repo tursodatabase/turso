@@ -24,9 +24,9 @@ use super::{
 use crate::{
     schema::alter_table::{
         check_merged_name, check_name_of_new_column, check_renamed_name, find_from_item,
-        item_qualifier, order_by_term_looks_up_names, rename_identifiers, result_alias_item,
-        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
-        FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
+        is_error_after_rename, item_qualifier, order_by_term_looks_up_names, rename_identifiers,
+        result_alias_item, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
+        rewrite_views_in_schemas, FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1707,12 +1707,7 @@ pub(super) fn translate_alter_table(
                             }
                         }
                         Err(LimboError::UndefinedColumn(message)) => {
-                            // As in SQLite, a name that the rename leaves
-                            // without a column, or makes ambiguous, is an
-                            // error "after rename".
-                            let error = if message.starts_with("no such column: ")
-                                || message.starts_with("ambiguous column name: ")
-                            {
+                            let error = if is_error_after_rename(&message) {
                                 format!(
                                     "error in trigger {} after rename: {message}",
                                     trigger_entry.trigger.name
@@ -4223,7 +4218,7 @@ impl TriggerColumnRename<'_> {
                 self.old_col_norm,
                 new_col_norm,
                 self.new_name_checks,
-            );
+            )?;
         }
         Ok(items)
     }
