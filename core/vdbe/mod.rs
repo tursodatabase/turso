@@ -20,7 +20,7 @@
 pub(crate) mod registers;
 
 use crate::alloc::{TryReserveError, TursoFromIterator};
-use crate::connection::ActiveCommit;
+use crate::connection::{ActiveCommit, JoiningBeginWait};
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
@@ -1372,6 +1372,11 @@ pub struct ProgramState {
     uses_subjournal: bool,
     /// Present while this statement is the writer of its connection.
     writing: Option<crate::connection::Writing>,
+    /// Whether this statement is a BEGIN IMMEDIATE that uses the transaction
+    /// of the active write statement, and so is not counted as a writer.
+    joins_active_writer: bool,
+    /// Present while this statement joins the active writer and waits for I/O.
+    pub(crate) joining_begin_wait: Option<JoiningBeginWait>,
     /// Present after this statement has passed a `Transaction` instruction,
     /// while the connection counts it as a reader.
     reading: Option<crate::connection::Reading>,
@@ -1500,6 +1505,8 @@ impl ProgramState {
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             writing: None,
+            joins_active_writer: false,
+            joining_begin_wait: None,
             reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
@@ -1868,11 +1875,24 @@ impl ProgramState {
         }
     }
 
-    /// The connection no longer counts this statement as its writer.
+    /// The connection no longer counts this statement as its writer, or this
+    /// statement no longer uses the transaction of the writer.
     pub(crate) fn end_write(&mut self, connection: &Connection) {
         if let Some(writing) = self.writing.take() {
             writing.end(connection);
         }
+        self.joins_active_writer = false;
+        self.joining_begin_wait = None;
+    }
+
+    /// This BEGIN IMMEDIATE no longer uses the transaction of the active write
+    /// statement. That transaction can end before the next step, so BEGIN then
+    /// starts again and locks each database.
+    fn leave_active_writer(&mut self) {
+        self.joins_active_writer = false;
+        self.joining_begin_wait = None;
+        self.active_op_state.clear();
+        self.pc = 0;
     }
 
     /// Returns true while this statement is the writer of its connection.
@@ -3953,7 +3973,10 @@ impl Program {
                 TransactionState::Write { .. } => {
                     self.step_end_write_txn(pager, connection, program_state, rollback)
                 }
-                TransactionState::Read => {
+                // `PendingUpgrade`: the caller resets a write statement while
+                // a BEGIN IMMEDIATE that uses its transaction waits to lock
+                // the main database. Only the read transaction is open there.
+                TransactionState::Read | TransactionState::PendingUpgrade { .. } => {
                     connection.set_tx_state(TransactionState::None);
                     // Commit any attached write transactions that were opened
                     // independently of the main connection's transaction state.
@@ -3981,9 +4004,6 @@ impl Program {
                     }
                     self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
-                }
-                TransactionState::PendingUpgrade { .. } => {
-                    panic!("Unexpected transaction state: {tx_state:?} during auto-commit",)
                 }
             }
         } else {
@@ -4783,6 +4803,10 @@ impl Program {
         // other statements of the connection must not wait for its reset.
         state.commit_state = CommitState::Ready;
         state.active_commit = None;
+        if state.joins_active_writer {
+            // An interrupted BEGIN IMMEDIATE is not reset yet either.
+            state.leave_active_writer();
+        }
         if let Some(err) = abort_error {
             return Err(err);
         }

@@ -176,6 +176,7 @@ use super::{Program, ProgramState, Register};
 
 #[cfg(feature = "fs")]
 use crate::connection::resolve_ext_path;
+use crate::connection::JoiningBeginWait;
 use crate::security::roles::SessionRole;
 use crate::vdbe::builder::CursorTypeExt;
 use crate::{must_be_btree_cursor, ConstraintKind, ConstraintViolation, MvStore, Pager, Result};
@@ -3813,21 +3814,41 @@ pub(super) fn op_transaction(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
+    if state.joins_active_writer {
+        state.joining_begin_wait = None;
+        if !connection.is_writing() {
+            // The caller reset the write statement while this BEGIN waited for
+            // I/O, which ended the transaction that BEGIN uses.
+            state.leave_active_writer();
+            return Ok(InsnFunctionStepResult::Step);
+        }
+    }
     let result = op_transaction_inner(program, state, insn, connection, pager);
     tracing::debug!(
         "op_transaction: end: state={:?}, tx_state={:?}",
         state.active_op_state,
         connection.get_tx_state()
     );
+    if state.joins_active_writer && matches!(result, Ok(InsnFunctionStepResult::IO)) {
+        state.joining_begin_wait = Some(JoiningBeginWait::new(connection.clone()));
+    }
     match result {
         Ok(result) => Ok(result),
         Err(err) => {
             state.active_op_state.clear();
+            if state.joins_active_writer {
+                state.leave_active_writer();
+            }
             state.end_read(connection);
-            if !state.can_have_written() {
-                // Once an earlier Transaction instruction has opened a write
-                // transaction, the statement keeps it while it is busy here,
-                // so no other statement may write.
+            // Once an earlier Transaction instruction has opened a write
+            // transaction, the statement keeps it while it is busy here,
+            // so no other statement may write. In autocommit mode an open
+            // write transaction belongs to the one writer. BEGIN IMMEDIATE
+            // has no other sign that it opened one.
+            let keeps_write_tx = state.can_have_written()
+                || (connection.get_auto_commit()
+                    && matches!(connection.get_tx_state(), TransactionState::Write { .. }));
+            if !keeps_write_tx {
                 state.end_write(connection);
             }
             Err(err)
@@ -4098,9 +4119,9 @@ fn op_transaction_inner(
         TransactionMode::Write | TransactionMode::Concurrent
     );
     // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT need write-capable transaction
-    // access, but they are not themselves write statements. Only statements in
-    // `write_databases` count for same-connection writer blocking and
-    // active-writer cleanup.
+    // access, but they are not themselves write statements. They count for
+    // same-connection writer blocking until they end, but only statements in
+    // `write_databases` need active-writer cleanup.
     let statement_writes_db = program.write_databases.get(*db);
     if *db == crate::TEMP_DB_ID {
         // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT emit a write Transaction for
@@ -4151,14 +4172,39 @@ fn op_transaction_inner(
                 // transaction can already suspend: the first write to a new
                 // database creates page 1. The write ends if this
                 // instruction fails or returns busy.
-                if statement_writes_db && !conn.is_nested_stmt() && !state.is_writing() {
-                    if conn.is_writing() {
-                        return Err(LimboError::StatementsInProgress(
-                            "cannot start a write statement",
-                        )
-                        .into());
+                //
+                // BEGIN IMMEDIATE does not count when it uses the transaction
+                // of the active writer, for example between two rows of its
+                // RETURNING clause. It locks the databases that the writer
+                // has not locked. While it waits for I/O, no other statement
+                // steps, so the writer cannot end the transaction.
+                if write
+                    && !conn.is_nested_stmt()
+                    && !state.is_writing()
+                    && !state.joins_active_writer
+                {
+                    if !conn.is_writing() {
+                        state.writing = Some(conn.begin_write());
+                    } else {
+                        // COMMIT can run a write `Transaction` too, but it
+                        // then writes a record.
+                        let is_begin = program.insns.iter().any(|insn| {
+                            matches!(
+                                insn,
+                                Insn::AutoCommit {
+                                    auto_commit: false,
+                                    ..
+                                }
+                            )
+                        });
+                        if !is_begin || !conn.active_writer_is_open.load(Ordering::SeqCst) {
+                            return Err(LimboError::StatementsInProgress(
+                                "cannot start a write statement",
+                            )
+                            .into());
+                        }
+                        state.joins_active_writer = true;
                     }
-                    state.writing = Some(conn.begin_write());
                 }
                 // `begin_read` refuses a DROP while another statement reads,
                 // and a read while a DROP is in progress. SQLite checks at the
@@ -4705,6 +4751,13 @@ fn op_transaction_inner(
                     state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 }
                 state.pc += 1;
+                if state.is_writing()
+                    && !matches!(program.insns[state.pc as usize], Insn::Transaction { .. })
+                {
+                    connection
+                        .active_writer_is_open
+                        .store(true, Ordering::SeqCst);
+                }
                 state.active_op_state.clear();
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -4818,7 +4871,9 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
+        // A COMMIT that records captured data changes is itself the writer.
+        let another_statement_writes = conn.is_writing() && !state.is_writing();
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && another_statement_writes {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4826,6 +4881,9 @@ pub(super) fn op_auto_commit(
             })
             .into());
         }
+        // A finished BEGIN IMMEDIATE must not block the writes of its
+        // transaction until the caller resets it.
+        state.end_write(&conn);
 
         match tx_op {
             TxOp::Rollback => {

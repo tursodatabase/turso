@@ -584,6 +584,18 @@ impl Statement {
                 "cannot run a statement while a commit is in progress",
             ));
         }
+        // BEGIN IMMEDIATE can use the transaction of an active write statement
+        // and wait for I/O while it locks one more database. The write
+        // statement must not commit that transaction, and no other statement
+        // must use its half-open part, until BEGIN has ended the wait.
+        if self.connection.joining_begin_waits.load(Ordering::SeqCst)
+            && self.origin.is_top_level()
+            && self.state.joining_begin_wait.is_none()
+        {
+            return Err(LimboError::StatementsInProgress(
+                "cannot run a statement while BEGIN waits for I/O",
+            ));
+        }
         self.stepped = true;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so

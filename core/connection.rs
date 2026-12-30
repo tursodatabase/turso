@@ -363,7 +363,8 @@ impl Drop for Reading {
 pub(crate) struct Writing {
     connection: Arc<Connection>,
     /// Whether the statement has passed a write `Transaction` instruction, so
-    /// it can have written something.
+    /// it can have written something. Stays false for BEGIN IMMEDIATE, which
+    /// changes no rows.
     pub(crate) can_have_written: bool,
 }
 
@@ -388,6 +389,9 @@ impl Drop for Writing {
             previous == 1,
             "ending a writer with {previous} active writer(s)"
         );
+        self.connection
+            .active_writer_is_open
+            .store(false, Ordering::SeqCst);
     }
 }
 
@@ -406,6 +410,25 @@ impl Drop for ActiveCommit {
     fn drop(&mut self) {
         let previous = self.0.n_active_commits.fetch_sub(1, Ordering::SeqCst);
         turso_assert!(previous > 0, "n_active_commits went below 0");
+    }
+}
+
+/// A BEGIN IMMEDIATE that uses the transaction of the active write statement
+/// holds this value while it waits for I/O. It sets
+/// [`Connection::joining_begin_waits`] until it is dropped.
+pub(crate) struct JoiningBeginWait(Arc<Connection>);
+
+impl JoiningBeginWait {
+    pub(crate) fn new(connection: Arc<Connection>) -> Self {
+        let other_waits = connection.joining_begin_waits.swap(true, Ordering::SeqCst);
+        turso_assert!(!other_waits, "two BEGIN statements wait for I/O");
+        Self(connection)
+    }
+}
+
+impl Drop for JoiningBeginWait {
+    fn drop(&mut self) {
+        self.0.joining_begin_waits.store(false, Ordering::SeqCst);
     }
 }
 
@@ -840,14 +863,20 @@ pub struct Connection {
     /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
-    /// Number of active top-level write statements on this connection. A
-    /// statement counts from the start of its first write `Transaction`
-    /// instruction, which can wait for I/O before the write transaction is
-    /// open.
+    /// Number of active top-level write statements on this connection,
+    /// including BEGIN IMMEDIATE, which opens a write transaction.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
     /// second same-connection writer to start. Each [`Writing`] counts as one.
     n_active_writes: AtomicI32,
+    /// Whether the statement counted in `n_active_writes` has passed all its
+    /// `Transaction` instructions. BEGIN IMMEDIATE reads this: it can use the
+    /// transaction of that statement only after the statement has opened it.
+    pub(crate) active_writer_is_open: AtomicBool,
+    /// Whether a [`JoiningBeginWait`] of this connection exists. While it is
+    /// true, only the BEGIN IMMEDIATE that holds it may step
+    /// (see `Statement::_step`).
+    pub(crate) joining_begin_waits: AtomicBool,
     /// Number of active root statements currently executing on this connection.
     /// This is Turso's equivalent of SQLite's top-level active-VDBE count
     /// (`db->nVdbeActive`) for user statements, excluding internal helpers and
@@ -1086,6 +1115,8 @@ impl Connection {
             triggers_enabled: CompiledFlag::new(true),
             writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
+            active_writer_is_open: AtomicBool::new(false),
+            joining_begin_waits: AtomicBool::new(false),
             n_active_root_statements: AtomicI32::new(0),
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
