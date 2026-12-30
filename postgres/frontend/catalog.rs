@@ -656,7 +656,7 @@ impl Dialect for PostgresDialect {
     /// A load builds only the state tables before the state ([`turso_core::Catalog::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
-            Some(state) => state.typer(),
+            Some(state) => &**state.typer(),
             None => crate::typer::PgTyper::of_no_database(),
         })
     }
@@ -713,7 +713,7 @@ impl PostgresDialect {
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
                 let typer: &dyn DialectTyper = match state {
-                    Some(state) => state.typer(),
+                    Some(state) => &**state.typer(),
                     None => crate::typer::PgTyper::of_no_database(),
                 };
                 let mut table = BTreeTable::from_create_table_ast(

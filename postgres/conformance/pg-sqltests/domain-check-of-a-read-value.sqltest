@@ -130,6 +130,18 @@ expect {
     t
 }
 
+# The CHECK appends the date to a setting. If the CHECK runs twice, the setting has the date twice.
+test check-of-a-constant-that-reads-the-clock-runs-once {
+    CREATE DOMAIN logged AS date CHECK (set_config('application_name', current_setting('application_name') || value::text, false) <> '');
+    SET application_name = '';
+    SELECT ('{today}'::logged[])[1] = current_date;
+    SELECT current_setting('application_name') = current_date::text;
+}
+expect {
+    t
+    t
+}
+
 test check-that-fails-with-an-error {
     CREATE DOMAIN divisor AS integer CHECK (10 / value > 1);
     SELECT '{0}'::divisor[];
@@ -274,4 +286,54 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     a sequence function in an expression that a function runs is not supported
+}
+
+# In the tests below, the catalog changes after the session has cached the compiled CHECK.
+
+setup above-limit {
+    CREATE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 0';
+    CREATE DOMAIN above AS integer CHECK (value > public.lower_limit());
+    SELECT '{5}'::above[];
+}
+
+# PostgreSQL uses the old function, because its type cache has the CHECK with that function.
+@setup above-limit
+@compat-gap "function:domain_in"
+test check-after-its-function-is-replaced {
+    CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
+    SELECT '{5}'::above[];
+}
+expect {
+    {5}
+}
+@sqlstate 23514
+expect @tursopg error {
+    value for domain above violates check constraint "above_check"
+}
+
+@setup above-limit
+test check-after-a-rollback-of-the-replaced-function {
+    BEGIN;
+    CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
+    SELECT '{11}'::above[];
+    ROLLBACK;
+    SELECT '{5}'::above[];
+}
+expect {
+    {11}
+    {5}
+}
+
+test check-of-a-new-domain-after-a-rollback-of-the-old-one {
+    BEGIN;
+    CREATE DOMAIN d AS integer CHECK (value > 0);
+    SELECT '{1}'::d[];
+    ROLLBACK;
+    CREATE DOMAIN d AS integer CHECK (value < 0);
+    SELECT '{-1}'::d[];
+    SELECT '{1}'::d[];
+}
+@sqlstate 23514
+expect error {
+    value for domain d violates check constraint "d_check"
 }
