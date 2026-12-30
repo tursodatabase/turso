@@ -791,7 +791,7 @@ The CDC table contains the following columns:
 | id | varies | Primary key/rowid of the changed row |
 | before | BLOB | Row data before the change (modes: before, full) |
 | after | BLOB | Row data after the change (modes: after, full) |
-| updates | BLOB | Updated column details (mode: full) |
+| updates | BLOB | For a `change_type` of 0, which columns the UPDATE changes, and their new values as the row stores them: after triggers, DEFAULTs and the conversion to the column types (mode: full) |
 
 #### CDC Examples
 
