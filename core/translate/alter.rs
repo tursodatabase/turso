@@ -3945,11 +3945,13 @@ impl TriggerColumnRename<'_> {
     /// has a column with that name.
     fn changed_table_qualifiers(&self, tbl_name: &str) -> TargetQualifiers {
         let found = trigger_from_table(self.resolver, self.database_id, tbl_name, None);
+        let renames_column = self.names_renamed_table(self.database_id, tbl_name, None);
         let table = RenameFromItem {
             qualifier: Some(self.normalize(tbl_name)),
             databases: self.database_names(found.as_ref().map(|(namespace, _)| *namespace)),
             columns: found.map(|(_, columns)| self.normalized_names(&columns)),
-            renames_column: self.names_renamed_table(self.database_id, tbl_name, None),
+            renames_column,
+            gains_new_name: renames_column,
             renames_through_query: false,
             natural: false,
             join_info: None,
@@ -4185,6 +4187,12 @@ impl TriggerColumnRename<'_> {
                 }
             };
             let renames_column = self.renames_column_of(select_table, ctes)?;
+            let gains_new_name = match self.mode.rewritten_name() {
+                Some(new_col_norm) => {
+                    renames_column || self.gains_new_name_of(select_table, ctes, new_col_norm)?
+                }
+                None => false,
+            };
             // Whether the item is the renamed table itself, and not a view, a
             // subquery or a CTE that reads it.
             let reads_renamed_table = schema_table_of(select_table, ctes, rules)
@@ -4207,6 +4215,7 @@ impl TriggerColumnRename<'_> {
                 databases,
                 columns: columns.map(|columns| self.normalized_names(&columns)),
                 renames_column,
+                gains_new_name,
                 renames_through_query: renames_column && !reads_renamed_table,
                 natural: false,
                 join_info: None,
@@ -4258,13 +4267,64 @@ impl TriggerColumnRename<'_> {
         ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
     ) -> Result<bool> {
         let rules = self.resolver.schema().ident_rules();
-        let table = schema_table_of(select_table, ctes, rules);
-        if table.is_some_and(|name| self.is_renamed_table(name)) {
+        if schema_table_of(select_table, ctes, rules)
+            .is_some_and(|name| self.is_renamed_table(name))
+        {
             return Ok(true);
         }
+        self.in_item_schemas(select_table, ctes, |namespace, schemas, is_target| {
+            crate::schema::view::select_table_takes_renamed_column(
+                namespace,
+                select_table,
+                schemas,
+                ctes,
+                self.old_col_norm,
+                is_target,
+            )
+        })
+    }
+
+    /// Whether the rename gives `select_table`, a FROM item of a SELECT where
+    /// the CTEs `ctes` are visible, a column with the new name `new_col_norm`
+    /// that it did not have, see [RenameFromItem::gains_new_name].
+    fn gains_new_name_of(
+        &self,
+        select_table: &ast::SelectTable,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+        new_col_norm: &str,
+    ) -> Result<bool> {
+        self.in_item_schemas(select_table, ctes, |namespace, schemas, is_target| {
+            crate::schema::view::select_table_gains_new_name(
+                namespace,
+                select_table,
+                schemas,
+                ctes,
+                self.old_col_norm,
+                new_col_norm,
+                is_target,
+            )
+        })
+    }
+
+    /// `f` of the namespace and the schemas where the trigger finds the table
+    /// or view of `select_table`, a FROM item of a SELECT where the CTEs
+    /// `ctes` are visible, or of those of the trigger for another item, and
+    /// of a function that tells whether a table that the item reads there is
+    /// the renamed table. False for a table that the trigger does not find.
+    fn in_item_schemas(
+        &self,
+        select_table: &ast::SelectTable,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+        f: impl FnOnce(
+            NamespaceId,
+            crate::schema::view::SourceSchemas,
+            &dyn Fn(&crate::schema::view::ViewTable) -> bool,
+        ) -> Result<bool>,
+    ) -> Result<bool> {
+        let rules = self.resolver.schema().ident_rules();
         // A table or view is in the database where the trigger finds it, such
         // as main for a TEMP trigger that reads a view of main.
-        let namespace = match table {
+        let namespace = match schema_table_of(select_table, ctes, rules) {
             Some(name) => trigger_table_namespace(
                 self.resolver,
                 self.database_id,
@@ -4277,20 +4337,13 @@ impl TriggerColumnRename<'_> {
             return Ok(false);
         };
         with_source_schemas(self.resolver, namespace.database_id, |schemas| {
-            crate::schema::view::select_table_takes_renamed_column(
-                namespace.id,
-                select_table,
-                schemas,
-                ctes,
-                self.old_col_norm,
-                &|table| {
-                    self.names_renamed_table(
-                        namespace.database_id,
-                        &table.name,
-                        table.db_name.as_deref(),
-                    )
-                },
-            )
+            f(namespace.id, schemas, &|table| {
+                self.names_renamed_table(
+                    namespace.database_id,
+                    &table.name,
+                    table.db_name.as_deref(),
+                )
+            })
         })
     }
 

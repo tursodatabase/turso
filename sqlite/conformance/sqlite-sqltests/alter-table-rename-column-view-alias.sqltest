@@ -2541,6 +2541,127 @@ expect error {
     error in view w after rename: no such column: a
 }
 
+# A later column with the name of the renamed column can take the new name
+# too, as the second column `a` of the subquery `s`, which reads `a` of the
+# view `v`. `e` would then read that column of `s`, and no longer `x.e`. So
+# Turso, which changes `v.a`, refuses the rename. SQLite does not change
+# `v.a`, which then names the second column `a` of `v`, so it accepts the
+# rename.
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-refuses-a-name-of-the-new-name-when-a-later-subquery-column-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE TABLE ev(z);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN DELETE FROM x WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS a, v.a FROM v) s WHERE e < 6); END;
+    ALTER TABLE w RENAME COLUMN a TO e;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-refuses-a-view-name-of-the-new-name-when-a-later-subquery-column-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE VIEW z AS SELECT x.e FROM x WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS a, v.a FROM v) s WHERE e < 6);
+    ALTER TABLE w RENAME COLUMN a TO e;
+}
+expect error {
+    error in view z after rename: no such column: v.a
+}
+
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-refuses-a-name-of-the-new-name-when-a-later-cte-column-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE TABLE ev(z);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN DELETE FROM x WHERE EXISTS (WITH c AS (SELECT 1 AS a, v.a FROM v) SELECT 1 FROM c WHERE e < 6); END;
+    ALTER TABLE w RENAME COLUMN a TO e;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-refuses-a-view-name-of-the-new-name-when-a-later-cte-column-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE VIEW z AS SELECT x.e FROM x WHERE EXISTS (WITH c AS (SELECT 1 AS a, v.a FROM v) SELECT 1 FROM c WHERE e < 6);
+    ALTER TABLE w RENAME COLUMN a TO e;
+}
+expect error {
+    error in view z after rename: no such column: v.a
+}
+
+# The subquery `s` is an item of a group in parentheses, and the columns of
+# the group are the columns of its items.
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-refuses-a-name-of-the-new-name-when-a-later-column-of-a-group-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE TABLE y(k);
+    CREATE TABLE ev(z);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN DELETE FROM x WHERE EXISTS (SELECT 1 FROM y, ((SELECT 1 AS a, v.a FROM v) s JOIN y AS y2) WHERE e < 6); END;
+    ALTER TABLE w RENAME COLUMN a TO e;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+# `t.*` gives `s` the columns of the subquery `t`, also the second column
+# `a`, whose name is `a:1` until it takes the new name.
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-refuses-a-name-of-the-new-name-when-a-later-column-of-a-star-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE TABLE ev(z);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN DELETE FROM x WHERE EXISTS (SELECT 1 FROM (SELECT t.* FROM (SELECT 1 AS a, v.a FROM v) t) s WHERE e < 6); END;
+    ALTER TABLE w RENAME COLUMN a TO e;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+# A name of the first column with the name of the renamed column keeps its
+# name when that column keeps its name, also when a later column takes the
+# new name.
+test rename-column-keeps-a-subquery-name-whose-column-keeps-its-name {
+    CREATE TABLE w(d, a);
+    INSERT INTO w VALUES (1, 2);
+    CREATE VIEW v AS SELECT a, d AS a FROM w;
+    CREATE VIEW z AS SELECT s.a FROM (SELECT 1 AS a, v.a FROM v) s;
+    ALTER TABLE w RENAME COLUMN a TO e;
+    SELECT * FROM z;
+}
+expect {
+    1
+}
+
+# Without a name that the rename changes through a view, SQLite and Turso
+# accept the rename, also when `e` then reads the column `e` that the view
+# gets.
+test rename-column-keeps-a-name-of-the-new-name-when-a-later-view-column-gets-it {
+    CREATE TABLE w(d, a);
+    CREATE TABLE x(e);
+    CREATE TABLE ev(z);
+    INSERT INTO w VALUES (1, 2);
+    INSERT INTO x VALUES (5), (7);
+    CREATE VIEW v AS SELECT d AS a, a FROM w;
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN DELETE FROM x WHERE EXISTS (SELECT 1 FROM v WHERE e < 6); END;
+    ALTER TABLE w RENAME COLUMN a TO e;
+    INSERT INTO ev VALUES (1);
+    SELECT count(*) FROM x;
+}
+expect {
+    0
+}
+
 # Here a NATURAL join of another SELECT joins on the new name after the
 # rename, because the column of the view takes it.
 test rename-column-refuses-a-rename-through-a-view-when-another-natural-join-then-joins-on-the-new-name {

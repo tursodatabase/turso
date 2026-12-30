@@ -3,8 +3,9 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
-    columns_of_view, extract_cte_columns, extract_view_columns_with_source_names,
-    takes_renamed_column_name, SourceSchemas, ViewColumnSchema, ViewTable,
+    columns_after_rename, columns_of_view, extract_cte_columns,
+    extract_view_columns_with_source_names, gets_new_name, SourceSchemas, ViewColumnSchema,
+    ViewTable,
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
@@ -846,9 +847,11 @@ mod rename_column_view {
                         // A table of another database, which only a TEMP view
                         // reads. The rename does not know its columns.
                         let databases: Vec<String> = written_db.into_iter().collect();
+                        let renames_column = self.is_target(&table_name_norm, &databases);
                         return Ok(RenameFromItem {
                             qualifier,
-                            renames_column: self.is_target(&table_name_norm, &databases),
+                            renames_column,
+                            gains_new_name: renames_column,
                             renames_through_query: false,
                             natural: false,
                             databases,
@@ -873,23 +876,30 @@ mod rename_column_view {
                             &view,
                             location.schemas,
                         )?);
-                        let renames_column = match self.rewrite_read_view(&location, &view.sql)? {
+                        let (renames_column, gains_new_name) = match self
+                            .rewrite_read_view(&location, &view.sql)?
+                        {
                             Some(rewritten) => {
-                                before.len() == rewritten.columns.len()
-                                    && takes_new_name(
-                                        rules,
-                                        &before,
-                                        &names(&rewritten.columns),
-                                        &self.old_column_norm,
-                                    )
+                                let after = names(&rewritten.columns);
+                                (
+                                    before.len() == after.len()
+                                        && takes_new_name(
+                                            rules,
+                                            &before,
+                                            &after,
+                                            &self.old_column_norm,
+                                        ),
+                                    gets_new_name(rules, &before, &after, &self.new_column_norm),
+                                )
                             }
-                            None => false,
+                            None => (false, false),
                         };
                         return Ok(RenameFromItem {
                             qualifier,
                             databases: location.databases,
                             columns: Some(normalized_names(rules, &before)),
                             renames_column,
+                            gains_new_name,
                             renames_through_query: renames_column,
                             natural: false,
                             join_info: None,
@@ -907,9 +917,11 @@ mod rename_column_view {
                                     .collect();
                                 normalized_names(rules, &names)
                             });
+                    let renames_column = self.is_target(&table_name_norm, &location.databases);
                     Ok(RenameFromItem {
                         qualifier,
-                        renames_column: self.is_target(&table_name_norm, &location.databases),
+                        renames_column,
+                        gains_new_name: renames_column,
                         renames_through_query: false,
                         natural: false,
                         databases: location.databases,
@@ -975,6 +987,7 @@ mod rename_column_view {
                         databases: Vec::new(),
                         columns,
                         renames_column: false,
+                        gains_new_name: false,
                         renames_through_query: false,
                         natural: false,
                         join_info: None,
@@ -1028,6 +1041,7 @@ mod rename_column_view {
                 qualifier: item_qualifier(rules, alias, None),
                 databases: Vec::new(),
                 renames_column,
+                gains_new_name: gets_new_name(rules, &before, after, &self.new_column_norm),
                 renames_through_query: renames_column,
                 natural: false,
                 columns: Some(normalized_names(rules, &before)),
@@ -1042,23 +1056,12 @@ mod rename_column_view {
             apply_rename: bool,
             ctes: &ViewCtes,
         ) -> Result<Vec<String>> {
-            let dummy_select = ast::Select {
-                with: None,
-                body: ast::SelectBody {
-                    select: ast::OneSelect::Select {
-                        distinctness: None,
-                        columns: vec![ast::ResultColumn::Star],
-                        from: Some(from_clause.clone()),
-                        where_clause: None,
-                        group_by: None,
-                        window_clause: Vec::new(),
-                    },
-                    compounds: Vec::new(),
-                },
-                order_by: Vec::new(),
-                limit: None,
-            };
-            self.output_column_names(&dummy_select, &[], apply_rename, ctes)
+            self.output_column_names(
+                &crate::schema::view::select_star_from(from_clause),
+                &[],
+                apply_rename,
+                ctes,
+            )
         }
 
         /// The names of the output columns of `select`; see [Self::output_columns].
@@ -1088,42 +1091,32 @@ mod rename_column_view {
             apply_rename: bool,
             ctes: &ViewCtes,
         ) -> Result<ViewColumnSchema> {
-            // A column has the name of the column that it reads until the
-            // names are made unique, so the rename finds it by that name.
-            // As in SQLite, the new names are then made unique, so `a` and
-            // `a:1` of `SELECT * FROM (SELECT b AS a FROM t) x, t` are `a` and
-            // `q` after a rename of `t.a` to `q`.
-            let mut view_columns = extract_view_columns_with_source_names(
-                self.namespace,
-                select,
-                self.schemas,
-                &ctes.columns,
-            )?;
-            if apply_rename {
+            let mut view_columns = if apply_rename {
                 let is_target = |table: &ViewTable| {
                     self.is_target(
                         &table.name,
                         &self.table_databases(table.db_name.as_deref(), &table.name),
                     )
                 };
-                for index in 0..view_columns.columns.len() {
-                    // A column that an alias or a column list names keeps
-                    // its name, as `a` of `SELECT b AS a FROM t`. A column
-                    // of a view that reads the renamed column takes the new
-                    // name, as `a` of `SELECT * FROM v` when v has `t.a`.
-                    if takes_renamed_column_name(
-                        self.schemas,
-                        self.namespace,
-                        &view_columns.tables,
-                        &view_columns.columns[index],
-                        self.old_column,
-                        &is_target,
-                    ) {
-                        view_columns.columns[index].column.name = self.new_column.to_string();
-                    }
-                }
-            }
-            view_columns.make_names_unique(self.rules());
+                columns_after_rename(
+                    self.namespace,
+                    select,
+                    self.schemas,
+                    &ctes.columns,
+                    self.old_column,
+                    self.new_column,
+                    &is_target,
+                )?
+            } else {
+                let mut view_columns = extract_view_columns_with_source_names(
+                    self.namespace,
+                    select,
+                    self.schemas,
+                    &ctes.columns,
+                )?;
+                view_columns.make_names_unique(self.rules());
+                view_columns
+            };
             view_columns.rename_columns(explicit);
             Ok(view_columns)
         }
@@ -1602,6 +1595,13 @@ pub(crate) struct RenameFromItem {
     /// a view, subquery or CTE that reads it. A name of that column then
     /// takes the new name too.
     pub(crate) renames_column: bool,
+    /// Whether the item gets a column with the new name that it did not
+    /// have: the column of [Self::renames_column], or a later column with
+    /// the name of the renamed column, as the second column of `(SELECT 1 AS
+    /// a, v.a FROM v)` when the column `a` of the view `v` takes the new
+    /// name. A name of the new name can then name the item, see
+    /// [renamed_items].
+    pub(crate) gains_new_name: bool,
     /// Whether the item gives the renamed column the new name through a
     /// view, a subquery or a CTE that reads it, and is not the renamed table
     /// itself. SQLite's rename does not change a name of such a column, see
@@ -2368,9 +2368,12 @@ fn renamed_items(
         .collect();
     let mut items: Vec<RenameFromItem> = scope.to_vec();
     for item in &mut items {
-        if item.renames_column && item.has_column(old_column) {
+        let renames_column = item.renames_column && item.has_column(old_column);
+        if renames_column || item.gains_new_name {
             if let Some(columns) = &mut item.columns {
-                columns.remove(old_column);
+                if renames_column {
+                    columns.remove(old_column);
+                }
                 columns.insert(new_column.to_string());
             }
         }
@@ -2568,6 +2571,7 @@ pub(crate) fn result_alias_item(
         databases: Vec::new(),
         columns: Some(aliases),
         renames_column: false,
+        gains_new_name: false,
         renames_through_query: false,
         natural: false,
         join_info: None,

@@ -3912,7 +3912,7 @@ pub(crate) fn make_column_names_unique<'a>(
 
 /// `name` without a `:N` suffix. As in SQLite, the part before the colon
 /// can be empty, so the base name of `:1` is the empty string.
-fn strip_numbered_suffix(name: &str) -> &str {
+pub(crate) fn strip_numbered_suffix(name: &str) -> &str {
     let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
     without_digits.strip_suffix(':').unwrap_or(name)
 }

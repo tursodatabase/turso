@@ -8,7 +8,8 @@ use crate::translate::expand::{
 };
 use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
 use crate::translate::plan::{
-    left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
+    left_using_column_sources, strip_numbered_suffix, unqualified_column_sources, ColumnLookup,
+    JoinInfo, JoinType,
 };
 use crate::translate::planner::ROWID_STRS;
 use crate::util::{
@@ -47,6 +48,10 @@ pub struct ViewColumn {
     /// list gives the column its own name, as `x` in `SELECT a AS x FROM t`,
     /// also when that name is the same, as in `SELECT a AS a FROM t`.
     named_by_source: bool,
+    /// The name of the column before [ViewColumnSchema::make_names_unique]
+    /// gave it another name, as `a` for the column `a:1` of `SELECT a, a
+    /// FROM t`. None when the column has the name that it was given.
+    name_before_unique: Option<String>,
 }
 
 impl ViewColumn {
@@ -57,6 +62,7 @@ impl ViewColumn {
             table_index: usize::MAX,
             column: Column::new_default_text("*".to_string(), "TEXT".to_string(), None),
             named_by_source: false,
+            name_before_unique: None,
         }
     }
 }
@@ -93,12 +99,22 @@ impl ViewColumnSchema {
     /// Makes the names of the columns unique, as a FROM subquery makes them
     /// unique.
     pub(super) fn make_names_unique(&mut self, rules: &dyn IdentRules) {
+        let names: Vec<String> = self
+            .columns
+            .iter()
+            .map(|column| column.column.name.clone())
+            .collect();
         crate::translate::plan::make_column_names_unique(
             rules,
             self.columns
                 .iter_mut()
                 .map(|column| &mut column.column.name),
         );
+        for (column, name) in self.columns.iter_mut().zip(names) {
+            if column.column.name != name {
+                column.name_before_unique.get_or_insert(name);
+            }
+        }
     }
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`,
@@ -411,6 +427,7 @@ fn view_source_from_select_table(
                     table_index,
                     column,
                     named_by_source: true,
+                    name_before_unique: None,
                 })
                 .collect();
             // As sqlite3ColumnsFromExprList names it, a name of the rowid
@@ -426,6 +443,7 @@ fn view_source_from_select_table(
                             table_index,
                             column: column.clone(),
                             named_by_source: true,
+                            name_before_unique: None,
                         },
                         None => ViewColumn {
                             table_index,
@@ -435,6 +453,7 @@ fn view_source_from_select_table(
                                 None,
                             ),
                             named_by_source: false,
+                            name_before_unique: None,
                         },
                     },
                 );
@@ -514,6 +533,7 @@ fn view_source_from_select_table(
                             table_index,
                             column,
                             named_by_source: true,
+                            name_before_unique: None,
                         })
                         .collect()
                 })
@@ -550,6 +570,7 @@ fn view_output_column(source: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: source.table_index,
         named_by_source: source.named_by_source,
+        name_before_unique: source.name_before_unique.clone(),
         column: Column::new(
             source.column.name.clone(),
             source.column.ty_str.clone(),
@@ -768,6 +789,7 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: first_column.table_index,
         named_by_source: first_column.named_by_source,
+        name_before_unique: first_column.name_before_unique.clone(),
         column: Column::new(
             first_column.column.name.clone(),
             String::new(),
@@ -996,14 +1018,185 @@ pub(crate) fn select_table_takes_renamed_column(
     }
 }
 
+/// Whether RENAME COLUMN of the column `old_column` to `new_column` of a
+/// table for which `is_target` is true gives `select_table` a column with
+/// the new name that it did not have, see [gets_new_name]. The column that
+/// [select_table_takes_renamed_column] finds can take the new name, and so
+/// can a later column with the name `old_column`, as the second column of
+/// `(SELECT 1 AS a, v.a FROM v)` when the column `a` of the view `v` takes
+/// the new name. A table gets no new name here, also the renamed table,
+/// whose column [select_table_takes_renamed_column] finds.
+pub(crate) fn select_table_gains_new_name(
+    namespace: NamespaceId,
+    select_table: &ast::SelectTable,
+    schemas: SourceSchemas,
+    ctes: &HashMap<String, ViewColumnSchema>,
+    old_column: &str,
+    new_column: &str,
+    is_target: &dyn Fn(&ViewTable) -> bool,
+) -> Result<bool> {
+    let rules = schemas.ident_rules();
+    let after = match select_table {
+        ast::SelectTable::Select { select, .. } => columns_after_rename(
+            namespace, select, schemas, ctes, old_column, new_column, is_target,
+        )?,
+        ast::SelectTable::Sub(from, _) => columns_after_rename(
+            namespace,
+            &select_star_from(from),
+            schemas,
+            ctes,
+            old_column,
+            new_column,
+            is_target,
+        )?,
+        ast::SelectTable::Table(name, ..) => {
+            let table_name = normalize_ident(rules, name.name.as_str());
+            if let Some(cte) = ctes.get(&table_name).filter(|_| name.namespace.is_none()) {
+                let mut after = cte.clone();
+                rename_columns_of(
+                    &mut after, namespace, schemas, old_column, new_column, is_target,
+                );
+                after
+            } else {
+                let (view_schemas, view_namespace) = schemas.locate(
+                    namespace,
+                    name.namespace.as_ref().map(|db| db.as_str()),
+                    &table_name,
+                );
+                match view_schemas.schema.get_view(view_namespace, &table_name) {
+                    // A column list names each column of the view.
+                    Some(view) if view.explicit_columns.is_empty() => columns_after_rename(
+                        view_namespace,
+                        &view.select_stmt,
+                        view_schemas,
+                        &HashMap::default(),
+                        old_column,
+                        new_column,
+                        is_target,
+                    )?,
+                    _ => return Ok(false),
+                }
+            }
+        }
+        ast::SelectTable::TableCall(..) => return Ok(false),
+    };
+    let before = select_table_column_names(namespace, select_table, schemas, ctes)?;
+    let after: Vec<String> = after
+        .columns
+        .into_iter()
+        .map(|column| column.column.name)
+        .collect();
+    Ok(gets_new_name(rules, &before, &after, new_column))
+}
+
+/// Whether a FROM item whose columns have the names `before` before a
+/// rename and `after` after it gets a column with the name `new_column`,
+/// normalized, that it did not have. A name of the new name can then name
+/// the item.
+pub(super) fn gets_new_name(
+    rules: &dyn IdentRules,
+    before: &[String],
+    after: &[String],
+    new_column: &str,
+) -> bool {
+    !before.iter().any(|name| same(rules, name, new_column))
+        && after.iter().any(|name| same(rules, name, new_column))
+}
+
+/// `SELECT * FROM` the FROM clause `from`. Its columns are the columns of
+/// a group in parentheses of a FROM list that has the items of `from`.
+pub(super) fn select_star_from(from: &ast::FromClause) -> ast::Select {
+    ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![ast::ResultColumn::Star],
+                from: Some(from.clone()),
+                where_clause: None,
+                group_by: None,
+                window_clause: Vec::new(),
+            },
+            compounds: Vec::new(),
+        },
+        order_by: Vec::new(),
+        limit: None,
+    }
+}
+
+/// The columns of `select`, a SELECT of `namespace` of `schemas` that reads
+/// the CTEs `ctes`, after RENAME COLUMN of the column `old_column` to
+/// `new_column` of a table for which `is_target` is true: a column for which
+/// [takes_renamed_column_name] is true has the new name. A column has the
+/// name of the column that it reads until the names are made unique, so the
+/// rename finds it by that name. As in SQLite, the new names are then made
+/// unique, so `a` and `a:1` of `SELECT * FROM (SELECT b AS a FROM t) x, t`
+/// are `a` and `q` after a rename of `t.a` to `q`.
+pub(super) fn columns_after_rename(
+    namespace: NamespaceId,
+    select: &ast::Select,
+    schemas: SourceSchemas,
+    ctes: &HashMap<String, ViewColumnSchema>,
+    old_column: &str,
+    new_column: &str,
+    is_target: &dyn Fn(&ViewTable) -> bool,
+) -> Result<ViewColumnSchema> {
+    let mut view_columns =
+        extract_view_columns_with_source_names(namespace, select, schemas, ctes)?;
+    rename_columns_of(
+        &mut view_columns,
+        namespace,
+        schemas,
+        old_column,
+        new_column,
+        is_target,
+    );
+    Ok(view_columns)
+}
+
+/// Gives each column of `view_columns`, the columns of a SELECT of
+/// `namespace` of `schemas`, for which [takes_renamed_column_name] is true
+/// the new name `new_column`, and then makes the names unique.
+fn rename_columns_of(
+    view_columns: &mut ViewColumnSchema,
+    namespace: NamespaceId,
+    schemas: SourceSchemas,
+    old_column: &str,
+    new_column: &str,
+    is_target: &dyn Fn(&ViewTable) -> bool,
+) {
+    for index in 0..view_columns.columns.len() {
+        // A column that an alias or a column list names keeps its name, as
+        // `a` of `SELECT b AS a FROM t`. A column of a view that reads the
+        // renamed column takes the new name, as `a` of `SELECT * FROM v`
+        // when v has `t.a`.
+        if takes_renamed_column_name(
+            schemas,
+            namespace,
+            &view_columns.tables,
+            &view_columns.columns[index],
+            old_column,
+            is_target,
+        ) {
+            let column = &mut view_columns.columns[index];
+            column.column.name = new_column.to_string();
+            column.name_before_unique = None;
+        }
+    }
+    view_columns.make_names_unique(schemas.ident_rules());
+}
+
 /// Whether RENAME COLUMN of the column `old_column` of a table for which
 /// `is_target` is true gives `column` a new name. `column` is a column of a
 /// [ViewColumnSchema] with the tables `tables`, whose names are looked up in
 /// `namespace` of `schemas`. A column takes the new name when it has the
 /// name of the column that it reads (see [ViewColumn::named_by_source]), and
 /// that column is the renamed column, or a column of a view that takes the
-/// new name.
-pub(super) fn takes_renamed_column_name(
+/// new name. A column reads the column with its name from before the names
+/// were made unique ([ViewColumn::name_before_unique]): the column `a:1` of
+/// `SELECT 1 AS a, v.a FROM v` reads the column `a` of `v`, and the column
+/// `a:1` of `SELECT * FROM v` reads the column `a:1` of `v`.
+fn takes_renamed_column_name(
     schemas: SourceSchemas,
     namespace: NamespaceId,
     tables: &[ViewTable],
@@ -1012,23 +1205,35 @@ pub(super) fn takes_renamed_column_name(
     is_target: &dyn Fn(&ViewTable) -> bool,
 ) -> bool {
     let rules = schemas.ident_rules();
-    // The table that `column` reads, when the column has the old name and
-    // has it from that table.
-    let read_table = |tables: &[ViewTable], column: &ViewColumn| {
-        (column.named_by_source
-            && column.table_index != usize::MAX
-            && same(rules, &column.column.name, old_column))
-        .then(|| tables[column.table_index].clone())
+    // The table that `column` reads, and the name of the column that it
+    // reads there.
+    let read_column = |tables: &[ViewTable], column: &ViewColumn| {
+        (column.named_by_source && column.table_index != usize::MAX).then(|| {
+            let name = column
+                .name_before_unique
+                .clone()
+                .unwrap_or_else(|| column.column.name.clone());
+            (tables[column.table_index].clone(), name)
+        })
     };
-    let Some(mut table) = read_table(tables, column) else {
+    let Some((mut table, mut name)) = read_column(tables, column) else {
         return false;
     };
+    // A name that is made unique keeps the part before its `:N` suffix, so
+    // only a column whose name has that part of the old name can read it.
+    if !same(
+        rules,
+        strip_numbered_suffix(&name),
+        strip_numbered_suffix(old_column),
+    ) {
+        return false;
+    }
     let mut schemas = schemas;
     let mut namespace = namespace;
     let mut views_seen = HashSet::default();
     loop {
         if is_target(&table) {
-            return true;
+            return same(rules, &name, old_column);
         }
         let (view_schemas, view_namespace) =
             schemas.locate(namespace, table.db_name.as_deref(), &table.name);
@@ -1060,18 +1265,19 @@ pub(super) fn takes_renamed_column_name(
         let next = view_columns
             .columns
             .iter()
-            .find(|column| same(rules, &column.column.name, old_column))
-            .and_then(|column| read_table(&view_columns.tables, column));
-        let Some(mut next) = next else {
+            .find(|column| same(rules, &column.column.name, &name))
+            .and_then(|column| read_column(&view_columns.tables, column));
+        let Some((mut next_table, next_name)) = next else {
             return false;
         };
         // A table that a view of main reads is in main, also for a TEMP
         // trigger that has a table with the same name, so `is_target` gets
         // the name of main.
         if schemas.main.is_some() && view_schemas.main.is_none() {
-            next.db_name.get_or_insert_with(|| "main".to_string());
+            next_table.db_name.get_or_insert_with(|| "main".to_string());
         }
-        table = next;
+        table = next_table;
+        name = next_name;
         schemas = view_schemas;
         namespace = view_namespace;
     }
@@ -1120,6 +1326,7 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource], name: String) ->
     ViewColumn {
         table_index: usize::MAX,
         named_by_source: false,
+        name_before_unique: None,
         column: Column::new(
             name,
             ty_str.to_string(),
