@@ -1404,14 +1404,12 @@ impl Value {
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
 
-        // An escape character that is not in the pattern has no effect.
-        let has_escape = escape.is_some_and(|e| pattern.contains(e));
-
         // ASCII pattern and text, the usual case: match the bytes directly.
         // This comes before the wildcard scans of [Self::exec_like_other],
         // which cost more per row than the match itself.
         if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes()) {
-            match escape.filter(|_| has_escape) {
+            // An escape character that is not in the pattern has no effect.
+            match escape.filter(|&e| pattern.contains(e)) {
                 None => {
                     if text.len() >= SHORT_TEXT_BYTES {
                         if let Some(matched) =
@@ -1434,7 +1432,7 @@ impl Value {
                 }
             }
         }
-        Self::exec_like_other(pattern, text, escape, has_escape)
+        Self::exec_like_other(pattern, text, escape)
     }
 
     /// LIKE with a pattern or text that is not ASCII, or with a wildcard as
@@ -1445,8 +1443,9 @@ impl Value {
         pattern: &str,
         text: &str,
         escape: Option<char>,
-        has_escape: bool,
     ) -> Result<bool, LimboError> {
+        let has_escape = escape.is_some_and(|e| pattern.contains(e));
+
         // SQLite reads U+FFFE and U+FFFF as U+FFFD. The byte comparisons of
         // the fast paths below keep them, so a fast path is taken only when
         // neither operand has them. The scan for them runs only when a fast
@@ -1491,6 +1490,8 @@ impl Value {
         // A segment with `_` needs the general matcher, and in a short text the search
         // for the other segments saves less than it costs.
         if !has_escape
+            && pattern.starts_with('%')
+            && pattern.ends_with('%')
             && (text.len() >= SHORT_TEXT_BYTES || !pattern.contains('_'))
             && no_noncharacter()
         {
@@ -1605,7 +1606,11 @@ impl Value {
         }
 
         // 4. Fast Path: '*a*b*...' (contains), as in exec_like.
-        if (text.len() >= SHORT_TEXT_BYTES || !pattern.contains(['?', '['])) && no_noncharacter() {
+        if pattern.starts_with('*')
+            && pattern.ends_with('*')
+            && (text.len() >= SHORT_TEXT_BYTES || !pattern.contains(['?', '[']))
+            && no_noncharacter()
+        {
             if let Some(matched) =
                 contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
             {
