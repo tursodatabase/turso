@@ -1,7 +1,8 @@
-use super::Connection;
+use super::{Connection, Row};
+use crate::storage::sqlite3_ondisk::DatabaseHeader;
 use crate::sync::Arc;
 use crate::types::IOResult;
-use crate::{LimboError, Result, Statement};
+use crate::{LimboError, Result, Statement, MAIN_DB_ID};
 
 /// How much storage the main database uses, read by
 /// [`Connection::storage_stats`].
@@ -14,7 +15,7 @@ pub struct StorageStats {
     page_size: u32,
     page_count: u32,
     /// Less than `page_count`, or 0 in a database without pages:
-    /// [`StorageStatsRead::read`] refuses a header that counts otherwise.
+    /// [`StorageStats::reject_impossible_free_count`] makes sure of it.
     freelist_count: u32,
     logical_log_bytes: u64,
 }
@@ -101,35 +102,64 @@ impl StorageStatsRead {
         };
         let stats = &mut self.stats;
         crate::return_if_io!(statement.run_with_row_callback_nonblock(|row| {
-            let count = |idx| {
-                u32::try_from(row.get::<i64>(idx)?)
-                    .map_err(|_| LimboError::InternalError("negative storage count".to_string()))
-            };
-            *stats = Some(StorageStats {
-                page_size: count(0)?,
-                page_count: count(1)?,
-                freelist_count: count(2)?,
-                logical_log_bytes: 0,
-            });
+            *stats = Some(StorageStats::from_pragma_row(row)?);
             Ok(())
         }));
         let mut stats = self.stats.ok_or_else(|| {
             LimboError::InternalError("storage stats query returned no row".to_string())
         })?;
-        // Page 1 is never free, so the free pages are fewer than the pages.
-        // A database without pages has no free pages. Only a damaged header
-        // counts otherwise. Without this check the used pages would be 0
-        // or a negative count.
-        if stats.freelist_count != 0 && stats.freelist_count >= stats.page_count {
-            return Err(LimboError::Corrupt(format!(
-                "the header counts {} free pages, but only {} pages",
-                stats.freelist_count, stats.page_count
-            )));
-        }
         if let Some(mv_store) = self.connection.mv_store().as_ref() {
             stats.logical_log_bytes = mv_store.logical_log_offset();
         }
         Ok(IOResult::Done(stats))
+    }
+}
+
+impl StorageStats {
+    /// The page counts from the row of the pragmas `page_size`, `page_count`
+    /// and `freelist_count`, for a database without a logical log.
+    fn from_pragma_row(row: &Row) -> Result<Self> {
+        let count = |idx| {
+            u32::try_from(row.get::<i64>(idx)?)
+                .map_err(|_| LimboError::InternalError("negative storage count".to_string()))
+        };
+
+        Self {
+            page_size: count(0)?,
+            page_count: count(1)?,
+            freelist_count: count(2)?,
+            logical_log_bytes: 0,
+        }
+        .reject_impossible_free_count()
+    }
+
+    /// The page counts from `header`, for a database whose logical log has
+    /// `logical_log_bytes`.
+    fn from_header(header: &DatabaseHeader, logical_log_bytes: u64) -> Result<Self> {
+        Self {
+            page_size: header.page_size.get(),
+            page_count: header.database_size.get(),
+            freelist_count: header.freelist_pages.get(),
+            logical_log_bytes,
+        }
+        .reject_impossible_free_count()
+    }
+
+    /// Returns [`LimboError::Corrupt`] when more pages are free than can be.
+    /// Only a damaged header counts so many, and the used pages would then be 0
+    /// or a negative count.
+    fn reject_impossible_free_count(self) -> Result<Self> {
+        // Page 1 holds the header, so it is never free.
+        let max_free = self.page_count.saturating_sub(1);
+
+        if self.freelist_count > max_free {
+            return Err(LimboError::Corrupt(format!(
+                "the header counts {} free pages, but only {} pages",
+                self.freelist_count, self.page_count
+            )));
+        }
+
+        Ok(self)
     }
 }
 
@@ -144,5 +174,46 @@ impl Connection {
             statement: None,
             stats: None,
         }
+    }
+
+    /// The storage counts of the main database, from the header that MVCC keeps
+    /// in memory. Returns None without MVCC. This never waits for storage, so a
+    /// function of a running statement can call it.
+    ///
+    /// With the experimental passive checkpoint the counts are not exact. Rows
+    /// that the checkpoint left in the log count two times. A transaction that
+    /// was open during the checkpoint can put the old page counts back when it
+    /// commits.
+    ///
+    /// Public only because the PostgreSQL frontend is a separate crate. An
+    /// embedder uses [`Connection::storage_stats`], which works in each mode.
+    ///
+    /// # Errors
+    ///
+    /// - [`LimboError::Busy`]: a blocking checkpoint runs. This cannot happen in
+    ///   an open transaction.
+    /// - [`LimboError::Corrupt`]: as for [`StorageStatsRead::read`].
+    #[doc(hidden)]
+    pub fn storage_stats_without_io(&self) -> Result<Option<StorageStats>> {
+        let Some(mv_store) = self.mv_store_for_db(MAIN_DB_ID) else {
+            return Ok(None);
+        };
+
+        // A blocking checkpoint counts its pages in the header before it
+        // empties the log. Between these steps the same rows are in both.
+        let _hold = mv_store.hold_off_blocking_checkpoint()?;
+
+        // Read the log first. A passive checkpoint between the two reads
+        // then cannot empty the log before its pages are counted.
+        let logical_log_bytes = mv_store.logical_log_offset();
+
+        // Not the header of the transaction: a passive checkpoint can have
+        // copied rows out of the log after the transaction started.
+        mv_store
+            .with_header(
+                |header| StorageStats::from_header(header, logical_log_bytes),
+                None,
+            )?
+            .map(Some)
     }
 }

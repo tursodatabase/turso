@@ -37,6 +37,61 @@ use turso_sqlite::SqliteDialect;
 /// More rows than a checkpoint visits before it yields.
 const MANY_ROWS: usize = COLLECT_PREEMPTION_THRESHOLD + 10;
 
+/// A checkpoint counts its pages in the header before it empties the log. A
+/// read of the storage counts between these steps would count the same rows two
+/// times, so it is busy.
+#[test]
+fn storage_stats_without_io_are_busy_until_the_checkpoint_empties_the_log() {
+    let db = TempDatabase::new_with_mvcc("storage_counts_during_checkpoint.db");
+    let conn = connect_without_auto_checkpoint(&db);
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let reader = db.connect_limbo();
+    let in_log = reader.storage_stats_without_io().unwrap().unwrap();
+    assert!(in_log.logical_log_bytes() > 100_000, "{in_log:?}");
+
+    let mut checkpoint = SteppedCheckpoint::start(&db, &conn, TRUNCATE);
+    checkpoint.step_until(CheckpointState::TruncateLogicalLog);
+    let during = reader.storage_stats_without_io();
+    assert!(matches!(during, Err(LimboError::Busy)), "{during:?}");
+    checkpoint.finish();
+
+    let in_pages = reader.storage_stats_without_io().unwrap().unwrap();
+    assert_eq!(in_pages.logical_log_bytes(), 0);
+    assert!(in_pages.used_bytes() > in_log.used_bytes() + 90_000);
+    // The reads released the lock that keeps checkpoints away.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+}
+
+/// A passive checkpoint does not wait for transactions. A transaction that is
+/// open while it copies rows from the log into pages still counts these rows.
+#[test]
+fn storage_stats_without_io_in_a_transaction_include_a_passive_checkpoint() {
+    let db = passive_checkpoint_database("storage_counts_passive_checkpoint");
+    let conn = connect_without_auto_checkpoint(&db);
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let reader = db.connect_limbo();
+    reader.execute("BEGIN").unwrap();
+    reader.execute("SELECT count(*) FROM t").unwrap();
+
+    conn.checkpoint(CheckpointMode::Passive {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    let in_transaction = reader.storage_stats_without_io().unwrap().unwrap();
+    assert_eq!(in_transaction.logical_log_bytes(), 0);
+    assert!(in_transaction.used_bytes() > 100_000, "{in_transaction:?}");
+
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(
+        conn.storage_stats_without_io().unwrap(),
+        Some(in_transaction)
+    );
+}
+
 #[test]
 fn collection_yields_while_walking_many_table_rows() {
     for walk in [Walk::EveryRow, Walk::ChangedRows] {
