@@ -1085,3 +1085,61 @@ test alter-table-rename-to-keeps-a-qualifier-of-an-outer-table-in-a-subquery-of-
 expect {
     4
 }
+
+# A view or a trigger resolved each of its names before the rename. So when
+# one FROM item with the name `t` has the column, and the rename does not know
+# the columns of another one, as of a CTE `t`, the name names the item that
+# has the column. Before, the name kept its old name, and the view failed with
+# "no such column: t.a".
+test alter-table-rename-to-renames-a-qualifier-beside-a-cte-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS WITH t AS (SELECT 4 AS c) SELECT t.a, t.c FROM main.t JOIN t;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    1|4
+}
+
+# A TEMP view with the old name has the columns of its body, also in a
+# subquery, where a name that it does not have names a table of the SELECT
+# around it.
+test alter-table-rename-to-renames-a-qualifier-beside-a-temp-view-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW t AS SELECT 4 AS c;
+    CREATE TEMP VIEW v AS SELECT t.a, t.c FROM main.t JOIN temp.t;
+    CREATE TEMP VIEW w AS SELECT (SELECT t.a FROM temp.t) FROM main.t;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    1|4
+    1
+}
+
+# A name that names the renamed table gets the new name also when another FROM
+# item of its SELECT has the old name as its alias, so that the view and the
+# trigger still read the table. SQLite keeps the name there, which then names
+# the item with the alias, and refuses the rename.
+@skip-if sqlite "sqlite keeps t.b, which then names the item with the alias, and refuses the rename"
+test alter-table-rename-to-renames-a-qualifier-beside-an-alias-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE z(c);
+    INSERT INTO z VALUES (3);
+    CREATE VIEW v AS SELECT t.b, t.c FROM t JOIN z AS t ON t.b = 2;
+    CREATE TABLE lg(x, y);
+    CREATE TABLE e(k);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT t.b, t.c FROM t JOIN z AS t ON t.b = 2; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    2|3
+    2|3
+}

@@ -32,7 +32,7 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table, UniqueSet,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Table, UniqueSet,
         EXPR_INDEX_SENTINEL,
     },
     storage::pager::CreateBTreeFlags,
@@ -3506,29 +3506,38 @@ pub(crate) fn tables_with_old_name(
             .map(|database| normalize_ident(rules, &database))
     };
     let table_database = database_name(table.database_id);
-    let with_old_name = |schema: &Schema, namespace: NamespaceId, database: String| {
-        let renamed = table_database.as_deref() == Some(database.as_str());
-        if let Some(found) = schema.get_table(namespace, &name) {
-            return Some(TableWithOldName {
-                renamed,
-                columns: Some(
-                    found
-                        .columns()
-                        .iter()
-                        .map(|column| normalize_ident(rules, &column.name))
-                        .collect(),
-                ),
-                row_id: found.has_rowid(),
-                database,
-            });
-        }
-        schema.get_view(namespace, &name).map(|_| TableWithOldName {
-            database,
-            renamed: false,
-            columns: None,
-            row_id: false,
-        })
-    };
+    let with_old_name =
+        |schemas: crate::schema::view::SourceSchemas, namespace: NamespaceId, database: String| {
+            let schema = schemas.schema();
+            let renamed = table_database.as_deref() == Some(database.as_str());
+            if let Some(found) = schema.get_table(namespace, &name) {
+                return Some(TableWithOldName {
+                    renamed,
+                    columns: Some(
+                        found
+                            .columns()
+                            .iter()
+                            .map(|column| normalize_ident(rules, &column.name))
+                            .collect(),
+                    ),
+                    row_id: found.has_rowid(),
+                    database,
+                });
+            }
+            schema
+                .get_view(namespace, &name)
+                .map(|view| TableWithOldName {
+                    database,
+                    renamed: false,
+                    columns: Some(
+                        view_column_names(namespace, &view, schemas)
+                            .iter()
+                            .map(|column| normalize_ident(rules, column))
+                            .collect(),
+                    ),
+                    row_id: false,
+                })
+        };
     let namespace_of = |database_id: usize| {
         if database_id == table.database_id {
             table.id
@@ -3546,13 +3555,17 @@ pub(crate) fn tables_with_old_name(
         let Some(database) = database_name(database_id) else {
             continue;
         };
-        tables.extend(resolver.with_schema(database_id, |schema| {
-            with_old_name(schema, namespace_of(database_id), database)
+        tables.extend(with_source_schemas(resolver, database_id, |schemas| {
+            with_old_name(schemas, namespace_of(database_id), database)
         }));
     }
     if view_database_id == crate::TEMP_DB_ID {
         for (database, schema) in resolver.catalog.attached_schemas() {
-            tables.extend(with_old_name(&schema, NamespaceId::ROOT, database));
+            tables.extend(with_old_name(
+                crate::schema::view::SourceSchemas::of(&schema),
+                NamespaceId::ROOT,
+                database,
+            ));
         }
     }
     TablesWithOldName { tables }
@@ -4007,16 +4020,30 @@ fn trigger_from_table(
         if let Some(table) = schema.get_table(namespace.id, table_name) {
             return Some((names(table.columns()), table.has_rowid()));
         }
-        schema.get_view(namespace.id, table_name).map(|view| {
-            // The body of the view gives its columns, also for a TEMP view
-            // that reads a table of main, which has none of them in
-            // `view.columns`. A view whose body has no columns keeps those.
-            let columns = crate::schema::view::columns_of_view(namespace.id, &view, schemas)
-                .map_or_else(|_| names(&view.columns), |columns| names(&columns));
-            (columns, false)
-        })
+        schema
+            .get_view(namespace.id, table_name)
+            .map(|view| (view_column_names(namespace.id, &view, schemas), false))
     })?;
     Some((namespace, columns, row_id))
+}
+
+/// The names of the columns of `view`, a view of `namespace` that finds its
+/// tables in `schemas`, as its body gives them, also for a TEMP view that
+/// reads a table of main, which has none of them in `view.columns`. A view
+/// whose body has no columns keeps those.
+fn view_column_names(
+    namespace: NamespaceId,
+    view: &crate::schema::View,
+    schemas: crate::schema::view::SourceSchemas,
+) -> Vec<String> {
+    let names = |columns: &[crate::schema::Column]| {
+        columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<String>>()
+    };
+    crate::schema::view::columns_of_view(namespace, view, schemas)
+        .map_or_else(|_| names(&view.columns), |columns| names(&columns))
 }
 
 fn no_such_column_error(column_ref: &str) -> LimboError {

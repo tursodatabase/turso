@@ -1916,8 +1916,8 @@ pub(crate) struct TableWithOldName {
     pub(crate) database: String,
     /// Whether it is the renamed table.
     pub(crate) renamed: bool,
-    /// Its normalized column names. None for a view, whose columns the
-    /// rename does not read.
+    /// Its normalized column names, for a view those that its body gives.
+    /// None when the rename does not know them.
     pub(crate) columns: Option<HashSet<String>>,
     /// Whether it has a row id, see [RenameFromItem::row_id].
     pub(crate) row_id: bool,
@@ -3774,12 +3774,38 @@ struct TableRenameScope<'a> {
 /// of a table, see [TableRenameScope::table_of_name].
 struct ItemFrame<'a> {
     items: Vec<RenameFromItem>,
-    /// Whether an item of the frame has the old name as its alias. As in
-    /// SQLite's lookupName, a column name with the old name as its qualifier
-    /// then keeps the qualifier when the search reaches the frame.
-    old_name_is_alias: bool,
     /// The frame of the SELECT or command around this one.
     outer: Option<&'a ItemFrame<'a>>,
+}
+
+impl ItemFrame<'_> {
+    /// What the column name `qualifier.column`, both normalized, names among
+    /// the items of the frame, as [find_from_item] finds it. A view or a
+    /// trigger resolved each of its names before the rename, as SQLite
+    /// checks. So when one item whose columns the rename knows has the column,
+    /// an item whose columns the rename does not know, as a CTE or a table
+    /// with an alias, does not have it, and the name names the one item, as
+    /// `t.a` in `WITH t AS (SELECT 4 AS c) SELECT t.a FROM main.t JOIN t`.
+    fn find(&self, rules: &dyn IdentRules, qualifier: &str, column: &str) -> FoundFromItem<'_> {
+        let found = find_from_item(
+            rules,
+            std::iter::once(self.items.as_slice()),
+            None,
+            Some(qualifier),
+            column,
+        );
+        if !matches!(found, FoundFromItem::Ambiguous) {
+            return found;
+        }
+        let mut known = self
+            .items
+            .iter()
+            .filter(|item| item.is_named(None, qualifier) && item.has_column(column));
+        match (known.next(), known.next()) {
+            (Some(item), None) => FoundFromItem::Item(item),
+            _ => FoundFromItem::Ambiguous,
+        }
+    }
 }
 
 impl<'a> TableRenameScope<'a> {
@@ -4022,22 +4048,6 @@ impl<'a> TableRenameScope<'a> {
             .find_map(|(table, _)| self.qualifier_target(table))
     }
 
-    /// Whether an item of `from` has the old name as its alias, among the
-    /// items that the planner puts in scope ([from_scope_items]).
-    fn has_item_with_old_name_as_alias(&self, from: &ast::FromClause) -> bool {
-        from_scope_items(from, from.joins.len())
-            .iter()
-            .any(|(table, _)| match table.as_ref() {
-                ast::SelectTable::Table(_, Some(alias), _)
-                | ast::SelectTable::TableCall(_, _, Some(alias), _)
-                | ast::SelectTable::Select {
-                    alias: Some(alias), ..
-                }
-                | ast::SelectTable::Sub(_, Some(alias)) => self.is_old_name(alias.name()),
-                _ => false,
-            })
-    }
-
     fn qualifier_target(&self, table: &ast::SelectTable) -> Option<bool> {
         match table {
             ast::SelectTable::Table(_, Some(alias), _)
@@ -4194,33 +4204,28 @@ impl<'a> TableRenameScope<'a> {
     /// database name, names among the FROM items in scope, as SQLite's
     /// lookupName finds it with [find_from_item]: in the frame of the SELECT
     /// or the command of the name, then in each frame around it
-    /// ([ItemFrame]). So a FROM item of a subquery hides an item of a SELECT
-    /// around it only for the columns that it has, and between two items with
-    /// the old name, the rule of a USING clause or a NATURAL join decides, as
-    /// `t.a` in `FROM temp.t LEFT JOIN main.t USING (a)` names `temp.t`.
-    /// Some(true) when the name names the renamed table and its qualifier
-    /// gets the new name, Some(false) when the qualifier keeps the old name,
-    /// and None when the caller does not know the tables with the old name
-    /// ([TablesWithOldName]) or no item in scope has the column. The flags of
-    /// the scope decide then, see [Self::rename_column_table].
+    /// ([ItemFrame::find]). So a FROM item of a subquery hides an item of a
+    /// SELECT around it only for the columns that it has, and between two
+    /// items with the old name, the rule of a USING clause or a NATURAL join
+    /// decides, as `t.a` in `FROM temp.t LEFT JOIN main.t USING (a)` names
+    /// `temp.t`. A name that names the renamed table gets the new name also
+    /// when another item of its frame has the old name as its alias, as `t.b`
+    /// in `SELECT t.b FROM t JOIN z AS t` when `z` has no column `b`, so that
+    /// the view or the trigger still reads the table. SQLite keeps the
+    /// qualifier there (lookupName), which then names the other item, and
+    /// refuses the rename. Some(true) when the name names the renamed table
+    /// and its qualifier gets the new name, Some(false) when the qualifier
+    /// keeps the old name, and None when the caller does not know the tables
+    /// with the old name ([TablesWithOldName]) or no item in scope has the
+    /// column. The flags of the scope decide then, see
+    /// [Self::rename_column_table].
     fn table_of_name(&self, tbl: &ast::Name, column: &ast::Name) -> Option<bool> {
         self.tables?;
         let qualifier = normalize_ident(self.rules, tbl.as_str());
         let column_name = normalize_ident(self.rules, column.as_str());
         let mut frame = self.frame;
         while let Some(current) = frame {
-            // As in SQLite's lookupName, which keeps a qualifier when the
-            // search reaches an item with the qualifier as its alias.
-            if current.old_name_is_alias {
-                return Some(false);
-            }
-            match find_from_item(
-                self.rules,
-                std::iter::once(current.items.as_slice()),
-                None,
-                Some(&qualifier),
-                &column_name,
-            ) {
+            match current.find(self.rules, &qualifier, &column_name) {
                 FoundFromItem::Item(item) => return Some(self.renames_name_of(item, tbl, column)),
                 FoundFromItem::Ambiguous => return Some(false),
                 FoundFromItem::NotFound => {}
@@ -4299,7 +4304,6 @@ impl<'a> TableRenameScope<'a> {
             } => self.frame_of_from(from),
             _ => ItemFrame {
                 items: Vec::new(),
-                old_name_is_alias: false,
                 outer: self.frame,
             },
         }
@@ -4311,7 +4315,6 @@ impl<'a> TableRenameScope<'a> {
         self.push_from_items(from, &mut items);
         ItemFrame {
             items,
-            old_name_is_alias: self.has_item_with_old_name_as_alias(from),
             outer: self.frame,
         }
     }
@@ -4327,7 +4330,6 @@ impl<'a> TableRenameScope<'a> {
         let Some(from) = from else {
             return ItemFrame {
                 items,
-                old_name_is_alias: false,
                 outer: self.frame,
             };
         };
@@ -4349,7 +4351,6 @@ impl<'a> TableRenameScope<'a> {
         }
         ItemFrame {
             items,
-            old_name_is_alias: self.has_item_with_old_name_as_alias(from),
             outer: self.frame,
         }
     }
