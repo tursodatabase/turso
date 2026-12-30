@@ -1597,6 +1597,96 @@ expect {
     1|2
 }
 
+# A FULL JOIN merges the columns of its USING clause or NATURAL join into one
+# value, so a name of that value is not ambiguous. When the column of one
+# table takes the name of a column of the other table, the NATURAL join joins
+# on it, and a name of the renamed column or of the column with the new name
+# then reads that value, as in SQLite.
+test rename-column-to-a-name-that-a-natural-full-join-then-merges {
+    CREATE TABLE w(c, e);
+    CREATE TABLE x(b, f);
+    INSERT INTO w VALUES (1, 2), (5, 6);
+    INSERT INTO x VALUES (3, 1), (4, 7);
+    CREATE VIEW v AS SELECT c FROM w NATURAL FULL JOIN x;
+    SELECT c FROM v ORDER BY c;
+    ALTER TABLE w RENAME COLUMN c TO f;
+    SELECT f FROM v ORDER BY f;
+}
+expect {
+    1
+    1
+    5
+    5
+    1
+    5
+    7
+}
+
+test rename-column-to-a-name-that-a-natural-full-join-of-a-trigger-then-merges {
+    CREATE TABLE w(c, e);
+    CREATE TABLE x(b, f);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(y);
+    INSERT INTO w VALUES (1, 2), (5, 6);
+    INSERT INTO x VALUES (3, 1), (4, 7);
+    CREATE TRIGGER tr AFTER INSERT ON ev BEGIN INSERT INTO log SELECT c FROM w NATURAL FULL JOIN x; END;
+    ALTER TABLE w RENAME COLUMN c TO f;
+    INSERT INTO ev VALUES (0);
+    SELECT y FROM log ORDER BY y;
+}
+expect {
+    1
+    5
+    7
+}
+
+test rename-column-keeps-a-name-of-the-new-name-that-a-natural-full-join-then-merges {
+    CREATE TABLE w(c, e);
+    CREATE TABLE x(b, f);
+    INSERT INTO w VALUES (1, 2), (5, 6);
+    INSERT INTO x VALUES (3, 1), (4, 7);
+    CREATE VIEW v AS SELECT f, x.f AS xf FROM w NATURAL FULL JOIN x;
+    ALTER TABLE w RENAME COLUMN c TO f;
+    SELECT * FROM v ORDER BY 1;
+}
+expect {
+    1|1
+    5|
+    7|7
+}
+
+# A group in parentheses has such a value once, so its column is not
+# ambiguous in the group either.
+test rename-column-to-a-name-that-a-natural-full-join-in-a-group-then-merges {
+    CREATE TABLE w(c, e);
+    CREATE TABLE x(b, f);
+    CREATE TABLE y(f, g);
+    CREATE TABLE l(k);
+    INSERT INTO w VALUES (1, 2), (5, 6);
+    INSERT INTO x VALUES (3, 1), (4, 7);
+    INSERT INTO y VALUES (1, 8), (5, 9);
+    INSERT INTO l VALUES (0);
+    CREATE VIEW v AS SELECT k FROM l, (w NATURAL FULL JOIN x NATURAL JOIN y);
+    ALTER TABLE w RENAME COLUMN c TO f;
+    SELECT count(*) FROM v;
+}
+expect {
+    2
+}
+
+# A table that does not take part in the join still makes the name
+# ambiguous, and the rename fails, as in SQLite.
+test rename-column-refuses-a-name-of-a-full-join-value-that-the-new-name-makes-ambiguous {
+    CREATE TABLE w(c, e);
+    CREATE TABLE x(b, f);
+    CREATE TABLE y(f, g);
+    CREATE VIEW v AS SELECT f FROM x NATURAL FULL JOIN y, w;
+    ALTER TABLE w RENAME COLUMN c TO f;
+}
+expect error {
+    error in view v after rename: ambiguous column name: f
+}
+
 # The ORDER BY terms of a view and a trigger find a column that a NATURAL
 # join shares in the same way.
 test rename-column-renames-order-by-terms-over-a-natural-join {

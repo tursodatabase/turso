@@ -1935,6 +1935,23 @@ pub(crate) fn check_renamed_name(
         new_column,
     ) {
         FoundFromItem::Ambiguous if item.renames_through_query => no_such_column(),
+        // A FULL JOIN can merge the renamed column with a column of another
+        // item into one value, as `c` in `SELECT c FROM w NATURAL FULL JOIN
+        // x` when `c` takes the name of a column of `x`. SQLite changes such
+        // a name, which then reads that value.
+        FoundFromItem::Ambiguous
+            if merged_value_items(
+                rules,
+                &renamed_scopes,
+                name.database,
+                name.qualifier,
+                new_column,
+            )
+            .is_some() =>
+        {
+            checks.reads_other_data.set(true);
+            Ok(())
+        }
         FoundFromItem::Ambiguous => Err(LimboError::UndefinedColumn(format!(
             "ambiguous column name: {new_column}"
         ))),
@@ -1974,15 +1991,7 @@ pub(crate) fn check_merged_name(
     old_column: &str,
     new_column: &str,
 ) -> Result<()> {
-    let names_merged_value = first_column_sources(
-        rules,
-        scopes.iter().copied(),
-        name.database,
-        name.qualifier,
-        old_column,
-    )
-    .is_some_and(|(_, found)| !found.ambiguous && found.sources.len() > 1);
-    if !names_merged_value {
+    if merged_value_items(rules, scopes, name.database, name.qualifier, old_column).is_none() {
         return Ok(());
     }
     let renamed = renamed_scopes(rules, scopes, old_column, new_column);
@@ -2034,9 +2043,24 @@ pub(crate) fn check_name_of_new_column(
         name.qualifier,
         new_column,
     );
+    let merged_before =
+        merged_value_items(rules, scopes, name.database, name.qualifier, new_column);
+    let merged_after = merged_value_items(
+        rules,
+        &renamed_scopes,
+        name.database,
+        name.qualifier,
+        new_column,
+    );
     let reads_another_column = match (before, after) {
         // A name that was ambiguous before the rename read no column.
-        (FoundFromItem::Ambiguous, _) | (_, FoundFromItem::NotFound) => false,
+        (FoundFromItem::Ambiguous, _) if merged_before.is_none() => false,
+        (_, FoundFromItem::NotFound) => false,
+        // A FULL JOIN can merge the column that takes the new name with a
+        // column of another item into one value, as `f` in `SELECT f FROM w
+        // NATURAL FULL JOIN x` when a column of `w` takes the name of the
+        // column `f` of `x`. As in SQLite, the name then reads that value.
+        (_, FoundFromItem::Ambiguous) if merged_after.is_some() => merged_before != merged_after,
         (_, FoundFromItem::Ambiguous) => {
             return Err(LimboError::UndefinedColumn(format!(
                 "ambiguous column name: {}",
@@ -2059,7 +2083,7 @@ pub(crate) fn check_name_of_new_column(
             before.renames_into_used_name(old_column, new_column)
                 || item_position(scopes, before) != item_position(&renamed_scopes, after)
         }
-        (FoundFromItem::NotFound, FoundFromItem::Item(_)) => true,
+        (FoundFromItem::NotFound | FoundFromItem::Ambiguous, FoundFromItem::Item(_)) => true,
     };
     if reads_another_column {
         checks.reads_other_data.set(true);
@@ -2070,18 +2094,14 @@ pub(crate) fn check_name_of_new_column(
 /// Whether two items of `item`, a group in parentheses that its FROM list
 /// reads as one item ([RenameFromItem::nested]), have the column `column`, so
 /// that a name of the column without a table name is ambiguous. A USING
-/// clause or a NATURAL join of the group merges such columns.
+/// clause or a NATURAL join of the group merges such columns, also into one
+/// value for a FULL JOIN ([merged_value_items]).
 fn is_ambiguous_in_group(rules: &dyn IdentRules, item: &RenameFromItem, column: &str) -> bool {
+    let group = [item.nested.as_slice()];
     matches!(
-        find_from_item(
-            rules,
-            std::iter::once(item.nested.as_slice()),
-            None,
-            None,
-            column
-        ),
+        find_from_item(rules, group, None, None, column),
         FoundFromItem::Ambiguous
-    )
+    ) && merged_value_items(rules, &group, None, None, column).is_none()
 }
 
 /// The items of each scope of `scopes` after the rename of `old_column` to
@@ -2484,6 +2504,24 @@ fn first_column_sources<'a>(
         );
         (found.ambiguous || !found.sources.is_empty()).then_some((scope, found))
     })
+}
+
+/// The FROM items whose columns a FULL JOIN merges into the value that a
+/// name of the column `column`, with the table qualifier `qualifier` and the
+/// database qualifier `database`, names in `scopes`, as `c` in `SELECT c FROM
+/// u NATURAL FULL JOIN u AS k`: their indexes in the first scope that has the
+/// column. None when the name names no such value, see [find_from_item].
+fn merged_value_items(
+    rules: &dyn IdentRules,
+    scopes: &[&[RenameFromItem]],
+    database: Option<&str>,
+    qualifier: Option<&str>,
+    column: &str,
+) -> Option<Vec<usize>> {
+    let (_, found) =
+        first_column_sources(rules, scopes.iter().copied(), database, qualifier, column)?;
+    (!found.ambiguous && found.sources.len() > 1)
+        .then(|| found.sources.iter().map(|&(index, _)| index).collect())
 }
 
 /// The result aliases of a SELECT with the result columns `columns`, as one
