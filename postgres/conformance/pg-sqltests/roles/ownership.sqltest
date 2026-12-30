@@ -235,6 +235,74 @@ expect error {
     must be owner of table ro_guarded2
 }
 
+test alter-sequence-of-a-table-checks-the-owner-of-the-table-first {
+    CREATE TABLE ow_alter_seq_table (id int);
+    CREATE ROLE ow_alter_seq_table_role;
+    SET ROLE ow_alter_seq_table_role;
+    ALTER SEQUENCE ow_alter_seq_table OWNED BY NONE;
+}
+@sqlstate 42501
+expect error {
+    must be owner of table ow_alter_seq_table
+}
+
+test drop-sequence-of-a-table-reports-the-kind-before-the-owner {
+    CREATE TABLE ow_drop_seq_table (id int);
+    CREATE ROLE ow_drop_seq_table_role;
+    SET ROLE ow_drop_seq_table_role;
+    DROP SEQUENCE ow_drop_seq_table;
+}
+@sqlstate 42809
+expect error {
+    "ow_drop_seq_table" is not a sequence
+}
+
+test drop-sequence-of-a-table-checks-the-usage-of-the-schema-first {
+    CREATE SCHEMA ow_drop_seq_nouse;
+    CREATE TABLE ow_drop_seq_nouse.x (id int);
+    CREATE ROLE ow_drop_seq_nouse_role;
+    SET ROLE ow_drop_seq_nouse_role;
+    DROP SEQUENCE ow_drop_seq_nouse.x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ow_drop_seq_nouse
+}
+
+test alter-sequence-of-a-table-checks-the-usage-of-the-schema-first {
+    CREATE SCHEMA ow_alter_seq_nouse;
+    CREATE TABLE ow_alter_seq_nouse.x (id int);
+    CREATE ROLE ow_alter_seq_nouse_role;
+    SET ROLE ow_alter_seq_nouse_role;
+    ALTER SEQUENCE ow_alter_seq_nouse.x OWNED BY NONE;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ow_alter_seq_nouse
+}
+
+test non-owner-may-not-drop-the-index-of-a-primary-key {
+    CREATE TABLE sr_pkey_owned (id int PRIMARY KEY);
+    CREATE ROLE sr_pkey_dropper;
+    SET ROLE sr_pkey_dropper;
+    DROP INDEX sr_pkey_owned_pkey;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index sr_pkey_owned_pkey
+}
+
+test alter-sequence-owner-of-a-table-of-another-role-reports-the-owner-first {
+    CREATE TABLE sr_owner_to_table (id int);
+    CREATE ROLE sr_owner_to_intruder;
+    SET ROLE sr_owner_to_intruder;
+    ALTER SEQUENCE sr_owner_to_table OWNER TO sr_owner_to_intruder;
+}
+@sqlstate 42501
+expect error {
+    must be owner of table sr_owner_to_table
+}
+
 test non-owner-may-not-drop-the-sequence {
     CREATE SEQUENCE ow_dropped_sequence;
     CREATE ROLE ow_sequence_dropper;

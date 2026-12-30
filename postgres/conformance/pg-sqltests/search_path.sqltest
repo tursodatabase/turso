@@ -1130,3 +1130,742 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+test drop-table-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_drop_table_a;
+    CREATE SCHEMA sp_drop_table_b;
+    CREATE TABLE sp_drop_table_a.sp_drop_table_t (id int);
+    CREATE INDEX sp_drop_table_x ON sp_drop_table_a.sp_drop_table_t (id);
+    CREATE TABLE sp_drop_table_b.sp_drop_table_x (id int);
+    SET search_path TO sp_drop_table_a, sp_drop_table_b;
+    DROP TABLE sp_drop_table_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_x" is not a table
+}
+
+test drop-index-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_drop_index_a;
+    CREATE SCHEMA sp_drop_index_b;
+    CREATE TABLE sp_drop_index_a.sp_drop_index_x (id int);
+    CREATE TABLE sp_drop_index_b.sp_drop_index_t (id int);
+    CREATE INDEX sp_drop_index_x ON sp_drop_index_b.sp_drop_index_t (id);
+    SET search_path TO sp_drop_index_a, sp_drop_index_b;
+    DROP INDEX sp_drop_index_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_index_x" is not an index
+}
+
+test drop-table-takes-a-sequence-first-on-the-search-path {
+    CREATE SCHEMA sp_drop_table_seq_a;
+    CREATE SCHEMA sp_drop_table_seq_b;
+    CREATE SEQUENCE sp_drop_table_seq_a.sp_drop_table_seq_x;
+    CREATE TABLE sp_drop_table_seq_b.sp_drop_table_seq_x (id int);
+    SET search_path TO sp_drop_table_seq_a, sp_drop_table_seq_b;
+    DROP TABLE sp_drop_table_seq_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_seq_x" is not a table
+}
+
+test drop-table-of-an-index-is-rejected {
+    CREATE TABLE sp_drop_table_of_ix_t (id int);
+    CREATE INDEX sp_drop_table_of_ix ON sp_drop_table_of_ix_t (id);
+    DROP TABLE sp_drop_table_of_ix;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_of_ix" is not a table
+}
+
+test drop-table-if-exists-of-a-sequence-is-rejected {
+    CREATE SEQUENCE sp_drop_table_of_seq;
+    DROP TABLE IF EXISTS sp_drop_table_of_seq;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_table_of_seq" is not a table
+}
+
+test drop-index-of-a-table-is-rejected {
+    CREATE TABLE sp_drop_index_of_table (id int);
+    DROP INDEX sp_drop_index_of_table;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_index_of_table" is not an index
+}
+
+test drop-table-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_drop_behind_a;
+    CREATE SCHEMA sp_drop_behind_b;
+    CREATE TABLE sp_drop_behind_a.sp_drop_behind_other (id int);
+    CREATE TABLE sp_drop_behind_b.sp_drop_behind_x (id int);
+    SET search_path TO sp_drop_behind_a, sp_drop_behind_b;
+    DROP TABLE sp_drop_behind_x;
+    SELECT count(*) FROM pg_class WHERE relname = 'sp_drop_behind_x';
+}
+expect {
+    0
+}
+
+test drop-index-finds-an-index-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_drop_ix_behind_a;
+    CREATE SCHEMA sp_drop_ix_behind_b;
+    CREATE TABLE sp_drop_ix_behind_a.sp_drop_ix_behind_other (id int);
+    CREATE TABLE sp_drop_ix_behind_b.sp_drop_ix_behind_t (id int);
+    CREATE INDEX sp_drop_ix_behind_x ON sp_drop_ix_behind_b.sp_drop_ix_behind_t (id);
+    SET search_path TO sp_drop_ix_behind_a, sp_drop_ix_behind_b;
+    DROP INDEX sp_drop_ix_behind_x;
+    SELECT count(*) FROM pg_class WHERE relname = 'sp_drop_ix_behind_x';
+}
+expect {
+    0
+}
+
+test drop-index-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_drop_pkey_a;
+    CREATE SCHEMA sp_drop_pkey_b;
+    CREATE TABLE sp_drop_pkey_a.sp_drop_pkey_t (id int PRIMARY KEY);
+    CREATE TABLE sp_drop_pkey_b.sp_drop_pkey_other (id int);
+    CREATE INDEX sp_drop_pkey_t_pkey ON sp_drop_pkey_b.sp_drop_pkey_other (id);
+    SET search_path TO sp_drop_pkey_a, sp_drop_pkey_b;
+    DROP INDEX sp_drop_pkey_t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_pkey_t_pkey because constraint sp_drop_pkey_t_pkey on table sp_drop_pkey_t requires it
+}
+
+test drop-index-of-a-primary-key-is-rejected {
+    CREATE TABLE sp_drop_own_pkey_t (id int PRIMARY KEY);
+    DROP INDEX sp_drop_own_pkey_t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_own_pkey_t_pkey because constraint sp_drop_own_pkey_t_pkey on table sp_drop_own_pkey_t requires it
+}
+
+test drop-index-if-exists-of-a-unique-constraint-is-rejected {
+    CREATE TABLE sp_drop_own_ukey_t (v int UNIQUE);
+    DROP INDEX IF EXISTS sp_drop_own_ukey_t_v_key;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_own_ukey_t_v_key because constraint sp_drop_own_ukey_t_v_key on table sp_drop_own_ukey_t requires it
+}
+
+test drop-table-reports-a-read-only-transaction-before-the-schema {
+    CREATE SCHEMA sp_ro_nouse;
+    CREATE TABLE sp_ro_nouse.x (id int);
+    CREATE INDEX sp_ro_nouse_ix ON sp_ro_nouse.x (id);
+    CREATE ROLE sp_ro_nouse_role;
+    SET ROLE sp_ro_nouse_role;
+    BEGIN READ ONLY;
+    DROP TABLE sp_ro_nouse.x;
+}
+@sqlstate 25006
+expect error {
+    cannot execute DROP TABLE in a read-only transaction
+}
+
+test drop-index-reports-a-read-only-transaction-before-the-schema {
+    CREATE SCHEMA sp_ro_ix_nouse;
+    CREATE TABLE sp_ro_ix_nouse.x (id int);
+    CREATE INDEX sp_ro_ix_nouse_ix ON sp_ro_ix_nouse.x (id);
+    CREATE ROLE sp_ro_ix_nouse_role;
+    SET ROLE sp_ro_ix_nouse_role;
+    BEGIN READ ONLY;
+    DROP INDEX sp_ro_ix_nouse.sp_ro_ix_nouse_ix;
+}
+@sqlstate 25006
+expect error {
+    cannot execute DROP INDEX in a read-only transaction
+}
+
+test drop-of-several-tables-takes-the-first-relation-for-each-name {
+    CREATE SCHEMA sp_drop_two_a;
+    CREATE SCHEMA sp_drop_two_b;
+    CREATE TABLE sp_drop_two_a.sp_drop_two_t (id int);
+    CREATE INDEX sp_drop_two_x ON sp_drop_two_a.sp_drop_two_t (id);
+    CREATE TABLE sp_drop_two_b.sp_drop_two_x (id int);
+    SET search_path TO sp_drop_two_a, sp_drop_two_b;
+    DROP TABLE sp_drop_two_t, sp_drop_two_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_two_x" is not a table
+}
+
+test drop-of-several-tables-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_drop_two_pk_a;
+    CREATE SCHEMA sp_drop_two_pk_b;
+    CREATE TABLE sp_drop_two_pk_a.sp_drop_two_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_drop_two_pk_b.sp_drop_two_pk_t_pkey (id int);
+    SET search_path TO sp_drop_two_pk_a, sp_drop_two_pk_b;
+    DROP TABLE sp_drop_two_pk_t, sp_drop_two_pk_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "sp_drop_two_pk_t_pkey" is not a table
+}
+
+test drop-of-several-tables-reports-a-missing-name-before-a-wrong-kind {
+    CREATE TABLE sp_drop_missing_first_t (id int);
+    CREATE INDEX sp_drop_missing_first_ix ON sp_drop_missing_first_t (id);
+    DROP TABLE sp_drop_missing_first_nope, sp_drop_missing_first_ix;
+}
+@sqlstate 42P01
+expect error {
+    sp_drop_missing_first_nope
+}
+
+test drop-of-several-tables-finds-each-table-on-the-search-path {
+    CREATE SCHEMA sp_drop_both_a;
+    CREATE SCHEMA sp_drop_both_b;
+    CREATE TABLE sp_drop_both_a.sp_drop_both_t (id int);
+    CREATE TABLE sp_drop_both_b.sp_drop_both_x (id int);
+    SET search_path TO sp_drop_both_a, sp_drop_both_b;
+    DROP TABLE sp_drop_both_t, sp_drop_both_x;
+    SELECT count(*) FROM pg_class WHERE relname IN ('sp_drop_both_t', 'sp_drop_both_x');
+}
+expect {
+    0
+}
+
+test drop-index-of-a-primary-key-names-a-schema-that-is-not-on-the-search-path {
+    CREATE SCHEMA sp_drop_pkey_named;
+    CREATE TABLE sp_drop_pkey_named.t (id int PRIMARY KEY);
+    DROP INDEX sp_drop_pkey_named.t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_drop_pkey_named.t_pkey because constraint t_pkey on table sp_drop_pkey_named.t requires it
+}
+
+test drop-index-of-a-primary-key-quotes-the-names {
+    CREATE TABLE "Sp Quoted" (id int PRIMARY KEY);
+    DROP INDEX "Sp Quoted_pkey";
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index "Sp Quoted_pkey" because constraint Sp Quoted_pkey on table "Sp Quoted" requires it
+}
+
+# PostgreSQL warns that it cannot change the owner of an index, and changes nothing.
+test alter-table-owner-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_own_tbl_a;
+    CREATE SCHEMA sp_own_tbl_b;
+    CREATE TABLE sp_own_tbl_a.sp_own_tbl_t (i int);
+    CREATE INDEX sp_own_tbl_x ON sp_own_tbl_a.sp_own_tbl_t (i);
+    CREATE TABLE sp_own_tbl_b.sp_own_tbl_x (i int);
+    CREATE ROLE sp_own_tbl_role;
+    SET search_path TO sp_own_tbl_a, sp_own_tbl_b;
+    ALTER TABLE sp_own_tbl_x OWNER TO sp_own_tbl_role;
+    SELECT count(*) FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_tbl_role';
+}
+expect {
+    0
+}
+
+test alter-index-owner-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_own_ix_a;
+    CREATE SCHEMA sp_own_ix_b;
+    CREATE TABLE sp_own_ix_a.sp_own_ix_t (i int);
+    CREATE INDEX sp_own_ix_x ON sp_own_ix_a.sp_own_ix_t (i);
+    CREATE SEQUENCE sp_own_ix_b.sp_own_ix_x;
+    CREATE ROLE sp_own_ix_role;
+    SET search_path TO sp_own_ix_a, sp_own_ix_b;
+    ALTER INDEX sp_own_ix_x OWNER TO sp_own_ix_role;
+    SELECT count(*) FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_ix_role';
+}
+expect {
+    0
+}
+
+test alter-table-owner-takes-a-sequence-before-a-table-in-a-later-schema {
+    CREATE SCHEMA sp_own_seq_a;
+    CREATE SCHEMA sp_own_seq_b;
+    CREATE SEQUENCE sp_own_seq_a.sp_own_seq_x;
+    CREATE TABLE sp_own_seq_b.sp_own_seq_x (i int);
+    CREATE ROLE sp_own_seq_role;
+    SET search_path TO sp_own_seq_a, sp_own_seq_b;
+    ALTER TABLE sp_own_seq_x OWNER TO sp_own_seq_role;
+    SELECT relkind FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_seq_role';
+}
+expect {
+    S
+}
+
+test alter-table-owner-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_own_behind_a;
+    CREATE SCHEMA sp_own_behind_b;
+    CREATE TABLE sp_own_behind_a.sp_own_behind_other (i int);
+    CREATE TABLE sp_own_behind_b.sp_own_behind_x (i int);
+    CREATE ROLE sp_own_behind_role;
+    SET search_path TO sp_own_behind_a, sp_own_behind_b;
+    ALTER TABLE sp_own_behind_x OWNER TO sp_own_behind_role;
+    SELECT relname FROM pg_class WHERE pg_get_userbyid(relowner) = 'sp_own_behind_role';
+}
+expect {
+    sp_own_behind_x
+}
+
+# This frontend cannot give the index of a constraint to core, so it refuses the
+# statement.
+@skip-if postgres "PostgreSQL warns that it cannot change the owner of an index, and changes nothing"
+test alter-table-owner-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_own_pkey_a;
+    CREATE SCHEMA sp_own_pkey_b;
+    CREATE TABLE sp_own_pkey_a.sp_own_pkey_t (id int PRIMARY KEY);
+    CREATE TABLE sp_own_pkey_b.sp_own_pkey_t_pkey (id int);
+    CREATE ROLE sp_own_pkey_role;
+    SET search_path TO sp_own_pkey_a, sp_own_pkey_b;
+    ALTER TABLE sp_own_pkey_t_pkey OWNER TO sp_own_pkey_role;
+}
+@sqlstate 0A000
+expect error {
+    ALTER ... OWNER TO of the index of a constraint is not supported
+}
+
+test grant-on-sequence-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_grant_seq_a;
+    CREATE SCHEMA sp_grant_seq_b;
+    CREATE TABLE sp_grant_seq_a.sp_grant_seq_t (i int);
+    CREATE INDEX sp_grant_seq_x ON sp_grant_seq_a.sp_grant_seq_t (i);
+    CREATE SEQUENCE sp_grant_seq_b.sp_grant_seq_x;
+    CREATE ROLE sp_grant_seq_role;
+    SET search_path TO sp_grant_seq_a, sp_grant_seq_b;
+    GRANT SELECT ON SEQUENCE sp_grant_seq_x TO sp_grant_seq_role;
+}
+@sqlstate 42809
+expect error {
+    "sp_grant_seq_x" is an index
+}
+
+test alter-table-owner-checks-the-owner-of-the-index-that-comes-first {
+    CREATE SCHEMA sp_own_chk_a;
+    CREATE SCHEMA sp_own_chk_b;
+    CREATE TABLE sp_own_chk_a.sp_own_chk_t (i int);
+    CREATE INDEX sp_own_chk_x ON sp_own_chk_a.sp_own_chk_t (i);
+    CREATE TABLE sp_own_chk_b.sp_own_chk_x (i int);
+    CREATE ROLE sp_own_chk_role;
+    GRANT USAGE ON SCHEMA sp_own_chk_a, sp_own_chk_b TO sp_own_chk_role;
+    ALTER TABLE sp_own_chk_b.sp_own_chk_x OWNER TO sp_own_chk_role;
+    SET search_path TO sp_own_chk_a, sp_own_chk_b;
+    SET ROLE sp_own_chk_role;
+    ALTER TABLE sp_own_chk_x OWNER TO sp_own_chk_role;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index sp_own_chk_x
+}
+
+test grant-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_grant_pk_a;
+    CREATE SCHEMA sp_grant_pk_b;
+    CREATE TABLE sp_grant_pk_a.sp_grant_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_grant_pk_b.sp_grant_pk_t_pkey (id int);
+    CREATE ROLE sp_grant_pk_role;
+    SET search_path TO sp_grant_pk_a, sp_grant_pk_b;
+    GRANT SELECT ON sp_grant_pk_t_pkey TO sp_grant_pk_role;
+}
+@sqlstate 42809
+expect error {
+    "sp_grant_pk_t_pkey" is an index
+}
+
+test revoke-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_revoke_pk_a;
+    CREATE SCHEMA sp_revoke_pk_b;
+    CREATE TABLE sp_revoke_pk_a.sp_revoke_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_revoke_pk_b.sp_revoke_pk_t_pkey (id int);
+    CREATE ROLE sp_revoke_pk_role;
+    SET search_path TO sp_revoke_pk_a, sp_revoke_pk_b;
+    REVOKE SELECT ON sp_revoke_pk_t_pkey FROM sp_revoke_pk_role;
+}
+@sqlstate 42809
+expect error {
+    "sp_revoke_pk_t_pkey" is an index
+}
+
+test grant-on-the-index-of-a-primary-key-in-a-named-schema-is-rejected {
+    CREATE SCHEMA sp_grant_pk_named;
+    CREATE TABLE sp_grant_pk_named.t (id int PRIMARY KEY);
+    CREATE ROLE sp_grant_pk_named_role;
+    GRANT SELECT ON sp_grant_pk_named.t_pkey TO sp_grant_pk_named_role;
+}
+@sqlstate 42809
+expect error {
+    "t_pkey" is an index
+}
+
+test truncate-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_trunc_a;
+    CREATE SCHEMA sp_trunc_b;
+    CREATE TABLE sp_trunc_a.sp_trunc_t (i int);
+    CREATE INDEX sp_trunc_x ON sp_trunc_a.sp_trunc_t (i);
+    CREATE TABLE sp_trunc_b.sp_trunc_x (i int);
+    SET search_path TO sp_trunc_a, sp_trunc_b;
+    TRUNCATE sp_trunc_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_x" is not a table
+}
+
+test truncate-of-several-tables-takes-the-first-relation-for-each-name {
+    CREATE SCHEMA sp_trunc_two_a;
+    CREATE SCHEMA sp_trunc_two_b;
+    CREATE TABLE sp_trunc_two_a.sp_trunc_two_t (i int);
+    CREATE INDEX sp_trunc_two_x ON sp_trunc_two_a.sp_trunc_two_t (i);
+    CREATE TABLE sp_trunc_two_b.sp_trunc_two_x (i int);
+    SET search_path TO sp_trunc_two_a, sp_trunc_two_b;
+    TRUNCATE sp_trunc_two_t, sp_trunc_two_x;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_two_x" is not a table
+}
+
+test truncate-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_trunc_pk_a;
+    CREATE SCHEMA sp_trunc_pk_b;
+    CREATE TABLE sp_trunc_pk_a.sp_trunc_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_trunc_pk_b.sp_trunc_pk_t_pkey (id int);
+    SET search_path TO sp_trunc_pk_a, sp_trunc_pk_b;
+    TRUNCATE sp_trunc_pk_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_pk_t_pkey" is not a table
+}
+
+test truncate-of-a-sequence-is-rejected {
+    CREATE SEQUENCE sp_trunc_seq;
+    TRUNCATE sp_trunc_seq;
+}
+@sqlstate 42809
+expect error {
+    "sp_trunc_seq" is not a table
+}
+
+test truncate-of-an-index-in-a-named-schema-is-rejected {
+    CREATE SCHEMA sp_trunc_named;
+    CREATE TABLE sp_trunc_named.t (i int);
+    CREATE INDEX x ON sp_trunc_named.t (i);
+    TRUNCATE sp_trunc_named.x;
+}
+@sqlstate 42809
+expect error {
+    "x" is not a table
+}
+
+test truncate-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_trunc_behind_a;
+    CREATE SCHEMA sp_trunc_behind_b;
+    CREATE TABLE sp_trunc_behind_a.sp_trunc_behind_other (i int);
+    CREATE TABLE sp_trunc_behind_b.sp_trunc_behind_x (i int);
+    INSERT INTO sp_trunc_behind_b.sp_trunc_behind_x VALUES (1);
+    SET search_path TO sp_trunc_behind_a, sp_trunc_behind_b;
+    TRUNCATE sp_trunc_behind_x;
+    SELECT count(*) FROM sp_trunc_behind_b.sp_trunc_behind_x;
+}
+expect {
+    0
+}
+
+test truncate-reports-a-missing-name-before-a-wrong-kind {
+    CREATE TABLE sp_trunc_missing_t (i int);
+    CREATE INDEX sp_trunc_missing_ix ON sp_trunc_missing_t (i);
+    TRUNCATE sp_trunc_missing_nope, sp_trunc_missing_ix;
+}
+@sqlstate 42P01
+expect error {
+    sp_trunc_missing_nope
+}
+
+test truncate-of-an-index-in-a-read-only-transaction-fails {
+    CREATE TABLE sp_trunc_ro_t (i int);
+    CREATE INDEX sp_trunc_ro_ix ON sp_trunc_ro_t (i);
+    BEGIN READ ONLY;
+    TRUNCATE sp_trunc_ro_ix;
+}
+@sqlstate 25006
+expect error {
+    cannot execute TRUNCATE TABLE in a read-only transaction
+}
+
+test alter-table-drop-column-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_drop_a;
+    CREATE SCHEMA sp_alt_drop_b;
+    CREATE TABLE sp_alt_drop_a.sp_alt_drop_t (i int);
+    CREATE INDEX sp_alt_drop_x ON sp_alt_drop_a.sp_alt_drop_t (i);
+    CREATE TABLE sp_alt_drop_b.sp_alt_drop_x (id int, i int);
+    SET search_path TO sp_alt_drop_a, sp_alt_drop_b;
+    ALTER TABLE sp_alt_drop_x DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "sp_alt_drop_x"
+}
+
+test alter-table-add-column-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_add_a;
+    CREATE SCHEMA sp_alt_add_b;
+    CREATE TABLE sp_alt_add_a.sp_alt_add_t (i int);
+    CREATE INDEX sp_alt_add_x ON sp_alt_add_a.sp_alt_add_t (i);
+    CREATE TABLE sp_alt_add_b.sp_alt_add_x (i int);
+    SET search_path TO sp_alt_add_a, sp_alt_add_b;
+    ALTER TABLE sp_alt_add_x ADD COLUMN j int;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ADD COLUMN cannot be performed on relation "sp_alt_add_x"
+}
+
+test alter-table-add-constraint-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_con_a;
+    CREATE SCHEMA sp_alt_con_b;
+    CREATE TABLE sp_alt_con_a.sp_alt_con_t (i int);
+    CREATE INDEX sp_alt_con_x ON sp_alt_con_a.sp_alt_con_t (i);
+    CREATE TABLE sp_alt_con_b.sp_alt_con_x (i int);
+    SET search_path TO sp_alt_con_a, sp_alt_con_b;
+    ALTER TABLE sp_alt_con_x ADD CONSTRAINT sp_alt_con_check CHECK (i > 0);
+}
+@sqlstate 42809
+expect error {
+    ALTER action ADD CONSTRAINT cannot be performed on relation "sp_alt_con_x"
+}
+
+test alter-table-enable-row-security-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_rls_a;
+    CREATE SCHEMA sp_alt_rls_b;
+    CREATE TABLE sp_alt_rls_a.sp_alt_rls_t (i int);
+    CREATE INDEX sp_alt_rls_x ON sp_alt_rls_a.sp_alt_rls_t (i);
+    CREATE TABLE sp_alt_rls_b.sp_alt_rls_x (i int);
+    SET search_path TO sp_alt_rls_a, sp_alt_rls_b;
+    ALTER TABLE sp_alt_rls_x ENABLE ROW LEVEL SECURITY;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ENABLE ROW SECURITY cannot be performed on relation "sp_alt_rls_x"
+}
+
+test alter-table-disable-row-security-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_norls_a;
+    CREATE SCHEMA sp_alt_norls_b;
+    CREATE TABLE sp_alt_norls_a.sp_alt_norls_t (i int);
+    CREATE INDEX sp_alt_norls_x ON sp_alt_norls_a.sp_alt_norls_t (i);
+    CREATE TABLE sp_alt_norls_b.sp_alt_norls_x (i int);
+    SET search_path TO sp_alt_norls_a, sp_alt_norls_b;
+    ALTER TABLE sp_alt_norls_x DISABLE ROW LEVEL SECURITY;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DISABLE ROW SECURITY cannot be performed on relation "sp_alt_norls_x"
+}
+
+test alter-table-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_alt_pk_a;
+    CREATE SCHEMA sp_alt_pk_b;
+    CREATE TABLE sp_alt_pk_a.sp_alt_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_alt_pk_b.sp_alt_pk_t_pkey (id int, i int);
+    SET search_path TO sp_alt_pk_a, sp_alt_pk_b;
+    ALTER TABLE sp_alt_pk_t_pkey DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "sp_alt_pk_t_pkey"
+}
+
+test alter-table-takes-a-sequence-before-a-table-in-a-later-schema {
+    CREATE SCHEMA sp_alt_seq_a;
+    CREATE SCHEMA sp_alt_seq_b;
+    CREATE SEQUENCE sp_alt_seq_a.sp_alt_seq_x;
+    CREATE TABLE sp_alt_seq_b.sp_alt_seq_x (id int, i int);
+    SET search_path TO sp_alt_seq_a, sp_alt_seq_b;
+    ALTER TABLE sp_alt_seq_x DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "sp_alt_seq_x"
+}
+
+test alter-table-of-an-index-in-a-named-schema-is-rejected {
+    CREATE SCHEMA sp_alt_named;
+    CREATE TABLE sp_alt_named.t (i int);
+    CREATE INDEX x ON sp_alt_named.t (i);
+    ALTER TABLE sp_alt_named.x DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "x"
+}
+
+test alter-table-checks-the-owner-of-the-index-that-comes-first {
+    CREATE SCHEMA sp_alt_chk_a;
+    CREATE SCHEMA sp_alt_chk_b;
+    CREATE TABLE sp_alt_chk_a.sp_alt_chk_t (i int);
+    CREATE INDEX sp_alt_chk_x ON sp_alt_chk_a.sp_alt_chk_t (i);
+    CREATE TABLE sp_alt_chk_b.sp_alt_chk_x (id int, i int);
+    CREATE ROLE sp_alt_chk_role;
+    GRANT USAGE ON SCHEMA sp_alt_chk_a, sp_alt_chk_b TO sp_alt_chk_role;
+    ALTER TABLE sp_alt_chk_b.sp_alt_chk_x OWNER TO sp_alt_chk_role;
+    SET search_path TO sp_alt_chk_a, sp_alt_chk_b;
+    SET ROLE sp_alt_chk_role;
+    ALTER TABLE sp_alt_chk_x DROP COLUMN i;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index sp_alt_chk_x
+}
+
+test alter-table-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_alt_behind_a;
+    CREATE SCHEMA sp_alt_behind_b;
+    CREATE TABLE sp_alt_behind_a.sp_alt_behind_other (i int);
+    CREATE TABLE sp_alt_behind_b.sp_alt_behind_x (id int, i int);
+    SET search_path TO sp_alt_behind_a, sp_alt_behind_b;
+    ALTER TABLE sp_alt_behind_x DROP COLUMN i;
+    SELECT count(*) FROM pg_attribute
+    WHERE attrelid = 'sp_alt_behind_b.sp_alt_behind_x'::regclass AND attnum > 0 AND NOT attisdropped;
+}
+expect {
+    1
+}
+
+test alter-table-of-an-index-in-a-read-only-transaction-fails {
+    CREATE TABLE sp_alt_ro_t (i int);
+    CREATE INDEX sp_alt_ro_ix ON sp_alt_ro_t (i);
+    BEGIN READ ONLY;
+    ALTER TABLE sp_alt_ro_ix DROP COLUMN i;
+}
+@sqlstate 25006
+expect error {
+    cannot execute ALTER TABLE in a read-only transaction
+}
+
+# PostgreSQL renames the index. This frontend cannot rename an index, so it refuses the
+# statement.
+@skip-if postgres "PostgreSQL renames the index"
+test alter-table-rename-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_ren_a;
+    CREATE SCHEMA sp_alt_ren_b;
+    CREATE TABLE sp_alt_ren_a.sp_alt_ren_t (i int);
+    CREATE INDEX sp_alt_ren_x ON sp_alt_ren_a.sp_alt_ren_t (i);
+    CREATE TABLE sp_alt_ren_b.sp_alt_ren_x (i int);
+    SET search_path TO sp_alt_ren_a, sp_alt_ren_b;
+    ALTER TABLE sp_alt_ren_x RENAME TO sp_alt_ren_y;
+}
+@sqlstate 0A000
+expect error {
+    ALTER TABLE ... RENAME of an index is not supported
+}
+
+# PostgreSQL renames the sequence. This frontend cannot rename a sequence, so it refuses
+# the statement.
+@skip-if postgres "PostgreSQL renames the sequence"
+test alter-table-rename-takes-a-sequence-before-a-table-in-a-later-schema {
+    CREATE SCHEMA sp_alt_renseq_a;
+    CREATE SCHEMA sp_alt_renseq_b;
+    CREATE SEQUENCE sp_alt_renseq_a.sp_alt_renseq_x;
+    CREATE TABLE sp_alt_renseq_b.sp_alt_renseq_x (i int);
+    SET search_path TO sp_alt_renseq_a, sp_alt_renseq_b;
+    ALTER TABLE sp_alt_renseq_x RENAME TO sp_alt_renseq_y;
+}
+@sqlstate 0A000
+expect error {
+    ALTER TABLE ... RENAME of a sequence is not supported
+}
+
+# PostgreSQL renames the column of the index. This frontend cannot, so it refuses the
+# statement.
+@skip-if postgres "PostgreSQL renames the column of the index"
+test alter-table-rename-column-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_rencol_a;
+    CREATE SCHEMA sp_alt_rencol_b;
+    CREATE TABLE sp_alt_rencol_a.sp_alt_rencol_t (i int);
+    CREATE INDEX sp_alt_rencol_x ON sp_alt_rencol_a.sp_alt_rencol_t (i);
+    CREATE TABLE sp_alt_rencol_b.sp_alt_rencol_x (i int);
+    SET search_path TO sp_alt_rencol_a, sp_alt_rencol_b;
+    ALTER TABLE sp_alt_rencol_x RENAME COLUMN i TO j;
+}
+@sqlstate 0A000
+expect error {
+    ALTER TABLE ... RENAME COLUMN of an index is not supported
+}
+
+test alter-table-rename-column-of-a-sequence-is-rejected {
+    CREATE SCHEMA sp_alt_rencolseq_a;
+    CREATE SCHEMA sp_alt_rencolseq_b;
+    CREATE SEQUENCE sp_alt_rencolseq_a.sp_alt_rencolseq_x;
+    CREATE TABLE sp_alt_rencolseq_b.sp_alt_rencolseq_x (i int);
+    SET search_path TO sp_alt_rencolseq_a, sp_alt_rencolseq_b;
+    ALTER TABLE sp_alt_rencolseq_x RENAME COLUMN i TO j;
+}
+@sqlstate 42809
+expect error {
+    cannot rename columns of relation "sp_alt_rencolseq_x"
+}
+
+test alter-table-set-default-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_def_a;
+    CREATE SCHEMA sp_alt_def_b;
+    CREATE TABLE sp_alt_def_a.sp_alt_def_t (i int);
+    CREATE INDEX sp_alt_def_x ON sp_alt_def_a.sp_alt_def_t (i);
+    CREATE TABLE sp_alt_def_b.sp_alt_def_x (i int);
+    SET search_path TO sp_alt_def_a, sp_alt_def_b;
+    ALTER TABLE sp_alt_def_x ALTER COLUMN i SET DEFAULT 1;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... SET DEFAULT cannot be performed on relation "sp_alt_def_x"
+}
+
+# PostgreSQL names SET DEFAULT in the error of DROP DEFAULT too.
+test alter-table-drop-default-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_nodef_a;
+    CREATE SCHEMA sp_alt_nodef_b;
+    CREATE TABLE sp_alt_nodef_a.sp_alt_nodef_t (i int);
+    CREATE INDEX sp_alt_nodef_x ON sp_alt_nodef_a.sp_alt_nodef_t (i);
+    CREATE TABLE sp_alt_nodef_b.sp_alt_nodef_x (i int DEFAULT 1);
+    SET search_path TO sp_alt_nodef_a, sp_alt_nodef_b;
+    ALTER TABLE sp_alt_nodef_x ALTER COLUMN i DROP DEFAULT;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... SET DEFAULT cannot be performed on relation "sp_alt_nodef_x"
+}
+
+test alter-table-set-not-null-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_nn_a;
+    CREATE SCHEMA sp_alt_nn_b;
+    CREATE TABLE sp_alt_nn_a.sp_alt_nn_t (i int);
+    CREATE INDEX sp_alt_nn_x ON sp_alt_nn_a.sp_alt_nn_t (i);
+    CREATE TABLE sp_alt_nn_b.sp_alt_nn_x (i int);
+    SET search_path TO sp_alt_nn_a, sp_alt_nn_b;
+    ALTER TABLE sp_alt_nn_x ALTER COLUMN i SET NOT NULL;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... SET NOT NULL cannot be performed on relation "sp_alt_nn_x"
+}
+
+test alter-table-drop-not-null-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_null_a;
+    CREATE SCHEMA sp_alt_null_b;
+    CREATE TABLE sp_alt_null_a.sp_alt_null_t (i int);
+    CREATE INDEX sp_alt_null_x ON sp_alt_null_a.sp_alt_null_t (i);
+    CREATE TABLE sp_alt_null_b.sp_alt_null_x (i int NOT NULL);
+    SET search_path TO sp_alt_null_a, sp_alt_null_b;
+    ALTER TABLE sp_alt_null_x ALTER COLUMN i DROP NOT NULL;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... DROP NOT NULL cannot be performed on relation "sp_alt_null_x"
+}

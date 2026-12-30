@@ -1123,3 +1123,42 @@ fn a_dropped_scan_of_pg_get_sequence_data_leaves_the_connection_usable(db: TempD
     assert_eq!(pg_query_int(&pg, "SELECT count(*) FROM t"), 3);
     assert_eq!(pg_query_int(&pg, "SELECT nextval('a')"), 4);
 }
+
+/// A DROP takes the first relation with the name on the search path as the
+/// schema is after another connection changed it, not as this connection
+/// last saw it.
+#[turso_macros::test(mvcc)]
+fn a_drop_takes_the_first_relation_after_another_connection_changes_the_schema(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    let other = db.connect_postgres();
+    pg_execute(&pg, "CREATE SCHEMA a");
+    pg_execute(&pg, "CREATE SCHEMA b");
+    pg_execute(&pg, "CREATE TABLE a.t (i int)");
+    pg_execute(&pg, "CREATE TABLE b.w (i int)");
+    pg_execute(&pg, "CREATE TABLE a.x (i int)");
+    pg_execute(&pg, "CREATE SEQUENCE b.x");
+    pg_execute(&pg, "SET search_path TO a, b");
+
+    // The index a.w now comes before the table b.w.
+    pg_execute(&other, "CREATE INDEX w ON a.t (i)");
+    let error = pg.execute("DROP TABLE w").unwrap_err().to_string();
+    assert!(error.contains("\"w\" is not a table"), "{error}");
+    assert_eq!(pg_query_int(&other, "SELECT count(*) FROM b.w"), 0);
+
+    // The table a.y now comes before the sequence b.y.
+    pg_execute(&pg, "CREATE SEQUENCE b.y");
+    pg_execute(&other, "CREATE TABLE a.y (i int)");
+    let error = pg
+        .execute("ALTER SEQUENCE y OWNED BY NONE")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot open relation \"y\""), "{error}");
+
+    // No table a.x comes before the sequence b.x now.
+    pg_execute(&other, "DROP TABLE a.x");
+    pg_execute(&pg, "DROP SEQUENCE x");
+    assert_eq!(
+        pg_query_int(&other, "SELECT count(*) FROM pg_class WHERE relname = 'x'"),
+        0
+    );
+}

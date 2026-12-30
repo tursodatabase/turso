@@ -28,7 +28,7 @@ use crate::catalog::{
 };
 use crate::catalog_functions::{role_name_in, table_is_visible};
 use crate::classes::{class_catalog, role_has_relation_privilege, ClassCatalog};
-use crate::error::{not_supported, sqlstate_error};
+use crate::error::{cannot_open_relation, not_supported, sqlstate_error};
 use crate::namespace::acl::{
     role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
 };
@@ -36,9 +36,7 @@ use crate::roles::connection_roles;
 use crate::ruleutils::{NamedRelation, PrintMode};
 use crate::runtime::ConnectionSession;
 use crate::settings::{find_parameter, Parameter, SettingScope};
-use turso_pg_parser::errcodes::{
-    ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE,
-};
+use turso_pg_parser::errcodes::{ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 
 /// The oid of the `name` type.
 const NAMEOID: Oid = 19;
@@ -135,25 +133,15 @@ fn sequence_of_oid(classes: &ClassCatalog, oid: i64) -> Result<(NamespaceRef, St
             None,
         ));
     };
-    let kind = match class.relkind {
-        RelationKind::Sequence => {
-            return Ok((
-                NamespaceRef {
-                    database_id: MAIN_DB_ID,
-                    id: class.relnamespace,
-                },
-                class.relname.clone(),
-            ))
-        }
-        RelationKind::Table => "tables",
-        RelationKind::View => "views",
-        RelationKind::MaterializedView => "materialized views",
-        RelationKind::Index => "indexes",
-    };
-    Err(sqlstate_error(
-        ERRCODE_WRONG_OBJECT_TYPE,
-        format!("cannot open relation \"{}\"", class.relname),
-        Some(format!("This operation is not supported for {kind}.")),
+    if class.relkind != RelationKind::Sequence {
+        return Err(cannot_open_relation(&class.relname, class.relkind));
+    }
+    Ok((
+        NamespaceRef {
+            database_id: MAIN_DB_ID,
+            id: class.relnamespace,
+        },
+        class.relname.clone(),
     ))
 }
 

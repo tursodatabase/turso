@@ -131,7 +131,23 @@ pub(super) fn check_statement_privileges(
             Object::Table(tbl_name.name.as_str().to_string()),
         ),
         ast::Stmt::AlterTable(alter) => {
-            let owner = may_act_as_owner_of_table(resolver, connection, &alter.name);
+            let owner = match &alter.body {
+                // ALTER ... OWNER TO names a relation of any kind, and translation finds
+                // it the same way.
+                ast::AlterTableBody::OwnerTo { .. } => {
+                    let name = alter.name.name.as_str();
+                    let normalized_name =
+                        crate::util::normalize_ident(resolver.schema().ident_rules(), name);
+                    let relation = crate::translate::alter::owned_relation(
+                        resolver,
+                        &alter.name,
+                        &normalized_name,
+                    );
+                    let namespace = relation.map(|(namespace, _)| namespace);
+                    may_act_as_owner(resolver, connection, namespace, name)
+                }
+                _ => may_act_as_owner_of_table(resolver, connection, &alter.name),
+            };
             let owner_denial = || {
                 PermissionDenied::owner(
                     Action::Alter,

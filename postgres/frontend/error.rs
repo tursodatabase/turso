@@ -1,3 +1,4 @@
+use turso_core::ast::RelationKind;
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
     ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
@@ -137,16 +138,80 @@ pub(crate) fn several_dropped_objects_have_dependents(error: LimboError) -> Limb
 
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
-pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
+pub(crate) fn wrong_relation_kind(
+    name: &str,
+    expected_kind: RelationKind,
+    kind: RelationKind,
+) -> LimboError {
     LimboError::Dialect(Box::new(DialectError {
         code: ERRCODE_WRONG_OBJECT_TYPE,
-        message: format!("\"{name}\" is not a {expected_kind}"),
+        message: format!("\"{name}\" is not {}", expected_kind.with_article()),
         detail: None,
         hint: Some(format!(
-            "Use DROP {} to remove a {kind}.",
-            kind.to_uppercase()
+            "Use DROP {} to remove {}.",
+            kind.name().to_uppercase(),
+            kind.with_article()
         )),
     }))
+}
+
+/// The error of an operation that opens the relation `name` as another kind of relation
+/// than `kind`, which is the kind that it has. Example: `ALTER SEQUENCE t OWNED BY NONE`,
+/// where `t` is a table.
+pub(crate) fn cannot_open_relation(name: &str, kind: RelationKind) -> LimboError {
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("cannot open relation \"{name}\""),
+        Some(not_supported_for_kind(kind)),
+    )
+}
+
+/// The error of ALTER SEQUENCE ... OWNED BY a column of the relation `name`, whose kind
+/// `kind` cannot own a sequence. Example: `ALTER SEQUENCE s OWNED BY ix.id`, where `ix`
+/// is an index.
+pub(crate) fn sequence_cannot_be_owned_by(name: &str, kind: RelationKind) -> LimboError {
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("sequence cannot be owned by relation \"{name}\""),
+        Some(not_supported_for_kind(kind)),
+    )
+}
+
+/// The error of the ALTER TABLE form `action` on the relation `name`, whose kind `kind`
+/// the form cannot change. Example: `ALTER TABLE ix DROP COLUMN c`, where `ix` is an index.
+pub(crate) fn alter_action_on_wrong_relation_kind(
+    action: &str,
+    name: &str,
+    kind: RelationKind,
+) -> LimboError {
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("ALTER action {action} cannot be performed on relation \"{name}\""),
+        Some(not_supported_for_kind(kind)),
+    )
+}
+
+/// The error of ALTER TABLE ... RENAME COLUMN on the relation `name`, whose kind `kind`
+/// has columns that cannot get a new name. Example: `ALTER TABLE s RENAME COLUMN a TO b`,
+/// where `s` is a sequence.
+pub(crate) fn cannot_rename_columns_of(name: &str, kind: RelationKind) -> LimboError {
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("cannot rename columns of relation \"{name}\""),
+        Some(not_supported_for_kind(kind)),
+    )
+}
+
+/// The DETAIL of PostgreSQL's `errdetail_relkind_not_supported` for a relation of `kind`.
+fn not_supported_for_kind(kind: RelationKind) -> String {
+    let kinds = match kind {
+        RelationKind::Table => "tables",
+        RelationKind::View => "views",
+        RelationKind::MaterializedView => "materialized views",
+        RelationKind::Sequence => "sequences",
+        RelationKind::Index => "indexes",
+    };
+    format!("This operation is not supported for {kinds}.")
 }
 
 /// The engine error for SQL that `turso_pg_parser` refuses, which keeps the

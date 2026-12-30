@@ -440,6 +440,282 @@ expect {
     0
 }
 
+test alter-sequence-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA zz_first_a;
+    CREATE SCHEMA zz_first_b;
+    CREATE TABLE zz_first_a.zz_first_x (id int);
+    CREATE SEQUENCE zz_first_b.zz_first_x;
+    SET search_path TO zz_first_a, zz_first_b;
+    ALTER SEQUENCE zz_first_x OWNED BY NONE;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_first_x"
+}
+
+test drop-sequence-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA zz_first_drop_a;
+    CREATE SCHEMA zz_first_drop_b;
+    CREATE TABLE zz_first_drop_a.zz_first_drop_x (id int);
+    CREATE SEQUENCE zz_first_drop_b.zz_first_drop_x;
+    SET search_path TO zz_first_drop_a, zz_first_drop_b;
+    DROP SEQUENCE zz_first_drop_x;
+}
+@sqlstate 42809
+expect error {
+    "zz_first_drop_x" is not a sequence
+}
+
+test drop-sequence-finds-a-sequence-behind-a-schema-without-the-name {
+    CREATE SCHEMA zz_behind_a;
+    CREATE SCHEMA zz_behind_b;
+    CREATE TABLE zz_behind_a.zz_behind_other (id int);
+    CREATE SEQUENCE zz_behind_b.zz_behind_x;
+    SET search_path TO zz_behind_a, zz_behind_b;
+    DROP SEQUENCE zz_behind_x;
+    SELECT count(*) FROM pg_class WHERE relname = 'zz_behind_x';
+}
+expect {
+    0
+}
+
+test alter-sequence-of-a-table-is-rejected {
+    CREATE TABLE zz_alter_not_seq (id int);
+    ALTER SEQUENCE zz_alter_not_seq OWNED BY NONE;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_alter_not_seq"
+}
+
+test alter-sequence-of-an-index-is-rejected {
+    CREATE TABLE zz_alter_not_seq_t (id int);
+    CREATE INDEX zz_alter_not_seq_ix ON zz_alter_not_seq_t (id);
+    ALTER SEQUENCE zz_alter_not_seq_ix OWNED BY zz_alter_not_seq_t.id;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_alter_not_seq_ix"
+}
+
+test drop-sequence-of-a-table-is-rejected {
+    CREATE TABLE zz_drop_not_seq (id int);
+    DROP SEQUENCE zz_drop_not_seq;
+}
+@sqlstate 42809
+expect error {
+    "zz_drop_not_seq" is not a sequence
+}
+
+test drop-sequence-if-exists-of-a-table-is-rejected {
+    CREATE TABLE zz_drop_not_seq_if (id int);
+    DROP SEQUENCE IF EXISTS zz_drop_not_seq_if;
+}
+@sqlstate 42809
+expect error {
+    "zz_drop_not_seq_if" is not a sequence
+}
+
+test drop-sequence-of-an-index-is-rejected {
+    CREATE TABLE zz_drop_not_seq_t (id int);
+    CREATE INDEX zz_drop_not_seq_ix ON zz_drop_not_seq_t (id);
+    DROP SEQUENCE zz_drop_not_seq_ix;
+}
+@sqlstate 42809
+expect error {
+    "zz_drop_not_seq_ix" is not a sequence
+}
+
+test drop-sequence-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA zz_pkey_a;
+    CREATE SCHEMA zz_pkey_b;
+    CREATE TABLE zz_pkey_a.zz_pkey_t (id int PRIMARY KEY);
+    CREATE SEQUENCE zz_pkey_b.zz_pkey_t_pkey;
+    SET search_path TO zz_pkey_a, zz_pkey_b;
+    DROP SEQUENCE zz_pkey_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "zz_pkey_t_pkey" is not a sequence
+}
+
+test alter-sequence-takes-the-index-of-a-unique-constraint-first {
+    CREATE SCHEMA zz_ukey_a;
+    CREATE SCHEMA zz_ukey_b;
+    CREATE TABLE zz_ukey_a.zz_ukey_t (v int UNIQUE);
+    CREATE SEQUENCE zz_ukey_b.zz_ukey_t_v_key;
+    SET search_path TO zz_ukey_a, zz_ukey_b;
+    ALTER SEQUENCE zz_ukey_t_v_key OWNED BY NONE;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_ukey_t_v_key"
+}
+
+test drop-sequence-of-the-index-of-a-primary-key-is-rejected {
+    CREATE TABLE zz_drop_pkey_t (id int PRIMARY KEY);
+    DROP SEQUENCE zz_drop_pkey_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "zz_drop_pkey_t_pkey" is not a sequence
+}
+
+test drop-sequence-of-a-table-reports-a-read-only-transaction-first {
+    CREATE SCHEMA zz_ro_drop_a;
+    CREATE SCHEMA zz_ro_drop_b;
+    CREATE TABLE zz_ro_drop_a.zz_ro_drop_x (id int);
+    CREATE SEQUENCE zz_ro_drop_b.zz_ro_drop_x;
+    SET search_path TO zz_ro_drop_a, zz_ro_drop_b;
+    BEGIN READ ONLY;
+    DROP SEQUENCE zz_ro_drop_x;
+}
+@sqlstate 25006
+expect error {
+    cannot execute DROP SEQUENCE in a read-only transaction
+}
+
+test alter-sequence-of-a-table-reports-a-read-only-transaction-first {
+    CREATE SCHEMA zz_ro_alter_a;
+    CREATE SCHEMA zz_ro_alter_b;
+    CREATE TABLE zz_ro_alter_a.zz_ro_alter_x (id int);
+    CREATE SEQUENCE zz_ro_alter_b.zz_ro_alter_x;
+    SET search_path TO zz_ro_alter_a, zz_ro_alter_b;
+    BEGIN READ ONLY;
+    ALTER SEQUENCE zz_ro_alter_x OWNED BY NONE;
+}
+@sqlstate 25006
+expect error {
+    cannot execute ALTER SEQUENCE in a read-only transaction
+}
+
+test alter-sequence-owned-by-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA zz_owned_first_a;
+    CREATE SCHEMA zz_owned_first_b;
+    CREATE TABLE zz_owned_first_a.zz_owned_first_q (i int);
+    CREATE INDEX zz_owned_first_t ON zz_owned_first_a.zz_owned_first_q (i);
+    CREATE TABLE zz_owned_first_b.zz_owned_first_t (i int);
+    CREATE SEQUENCE zz_owned_first_b.zz_owned_first_s;
+    SET search_path TO zz_owned_first_a, zz_owned_first_b;
+    ALTER SEQUENCE zz_owned_first_b.zz_owned_first_s OWNED BY zz_owned_first_t.i;
+}
+@sqlstate 42809
+expect error {
+    sequence cannot be owned by relation "zz_owned_first_t"
+}
+
+test alter-sequence-owned-by-an-index-is-rejected {
+    CREATE TABLE zz_owned_ix_t (id int);
+    CREATE INDEX zz_owned_ix ON zz_owned_ix_t (id);
+    CREATE SEQUENCE zz_owned_ix_seq;
+    ALTER SEQUENCE zz_owned_ix_seq OWNED BY zz_owned_ix.id;
+}
+@sqlstate 42809
+expect error {
+    sequence cannot be owned by relation "zz_owned_ix"
+}
+
+test alter-sequence-owned-by-a-sequence-is-rejected {
+    CREATE SEQUENCE zz_owned_target_seq;
+    CREATE SEQUENCE zz_owned_by_seq;
+    ALTER SEQUENCE zz_owned_by_seq OWNED BY zz_owned_target_seq.last_value;
+}
+@sqlstate 42809
+expect error {
+    sequence cannot be owned by relation "zz_owned_target_seq"
+}
+
+test alter-sequence-owned-by-an-index-reports-a-missing-sequence-first {
+    CREATE TABLE zz_owned_ix_first_t (id int);
+    CREATE INDEX zz_owned_ix_first ON zz_owned_ix_first_t (id);
+    ALTER SEQUENCE zz_owned_ix_no_seq OWNED BY zz_owned_ix_first.id;
+}
+@sqlstate 42P01
+expect error {
+    "zz_owned_ix_no_seq" does not exist
+}
+
+test drop-sequence-that-does-not-exist-reports-a-read-only-transaction-first {
+    BEGIN READ ONLY;
+    DROP SEQUENCE zz_ro_no_such_seq;
+}
+@sqlstate 25006
+expect error {
+    cannot execute DROP SEQUENCE in a read-only transaction
+}
+
+test alter-sequence-that-does-not-exist-reports-a-read-only-transaction-first {
+    BEGIN READ ONLY;
+    ALTER SEQUENCE zz_ro_no_such_seq2 OWNED BY NONE;
+}
+@sqlstate 25006
+expect error {
+    cannot execute ALTER SEQUENCE in a read-only transaction
+}
+
+test alter-sequence-owner-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA zz_owner_first_a;
+    CREATE SCHEMA zz_owner_first_b;
+    CREATE TABLE zz_owner_first_a.zz_owner_first_t (i int);
+    CREATE INDEX zz_owner_first_x ON zz_owner_first_a.zz_owner_first_t (i);
+    CREATE SEQUENCE zz_owner_first_b.zz_owner_first_x;
+    CREATE ROLE zz_owner_first_role;
+    SET search_path TO zz_owner_first_a, zz_owner_first_b;
+    ALTER SEQUENCE zz_owner_first_x OWNER TO zz_owner_first_role;
+}
+@sqlstate 42809
+expect error {
+    "zz_owner_first_x" is not a sequence
+}
+
+test alter-sequence-owner-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA zz_owner_pkey_a;
+    CREATE SCHEMA zz_owner_pkey_b;
+    CREATE TABLE zz_owner_pkey_a.zz_owner_pkey_t (id int PRIMARY KEY);
+    CREATE SEQUENCE zz_owner_pkey_b.zz_owner_pkey_t_pkey;
+    CREATE ROLE zz_owner_pkey_role;
+    SET search_path TO zz_owner_pkey_a, zz_owner_pkey_b;
+    ALTER SEQUENCE zz_owner_pkey_t_pkey OWNER TO zz_owner_pkey_role;
+}
+@sqlstate 42809
+expect error {
+    "zz_owner_pkey_t_pkey" is not a sequence
+}
+
+test alter-sequence-owner-of-a-table-is-rejected {
+    CREATE TABLE zz_owner_of_table (id int);
+    CREATE ROLE zz_owner_of_table_role;
+    ALTER SEQUENCE zz_owner_of_table OWNER TO zz_owner_of_table_role;
+}
+@sqlstate 42809
+expect error {
+    "zz_owner_of_table" is not a sequence
+}
+
+test alter-sequence-owner-finds-a-sequence-behind-a-schema-without-the-name {
+    CREATE SCHEMA zz_owner_behind_a;
+    CREATE SCHEMA zz_owner_behind_b;
+    CREATE TABLE zz_owner_behind_a.zz_owner_behind_other (i int);
+    CREATE SEQUENCE zz_owner_behind_b.zz_owner_behind_x;
+    CREATE ROLE zz_owner_behind_role;
+    SET search_path TO zz_owner_behind_a, zz_owner_behind_b;
+    ALTER SEQUENCE zz_owner_behind_x OWNER TO zz_owner_behind_role;
+    SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'zz_owner_behind_x';
+}
+expect {
+    zz_owner_behind_role
+}
+
+test drop-sequence-of-a-table-in-a-named-schema-is-rejected {
+    CREATE SCHEMA zz_drop_named;
+    CREATE TABLE zz_drop_named.t (id int);
+    DROP SEQUENCE zz_drop_named.t;
+}
+@sqlstate 42809
+expect error {
+    "t" is not a sequence
+}
+
 test drop-column-keeps-a-sequence-that-is-owned-by-none-again {
     CREATE TABLE zz_released (id serial, label text);
     ALTER SEQUENCE zz_released_id_seq OWNED BY NONE;

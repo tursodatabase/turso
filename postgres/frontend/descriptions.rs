@@ -43,7 +43,7 @@ const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogT
 use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::CatalogWriter;
-use crate::classes::{class_catalog, RelationClass};
+use crate::classes::{class_catalog, ClassCatalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::check_schema_usage;
 use crate::namespace::namespace_oid;
@@ -237,11 +237,9 @@ pub(crate) fn check_table_owner(
             check_owner(conn, &schema, class, "table")
         }
         Some(_) => Ok(()),
-        None if is_catalog_relation(schema_name, name)
-            || is_constraint_index(&schema, &lookup_namespaces(conn, schema_name), name) =>
-        {
-            Ok(())
-        }
+        None if is_catalog_relation(schema_name, name) => Ok(()),
+        // The index of a PRIMARY KEY or UNIQUE constraint.
+        None if lookup_relation_by_relname(conn, &schema, schema_name, name)?.is_some() => Ok(()),
         None => Err(undefined_relation(schema_name, name)),
     }
 }
@@ -254,15 +252,16 @@ fn find_relation<'a>(
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<(NamespaceId, &'a RelationClass)> {
-    lookup_relation(conn, schema, schema_name, name)?.ok_or_else(|| {
-        if is_catalog_relation(schema_name, name) {
-            return not_supported("COMMENT ON a system catalog relation");
-        }
-        if is_constraint_index(schema, &lookup_namespaces(conn, schema_name), name) {
-            return not_supported("COMMENT ON the index of a constraint");
-        }
-        undefined_relation(schema_name, name)
-    })
+    if let Some(found) = lookup_relation(conn, schema, schema_name, name)? {
+        return Ok(found);
+    }
+    if is_catalog_relation(schema_name, name) {
+        return Err(not_supported("COMMENT ON a system catalog relation"));
+    }
+    if lookup_relation_by_relname(conn, schema, schema_name, name)?.is_some() {
+        return Err(not_supported("COMMENT ON the index of a constraint"));
+    }
+    Err(undefined_relation(schema_name, name))
 }
 
 /// [`find_relation`], with None when pg_class lists no relation of that
@@ -273,6 +272,35 @@ fn lookup_relation<'a>(
     schema: &'a Schema,
     schema_name: Option<&str>,
     name: &str,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
+    lookup_class(conn, schema, schema_name, name, ClassCatalog::get_by_name)
+}
+
+/// [`lookup_relation`] by the PostgreSQL name of the relation. It also finds the index of
+/// a PRIMARY KEY or UNIQUE constraint, which the engine's schema has under another name.
+pub(crate) fn lookup_relation_by_relname<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
+    lookup_class(
+        conn,
+        schema,
+        schema_name,
+        name,
+        ClassCatalog::get_by_relname,
+    )
+}
+
+/// The first relation that `class_named` finds for `name`, in `schema_name` or else in
+/// the namespaces of the search path. See [`lookup_relation`] for the errors.
+fn lookup_class<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+    class_named: fn(&'a ClassCatalog, NamespaceId, &str) -> Option<&'a RelationClass>,
 ) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
     match schema_name {
         Some(schema_name) => {
@@ -288,7 +316,7 @@ fn lookup_relation<'a>(
     let classes = class_catalog(schema);
     Ok(lookup_namespaces(conn, schema_name)
         .into_iter()
-        .find_map(|namespace| Some((namespace, classes?.get_by_name(namespace, name)?))))
+        .find_map(|namespace| Some((namespace, class_named(classes?, namespace, name)?))))
 }
 
 /// The namespaces of the main database that a relation of `schema_name`, or
@@ -323,22 +351,9 @@ fn is_catalog_relation(schema_name: Option<&str>, name: &str) -> bool {
     }
 }
 
-/// Whether `name` is the PostgreSQL name of the index of a PRIMARY KEY or
-/// UNIQUE constraint of a table in one of `namespaces`.
-fn is_constraint_index(schema: &Schema, namespaces: &[NamespaceId], name: &str) -> bool {
-    let Some(classes) = class_catalog(schema) else {
-        return false;
-    };
-    classes.classes().any(|class| {
-        class.relkind == RelationKind::Index
-            && namespaces.contains(&class.relnamespace)
-            && class.relname == name
-    })
-}
-
 /// Fails unless the current role has the privileges of the owner of
 /// `class`, which the error names as `kind_name` and its name.
-fn check_owner(
+pub(crate) fn check_owner(
     conn: &Connection,
     schema: &Schema,
     class: &RelationClass,

@@ -200,6 +200,16 @@ pub(crate) struct RelationClass {
     pub(crate) relpolicies: TablePolicies,
 }
 
+impl RelationClass {
+    /// Whether this is the index of a PRIMARY KEY or UNIQUE constraint. The engine's
+    /// schema has such an index under another name than `relname`, or not at all, so
+    /// core does not find it by its PostgreSQL name.
+    pub(crate) fn is_constraint_index(&self) -> bool {
+        self.relkind == RelationKind::Index
+            && self.engine_name.as_deref() != Some(self.relname.as_str())
+    }
+}
+
 /// The class rows of a database, loaded as the engine's opaque dialect
 /// schema state.
 #[derive(Debug, Clone, Default)]

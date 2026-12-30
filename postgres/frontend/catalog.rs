@@ -895,11 +895,9 @@ impl DialectChecks for PostgresDialect {
             ),
             // PostgreSQL fails to open an index as a table before it checks
             // the relation kind.
-            ForeignKeyTargetProblem::Index { index } => sqlstate_error(
-                ERRCODE_WRONG_OBJECT_TYPE,
-                format!("cannot open relation \"{index}\""),
-                Some("This operation is not supported for indexes.".to_owned()),
-            ),
+            ForeignKeyTargetProblem::Index { index } => {
+                crate::error::cannot_open_relation(index, RelationKind::Index)
+            }
             ForeignKeyTargetProblem::NoPrimaryKey { table } => sqlstate_error(
                 ERRCODE_UNDEFINED_OBJECT,
                 format!("there is no primary key for referenced table \"{table}\""),
