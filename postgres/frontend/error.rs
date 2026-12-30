@@ -769,6 +769,10 @@ mod tests {
                 LimboError::Constraint("c".to_string()),
                 ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
             ),
+            (
+                LimboError::ParseError(turso_ast::stack::LIMIT_EXCEEDED.to_string()),
+                ERRCODE_STATEMENT_TOO_COMPLEX,
+            ),
         ] {
             assert_eq!(
                 ErrorReport::from(&e).sqlstate,
