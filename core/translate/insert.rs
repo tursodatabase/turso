@@ -154,8 +154,8 @@ pub(super) struct InsertEmitCtx<'a> {
     on_conflict: ResolveType,
     /// The original statement-level ON CONFLICT clause (None = no explicit clause)
     statement_on_conflict: Option<ResolveType>,
-    /// The yield register, if a coroutine is used to yield multiple rows
-    yield_reg_opt: Option<usize>,
+    /// The first register of a row of the source, if a coroutine yields the rows
+    source_start_reg: Option<usize>,
     /// The register to hold the rowid of a conflicting row
     pub(super) conflict_rowid_reg: usize,
     /// The cursor id of the table being inserted into
@@ -221,7 +221,7 @@ impl<'a> InsertEmitCtx<'a> {
             temp_table_ctx,
             on_conflict: on_conflict.unwrap_or(ResolveType::Abort),
             statement_on_conflict: on_conflict,
-            yield_reg_opt: None,
+            source_start_reg: None,
             conflict_rowid_reg: program.alloc_register(),
             cursor_id: 0, // set later in emit_source_emission
             halt_label: program.allocate_label(),
@@ -761,14 +761,14 @@ pub(super) fn compile_insert(
         init_autoincrement(program, &mut ctx, resolver)?;
     }
 
-    init_source_emission(
+    let table_row_start_reg = init_source_emission(
         program,
         &table,
         connection,
         &mut ctx,
         resolver,
         source,
-        &columns.targets,
+        &columns,
         &table_references,
         namespace,
     )?;
@@ -779,14 +779,7 @@ pub(super) fn compile_insert(
         program.result_columns.clone_from(&result_columns);
     }
     let has_user_provided_rowid = btree_table.has_rowid && columns.rowid.is_supplied();
-    let source_start_reg = inserting_multiple_rows.then(|| {
-        program
-            .reg_result_cols_start
-            .unwrap_or_else(|| ctx.yield_reg_opt.unwrap() + 1)
-    });
-    // The rows of a temporary table are not in registers.
-    let coroutine_start_reg = source_start_reg.filter(|_| ctx.temp_table_ctx.is_none());
-    let insertion = build_insertion(program, &table, &columns, coroutine_start_reg)?;
+    let insertion = build_insertion(program, &table, &columns, table_row_start_reg)?;
 
     // The statements of the triggers take the conflict resolution of an
     // enclosing UPSERT DO UPDATE, which forces ABORT, or else of the OR clause
@@ -808,7 +801,6 @@ pub(super) fn compile_insert(
         &insertion,
         &ctx,
         &values,
-        source_start_reg,
         before_triggers.assigned_new_columns(),
     )?;
 
@@ -1705,8 +1697,7 @@ fn emit_commit_phase(
     Ok(())
 }
 
-/// `source_start_reg` is the first register of the rows of the source, if the INSERT has more than
-/// one row. `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
+/// `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
 #[turso_macros::trace_stack]
 fn translate_rows(
     program: &mut ProgramBuilder,
@@ -1714,10 +1705,9 @@ fn translate_rows(
     insertion: &Insertion,
     ctx: &InsertEmitCtx,
     values: &[Box<Expr>],
-    source_start_reg: Option<usize>,
     assigned_columns: &ColumnMask,
 ) -> Result<()> {
-    if let Some(source_start_reg) = source_start_reg {
+    if let Some(source_start_reg) = ctx.source_start_reg {
         translate_rows_multiple(
             program,
             insertion,
@@ -1765,29 +1755,20 @@ fn emit_rowid_generation(
     } else if let Some(meta) = ctx.autoincrement_meta {
         if meta.trigger_inserts_into_table {
             reload_autoincrement_state(program, meta);
+            program.emit_insn(Insn::MemMax {
+                dest_reg: meta.r_max_rowid,
+                src_reg: meta.r_seq,
+            });
         }
-        let r_max = program.alloc_register();
-
-        let dummy_reg = program.alloc_register();
-
+        let largest_rowid_reg = program.alloc_register();
         program.emit_insn(Insn::NewRowid {
             cursor: ctx.cursor_id,
-            rowid_reg: dummy_reg,
-            prev_largest_reg: r_max,
-        });
-
-        program.emit_insn(Insn::Copy {
-            src_reg: meta.r_seq,
-            dst_reg: insertion.key_register(),
-            extra_amount: 0,
+            rowid_reg: insertion.key_register(),
+            prev_largest_reg: largest_rowid_reg,
         });
         program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: meta.r_max_rowid,
-        });
-        program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: r_max,
+            dest_reg: meta.r_max_rowid,
+            src_reg: largest_rowid_reg,
         });
 
         let no_overflow_label = program.allocate_label();
@@ -1796,8 +1777,9 @@ fn emit_rowid_generation(
             dest: max_i64_reg,
             value: i64::MAX,
         });
+        program.mark_last_insn_constant();
         program.emit_insn(Insn::Ne {
-            lhs: insertion.key_register(),
+            lhs: meta.r_max_rowid,
             rhs: max_i64_reg,
             target_pc: no_overflow_label,
             flags: Default::default(),
@@ -1815,12 +1797,12 @@ fn emit_rowid_generation(
         program.preassign_label_to_next_insn(no_overflow_label);
 
         program.emit_insn(Insn::AddImm {
-            register: insertion.key_register(),
+            register: meta.r_max_rowid,
             value: 1,
         });
         program.emit_insn(Insn::Copy {
-            src_reg: insertion.key_register(),
-            dst_reg: meta.r_max_rowid,
+            src_reg: meta.r_max_rowid,
+            dst_reg: insertion.key_register(),
             extra_amount: 0,
         });
     } else {
@@ -2648,6 +2630,8 @@ fn bind_insert_source(
 /// Select, we use a coroutine to yield each row from the SELECT into registers,
 /// materializing into a temporary table if the target table is also read by the SELECT.
 ///
+/// If the coroutine puts its values into their places in a complete row of the table, this function
+/// returns the first register of this row. The statement can omit the first columns of the table.
 #[expect(clippy::too_many_arguments)]
 #[allow(clippy::vec_box)]
 #[turso_macros::trace_stack]
@@ -2658,10 +2642,10 @@ fn init_source_emission<'a>(
     ctx: &mut InsertEmitCtx<'a>,
     resolver: &Resolver,
     source: InsertSource,
-    columns: &[InsertTarget],
+    columns: &InsertColumns,
     table_references: &TableReferences,
     namespace: NamespaceRef,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
         resolver,
@@ -2679,16 +2663,30 @@ fn init_source_emission<'a>(
                 CursorType::BTreeTable(ctx.table.clone()),
             );
             emit_open_table_and_indexes(program, ctx);
+            Ok(None)
         }
         InsertSource::Query(select) => {
             // Multiple rows - use coroutine for value population
-            let (yield_reg, num_result_cols) = emit_insert_select_coroutine(
+            let yield_reg = program.alloc_register();
+            let num_omitted_columns = columns.num_omitted_leading_columns(table.columns().len());
+            let omitted_start_reg = program.alloc_registers(num_omitted_columns.unwrap_or(0));
+            let (source_start_reg, num_result_cols) = emit_insert_select_coroutine(
                 program,
+                yield_reg,
                 *select,
                 ctx.halt_label,
                 resolver,
                 connection,
             )?;
+            // The registers of a result row usually come directly after the last ones that the
+            // program got, but they can also be registers that the program released.
+            let table_row_start_reg = match num_omitted_columns {
+                Some(0) => Some(source_start_reg),
+                Some(num_omitted) if omitted_start_reg + num_omitted == source_start_reg => {
+                    Some(omitted_start_reg)
+                }
+                _ => None,
+            };
             ctx.cursor_id = program.alloc_cursor_id_keyed(
                 CursorKey::table(table_references.joined_tables()[0].internal_id),
                 CursorType::BTreeTable(ctx.table.clone()),
@@ -2705,11 +2703,12 @@ fn init_source_emission<'a>(
              ** temp table in the case of row triggers.
              */
             if program.is_table_open(table) || has_insert_triggers {
-                let temp_table = insert_select_temp_table(table, columns)?;
+                let temp_table = insert_select_temp_table(table, &columns.targets)?;
                 ctx.temp_table_ctx = Some(emit_insert_select_into_temp_table(
                     program,
                     temp_table,
                     yield_reg,
+                    source_start_reg,
                     num_result_cols,
                 ));
 
@@ -2730,10 +2729,11 @@ fn init_source_emission<'a>(
                 });
             }
 
-            ctx.yield_reg_opt = Some(yield_reg);
+            ctx.source_start_reg = Some(source_start_reg);
+            // The INSERT reads the rows of a temporary table with Column instructions.
+            Ok(table_row_start_reg.filter(|_| ctx.temp_table_ctx.is_none()))
         }
     }
-    Ok(())
 }
 
 fn emit_open_table_and_indexes(program: &mut ProgramBuilder, ctx: &InsertEmitCtx) {
@@ -2761,6 +2761,8 @@ struct AutoincMeta {
     table_name_reg: usize,
     /// The normalized table name, when it differs from the name as written.
     normalized_table_name_reg: Option<usize>,
+    /// The largest rowid that sqlite_sequence had when the statement read it, or that the
+    /// statement inserted.
     r_max_rowid: usize,
     /// A trigger inserts into this table. Such an INSERT runs as its own
     /// program and moves sqlite_sequence on disk, so this statement has to
@@ -2963,15 +2965,15 @@ impl InsertColumns {
         })
     }
 
-    /// Whether the source gives a value for each of the `num_cols` columns of the table, in the
-    /// order of the table.
-    fn are_table_columns(&self, num_cols: usize) -> bool {
-        self.targets.len() == num_cols
-            && self
-                .targets
-                .iter()
-                .enumerate()
-                .all(|(i, target)| matches!(target, InsertTarget::Column(index) if *index == i))
+    /// The number of columns before the first column that the source gives, if the source gives
+    /// each column from there to the last of the `num_cols` columns, in the order of the table.
+    fn num_omitted_leading_columns(&self, num_cols: usize) -> Option<usize> {
+        let first = num_cols.checked_sub(self.targets.len())?;
+        self.targets
+            .iter()
+            .zip(first..)
+            .all(|(target, column)| matches!(target, InsertTarget::Column(i) if *i == column))
+            .then_some(first)
     }
 }
 
@@ -3040,12 +3042,12 @@ fn bind_insert_columns(
 
 /// Assign registers to the columns of a bound INSERT.
 /// Returns an [Insertion] struct that contains the key and record for the insertion.
-/// `coroutine_start_reg` is the first of the registers that a coroutine fills for each row.
+/// `table_row_start_reg` is the first register of the row, if a coroutine fills the row in place.
 fn build_insertion<'a>(
     program: &mut ProgramBuilder,
     table: &'a Table,
     columns: &'a InsertColumns,
-    coroutine_start_reg: Option<usize>,
+    table_row_start_reg: Option<usize>,
 ) -> Result<Insertion<'a>> {
     let table_columns = table.columns();
     let num_cols = table_columns.len();
@@ -3078,10 +3080,8 @@ fn build_insertion<'a>(
     // The coroutine writes all of its registers again for the next row. Thus the row can stay in
     // them, as in SQLite, and the INSERT can change them. The record of a WITHOUT ROWID table or
     // of a table with virtual columns can have another order than the columns of the table.
-    let base_reg = match (coroutine_start_reg, &layout) {
-        (Some(start_reg), ColumnLayout::Identity { .. }) if columns.are_table_columns(num_cols) => {
-            start_reg
-        }
+    let base_reg = match (table_row_start_reg, &layout) {
+        (Some(start_reg), ColumnLayout::Identity { .. }) => start_reg,
         _ => program.alloc_registers(num_cols),
     };
     let column_mappings = table_columns
@@ -3913,8 +3913,10 @@ fn translate_virtual_table_insert(
     let loop_start = program.allocate_label();
     let loop_end = program.allocate_label();
     let row_source = if let InsertSource::Query(select) = source {
-        let (yield_reg, num_values) =
-            emit_insert_select_coroutine(program, *select, halt_label, resolver, connection)?;
+        let yield_reg = program.alloc_register();
+        let (select_result_start_reg, num_values) = emit_insert_select_coroutine(
+            program, yield_reg, *select, halt_label, resolver, connection,
+        )?;
         // As in SQLite, the rows are copied into a temporary table first when
         // the SELECT reads the virtual table that the INSERT writes to.
         let temp_table_ctx = if program.is_table_open(&table) {
@@ -3922,6 +3924,7 @@ fn translate_virtual_table_insert(
                 program,
                 insert_select_temp_table(&table, &columns.targets)?,
                 yield_reg,
+                select_result_start_reg,
                 num_values,
             ))
         } else {
@@ -3934,7 +3937,6 @@ fn translate_virtual_table_insert(
             });
             None
         };
-        let select_result_start_reg = program.reg_result_cols_start.unwrap_or(yield_reg + 1);
         Some((select_result_start_reg, temp_table_ctx))
     } else {
         None
@@ -4169,15 +4171,16 @@ pub(super) fn emit_insert_returning_row(
 }
 
 /// Emits a coroutine that yields the rows of the SELECT, or of the multi-row
-/// VALUES, that an INSERT reads. Returns its yield register and width.
+/// VALUES, that an INSERT reads. Returns the first register of a row and the
+/// number of its values.
 fn emit_insert_select_coroutine(
     program: &mut ProgramBuilder,
+    yield_reg: usize,
     mut select: BoundQuery,
     halt_label: BranchOffset,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<(usize, usize)> {
-    let yield_reg = program.alloc_register();
     let jump_on_definition_label = program.allocate_label();
     let start_offset_label = program.allocate_label();
     program.emit_insn(Insn::InitCoroutine {
@@ -4197,7 +4200,10 @@ fn emit_insert_select_coroutine(
 
     program.emit_insn(Insn::EndCoroutine { yield_reg });
     program.preassign_label_to_next_insn(jump_on_definition_label);
-    Ok((yield_reg, num_result_cols))
+    let start_reg = program
+        .reg_result_cols_start
+        .expect("a coroutine must yield its rows in registers");
+    Ok((start_reg, num_result_cols))
 }
 
 /// Copies every row that the coroutine of [emit_insert_select_coroutine] yields
@@ -4207,6 +4213,7 @@ fn emit_insert_select_into_temp_table(
     program: &mut ProgramBuilder,
     temp_table: Arc<BTreeTable>,
     yield_reg: usize,
+    source_start_reg: usize,
     num_result_cols: usize,
 ) -> TempTableCtx {
     let temp_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(temp_table));
@@ -4233,7 +4240,7 @@ fn emit_insert_select_into_temp_table(
 
     let record_reg = program.alloc_register();
     program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(program.reg_result_cols_start.unwrap_or(yield_reg + 1)),
+        start_reg: to_u32(source_start_reg),
         count: to_u32(num_result_cols),
         dest_reg: to_u32(record_reg),
         index_name: None,

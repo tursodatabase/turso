@@ -1943,16 +1943,12 @@ fn translate_column_expr(
                                 .or(index_cursor_id)
                                 .expect("cursor should be opened")
                         };
-                        do_emit_table_column(
+                        emit_virtual_column(
                             program,
                             row_cursor_id,
-                            &SelfTableContext::ForSelect {
-                                table_ref_id: *table_ref_id,
-                                referenced_tables: referenced_tables.unwrap().clone(),
-                            },
-                            referenced_tables,
+                            *table_ref_id,
+                            referenced_tables.unwrap(),
                             table_column,
-                            *column,
                             target_register,
                             resolver,
                         )?;
