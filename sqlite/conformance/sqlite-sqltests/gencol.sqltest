@@ -7229,3 +7229,14 @@ test gencol_strict_virtual_type_check_before_stored_with_before_update_trigger {
 expect error {
     cannot store TEXT value in INT column t12.h
 }
+
+# Without a trigger and without a rowid conflict check, the VIRTUAL generated
+# columns are also checked before the STORED ones.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_stored {
+    CREATE TABLE t13(id INTEGER PRIMARY KEY, a ANY, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    INSERT INTO t13(a) VALUES ('x');
+}
+expect error {
+    cannot store TEXT value in INT column t13.h
+}
