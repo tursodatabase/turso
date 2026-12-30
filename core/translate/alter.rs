@@ -3684,6 +3684,12 @@ impl TriggerColumnRename<'_> {
         when_clause: Option<&ast::Expr>,
         commands: &[ast::TriggerCmd],
     ) -> Result<()> {
+        // A rename that changes only the case of the name, as `a` to `A`,
+        // keeps the normalized name, so a reference to it is a reference to
+        // the renamed column.
+        if self.mode.rewritten_name() == Some(self.old_col_norm) {
+            return Ok(());
+        }
         let validate = Self {
             mode: ColumnRenameMode::Validate,
             ..*self
@@ -4519,7 +4525,13 @@ impl TriggerColumnRename<'_> {
             join_index + 1,
             &visible_target_qualifiers.ctes,
         )?;
-        crate::schema::alter_table::check_using_columns(rules, names, &items, self.old_col_norm)
+        crate::schema::alter_table::check_using_columns(
+            rules,
+            names,
+            &items,
+            self.old_col_norm,
+            self.mode.rewritten_name(),
+        )
     }
 
     fn select_table(

@@ -2822,6 +2822,31 @@ expect error {
     error in trigger g after rename: cannot join using column b - column not present in both tables
 }
 
+# A rename that changes only the case of the name, as `a` to `A`, keeps the
+# name, which a USING clause and the other names of the column still find. So
+# SQLite accepts the rename, and so does Turso.
+test rename-column-that-changes-only-the-case-keeps-a-using-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (1, 3);
+    CREATE VIEW v AS SELECT b FROM t JOIN u USING (a);
+    CREATE TABLE lg(x);
+    CREATE TABLE e(y);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT b FROM t JOIN u USING (a) WHERE a = 1; END;
+    ALTER TABLE t RENAME COLUMN a TO A;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT x FROM lg;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    2
+    2
+    A
+    b
+}
+
 # As in SQLite's sqlite3ProcessJoin, a USING clause needs the column in the
 # joined table and in one table on its left. So the rename succeeds when
 # another table on the left keeps the column.

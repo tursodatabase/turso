@@ -713,7 +713,13 @@ mod rename_column_view {
                 .expect("the item of the join is in sources");
             right.set_join(self.rules(), join, left);
             if let Some(ast::JoinConstraint::Using(cols)) = &join.constraint {
-                check_using_columns(self.rules(), cols, sources, &self.old_column_norm)?;
+                check_using_columns(
+                    self.rules(),
+                    cols,
+                    sources,
+                    &self.old_column_norm,
+                    Some(&self.new_column_norm),
+                )?;
             }
             Ok(())
         }
@@ -1750,12 +1756,21 @@ impl RenameFromItem {
 /// new name, or when an item on the left does, and no other item on the left
 /// has the column. A group in parentheses still has the column when one of
 /// its items keeps it (see [RenameFromItem::keeps_column]).
+///
+/// A rename that changes only the case of the name, as `a` to `A`, keeps the
+/// normalized name `new_column`. The USING clause then still names the
+/// column, so SQLite accepts the rename, and so does Turso. `new_column` is
+/// None when the walk only checks a trigger after its rename.
 pub(crate) fn check_using_columns(
     rules: &dyn IdentRules,
     names: &[ast::Name],
     items: &[RenameFromItem],
     old_column: &str,
+    new_column: Option<&str>,
 ) -> Result<()> {
+    if new_column == Some(old_column) {
+        return Ok(());
+    }
     let Some(name) = names
         .iter()
         .find(|name| same(rules, name.as_str(), old_column))
