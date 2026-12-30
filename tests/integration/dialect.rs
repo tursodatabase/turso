@@ -5378,9 +5378,9 @@ fn typer_converts_the_values_of_insert() {
         "INSERT INTO t VALUES (1, 2)",
         &[
             "type_node Literal",
+            "type_node Literal",
             "assign a integer Insert",
             "finish Stored",
-            "type_node Literal",
             "assign b text Insert",
             "finish Stored",
             "finish_statement",
@@ -5615,9 +5615,9 @@ fn typer_converts_the_values_of_update() {
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.a WHERE t.a < 5",
         &[
             "type_node Literal",
+            "type_node Literal",
             "assign a integer Insert",
             "finish Stored",
-            "type_node Literal",
             "assign b text Insert",
             "finish Stored",
             "type_node Column",
