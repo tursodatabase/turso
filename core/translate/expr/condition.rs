@@ -403,7 +403,7 @@ pub fn translate_condition_expr(
         }
         program.release_registers(index_value_reg, 1);
     }
-    if let Some((operand, result_when_true, result_when_null)) = truth_test(expr) {
+    if let Some(test) = truth_test(expr) {
         // SQLite also codes a truth test as jumps on its operand (TK_TRUTH).
         let ConditionMetadata {
             jump_if_condition_is_true,
@@ -411,12 +411,12 @@ pub fn translate_condition_expr(
             jump_target_when_false,
             jump_target_when_null: _,
         } = condition_metadata;
-        let jump_target_when_null = if result_when_null {
+        let jump_target_when_null = if test.result_when_null {
             jump_target_when_true
         } else {
             jump_target_when_false
         };
-        let operand_metadata = if result_when_true {
+        let operand_metadata = if test.result_when_true {
             ConditionMetadata {
                 jump_target_when_null,
                 ..condition_metadata
@@ -432,7 +432,7 @@ pub fn translate_condition_expr(
         return translate_condition_expr(
             program,
             referenced_tables,
-            operand,
+            test.operand,
             operand_metadata,
             resolver,
         );
@@ -540,29 +540,6 @@ pub fn translate_condition_expr(
             condition_metadata,
             resolver,
         ),
-    }
-}
-
-/// The operand of a truth test such as `x IS NOT TRUE`, and the results of the
-/// test if the operand is true and if it is NULL. `None` for other expressions.
-fn truth_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool, bool)> {
-    use ast::BooleanTest::*;
-    match expr {
-        ast::Expr::Binary(operand, op @ (ast::Operator::Is | ast::Operator::IsNot), literal) => {
-            let is_not = *op == ast::Operator::IsNot;
-            truth_test_rhs(literal).map(|value| (&**operand, value != is_not, is_not))
-        }
-        ast::Expr::Typed(typed) => match typed.as_ref() {
-            ast::Typed::BooleanTest { arg, test } => match test {
-                IsTrue => Some((arg, true, false)),
-                IsNotTrue => Some((arg, false, true)),
-                IsFalse => Some((arg, false, false)),
-                IsNotFalse => Some((arg, true, true)),
-                IsUnknown | IsNotUnknown => None,
-            },
-            _ => None,
-        },
-        _ => None,
     }
 }
 

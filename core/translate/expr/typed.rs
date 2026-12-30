@@ -725,39 +725,33 @@ pub(super) fn translate_typed_node(
             program.preassign_label_to_next_insn(done);
         }
         ast::Typed::BooleanTest { arg, test } => {
+            if let Some(test) = truth_test(expr) {
+                return translate_truth_test_expr(
+                    program,
+                    referenced_tables,
+                    &test,
+                    target_register,
+                    resolver,
+                );
+            }
+            // IS UNKNOWN and IS NOT UNKNOWN test for NULL.
             let reg = program.alloc_register();
             translate_expr(program, referenced_tables, arg, reg, resolver)?;
-            // (the value for NULL, whether to invert a value that is not NULL)
-            let (null_value, invert) = match test {
-                ast::BooleanTest::IsTrue => (false, false),
-                ast::BooleanTest::IsNotTrue => (true, true),
-                ast::BooleanTest::IsFalse => (false, true),
-                ast::BooleanTest::IsNotFalse => (true, false),
-                ast::BooleanTest::IsUnknown | ast::BooleanTest::IsNotUnknown => {
-                    let done = program.allocate_label();
-                    program.emit_int(1, target_register);
-                    program.emit_insn(if *test == ast::BooleanTest::IsUnknown {
-                        Insn::IsNull {
-                            reg,
-                            target_pc: done,
-                        }
-                    } else {
-                        Insn::NotNull {
-                            reg,
-                            target_pc: done,
-                        }
-                    });
-                    program.emit_int(0, target_register);
-                    program.preassign_label_to_next_insn(done);
-                    return Ok(target_register);
+            let done = program.allocate_label();
+            program.emit_int(1, target_register);
+            program.emit_insn(if *test == ast::BooleanTest::IsUnknown {
+                Insn::IsNull {
+                    reg,
+                    target_pc: done,
                 }
-            };
-            program.emit_insn(Insn::IsTrue {
-                reg,
-                dest: target_register,
-                null_value,
-                invert,
+            } else {
+                Insn::NotNull {
+                    reg,
+                    target_pc: done,
+                }
             });
+            program.emit_int(0, target_register);
+            program.preassign_label_to_next_insn(done);
         }
         ast::Typed::Aggregate { levels_up, .. } => {
             // A query keeps the aggregate's value in a register. With no such query the
