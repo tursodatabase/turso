@@ -36,6 +36,8 @@ pub fn query_nested_too_deeply_message() -> String {
 /// without a check, so each frontend refuses an expression that is deeper.
 pub const MAX_EXPR_DEPTH: usize = 100;
 
+pub mod stack;
+
 /// The largest stack reserve of a statement. On the 2 MiB stack of a server
 /// worker, the planner and the translator stop when less stack than this is
 /// left.

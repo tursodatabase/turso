@@ -227,6 +227,9 @@ fn restore_engine_name(
 /// The error for SQL that pg_query refuses. pg_query gives only the message
 /// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
 fn parse_error(error: pg_query::Error) -> ParseError {
+    if is_stack_depth_error(&error) {
+        return stack_depth_limit_exceeded();
+    }
     match error {
         pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
             let sqlstate = GRAMMAR_ERRORS
@@ -237,14 +240,35 @@ fn parse_error(error: pg_query::Error) -> ParseError {
                 });
             ParseError::sqlstate(sqlstate, message)
         }
-        // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
-        // A parse tree that skips protobuf would let tursopg parse such a statement.
-        pg_query::Error::Decode(_) => ParseError::sqlstate(
-            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "statement nests more deeply than the parser of tursopg accepts".to_string(),
-        ),
         error => ParseError::PgQuery(error.into()),
     }
+}
+
+fn is_stack_depth_error(error: &pg_query::Error) -> bool {
+    match error {
+        pg_query::Error::Parse(message) | pg_query::Error::Split(message) => {
+            message == "stack depth limit exceeded"
+                || message == "parse tree is nested too deeply to serialize to protobuf"
+                || message.starts_with("memory exhausted at or near ")
+        }
+        pg_query::Error::Decode(error) => {
+            let message = error.to_string();
+            message.ends_with("stack depth limit exceeded")
+                || message.ends_with("recursion limit reached")
+        }
+        _ => false,
+    }
+}
+
+fn stack_depth_limit_exceeded() -> ParseError {
+    ParseError::sqlstate(
+        crate::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX,
+        "stack depth limit exceeded",
+    )
+}
+
+fn stack_depth_limit() -> ParseError {
+    stack_depth_limit_exceeded()
 }
 
 /// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.

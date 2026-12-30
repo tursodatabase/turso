@@ -23,6 +23,7 @@ simulator = []
 bitflags = { workspace = true }
 compact_str = "0.8.1"
 miette = { workspace = true }
+stacker = { version = "0.1", optional = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive", "rc"] }
