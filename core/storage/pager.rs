@@ -3793,6 +3793,10 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
+        turso_assert!(
+            self.dirty_pages.read().is_empty(),
+            "ending a write transaction that has uncommitted changes"
+        );
         wal.end_write_tx();
     }
 
