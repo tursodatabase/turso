@@ -79,6 +79,7 @@ pub(crate) const RECORDOID: Oid = 2249;
 pub(crate) const CSTRINGOID: Oid = 2275;
 pub(crate) const ANYOID: Oid = 2276;
 pub(crate) const ANYARRAYOID: Oid = 2277;
+pub(crate) const TRIGGEROID: Oid = 2279;
 pub(crate) const ANYELEMENTOID: Oid = 2283;
 pub(crate) const RECORDARRAYOID: Oid = 2287;
 pub(crate) const ANYNONARRAYOID: Oid = 2776;

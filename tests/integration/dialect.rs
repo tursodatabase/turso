@@ -1722,10 +1722,10 @@ fn function_statements() -> [turso_core::ast::Stmt; 2] {
             or_replace: false,
             name: name.clone(),
             argument_count: 0,
-            body: Box::new(turso_core::ast::Expr::Literal(
-                turso_core::ast::Literal::Numeric("42".to_string()),
-            )),
             types: None,
+            inlined_expression: Some(Box::new(turso_core::ast::Expr::Literal(
+                turso_core::ast::Literal::Numeric("42".to_string()),
+            ))),
             sql: "CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'".to_string(),
         },
         Stmt::DropFunction {
@@ -1770,7 +1770,7 @@ fn the_catalog_gets_a_new_function_and_a_dropped_function() {
 }
 
 #[test]
-fn a_printed_create_function_has_the_parameters_and_the_body() {
+fn a_printed_create_function_has_the_parameters_and_the_inlined_expression() {
     use turso_core::ast::{Expr, Name, Operator, Parameter, QualifiedName, Stmt};
     let parameter = |position| {
         Box::new(Expr::Parameter(Parameter::indexed(
@@ -1782,9 +1782,23 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         or_replace: true,
         name: QualifiedName::single(Name::exact("plus".to_string())),
         argument_count: 2,
-        body: Box::new(Expr::Binary(parameter(1), Operator::Add, parameter(2))),
         types: None,
+        inlined_expression: Some(Box::new(Expr::Binary(
+            parameter(1),
+            Operator::Add,
+            parameter(2),
+        ))),
         sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
+            .to_string(),
+    };
+    let keep_row = Stmt::CreateFunction {
+        or_replace: false,
+        name: QualifiedName::single(Name::exact("keep_row".to_string())),
+        argument_count: 0,
+        inlined_expression: None,
+        types: None,
+        sql: "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql \
+              AS 'BEGIN RETURN NEW; END'"
             .to_string(),
     };
 
@@ -1793,6 +1807,7 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         plus.to_string(),
         "CREATE OR REPLACE FUNCTION plus (?1, ?2) RETURN ?1 + ?2"
     );
+    assert_eq!(keep_row.to_string(), "CREATE FUNCTION keep_row ()");
 }
 
 #[test]
