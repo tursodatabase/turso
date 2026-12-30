@@ -729,7 +729,7 @@ pub(super) fn compile_insert(
         namespace,
     )?;
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     if !result_columns.is_empty() {
         ctx.returning_buffer = Some(ReturningBufferCtx::open(
@@ -737,6 +737,7 @@ pub(super) fn compile_insert(
             &btree_table.name.key(),
             &result_columns,
             &table_references,
+            !inserting_multiple_rows,
         )?);
     }
 
@@ -3889,6 +3890,7 @@ fn translate_virtual_table_insert(
             &virtual_table.name,
             &result_columns,
             &table_references,
+            false,
         )?)
     };
     emit_non_from_clause_subqueries_for_eval_at(
