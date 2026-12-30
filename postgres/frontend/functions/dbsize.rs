@@ -1,11 +1,13 @@
 //! Ports of `src/backend/utils/adt/dbsize.c`.
 //!
-//! Not done: the functions that read the size of a database, a tablespace
-//! or a relation, or the file of a relation (`pg_database_size_*`,
-//! `pg_tablespace_size_*`, `pg_relation_size`, `pg_total_relation_size`,
-//! `pg_table_size`, `pg_indexes_size`, `pg_relation_filenode`,
-//! `pg_filenode_relation`, `pg_relation_filepath`): they need the storage
-//! engine.
+//! `pg_database_size_oid` and `pg_database_size_name` read the storage of
+//! the connection, so they are in `crate::backend_functions`.
+//!
+//! Not done: the functions that read the size of a tablespace or a
+//! relation, or the file of a relation (`pg_tablespace_size_*`,
+//! `pg_relation_size`, `pg_total_relation_size`, `pg_table_size`,
+//! `pg_indexes_size`, `pg_relation_filenode`, `pg_filenode_relation`,
+//! `pg_relation_filepath`): they need the storage engine.
 
 use turso_core::{Result, Value};
 
