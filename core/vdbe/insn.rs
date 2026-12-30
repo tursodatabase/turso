@@ -782,6 +782,17 @@ pub enum Insn {
         flags: CmpInsFlags,
         collation: CollationSeq,
     },
+    /// Jump to the given PC if a register is not equal to one of the `count` registers from
+    /// `start_reg`. NULL is not equal to a value. `affinity` converts only the value of `reg`: the
+    /// program converts the other registers one time, before the first test.
+    NotIn {
+        reg: usize,
+        start_reg: u32,
+        count: u32,
+        target_pc: BranchOffset,
+        affinity: Affinity,
+        collation: CollationSeq,
+    },
     /// Compare two registers and jump to the given PC if they are not equal.
     Ne {
         lhs: usize,
@@ -2537,6 +2548,7 @@ impl InsnVariants {
             InsnVariants::IfPos => execute::op_if_pos,
             InsnVariants::NotNull => execute::op_not_null,
             InsnVariants::Eq => execute::op_eq,
+            InsnVariants::NotIn => execute::op_not_in,
             InsnVariants::Ne => execute::op_ne,
             InsnVariants::Lt => execute::op_lt,
             InsnVariants::Le => execute::op_le,
@@ -2743,7 +2755,8 @@ impl Insn {
             | Insn::Lt { collation, .. }
             | Insn::Le { collation, .. }
             | Insn::Gt { collation, .. }
-            | Insn::Ge { collation, .. } => vec![collation.clone()],
+            | Insn::Ge { collation, .. }
+            | Insn::NotIn { collation, .. } => vec![collation.clone()],
             Insn::Compare { key_info, .. } => {
                 key_info.iter().map(|key| key.collation.clone()).collect()
             }

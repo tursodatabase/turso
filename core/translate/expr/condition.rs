@@ -1,4 +1,7 @@
 use super::*;
+use crate::translate::planner::is_literal;
+use crate::vdbe::insn::to_u32;
+use std::num::NonZeroUsize;
 
 /// Core implementation of IN expression logic that can be used in both conditional and expression contexts.
 /// This follows SQLite's approach where a single core function handles all InList cases.
@@ -15,10 +18,10 @@ use super::*;
 /// means that it cannot be determined if the LHS is contained in the RHS due
 /// to the presence of NULL values.
 ///
-/// Currently, we do a simple full-scan, yet it's not ideal when there are many rows
-/// on RHS. (Check sqlite's in-operator.md)
+/// One instruction compares x with a list of literals, see [translate_in_literals]. For the
+/// other lists we do a simple full-scan with one comparison for each item.
 ///
-/// Algorithm:
+/// Algorithm of the full-scan:
 /// 1. Set the null-flag to false
 /// 2. For each row in the RHS:
 ///     - Compare LHS and RHS
@@ -52,6 +55,19 @@ pub(super) fn translate_in_list(
     resolver: &Resolver,
 ) -> Result<()> {
     let lhs_arity = expr_vector_size(lhs)?;
+    let has_only_literals = rhs
+        .iter()
+        .all(|item| matches!(**item, ast::Expr::Parameter(_)) || is_literal(item));
+    if lhs_arity == 1 && rhs.len() > 2 && has_only_literals {
+        return translate_in_literals(
+            program,
+            referenced_tables,
+            lhs,
+            rhs,
+            condition_metadata,
+            resolver,
+        );
+    }
     let lhs_reg = program.alloc_registers(lhs_arity);
     translate_row_value(
         program,
@@ -261,6 +277,97 @@ pub(super) fn translate_in_list(
     }
     // todo: deallocate check_null_reg
 
+    Ok(())
+}
+
+/// Translates `lhs IN (rhs)` for a list of literals. They cannot give an error, so all of them
+/// are in registers before the first comparison, and one instruction compares them with `lhs`.
+fn translate_in_literals(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    rhs: &[Box<ast::Expr>],
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let lhs_reg = program.alloc_register();
+    translate_row_value(program, referenced_tables, lhs, 1, lhs_reg, resolver)?;
+    let start_reg = program.alloc_registers(rhs.len());
+    program.reserve_insns(rhs.len());
+    for (i, value) in rhs.iter().enumerate() {
+        translate_expr(program, referenced_tables, value, start_reg + i, resolver)?;
+    }
+    let metadata = ExprContext::new(referenced_tables, resolver);
+    // As in SQLite, a list for a REAL column gets NUMERIC affinity. REAL affinity changes a large
+    // integer of the list to the nearest REAL number.
+    let affinity = match in_expr_affinity(lhs, &metadata) {
+        Affinity::Real => Affinity::Numeric,
+        affinity => affinity,
+    };
+    if !rhs
+        .iter()
+        .all(|item| affinity.expr_needs_no_affinity_change(item))
+    {
+        program.emit_insn(Insn::Affinity {
+            start_reg,
+            count: NonZeroUsize::new(rhs.len()).expect("the list has items"),
+            affinities: std::iter::repeat_n(affinity.aff_mask(), rhs.len()).collect(),
+        });
+        program.mark_last_insn_constant();
+    }
+
+    // The result is NULL and not FALSE if `lhs` is NULL, or if `lhs` is not in a list with a NULL.
+    let mut null_in_list_reg = None;
+    if condition_metadata.jump_target_when_false != condition_metadata.jump_target_when_null {
+        program.emit_insn(Insn::IsNull {
+            reg: lhs_reg,
+            target_pc: condition_metadata.jump_target_when_null,
+        });
+        for i in (0..rhs.len()).filter(|&i| rhs[i].can_be_null()) {
+            let item_reg = start_reg + i;
+            let dest = null_in_list_reg.unwrap_or_else(|| program.alloc_register());
+            // The result of `&` is NULL if one of its operands is NULL.
+            program.emit_insn(Insn::BitAnd {
+                lhs: item_reg,
+                rhs: null_in_list_reg.unwrap_or(item_reg),
+                dest,
+            });
+            program.mark_last_insn_constant();
+            null_in_list_reg = Some(dest);
+        }
+    }
+    let is_true = program.allocate_label();
+    let is_not_found = if null_in_list_reg.is_some() {
+        program.allocate_label()
+    } else {
+        condition_metadata.jump_target_when_false
+    };
+    let collation = in_list_collation(lhs, rhs, &metadata)?;
+    program.emit_insn(Insn::NotIn {
+        reg: lhs_reg,
+        start_reg: to_u32(start_reg),
+        count: to_u32(rhs.len()),
+        target_pc: is_not_found,
+        affinity,
+        collation,
+    });
+    if let Some(reg) = null_in_list_reg {
+        program.emit_insn(Insn::Goto { target_pc: is_true });
+        program.preassign_label_to_next_insn(is_not_found);
+        program.emit_insn(Insn::IsNull {
+            reg,
+            target_pc: condition_metadata.jump_target_when_null,
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: condition_metadata.jump_target_when_false,
+        });
+    }
+    program.preassign_label_to_next_insn(is_true);
+    if condition_metadata.jump_if_condition_is_true {
+        program.emit_insn(Insn::Goto {
+            target_pc: condition_metadata.jump_target_when_true,
+        });
+    }
     Ok(())
 }
 

@@ -1088,6 +1088,88 @@ fn texts_keep_their_values(
             && apply_numeric_affinity(rhs.as_value_ref(), false).is_none())
 }
 
+/// Finds the value of a register in a range of registers.
+pub(super) fn op_not_in(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        NotIn {
+            reg,
+            start_reg,
+            count,
+            target_pc,
+            affinity,
+            collation,
+        },
+        insn
+    );
+    let crate::vdbe::BranchOffset::Offset(target_pc) = *target_pc else {
+        return Err(unresolved_branch_target(*target_pc));
+    };
+    let items = &state.registers[*start_reg as usize..(*start_reg + *count) as usize];
+    turso_debug_assert!(
+        items
+            .iter()
+            .all(|item| affinity.convert_for_compare(item.get_value()).is_none()),
+        "the program converts the list before the first test"
+    );
+    let mut value = state.registers[*reg].get_value();
+    let converted;
+    if needs_conversion(value, *affinity) {
+        if let Some(new_value) = affinity.convert_for_compare(value) {
+            converted = new_value.as_value_ref().to_owned()?;
+            value = &converted;
+        }
+    }
+    let is_found = is_in_registers(value, items, collation);
+    state.pc = if is_found { state.pc + 1 } else { target_pc };
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether [Affinity::convert_for_compare] can change the value. Each row needs this test, and it
+/// takes less time than the call. Most values come from a column that already has the affinity.
+#[inline(always)]
+fn needs_conversion(value: &Value, affinity: Affinity) -> bool {
+    match value {
+        Value::Text(_) => affinity.is_numeric(),
+        Value::Numeric(_) => affinity == Affinity::Text,
+        Value::Null | Value::Blob(_) => false,
+    }
+}
+
+/// Finds the value with a loop over the registers.
+#[inline(always)]
+fn is_in_registers(value: &Value, registers: &[Register], collation: &CollationSeq) -> bool {
+    let mut items = registers.iter().map(|register| register.get_value());
+    // Each type of the value has its own loop. One loop with the tests for all types needs up to
+    // two times the CPU time.
+    match value {
+        Value::Null => false,
+        Value::Numeric(number @ Numeric::Integer(integer)) => items.any(|item| match item {
+            Value::Numeric(Numeric::Integer(item)) => item == integer,
+            Value::Numeric(item) => numeric_order(item, number).is_eq(),
+            _ => false,
+        }),
+        Value::Numeric(value) => {
+            items.any(|item| matches!(item, Value::Numeric(item) if item == value))
+        }
+        Value::Text(value) if *collation == CollationSeq::BINARY => {
+            items.any(|item| matches!(item, Value::Text(item) if item.as_str() == value.as_str()))
+        }
+        Value::Text(_) => items.any(|item| value_order(item, value, collation).is_eq()),
+        Value::Blob(value) => items.any(|item| matches!(item, Value::Blob(item) if item == value)),
+    }
+}
+
+#[inline(always)]
+fn value_order(a: &Value, b: &Value, collation: &CollationSeq) -> std::cmp::Ordering {
+    collation.compare(a.as_value_ref(), b.as_value_ref())
+}
+
 /// The comparison opcodes for every operand pair that is not two integers, two
 /// texts compared by their bytes or two numbers compared by their numeric
 /// order: NULLs, affinity conversions, text collations and array comparison.

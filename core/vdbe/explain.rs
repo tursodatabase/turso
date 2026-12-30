@@ -369,6 +369,26 @@ fn insn_to_row(
                     target_pc.as_debug_int()
                 ),
             ),
+            Insn::NotIn {
+                reg,
+                start_reg,
+                count,
+                target_pc,
+                affinity: _affinity,
+                collation,
+            } => (
+                "NotIn",
+                *reg as i64,
+                target_pc.as_debug_int() as i64,
+                *start_reg as i64,
+                Value::build_text(collation.to_string()),
+                *count as i64,
+                format!(
+                    "if r[{reg}] not in r[{start_reg}..{}] goto {}",
+                    start_reg + count - 1,
+                    target_pc.as_debug_int()
+                ),
+            ),
             Insn::Ne {
                 lhs,
                 rhs,

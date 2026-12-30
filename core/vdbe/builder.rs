@@ -2070,6 +2070,9 @@ impl ProgramBuilder {
                 } => {
                     resolve(target_pc, "Eq")?;
                 }
+                Insn::NotIn { target_pc, .. } => {
+                    resolve(target_pc, "NotIn")?;
+                }
                 Insn::Ne {
                     lhs: _lhs,
                     rhs: _rhs,

@@ -50,101 +50,90 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode       p1  p2  p3  p4                                     p5  comment
-   0  Init          0  65   0                                          0  Start at 65
+   0  Init          0  54   0                                          0  Start at 54
    1  Null          0   2   0                                          0  r[2]=NULL
    2  OpenRead      0  10   0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)   0  table=lineitem, root=10, iDb=0
    3  OpenRead      1   4   0  k(9,B,B,B,B,B,B,B,B,B)                  0  table=part, root=4, iDb=0
-   4  Rewind        0  61   0                                          0  Rewind table lineitem
+   4  Rewind        0  50   0                                          0  Rewind table lineitem
    5    Column      0  14   3                                          0  r[3]=lineitem.L_SHIPMODE
    6    Eq          3   4   8  Binary                                  0  if r[3]==r[4] goto 8
-   7    Ne          3   5  60  Binary                                  0  if r[3]!=r[5] goto 60
+   7    Ne          3   5  49  Binary                                  0  if r[3]!=r[5] goto 49
    8    Column      0  13   7                                          0  r[7]=lineitem.L_SHIPINSTRUCT
-   9    Ne          7   8  60  Binary                                  0  if r[7]!=r[8] goto 60
+   9    Ne          7   8  49  Binary                                  0  if r[7]!=r[8] goto 49
   10    Column      0   1   9                                          0  r[9]=lineitem.L_PARTKEY
-  11    SeekRowid   1   9  60                                          0  if (r[9]!=cursor 1 for table part.rowid) goto 60
+  11    SeekRowid   1   9  49                                          0  if (r[9]!=cursor 1 for table part.rowid) goto 49
   12    Column      1   3  11                                          0  r[11]=part.P_BRAND
-  13    Ne         11  12  25  Binary                                  0  if r[11]!=r[12] goto 25
+  13    Ne         11  12  22  Binary                                  0  if r[11]!=r[12] goto 22
   14    Column      1   6  13                                          0  r[13]=part.P_CONTAINER
-  15    Eq         13  14  19  Binary                                  0  if r[13]==r[14] goto 19
-  16    Eq         13  15  19  Binary                                  0  if r[13]==r[15] goto 19
-  17    Eq         13  16  19  Binary                                  0  if r[13]==r[16] goto 19
-  18    Ne         13  17  25  Binary                                  0  if r[13]!=r[17] goto 25
-  19    Column      0   4  19                                          0  r[19]=lineitem.L_QUANTITY
-  20    Lt         19  20  25  Binary                                  0  if r[19]<r[20] goto 25
-  21    Column      0   4  22                                          0  r[22]=lineitem.L_QUANTITY
-  22    Gt         22  23  25  Binary                                  0  if r[22]>r[23] goto 25
-  23    Column      1   5  26                                          0  r[26]=part.P_SIZE
-  24    Le         26  27  49  Binary                                  0  if r[26]<=r[27] goto 49
-  25    Ne         11  29  37  Binary                                  0  if r[11]!=r[29] goto 37
-  26    Column      1   6  30                                          0  r[30]=part.P_CONTAINER
-  27    Eq         30  31  31  Binary                                  0  if r[30]==r[31] goto 31
-  28    Eq         30  32  31  Binary                                  0  if r[30]==r[32] goto 31
-  29    Eq         30  33  31  Binary                                  0  if r[30]==r[33] goto 31
-  30    Ne         30  34  37  Binary                                  0  if r[30]!=r[34] goto 37
-  31    Column      0   4  36                                          0  r[36]=lineitem.L_QUANTITY
-  32    Lt         36  37  37  Binary                                  0  if r[36]<r[37] goto 37
-  33    Column      0   4  39                                          0  r[39]=lineitem.L_QUANTITY
-  34    Gt         39  40  37  Binary                                  0  if r[39]>r[40] goto 37
-  35    Column      1   5  42                                          0  r[42]=part.P_SIZE
-  36    Le         42  37  49  Binary                                  0  if r[42]<=r[37] goto 49
-  37    Ne         11  44  60  Binary                                  0  if r[11]!=r[44] goto 60
-  38    Column      1   6  45                                          0  r[45]=part.P_CONTAINER
-  39    Eq         45  46  43  Binary                                  0  if r[45]==r[46] goto 43
-  40    Eq         45  47  43  Binary                                  0  if r[45]==r[47] goto 43
-  41    Eq         45  48  43  Binary                                  0  if r[45]==r[48] goto 43
-  42    Ne         45  49  60  Binary                                  0  if r[45]!=r[49] goto 60
-  43    Column      0   4  51                                          0  r[51]=lineitem.L_QUANTITY
-  44    Lt         51  52  60  Binary                                  0  if r[51]<r[52] goto 60
-  45    Column      0   4  54                                          0  r[54]=lineitem.L_QUANTITY
-  46    Gt         54  55  60  Binary                                  0  if r[54]>r[55] goto 60
-  47    Column      1   5  57                                          0  r[57]=part.P_SIZE
-  48    Gt         57  58  60  Binary                                  0  if r[57]>r[58] goto 60
-  49    Copy       11  59   0                                          0  r[59]=r[11]
-  50    Eq         59  60  53  Binary                                  0  if r[59]==r[60] goto 53
-  51    Eq         59  61  53  Binary                                  0  if r[59]==r[61] goto 53
-  52    Ne         59  62  60  Binary                                  0  if r[59]!=r[62] goto 60
-  53    Column      1   5  64                                          0  r[64]=part.P_SIZE
-  54    Lt         64  65  60  Binary                                  0  if r[64]<r[65] goto 60
-  55    Column      0   5  67                                          0  r[67]=lineitem.L_EXTENDEDPRICE
-  56    Column      0   6  69                                          0  r[69]=lineitem.L_DISCOUNT
-  57    Subtract   65  69  68                                          0  r[68]=r[65]-r[69]
-  58    Multiply   67  68  66                                          0  r[66]=r[67]*r[68]
-  59    AggStep     0  66   2  sum                                     0  accum=r[2] step(r[66])
-  60  Next          0   5   0                                          1
-  61  AggFinal      0   2   0  sum                                     0  accum=r[2]
-  62  Copy          2   1   0                                          0  r[1]=r[2]
-  63  ResultRow     1   1   0                                          0  output=r[1]
-  64  Halt          0   0   0                                          0
-  65  Transaction   0   1   8                                          0  iDb=0 tx_mode=Read
-  66  String8       0   4   0  AIR                                     0  r[4]='AIR'
-  67  String8       0   5   0  AIR REG                                 0  r[5]='AIR REG'
-  68  String8       0   8   0  DELIVER IN PERSON                       0  r[8]='DELIVER IN PERSON'
-  69  String8       0  12   0  Brand#22                                0  r[12]='Brand#22'
-  70  String8       0  14   0  SM CASE                                 0  r[14]='SM CASE'
-  71  String8       0  15   0  SM BOX                                  0  r[15]='SM BOX'
-  72  String8       0  16   0  SM PACK                                 0  r[16]='SM PACK'
-  73  String8       0  17   0  SM PKG                                  0  r[17]='SM PKG'
-  74  Integer       8  20   0                                          0  r[20]=8
-  75  Integer      10  24   0                                          0  r[24]=10
-  76  Add          20  24  23                                          0  r[23]=r[20]+r[24]
-  77  Integer       5  27   0                                          0  r[27]=5
-  78  String8       0  29   0  Brand#23                                0  r[29]='Brand#23'
-  79  String8       0  31   0  MED BAG                                 0  r[31]='MED BAG'
-  80  String8       0  32   0  MED BOX                                 0  r[32]='MED BOX'
-  81  String8       0  33   0  MED PKG                                 0  r[33]='MED PKG'
-  82  String8       0  34   0  MED PACK                                0  r[34]='MED PACK'
-  83  Integer      10  37   0                                          0  r[37]=10
-  84  Add          37  37  40                                          0  r[40]=r[37]+r[37]
-  85  String8       0  44   0  Brand#12                                0  r[44]='Brand#12'
-  86  String8       0  46   0  LG CASE                                 0  r[46]='LG CASE'
-  87  String8       0  47   0  LG BOX                                  0  r[47]='LG BOX'
-  88  String8       0  48   0  LG PACK                                 0  r[48]='LG PACK'
-  89  String8       0  49   0  LG PKG                                  0  r[49]='LG PKG'
-  90  Integer      24  52   0                                          0  r[52]=24
-  91  Add          52  37  55                                          0  r[55]=r[52]+r[37]
-  92  Integer      15  58   0                                          0  r[58]=15
-  93  String8       0  60   0  Brand#22                                0  r[60]='Brand#22'
-  94  String8       0  61   0  Brand#23                                0  r[61]='Brand#23'
-  95  String8       0  62   0  Brand#12                                0  r[62]='Brand#12'
-  96  Integer       1  65   0                                          0  r[65]=1
-  97  Goto          0   1   0                                          0
+  15    NotIn      13  22  14  Binary                                  4  if r[13] not in r[14..17] goto 22
+  16    Column      0   4  19                                          0  r[19]=lineitem.L_QUANTITY
+  17    Lt         19  20  22  Binary                                  0  if r[19]<r[20] goto 22
+  18    Column      0   4  22                                          0  r[22]=lineitem.L_QUANTITY
+  19    Gt         22  23  22  Binary                                  0  if r[22]>r[23] goto 22
+  20    Column      1   5  26                                          0  r[26]=part.P_SIZE
+  21    Le         26  27  40  Binary                                  0  if r[26]<=r[27] goto 40
+  22    Ne         11  29  31  Binary                                  0  if r[11]!=r[29] goto 31
+  23    Column      1   6  30                                          0  r[30]=part.P_CONTAINER
+  24    NotIn      30  31  31  Binary                                  4  if r[30] not in r[31..34] goto 31
+  25    Column      0   4  36                                          0  r[36]=lineitem.L_QUANTITY
+  26    Lt         36  37  31  Binary                                  0  if r[36]<r[37] goto 31
+  27    Column      0   4  39                                          0  r[39]=lineitem.L_QUANTITY
+  28    Gt         39  40  31  Binary                                  0  if r[39]>r[40] goto 31
+  29    Column      1   5  42                                          0  r[42]=part.P_SIZE
+  30    Le         42  37  40  Binary                                  0  if r[42]<=r[37] goto 40
+  31    Ne         11  44  49  Binary                                  0  if r[11]!=r[44] goto 49
+  32    Column      1   6  45                                          0  r[45]=part.P_CONTAINER
+  33    NotIn      45  49  46  Binary                                  4  if r[45] not in r[46..49] goto 49
+  34    Column      0   4  51                                          0  r[51]=lineitem.L_QUANTITY
+  35    Lt         51  52  49  Binary                                  0  if r[51]<r[52] goto 49
+  36    Column      0   4  54                                          0  r[54]=lineitem.L_QUANTITY
+  37    Gt         54  55  49  Binary                                  0  if r[54]>r[55] goto 49
+  38    Column      1   5  57                                          0  r[57]=part.P_SIZE
+  39    Gt         57  58  49  Binary                                  0  if r[57]>r[58] goto 49
+  40    Copy       11  59   0                                          0  r[59]=r[11]
+  41    NotIn      59  49  60  Binary                                  3  if r[59] not in r[60..62] goto 49
+  42    Column      1   5  64                                          0  r[64]=part.P_SIZE
+  43    Lt         64  65  49  Binary                                  0  if r[64]<r[65] goto 49
+  44    Column      0   5  67                                          0  r[67]=lineitem.L_EXTENDEDPRICE
+  45    Column      0   6  69                                          0  r[69]=lineitem.L_DISCOUNT
+  46    Subtract   65  69  68                                          0  r[68]=r[65]-r[69]
+  47    Multiply   67  68  66                                          0  r[66]=r[67]*r[68]
+  48    AggStep     0  66   2  sum                                     0  accum=r[2] step(r[66])
+  49  Next          0   5   0                                          1
+  50  AggFinal      0   2   0  sum                                     0  accum=r[2]
+  51  Copy          2   1   0                                          0  r[1]=r[2]
+  52  ResultRow     1   1   0                                          0  output=r[1]
+  53  Halt          0   0   0                                          0
+  54  Transaction   0   1   8                                          0  iDb=0 tx_mode=Read
+  55  String8       0   4   0  AIR                                     0  r[4]='AIR'
+  56  String8       0   5   0  AIR REG                                 0  r[5]='AIR REG'
+  57  String8       0   8   0  DELIVER IN PERSON                       0  r[8]='DELIVER IN PERSON'
+  58  String8       0  12   0  Brand#22                                0  r[12]='Brand#22'
+  59  String8       0  14   0  SM CASE                                 0  r[14]='SM CASE'
+  60  String8       0  15   0  SM BOX                                  0  r[15]='SM BOX'
+  61  String8       0  16   0  SM PACK                                 0  r[16]='SM PACK'
+  62  String8       0  17   0  SM PKG                                  0  r[17]='SM PKG'
+  63  Integer       8  20   0                                          0  r[20]=8
+  64  Integer      10  24   0                                          0  r[24]=10
+  65  Add          20  24  23                                          0  r[23]=r[20]+r[24]
+  66  Integer       5  27   0                                          0  r[27]=5
+  67  String8       0  29   0  Brand#23                                0  r[29]='Brand#23'
+  68  String8       0  31   0  MED BAG                                 0  r[31]='MED BAG'
+  69  String8       0  32   0  MED BOX                                 0  r[32]='MED BOX'
+  70  String8       0  33   0  MED PKG                                 0  r[33]='MED PKG'
+  71  String8       0  34   0  MED PACK                                0  r[34]='MED PACK'
+  72  Integer      10  37   0                                          0  r[37]=10
+  73  Add          37  37  40                                          0  r[40]=r[37]+r[37]
+  74  String8       0  44   0  Brand#12                                0  r[44]='Brand#12'
+  75  String8       0  46   0  LG CASE                                 0  r[46]='LG CASE'
+  76  String8       0  47   0  LG BOX                                  0  r[47]='LG BOX'
+  77  String8       0  48   0  LG PACK                                 0  r[48]='LG PACK'
+  78  String8       0  49   0  LG PKG                                  0  r[49]='LG PKG'
+  79  Integer      24  52   0                                          0  r[52]=24
+  80  Add          52  37  55                                          0  r[55]=r[52]+r[37]
+  81  Integer      15  58   0                                          0  r[58]=15
+  82  String8       0  60   0  Brand#22                                0  r[60]='Brand#22'
+  83  String8       0  61   0  Brand#23                                0  r[61]='Brand#23'
+  84  String8       0  62   0  Brand#12                                0  r[62]='Brand#12'
+  85  Integer       1  65   0                                          0  r[65]=1
+  86  Goto          0   1   0                                          0

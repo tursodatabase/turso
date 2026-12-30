@@ -787,7 +787,7 @@ pub(super) fn rewrite_between_exprs(
             end,
         } = e
         {
-            if is_literal_between_bound(start) && is_literal_between_bound(end) {
+            if is_literal(start) && is_literal(end) {
                 let mut lhs_has_subquery = false;
                 walk_expr(lhs, &mut |expr| {
                     if matches!(
@@ -851,11 +851,11 @@ pub(super) fn rewrite_between_exprs(
     Ok(())
 }
 
-fn is_literal_between_bound(expr: &Expr) -> bool {
+pub(super) fn is_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
-        Expr::Unary(_, inner) => is_literal_between_bound(inner),
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_literal_between_bound(&exprs[0]),
+        Expr::Unary(_, inner) => is_literal(inner),
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_literal(&exprs[0]),
         _ => false,
     }
 }
