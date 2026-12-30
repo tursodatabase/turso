@@ -1313,6 +1313,10 @@ jobs:
           - name: io-errors-mvcc
             iterations: 25
             args: "--mode io-errors --enable-mvcc --max-steps 50000"
+          # A run takes less than a second.
+          - name: foreign-keys-mvcc
+            iterations: 100
+            args: "--mode foreign-keys --reopen-probability 0.0001 --enable-mvcc --allocation-fault-probability 0.001"
           - name: fts-merge-wal
             iterations: 10
             args: "--mode fts-merge --max-steps 100000 --allocation-fault-probability 0.001"
