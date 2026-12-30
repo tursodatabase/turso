@@ -7129,7 +7129,7 @@ test gencol_strict_update_or_replace_converts_default {
     CREATE INDEX t4v ON t4(v);
     INSERT INTO t4(a) VALUES (1);
     UPDATE OR REPLACE t4 SET a = NULL;
-    SELECT a, v, s FROM t4;
+    SELECT quote(a), v, s FROM t4;
     PRAGMA integrity_check;
 }
 expect {
@@ -7156,7 +7156,7 @@ test gencol_update_or_replace_converts_default_after_before_trigger {
     CREATE TRIGGER t6bu BEFORE UPDATE ON t6 BEGIN SELECT 1; END;
     INSERT INTO t6(a) VALUES (1);
     UPDATE OR REPLACE t6 SET a = NULL;
-    SELECT a, v, s FROM t6;
+    SELECT quote(a), v, s FROM t6;
     PRAGMA integrity_check;
 }
 expect {
