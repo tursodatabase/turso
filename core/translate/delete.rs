@@ -561,10 +561,11 @@ fn prepare_delete_plan(
         }
         Command::Select | Command::Insert | Command::Update | Command::Delete => true,
     };
-    let checks_fks = runs_fk_actions
-        && btree_table_for_triggers
-            .as_ref()
-            .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
+    let has_fks = btree_table_for_triggers
+        .as_ref()
+        .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
+
+    let checks_fks = runs_fk_actions && has_fks;
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.
@@ -600,6 +601,7 @@ fn prepare_delete_plan(
         safety,
         checks_fks,
         fires_triggers: has_delete_triggers,
+        checks_new_child_rows_at_commit: !runs_fk_actions && has_fks,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
