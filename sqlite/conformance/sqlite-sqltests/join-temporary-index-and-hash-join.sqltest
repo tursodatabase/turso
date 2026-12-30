@@ -2358,3 +2358,46 @@ expect {
     2|9
     2|12
 }
+
+# The statistics say that narrow_inner has 200,000 rows. A hash join reads all
+# of them, but `b.id > 199990` holds only the rows near the end of the table,
+# and a seek reads only those.
+setup narrow-constant-range {
+    CREATE TABLE narrow_outer(id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE TABLE narrow_inner(id INTEGER PRIMARY KEY, k INTEGER);
+    INSERT INTO narrow_outer VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+    INSERT INTO narrow_inner VALUES
+        (5, 1), (199989, 1), (199990, 2), (199991, 1), (199995, 2), (200000, 3), (200001, 1);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
+        ('narrow_outer', NULL, '10'),
+        ('narrow_inner', NULL, '200000');
+    ANALYZE sqlite_schema;
+}
+
+@setup narrow-constant-range
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test constant-rowid-bound-keeps-seek-instead-of-hash-join-plan {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM narrow_outer a
+    LEFT JOIN narrow_inner b ON b.k = a.k AND b.id > 199990;
+}
+expect {
+    1|0|0|SCAN narrow_outer AS a
+    2|0|0|SEARCH b USING INTEGER PRIMARY KEY (rowid>?) LEFT-JOIN
+}
+
+@setup narrow-constant-range
+test constant-rowid-bound-keeps-seek-instead-of-hash-join {
+    SELECT a.k, b.id FROM narrow_outer a
+    LEFT JOIN narrow_inner b ON b.k = a.k AND b.id > 199990
+    ORDER BY a.k, b.id;
+}
+expect {
+    1|199991
+    1|200001
+    2|199995
+    3|200000
+    4|
+}

@@ -1605,9 +1605,13 @@ setup hash-index-prefix-rows {
     ANALYZE sqlite_schema;
 }
 
+# The index cannot search parent_id after the range on group_id. The constant
+# bound `child.group_id > 15` gives no hash join, because a hash join reads
+# every row of its probe table, and the estimate of the range cannot tell how
+# many rows it holds.
 @setup hash-index-prefix-rows
 @skip-if sqlite "SQLite does not have a hash join plan"
-test range-prefix-still-allows-hash-join {
+test range-prefix-with-constant-bound-gets-temporary-index {
     EXPLAIN QUERY PLAN
     SELECT parent.id, child.group_id, child.payload
     FROM prefix_parent AS parent
@@ -1616,7 +1620,7 @@ test range-prefix-still-allows-hash-join {
     WHERE parent.selected = 1;
 }
 expect pattern {
-    HASH JOIN prefix_child AS child
+    SEARCH child USING COVERING INDEX ephemeral_prefix_child_t\d+ \(parent_id=\? AND group_id>\?\) LEFT-JOIN
 }
 
 @setup hash-index-prefix-rows
