@@ -1011,6 +1011,8 @@ fn build_materialized_build_input_plan(
         // can use a subquery that is left out of the subplan below, and looking it up
         // there would fail.
         if term.consumed {
+            // This subplan does not emit the term, because it is consumed.
+            // ast-grep-ignore: no-untyped-node-after-typing
             term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
         }
     }

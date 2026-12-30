@@ -554,6 +554,8 @@ fn try_rewrite_in(
     }
 
     let extra_term = WhereTerm {
+        // `find_in_term` skips an IN in a typed statement.
+        // ast-grep-ignore: no-untyped-node-after-typing
         expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
         origin: WhereTermOrigin::Where,
         consumed: false,
@@ -1047,6 +1049,8 @@ fn try_rewrite_single_value_aggregate(
             (pair.outer, grouped_column)
         };
         plan.where_clause.push(WhereTerm {
+            // `result_on_empty_input` skips the aggregates of a typed statement.
+            // ast-grep-ignore: no-untyped-node-after-typing
             expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
             origin: WhereTermOrigin::Join(JoinOrigin::Outer(subquery_id)),
             consumed: false,
@@ -1257,10 +1261,14 @@ fn find_direct_aggregate_comparison(
         let expr = if is_one_value_subquery_result(left, subquery_id)
             && !expr_references_any_subquery(right)
         {
+            // A typed statement has no untyped comparison to rewrite.
+            // ast-grep-ignore: no-untyped-node-after-typing
             Expr::Binary(Box::new(replacement.clone()), *operator, right.clone())
         } else if is_one_value_subquery_result(right, subquery_id)
             && !expr_references_any_subquery(left)
         {
+            // A typed statement has no untyped comparison to rewrite.
+            // ast-grep-ignore: no-untyped-node-after-typing
             Expr::Binary(left.clone(), *operator, Box::new(replacement.clone()))
         } else {
             return Ok(None);
@@ -1563,6 +1571,8 @@ fn uses_outer_tables_outside_where(plan: &SelectPlan, outer_table_ids: &[TableIn
 
 /// Keep the zero that `count` and `total` return for an empty input.
 fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
+    // `result_on_empty_input` skips the aggregates of a typed statement.
+    // ast-grep-ignore: no-untyped-node-after-typing
     Expr::FunctionCall {
         name: Name::exact("coalesce".to_string()),
         distinctness: None,

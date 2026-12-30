@@ -265,6 +265,9 @@ fn split_window_layer(
     // `subquery_result_columns` may be empty. Add a constant expression to keep the query valid.
     if subquery_result_columns.is_empty() {
         subquery_result_columns.push(ResultSetColumn {
+            // FIXME(pg-window): typed statements cannot use window functions yet. When they can, this
+            // must be a typed literal, or `count(*) OVER ()` panics.
+            // ast-grep-ignore: no-untyped-node-after-typing
             expr: Expr::Literal(Literal::Numeric("0".to_string())),
             alias: None,
             implicit_column_name: None,

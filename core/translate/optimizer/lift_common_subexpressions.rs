@@ -175,6 +175,8 @@ fn in_filters_implied_by_or_branches(
                 (
                     table,
                     column_pos,
+                    // A typed statement has no untyped `=`, so `column_literal_equality` finds nothing in it.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     Expr::InList {
                         lhs: Box::new(column),
                         not: false,
@@ -320,6 +322,8 @@ fn flatten_and_expr_owned(expr: Expr) -> Result<Vec<Expr>> {
 
 fn restore_parentheses(mut expr: Expr, mut count: usize) -> Expr {
     while count > 0 {
+        // A typed statement has no `Expr::Parenthesized`, so `count` is 0.
+        // ast-grep-ignore: no-untyped-node-after-typing
         expr = Expr::Parenthesized(vec![expr.into()]);
         count -= 1;
     }

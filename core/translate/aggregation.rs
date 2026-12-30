@@ -732,6 +732,8 @@ pub(super) fn translate_aggregation_step(
         }
         AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
+            // An aggregate in a typed statement uses `AggFunc::Dialect`.
+            // ast-grep-ignore: no-untyped-node-after-typing
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
             let expr_reg = translate_const_arg(program, referenced_tables, resolver, &expr)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
@@ -747,6 +749,8 @@ pub(super) fn translate_aggregation_step(
                 arg(program, 1)?
             } else {
                 let delimiter_expr =
+                    // An aggregate in a typed statement uses `AggFunc::Dialect`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     ast::Expr::Literal(ast::Literal::String(String::from("\",\"")));
                 translate_const_arg(program, referenced_tables, resolver, &delimiter_expr)?
             };
