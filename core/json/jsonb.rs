@@ -1,6 +1,6 @@
 use crate::alloc::{
-    TryClone, TryReserveError, TursoAllocExt, TursoFromIterator, TursoTryWithCapacityExt,
-    TursoVecExt,
+    DropSpareRoom, TryClone, TryReserveError, TursoAllocExt, TursoFromIterator,
+    TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::json::error::{Error as PError, Result as PResult};
 use crate::json::Conv;
@@ -1161,8 +1161,30 @@ impl Jsonb {
     }
 
     pub fn to_string(&self) -> Result<String> {
+        self.make_string(|result, indent| self.serialize_value(result, 0, 0, indent))
+    }
+
+    /// Returns the JSON text of an array or object whose header is one byte that
+    /// does not have the size. All the bytes after it are its elements.
+    pub(super) fn unsized_container_to_string(&self) -> Result<String> {
+        let element_type = self.element_type()?;
+        let len = self.data.len() - 1;
+        self.make_string(|result, indent| match element_type {
+            ElementType::OBJECT => self.serialize_object(result, 1, len, 0, indent),
+            ElementType::ARRAY => self.serialize_array(result, 1, len, 0, indent),
+            _ => unreachable!("only an array or an object has elements"),
+        })
+    }
+
+    fn make_string(
+        &self,
+        serialize: impl FnOnce(&mut String, &JsonIndentation) -> Result<usize>,
+    ) -> Result<String> {
         let mut result = String::with_capacity(self.data.len() * 2);
-        self.serialize_value(&mut result, 0, 0, &JsonIndentation::None)?;
+        serialize(&mut result, &JsonIndentation::None)?;
+        // The text of most documents is much shorter than the estimate, and
+        // the result keeps its buffer.
+        result.drop_spare_room();
         Ok(result)
     }
 
@@ -1826,9 +1848,6 @@ impl Jsonb {
     ) -> PResult<usize> {
         if depth > MAX_JSON_DEPTH {
             return Err(parse_error("Too deep", pos));
-        }
-        if self.data.capacity() - self.data.len() < 50 {
-            self.data.reserve(self.data.capacity());
         }
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", pos));
@@ -2747,6 +2766,11 @@ impl Jsonb {
         Ok(Self {
             data: value_blob_from_slice(data)?,
         })
+    }
+
+    /// As [Self::from_raw_data], but the document takes the buffer `data`.
+    pub(super) fn from_owned_raw_data(data: ValueBlob) -> Self {
+        Self { data }
     }
 
     /// Makes this document a copy of `source`. The copy uses the buffer that
@@ -5298,6 +5322,9 @@ mod tests {
             "[[[[[[[1]]]]]]]",
             "[\"a\",[1,2]]",
             "[true,null,[0]]",
+            "{\"a\":1}",
+            "{\"a\":{\"b\":[1,2]}}",
+            "[{\"a\":1},{\"a\":2}]",
         ];
         for input in inputs {
             let (jsonb, _) = Jsonb::from_str_tracking(input).unwrap();

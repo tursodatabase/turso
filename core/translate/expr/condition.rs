@@ -100,6 +100,8 @@ pub(super) fn translate_in_list(
         }
     }
 
+    // Each value takes at least two instructions: the value and its comparison.
+    program.reserve_insns(rhs.len() * 2);
     for (i, expr) in rhs.iter().enumerate() {
         let last_condition = i == rhs.len() - 1;
         let rhs_reg = program.alloc_registers(lhs_arity);

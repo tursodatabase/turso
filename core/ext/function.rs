@@ -6,7 +6,12 @@ use crate::native_ext::{
 use crate::sync::Arc;
 use crate::types::{AggContext, ExternalAggState, IOResultOr};
 use crate::{dialect::ScalarFuncContext, IOResult, OpenOptions, Register, Result, Value};
+use smallvec::SmallVec;
 use turso_ext::ValueDestructor;
+
+/// The arguments of a C callback. Most functions have few arguments, so a call usually needs no
+/// allocation for the list.
+type CallbackArgs = SmallVec<[turso_ext::Value; 4]>;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
@@ -82,7 +87,7 @@ impl ExtFunc {
                 value_destructor,
                 ..
             } => {
-                let args: Vec<_> = args.iter().map(|arg| arg.get_value().to_ffi()).collect();
+                let args: CallbackArgs = args.iter().map(|arg| arg.get_value().to_ffi()).collect();
                 let argv = if args.is_empty() {
                     std::ptr::null()
                 } else {
@@ -125,7 +130,7 @@ impl ExtFunc {
             }
             Self::Aggregate { .. } => {
                 let aggregate = self.c_aggregate(&mut registers.write(acc_reg)).clone();
-                let args: Vec<_> = registers[start_reg..start_reg + aggregate.argc]
+                let args: CallbackArgs = registers[start_reg..start_reg + aggregate.argc]
                     .iter()
                     .map(|arg| arg.get_value().to_ffi())
                     .collect();
@@ -164,7 +169,7 @@ impl ExtFunc {
                 let aggregate = self.c_aggregate(accumulator).clone();
                 accumulator.set_null();
                 let result = unsafe { (aggregate.finalize_fn)(aggregate.context, aggregate.state) };
-                let value = finish_call(result, aggregate.value_destructor, Vec::new());
+                let value = finish_call(result, aggregate.value_destructor, CallbackArgs::new());
                 if let Some(destructor) = aggregate.aggregate_destructor {
                     unsafe { destructor(aggregate.state as usize) };
                 }
@@ -209,7 +214,7 @@ impl ExtFunc {
 fn finish_call(
     mut result: turso_ext::Value,
     value_destructor: Option<ValueDestructor>,
-    args: Vec<turso_ext::Value>,
+    args: CallbackArgs,
 ) -> Result<Value> {
     let value = Value::from_ffi_ref(&result);
     if let Some(destructor) = value_destructor {

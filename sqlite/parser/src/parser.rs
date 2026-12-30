@@ -3064,10 +3064,17 @@ impl<'a> Parser<'a> {
 
     #[allow(clippy::vec_box)]
     fn parse_nexpr_list(&mut self) -> Result<Vec<Box<Expr>>> {
+        self.parse_nexpr_list_with_capacity(FIRST_LIST_CAPACITY)
+    }
+
+    /// [Self::parse_nexpr_list] for a list that probably has `capacity` items.
+    #[allow(clippy::vec_box)]
+    fn parse_nexpr_list_with_capacity(&mut self, capacity: usize) -> Result<Vec<Box<Expr>>> {
         let first = self.parse_expr(0)?;
         // Tallest element, reported via `last_expr_height` for the caller.
         let mut max_h = self.last_expr_height;
-        let mut result = list_with_first(first);
+        let mut result = Vec::with_capacity(capacity);
+        result.push(first);
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
                 eat_assert!(self, TK_COMMA);
@@ -3150,7 +3157,9 @@ impl<'a> Parser<'a> {
             }
 
             eat_expect!(self, TK_LP);
-            values.push(self.parse_nexpr_list()?);
+            // The row must have as many values as the first row.
+            let row = self.parse_nexpr_list_with_capacity(values[0].len())?;
+            values.push(row);
             if values.last().unwrap().len() != values[0].len() {
                 return Err(Error::Custom(
                     "all VALUES must have the same number of terms".to_owned(),
@@ -5107,11 +5116,15 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Starts a comma-separated list with its first item, with room for four
-/// items. A list from `vec![first]` has room for one item, and the push of
-/// the second item moves it to a new allocation for four items.
+/// The room of a comma-separated list for its first items. A list from
+/// `vec![first]` has room for one item, and the push of the second item moves
+/// it to a new allocation for four items.
+const FIRST_LIST_CAPACITY: usize = 4;
+
+/// Starts a comma-separated list with its first item, with room for
+/// [FIRST_LIST_CAPACITY] items.
 fn list_with_first<T>(first: T) -> Vec<T> {
-    let mut list = Vec::with_capacity(4);
+    let mut list = Vec::with_capacity(FIRST_LIST_CAPACITY);
     list.push(first);
     list
 }

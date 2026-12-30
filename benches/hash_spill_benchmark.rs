@@ -34,29 +34,24 @@ fn create_hash_table(mem_budget: usize) -> HashTable {
 /// Insert entries with integer keys and no payload
 fn insert_integer_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
-        let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
-        let _ = ht.insert_row(key, i as i64, None);
+        let _ = ht.insert_row(&[Value::from_i64(i as i64)], &[], i as i64, None);
     }
 }
 
-/// Insert entries with integer keys and text payload. Each row is one list of
-/// its key and its payload value, as HashBuild makes it.
+/// Insert entries with integer keys and text payload. All the rows have the
+/// same payload value, as a register that HashBuild reads.
 fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size: usize) {
-    let payload_text: String = "x".repeat(text_size);
+    let payload = [Value::Text("x".repeat(text_size).into())];
     for i in 0..count {
-        let values = turso_core::alloc::vec![
-            Value::from_i64(i as i64),
-            Value::Text(payload_text.clone().into())
-        ];
-        let _ = ht.insert_row(values, i as i64, None);
+        let _ = ht.insert_row(&[Value::from_i64(i as i64)], &payload, i as i64, None);
     }
 }
 
 /// Insert entries with text keys (for NOCASE hash testing)
 fn insert_text_key_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
-        let key = turso_core::alloc::vec![Value::Text(format!("key_{i}").into())];
-        let _ = ht.insert_row(key, i as i64, None);
+        let key = [Value::Text(format!("key_{i}").into())];
+        let _ = ht.insert_row(&key, &[], i as i64, None);
     }
 }
 
@@ -326,7 +321,7 @@ fn bench_in_memory(c: &mut Criterion) {
                 for i in 0..count {
                     let key = [Value::from_i64((i / 2) as i64)];
                     let key_refs = [key[0].as_ref()];
-                    if let Ok(IOResult::Done(true)) = ht.insert_distinct(&key, &key_refs, None) {
+                    if let Ok(IOResult::Done(true)) = ht.insert_distinct(&key_refs, None) {
                         inserted += 1;
                     }
                 }
@@ -369,8 +364,8 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                 b.iter(|| {
                     let mut ht = create_in_memory_hash_table_with_collation(CollationSeq::NOCASE);
                     for i in 0..count {
-                        let key = turso_core::alloc::vec![Value::Text(format!("Key_{i}").into())];
-                        let _ = ht.insert_row(key, i as i64, None);
+                        let key = [Value::Text(format!("Key_{i}").into())];
+                        let _ = ht.insert_row(&key, &[], i as i64, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
@@ -413,8 +408,8 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                 b.iter(|| {
                     let mut ht = create_in_memory_hash_table();
                     for i in 0..count {
-                        let key = turso_core::alloc::vec![Value::from_i64((i / 4) as i64)];
-                        let _ = ht.insert_row(key, i as i64, None);
+                        let key = [Value::from_i64((i / 4) as i64)];
+                        let _ = ht.insert_row(&key, &[], i as i64, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
@@ -521,9 +516,7 @@ fn bench_spilled_distinct(c: &mut Criterion) {
                         let key = [Value::from_i64((i / 2) as i64)];
                         let key_refs = [key[0].as_ref()];
                         loop {
-                            if let Ok(IOResult::Done(added)) =
-                                ht.insert_distinct(&key, &key_refs, None)
-                            {
+                            if let Ok(IOResult::Done(added)) = ht.insert_distinct(&key_refs, None) {
                                 if added {
                                     inserted += 1;
                                 }

@@ -153,6 +153,10 @@ impl CursorTrait for MaterializedViewCursor {
         self.btree_cursor.record_payload()
     }
 
+    fn payload_equals(&mut self, payload: &[u8]) -> IOResultOr<bool> {
+        self.btree_cursor.payload_equals(payload)
+    }
+
     fn seek(&mut self, key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
         if matches!(key, SeekKey::IndexKey(_)) {
             return Err(index_seek_error());

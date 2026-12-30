@@ -1,5 +1,5 @@
 use crate::alloc::{
-    DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
+    DropSpareRoom, DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
@@ -49,9 +49,7 @@ use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitesp
 use crate::vdbe::affinity::{
     apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
 };
-use crate::vdbe::hash_table::{
-    HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
-};
+use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
     AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
 };
@@ -60,7 +58,7 @@ use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
     record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
-    OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -166,10 +164,10 @@ use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
     json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
-    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
-    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
-    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
+    json::json_error_position, json::json_extract, json::json_object, json::json_patch,
+    json::json_quote, json::json_remove, json::json_text_from_agg_elements, json::json_type,
+    json::jsonb, json::jsonb_from_agg_elements, json::raw_jsonb_element_len, json::Conv,
+    json::OutputVariant, json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -4142,10 +4140,13 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
+                // A statement does not count as a writer while its commit waits
+                // for I/O, but the commit must not get only a part of the
+                // changes of a second writer (see `Pager::is_committing`).
                 if statement_writes_db
                     && !conn.is_nested_stmt()
                     && !state.is_writing()
-                    && connection_is_writing
+                    && (connection_is_writing || (mv_store.is_none() && pager.is_committing()))
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
@@ -7603,7 +7604,8 @@ pub(crate) fn agg_payload_width(func: &AggFunc) -> Option<usize> {
 /// `take_first` is true, the caller does not use the payload again: a result
 /// that is the first payload value, as for MIN, MAX, group_concat and
 /// string_agg, moves out of the payload instead of being copied. A copy of a
-/// group_concat result copies each byte of the concatenation.
+/// group_concat result copies each byte of the concatenation. A JSON aggregate
+/// makes its result in the buffer of its first payload value.
 fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
@@ -7677,7 +7679,16 @@ fn finalize_agg_payload(
             ) {
                 Value::build_text(String::new())
             } else {
-                first_payload_value(payload, take_first)
+                let mut result = first_payload_value(payload, take_first);
+                if let Value::Text(Text {
+                    value: std::borrow::Cow::Owned(text),
+                    ..
+                }) = &mut result
+                {
+                    // The text doubled its buffer each time that it was full.
+                    text.drop_spare_room();
+                }
+                result
             }
         }
         AggFunc::Mode => {
@@ -7732,32 +7743,29 @@ fn finalize_agg_payload(
             ));
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonGroupObject | AggFunc::JsonGroupArray => {
+            let Value::Blob(elements) = &mut payload[0] else {
+                unreachable!("a JSON aggregate collects its elements in a blob")
+            };
+            if matches!(func, AggFunc::JsonGroupObject) && elements.is_empty() {
                 Value::Text(Text::json("{}".to_string()))
             } else {
-                json_from_raw_bytes_agg(data, false)?
+                json_text_from_agg_elements(elements, take_first)?
             }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonbGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonbGroupObject | AggFunc::JsonbGroupArray => {
+            let Value::Blob(elements) = first_payload_value(payload, take_first) else {
+                mark_unlikely();
+                return Err(LimboError::InternalError(
+                    "an earlier step used the elements of this JSON aggregate".to_string(),
+                ));
+            };
+            if matches!(func, AggFunc::JsonbGroupObject) && elements.is_empty() {
                 Value::Blob(json::jsonb::Jsonb::make_empty_obj(1)?.data())
             } else {
-                json_from_raw_bytes_agg(data, true)?
+                jsonb_from_agg_elements(elements)?
             }
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, false)?
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonbGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, true)?
         }
     };
 
@@ -11949,8 +11957,7 @@ fn write_table_row(
                     == Some(insert_key(&state.registers, *key_reg))
                 && {
                     let record = insert_record(&state.registers, *record_reg)?;
-                    crate::return_if_io!(cursor.record_payload())
-                        .is_some_and(|payload| payload == record.get_payload())
+                    crate::return_if_io!(cursor.payload_equals(record.get_payload()))
                 },
         );
     }
@@ -18018,25 +18025,6 @@ pub(super) fn op_hash_build(
 ) -> InsnResult {
     load_insn!(HashBuild { data }, insn);
 
-    let mut op_state = match state.active_op_state.hash_build().take().filter(|s| {
-        s.hash_table_id == data.hash_table_id
-            && s.cursor_id == data.cursor_id
-            && s.key_start_reg == data.key_start_reg
-            && s.num_keys == data.num_keys
-    }) {
-        Some(op_state) => op_state,
-        None => OpHashBuildState {
-            values: crate::alloc::Vec::try_with_capacity_ext(data.num_keys + data.num_payload)?,
-            key_idx: 0,
-            payload_idx: 0,
-            rowid: None,
-            cursor_id: data.cursor_id,
-            hash_table_id: data.hash_table_id,
-            key_start_reg: data.key_start_reg,
-            num_keys: data.num_keys,
-        },
-    };
-
     // Create hash table if it doesn't exist yet
     let temp_store = connection.get_temp_store();
     // When temp_store=memory, disable the memory limit entirely to avoid spilling.
@@ -18063,46 +18051,19 @@ pub(super) fn op_hash_build(
         e.insert(HashTable::new(config, pager.io.clone())?);
     }
 
-    // Read pre-computed key values directly from registers
-    while op_state.key_idx < data.num_keys {
-        let i = op_state.key_idx;
-        let reg = &state.registers[data.key_start_reg + i];
-        let value = reg.get_value().clone();
-        // The resume state preallocates space for every key register before the loop starts.
-        op_state.values.push(value);
-        op_state.key_idx += 1;
-    }
-
-    // Read payload values from registers if provided
-    if let Some(payload_reg) = data.payload_start_reg {
-        while op_state.payload_idx < data.num_payload {
-            let i = op_state.payload_idx;
-            let reg = &state.registers[payload_reg + i];
-            let value = reg.get_value().clone();
-            // The resume state preallocates space for every payload register before the loop starts.
-            op_state.values.push(value);
-            op_state.payload_idx += 1;
-        }
-    }
-
-    // Get the rowid from the cursor
-    if op_state.rowid.is_none() {
-        let cursor = state.get_cursor(data.cursor_id);
-        let rowid_val = match cursor {
-            Cursor::BTree(..) | Cursor::Dyn(..) => {
-                let btree_cursor = cursor.as_btree_mut();
-                let rowid_opt = match btree_cursor.rowid() {
-                    Ok(IOResult::Done(v)) => v,
-                    Ok(IOResult::IO(io)) => {
-                        *state.active_op_state.hash_build() = Some(op_state);
-                        return Ok(state.suspend_on_io(io));
-                    }
-                    Err(e) => {
-                        *state.active_op_state.hash_build() = Some(op_state);
-                        return Err(e);
-                    }
-                };
-                rowid_opt.ok_or_else(|| {
+    // If the insert waits for I/O, this instruction runs again. Another statement
+    // of the connection can delete the row during the wait, and the cursor then
+    // moves to a different row. Thus the instruction keeps the rowid.
+    let kept_rowid = if state.active_op_state.is_idle() {
+        None
+    } else {
+        state.active_op_state.hash_build().take()
+    };
+    let rowid = match kept_rowid {
+        Some(rowid) => rowid,
+        None => match state.get_cursor(data.cursor_id) {
+            cursor @ (Cursor::BTree(..) | Cursor::Dyn(..)) => {
+                return_if_io!(state, cursor.as_btree_mut().rowid()).ok_or_else(|| {
                     LimboError::InternalError("HashBuild: cursor has no rowid".to_string())
                 })?
             }
@@ -18112,25 +18073,22 @@ pub(super) fn op_hash_build(
                 )
                 .into());
             }
-        };
-        op_state.rowid = Some(rowid_val);
-    }
+        },
+    };
 
-    // Insert the rowid into the hash table
-    if let Some(ht) = hash_table_mut(&mut state.hash_tables, data.hash_table_id) {
-        let rowid = op_state.rowid.expect("rowid set");
-        let pending = PendingHashInsert {
-            values: std::mem::replace(&mut op_state.values, crate::alloc::vec![]),
-            rowid,
-        };
-        match ht.insert_pending(pending, Some(state.metrics.hash_join_mut()?))? {
-            HashInsertResult::Done => {}
-            HashInsertResult::IO { io, pending } => {
-                op_state.values = pending.values;
-                *state.active_op_state.hash_build() = Some(op_state);
-                return Ok(state.suspend_on_io(io));
-            }
-        }
+    // The registers do not change while the insert waits.
+    let keys = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let payload = match data.payload_start_reg {
+        Some(start) => &state.registers[start..start + data.num_payload],
+        None => &[],
+    };
+    let hash_table =
+        hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
+    let metrics = state.metrics.hash_join_mut()?;
+    let inserted = hash_table.insert_row(keys, payload, rowid, Some(metrics))?;
+    if let IOResult::IO(io) = inserted {
+        *state.active_op_state.hash_build() = Some(rowid);
+        return Ok(state.suspend_on_io(io));
     }
 
     state.active_op_state.clear();
@@ -18174,21 +18132,13 @@ pub(super) fn op_hash_distinct(
     let hash_table =
         hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
 
-    // Stage the key values in a per-statement scratch Vec, which the refill
-    // reuses across rows.
-    refill_from_registers(
-        &mut state.distinct_key_values,
-        &state.registers,
-        data.key_start_reg,
-        data.num_keys,
-    )?;
-    let key_values = &mut state.distinct_key_values;
-
-    let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
-    key_refs.extend(key_values.iter().map(|v| v.as_ref()));
-    let inserted =
-        hash_table.insert_distinct(key_values, &key_refs, Some(state.metrics.hash_join_mut()?))?;
-    drop(key_refs);
+    let key_registers = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let key: SmallVec<[ValueRef; 2]> = key_registers
+        .iter()
+        .map(|reg| reg.get_value().as_ref())
+        .collect();
+    let inserted = hash_table.insert_distinct(&key, Some(state.metrics.hash_join_mut()?))?;
+    drop(key);
     match inserted {
         IOResult::Done(inserted) => {
             state.pc = if inserted {
@@ -18235,10 +18185,9 @@ fn write_hash_payload_to_registers(
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
         let mut outputs = registers.write(dest_reg..dest_reg + num_payload);
-        let payload_values = entry.payload_values(num_keys);
-        for (i, value) in payload_values.iter().take(num_payload).enumerate() {
+        for (output, value) in outputs.iter_mut().zip(entry.payload(num_keys)) {
             // try_clone_value_from reuses the destination register's allocation.
-            outputs[i].try_clone_value_from(value)?;
+            output.try_clone_value_from(value)?;
         }
     }
     Ok(())
@@ -18317,7 +18266,7 @@ pub(super) fn op_hash_probe<C, P>(
                     _ => 0,
                 };
                 match hash_table.buffer_probe_row(
-                    probe_keys,
+                    &probe_keys,
                     probe_rowid,
                     Some(state.metrics.hash_join_mut()?),
                 )? {
@@ -18412,30 +18361,18 @@ fn read_probe_keys(
     let mut keys = hash_table_mut(&mut state.hash_tables, hash_table_id)
         .and_then(HashTable::take_probe_keys)
         .unwrap_or_else(|| crate::alloc::vec![]);
-    refill_from_registers(&mut keys, &state.registers, key_start_reg, num_keys)?;
-    Ok(keys)
-}
-
-/// Sets `values` to a copy of the values of the `count` registers from
-/// `start`, written over the values that are there. `try_clone_from` reuses
-/// the text or blob allocation of each old value, so a refill for each row
-/// allocates only when a value needs more room than the old one had.
-fn refill_from_registers(
-    values: &mut crate::alloc::Vec<Value>,
-    registers: &super::registers::Registers,
-    start: usize,
-    count: usize,
-) -> Result<()> {
-    values.truncate(count);
-    values.try_reserve_exact(count - values.len())?;
-    for i in 0..count {
-        let value = registers[start + i].get_value();
-        match values.get_mut(i) {
+    // `try_clone_from` reuses the text or blob allocation of each old value, so
+    // a probe allocates only when a value needs more room than the old one had.
+    keys.truncate(num_keys);
+    keys.try_reserve_exact(num_keys - keys.len())?;
+    for i in 0..num_keys {
+        let value = state.registers[key_start_reg + i].get_value();
+        match keys.get_mut(i) {
             Some(old) => old.try_clone_from(value)?,
-            None => values.push(value.try_clone()?),
+            None => keys.push(value.try_clone()?),
         }
     }
-    Ok(())
+    Ok(keys)
 }
 
 pub(super) fn op_hash_next(
@@ -20234,7 +20171,7 @@ mod tests {
         let mut ht = HashTable::new(config, io).unwrap();
 
         for i in 0..1024 {
-            match ht.insert_row(vec![Value::from_i64(i)], i, None).unwrap() {
+            match ht.insert_row(&[Value::from_i64(i)], &[], i, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO should complete synchronously"),
             }

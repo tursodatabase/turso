@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::iter::{repeat_n, Peekable};
 use std::str;
@@ -5,7 +7,7 @@ use std::str::Chars;
 
 use crate::numeric::{decode_float, format_float, str_to_i64, DecimalDigits, Numeric};
 use crate::types::Value;
-use crate::vdbe::value::sqlite_text_prefix;
+use crate::vdbe::value::{first_nul, sqlite_text_prefix};
 use crate::vdbe::Register;
 
 #[derive(Default, Clone)]
@@ -186,16 +188,19 @@ fn coerce_to_f64(value: &Value) -> f64 {
     }
 }
 
-/// Coerce a Value to String for string specifiers.
-fn coerce_to_string(value: &Value) -> String {
+/// Coerce a Value to text for string specifiers.
+fn coerce_to_text(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::Null => String::new(),
-        Value::Numeric(Numeric::Integer(i)) => i.to_string(),
-        Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)),
+        Value::Null => Cow::Borrowed(""),
+        Value::Numeric(Numeric::Integer(i)) => Cow::Owned(i.to_string()),
+        Value::Numeric(Numeric::Float(f)) => Cow::Owned(format_float(f64::from(*f))),
         // SQLite reads a string argument as a C string, so the string ends at
         // the first NUL.
-        Value::Text(t) => sqlite_text_prefix(t.as_str()).to_string(),
-        Value::Blob(b) => sqlite_text_prefix(&String::from_utf8_lossy(b)).to_string(),
+        Value::Text(t) => Cow::Borrowed(sqlite_text_prefix(t.as_str())),
+        Value::Blob(b) => {
+            let end = first_nul(b).unwrap_or(b.len());
+            String::from_utf8_lossy(&b[..end])
+        }
     }
 }
 
@@ -294,11 +299,11 @@ fn strip_trailing_zeros(s: &mut String, keep_dot_zero: bool) {
 }
 
 /// Pad a digit string to at least `min_digits` characters with leading zeros.
-fn pad_with_zeros(digits: String, min_digits: usize) -> String {
+fn pad_with_zeros(digits: &str, min_digits: usize) -> Cow<'_, str> {
     if digits.len() < min_digits {
-        "0".repeat(min_digits - digits.len()) + &digits
+        Cow::Owned("0".repeat(min_digits - digits.len()) + digits)
     } else {
-        digits
+        Cow::Borrowed(digits)
     }
 }
 
@@ -537,15 +542,7 @@ impl FormatSpec {
     }
 
     fn format_string(&self, output: &mut String, value: &Value) {
-        // For blobs, truncate at first NUL byte (SQLite behavior)
-        let s = match value {
-            Value::Blob(b) => {
-                let end = b.iter().position(|&byte| byte == 0).unwrap_or(b.len());
-                String::from_utf8_lossy(&b[..end]).to_string()
-            }
-            _ => coerce_to_string(value),
-        };
-        self.write_text(output, self.truncate_to_precision(&s));
+        self.write_text(output, self.truncate_to_precision(&coerce_to_text(value)));
     }
 
     fn format_char(&self, output: &mut String, value: &Value) {
@@ -553,7 +550,7 @@ impl FormatSpec {
         let c = match value {
             Value::Text(t) => t.value.chars().next().unwrap_or('\0'),
             _ => {
-                let s = coerce_to_string(value);
+                let s = coerce_to_text(value);
                 s.chars().next().unwrap_or('\0')
             }
         };
@@ -570,7 +567,7 @@ impl FormatSpec {
         match value {
             Value::Null => self.write_text(output, self.truncate_to_precision("(NULL)")),
             _ => {
-                let s = coerce_to_string(value);
+                let s = coerce_to_text(value);
                 let mut escaped = self.truncate_to_precision(&s).replace('\'', "''");
                 if self.flags.alternate {
                     escaped = escape_control_chars(&escaped);
@@ -586,7 +583,7 @@ impl FormatSpec {
         match value {
             Value::Null => self.write_text(output, self.truncate_to_precision("NULL")),
             _ => {
-                let s = coerce_to_string(value);
+                let s = coerce_to_text(value);
                 let mut escaped = self.truncate_to_precision(&s).replace('\'', "''");
                 // %#Q: escape control chars and wrap with unistr('...') if any are present.
                 let use_unistr = if self.flags.alternate {
@@ -622,7 +619,7 @@ impl FormatSpec {
         match value {
             Value::Null => self.write_text(output, self.truncate_to_precision("(NULL)")),
             _ => {
-                let s = coerce_to_string(value);
+                let s = coerce_to_text(value);
                 let escaped = self.truncate_to_precision(&s).replace('"', "\"\"");
                 self.write_text(output, &escaped);
             }
@@ -642,7 +639,8 @@ impl FormatSpec {
         };
         // Precision is the total width of digits+suffix, not just digits.
         let digit_prec = self.precision.map_or(1, |p| p.saturating_sub(suffix.len()));
-        let digits = pad_with_zeros(abs.to_string(), digit_prec);
+        let digits = abs.to_string();
+        let digits = pad_with_zeros(&digits, digit_prec);
         // Zero-pad: pad the digit portion to fill width (0 overrides - like integers)
         let content = format!("{digits}{suffix}");
         self.write_integer(output, self.flags.sign_prefix(i < 0), &content);
@@ -651,14 +649,16 @@ impl FormatSpec {
     /// Append the decimal digits of `n` after `prefix`, with the precision,
     /// the comma flag and the width of an integer specifier.
     fn write_decimal(&self, output: &mut String, prefix: &str, n: u64) {
-        let digits = pad_with_zeros(n.to_string(), self.precision.unwrap_or(1));
+        let digits = DecimalDigits::new(n);
+        let digits = str::from_utf8(&digits).expect("decimal digits are ASCII");
+        let digits = pad_with_zeros(digits, self.precision.unwrap_or(1));
         if self.flags.comma_sep && self.flags.zero_pad {
             // SQLite: zero-pad digits to (width - prefix.len()), then insert commas.
             // Commas are not counted in the width. Left-justify is ignored when
             // both comma and zero-pad are set.
             let digit_target = self.width.unwrap_or(0).saturating_sub(prefix.len());
             output.push_str(prefix);
-            output.push_str(&insert_commas(&pad_with_zeros(digits, digit_target)));
+            output.push_str(&insert_commas(&pad_with_zeros(&digits, digit_target)));
         } else if self.flags.comma_sep {
             self.write_integer(output, prefix, &insert_commas(&digits));
         } else {
@@ -676,7 +676,7 @@ impl FormatSpec {
         digits: String,
         alternate_prefix: &str,
     ) {
-        let padded = pad_with_zeros(digits, self.precision.unwrap_or(1));
+        let padded = pad_with_zeros(&digits, self.precision.unwrap_or(1));
 
         // SQLite always adds the prefix with # flag when value is non-zero,
         // even if precision padding already added leading zeros.
@@ -690,7 +690,7 @@ impl FormatSpec {
         // and the prefix is added on top (not counted in width).
         if self.flags.zero_pad && !prefix.is_empty() {
             output.push_str(prefix);
-            output.push_str(&pad_with_zeros(padded, self.width.unwrap_or(0)));
+            output.push_str(&pad_with_zeros(&padded, self.width.unwrap_or(0)));
         } else {
             self.write_integer(output, prefix, &padded);
         }
@@ -856,7 +856,7 @@ pub fn exec_printf(values: &[Register]) -> crate::Result<Value> {
     if values.is_empty() {
         return Ok(Value::Null);
     }
-    let args: Vec<&Value> = values[1..].iter().map(|r| r.get_value()).collect();
+    let args: SmallVec<[&Value; 8]> = values[1..].iter().map(|r| r.get_value()).collect();
     exec_printf_values(values[0].get_value(), &args)
 }
 
@@ -967,12 +967,14 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
     // NUL.
     let format_str = sqlite_text_prefix(format_str);
 
-    let mut result = String::new();
-    let mut args_index = 0;
-    let mut chars = format_str.chars().peekable();
     if format_str.is_empty() {
         return Ok(Value::Null);
     }
+    // Room for the literal text and a short text of each argument, so that a
+    // short result does not grow.
+    let mut result = String::with_capacity(format_str.len() + 12 * args.len());
+    let mut args_index = 0;
+    let mut chars = format_str.chars().peekable();
 
     // Track whether any output or specifier processing happened. SQLite's
     // internal StrAccum buffer stays NULL until something triggers allocation

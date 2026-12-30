@@ -7,6 +7,7 @@ use crate::sync::RwLock;
 use crate::sync::{atomic, Arc};
 use bumpalo::Bump;
 use smallvec::SmallVec;
+use std::alloc::Layout;
 use std::cell::RefCell;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd, Reverse};
 use std::ptr::NonNull;
@@ -21,9 +22,11 @@ use crate::types::{cmp_in_column, try_cmp_in_column, IOCompletions, ValueIterato
 use crate::{
     error::LimboError,
     io::{start_in_group, Buffer, Completion, CompletionGroup, File, IO},
-    storage::sqlite3_ondisk::{read_varint, varint_len, write_varint},
+    storage::sqlite3_ondisk::{
+        read_value_serial_type, read_varint, try_read_integer, varint_len, write_varint,
+    },
     translate::collate::CollationSeq,
-    types::{IOResult, ImmutableRecord, KeyInfo, RecordBuf, ValueRef},
+    types::{IOResult, ImmutableRecord, KeyInfo, RecordBuf, TextRef, TextSubtype, ValueRef},
     Result,
 };
 use crate::{io_yield_one, return_if_io, CompletionError};
@@ -43,9 +46,13 @@ const NORM_CLASS_SHIFT: u32 = 61;
 /// aware) comparison when two normalized keys are equal. The
 /// returned `decisive` flag is true when equal normalized keys additionally
 /// prove the full keys are equal, letting the comparator skip the fallback.
-fn normalized_first_key(values: &[ValueRef<'_>], key_info: &[KeyInfo]) -> (u64, bool) {
+fn normalized_first_key(
+    first_value: Option<&ValueRef<'_>>,
+    key_len: usize,
+    key_info: &[KeyInfo],
+) -> (u64, bool) {
     use crate::numeric::Numeric;
-    let (Some(value), Some(key)) = (values.first(), key_info.first()) else {
+    let (Some(value), Some(key)) = (first_value, key_info.first()) else {
         return (0, false);
     };
     if !matches!(key.collation, CollationSeq::Text(_)) {
@@ -105,7 +112,7 @@ fn normalized_first_key(values: &[ValueRef<'_>], key_info: &[KeyInfo]) -> (u64, 
         }
         ValueRef::Blob(b) => (normalized_prefix(3, b), b.len() <= 7),
     };
-    decisive &= values.len() == 1 && key_info.len() == 1;
+    decisive &= key_len == 1 && key_info.len() == 1;
     (
         if key.sort_order == SortOrder::Desc {
             !norm
@@ -150,12 +157,12 @@ enum InitChunkHeapState {
 
 pub struct Sorter {
     /// Arena allocator for records - provides fast bump allocation and bulk deallocation.
-    /// All record data (payload bytes, key_values) is stored here for in-memory sorting.
+    /// All record data (payload bytes, key columns) is stored here for in-memory sorting.
     arena: Bump,
-    /// Pointers to records allocated in the arena. Sorting moves only 8-byte pointers,
+    /// Records allocated in the arena. Sorting moves only their 8-byte pointers,
     /// which prevents high memmove costs during sorting.
-    /// SAFETY: These pointers are valid as long as the arena hasn't been reset.
-    records: Vec<NonNull<ArenaSortableRecord>>,
+    /// SAFETY: These records are valid as long as the arena hasn't been reset.
+    records: Vec<ArenaSortableRecord>,
     /// The current record.
     current: Option<ImmutableRecord>,
     /// The number of values in the key.
@@ -293,6 +300,11 @@ impl Sorter {
                         // Sort ascending then reverse - we pop from end so this gives ascending output.
                         // NOTE: We can't just sort descending because stable sort preserves insertion
                         // order for equal elements, and descending sort doesn't reverse equal elements.
+                        //
+                        // The list has room for up to two times as many records. No record comes
+                        // after the sort starts, so the list gives this room back before the sort
+                        // allocates memory for its work.
+                        self.records.shrink_to_fit();
                         self.sort_records()?;
                         self.records.reverse();
                         self.sort_state = SortState::Next;
@@ -342,10 +354,9 @@ impl Sorter {
     pub fn next(&mut self) -> IOResultOr<()> {
         if self.chunks.is_empty() {
             match self.records.pop() {
-                Some(ptr) => {
-                    // SAFETY: ptr is valid - arena hasn't been reset yet.
-                    let arena_record = unsafe { ptr.as_ref() };
-                    let payload = arena_record.payload();
+                Some(arena_record) => {
+                    // SAFETY: the record is valid - arena hasn't been reset yet.
+                    let payload = unsafe { arena_record.payload() };
 
                     match &mut self.current {
                         Some(record) => {
@@ -353,7 +364,9 @@ impl Sorter {
                             record.start_serialization(payload)?;
                         }
                         None => {
-                            self.current = Some(arena_record.to_immutable_record()?);
+                            let mut record = ImmutableRecord::new(payload.len())?;
+                            record.start_serialization(payload)?;
+                            self.current = Some(record);
                         }
                     }
 
@@ -392,7 +405,7 @@ impl Sorter {
             // SAFETY: the arena is reset only when `records` is empty.
             self.records
                 .last()
-                .is_none_or(|next| not_after(unsafe { next.as_ref() }.payload()))
+                .is_none_or(|next| not_after(unsafe { next.payload() }))
         } else {
             self.chunk_heap.iter().all(|(head, _)| {
                 head.0.deserialization_error.is_some() || not_after(head.0.record.get_payload())
@@ -446,9 +459,7 @@ impl Sorter {
                         self.key_len,
                         &self.keys.key_info,
                     )?;
-                    let record_ref = self.arena.try_alloc(sortable_record)?;
-                    // SAFETY: try_alloc returns a valid, aligned, non-null pointer.
-                    self.records.try_push(NonNull::from(record_ref))?;
+                    self.records.try_push(sortable_record)?;
                     self.current_buffer_size += payload_size;
                     self.max_payload_size_in_buffer =
                         self.max_payload_size_in_buffer.max(payload_size);
@@ -634,12 +645,12 @@ impl Sorter {
             .max(self.max_payload_size_in_buffer + 9);
 
         // The size of the chunk: each record and the varint of its size.
-        // SAFETY: All pointers are valid because they are allocated in the arena,
+        // SAFETY: All records are valid because they are allocated in the arena,
         // and the arena hasn't been reset.
         let chunk_size = self
             .records
             .iter()
-            .map(|ptr| record_size_in_chunk(unsafe { ptr.as_ref() }))
+            .map(|record| record_size_in_chunk(unsafe { record.payload() }))
             .sum();
 
         let mut chunk = SortedChunk::new(chunk_file, self.next_chunk_offset, chunk_buffer_size)?;
@@ -674,14 +685,14 @@ impl Sorter {
         if self.keys.dialect {
             // A typed comparison can fail, and the standard sort cannot handle that.
             let mut spare = Vec::try_with_capacity_ext(self.records.len())?;
-            // SAFETY: All pointers in records are valid (arena hasn't been reset).
+            // SAFETY: All records are valid (arena hasn't been reset).
             return try_merge_sort(&mut self.records, &mut spare, &mut |a, b| unsafe {
-                a.as_ref().try_full_cmp(b.as_ref(), key_info)
+                a.try_full_cmp(b, key_info)
             });
         }
-        // SAFETY: All pointers in records are valid (arena hasn't been reset).
+        // SAFETY: All records are valid (arena hasn't been reset).
         self.records
-            .sort_by(|a, b| unsafe { a.as_ref().cmp_keys(b.as_ref(), key_info) });
+            .sort_by(|a, b| unsafe { a.cmp_keys(b, key_info) });
         Ok(())
     }
 }
@@ -959,14 +970,10 @@ impl SortedChunk {
     #[turso_macros::spec(requires:
         // SAFETY: the caller keeps the arena of `records` alive.
         chunk_size == records.iter()
-            .map(|r| record_size_in_chunk(unsafe { r.as_ref() }))
+            .map(|r| record_size_in_chunk(unsafe { r.payload() }))
             .sum::<usize>(),
     )]
-    fn write(
-        &mut self,
-        records: &[NonNull<ArenaSortableRecord>],
-        chunk_size: usize,
-    ) -> Result<Completion> {
+    fn write(&mut self, records: &[ArenaSortableRecord], chunk_size: usize) -> Result<Completion> {
         turso_assert_eq!(*self.io_state.read(), SortedChunkIOState::None);
         *self.io_state.write() = SortedChunkIOState::WaitingForWrite;
         self.chunk_size = chunk_size;
@@ -975,9 +982,9 @@ impl SortedChunk {
 
         let mut buf_pos = 0;
         let buf = buffer.as_mut_slice();
-        for ptr in records.iter() {
-            // SAFETY: All pointers are valid (arena not reset).
-            let payload = unsafe { ptr.as_ref().payload() };
+        for record in records.iter() {
+            // SAFETY: All records are valid (arena not reset).
+            let payload = unsafe { record.payload() };
             // Write the record size varint. `chunk_size` counts its length, so
             // the buffer has room for it.
             buf_pos += write_varint(&mut buf[buf_pos..], payload.len() as u64);
@@ -1010,25 +1017,48 @@ impl SortedChunk {
     }
 }
 
-/// The bytes of `record` in a chunk file: the varint of its size, then its
-/// payload.
-fn record_size_in_chunk(record: &ArenaSortableRecord) -> usize {
-    let size = record.payload().len();
-    varint_len(size as u64) + size
+/// The bytes of a record with `payload` in a chunk file: the varint of its
+/// size, then its payload.
+fn record_size_in_chunk(payload: &[u8]) -> usize {
+    varint_len(payload.len() as u64) + payload.len()
 }
 
-/// Record for in-memory sorting. All data lives in the arena, so no Drop is needed.
+/// A pointer to a record for in-memory sorting. The record is one block in the
+/// arena: a [RecordHeader], a [KeyColumn] for each column of its key, and then its
+/// payload. The arena frees the block, so no Drop is needed.
+///
+/// The sorter keeps this block for each row that it sorts. One block needs no
+/// pointers from the header to the key columns and to the payload.
+///
+/// The methods that read the block are unsafe: the block is valid only until
+/// the arena is reset.
+#[derive(Clone, Copy)]
 struct ArenaSortableRecord {
-    /// Payload bytes in arena. Using NonNull avoids lifetime issues with
-    /// self-referential struct (key_values points into this payload).
-    payload: NonNull<[u8]>,
-    /// Pre-computed key values in arena. Points into `payload`.
-    key_values: NonNull<[ValueRef<'static>]>,
+    block: NonNull<RecordHeader>,
+}
+
+struct RecordHeader {
     /// Order-preserving prefix of the first key column; see [normalized_first_key].
     norm_key: u64,
+    payload_len: u32,
+    /// The number of key columns.
+    key_len: u16,
     /// True when equal `norm_key`s prove the full keys are equal.
     norm_decisive: bool,
 }
+
+/// The place and the type of the value of a key column in the payload. A comparison
+/// decodes the value from these. A `ValueRef` in the block of each record would need
+/// three times the space, and most comparisons need only the normalized key.
+#[derive(Clone, Copy)]
+struct KeyColumn {
+    offset: u32,
+    serial_type: u32,
+}
+
+/// Where the key columns start in the block of an [ArenaSortableRecord].
+const KEY_COLUMNS_OFFSET: usize = size_of::<RecordHeader>();
+const _: () = assert!(align_of::<RecordHeader>() >= align_of::<KeyColumn>());
 
 impl ArenaSortableRecord {
     fn new(
@@ -1037,79 +1067,131 @@ impl ArenaSortableRecord {
         key_len: usize,
         index_key_info: &[KeyInfo],
     ) -> Result<Self> {
-        let payload = arena.try_alloc_slice_copy(record.get_payload())?;
+        let payload = record.get_payload();
+        // The offsets and the serial types of the key columns also fit in 32 bits then.
+        // A serial type is less than two times the payload size and 14.
+        let payload_len = i32::try_from(payload.len()).map_err(|_| LimboError::TooBig)? as u32;
+        let header_key_len = u16::try_from(key_len).map_err(|_| LimboError::TooBig)?;
+        let payload_offset = Self::payload_offset(key_len);
+        let layout =
+            Layout::from_size_align(payload_offset + payload.len(), align_of::<RecordHeader>())
+                .map_err(|_| LimboError::TooBig)?;
+        let block = arena.try_alloc_layout(layout)?;
 
+        // SAFETY: the block has `payload.len()` bytes from `payload_offset` on, and nothing
+        // else uses the new block.
+        unsafe {
+            let start = block.add(payload_offset).as_ptr();
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), start, payload.len());
+        }
         let mut payload_iter = ValueIterator::new(payload)?;
-
-        let mut key_values = bumpalo::collections::Vec::new_in(arena);
-        key_values.try_reserve(key_len)?;
-        for _ in 0..key_len {
+        // SAFETY: the offset is in the block, and is aligned for a `KeyColumn`.
+        let key_columns = unsafe { block.add(KEY_COLUMNS_OFFSET) }.cast::<KeyColumn>();
+        let mut first_value = None;
+        for i in 0..key_len {
+            let header = payload_iter.header_section_ref();
+            let offset = payload.len() - payload_iter.data_section_ref().len();
             let value = match payload_iter.next() {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => return Err(e),
                 None => crate::bail_corrupt_error!("Not enough columns in record"),
             };
-            // SAFETY: value borrows from payload which is in the arena and outlives this struct.
-            let value: ValueRef<'static> = unsafe { std::mem::transmute(value) };
-            key_values.push(value);
+            let (serial_type, _) = read_varint(header)?;
+            let column = KeyColumn {
+                offset: offset as u32,
+                serial_type: serial_type as u32,
+            };
+            // SAFETY: the block has room for `key_len` columns before the payload.
+            unsafe { key_columns.add(i).write(column) };
+            first_value.get_or_insert(value);
         }
-
-        let key_values = key_values.into_bump_slice();
-        let (norm_key, norm_decisive) = normalized_first_key(key_values, index_key_info);
-        Ok(Self {
-            payload: NonNull::from(payload),
-            key_values: NonNull::from(key_values),
-            norm_key,
-            norm_decisive,
-        })
+        let (norm_key, norm_decisive) =
+            normalized_first_key(first_value.as_ref(), key_len, index_key_info);
+        let block = block.cast::<RecordHeader>();
+        // SAFETY: the block starts with room for the header, and is aligned for it.
+        unsafe {
+            block.write(RecordHeader {
+                norm_key,
+                payload_len,
+                key_len: header_key_len,
+                norm_decisive,
+            })
+        };
+        Ok(Self { block })
     }
 
+    /// Where the payload starts in the block of a record with `key_len` key columns.
     #[inline]
-    const fn key_values(&self) -> &[ValueRef<'static>] {
-        // SAFETY: valid from construction, arena not reset
-        unsafe { self.key_values.as_ref() }
+    const fn payload_offset(key_len: usize) -> usize {
+        KEY_COLUMNS_OFFSET + key_len * size_of::<KeyColumn>()
     }
 
+    /// # Safety
+    /// The arena of the record is not reset while the result is in use.
     #[inline]
-    const fn payload(&self) -> &[u8] {
+    unsafe fn header<'a>(self) -> &'a RecordHeader {
         // SAFETY: valid from construction, arena not reset
-        unsafe { self.payload.as_ref() }
+        unsafe { self.block.as_ref() }
     }
 
-    /// Create an ImmutableRecord by copying payload bytes out of the arena.
-    fn to_immutable_record(&self) -> Result<ImmutableRecord> {
-        let payload = self.payload();
-        let mut record = ImmutableRecord::new(payload.len())?;
-        record.start_serialization(payload)?;
-        Ok(record)
+    /// # Safety
+    /// The arena of the record is not reset while the result is in use.
+    #[inline]
+    unsafe fn key_columns<'a>(self) -> &'a [KeyColumn] {
+        // SAFETY: valid from construction, arena not reset. `block` is the pointer to the
+        // whole block, so it can read the bytes after the header.
+        unsafe {
+            let start = self.block.cast::<u8>().add(KEY_COLUMNS_OFFSET);
+            std::slice::from_raw_parts(start.as_ptr().cast(), self.header().key_len as usize)
+        }
     }
-}
 
-impl ArenaSortableRecord {
+    /// # Safety
+    /// The arena of the record is not reset while the result is in use.
+    #[inline]
+    unsafe fn payload<'a>(self) -> &'a [u8] {
+        // SAFETY: as in `key_columns`.
+        unsafe {
+            let header = self.header();
+            let offset = Self::payload_offset(header.key_len as usize);
+            let start = self.block.cast::<u8>().add(offset);
+            std::slice::from_raw_parts(start.as_ptr(), header.payload_len as usize)
+        }
+    }
+
     /// Compares the keys of two records of one sorter. `key_info` is the key
     /// info of that sorter. The records do not keep it, because it is the
     /// same for all of them.
+    ///
+    /// # Safety
+    /// The arena of the two records is not reset.
     #[inline]
-    #[turso_macros::spec(ensures: |out| *out == self.full_cmp(other, key_info))]
-    fn cmp_keys(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
-        match self.norm_key.cmp(&other.norm_key) {
-            Ordering::Equal if self.norm_decisive && other.norm_decisive => Ordering::Equal,
-            Ordering::Equal => self.full_cmp(other, key_info),
+    #[turso_macros::spec(ensures: |out| *out == unsafe { self.full_cmp(other, key_info) })]
+    unsafe fn cmp_keys(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
+        // SAFETY: as the caller promises.
+        let (header, other_header) = unsafe { (self.header(), other.header()) };
+        match header.norm_key.cmp(&other_header.norm_key) {
+            Ordering::Equal if header.norm_decisive && other_header.norm_decisive => {
+                Ordering::Equal
+            }
+            // SAFETY: as the caller promises.
+            Ordering::Equal => unsafe { self.full_cmp(other, key_info) },
             ord => ord,
         }
     }
 
     /// Full key comparison; only reached when the normalized keys tie.
-    fn full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
-        let self_values = self.key_values();
-        let other_values = other.key_values();
-
-        for ((&self_val, &other_val), key_info) in self_values
-            .iter()
-            .zip(other_values.iter())
-            .zip(key_info.iter())
+    ///
+    /// # Safety
+    /// The arena of the two records is not reset.
+    unsafe fn full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
+        // SAFETY: as the caller promises.
+        let (columns, payload) = unsafe { (self.key_columns(), self.payload()) };
+        // SAFETY: as the caller promises.
+        let (other_columns, other_payload) = unsafe { (other.key_columns(), other.payload()) };
+        for ((&column, &other_column), key_info) in columns.iter().zip(other_columns).zip(key_info)
         {
-            let cmp = cmp_in_column(&self_val, &other_val, key_info);
+            let cmp = cmp_key_columns(column, payload, other_column, other_payload, key_info);
             if cmp != Ordering::Equal {
                 return cmp;
             }
@@ -1117,23 +1199,98 @@ impl ArenaSortableRecord {
 
         Ordering::Equal
     }
-}
 
-impl ArenaSortableRecord {
     /// Compares the full keys, for keys whose comparison can fail.
-    fn try_full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Result<Ordering> {
-        for ((self_val, other_val), key_info) in self
-            .key_values()
-            .iter()
-            .zip(other.key_values().iter())
-            .zip(key_info.iter())
-        {
-            let cmp = try_cmp_in_column(self_val, other_val, key_info)?;
+    ///
+    /// # Safety
+    /// The arena of the two records is not reset.
+    unsafe fn try_full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Result<Ordering> {
+        // SAFETY: as the caller promises.
+        let (columns, payload) = unsafe { (self.key_columns(), self.payload()) };
+        // SAFETY: as the caller promises.
+        let (other_columns, other_payload) = unsafe { (other.key_columns(), other.payload()) };
+        for ((column, other_column), key_info) in columns.iter().zip(other_columns).zip(key_info) {
+            let value = column.value(payload);
+            let other_value = other_column.value(other_payload);
+            let cmp = try_cmp_in_column(&value, &other_value, key_info)?;
             if cmp != Ordering::Equal {
                 return Ok(cmp);
             }
         }
         Ok(Ordering::Equal)
+    }
+}
+
+/// [cmp_in_column] of the values of a key column in the payloads of two records.
+/// It compares two texts and two integers, the usual values, without a `ValueRef`.
+#[inline(always)]
+fn cmp_key_columns(
+    column: KeyColumn,
+    payload: &[u8],
+    other_column: KeyColumn,
+    other_payload: &[u8],
+    key_info: &KeyInfo,
+) -> Ordering {
+    let cmp = match &key_info.collation {
+        CollationSeq::Text(collation) => {
+            if let (Some(text), Some(other_text)) =
+                (column.text(payload), other_column.text(other_payload))
+            {
+                Some(collation.compare_strings(text, other_text))
+            } else if let (Some(integer), Some(other_integer)) =
+                (column.integer(payload), other_column.integer(other_payload))
+            {
+                Some(integer.cmp(&other_integer))
+            } else {
+                None
+            }
+        }
+        CollationSeq::Dialect(_) => None,
+    };
+    match cmp {
+        Some(cmp) if key_info.sort_order == SortOrder::Desc => cmp.reverse(),
+        Some(cmp) => cmp,
+        None => cmp_in_column(
+            &column.value(payload),
+            &other_column.value(other_payload),
+            key_info,
+        ),
+    }
+}
+
+impl KeyColumn {
+    /// The value of the column in `payload`, the payload of its record.
+    /// [ArenaSortableRecord::new] decoded this value already, so it is valid.
+    fn value(self, payload: &[u8]) -> ValueRef<'_> {
+        if let Some(integer) = self.integer(payload) {
+            return ValueRef::from_i64(integer);
+        }
+        if let Some(text) = self.text(payload) {
+            return ValueRef::Text(TextRef::new(text, TextSubtype::Text));
+        }
+        let data = &payload[self.offset as usize..];
+        let decoded = read_value_serial_type(data, self.serial_type.into());
+        decoded.expect("the first decode found no error").0
+    }
+
+    /// The value, if it is an integer.
+    #[inline(always)]
+    fn integer(self, payload: &[u8]) -> Option<i64> {
+        let serial_type = u8::try_from(self.serial_type).ok()?;
+        let (integer, _) = try_read_integer(&payload[self.offset as usize..], serial_type)?;
+        Some(integer)
+    }
+
+    /// The value, if it is a TEXT.
+    #[inline(always)]
+    fn text(self, payload: &[u8]) -> Option<&str> {
+        if self.serial_type < 13 || self.serial_type % 2 == 0 {
+            return None;
+        }
+        let len = (self.serial_type as usize - 13) / 2;
+        let bytes = &payload[self.offset as usize..][..len];
+        // SAFETY: the first decode of the value checked that it is UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
 }
 
@@ -1173,14 +1330,14 @@ fn try_merge_sort<T: Copy>(
 /// Only the specs use this function.
 #[cfg(anodized_panic)]
 fn records_in_order<'a>(
-    records: impl Iterator<Item = &'a NonNull<ArenaSortableRecord>>,
+    records: impl Iterator<Item = &'a ArenaSortableRecord>,
     key_info: &[KeyInfo],
 ) -> bool {
-    // SAFETY: the callers pass records whose arena is not reset.
-    let records: Vec<&ArenaSortableRecord> = records.map(|r| unsafe { r.as_ref() }).collect();
+    let records: Vec<ArenaSortableRecord> = records.copied().collect();
     records.windows(2).all(|pair| {
+        // SAFETY: the callers pass records whose arena is not reset.
         !matches!(
-            pair[0].try_full_cmp(pair[1], key_info),
+            unsafe { pair[0].try_full_cmp(&pair[1], key_info) },
             Ok(Ordering::Greater)
         )
     })
@@ -1234,7 +1391,8 @@ impl BoxedSortableRecord {
             }
         }
 
-        let (norm_key, norm_decisive) = normalized_first_key(&key_values, &keys.key_info);
+        let (norm_key, norm_decisive) =
+            normalized_first_key(key_values.first(), key_values.len(), &keys.key_info);
         Ok(Self {
             record,
             key_values,
@@ -1344,6 +1502,72 @@ mod tests {
         ) as u64
     }
 
+    /// A record keeps the place and the type of each key value. The comparison of two
+    /// records must be the same as the comparison of the values.
+    #[test]
+    fn key_columns_compare_like_the_values() {
+        use crate::ast::NullsOrder;
+        use crate::types::AsValueRef;
+        let mut values = std::vec![Value::Null];
+        // An integer of each size in a record, and 0 and 1, which have no data bytes.
+        for i in [0, 1, 2, 300, 70_000, 20_000_000, 1 << 40, i64::MAX] {
+            values.push(Value::from_i64(i));
+            values.push(Value::from_i64(-i));
+        }
+        for f in [0.5, -1.0, 1.0, 1e300, f64::NEG_INFINITY] {
+            values.push(Value::from_f64(f));
+        }
+        for text in [
+            "",
+            "a",
+            "A",
+            "a ",
+            "abcdefghi",
+            "ABCDEFGHI",
+            "abcdefghj",
+            "é",
+        ] {
+            values.push(Value::build_text(text));
+            values.push(Value::Blob(
+                crate::types::value_blob_from_slice(text.as_bytes()).unwrap(),
+            ));
+        }
+        values.push(Value::build_text("long text ".repeat(100)));
+
+        let arena = Bump::new();
+        for collation in [CollationSeq::BINARY, CollationSeq::NOCASE] {
+            for sort_order in [SortOrder::Asc, SortOrder::Desc] {
+                for nulls_order in [None, Some(NullsOrder::First), Some(NullsOrder::Last)] {
+                    let key = KeyInfo {
+                        sort_order,
+                        collation: collation.clone(),
+                        nulls_order,
+                    };
+                    let keys = [key.clone(), key.clone()];
+                    // The first key value is always equal, so each comparison also
+                    // reads the second one.
+                    let records: std::vec::Vec<_> = values
+                        .iter()
+                        .map(|value| {
+                            let row = [Value::build_text("same first value"), value.clone()];
+                            let record = ImmutableRecord::from_values(&row, row.len()).unwrap();
+                            ArenaSortableRecord::new(&arena, &record, row.len(), &keys).unwrap()
+                        })
+                        .collect();
+                    for (a, record_a) in values.iter().zip(&records) {
+                        for (b, record_b) in values.iter().zip(&records) {
+                            let expected =
+                                cmp_in_column(&a.as_value_ref(), &b.as_value_ref(), &key);
+                            // SAFETY: the arena is not reset.
+                            let compared = unsafe { record_a.cmp_keys(record_b, &keys) };
+                            assert_eq!(compared, expected, "{a:?} and {b:?} with {key:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn fuzz_normalized_key_invariant() {
         use crate::ast::NullsOrder;
@@ -1415,8 +1639,8 @@ mod tests {
             let ra = [va[0].as_value_ref(), va[1].as_value_ref()];
             let rb = [vb[0].as_value_ref(), vb[1].as_value_ref()];
 
-            let (norm_a, dec_a) = normalized_first_key(&ra[..ncols], &keys[..ncols]);
-            let (norm_b, dec_b) = normalized_first_key(&rb[..ncols], &keys[..ncols]);
+            let (norm_a, dec_a) = normalized_first_key(ra.first(), ncols, &keys[..ncols]);
+            let (norm_b, dec_b) = normalized_first_key(rb.first(), ncols, &keys[..ncols]);
             // The normalized key only ever reflects the first column.
             let a = &ra[0];
             let b = &rb[0];
@@ -1924,7 +2148,7 @@ mod tests {
                 nulls_order: None,
             });
             let canonical = [ValueRef::from_f64(f64::NAN), ValueRef::from_i64(1)];
-            let expected = normalized_first_key(&canonical, &keys);
+            let expected = normalized_first_key(canonical.first(), canonical.len(), &keys);
             assert!(!expected.1, "NaNs must fall back to the secondary column");
             for bits in [
                 0x7ff8_0000_0000_0000u64,
@@ -1936,10 +2160,14 @@ mod tests {
                     ValueRef::from_f64(f64::from_bits(bits)),
                     ValueRef::from_i64(2),
                 ];
-                assert_eq!(normalized_first_key(&values, &keys), expected);
+                assert_eq!(
+                    normalized_first_key(values.first(), values.len(), &keys),
+                    expected
+                );
             }
             let infinity = [ValueRef::from_f64(f64::INFINITY), ValueRef::from_i64(1)];
-            let cmp = expected.0.cmp(&normalized_first_key(&infinity, &keys).0);
+            let infinity = normalized_first_key(infinity.first(), infinity.len(), &keys);
+            let cmp = expected.0.cmp(&infinity.0);
             assert_eq!(
                 cmp,
                 if sort_order == SortOrder::Asc {

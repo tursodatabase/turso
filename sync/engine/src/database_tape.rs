@@ -6,7 +6,7 @@ use std::{
 use turso_core::{types::WalFrameInfo, ConnectOpts, LimboError, StepResult};
 
 use crate::{
-    database_replay_generator::{DatabaseReplayGenerator, ReplayInfo},
+    database_replay_generator::{DatabaseReplayGenerator, ReplayInfo, ReplayQueryKind},
     database_sync_operations::WAL_FRAME_HEADER,
     errors::Error,
     types::{
@@ -598,9 +598,7 @@ struct CachedStmt {
 
 pub struct DatabaseReplaySession {
     conn: Arc<turso_core::Connection>,
-    cached_delete_stmt: HashMap<(String, bool), CachedStmt>,
-    cached_insert_stmt: HashMap<(String, usize), CachedStmt>,
-    cached_update_stmt: HashMap<(String, Vec<bool>), CachedStmt>,
+    cached_stmts: HashMap<(String, ReplayQueryKind), CachedStmt>,
     in_txn: bool,
     pub(crate) generator: DatabaseReplayGenerator,
 }
@@ -636,18 +634,14 @@ impl DatabaseReplaySession {
         conn.set_triggers_enabled(false);
         Self {
             conn: conn.clone(),
-            cached_delete_stmt: HashMap::new(),
-            cached_insert_stmt: HashMap::new(),
-            cached_update_stmt: HashMap::new(),
+            cached_stmts: HashMap::new(),
             in_txn: true,
             generator: DatabaseReplayGenerator { conn, opts },
         }
     }
 
     fn clear_cached_statements(&mut self) {
-        self.cached_delete_stmt.clear();
-        self.cached_insert_stmt.clear();
-        self.cached_update_stmt.clear();
+        self.cached_stmts.clear();
     }
 
     fn schema_drop_sql(kind: DatabaseSchemaKind, name: &str) -> String {
@@ -771,20 +765,17 @@ impl DatabaseReplaySession {
                         self.conn.execute(replay_info.query.as_str())?;
                     }
                 } else {
+                    let kind = self.generator.replay_query_kind(&change)?;
                     match change.change {
                         DatabaseTapeRowChangeType::Delete {
                             before,
                             key: primary_key,
                         } => {
-                            let use_rowid = self
-                                .generator
-                                .delete_uses_rowid(&before, primary_key.as_deref())?;
-                            let cache_key =
-                                self.populate_delete_stmt(coro, table, use_rowid).await?;
+                            let cache_key = self.populate_stmt(coro, table, kind).await?;
                             tracing::trace!(
                                 "ready to use prepared delete statement for replay: key={cache_key:?}"
                             );
-                            let cached = self.cached_delete_stmt.get_mut(&cache_key).unwrap();
+                            let cached = self.cached_stmts.get_mut(&cache_key).unwrap();
                             cached.stmt.reset()?;
                             let values = self.generator.replay_delete_values(
                                 &cached.info,
@@ -795,13 +786,13 @@ impl DatabaseReplaySession {
                             replay_stmt(coro, &mut cached.stmt, values).await?;
                         }
                         DatabaseTapeRowChangeType::Insert { after } => {
-                            let key = self.populate_insert_stmt(coro, table, after.len()).await?;
+                            let key = self.populate_stmt(coro, table, kind).await?;
                             tracing::trace!(
                                 "ready to use prepared insert statement for replay: key={:?}",
                                 key
                             );
                             let needs_predelete = {
-                                let cached = self.cached_insert_stmt.get(&key).unwrap();
+                                let cached = self.cached_stmts.get(&key).unwrap();
                                 self.generator
                                     .upsert_needs_null_safe_predelete(&cached.info, &after)
                             };
@@ -809,9 +800,9 @@ impl DatabaseReplaySession {
                                 // ON CONFLICT cannot resolve a key with a NULL
                                 // component, so remove the row by its NULL-safe
                                 // identity before inserting the new image.
-                                let delete_key =
-                                    self.populate_delete_stmt(coro, table, false).await?;
-                                let cached = self.cached_delete_stmt.get_mut(&delete_key).unwrap();
+                                let delete = ReplayQueryKind::Delete { use_rowid: false };
+                                let delete_key = self.populate_stmt(coro, table, delete).await?;
+                                let cached = self.cached_stmts.get_mut(&delete_key).unwrap();
                                 cached.stmt.reset()?;
                                 let values = self.generator.replay_delete_values(
                                     &cached.info,
@@ -821,7 +812,7 @@ impl DatabaseReplaySession {
                                 )?;
                                 replay_stmt(coro, &mut cached.stmt, values).await?;
                             }
-                            let cached = self.cached_insert_stmt.get_mut(&key).unwrap();
+                            let cached = self.cached_stmts.get_mut(&key).unwrap();
                             cached.stmt.reset()?;
                             let values = self.generator.replay_values(
                                 &cached.info,
@@ -838,21 +829,12 @@ impl DatabaseReplaySession {
                             after,
                             updates: Some(updates),
                         } => {
-                            assert!(updates.len() % 2 == 0);
-                            let columns_cnt = updates.len() / 2;
-                            let mut columns = Vec::with_capacity(columns_cnt);
-                            for value in updates.iter().take(columns_cnt) {
-                                columns.push(match value {
-                                    turso_core::Value::Numeric(turso_core::Numeric::Integer(x @ (1 | 0))) => *x > 0,
-                                    _ => panic!("unexpected 'changes' binary record first-half component: {value:?}")
-                                });
-                            }
-                            let key = self.populate_update_stmt(coro, table, &columns).await?;
+                            let key = self.populate_stmt(coro, table, kind).await?;
                             tracing::trace!(
                                 "ready to use prepared update statement for replay: key={:?}",
                                 key
                             );
-                            let cached = self.cached_update_stmt.get_mut(&key).unwrap();
+                            let cached = self.cached_stmts.get_mut(&key).unwrap();
                             cached.stmt.reset()?;
                             let values = self.generator.replay_values(
                                 &cached.info,
@@ -870,12 +852,13 @@ impl DatabaseReplaySession {
                             updates: None,
                         } => {
                             let use_rowid = self.generator.delete_uses_rowid(&before, None)?;
-                            let key = self.populate_delete_stmt(coro, table, use_rowid).await?;
+                            let delete = ReplayQueryKind::Delete { use_rowid };
+                            let key = self.populate_stmt(coro, table, delete).await?;
                             tracing::trace!(
                                 "ready to use prepared delete statement for replay of update: key={:?}",
                                 key
                             );
-                            let cached = self.cached_delete_stmt.get_mut(&key).unwrap();
+                            let cached = self.cached_stmts.get_mut(&key).unwrap();
                             cached.stmt.reset()?;
                             let values = self.generator.replay_delete_values(
                                 &cached.info,
@@ -885,12 +868,12 @@ impl DatabaseReplaySession {
                             )?;
                             replay_stmt(coro, &mut cached.stmt, values).await?;
 
-                            let key = self.populate_insert_stmt(coro, table, after.len()).await?;
+                            let key = self.populate_stmt(coro, table, kind).await?;
                             tracing::trace!(
                                 "ready to use prepared insert statement for replay of update: key={:?}",
                                 key
                             );
-                            let cached = self.cached_insert_stmt.get_mut(&key).unwrap();
+                            let cached = self.cached_stmts.get_mut(&key).unwrap();
                             cached.stmt.reset()?;
                             let values = self.generator.replay_values(
                                 &cached.info,
@@ -908,58 +891,22 @@ impl DatabaseReplaySession {
         }
         Ok(())
     }
-    async fn populate_delete_stmt<Ctx>(
+    /// Prepares the statement that replays changes of `kind` in `table`, if the
+    /// cache does not have it. Returns the key of the statement in the cache.
+    async fn populate_stmt<Ctx>(
         &mut self,
         coro: &Coro<Ctx>,
         table: &str,
-        use_rowid: bool,
-    ) -> Result<(String, bool)> {
-        let key = (table.to_string(), use_rowid);
-        if self.cached_delete_stmt.contains_key(&key) {
+        kind: ReplayQueryKind,
+    ) -> Result<(String, ReplayQueryKind)> {
+        let key = (table.to_string(), kind);
+        if self.cached_stmts.contains_key(&key) {
             return Ok(key);
         }
-        tracing::trace!("prepare delete statement for replay: table={}", table);
-        let info = self.generator.delete_query(coro, table, use_rowid).await?;
+        tracing::trace!("prepare statement for replay: key={key:?}");
+        let info = self.generator.row_replay_info(coro, &key.0, &key.1).await?;
         let stmt = self.conn.prepare(&info.query)?;
-        self.cached_delete_stmt
-            .insert(key.clone(), CachedStmt { stmt, info });
-        Ok(key)
-    }
-    async fn populate_insert_stmt<Ctx>(
-        &mut self,
-        coro: &Coro<Ctx>,
-        table: &str,
-        columns: usize,
-    ) -> Result<(String, usize)> {
-        let key = (table.to_string(), columns);
-        if self.cached_insert_stmt.contains_key(&key) {
-            return Ok(key);
-        }
-        tracing::trace!(
-            "prepare insert statement for replay: table={}, columns={}",
-            table,
-            columns
-        );
-        let info = self.generator.upsert_query(coro, table, columns).await?;
-        let stmt = self.conn.prepare(&info.query)?;
-        self.cached_insert_stmt
-            .insert(key.clone(), CachedStmt { stmt, info });
-        Ok(key)
-    }
-    async fn populate_update_stmt<Ctx>(
-        &mut self,
-        coro: &Coro<Ctx>,
-        table: &str,
-        columns: &[bool],
-    ) -> Result<(String, Vec<bool>)> {
-        let key = (table.to_string(), columns.to_owned());
-        if self.cached_update_stmt.contains_key(&key) {
-            return Ok(key);
-        }
-        tracing::trace!("prepare update statement for replay: table={}", table);
-        let info = self.generator.update_query(coro, table, columns).await?;
-        let stmt = self.conn.prepare(&info.query)?;
-        self.cached_update_stmt
+        self.cached_stmts
             .insert(key.clone(), CachedStmt { stmt, info });
         Ok(key)
     }

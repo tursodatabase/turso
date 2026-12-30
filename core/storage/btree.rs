@@ -909,6 +909,12 @@ pub trait CursorTrait: Any + Send + Sync {
             IOResult::IO(io) => IOResult::IO(io),
         })
     }
+    /// True when the serialized record of the entry the cursor points to is
+    /// `payload`.
+    fn payload_equals(&mut self, payload: &[u8]) -> IOResultOr<bool> {
+        let stored = return_if_io!(self.record_payload());
+        Ok(IOResult::Done(stored == Some(payload)))
+    }
     /// Move the cursor based on the key and the type of operation (op).
     fn seek(&mut self, key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult>;
     /// Seek using registers directly without serializing them into an ImmutableRecord first.
@@ -3125,7 +3131,8 @@ impl BTreeCursor {
                     // Reuse the cell payload buffer to avoid allocations
                     let mut payload = take_vec(&mut self.reusable_cell_payload);
                     payload.clear();
-                    let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
+                    let needed_capacity =
+                        cell_buffer_capacity(record.get_payload().len(), usable_space);
                     if payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
                             CellPayload,
@@ -3745,10 +3752,11 @@ impl BTreeCursor {
                     let mut pgno: u32 =
                         unsafe { right_pointer.cast::<u32>().read_unaligned().swap_bytes() };
                     let current_sibling = sibling_pointer;
-                    let group =
-                        sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
                     for i in (0..=current_sibling).rev() {
-                        match self.pager.read_page_into(pgno as i64, Some(group)) {
+                        match self
+                            .pager
+                            .read_page_into(pgno as i64, Some(sibling_load_group))
+                        {
                             Err(e) => {
                                 mark_unlikely();
                                 tracing::error!("error reading page {}: {}", pgno, e);
@@ -3756,7 +3764,9 @@ impl BTreeCursor {
                                 // across previous iterations / yields so the
                                 // IO scheduler can finalize them before we
                                 // bail out.
-                                self.pager.io.drain_completions(group.completions())?;
+                                if let Some(group) = sibling_load_group {
+                                    self.pager.io.drain_completions(group.completions())?;
+                                }
                                 *sibling_load_group = None;
                                 return Err(e);
                             }
@@ -3844,12 +3854,11 @@ impl BTreeCursor {
                     // Wait for the sibling reads issued across (possibly
                     // multiple) entries into this state. Take the group so
                     // the next balance starts fresh.
-                    let completion = sibling_load_group
-                        .take()
-                        .expect("the sibling loop above created the group")
-                        .build();
-                    if !completion.finished() {
-                        io_yield_one!(completion);
+                    if let Some(group) = sibling_load_group.take() {
+                        let completion = group.build();
+                        if !completion.finished() {
+                            io_yield_one!(completion);
+                        }
                     }
                 }
                 BalanceSubState::NonRootDoBalancing => {
@@ -4596,6 +4605,9 @@ impl BTreeCursor {
                             let previous_pointer_divider = read_u32(divider_cell, 0);
                             page.get_contents()
                                 .write_rightmost_ptr(previous_pointer_divider);
+                            balance_info
+                                .reusable_divider_cell
+                                .try_reserve(divider_cell.len())?;
                             // divider cell now points to this page
                             balance_info
                                 .reusable_divider_cell
@@ -4641,6 +4653,9 @@ impl BTreeCursor {
                             } else {
                                 &divider_cell[..]
                             };
+                            balance_info
+                                .reusable_divider_cell
+                                .try_reserve(LEFT_CHILD_PTR_SIZE_BYTES + divider_cell.len())?;
                             balance_info
                                 .reusable_divider_cell
                                 .extend_from_slice(&(page.get().id() as u32).to_be_bytes());
@@ -6359,7 +6374,8 @@ impl BTreeCursor {
                     // that the fill does not grow the buffer again.
                     let mut new_payload = take_vec(&mut self.reusable_cell_payload);
                     new_payload.clear();
-                    let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
+                    let needed_capacity =
+                        cell_buffer_capacity(record.get_payload().len(), self.usable_space());
                     if new_payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
                             CellPayload,
@@ -7138,6 +7154,26 @@ impl CursorTrait for BTreeCursor {
         }
         let record = return_if_io!(self.record());
         Ok(IOResult::Done(record.map(ImmutableRecord::get_payload)))
+    }
+
+    /// Reads the overflow pages of the entry only when its size and the part
+    /// on the page are the same as those of `payload`. The read keeps the whole
+    /// record in memory, and most rows that an UPDATE changes differ before.
+    #[inline(always)]
+    fn payload_equals(&mut self, payload: &[u8]) -> IOResultOr<bool> {
+        let Some((local, payload_size)) = return_if_io!(self.fetch_payload_static()) else {
+            return Ok(IOResult::Done(false));
+        };
+        if payload_size != payload.len() || !payload.starts_with(local) {
+            return Ok(IOResult::Done(false));
+        }
+        if local.len() == payload_size {
+            return Ok(IOResult::Done(true));
+        }
+        let record = return_if_io!(self.record());
+        Ok(IOResult::Done(
+            record.is_some_and(|record| record.get_payload() == payload),
+        ))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -8788,7 +8824,8 @@ pub fn integrity_check(
         }
 
         let usable_space = pager.usable_space();
-        let mut coverage_checker = CoverageChecker::new(page.get().id() as i64);
+        let mut coverage_checker =
+            CoverageChecker::new(page.get().id() as i64, contents.cell_count());
 
         // Now we check every cell for few things:
         // 1. Check cell is in correct range. Not exceeds page and not starts before we have marked
@@ -9101,9 +9138,10 @@ pub struct CoverageChecker {
 }
 
 impl CoverageChecker {
-    pub fn new(page_idx: i64) -> Self {
+    /// A checker for a page that has `cell_count` cells.
+    pub fn new(page_idx: i64, cell_count: usize) -> Self {
         Self {
-            heap: BinaryHeap::new(),
+            heap: BinaryHeap::with_capacity(cell_count),
             page_idx,
         }
     }
@@ -10875,10 +10913,9 @@ fn _insert_into_cell(
             index: cell_idx,
             payload: Pin::new(payload),
         };
-        crate::with_btree_allocation_site!(
-            OverflowCell,
-            page.overflow_cells.try_push(overflow_cell)
-        )?;
+        // Almost every page that overflows has only one overflow cell.
+        crate::with_btree_allocation_site!(OverflowCell, page.overflow_cells.try_reserve_exact(1))?;
+        page.overflow_cells.push(overflow_cell);
         return Ok(());
     };
     new_cell.copy_from_slice(payload);
@@ -11151,6 +11188,13 @@ enum CopyDataState {
     Copy,
     /// Allocate a new overflow page if we couldn't fit all data to the current page.
     AllocateOverflowPage,
+}
+
+/// The room that the buffer of a new cell needs for a record of `record_len` bytes. The cell
+/// keeps at most one page of the record: [fill_cell_payload] copies the rest directly to
+/// overflow pages.
+fn cell_buffer_capacity(record_len: usize, usable_space: usize) -> usize {
+    record_len.min(usable_space) + MAX_CELL_HEADER
 }
 
 /// Fill in the cell payload with the record.
@@ -11487,7 +11531,7 @@ fn page_layout_consistent(
     if content_area < page.unallocated_region_start() || content_area > usable_space {
         return false;
     }
-    let mut checker = CoverageChecker::new(page.id() as i64);
+    let mut checker = CoverageChecker::new(page.id() as i64, page.cell_count());
     for i in 0..page.cell_count() {
         let Ok((start, len)) = page.cell_get_raw_region(i, usable_space) else {
             return false;
