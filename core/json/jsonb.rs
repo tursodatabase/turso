@@ -21,6 +21,9 @@ const INFINITY_CHAR_COUNT: u8 = 5;
 /// example, it allocates for a document that starts with more than 7 opening
 /// brackets.
 const PARSE_CAPACITY_SLACK: usize = 8;
+/// A buffer with less spare room than this keeps it. For a short document, the
+/// memory is not worth a call of the allocator.
+const MIN_ROOM_TO_SHRINK: usize = 1024;
 
 const fn make_whitespace_table() -> [u8; 256] {
     let mut table = [0u8; 256];
@@ -1160,6 +1163,11 @@ impl Jsonb {
     pub fn to_string(&self) -> Result<String> {
         let mut result = String::with_capacity(self.data.len() * 2);
         self.serialize_value(&mut result, 0, 0, &JsonIndentation::None)?;
+        // The text of most documents is much shorter than the estimate, and
+        // the result keeps its buffer.
+        if result.capacity() - result.len() >= MIN_ROOM_TO_SHRINK {
+            result.shrink_to_fit();
+        }
         Ok(result)
     }
 
@@ -2746,6 +2754,13 @@ impl Jsonb {
     /// As [Self::from_raw_data], but the document takes the buffer `data`.
     pub(super) fn from_owned_raw_data(data: ValueBlob) -> Self {
         Self { data }
+    }
+
+    /// Gives back the room that the buffer does not use.
+    pub(super) fn drop_spare_room(&mut self) {
+        if self.data.capacity() - self.data.len() >= MIN_ROOM_TO_SHRINK {
+            self.data.shrink_to_fit();
+        }
     }
 
     /// Makes this document a copy of `source`. The copy uses the buffer that

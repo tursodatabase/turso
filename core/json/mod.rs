@@ -115,6 +115,8 @@ pub(crate) fn json_from_agg_elements(elements: ValueBlob, binary: bool) -> crate
     let mut json = Jsonb::from_owned_raw_data(elements);
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type)?;
+    // The state doubled its buffer each time that it was full.
+    json.drop_spare_room();
     if binary {
         json_string_to_db_type(json, el_type, OutputVariant::Binary)
     } else {

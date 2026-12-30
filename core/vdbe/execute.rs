@@ -7676,7 +7676,19 @@ fn finalize_agg_payload(
             ) {
                 Value::build_text(String::new())
             } else {
-                first_payload_value(payload, take_first)
+                let mut result = first_payload_value(payload, take_first);
+                if let Value::Text(Text {
+                    value: std::borrow::Cow::Owned(text),
+                    ..
+                }) = &mut result
+                {
+                    // The text doubled its buffer each time that it was full. A
+                    // long text gives the rest of the buffer back.
+                    if text.capacity() - text.len() >= 1024 {
+                        text.shrink_to_fit();
+                    }
+                }
+                result
             }
         }
         AggFunc::Mode => {
