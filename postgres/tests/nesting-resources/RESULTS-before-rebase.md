@@ -1,4 +1,7 @@
-# TUR-11 local decoder measurements
+# Historical TUR-11 measurements before the vendored pg_query rebase
+
+These revisions predate the common vendored `pg_query` base. See
+[RESULTS.md](RESULTS.md) for the current comparison.
 
 Measured on 31 December 2026 on macOS. The comparison uses current `main`
 (`4d7774228f6311c1c362359213f118bd1fbb763f`), the original Prost-fork
