@@ -1905,6 +1905,20 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     schema: &Schema,
     resolver: &Resolver,
 ) -> Result<()> {
+    // Without an explicit transaction, `AutoCommit` refuses the COMMIT. The transaction id can
+    // still be set then, by an autocommit statement that is active. A record written here would
+    // stay in the transaction of the other statements.
+    let skip_label = program.allocate_label();
+    let autocommit_reg = program.alloc_register();
+    let is_autocommit =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
+    super::expr::emit_function_call(program, is_autocommit, &[], autocommit_reg)?;
+    program.emit_insn(Insn::If {
+        reg: autocommit_reg,
+        target_pc: skip_label,
+        jump_if_null: false,
+    });
+
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
     let txn_id_reg = program.alloc_register();
@@ -1921,7 +1935,6 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
     // `emit_cdc_commit_insns` recomputes `conn_txn_id(-1)` for the record itself; because the
     // opcode is an idempotent get-or-set, the second call returns the same value we gated on.
-    let skip_label = program.allocate_label();
     program.emit_insn(Insn::Eq {
         lhs: txn_id_reg,
         rhs: minus_one_reg,
