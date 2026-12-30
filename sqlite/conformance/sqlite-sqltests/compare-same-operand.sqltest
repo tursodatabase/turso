@@ -172,10 +172,12 @@ setup rows-with-an-error {
 @setup rows-with-an-error
 test same-operand-that-a-constant-makes-useless {
     SELECT id, CASE WHEN (abs(b) > 1 AND 0) AND abs(b) < 3 THEN 1 ELSE 0 END, CASE WHEN ((abs(b) > 1 AND 0) AND a = 3) AND abs(b) < 3 THEN 1 ELSE 0 END, CASE WHEN (abs(b) > 1 OR 1) OR abs(b) < 3 THEN 1 ELSE 0 END FROM e;
+    SELECT id FROM e WHERE (abs(b) > 1 AND 0) OR (abs(b) < 9 AND 0) OR a = 0;
 }
 expect {
     1|0|0|1
     2|0|0|1
+    1
 }
 
 # A truth test jumps on the parts of its operand, so it does not compute the operand.
@@ -205,4 +207,24 @@ expect {
     3
     1
     4
+}
+
+# The index has the values of the comparisons, but it does not have the column a.
+test same-operand-of-comparisons-in-an-expression-index {
+    CREATE TABLE x(a, b);
+    INSERT INTO x VALUES (1, 'x'), (4, 'y'), (9, 'z'), (NULL, 'n');
+    CREATE INDEX x_b ON x(b, a >= 1, a <= 5);
+    SELECT b FROM x WHERE a >= 1 AND a <= 5 ORDER BY b;
+    SELECT b FROM x WHERE a BETWEEN 1 AND 5 ORDER BY b;
+    SELECT b, CASE WHEN a >= 1 AND a <= 5 THEN 1 ELSE 0 END FROM x ORDER BY b;
+}
+expect {
+    x
+    y
+    x
+    y
+    n|0
+    x|1
+    y|1
+    z|0
 }

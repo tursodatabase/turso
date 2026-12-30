@@ -428,6 +428,8 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
             });
             let operand = match conditions.peek() {
                 Some(next) if !any_index_method => shared_operand(
+                    self.program,
+                    placements.table_references,
                     &cond.expr,
                     &next.expr,
                     resolver_with_operands.as_ref().unwrap_or(resolver),

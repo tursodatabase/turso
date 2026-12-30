@@ -404,7 +404,7 @@ pub fn translate_condition_expr(
         program.release_registers(index_value_reg, 1);
     }
     if let ast::Expr::Binary(lhs, ast::Operator::And | ast::Operator::Or, rhs) = expr {
-        if let Some(operand) = shared_operand(lhs, rhs, resolver)? {
+        if let Some(operand) = shared_operand(program, referenced_tables, lhs, rhs, resolver)? {
             return translate_conditions_with_operand(
                 program,
                 referenced_tables,
@@ -638,10 +638,17 @@ pub(crate) fn translate_shared_operand(
 /// `a BETWEEN x AND y` is `a >= x AND a <= y`. Both conditions can then use one
 /// register for this expression. Returns `None` if it is in a register already.
 pub(crate) fn shared_operand<'e>(
+    program: &ProgramBuilder,
+    referenced_tables: &TableReferences,
     condition: &'e ast::Expr,
     next: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<Option<&'e ast::Expr>> {
+    // An expression index can have the value of a complete comparison. Then no
+    // cursor has to have the columns of the operand.
+    if has_expression_index_values(program, Some(referenced_tables)) {
+        return Ok(None);
+    }
     let (Some(operand), Some(next_operand)) = (
         first_compared_operand(condition)?,
         first_compared_operand(next)?,
