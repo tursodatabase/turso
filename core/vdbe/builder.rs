@@ -2682,6 +2682,22 @@ impl ProgramBuilder {
             .is_some_and(|maps| maps.constant_in_rows.get(cursor_id))
     }
 
+    /// Whether the program adds each row of the `IN` subquery with this cursor to a Bloom filter.
+    /// The filter compares the bytes of texts, so it is correct only for BINARY.
+    pub(crate) fn in_rows_have_bloom_filter(&self, cursor_id: CursorID) -> bool {
+        let is_binary_temporary_index = match &self.cursor_ref[cursor_id].1 {
+            CursorType::BTreeIndex(index) => {
+                index.ephemeral
+                    && index
+                        .columns
+                        .iter()
+                        .all(|column| column.collation == CollationSeq::BINARY)
+            }
+            _ => false,
+        };
+        is_binary_temporary_index && self.in_rows_are_constant(cursor_id)
+    }
+
     /// Checks whether `table` or any of its indices has been opened in the program
     pub(crate) fn is_table_open(&self, table: &Table) -> bool {
         self.table_references.contains_table(table)

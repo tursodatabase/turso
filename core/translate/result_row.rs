@@ -251,6 +251,14 @@ pub(super) fn emit_columns_to_destination(
                     unpacked_count: None,
                     flags: IdxInsertFlags::new().no_op_duplicate(),
                 });
+                if program.in_rows_have_bloom_filter(*index_cursor_id) {
+                    // MakeRecord converted the values to the affinity of the comparison.
+                    program.emit_insn(Insn::FilterAdd {
+                        cursor_id: *index_cursor_id,
+                        key_reg: record_start,
+                        num_keys: num_columns,
+                    });
+                }
             }
         }
         QueryDestination::EphemeralTable {

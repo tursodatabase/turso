@@ -324,6 +324,8 @@ pub(super) fn translate_in_subquery(
 /// As in SQLite's sqlite3ExprCodeIN(), the test is one search. The program looks for a NULL only if
 /// NULL and "not found" have different jump targets. In `WHERE a IN (SELECT ...)`, they have the same
 /// target.
+///
+/// The test does not use Rewind, because Rewind also clears the Bloom filter of the cursor.
 fn emit_in_test(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -422,6 +424,14 @@ fn emit_in_test(
                 count: std::num::NonZeroUsize::new(num_regs)
                     .expect("the left side of an IN has a column"),
                 affinities: CompactString::from(rows.affinities),
+            });
+        }
+        if program.in_rows_have_bloom_filter(cursor_id) {
+            program.emit_insn(Insn::Filter {
+                cursor_id,
+                target_pc: is_missing,
+                key_reg: lhs_reg,
+                num_keys: num_regs,
             });
         }
         if not_in || is_missing != not_found {
