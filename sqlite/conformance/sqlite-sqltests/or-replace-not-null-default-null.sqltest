@@ -37,3 +37,44 @@ test insert-or-replace-not-null-default-null-aborts {
 expect error {
     NOT NULL constraint failed: t\.c
 }
+
+# UPDATE computes a new value again for each row, because the NOT NULL check
+# puts the DEFAULT in its register. Each row thus gets a DEFAULT of its own, and
+# no row replaces another one.
+test update-or-replace-evaluates-default-for-each-row {
+    CREATE TABLE q(id INTEGER PRIMARY KEY, b INTEGER NOT NULL DEFAULT (abs(random())) UNIQUE);
+    INSERT INTO q VALUES (1, 1), (2, 2), (3, 3);
+    UPDATE OR REPLACE q SET b = NULL;
+    SELECT count(*), count(DISTINCT b) FROM q;
+}
+expect {
+    3|3
+}
+
+test update-not-null-on-conflict-replace-evaluates-default-for-each-row {
+    CREATE TABLE q(id INTEGER PRIMARY KEY, b INTEGER NOT NULL ON CONFLICT REPLACE DEFAULT (abs(random())));
+    INSERT INTO q VALUES (1, 1), (2, 2), (3, 3);
+    UPDATE q SET b = NULL;
+    SELECT count(DISTINCT b) FROM q;
+}
+expect {
+    3
+}
+
+test update-or-replace-before-trigger-reads-null-in-each-row {
+    CREATE TABLE q(id INTEGER PRIMARY KEY, b INTEGER NOT NULL DEFAULT 5);
+    CREATE TABLE log(t);
+    CREATE TRIGGER q_before BEFORE UPDATE ON q BEGIN INSERT INTO log VALUES (typeof(new.b)); END;
+    INSERT INTO q VALUES (1, 1), (2, 2), (3, 3);
+    UPDATE OR REPLACE q SET b = NULL;
+    SELECT t FROM log;
+    SELECT * FROM q;
+}
+expect {
+    null
+    null
+    null
+    1|5
+    2|5
+    3|5
+}

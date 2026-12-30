@@ -830,14 +830,29 @@ fn emit_update_column_values<'a>(
 
                     program.emit_null(target_reg, None);
                 } else {
-                    if columns_modified_by_triggers.get(idx) {
+                    // Something later writes the register of the new value: a
+                    // trigger that assigns NEW, or a NOT NULL check that puts
+                    // the DEFAULT in place of a NULL. The next row must then
+                    // compute the value again.
+                    let overwritten = if columns_modified_by_triggers.get(idx) {
+                        Some(NoConstantOptReason::TriggerAssignment)
+                    } else if notnull_check_can_replace_null(
+                        column_ctx.statement_or_conflict,
+                        table_column,
+                    ) {
+                        Some(NoConstantOptReason::RegisterReuse)
+                    } else {
+                        None
+                    };
+
+                    if let Some(reason) = overwritten {
                         translate_expr_no_constant_opt(
                             program,
                             Some(table_references),
                             expr,
                             target_reg,
                             &t_ctx.resolver,
-                            NoConstantOptReason::TriggerAssignment,
+                            reason,
                         )?;
                     } else {
                         translate_expr(
@@ -966,6 +981,20 @@ fn notnull_conflict_resolution(
         .unwrap_or(ResolveType::Abort)
 }
 
+/// Whether the NOT NULL check of a column can put its DEFAULT in place of a
+/// NULL.
+fn notnull_check_can_replace_null(
+    statement_or_conflict: Option<ResolveType>,
+    table_column: &Column,
+) -> bool {
+    table_column.notnull()
+        && table_column.bound_default().is_some()
+        && matches!(
+            notnull_conflict_resolution(statement_or_conflict, table_column),
+            ResolveType::Replace
+        )
+}
+
 /// Emit NOT NULL constraint checks for the columns the UPDATE changes, for the cases
 /// where they must run later than the first `emit_update_column_values` call:
 /// after BEFORE triggers have fired, or after the STRICT type check.
@@ -987,7 +1016,7 @@ fn emit_deferred_notnull_checks<'a>(
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
 ) -> crate::Result<bool> {
-    let mut replaces_null = false;
+    let mut can_replace_null = false;
 
     for (idx, table_column) in target_table.table.columns().iter().enumerate() {
         if !table_column.notnull() || table_column.is_rowid_alias() {
@@ -997,23 +1026,21 @@ fn emit_deferred_notnull_checks<'a>(
             continue;
         }
         let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
-        let or_conflict =
-            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column);
-        replaces_null |=
-            matches!(or_conflict, ResolveType::Replace) && table_column.bound_default().is_some();
+        can_replace_null |=
+            notnull_check_can_replace_null(column_ctx.statement_or_conflict, table_column);
         emit_notnull_constraint_check(
             program,
             table_references,
             target_reg,
             table_column,
             column_ctx.table_name,
-            or_conflict,
+            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column),
             skip_row_label,
             &t_ctx.resolver,
         )?;
     }
 
-    Ok(replaces_null)
+    Ok(can_replace_null)
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
