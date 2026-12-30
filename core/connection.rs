@@ -364,7 +364,8 @@ pub(crate) struct Writing {
     connection: Arc<Connection>,
     /// Whether the statement has passed a write `Transaction` instruction, so
     /// it can have written something. Stays false for BEGIN IMMEDIATE, which
-    /// changes no rows.
+    /// changes no rows, and for COMMIT, which adds a record of captured data
+    /// changes only to an explicit transaction.
     pub(crate) can_have_written: bool,
 }
 

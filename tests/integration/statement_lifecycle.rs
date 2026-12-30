@@ -1609,6 +1609,113 @@ fn test_begin_immediate_joins_temp_writer() {
     });
 }
 
+/// With change data capture, COMMIT adds its own record to the CDC table. A
+/// COMMIT that a write statement refused must not add the record when it steps
+/// again after its transaction has ended.
+#[test]
+fn test_refused_cdc_commit_steps_again() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        // Each transaction here inserts one row.
+        let assert_one_record_per_commit = || {
+            assert_eq!(
+                scalar_i64(
+                    observer,
+                    "SELECT count(*) FROM turso_cdc WHERE change_type = 2"
+                ),
+                scalar_i64(observer, "SELECT count(*) FROM rows")
+            );
+        };
+        let expect_no_transaction = |commit: &mut turso_core::Statement| {
+            let result = commit.step();
+            assert!(
+                matches!(result, Err(LimboError::NoActiveTransaction { .. })),
+                "got {result:?}"
+            );
+        };
+        conn.execute("PRAGMA capture_data_changes_conn('full')")
+            .unwrap();
+        let start_insert = |id: i64| {
+            let mut insert = conn
+                .prepare(format!("INSERT INTO rows VALUES ({id}, 'a') RETURNING id"))
+                .unwrap();
+            assert_eq!(step_returning_id(&mut insert), id);
+            insert
+        };
+        let start_select = || {
+            let mut select = conn
+                .prepare("SELECT value FROM generate_series(1, 2)")
+                .unwrap();
+            assert_eq!(step_returning_id(&mut select), 1);
+            select
+        };
+        let finish_select = |mut select: turso_core::Statement| {
+            assert_eq!(step_returning_id(&mut select), 2);
+            finish_without_rows(&mut select);
+        };
+
+        // No explicit transaction is open.
+        for (id, drop_insert) in [(1, false), (2, true)] {
+            let mut insert = start_insert(id);
+            let select = start_select();
+            let mut commit = conn.prepare("COMMIT").unwrap();
+            expect_no_transaction(&mut commit);
+            if !drop_insert {
+                finish_without_rows(&mut insert);
+            }
+            drop(insert);
+            expect_no_transaction(&mut commit);
+            finish_select(select);
+            assert_one_record_per_commit();
+        }
+
+        // The transaction ends before the refused COMMIT steps again.
+        for (id, end) in [(3, "COMMIT"), (4, "ROLLBACK")] {
+            conn.execute("BEGIN").unwrap();
+            let mut insert = start_insert(id);
+            let mut commit = conn.prepare("COMMIT").unwrap();
+            expect_busy(commit.step().map(drop), "COMMIT while RETURNING is active");
+            finish_without_rows(&mut insert);
+            conn.execute(end).unwrap();
+            let select = start_select();
+            expect_no_transaction(&mut commit);
+            finish_select(select);
+            assert_one_record_per_commit();
+        }
+
+        // The transaction is still open, so the refused COMMIT ends it.
+        conn.execute("BEGIN").unwrap();
+        let mut insert = start_insert(5);
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        expect_busy(commit.step().map(drop), "COMMIT while RETURNING is active");
+        finish_without_rows(&mut insert);
+        finish_without_rows(&mut commit);
+        assert!(conn.get_auto_commit());
+        assert_one_record_per_commit();
+
+        // The first change of the transaction is captured after the refusal: a
+        // write to a temp table is not captured.
+        conn.execute("CREATE TEMP TABLE scratch(x)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn
+            .prepare("INSERT INTO scratch VALUES (1) RETURNING x")
+            .unwrap();
+        assert_eq!(step_returning_id(&mut insert), 1);
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        expect_busy(commit.step().map(drop), "COMMIT while RETURNING is active");
+        finish_without_rows(&mut insert);
+        conn.execute("INSERT INTO rows VALUES (6, 'a')").unwrap();
+        finish_without_rows(&mut commit);
+        assert_one_record_per_commit();
+        assert_eq!(
+            scalar_i64(
+                observer,
+                "SELECT count(*) FROM rows WHERE id IN (1, 3, 5, 6)"
+            ),
+            4
+        );
+    });
+}
+
 /// A stale statement in a transaction must still run when another connection
 /// published a newer schema after the transaction took its snapshot.
 #[test]
