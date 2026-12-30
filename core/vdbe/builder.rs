@@ -254,7 +254,7 @@ pub struct ProgramBuilder {
     /// The list keeps four spans inline: a statement with a few parameters or
     /// literals, such as a one-row INSERT, then needs no allocation for it.
     constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
-    /// Constant expressions that `resolve_expr` moved to the init section, with
+    /// The first constant expressions that `resolve_expr` moved to the init section, with
     /// the register that holds the value of each. An equal constant reads that
     /// register instead of loading the value again, as SQLite's
     /// `sqlite3ExprCodeRunJustOnce()` does.
@@ -1277,13 +1277,8 @@ impl ProgramBuilder {
         if !self.constants_are_reusable() {
             return None;
         }
-        // A statement can have thousands of constants, for example in a CASE with a WHEN for each
-        // row to update. So compare `expr` only with the newest ones.
-        const MAX_COMPARED: usize = 64;
         self.reusable_constants
             .iter()
-            .rev()
-            .take(MAX_COMPARED)
             .find(|(constant, _)| constant == expr)
             .map(|(_, reg)| *reg)
     }
@@ -1294,7 +1289,13 @@ impl ProgramBuilder {
     /// are in that span: only then do they move to the init section, which
     /// runs before any instruction that can read `reg`.
     pub(crate) fn add_reusable_constant(&mut self, expr: &ast::Expr, reg: usize, span_idx: usize) {
-        if !self.constants_are_reusable() || self.constant_spans.len() != span_idx + 1 {
+        // A statement can have thousands of constants, for example in a CASE with a WHEN for each
+        // row to update, and each new constant is compared with all the recorded ones.
+        const MAX_REUSABLE_CONSTANTS: usize = 64;
+        if !self.constants_are_reusable()
+            || self.reusable_constants.len() == MAX_REUSABLE_CONSTANTS
+            || self.constant_spans.len() != span_idx + 1
+        {
             return;
         }
         let (start, end) = self.constant_spans[span_idx];
