@@ -1213,15 +1213,12 @@ expect {
 }
 
 # E-99: pg_available_extensions()
-@compat-gap "function:pg_available_extensions"
 test pg-available-extensions {
     SELECT name, default_version FROM pg_available_extensions() WHERE name = 'plpgsql';
 }
 expect {
     plpgsql|1.0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-100: pg_indexes names of PRIMARY KEY and UNIQUE indexes
 test pg-indexes-names-of-primary-key-and-unique-indexes {

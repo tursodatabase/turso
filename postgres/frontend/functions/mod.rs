@@ -29,6 +29,7 @@ mod dbsize;
 mod domains;
 mod encode;
 mod enum_funcs;
+mod extension;
 pub(crate) mod float;
 mod foreign;
 mod format_type;
@@ -187,6 +188,7 @@ const FAMILIES: &[&[Port]] = &[
     domains::PORTS,
     encode::PORTS,
     enum_funcs::PORTS,
+    extension::PORTS,
     float::PORTS,
     foreign::PORTS,
     format_type::PORTS,
@@ -241,6 +243,13 @@ const INTERNAL_LANGUAGE: Oid = 12;
 
 /// pg_language `c`.
 pub(crate) const C_LANGUAGE: Oid = 13;
+
+/// An extension that this build has.
+pub(crate) struct Extension {
+    pub(crate) name: &'static str,
+    pub(crate) default_version: &'static str,
+    pub(crate) comment: &'static str,
+}
 
 /// The port of pg_proc row `function`. None when there is no port.
 /// A built-in SQL function has no port: name binding inlines its body.
