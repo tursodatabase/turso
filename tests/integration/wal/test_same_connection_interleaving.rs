@@ -647,6 +647,39 @@ fn statements_wait_for_the_same_header_page() {
     }
 }
 
+/// The page cache is cleared after a statement started to read page 1 and
+/// before it uses the page. The other statements read the page again.
+#[test]
+fn page_cache_is_cleared_while_a_statement_reads_the_header_page() {
+    let select = "SELECT x FROM t";
+    for next in [select, "BEGIN IMMEDIATE"] {
+        let io = Arc::new(QueuedIo::new());
+        let (db, conn) = open(&io, &format!("header-page-cleared-{next}.db"));
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        let other = connect(&db);
+
+        let mut first = conn.prepare(select).unwrap();
+        assert!(matches!(first.step().unwrap(), StepResult::Row));
+        other.execute("UPDATE t SET x = x + 10").unwrap();
+        // This SELECT runs to its end, which ends the read transaction. The
+        // next statement starts a new one, so it reads page 1 again.
+        let rows: Vec<(i64,)> = conn.exec_rows(select);
+        assert_eq!(rows, [(1,), (2,)]);
+        let mut waiting = conn.prepare(select).unwrap();
+        assert!(matches!(waiting.step().unwrap(), StepResult::IO));
+        other.execute("UPDATE t SET x = x + 10").unwrap();
+        finish_rows(&io, &mut first);
+
+        let mut next_stmt = conn.prepare(next).unwrap();
+        finish_rows(&io, &mut next_stmt);
+        if !conn.get_auto_commit() {
+            conn.execute("ROLLBACK").unwrap();
+        }
+        assert_eq!(finish_rows(&io, &mut waiting), [21, 22], "{next}");
+    }
+}
+
 /// BEGIN IMMEDIATE that is busy on an attached database keeps its write
 /// transaction on the main database, so it is still the one writer.
 #[test]

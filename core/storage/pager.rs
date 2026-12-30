@@ -5827,6 +5827,9 @@ impl Pager {
 
     pub fn clear_page_cache(&self, clear_dirty: bool) {
         self.cursors.invalidate_all();
+        // A statement that waits for page 1 must read it again: its page is no
+        // longer in the cache, and can be from an older snapshot.
+        *self.header_ref_state.write() = HeaderRefState::Start;
         let dirty_pages = self.dirty_pages.write();
         let mut cache = self.page_cache.write();
         for page_id in dirty_pages.iter() {
