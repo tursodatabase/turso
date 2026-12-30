@@ -279,7 +279,6 @@ pub(crate) fn emit_schema_condition_flag(
         program,
         referenced_tables,
         expr,
-        ConditionKind::Clause,
         ConditionMetadata {
             jump_if_condition_is_true: false,
             jump_target_when_true: is_true,
@@ -310,7 +309,6 @@ pub(crate) fn translate_check_constraint_jumps(
         program,
         referenced_tables,
         expr,
-        ConditionKind::Clause,
         ConditionMetadata {
             jump_if_condition_is_true: true,
             jump_target_when_true: passed_label,
@@ -332,7 +330,6 @@ fn translate_schema_condition_expr(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     expr: &ast::Expr,
-    kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -341,7 +338,7 @@ fn translate_schema_condition_expr(
         program,
         referenced_tables,
         expr,
-        kind,
+        ConditionKind::Clause,
         condition_metadata,
         resolver,
     )?;
