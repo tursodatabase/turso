@@ -1824,9 +1824,6 @@ impl Jsonb {
         if depth > MAX_JSON_DEPTH {
             return Err(parse_error("Too deep", pos));
         }
-        if self.data.capacity() - self.data.len() < 50 {
-            self.data.reserve(self.data.capacity());
-        }
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", pos));
         }
@@ -5300,6 +5297,9 @@ mod tests {
             "[[[[[[[1]]]]]]]",
             "[\"a\",[1,2]]",
             "[true,null,[0]]",
+            "{\"a\":1}",
+            "{\"a\":{\"b\":[1,2]}}",
+            "[{\"a\":1},{\"a\":2}]",
         ];
         for input in inputs {
             let (jsonb, _) = Jsonb::from_str_tracking(input).unwrap();
