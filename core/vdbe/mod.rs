@@ -3973,26 +3973,18 @@ impl Program {
                     // independently of the main connection's transaction state.
                     // (e.g., UPDATE aux0.t SET ... only needs Read on main DB
                     // but holds a write lock on the attached pager.)
-                    match self.end_attached_write_txns(connection, rollback)? {
-                        IOResult::Done(_) => {}
-                        IOResult::IO(io) => {
-                            program_state.commit_state = CommitState::CommittingAttached;
-                            return Ok(IOResult::IO(io));
-                        }
-                    }
+                    program_state.commit_state = CommitState::CommittingAttached;
+                    return_if_io!(self.end_attached_write_txns(connection, rollback));
+                    program_state.commit_state = CommitState::Ready;
                     pager.end_read_tx();
                     self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::None | TransactionState::Pending { .. } => {
                     connection.set_tx_state(TransactionState::None);
-                    match self.end_attached_write_txns(connection, rollback)? {
-                        IOResult::Done(_) => {}
-                        IOResult::IO(io) => {
-                            program_state.commit_state = CommitState::CommittingAttached;
-                            return Ok(IOResult::IO(io));
-                        }
-                    }
+                    program_state.commit_state = CommitState::CommittingAttached;
+                    return_if_io!(self.end_attached_write_txns(connection, rollback));
+                    program_state.commit_state = CommitState::Ready;
                     self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
@@ -4184,6 +4176,9 @@ impl Program {
             self.end_attached_read_txns(connection);
             return Ok(IOResult::Done(()));
         }
+        // Set before the first call: a commit that fails at once must roll back
+        // like one that fails after it waited for I/O (see `can_autocommit_now`).
+        *commit_state = CommitState::Committing;
         let txn_finish_result = if !rollback {
             pager.commit_tx(connection, connection.get_sync_mode(), true)
         } else {
@@ -4206,7 +4201,6 @@ impl Program {
             }
             IOResult::IO(io) => {
                 tracing::trace!("Cacheflush IO");
-                *commit_state = CommitState::Committing;
                 return Ok(IOResult::IO(io));
             }
         }
