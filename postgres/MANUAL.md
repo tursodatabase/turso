@@ -456,7 +456,7 @@ table in another schema that executes one of them is dropped.
 ### `CREATE TRIGGER` — define a trigger
 
 ```sql
-CREATE TRIGGER name BEFORE { INSERT | UPDATE | DELETE }
+CREATE TRIGGER name BEFORE { INSERT | UPDATE [ OF column_name [, ...] ] | DELETE }
     ON table_name FOR EACH ROW
     EXECUTE { FUNCTION | PROCEDURE } function_name ( [ argument [, ...] ] )
 ```
@@ -467,6 +467,17 @@ arguments are strings, numbers or names, which the function gets as text.
 The trigger is listed in `pg_trigger`, and `pg_get_triggerdef` gives its
 statement. It depends on its function and on its table in `pg_depend`. A
 trigger name is unique for each table.
+
+A trigger of `UPDATE OF` fires only for an `UPDATE`, or an `INSERT ... ON
+CONFLICT DO UPDATE`, whose `SET` list names a column of its list. A column
+that a `BEFORE` trigger changes does not count. As in PostgreSQL, a generated
+column in the list makes the trigger fire for each `UPDATE` of the table.
+`pg_trigger.tgattr` has the numbers of the columns of the list, and the
+trigger depends on each of these columns in `pg_depend`. `ALTER TABLE ...
+RENAME COLUMN` keeps the trigger on its column, and `pg_get_triggerdef` gives
+the new name. `ALTER TABLE ... DROP COLUMN` of a column of the list fails with
+`2BP01`. With `CASCADE`, PostgreSQL drops the trigger too, and tursopg fails
+with `0A000`.
 
 A statement that fires the trigger runs the function for each row, before
 it writes or deletes the row. The triggers of a row run in the order of
@@ -502,13 +513,15 @@ the child row, and tursopg refuses the statement with `0A000`.
 The errors are those of PostgreSQL: `42P01` for a table that does not exist,
 `42809` for a view, a sequence, an index or a materialized view, `42883` for
 a function without parameters that does not exist, `42P17` for a function
-that does not return `trigger`, and `42710` for a name that a trigger of the
-table has. Only a role with the `TRIGGER` privilege on the table creates a
-trigger on it. These are errors with SQLSTATE `0A000`:
+that does not return `trigger`, `42710` for a name that a trigger of the
+table has, `42703` for a name in `UPDATE OF` that no column of the table has
+(also a system column, such as `ctid`), and `42701` for a column that
+`UPDATE OF` names twice. Only a role with the `TRIGGER` privilege on the
+table creates a trigger on it. These are errors with SQLSTATE `0A000`:
 
 - `AFTER`, `INSTEAD OF`, `FOR EACH STATEMENT` (the default without `FOR
-  EACH`), `TRUNCATE`, more than one event, `UPDATE OF`, `WHEN`,
-  `REFERENCING`, `CONSTRAINT TRIGGER` and `OR REPLACE`.
+  EACH`), `TRUNCATE`, more than one event, `WHEN`, `REFERENCING`,
+  `CONSTRAINT TRIGGER` and `OR REPLACE`.
 - A trigger on a temporary table.
 - A built-in trigger function of PostgreSQL, such as
   `suppress_redundant_updates_trigger()`.

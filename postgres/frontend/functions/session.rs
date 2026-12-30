@@ -106,6 +106,11 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// of the relation with the oid `relid`. The relation exists.
     fn get_rel_persistence(&self, relid: Oid) -> Result<char>;
 
+    /// `get_attname(relid, attnum, true)` of `lsyscache.c`: the name of the
+    /// column with the number `attnum` of the relation with the oid `relid`,
+    /// or None when the relation has no such column.
+    fn get_attname(&self, relid: Oid, attnum: i16) -> Result<Option<String>>;
+
     /// `SearchSysCacheExists1(STATEXTOID, statextid)`: whether pg_statistic_ext
     /// has a row with the oid `statextid`.
     fn statistics_object_exists(&self, statextid: Oid) -> Result<bool>;
@@ -220,14 +225,16 @@ pub(crate) struct Attribute {
 }
 
 /// The columns of a row of pg_trigger that `pg_get_triggerdef_worker`
-/// reads. tursopg stores no trigger with `tgattr`, `tgconstraint`,
-/// transition tables or `tgqual`, so the row has none of these columns.
+/// reads. tursopg stores no trigger with `tgconstraint`, transition tables
+/// or `tgqual`, so the row has none of these columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerRow {
     pub(crate) tgname: String,
     pub(crate) tgrelid: Oid,
     pub(crate) tgfoid: Oid,
     pub(crate) tgtype: i16,
+    /// The numbers of the columns of `UPDATE OF`.
+    pub(crate) tgattr: Vec<i16>,
     /// The arguments in `tgargs`, without the 0 byte after each one.
     pub(crate) tgargs: Vec<String>,
 }
@@ -537,6 +544,10 @@ impl CatalogLookup for FixedSession {
     }
 
     fn get_rel_persistence(&self, _relid: Oid) -> Result<char> {
+        Err(no_catalog())
+    }
+
+    fn get_attname(&self, _relid: Oid, _attnum: i16) -> Result<Option<String>> {
         Err(no_catalog())
     }
 

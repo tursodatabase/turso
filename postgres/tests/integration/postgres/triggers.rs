@@ -74,6 +74,84 @@ fn stored_triggers_load_again_after_a_reopen(db: TempDatabase) {
     );
 }
 
+/// The load of a trigger of UPDATE OF reads the numbers of its columns in
+/// tgattr, and finds the names that the columns have now. A dropped column
+/// keeps its number, so the number of a column after it is not its position.
+#[turso_macros::test(mvcc)]
+fn update_of_triggers_load_again_after_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, b int, c int, g int GENERATED ALWAYS AS (b * 2) STORED)",
+        "INSERT INTO t (a, b, c) VALUES (1, 1, 1)",
+        "CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER skip_c BEFORE UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION skip_row()",
+        "ALTER TABLE t DROP COLUMN a",
+        "ALTER TABLE t RENAME COLUMN c TO z",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query(&conn, "SELECT tgattr::text, pg_get_triggerdef(oid) FROM pg_trigger"),
+        [[
+            Value::build_text("3"),
+            Value::build_text(
+                "CREATE TRIGGER skip_c BEFORE UPDATE OF z ON public.t FOR EACH ROW EXECUTE FUNCTION skip_row()"
+            ),
+        ]]
+    );
+    assert_eq!(row_count(&conn, "UPDATE t SET b = 2"), 1);
+    assert_eq!(row_count(&conn, "UPDATE t SET z = 2"), 0);
+    let error = conn.execute("ALTER TABLE t DROP COLUMN z").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    // A generated column in the list fires the trigger for each UPDATE.
+    conn.execute(
+        "CREATE TRIGGER skip_g BEFORE UPDATE OF g ON t FOR EACH ROW EXECUTE FUNCTION skip_row()",
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(row_count(&conn, "UPDATE t SET b = 3"), 0);
+    assert_eq!(
+        query(&conn, "SELECT b, z, g FROM t"),
+        [[Value::from_i64(2), Value::from_i64(1), Value::from_i64(4)]]
+    );
+}
+
+/// PostgreSQL 18.7 gives the same message, DETAIL and HINT. A .sqltest file
+/// compares only the message.
+#[test]
+fn drop_column_of_update_of_names_the_trigger() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, b int)",
+        "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let error = conn.execute("ALTER TABLE t DROP COLUMN b").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        "cannot drop column b of table t because other objects depend on it"
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("trigger t_keep on table t depends on column b of table t")
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+}
+
 /// Runs on a database in the MVCC journal mode too.
 #[turso_macros::test(mvcc)]
 fn a_statement_does_not_count_the_rows_that_a_trigger_skips(db: TempDatabase) {

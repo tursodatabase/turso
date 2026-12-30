@@ -3,13 +3,17 @@
 //! `pg_trigger` is a catalog of [`crate::catalog_table`]. `CREATE TRIGGER`
 //! inserts a row in its stored table with the next oid of the database, and
 //! two rows in `pg_depend`: the trigger depends on its function, and goes
-//! away with its table. `DROP TRIGGER` deletes these rows, and so does a
-//! statement that drops the table or the function. The load of the schema
-//! state reads the rows and gives each table its triggers.
+//! away with its table. A trigger of `UPDATE OF` also depends on each column
+//! of its list, so `DROP COLUMN` of such a column fails. `DROP TRIGGER`
+//! deletes these rows, and so does a statement that drops the table or the
+//! function. The load of the schema state reads the rows and gives each table
+//! its triggers.
 //!
 //! The schema state keeps each trigger as one `Arc<Trigger>` of core, with a
 //! [`PgTriggerData`]. Core knows a trigger by its `Arc`, so the state gives
 //! the same `Arc` at each call of [`turso_core::Dialect::table_triggers`].
+//! The event of a core trigger of `UPDATE OF` has the names of the columns,
+//! so `RENAME COLUMN` gives such a trigger a new `Arc` with the new name.
 //!
 //! A statement that fires such a trigger runs the body that
 //! [`crate::plpgsql`] compiles from the trigger function.
@@ -25,8 +29,9 @@ use turso_core::{
 };
 use turso_pg_catalog::{column_position, CatalogTable, PgClass, PgTrigger, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::errcodes::{
-    ERRCODE_DUPLICATE_OBJECT, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_OBJECT_DEFINITION,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::PgFunctionTarget;
 use turso_pg_parser::triggers::{
@@ -34,6 +39,7 @@ use turso_pg_parser::triggers::{
     TRIGGER_TYPE_INSERT, TRIGGER_TYPE_ROW, TRIGGER_TYPE_UPDATE,
 };
 
+use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
 use crate::classes::{class_catalog, relation_kind_of_letter, ClassCatalog, RelationClass};
@@ -72,6 +78,9 @@ pub(crate) struct PgTriggerData {
     function_oid: i64,
     /// `tgargs`: the arguments that the trigger gives the function.
     arguments: Vec<String>,
+    /// `tgattr`: the numbers of the columns of `UPDATE OF`, in the order of
+    /// the statement. Empty for a trigger without `UPDATE OF`.
+    pub(crate) columns: Vec<AttrNumber>,
 }
 
 impl PgTriggerData {
@@ -168,6 +177,23 @@ impl TableTriggers {
         }
         renamed
     }
+
+    /// Gives the column with the number `number` the name `new_name` in the
+    /// events that name it. The event of a trigger of `UPDATE OF` names the
+    /// columns of tgattr in the same order. A trigger that a copy of the
+    /// schema shares gets a new `Arc`.
+    pub(crate) fn rename_column(&mut self, number: AttrNumber, new_name: &str) {
+        for trigger in &mut self.0 {
+            let data = PgTriggerData::of(trigger).expect("a trigger of pg_trigger has its data");
+            let Some(index) = data.columns.iter().position(|column| *column == number) else {
+                continue;
+            };
+            // The event of a list with a generated column names no column.
+            if let ast::TriggerEvent::UpdateOf(names) = &mut Arc::make_mut(trigger).event {
+                names[index] = ast::Name::exact(new_name.to_string());
+            }
+        }
+    }
 }
 
 /// The query that reads the rows of the stored table of `pg_trigger` in the
@@ -177,21 +203,23 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .has_table(NamespaceId::ROOT, PgTrigger::NAME)
         .then(|| {
             format!(
-                "SELECT oid, tgrelid, tgname, tgfoid, tgtype, tgnargs, tgargs FROM {} ORDER BY oid",
+                "SELECT oid, tgrelid, tgname, tgfoid, tgtype, tgnargs, tgargs, tgattr FROM {} ORDER BY oid",
                 PgTrigger::NAME
             )
         })
 }
 
 /// The oid of the table of `row`, a row that [`schema_state_query`] read,
-/// and the name, the event and the data of its trigger. Stored rows are
-/// input from disk, so an invalid row is corruption.
+/// and the name, the event and the data of its trigger. The event of a
+/// trigger of `UPDATE OF` is `UPDATE`: [`fired_event`] gives the event of
+/// core. Stored rows are input from disk, so an invalid row is
+/// corruption.
 pub(crate) fn trigger_from_row(
     row: &[Value],
 ) -> Result<(i64, String, ast::TriggerEvent, PgTriggerData)> {
     let corrupt =
         || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgTrigger::NAME));
-    let [Value::Numeric(Numeric::Integer(oid)), Value::Numeric(Numeric::Integer(table_oid)), Value::Text(name), Value::Numeric(Numeric::Integer(function_oid)), Value::Numeric(Numeric::Integer(tgtype)), Value::Numeric(Numeric::Integer(count)), Value::Text(arguments)] =
+    let [Value::Numeric(Numeric::Integer(oid)), Value::Numeric(Numeric::Integer(table_oid)), Value::Text(name), Value::Numeric(Numeric::Integer(function_oid)), Value::Numeric(Numeric::Integer(tgtype)), Value::Numeric(Numeric::Integer(count)), Value::Text(arguments), Value::Text(tgattr)] =
         row
     else {
         return Err(corrupt());
@@ -210,10 +238,24 @@ pub(crate) fn trigger_from_row(
     let arguments = parse_arguments(arguments.as_str())
         .filter(|arguments| i64::try_from(arguments.len()).ok() == Some(*count))
         .ok_or_else(corrupt)?;
+    // Each value of tgattr is the number of a column. Only indkey has 0, for
+    // an expression.
+    let columns: Vec<AttrNumber> = crate::indexes::column_numbers_of_vector(tgattr.as_str())
+        .and_then(|numbers| numbers.into_iter().collect())
+        .ok_or_else(corrupt)?;
+    // Only an UPDATE trigger has columns, and its list names a column once.
+    let repeats = columns
+        .iter()
+        .enumerate()
+        .any(|(i, number)| columns[..i].contains(number));
+    if repeats || (!columns.is_empty() && event != ast::TriggerEvent::Update) {
+        return Err(corrupt());
+    }
     let data = PgTriggerData {
         oid: *oid,
         function_oid: *function_oid,
         arguments,
+        columns,
     };
     Ok((*table_oid, name.as_str().to_string(), event, data))
 }
@@ -232,12 +274,13 @@ fn parse_arguments(text: &str) -> Option<Vec<String>> {
 }
 
 /// Checks a CREATE TRIGGER statement as PostgreSQL does, and returns its
-/// table and its function. As in PostgreSQL, the checks are of the kind of
-/// the relation, the privileges, the function and then the name.
+/// table, its function and the numbers of the columns of `UPDATE OF`. As in
+/// PostgreSQL, the checks are of the kind of the relation, the privileges,
+/// the function, the name and then the columns.
 fn check_create<'a>(
     ctx: &CmdContext<'a>,
     stmt: &PgCreateTriggerStmt,
-) -> Result<(&'a RelationClass, Arc<SqlFunction>)> {
+) -> Result<(&'a RelationClass, Arc<SqlFunction>, Vec<AttrNumber>)> {
     let (conn, schema) = (ctx.connection, ctx.schema);
     let Some(class) = find_table(conn, schema, &stmt.table, false)? else {
         let builtin = builtin_relation(&stmt.table)
@@ -294,7 +337,49 @@ fn check_create<'a>(
             None,
         ));
     }
-    Ok((class, function))
+    let columns = update_of_columns(schema, class, &stmt.event)?;
+    Ok((class, function, columns))
+}
+
+/// The numbers of the columns of `UPDATE OF` in `event`, the event of a
+/// trigger on the table of `class`. Fails as CreateTriggerFiringOn of
+/// PostgreSQL does for a name that no column of the table has, also the name
+/// of a system column, and for a column that the list names twice.
+fn update_of_columns(
+    schema: &Schema,
+    class: &RelationClass,
+    event: &ast::TriggerEvent,
+) -> Result<Vec<AttrNumber>> {
+    let ast::TriggerEvent::UpdateOf(names) = event else {
+        return Ok(Vec::new());
+    };
+    let engine_name = class.engine_name.as_deref().unwrap_or(&class.relname);
+    let table = schema
+        .get_btree_table(class.relnamespace, engine_name)
+        .expect("the schema has the table of a class row");
+    let mut numbers = Vec::new();
+    for name in names.iter().map(ast::Name::as_str) {
+        let Some((position, _)) = table.get_column(name) else {
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_COLUMN,
+                format!(
+                    "column \"{name}\" of relation \"{}\" does not exist",
+                    class.relname
+                ),
+                None,
+            ));
+        };
+        let number = class.columns.number(position);
+        if numbers.contains(&number) {
+            return Err(sqlstate_error(
+                ERRCODE_DUPLICATE_COLUMN,
+                format!("column \"{name}\" specified more than once"),
+                None,
+            ));
+        }
+        numbers.push(number);
+    }
+    Ok(numbers)
 }
 
 /// Refuses a relation of `kind` with the error of PostgreSQL's CREATE
@@ -493,7 +578,9 @@ pub(crate) fn emit_create(
     ctx: &CmdContext<'_>,
     create: &PgCreateTriggerStmt,
 ) -> Result<()> {
-    let (class, function) = check_create(ctx, create)?;
+    let (class, function, columns) = check_create(ctx, create)?;
+    let event = fired_event(ctx.schema, class, create.event.clone(), &columns)
+        .expect("the table has the columns that CREATE TRIGGER checked");
     let function_oid = function.oid;
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgTrigger>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
@@ -518,11 +605,12 @@ pub(crate) fn emit_create(
         program.emit_int(value, row.column(column));
     }
     // A row holds each value as PostgreSQL prints it: the trigger is
-    // enabled (`O`), and its tgattr is an empty int2vector.
+    // enabled (`O`), and its tgattr is an int2vector.
+    let numbers: Vec<i64> = columns.iter().map(|number| number.stored()).collect();
     let texts = [
         (TGNAME_COLUMN, create.name.clone()),
         (TGENABLED_COLUMN, "O".to_string()),
-        (TGATTR_COLUMN, String::new()),
+        (TGATTR_COLUMN, crate::indexes::vector_text(&numbers)),
         (TGARGS_COLUMN, stored_arguments(&create.arguments)),
     ];
     for (column, value) in texts {
@@ -539,6 +627,14 @@ pub(crate) fn emit_create(
         crate::classes::emit_set_has_triggers(program, ctx.schema, class)?;
     }
     let trigger = ObjectAddress::trigger(Oid::Register(row.rowid));
+    let table = Oid::Value(class.oid);
+    // As in PostgreSQL, a trigger of UPDATE OF also depends on each column of
+    // its list, so DROP COLUMN of such a column fails without CASCADE.
+    let column_dependencies = columns.iter().map(|number| Dependency {
+        dependent: trigger,
+        referenced: ObjectAddress::column(table, *number),
+        kind: DependencyKind::Normal,
+    });
     depends::emit_dependencies(
         program,
         ctx.schema,
@@ -550,23 +646,65 @@ pub(crate) fn emit_create(
             },
             Dependency {
                 dependent: trigger,
-                referenced: ObjectAddress::relation(Oid::Value(class.oid)),
+                referenced: ObjectAddress::relation(table),
                 kind: DependencyKind::Auto,
             },
-        ],
+        ]
+        .into_iter()
+        .chain(column_dependencies),
     )?;
     emit_catalog_apply(
         program,
         TriggerCreated {
             table_oid: class.oid,
             name: create.name.clone(),
-            event: create.event.clone(),
+            event,
             function_oid,
             arguments: create.arguments.to_vec(),
+            columns,
         },
         vec![row.rowid],
     );
     Ok(())
+}
+
+/// The event on which core fires a trigger on `event` of the table of
+/// `class`, whose `tgattr` is `columns`. None when the table does not have
+/// one of the columns.
+pub(crate) fn fired_event(
+    schema: &Schema,
+    class: &RelationClass,
+    event: ast::TriggerEvent,
+    columns: &[AttrNumber],
+) -> Option<ast::TriggerEvent> {
+    if columns.is_empty() {
+        return Some(event);
+    }
+    let table = schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
+    let columns = columns
+        .iter()
+        .map(|number| table.columns().get(class.columns.position(*number)?))
+        .collect::<Option<Vec<_>>>()?;
+    // FIXME(pg-triggers): TriggerEnabled of trigger.c fires a trigger of
+    // UPDATE OF when its list has a column of ExecGetAllUpdatedCols. These are
+    // the columns that the UPDATE sets, and the generated columns that
+    // ExecInitGenerated of nodeModifyTable.c adds. When the table has a
+    // BEFORE UPDATE trigger FOR EACH ROW, ExecInitGenerated adds each
+    // generated column. tursopg stores only BEFORE triggers FOR EACH ROW, so
+    // a generated column in the list makes the trigger fire for each UPDATE
+    // of the table. Core fires a trigger of UPDATE OF only by the columns that
+    // the statement sets. An AFTER trigger needs the general rule: without a
+    // BEFORE UPDATE trigger FOR EACH ROW, ExecInitGenerated adds only the
+    // generated columns that read a column that the UPDATE sets. A list of the
+    // updated columns of PostgreSQL, which core compares with the list of the
+    // trigger, would replace this.
+    if columns.iter().any(|column| column.is_generated()) {
+        return Some(ast::TriggerEvent::Update);
+    }
+    let names = columns
+        .iter()
+        .map(|column| ast::Name::exact(column.name.clone()));
+    Some(ast::TriggerEvent::UpdateOf(names.collect()))
 }
 
 /// Checks `DROP TRIGGER` and emits the bytecode that drops the trigger.
@@ -598,8 +736,7 @@ fn trigger_type(event: &ast::TriggerEvent) -> i64 {
     let event = match event {
         ast::TriggerEvent::Insert => TRIGGER_TYPE_INSERT,
         ast::TriggerEvent::Delete => TRIGGER_TYPE_DELETE,
-        ast::TriggerEvent::Update => TRIGGER_TYPE_UPDATE,
-        ast::TriggerEvent::UpdateOf(_) => unreachable!("tursopg refuses UPDATE OF in a trigger"),
+        ast::TriggerEvent::Update | ast::TriggerEvent::UpdateOf(_) => TRIGGER_TYPE_UPDATE,
     };
     i64::from(TRIGGER_TYPE_ROW | TRIGGER_TYPE_BEFORE | event)
 }
@@ -693,6 +830,11 @@ pub(crate) fn trigger_row(classes: &ClassCatalog, oid: i64) -> Option<TriggerRow
         tgrelid: oid(class.oid),
         tgfoid: oid(data.function_oid),
         tgtype: i16::try_from(trigger_type(&trigger.event)).expect("tgtype has 16 bits"),
+        tgattr: data
+            .columns
+            .iter()
+            .map(|number| i16::try_from(number.stored()).expect("a column number has 16 bits"))
+            .collect(),
         tgargs: data.arguments.clone(),
     })
 }
@@ -718,9 +860,12 @@ fn stored_triggers(
 struct TriggerCreated {
     table_oid: i64,
     name: String,
+    /// The event on which core fires the trigger.
     event: ast::TriggerEvent,
     function_oid: i64,
     arguments: Vec<String>,
+    /// `tgattr`.
+    columns: Vec<AttrNumber>,
 }
 
 impl CatalogApply for TriggerCreated {
@@ -734,6 +879,7 @@ impl CatalogApply for TriggerCreated {
             oid: *oid,
             function_oid: self.function_oid,
             arguments: self.arguments.clone(),
+            columns: self.columns.clone(),
         };
         change_schema_state(schema, |state| {
             let classes = Arc::make_mut(&mut state.classes);
@@ -767,6 +913,11 @@ mod tests {
     use super::*;
 
     fn row(tgtype: i64, count: i64, arguments: &str) -> Vec<Value> {
+        row_with_columns(tgtype, count, arguments, "")
+    }
+
+    /// A row of a trigger whose `tgattr` is `columns`.
+    fn row_with_columns(tgtype: i64, count: i64, arguments: &str, columns: &str) -> Vec<Value> {
         vec![
             Value::from_i64(16390),
             Value::from_i64(16384),
@@ -775,6 +926,7 @@ mod tests {
             Value::from_i64(tgtype),
             Value::from_i64(count),
             Value::build_text(arguments.to_string()),
+            Value::build_text(columns.to_string()),
         ]
     }
 
@@ -792,6 +944,20 @@ mod tests {
         assert_eq!(data.oid, 16390);
         assert_eq!(data.function_oid, 16385);
         assert_eq!(data.arguments, arguments);
+        assert!(data.columns.is_empty());
+    }
+
+    #[test]
+    fn a_row_of_update_of_reads_back_its_columns_in_their_order() {
+        let numbers = [3, 1].map(|number| AttrNumber::from_stored(number).unwrap());
+        let stored = crate::indexes::vector_text(&numbers.map(AttrNumber::stored));
+        assert_eq!(stored, "3 1");
+
+        let (_, _, event, data) =
+            trigger_from_row(&row_with_columns(19, 0, "\\x", &stored)).unwrap();
+
+        assert_eq!(event, ast::TriggerEvent::Update);
+        assert_eq!(data.columns, numbers);
     }
 
     #[test]
@@ -809,6 +975,13 @@ mod tests {
             row(7, 0, ""),
             row(7, 1, "\\x610"),
             row(7, 1, "\\x6g00"),
+            // A column of an INSERT trigger, a column named twice, and text
+            // that is not the numbers of columns.
+            row_with_columns(7, 0, "\\x", "1"),
+            row_with_columns(19, 0, "\\x", "1 2 1"),
+            row_with_columns(19, 0, "\\x", "0"),
+            row_with_columns(19, 0, "\\x", "-1"),
+            row_with_columns(19, 0, "\\x", "1,2"),
         ] {
             assert!(
                 matches!(trigger_from_row(&invalid), Err(LimboError::Corrupt(_))),
@@ -818,6 +991,9 @@ mod tests {
         let mut no_oid = row(7, 0, "\\x");
         no_oid[0] = Value::from_i64(0);
         assert!(trigger_from_row(&no_oid).is_err());
+        let mut no_columns = row(7, 0, "\\x");
+        no_columns.pop();
+        assert!(trigger_from_row(&no_columns).is_err());
         assert!(trigger_from_row(&row(11, 0, "\\x")).is_ok());
     }
 }

@@ -47,11 +47,15 @@ pub(crate) fn write_trigger_body(
         "tursopg stores only BEFORE triggers in pg_trigger"
     );
     match (&trigger.event, returned) {
-        (TriggerEvent::UpdateOf(_), _) => unreachable!("tursopg refuses UPDATE OF in a trigger"),
         // The statement writes or deletes the row.
-        (TriggerEvent::Insert | TriggerEvent::Update, ReturnedRow::New)
+        (
+            TriggerEvent::Insert | TriggerEvent::Update | TriggerEvent::UpdateOf(_),
+            ReturnedRow::New,
+        )
         | (TriggerEvent::Delete, ReturnedRow::Old) => Ok(()),
-        (TriggerEvent::Update, ReturnedRow::Old) => keep_old_row(trigger, builder),
+        (TriggerEvent::Update | TriggerEvent::UpdateOf(_), ReturnedRow::Old) => {
+            keep_old_row(trigger, builder)
+        }
         // The statement does not write or delete the row, and the later
         // triggers of the row do not run, as when a BEFORE trigger of
         // PostgreSQL returns NULL.

@@ -331,8 +331,8 @@ fn pg_get_triggerdef_ext(call: &Call<'_>) -> Result<Value> {
 }
 
 /// `pg_get_triggerdef_worker`: the text of the trigger `trigid`, or NULL
-/// when no trigger has the oid. tursopg stores no trigger with columns
-/// after UPDATE OF, a constraint, transition tables or WHEN (see
+/// when no trigger has the oid. tursopg stores no trigger with a
+/// constraint, transition tables or WHEN (see
 /// [`crate::functions::session::TriggerRow`]), so the text has none of
 /// these parts.
 fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Result<Value> {
@@ -367,10 +367,21 @@ fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Resul
     ];
     let mut findx = 0;
     for (event, name) in events {
-        if tgtype & event != 0 {
-            buf.push_str(if findx > 0 { " OR " } else { " " });
-            buf.push_str(name);
-            findx += 1;
+        if tgtype & event == 0 {
+            continue;
+        }
+        buf.push_str(if findx > 0 { " OR " } else { " " });
+        buf.push_str(name);
+        findx += 1;
+        if event == TRIGGER_TYPE_UPDATE && !trigrec.tgattr.is_empty() {
+            buf.push_str(" OF ");
+            for (i, &attnum) in trigrec.tgattr.iter().enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                let attname = get_attname(session, trigrec.tgrelid, attnum)?;
+                buf.push_str(&quote_identifier(&attname, quote_all_identifiers(call)));
+            }
         }
     }
 
@@ -398,6 +409,17 @@ fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Resul
     // We deliberately do not put semi-colon at end.
     buf.push(')');
     Ok(datum::text(buf))
+}
+
+/// `get_attname(relid, attnum, false)`: the name of the column `attnum` of
+/// the relation `relid`, which exists.
+fn get_attname(session: &dyn Session, relid: Oid, attnum: i16) -> Result<String> {
+    session.get_attname(relid, attnum)?.ok_or_else(|| {
+        ereport(
+            ERRCODE_INTERNAL_ERROR,
+            format!("cache lookup failed for attribute {attnum} of relation {relid}"),
+        )
+    })
 }
 
 /// `generate_relation_name` without the names of WITH queries: the name of

@@ -537,8 +537,12 @@ impl ClassCatalog {
     }
 
     /// Gives the tables their triggers from `rows`, the rows that
-    /// [`triggers::schema_state_query`] read.
-    pub(crate) fn set_triggers(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
+    /// [`triggers::schema_state_query`] read. `schema` has the tables.
+    pub(crate) fn set_triggers(
+        &mut self,
+        schema: &Schema,
+        rows: &[Vec<Value>],
+    ) -> turso_core::Result<()> {
         for row in rows {
             let (table_oid, name, event, data) = triggers::trigger_from_row(row)?;
             let corrupt = |problem: &str| {
@@ -555,6 +559,8 @@ impl ClassCatalog {
                 return Err(corrupt("which has another trigger of the name"));
             }
             let table_name = table.engine_name.clone().unwrap_or_default();
+            let event = triggers::fired_event(schema, table, event, &data.columns)
+                .ok_or_else(|| corrupt("which does not have a column of its UPDATE OF"))?;
             table.reltriggers.push(name, event, data, &table_name);
         }
         Ok(())
@@ -2426,7 +2432,9 @@ fn emit_dropped_column_privileges(
 /// in its row, and the schema state has them under the new name. A column
 /// that keeps its name changes no row. The row of an owned sequence in
 /// pg_depend has the number of the column that owns it, which a new name
-/// does not change.
+/// does not change. So do the rows of the triggers of `UPDATE OF` in
+/// pg_trigger and pg_depend, and the schema state gives these triggers the
+/// new name.
 fn rename_column_in_class_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -2454,15 +2462,21 @@ fn rename_column_in_class_rows(
     class
         .columns
         .refuse_name_of_dropped_column(&class.relname, new_name)?;
+    let number = class.columns.number(position);
     attributes::emit_update_attributes(
         program,
         ctx.schema,
         class.oid,
-        vec![attributes::renamed(
-            ColumnRef::Number(class.columns.number(position)),
-            new_name,
-        )],
+        vec![attributes::renamed(ColumnRef::Number(number), new_name)],
     )?;
+    if !class.reltriggers.is_empty() {
+        let renamed = TriggerColumnRenamed {
+            table_oid: class.oid,
+            number,
+            new_name: new_name.to_string(),
+        };
+        emit_catalog_apply(program, renamed, vec![]);
+    }
     // As in PostgreSQL, the key of an index that is the column keeps its
     // name: renameatt changes only the row of the column of the table.
     if class.attacls.get(old_name).is_some() {
@@ -2476,6 +2490,26 @@ fn rename_column_in_class_rows(
         );
     }
     Ok(())
+}
+
+/// A column that RENAME COLUMN gave a new name, on a table with triggers.
+#[derive(Debug)]
+struct TriggerColumnRenamed {
+    table_oid: i64,
+    number: AttrNumber,
+    new_name: String,
+}
+
+impl CatalogApply for TriggerColumnRenamed {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
+        change_schema_state(schema, |state| {
+            let classes = Arc::make_mut(&mut state.classes);
+            classes.change_triggers(self.table_oid, |triggers, _| {
+                triggers.rename_column(self.number, &self.new_name)
+            });
+            Ok(())
+        })
+    }
 }
 
 /// Writes the class rows that one statement changes, with a writer that it
