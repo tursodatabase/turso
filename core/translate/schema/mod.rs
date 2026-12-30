@@ -1,4 +1,5 @@
 mod sqlite_schema_alter_rows;
+pub(crate) mod sqlite_schema_alter_text;
 mod sqlite_schema_rows;
 
 pub use sqlite_schema_rows::SqliteCatalog;

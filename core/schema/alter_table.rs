@@ -1126,6 +1126,68 @@ fn one_select_has_explicit_alias(
     })
 }
 
+/// Renames the table `normalized_from` to `to` in a view. In a database
+/// with namespaces, `unqualified_names_table` says whether the view is in
+/// the table's namespace, and `table_qualifiers` are the names of that
+/// namespace; without namespaces both are ignored.
+pub(crate) fn rewrite_view_for_table_rename(
+    rules: &dyn IdentRules,
+    view: ast::Stmt,
+    normalized_from: &str,
+    to: &str,
+    unqualified_names_table: bool,
+    table_qualifiers: Option<&[String]>,
+) -> Option<(String, ast::Select)> {
+    let ast::Stmt::CreateView {
+        temporary,
+        if_not_exists,
+        view_name,
+        columns,
+        mut select,
+    } = view
+    else {
+        panic!("rewrite_view_for_table_rename called with a statement that is not CREATE VIEW");
+    };
+    let old_select = select.clone();
+    match table_qualifiers {
+        Some(qualifiers) => rewrite_select_namespace_table_refs(
+            rules,
+            &mut select,
+            normalized_from,
+            to,
+            unqualified_names_table,
+            qualifiers,
+        ),
+        None => rewrite_select_table_refs(rules, &mut select, normalized_from, to),
+    }
+    if select == old_select {
+        return None;
+    }
+    let new_sql = ast::Stmt::CreateView {
+        temporary,
+        if_not_exists,
+        view_name,
+        columns,
+        select: select.clone(),
+    }
+    .to_string();
+    Some((new_sql, select))
+}
+
+/// The qualifiers that name `namespace` in the body of a view, or None when
+/// the database has no namespaces and any qualifier may name a table.
+pub(crate) fn table_qualifiers(schema: &Schema, namespace: NamespaceId) -> Option<Vec<String>> {
+    if !schema.supports_namespaces() {
+        return None;
+    }
+    let name = if namespace.is_root() {
+        Some("main")
+    } else {
+        schema.namespace_name(namespace)
+    };
+    Some(name.into_iter().map(str::to_string).collect())
+}
+
 pub fn rewrite_select_table_refs(
     rules: &dyn IdentRules,
     select: &mut ast::Select,
