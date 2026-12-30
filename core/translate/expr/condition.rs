@@ -462,6 +462,11 @@ fn resolver_with_operand<'a>(
     let Some(ComputedOperand { expr, reg }) = operand else {
         return Ok(None);
     };
+    // The columns of a row that a statement writes are in registers already. The fork of the
+    // resolver costs more than it saves for the condition of a partial index on them.
+    if matches!(expr, ast::Expr::Column { table, .. } if table.is_self_table()) {
+        return Ok(None);
+    }
     // A cache that is not enabled yet has expressions for registers that nothing has written.
     let cache_is_usable =
         resolver.expr_to_reg_cache_enabled || resolver.expr_to_reg_cache.is_empty();
