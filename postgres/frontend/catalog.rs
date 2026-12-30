@@ -4872,6 +4872,11 @@ mod tests {
             for (name, kind) in catalog_names.iter().zip(at_open) {
                 assert_ne!(kind, "missing", "{name}");
             }
+            assert!(conn
+                .inner()
+                .current_schema()
+                .get_btree_table(NamespaceId::ROOT, "pg_extension")
+                .is_some());
             assert_eq!(
                 conn.prepare("SELECT setting FROM pg_settings WHERE name = 'search_path'")
                     .unwrap()
