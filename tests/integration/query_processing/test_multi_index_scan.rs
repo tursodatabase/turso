@@ -105,7 +105,8 @@ WHERE t4.b = 8"
     }
 
     // The optimization itself still applies where it is sound: the same OR
-    // condition over an inner join.
+    // condition over an inner join. t3 and t4 cost the same in each order, so
+    // they keep the order of the statement, and t4 gets the scan.
     let inner = "SELECT count(*) FROM t1 \
 JOIN t3 ON t1.a = t3.a \
 JOIN t4 ON t3.b = t4.b OR t3.c = t4.c";
@@ -113,7 +114,7 @@ JOIN t4 ON t3.b = t4.b OR t3.c = t4.c";
         &conn,
         &format!("EXPLAIN QUERY PLAN {inner}")
     ))
-    .has_step_containing("MULTI-INDEX OR t3");
+    .has_step_containing("MULTI-INDEX OR t4");
     assert_that!(limbo_exec_rows(&conn, inner)).is_equal_to(sqlite_exec_rows(&sqlite_conn, inner));
 }
 

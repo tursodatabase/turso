@@ -72,8 +72,6 @@ pub(super) struct LogicalExpr {
 pub(super) struct Winner {
     /// The best plan, as a position in the plans of the memo.
     plan: Option<u32>,
-    /// How many plans were the best plan, one after the other.
-    plan_changes: u32,
     /// The search looked at each plan of the expression that costs less than
     /// this limit. It is `None` before the first search.
     searched_limit: Option<Cost>,
@@ -230,12 +228,6 @@ impl Memo {
                 self.expr_mut(expr).winner.plan = Some(self.plans.len() as u32 - 1);
             }
         }
-        self.expr_mut(expr).winner.plan_changes += 1;
-    }
-
-    /// How many plans were the best plan of `expr`, one after the other.
-    pub(super) fn plan_changes(&self, expr: ExprId) -> u32 {
-        self.expr(expr).winner.plan_changes
     }
 
     /// Record that the search looked at each plan of `expr` that costs less

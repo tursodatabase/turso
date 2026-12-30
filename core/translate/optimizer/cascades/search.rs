@@ -9,7 +9,6 @@
 //! and the physical properties that the plan must have, and it gives a plan
 //! or a failure.
 
-use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 
 use crate::translate::optimizer::{
@@ -22,7 +21,7 @@ use crate::translate::planner::TableMask;
 use crate::{turso_assert, turso_debug_assert, Result};
 
 use super::memo::{ExprId, GroupId, LogicalOp, Memo};
-use super::rules::{Guidance, RuleId, TransformationRule, TRANSFORMATION_RULES};
+use super::rules::{Guidance, MemoSize, RuleId, TransformationRule, TRANSFORMATION_RULES};
 
 /// One search for the best plan that joins all tables of a statement.
 pub(super) struct Search<'s, 'a, 'p> {
@@ -30,7 +29,7 @@ pub(super) struct Search<'s, 'a, 'p> {
     join: &'s JoinSearch<'a, 'p>,
     /// The member of each table in a join order.
     members: &'s [JoinOrderMember],
-    guidance: &'s Guidance<'s>,
+    guidance: &'s Guidance,
     memo: Memo,
     /// The tasks that are not done. The search does the last one first.
     tasks: Vec<Task>,
@@ -42,8 +41,24 @@ pub(super) struct Search<'s, 'a, 'p> {
     /// The expressions that one transformation rule made. The search uses
     /// this list again for each rule.
     new_exprs: Vec<ExprId>,
-    /// The number of tasks that the search did.
+    /// The number of tasks that the search did. A plan that the search
+    /// costed counts as [MemoSize::TASKS_TO_COST_PLAN] tasks.
     tasks_done: u64,
+    /// The search stops when it did this number of tasks.
+    max_tasks: u64,
+    /// The number of plans that the search costed.
+    plans_costed: u32,
+    /// The group of the join of all tables, after [Search::optimize] starts.
+    root: Option<GroupId>,
+    /// A plan of all tables is useful only if it costs less than this limit.
+    /// It starts as the limit of [Search::optimize]. Each better plan of all
+    /// tables lowers it for the tasks that are not done. This is the update
+    /// of the upper bound in "Exploiting Upper and Lower Bounds in Top-Down
+    /// Query Optimization" (Shapiro and others, 2001), figure 4.
+    ///
+    /// The limit is the same for each task, so it never grows for a group,
+    /// and the search never looks at a group again with a higher limit.
+    limit_of_root: Cost,
 }
 
 /// The physical property that a task needs from the plan of a group.
@@ -99,8 +114,9 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
     pub(super) fn new(
         join: &'s JoinSearch<'a, 'p>,
         members: &'s [JoinOrderMember],
-        guidance: &'s Guidance<'s>,
+        guidance: &'s Guidance,
         access_methods: &'s mut Vec<AccessMethod>,
+        max_tasks: u64,
     ) -> Result<Self> {
         Ok(Search {
             join,
@@ -112,6 +128,10 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
             join_order: Vec::with_capacity(members.len()),
             new_exprs: Vec::new(),
             tasks_done: 0,
+            max_tasks,
+            plans_costed: 0,
+            root: None,
+            limit_of_root: Cost(f64::INFINITY),
         })
     }
 
@@ -128,31 +148,46 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
 
     /// Find, for each table that can be the last table, the best plan of
     /// `group` that costs less than `limit`.
-    pub(super) fn optimize(&mut self, group: GroupId, limit: Cost) -> Result<()> {
+    ///
+    /// Return `false` if the search stopped because it did the largest
+    /// number of tasks that it can do. The memo then does not have the best
+    /// plans.
+    pub(super) fn optimize(&mut self, group: GroupId, limit: Cost) -> Result<bool> {
+        self.root = Some(group);
+        self.limit_of_root = limit;
         self.tasks.push(Task::OptimizeGroup {
             group,
             required: Required::EachLastTable,
             limit,
         });
         while let Some(task) = self.tasks.pop() {
+            // The limit is a number of tasks and not a time, so the search
+            // gives the same plan on each run (section 2.4 of the
+            // monograph).
+            if self.tasks_done >= self.max_tasks {
+                self.tasks.clear();
+                return Ok(false);
+            }
             self.tasks_done += 1;
             match task {
                 Task::OptimizeGroup {
                     group,
                     required,
                     limit,
-                } => self.optimize_group(group, required, limit),
+                } => self.optimize_group(group, required, self.lowered(limit)),
                 Task::ExploreGroup { group } => self.explore_group(group),
                 Task::ExploreExpr { expr } => self.explore_expr(expr),
-                Task::OptimizeExpr { expr, limit } => self.optimize_expr(expr, limit),
+                Task::OptimizeExpr { expr, limit } => self.optimize_expr(expr, self.lowered(limit)),
                 Task::Transform { expr, rule } => self.transform(expr, rule)?,
-                Task::Implement { expr, rule, limit } => self.implement(expr, rule, limit),
+                Task::Implement { expr, rule, limit } => {
+                    self.implement(expr, rule, self.lowered(limit))
+                }
                 Task::OptimizeInputs {
                     expr,
                     next_left_expr,
                     waited,
                     limit,
-                } => self.optimize_inputs(expr, next_left_expr, waited, limit)?,
+                } => self.optimize_inputs(expr, next_left_expr, waited, self.lowered(limit))?,
             }
         }
         tracing::debug!(
@@ -160,47 +195,62 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
             groups = self.memo.group_count(),
             expressions = self.memo.expr_count(),
             tasks = self.tasks_done,
+            plans_costed = self.plans_costed,
+            max_plans_costed = self.guidance.memo_size().costed_plans,
             "join search done"
         );
-        Ok(())
+        Ok(true)
     }
 
-    /// The best plan of all tables: `written_plan`, or a plan of the search
-    /// for `group` that costs less than `written_plan` and less than `limit`.
+    pub(super) fn tasks_done(&self) -> u64 {
+        self.tasks_done
+    }
+
+    /// The best plan of all tables: `quick_plan`, or a plan of the search for
+    /// `group` that costs less than `quick_plan` and less than `limit`.
+    ///
+    /// Two plans of the search can cost the same. The order of the result
+    /// rows of a statement without ORDER BY depends on the plan, so a fixed
+    /// rule decides: the plan whose last table has the highest number in the
+    /// FROM clause wins. [Search::join_table] decides between the plans of
+    /// the tables before the last table in the same way. Thus tables that
+    /// cost the same in each order keep the order of the statement. The rule
+    /// is from this implementation. It makes the plan of a statement
+    /// independent of the cost limit of the search, and thus of the quick
+    /// plans.
     pub(super) fn best_plan(
         &self,
         group: GroupId,
-        written_plan: Option<JoinN>,
+        quick_plan: Option<JoinN>,
         limit: Cost,
     ) -> Option<JoinN> {
-        // Two plans with different last tables can cost the same. The search
-        // before this one kept the plans in a hash map with the last table
-        // as the key, and the first plan in the order of the map won. The
-        // order of the result rows of a statement without ORDER BY depends
-        // on the plan, so the same map decides here.
-        let mut plan_of_last_table: HashMap<usize, &JoinN> = HashMap::default();
+        let mut best_plan = quick_plan.as_ref();
+        let mut best_plan_is_of_search = false;
+        // The expressions of a group are in the order of their last table.
         for &expr in &self.memo.group(group).exprs {
-            if let (Some(plan), Some(last_table)) =
-                (self.memo.plan(expr), self.memo.last_table(expr))
-            {
-                // That search put each better plan of a last table into the
-                // map. A map can grow at each put, also when the key is
-                // already there, and a map that grows changes its order.
-                for _ in 0..self.memo.plan_changes(expr) {
-                    plan_of_last_table.insert(last_table, plan);
-                }
-            }
-        }
-        let mut best_plan = written_plan;
-        for plan in plan_of_last_table.into_values() {
-            if limit <= plan.cost {
+            let Some(plan) = self.memo.plan(expr) else {
                 continue;
-            }
-            if best_plan.as_ref().is_none_or(|best| plan.cost < best.cost) {
-                best_plan = Some(plan.clone());
+            };
+            let is_better = plan.cost < limit
+                && best_plan.is_none_or(|best| {
+                    plan.cost < best.cost || (best_plan_is_of_search && plan.cost == best.cost)
+                });
+            if is_better {
+                best_plan = Some(plan);
+                best_plan_is_of_search = true;
             }
         }
-        best_plan
+        best_plan.cloned()
+    }
+
+    /// The limit of a task that was made with `limit`: plans of all tables
+    /// that the search found after it made the task can lower the limit.
+    fn lowered(&self, limit: Cost) -> Cost {
+        if self.limit_of_root < limit {
+            self.limit_of_root
+        } else {
+            limit
+        }
     }
 
     fn optimize_group(&mut self, group: GroupId, required: Required, limit: Cost) {
@@ -351,6 +401,8 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
             original_idx: table,
             is_outer: false,
         });
+        self.plans_costed += 1;
+        self.tasks_done += MemoSize::TASKS_TO_COST_PLAN;
         let plan = join_lhs_and_rhs(
             self.join,
             None,
@@ -423,19 +475,29 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
             let Some(lhs) = self.memo.plan(left_expr) else {
                 continue;
             };
+            // A join costs more than its left input. The plan of the left
+            // input can cost more than the limit when the search found it
+            // before a plan of all tables lowered the limit.
+            if lhs.cost > limit {
+                continue;
+            }
 
             self.join_order.clear();
             self.join_order
                 .extend(lhs.table_numbers().map(|table| self.members[table]));
             self.join_order.push(self.members[rhs_table]);
 
-            // A plan below the limit replaces the winner only if it costs
-            // less. Plans with the same cost: the first one stays.
+            // A plan below the limit replaces the winner if it does not
+            // cost more. Plans with the same cost: the last one stays. Its
+            // left input ends with a later table of the statement, as the
+            // rule of [Search::best_plan] says.
             let replace_cost = self
                 .memo
                 .plan(expr)
-                .map_or(Cost(f64::INFINITY), |winner| winner.cost);
+                .map_or(Cost(f64::INFINITY), |winner| Cost(winner.cost.0.next_up()));
             let arena_len = self.access_methods.len();
+            self.plans_costed += 1;
+            self.tasks_done += MemoSize::TASKS_TO_COST_PLAN;
             let plan = join_lhs_and_rhs(
                 self.join,
                 Some(lhs),
@@ -457,8 +519,13 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
                 && self
                     .memo
                     .plan(expr)
-                    .is_none_or(|winner| plan.cost < winner.cost);
+                    .is_none_or(|winner| plan.cost <= winner.cost);
             if is_better {
+                // A plan of all tables with the same cost can still win: the
+                // rule of [Search::best_plan] decides between them.
+                if self.root == Some(group) {
+                    self.limit_of_root = Cost(plan.cost.0.next_up());
+                }
                 self.memo.set_plan(expr, plan);
             } else {
                 self.access_methods.truncate(arena_len);
@@ -484,34 +551,21 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::ast::Operator;
-    use crate::schema::{Schema, Type};
-    use crate::stats::AnalyzeStats;
-    use crate::translate::emitter::Resolver;
     use crate::translate::optimizer::{
-        cardinality::JoinCardinality,
         cascades::join_order_members,
-        constraints::constraints_from_where_clause,
-        cost::{RowCountEstimate, TableRows},
-        cost_params::DEFAULT_PARAMS,
-        join::{
-            tests::{
-                _create_binary_expr, _create_btree_table, _create_column_expr, _create_column_list,
-                _create_table_reference,
-            },
-            JoinPlanningContext, TableOrderRules, WhereTermsInfo,
-        },
-        multi_index::MultiIndexTableWork,
-        AvailableIndexes,
+        join::{plan_in_written_order, tests::with_join_search, TableOrderRules},
     };
-    use crate::translate::plan::{JoinInfo, JoinType, TableReferences};
-    use crate::vdbe::builder::TableRefIdCounter;
+    use crate::translate::plan::JoinType;
 
     /// What a search without a cost limit left in the memo.
     struct MemoSummary {
         /// For the tables of each group, the last table of each join of the
         /// group, and whether the join has a plan.
         groups: BTreeMap<Vec<usize>, Vec<(usize, bool)>>,
+        /// The [Guidance::memo_size] of the search.
+        size: MemoSize,
+        /// The number of tasks that the search did.
+        tasks: u64,
     }
 
     impl MemoSummary {
@@ -538,139 +592,99 @@ mod tests {
         }
     }
 
-    /// Search the plans of a statement with one table for each entry of
-    /// `join_types`, in this order. `None` is the join type of a table after
-    /// a comma. Each pair of `equal_columns` is a WHERE term that makes the
-    /// columns of two tables equal. The search has no cost limit, so it
-    /// keeps each plan.
+    /// [search_with_most_tasks] without a limit on the tasks.
     fn search_without_limit(
         join_types: &[Option<JoinType>],
         equal_columns: &[(usize, usize)],
     ) -> Result<MemoSummary> {
-        let schema = Schema::default();
-        let resolver = Resolver::empty_for_tests();
-        let analyze_stats = AnalyzeStats::default();
-        let available_indexes = AvailableIndexes::default();
-        let mut table_ids = TableRefIdCounter::new();
-        let joined_tables = join_types
-            .iter()
-            .enumerate()
-            .map(|(table, join_type)| {
-                _create_table_reference(
-                    _create_btree_table(
-                        &format!("table_{table}"),
-                        _create_column_list(&["key"], Type::Integer),
-                    ),
-                    join_type.map(|join_type| JoinInfo {
-                        join_type,
-                        using: vec![],
-                        no_reorder: false,
-                        lateral: false,
-                    }),
-                    table_ids.next(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let where_clause = equal_columns
-            .iter()
-            .map(|(first, second)| {
-                _create_binary_expr(
-                    _create_column_expr(joined_tables[*first].internal_id, 0, false),
-                    Operator::Equals,
-                    _create_column_expr(joined_tables[*second].internal_id, 0, false),
-                )
-            })
-            .collect::<Vec<_>>();
-        let table_references = TableReferences::new(joined_tables, vec![]);
-        let constraints = constraints_from_where_clause(
-            &where_clause,
-            &table_references,
-            &available_indexes,
-            &[],
-            &schema,
-            &DEFAULT_PARAMS,
-            &resolver,
-        )?;
-        let joined_tables = table_references.joined_tables();
-        let base_table_rows =
-            vec![RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS); joined_tables.len()];
-        let table_rows = base_table_rows
-            .iter()
-            .map(|rows| TableRows::new(*rows, &DEFAULT_PARAMS))
-            .collect::<Vec<_>>();
-        let multi_index_work = joined_tables
-            .iter()
-            .map(|_| MultiIndexTableWork::default())
-            .collect::<Vec<_>>();
-        let where_terms = WhereTermsInfo::new(
-            &where_clause,
-            &table_references,
-            &[],
-            &resolver,
-            joined_tables.len(),
-        )?;
-        let planning_context = JoinPlanningContext {
-            maybe_order_target: None,
-            cost_limit: None,
-            allow_automatic_index: resolver.automatic_index,
-            resolver: &resolver,
-            schema: &schema,
-            analyze_stats: &analyze_stats,
-            available_indexes: &available_indexes,
-            table_references: &table_references,
-            subqueries: &[],
-            where_clause: &where_clause,
-            params: &DEFAULT_PARAMS,
-        };
-        let cardinality = JoinCardinality::new(
-            planning_context,
-            joined_tables,
-            &constraints,
-            &base_table_rows,
-            &[],
-            1.0,
-        )?;
-        let join = JoinSearch {
-            joined_tables,
-            initial_input_cardinality: 1.0,
-            planning_context,
-            constraints: &constraints,
-            base_table_rows: &base_table_rows,
-            table_rows: &table_rows,
-            multi_index_work: &multi_index_work,
-            where_terms: &where_terms,
-            index_method_candidates: &[],
-            cardinality: &cardinality,
-        };
-        let members = join_order_members(joined_tables);
-        let order_rules = TableOrderRules::new(joined_tables)?;
-        let guidance = Guidance {
-            order_rules: &order_rules,
-            table_connections: &where_terms.table_connections,
-        };
-        let mut access_methods = Vec::new();
-        let mut search = Search::new(&join, &members, &guidance, &mut access_methods)?;
-        let all_tables = search.add_join_of_all_tables()?;
-        search.optimize(all_tables, Cost(f64::MAX))?;
+        let memo = search_with_most_tasks(join_types, equal_columns, u64::MAX)?;
+        Ok(memo.expect("a search without a limit on its tasks ends"))
+    }
 
-        let memo = &search.memo;
-        let groups = memo
-            .groups()
-            .iter()
-            .map(|group| {
-                let exprs = group
-                    .exprs
+    /// Search the plans of the statement that [with_join_search] makes from
+    /// `join_types` and `equal_columns`. The tables have no statistics, so
+    /// each join order costs the same and the search keeps each plan.
+    ///
+    /// Return `None` if the search stopped after `max_tasks` tasks.
+    fn search_with_most_tasks(
+        join_types: &[Option<JoinType>],
+        equal_columns: &[(usize, usize)],
+        max_tasks: u64,
+    ) -> Result<Option<MemoSummary>> {
+        with_join_search(join_types, &[], equal_columns, |join| {
+            let members = join_order_members(join.joined_tables);
+            let order_rules = TableOrderRules::new(join.joined_tables)?;
+            let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
+            let size = guidance.memo_size();
+            let mut access_methods = Vec::new();
+            let mut search =
+                Search::new(join, &members, &guidance, &mut access_methods, max_tasks)?;
+            let all_tables = search.add_join_of_all_tables()?;
+            if !search.optimize(all_tables, Cost(f64::MAX))? {
+                assert_eq!(search.tasks_done(), max_tasks);
+                return Ok(None);
+            }
+
+            let memo = &search.memo;
+            let groups = memo
+                .groups()
+                .iter()
+                .map(|group| {
+                    let exprs = group
+                        .exprs
+                        .iter()
+                        .filter_map(|expr| {
+                            let last_table = memo.last_table(*expr)?;
+                            Some((last_table, memo.plan(*expr).is_some()))
+                        })
+                        .collect();
+                    (group.tables.iter().collect(), exprs)
+                })
+                .collect::<BTreeMap<Vec<usize>, Vec<(usize, bool)>>>();
+            assert_eq!(groups.len(), memo.group_count());
+            // The memo starts with the group of each table. The search does not
+            // reach the group of a table that cannot be the first table.
+            let first_tables = groups
+                .iter()
+                .filter(|(tables, _)| tables.len() == 2)
+                .flat_map(|(tables, exprs)| {
+                    let exprs = exprs.iter();
+                    exprs.map(|(last_table, _)| tables[usize::from(tables[0] == *last_table)])
+                })
+                .collect::<std::collections::BTreeSet<usize>>();
+            let is_reached =
+                |tables: &[usize]| tables.len() > 1 || first_tables.contains(&tables[0]);
+            let reached = || groups.iter().filter(|(tables, _)| is_reached(tables));
+            // The search costs the read of a table one time, and a join one
+            // time for each plan of its left input.
+            let costed_plans = |tables: &[usize], last_table: usize| {
+                let lhs: Vec<usize> = tables
                     .iter()
-                    .filter_map(|expr| {
-                        let last_table = memo.last_table(*expr)?;
-                        Some((last_table, memo.plan(*expr).is_some()))
-                    })
+                    .copied()
+                    .filter(|t| *t != last_table)
                     .collect();
-                (group.tables.iter().collect(), exprs)
-            })
-            .collect::<BTreeMap<Vec<usize>, Vec<(usize, bool)>>>();
-        assert_eq!(groups.len(), memo.group_count());
-        Ok(MemoSummary { groups })
+                groups.get(&lhs).map_or(1, |exprs| exprs.len() as u64)
+            };
+            assert_eq!(
+                size,
+                MemoSize {
+                    groups: reached().count() as u64,
+                    plans: reached().map(|(_, exprs)| exprs.len() as u64).sum(),
+                    costed_plans: reached()
+                        .flat_map(|(tables, exprs)| {
+                            let exprs = exprs.iter();
+                            exprs.map(|(last_table, _)| costed_plans(tables, *last_table))
+                        })
+                        .sum(),
+                }
+            );
+            assert!(search.tasks_done() <= size.max_tasks());
+            Ok(Some(MemoSummary {
+                groups,
+                size,
+                tasks: search.tasks_done(),
+            }))
+        })
     }
 
     /// The tables of a cross join can come in each order. A set of k tables
@@ -689,6 +703,45 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The memo of a cross join of `n` tables has the largest size for `n`
+    /// tables, and the search does nearly the largest number of tasks for
+    /// this size.
+    #[test]
+    fn search_of_a_cross_join_does_the_most_tasks_of_its_memo_size() -> Result<()> {
+        for num_tables in 2..=8u64 {
+            let memo = search_without_limit(&vec![None; num_tables as usize], &[])?;
+            assert_eq!(
+                memo.size,
+                MemoSize {
+                    groups: (1 << num_tables) - 1,
+                    plans: num_tables << (num_tables - 1),
+                    // A join of k tables has k - 1 plans of its left input.
+                    costed_plans: num_tables
+                        + ((num_tables * (num_tables - 1)) << (num_tables - 2)),
+                }
+            );
+            // No rule transforms the read of a table, and no join waits for
+            // a join of all tables.
+            let max_tasks = memo.size.max_tasks();
+            assert_eq!(
+                memo.tasks,
+                max_tasks - 3 * num_tables,
+                "{num_tables} tables"
+            );
+        }
+        Ok(())
+    }
+
+    /// A search stops when it did the largest number of tasks that it can
+    /// do.
+    #[test]
+    fn search_stops_at_its_task_limit() -> Result<()> {
+        let tasks = search_without_limit(&[None; 4], &[])?.tasks;
+        assert!(search_with_most_tasks(&[None; 4], &[], tasks)?.is_some());
+        assert!(search_with_most_tasks(&[None; 4], &[], tasks - 1)?.is_none());
         Ok(())
     }
 
@@ -743,5 +796,60 @@ mod tests {
         assert_eq!(memo.last_tables_of_plans(&[0, 1, 2]), [2]);
         assert_eq!(memo.last_tables_of_plans(&[0, 1, 2, 3]), [0, 1, 2, 3]);
         Ok(())
+    }
+
+    /// Each join order of a cross join of three tables of the same size
+    /// costs the same. The plan in the order of the statement wins, with and
+    /// without a quick plan with the same cost.
+    #[test]
+    fn best_plan_of_plans_with_the_same_cost_does_not_depend_on_the_search() -> Result<()> {
+        with_join_search(&[None; 3], &[], &[], |join| {
+            let members = join_order_members(join.joined_tables);
+            let order_rules = TableOrderRules::new(join.joined_tables)?;
+            let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
+            let mut access_methods = Vec::new();
+            let written_plan = plan_in_written_order(join, &members, &mut access_methods)?
+                .expect("a cross join has a plan in the written order");
+            let mut search = Search::new(join, &members, &guidance, &mut access_methods, u64::MAX)?;
+            let all_tables = search.add_join_of_all_tables()?;
+            assert!(search.optimize(all_tables, Cost(f64::MAX))?);
+
+            let no_limit = Cost(f64::MAX);
+            let plan = search.best_plan(all_tables, None, no_limit);
+            let plan = plan.expect("a search without a cost limit finds a plan");
+            assert_eq!(plan.table_numbers().collect::<Vec<_>>(), [0, 1, 2]);
+            assert_eq!(plan.cost, written_plan.cost);
+            let plan = search.best_plan(all_tables, Some(written_plan), no_limit);
+            let plan = plan.expect("the quick plan is a plan");
+            assert_eq!(plan.table_numbers().collect::<Vec<_>>(), [0, 1, 2]);
+            Ok(())
+        })
+    }
+
+    /// A plan of all tables lowers the cost limit of the search, so the
+    /// search does not cost each plan of the memo. `t0` has a join condition
+    /// with each other table. A join order with the large `t4` before the
+    /// small tables costs more than the best plan before it has all tables.
+    #[test]
+    fn plan_of_all_tables_lowers_the_cost_limit() -> Result<()> {
+        let rows = [1_000.0, 2.0, 2.0, 2.0, 50_000.0];
+        let equal_columns = [(0, 1), (0, 2), (0, 3), (0, 4)];
+        with_join_search(&[None; 5], &rows, &equal_columns, |join| {
+            let members = join_order_members(join.joined_tables);
+            let order_rules = TableOrderRules::new(join.joined_tables)?;
+            let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
+            let mut access_methods = Vec::new();
+            let mut search = Search::new(join, &members, &guidance, &mut access_methods, u64::MAX)?;
+            let all_tables = search.add_join_of_all_tables()?;
+            assert!(search.optimize(all_tables, Cost(f64::MAX))?);
+            assert!(search.limit_of_root < Cost(f64::MAX));
+            assert!(
+                u64::from(search.plans_costed) < guidance.memo_size().costed_plans,
+                "{} of {} plans",
+                search.plans_costed,
+                guidance.memo_size().costed_plans
+            );
+            Ok(())
+        })
     }
 }

@@ -78,6 +78,14 @@ Guidance limits the expressions that the rule makes:
   This rule prevents repeated scans of unrelated small tables.
   The rule still permits a cross join after the current component is complete.
 
+A test of only the last table of a join lets the rule make groups with which no table order can start.
+An example is the two ends of a chain of join conditions without the tables between them.
+Such a group gets no plan, but the search does its tasks.
+"Optimal Top-Down Join Enumeration" (DeHaan and Tompa, SIGMOD 2007) shows this cost of a top-down search.
+Thus the guidance first finds the sets of tables with which a table order can start.
+It walks the join graph from each possible first table, and it looks at each set one time.
+The walk also gives the exact size of the memo before the search starts.
+
 An implementation rule makes a plan for a logical expression.
 One rule reads the first table of a plan, and one rule joins a table to the plan of the tables before it.
 The cost functions select the access method of the table: a scan, a seek, a custom index, or a hash join.
@@ -88,14 +96,46 @@ The search keeps its work as tasks on a stack.
 A task optimizes a group or an expression, explores a group or an expression, applies a rule, or optimizes the inputs of an expression.
 The search makes the expressions of a group only when a task needs them.
 
-The search has these stages:
+The search has stages, as section 2.4 of the monograph describes them.
+A query with one table gets its plan without a memo.
+A join of at most 12 tables has these stages:
 
-1. A query with one table gets its plan without a memo.
-2. A query with more than 12 tables gets its plan from a greedy search.
-   The greedy search uses the same connected-component rule.
-3. The plan in the written order gives the cost limit.
-4. The memo search looks for a plan that costs less than the limit.
+1. Quick plans give the cost limit.
+   The first quick plan joins the tables in the written order.
+   When the memo is large enough, the greedy search gives a second quick plan.
+   The greedy plan is worth its cost only when that cost is a small part of the work of the search.
+2. The memo search looks at each table order for a plan that costs less than the limit.
    It drops each partial plan that costs more.
+   Each better plan of all tables lowers the limit.
+
+The memo of each table order of a larger join can be too large.
+A join of more than 12 tables has these stages:
+
+1. A quick plan.
+   The greedy search gives a plan that starts with the table that gives the fewest rows.
+2. Stages near the best plan.
+   The memo search looks at the table orders near the best plan so far.
+   A table of such a table order is at most two places from its place in that plan.
+   When a stage finds a better plan, the next stage looks near that plan.
+   This is the idea of Iterative Dynamic Programming, as "Adaptive Optimization of Very Large Join Queries" (Neumann and Radke, SIGMOD 2018) uses it.
+   The limit of two places for a left-deep plan is a decision of this optimizer.
+3. The memo search of each table order, when its memo is small enough for the tasks that remain.
+   Thus a join of many tables with few join conditions gets the complete search.
+
+The stages of a large join have a limit on their tasks, not on their time.
+Thus a statement gets the same plan on each run.
+The limit is two tasks for each unit of the cost of the best plan so far, and at most 100,000 tasks.
+A statement that reads few rows thus gets its plan quickly.
+SQL Server has a limit of the same type.
+The limit of 100,000 tasks is about the work of the complete search of a join of 12 tables with many join conditions.
+
+Two plans can cost the same.
+The order of the result rows of a statement without `ORDER BY` depends on the plan, so a fixed rule decides.
+The plan in the written order wins.
+Then the plan whose last table has the highest position in the `FROM` clause wins, and the same rule decides between the plans of the tables before it.
+Thus tables that cost the same in each order keep the order of the statement.
+This rule is a decision of this optimizer.
+It makes the plan of a statement independent of the cost limit of the search.
 
 ## Cost and row estimates
 
@@ -253,6 +293,6 @@ This keeps large query output out of benchmark logs.
 - `cardinality.rs` estimates the rows of the join of a set of tables.
 - `cascades/` searches table orders: `memo.rs` has the memo, `rules.rs` has the
   transformation rules, and `search.rs` has the tasks.
-- `join.rs` estimates join prefixes and has the greedy search.
+- `join.rs` costs each join step, and has the quick plans: the plan in the written order and the greedy search.
 - `order.rs` finds plans that can remove sorting.
 - `unnest.rs` changes supported subqueries into joins.

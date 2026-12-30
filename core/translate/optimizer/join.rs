@@ -40,7 +40,7 @@ use crate::{
         },
         planner::{expr_reads_an_outer_query, table_mask_from_expr, TableMask},
     },
-    LimboError, Result,
+    Result,
 };
 
 #[derive(Clone, Copy)]
@@ -1310,24 +1310,20 @@ impl TableOrderRules {
         })
     }
 
-    /// Whether `table` can be the last table of a join order of `tables`.
-    /// `tables` can hold `table` or not.
-    pub(super) fn can_be_last(&self, tables: &TableMask, table: usize) -> bool {
-        self.required_after
-            .as_ref()
-            .and_then(|required_after| required_after.get(&table))
-            .is_none_or(|after| !tables.intersects(after))
-    }
-
     /// Whether `table` can come directly after the tables of `prefix` in a
     /// join order.
-    fn can_follow(&self, prefix: &TableMask, table: usize) -> bool {
-        let has_required_tables = self
+    pub(super) fn can_follow(&self, prefix: &TableMask, table: usize) -> bool {
+        let has_each_table_before = self
             .required_before
             .as_ref()
             .and_then(|required_before| required_before.get(table))
             .is_none_or(|before| prefix.contains_all_set_bits_of(before));
-        has_required_tables && self.can_be_last(prefix, table)
+        let has_no_table_after = self
+            .required_after
+            .as_ref()
+            .and_then(|required_after| required_after.get(&table))
+            .is_none_or(|after| !prefix.intersects(after));
+        has_each_table_before && has_no_table_after
     }
 }
 
@@ -1361,33 +1357,29 @@ pub(super) fn tables_are_connected(
 /// comes from [greedy_join_plan].
 pub(super) const GREEDY_JOIN_THRESHOLD: usize = 12;
 
-/// Greedy Operator Ordering (GOO) for join optimization. O(n²) time, O(n) space.
+/// A greedy algorithm for the join order. O(n²) time, O(n) space.
+///
+/// It gives the quick plans of the search (see [super::cascades]). It is not
+/// the Greedy Operator Ordering (GOO) of Fegaras (DEXA 1998), which can
+/// make bushy plans.
 ///
 /// Builds a left-deep join tree by:
-/// 1. Starting with the table that best balances local filtering and indexed-seek benefits
+/// 1. Starting with `first_idx`, a table of [first_tables_by_promise]
 /// 2. Greedily adding the remaining table with lowest marginal cost
 ///
-/// Respects outer join ordering constraints. `search` must have one table or
-/// more.
+/// Respects outer join ordering constraints. Returns `None` if no plan
+/// starts with `first_idx`.
 pub(super) fn greedy_join_plan(
     search: &JoinSearch,
+    first_idx: usize,
     access_methods_arena: &mut Vec<AccessMethod>,
-) -> Result<JoinN> {
+) -> Result<Option<JoinN>> {
     let JoinSearch {
         joined_tables,
-        constraints,
-        base_table_rows,
         where_terms,
-        planning_context:
-            JoinPlanningContext {
-                params,
-                analyze_stats,
-                ..
-            },
         ..
     } = *search;
     let num_tables = joined_tables.len();
-    turso_assert_greater_than!(num_tables, 0);
 
     let left_join_deps: HashMap<usize, TableMask> = required_lhs_by_table(joined_tables)?
         .into_iter()
@@ -1399,16 +1391,6 @@ pub(super) fn greedy_join_plan(
     let mut join_order: Vec<JoinOrderMember> = Vec::with_capacity(num_tables);
     let table_connections = where_terms.table_connections.as_slice();
 
-    // Pick the starting table using local filters and directed indexed-seek benefits.
-    let first_idx = find_best_starting_table(
-        num_tables,
-        joined_tables,
-        constraints,
-        base_table_rows,
-        &left_join_deps,
-        analyze_stats,
-        params,
-    )?;
     let first_table = &joined_tables[first_idx];
     join_order.push(JoinOrderMember {
         table_id: first_table.internal_id,
@@ -1438,7 +1420,7 @@ pub(super) fn greedy_join_plan(
     )?;
 
     if current_plan.is_none() {
-        return Err(LimboError::PlanningError("no query solution".to_string()));
+        return Ok(None);
     }
 
     // Greedily add remaining tables, always picking lowest marginal cost.
@@ -1500,9 +1482,9 @@ pub(super) fn greedy_join_plan(
 
         join_order.pop();
 
-        let (next_idx, next_plan) = best.ok_or_else(|| {
-            LimboError::PlanningError("Greedy join ordering: no valid next table".to_string())
-        })?;
+        let Some((next_idx, next_plan)) = best else {
+            return Ok(None);
+        };
 
         let next_table = &joined_tables[next_idx];
         join_order.push(JoinOrderMember {
@@ -1517,7 +1499,7 @@ pub(super) fn greedy_join_plan(
         current_plan = Some(next_plan);
     }
 
-    Ok(current_plan.expect("loop invariant: current_plan always Some"))
+    Ok(current_plan)
 }
 
 /// For each table, the union of the table masks of the WHERE terms that read it.
@@ -1573,7 +1555,11 @@ fn required_lhs_by_table(joined_tables: &[JoinedTable]) -> Result<Vec<TableMask>
     Ok(required_lhs_by_table)
 }
 
-/// Select the best starting table for greedy join ordering by evaluating indexed-seek benefits.
+/// The tables that can be the first table of a greedy join order, the one
+/// with the most promise first. Promise is the word of Volcano and Cascades
+/// for the order in which a search tries its moves (section 2.3.2 of
+/// "Extensible Query Optimizers in Practice", Ding, Narasayya and Chaudhuri,
+/// 2024). The score of a table gives its promise:
 ///
 /// Score = base_rows * filter_selectivity * table's indexed-seek multiplier
 ///
@@ -1582,26 +1568,37 @@ fn required_lhs_by_table(joined_tables: &[JoinedTable]) -> Result<Vec<TableMask>
 /// better reached via an index only after a predecessor has been joined.
 ///
 /// Lower score wins. Outer join RHS tables are excluded.
-fn find_best_starting_table(
-    num_tables: usize,
-    joined_tables: &[JoinedTable],
-    constraints: &[TableConstraints],
-    base_table_rows: &[RowCountEstimate],
-    left_join_deps: &HashMap<usize, TableMask>,
-    analyze_stats: &AnalyzeStats,
-    params: &CostModelParams,
-) -> Result<usize> {
+pub(super) fn first_tables_by_promise(search: &JoinSearch) -> Result<Vec<usize>> {
+    let JoinSearch {
+        joined_tables,
+        constraints,
+        base_table_rows,
+        planning_context:
+            JoinPlanningContext {
+                params,
+                analyze_stats,
+                ..
+            },
+        ..
+    } = *search;
+    let num_tables = joined_tables.len();
+    turso_assert_greater_than!(num_tables, 0);
+    let left_join_deps: HashMap<usize, TableMask> = required_lhs_by_table(joined_tables)?
+        .into_iter()
+        .enumerate()
+        .filter(|(_, required)| !required.is_empty())
+        .collect();
     let multipliers = compute_indexed_seek_benefits(
         num_tables,
         joined_tables,
         constraints,
         base_table_rows,
-        left_join_deps,
+        &left_join_deps,
         analyze_stats,
         params,
     )?;
 
-    let mut best: Option<(usize, f64)> = None;
+    let mut scores: Vec<(usize, f64)> = Vec::with_capacity(num_tables);
     for t in 0..num_tables {
         if left_join_deps.contains_key(&t) {
             continue; // Outer join RHS - cannot be first
@@ -1624,15 +1621,14 @@ fn find_best_starting_table(
             .map(|c| c.selectivity)
             .product();
 
-        let score = base_rows * selectivity * multipliers[t];
-
-        if best.is_none_or(|(_, s)| score < s) {
-            best = Some((t, score));
-        }
+        scores.push((t, base_rows * selectivity * multipliers[t]));
     }
 
-    // Table 0 can never be outer join RHS, so best is always Some.
-    Ok(best.expect("no valid starting table").0)
+    // Table 0 can never be outer join RHS, so there is a score. The sort
+    // keeps the tables with the same score in the order of the statement.
+    turso_assert_greater_than!(scores.len(), 0);
+    scores.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+    Ok(scores.into_iter().map(|(table, _)| table).collect())
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -2122,6 +2118,136 @@ pub(super) mod tests {
 
     fn default_base_rows(n: usize) -> Vec<RowCountEstimate> {
         vec![RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS); n]
+    }
+
+    /// Call `test` with the join search of a statement with one table for
+    /// each entry of `join_types`, in this order. `None` is the join type of
+    /// a table after a comma. `table_rows` has the number of rows of each
+    /// table, and a table without an entry has no statistics. Each pair of
+    /// `equal_columns` is a WHERE term that makes the columns of two tables
+    /// equal.
+    pub(in crate::translate::optimizer) fn with_join_search<R>(
+        join_types: &[Option<JoinType>],
+        table_rows: &[f64],
+        equal_columns: &[(usize, usize)],
+        test: impl FnOnce(&JoinSearch) -> Result<R>,
+    ) -> Result<R> {
+        let schema = Schema::default();
+        let resolver = Resolver::empty_for_tests();
+        let analyze_stats = AnalyzeStats::default();
+        let available_indexes = AvailableIndexes::default();
+        let mut table_ids = TableRefIdCounter::new();
+        let joined_tables = join_types
+            .iter()
+            .enumerate()
+            .map(|(table, join_type)| {
+                _create_table_reference(
+                    _create_btree_table(
+                        &format!("table_{table}"),
+                        _create_column_list(&["key"], Type::Integer),
+                    ),
+                    join_type.map(|join_type| JoinInfo {
+                        join_type,
+                        using: vec![],
+                        no_reorder: false,
+                        lateral: false,
+                    }),
+                    table_ids.next(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let where_clause = equal_columns
+            .iter()
+            .map(|(first, second)| {
+                _create_binary_expr(
+                    _create_column_expr(joined_tables[*first].internal_id, 0, false),
+                    Operator::Equals,
+                    _create_column_expr(joined_tables[*second].internal_id, 0, false),
+                )
+            })
+            .collect::<Vec<_>>();
+        let table_references = TableReferences::new(joined_tables, vec![]);
+        let constraints = constraints_from_where_clause(
+            &where_clause,
+            &table_references,
+            &available_indexes,
+            &[],
+            &schema,
+            &DEFAULT_PARAMS,
+            &resolver,
+        )?;
+        let joined_tables = table_references.joined_tables();
+        let base_table_rows = (0..joined_tables.len())
+            .map(|table| match table_rows.get(table) {
+                Some(rows) => RowCountEstimate::AnalyzeStats(*rows),
+                None => RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS),
+            })
+            .collect::<Vec<_>>();
+        let table_rows = base_table_rows
+            .iter()
+            .map(|rows| TableRows::new(*rows, &DEFAULT_PARAMS))
+            .collect::<Vec<_>>();
+        let multi_index_work = joined_tables
+            .iter()
+            .map(|_| MultiIndexTableWork::default())
+            .collect::<Vec<_>>();
+        let where_terms = WhereTermsInfo::new(
+            &where_clause,
+            &table_references,
+            &[],
+            &resolver,
+            joined_tables.len(),
+        )?;
+        let planning_context = JoinPlanningContext {
+            maybe_order_target: None,
+            cost_limit: None,
+            allow_automatic_index: resolver.automatic_index,
+            resolver: &resolver,
+            schema: &schema,
+            analyze_stats: &analyze_stats,
+            available_indexes: &available_indexes,
+            table_references: &table_references,
+            subqueries: &[],
+            where_clause: &where_clause,
+            params: &DEFAULT_PARAMS,
+        };
+        let cardinality = JoinCardinality::new(
+            planning_context,
+            joined_tables,
+            &constraints,
+            &base_table_rows,
+            &[],
+            1.0,
+        )?;
+        test(&JoinSearch {
+            joined_tables,
+            initial_input_cardinality: 1.0,
+            planning_context,
+            constraints: &constraints,
+            base_table_rows: &base_table_rows,
+            table_rows: &table_rows,
+            multi_index_work: &multi_index_work,
+            where_terms: &where_terms,
+            index_method_candidates: &[],
+            cardinality: &cardinality,
+        })
+    }
+
+    /// The table that gives the fewest rows has the most promise as the
+    /// first table. The right table of an outer join cannot be the first
+    /// table.
+    #[test]
+    fn first_tables_by_promise_start_with_the_smallest_table() -> Result<()> {
+        let inner = [None, Some(JoinType::Inner), Some(JoinType::Inner)];
+        with_join_search(&inner, &[1000.0, 10.0, 100.0], &[], |join| {
+            assert_eq!(first_tables_by_promise(join)?, [1, 2, 0]);
+            Ok(())
+        })?;
+        let left_outer = [None, Some(JoinType::LeftOuter), Some(JoinType::Inner)];
+        with_join_search(&left_outer, &[1000.0, 10.0, 100.0], &[], |join| {
+            assert_eq!(first_tables_by_promise(join)?, [2, 0]);
+            Ok(())
+        })
     }
 
     fn empty_schema() -> Schema {
