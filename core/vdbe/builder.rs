@@ -1138,11 +1138,14 @@ impl ProgramBuilder {
 
     /// Make room for at least `additional` more instructions. The capacity
     /// grows to a power of two, as repeated doubling of the `Vec` would make
-    /// it, but the instructions are copied only once.
+    /// it, but the instructions are copied only once. A long list of values
+    /// gives almost all the instructions of its program. Then the capacity is
+    /// only an eighth more, because a power of two can be twice the need.
     pub(crate) fn reserve_insns(&mut self, additional: usize) {
         let needed = self.insns.len() + additional;
         if needed > self.insns.capacity() {
-            self.move_insns_to_capacity(needed.next_power_of_two());
+            let capacity = needed.next_power_of_two().min(needed + needed / 8 + 256);
+            self.move_insns_to_capacity(capacity);
         }
     }
 
