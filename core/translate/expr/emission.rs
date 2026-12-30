@@ -380,14 +380,18 @@ pub(crate) fn emit_returning_results<'a>(
     if result_columns.is_empty() {
         return Ok(());
     }
+    let returning_buffer =
+        returning_buffer.expect("a statement that has RETURNING columns must have a buffer");
 
     let cache_state =
         seed_returning_row_image_in_cache(target, reg_columns_start, rowid_reg, resolver, layout)?;
 
     let result = (|| {
         let result_start_reg = match returning_buffer {
-            Some(ReturningBufferCtx::Registers { start_reg, .. }) => *start_reg,
-            _ => program.alloc_registers(result_columns.len()),
+            ReturningBufferCtx::Registers { start_reg, .. } => *start_reg,
+            ReturningBufferCtx::EphemeralTable { num_columns, .. } => {
+                program.alloc_registers(*num_columns)
+            }
         };
 
         for (i, result_column) in result_columns.iter().enumerate() {
@@ -405,7 +409,7 @@ pub(crate) fn emit_returning_results<'a>(
         // Buffer the row instead of yielding it directly.
         // All DML completes before any RETURNING rows are yielded to the caller.
         match returning_buffer {
-            Some(ReturningBufferCtx::EphemeralTable { cursor_id, .. }) => {
+            ReturningBufferCtx::EphemeralTable { cursor_id, .. } => {
                 let record_reg = program.alloc_register();
                 let eph_rowid_reg = program.alloc_register();
                 program.emit_insn(Insn::MakeRecord {
@@ -428,14 +432,8 @@ pub(crate) fn emit_returning_results<'a>(
                     table_name: CompactString::default(),
                 });
             }
-            Some(ReturningBufferCtx::Registers { has_row_reg, .. }) => {
+            ReturningBufferCtx::Registers { has_row_reg, .. } => {
                 program.emit_int(1, *has_row_reg);
-            }
-            None => {
-                program.emit_insn(Insn::ResultRow {
-                    start_reg: result_start_reg,
-                    count: result_columns.len(),
-                });
             }
         }
 
