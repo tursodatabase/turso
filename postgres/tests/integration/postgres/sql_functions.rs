@@ -640,6 +640,35 @@ fn the_hint_to_drop_a_function_names_a_schema_that_is_not_on_the_search_path() {
     );
 }
 
+/// The hint names the type of a parameter with the oid that the function keeps, so a type that is
+/// not on the search path does not make the statement fail. A .sqltest file cannot read a HINT.
+#[test]
+fn the_hint_to_drop_a_function_names_a_parameter_type_that_is_not_on_the_search_path() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TYPE app.mood AS ENUM ('a', 'b')")
+        .unwrap();
+    conn.execute("SET search_path = app, public").unwrap();
+    conn.execute("CREATE FUNCTION app.f(mood) RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .unwrap();
+    conn.execute("SET search_path = public").unwrap();
+
+    let error = conn
+        .execute(
+            "CREATE OR REPLACE FUNCTION app.f(app.mood) RETURNS text LANGUAGE sql AS 'SELECT 1'",
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "cannot change return type of existing function"
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Use DROP FUNCTION app.f(app.mood) first.")
+    );
+}
+
 /// A read-only open creates no table. In a database without the functions
 /// table, CREATE FUNCTION fails as a statement that writes in a read-only
 /// database, as the statements of the other catalog tables do.

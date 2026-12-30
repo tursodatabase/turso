@@ -660,16 +660,37 @@ pub(crate) fn find_named_function(
     target: &PgFunctionTarget,
     if_exists: bool,
 ) -> turso_core::Result<Option<Arc<SqlFunction>>> {
-    let Some(state) = schema_state::schema_state(schema) else {
-        return Ok(None);
-    };
     let argument_types = match &target.argument_types {
         Some(types) => Some(type_oids(&searching_typer(conn, schema), types)?),
         None => None,
     };
-    let namespaces = match &target.schema {
+    find_function(
+        conn,
+        schema,
+        target.schema.as_deref(),
+        &target.name,
+        argument_types,
+        if_exists,
+    )
+}
+
+/// The function `name` that a statement finds in `schema_name`, or on the
+/// search path without one, whose parameter types are `argument_types` when
+/// they are given.
+fn find_function(
+    conn: &Connection,
+    schema: &Schema,
+    schema_name: Option<&str>,
+    name: &str,
+    argument_types: Option<Vec<Oid>>,
+    if_exists: bool,
+) -> turso_core::Result<Option<Arc<SqlFunction>>> {
+    let Some(state) = schema_state::schema_state(schema) else {
+        return Ok(None);
+    };
+    let namespaces = match schema_name {
         // PostgreSQL does not report a missing schema for DROP FUNCTION IF EXISTS.
-        Some(name) => match lookup_explicit_namespace(conn, name, if_exists)? {
+        Some(schema_name) => match lookup_explicit_namespace(conn, schema_name, if_exists)? {
             Some(namespace) => vec![namespace],
             None => return Ok(None),
         },
@@ -683,7 +704,7 @@ pub(crate) fn find_named_function(
         let mut functions = state
             .functions
             .iter()
-            .filter(|function| function.namespace == namespace && function.name == target.name)
+            .filter(|function| function.namespace == namespace && function.name == name)
             .filter(|function| {
                 argument_types
                     .as_ref()
@@ -695,7 +716,7 @@ pub(crate) fn find_named_function(
         if functions.next().is_some() {
             return Err(sqlstate_error(
                 ERRCODE_AMBIGUOUS_FUNCTION,
-                format!("function name \"{}\" is not unique", target.name),
+                format!("function name \"{name}\" is not unique"),
                 None,
             ));
         }
@@ -839,19 +860,15 @@ impl SqlFunction {
             .iter()
             .map(|&oid| type_name(conn, schema, oid))
             .collect::<turso_core::Result<Vec<String>>>()?;
-        let without_schema = PgFunctionTarget {
-            schema: None,
-            name: self.name.clone(),
-            argument_types: Some(
-                definition
-                    .parameters
-                    .iter()
-                    .map(|parameter| parameter.ty.clone())
-                    .collect(),
-            ),
-        };
-        let is_visible = find_named_function(conn, schema, &without_schema, true)?
-            .is_some_and(|found| found.oid == self.oid);
+        let is_visible = find_function(
+            conn,
+            schema,
+            None,
+            &self.name,
+            Some(definition.argument_types.clone()),
+            true,
+        )?
+        .is_some_and(|found| found.oid == self.oid);
         let name = if is_visible {
             self.name.clone()
         } else {
