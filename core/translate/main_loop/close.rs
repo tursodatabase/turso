@@ -509,20 +509,14 @@ fn emit_unmatched_right_rows(
     // matched-row set. The shared body checks these conditions again.
     program.with_cursor_overrides(&cursor_overrides, |program| {
         for condition in &unmatched_rows_conditions {
-            let condition_is_true = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                tables,
+                Some(tables),
                 condition,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true: condition_is_true,
-                    jump_target_when_false: next_row,
-                    jump_target_when_null: next_row,
-                },
+                ConditionKind::Clause,
+                next_row,
                 &t_ctx.resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_is_true);
         }
         Ok(())
     })?;
@@ -1126,25 +1120,19 @@ pub(super) fn emit_autoindex(
     program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
     let label_ephemeral_build_loop_next = program.allocate_label();
     if let Some(filter) = &index.prefilter {
-        let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.
         program.set_table_cursor_override(table_ref_id, table_cursor_id);
-        let result = translate_condition_expr(
+        let result = translate_jump_if_not_true(
             program,
-            table_references,
+            Some(table_references),
             filter,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: filter_passed,
-                jump_target_when_false: label_ephemeral_build_loop_next,
-                jump_target_when_null: label_ephemeral_build_loop_next,
-            },
+            ConditionKind::Clause,
+            label_ephemeral_build_loop_next,
             resolver,
         );
         program.clear_table_cursor_override(table_ref_id);
         result?;
-        program.preassign_label_to_next_insn(filter_passed);
     }
     // Emit all columns from source table that are needed in the ephemeral index.
     // Also reserve a register for the rowid if the source table has rowids.

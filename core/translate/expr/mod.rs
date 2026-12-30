@@ -102,9 +102,8 @@ pub(in crate::translate) use comparison::KeyUse;
 pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
 pub(crate) use condition::{
     emit_schema_condition_flag, resolver_with_operand, translate_check_constraint_jumps,
-    translate_jump_if_not_true,
+    translate_jump_if_not_true, ComputedOperand, ConditionKind,
 };
-pub use condition::{translate_condition_expr, ComputedOperand};
 pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
@@ -113,7 +112,6 @@ pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache,
 };
-pub use metadata::ConditionMetadata;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };

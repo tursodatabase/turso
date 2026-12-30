@@ -105,7 +105,7 @@ enum SubqueryRefFilter {
 /// Emit `term`. `any_index_method` is false when no table has an index method
 /// that can evaluate the term, and then the term is emitted as an expression.
 /// Returns the operand that the expression always computes, as
-/// [translate_condition_expr()] does.
+/// [translate_jump_if_not_true()] does.
 pub(super) fn emit_where_term<'t>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -120,21 +120,14 @@ pub(super) fn emit_where_term<'t>(
         None
     };
     let Some((table, query)) = index_method_predicate else {
-        let matched = program.allocate_label();
-        let operand = translate_condition_expr(
+        return translate_jump_if_not_true(
             program,
-            table_references,
+            Some(table_references),
             &term.expr,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: matched,
-                jump_target_when_false: next,
-                jump_target_when_null: next,
-            },
+            ConditionKind::Clause,
+            next,
             resolver,
-        )?;
-        program.preassign_label_to_next_insn(matched);
-        return Ok(operand);
+        );
     };
 
     emit_index_method_predicate(program, table_references, table, &query, next, resolver)?;

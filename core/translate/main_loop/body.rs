@@ -290,6 +290,7 @@ fn emit_loop_source<'a>(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
+                        ConditionKind::Operand,
                         label,
                         &t_ctx.resolver,
                     )?;

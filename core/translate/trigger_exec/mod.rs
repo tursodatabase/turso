@@ -25,7 +25,7 @@ use crate::translate::subquery::{
 };
 use crate::translate::{
     emitter::Resolver,
-    expr::{translate_jump_if_not_true, walk_expr_mut, BindScope},
+    expr::{translate_jump_if_not_true, walk_expr_mut, BindScope, ConditionKind},
     planner::ROWID_STRS,
     ProgramBuilder,
 };
@@ -1060,7 +1060,14 @@ fn emit_trigger_when_clause(
     }
 
     let skip_label = program.allocate_label();
-    translate_jump_if_not_true(program, None, &when_expr, skip_label, resolver)?;
+    translate_jump_if_not_true(
+        program,
+        None,
+        &when_expr,
+        ConditionKind::Clause,
+        skip_label,
+        resolver,
+    )?;
     Ok(skip_label)
 }
 

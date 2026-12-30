@@ -1503,7 +1503,7 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
 }
 
 /// The part of PostgreSQL's planner that core needs before it runs a typed expression
-/// (`eval_const_expressions`). Core computes both arms of AND and OR, so
+/// (`eval_const_expressions`). Core always computes an arm that has a constant that can fail, so
 /// `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's planner drops the right arm and returns
 /// true. PostgreSQL's parse analysis keeps both arms: pg_depend has the columns of the right
 /// arm, and pg_get_expr prints it.

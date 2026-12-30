@@ -4,9 +4,7 @@ use crate::translate::expr_context::ExprContext;
 
 use super::{
     emitter::TranslateCtx,
-    expr::{
-        translate_condition_expr, translate_expr, translate_jump_if_not_true, ConditionMetadata,
-    },
+    expr::{translate_expr, translate_jump_if_not_true, ConditionKind},
     plan::{Distinctness, GroupBy, SelectPlan, SubqueryEvalPhase, SubqueryOrigin},
     result_row::emit_select_result,
 };
@@ -843,6 +841,7 @@ fn group_by_process_single_group(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
+                        ConditionKind::Operand,
                         label,
                         &t_ctx.resolver,
                     )?;
@@ -893,6 +892,7 @@ fn group_by_process_single_group(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
+                        ConditionKind::Operand,
                         label,
                         &t_ctx.resolver,
                     )?;
@@ -1144,21 +1144,14 @@ pub(super) fn group_by_emit_row_phase<'a>(
         )?;
 
         for expr in having.iter() {
-            let if_true_target = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &plan.table_references,
+                Some(&plan.table_references),
                 expr,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: labels.label_group_by_end_without_emitting_row,
-                    jump_target_when_true: if_true_target,
-                    // treat null result has false for now
-                    jump_target_when_null: labels.label_group_by_end_without_emitting_row,
-                },
+                ConditionKind::Clause,
+                labels.label_group_by_end_without_emitting_row,
                 &t_ctx.resolver,
             )?;
-            program.preassign_label_to_next_insn(if_true_target);
         }
     }
 

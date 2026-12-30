@@ -29,6 +29,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     values: ValueFacts {
         nan_is_a_value: true,
         evaluates_failing_constants_when_reached: false,
+        and_or_stop_only_at_deciding_operand: true,
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: true,

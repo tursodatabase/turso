@@ -12,7 +12,7 @@ use crate::schema::Schema;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{translate_condition_expr, ConditionMetadata};
+use crate::translate::expr::{translate_jump_if_not_true, ConditionKind};
 use crate::translate::plan::TableReferences;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -235,20 +235,14 @@ fn emit_join_phase(
     let innermost_next = next_labels[JOIN_ARITY - 1];
     for condition in &contract.on {
         let bound = remap_bound_expr(condition, &binding_remap)?;
-        let pred_true = program.allocate_label();
-        translate_condition_expr(
+        translate_jump_if_not_true(
             program,
-            &table_references,
+            Some(&table_references),
             &bound,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: pred_true,
-                jump_target_when_false: innermost_next,
-                jump_target_when_null: innermost_next,
-            },
+            ConditionKind::Clause,
+            innermost_next,
             resolver,
         )?;
-        program.preassign_label_to_next_insn(pred_true);
     }
 
     // Signed weight: the phase sign times the multiplicity of each input row.

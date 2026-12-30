@@ -21,8 +21,7 @@ use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    translate_condition_expr, translate_expr_no_constant_opt, ConditionMetadata,
-    NoConstantOptReason,
+    translate_expr_no_constant_opt, translate_jump_if_not_true, ConditionKind, NoConstantOptReason,
 };
 use crate::translate::plan::Aggregate;
 use crate::turso_assert;
@@ -500,21 +499,15 @@ fn emit_group_aggregate_rows(
         let is_distinct = tracks_distinct_values(agg);
         let aggregate_done_label = program.allocate_label();
         if let Some(filter_expr) = &agg.filter_expr {
-            let apply_aggregate_label = program.allocate_label();
             let bound_filter = remap_bound_expr(filter_expr, &binding_remap)?;
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &bound_filter,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true: apply_aggregate_label,
-                    jump_target_when_false: aggregate_done_label,
-                    jump_target_when_null: aggregate_done_label,
-                },
+                ConditionKind::Operand,
+                aggregate_done_label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(apply_aggregate_label);
         }
         let col_reg = match agg.args.first() {
             Some(arg_expr) => {
