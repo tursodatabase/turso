@@ -1223,6 +1223,52 @@ fn emit_create_virtual_table_row(
     )
 }
 
+/// Writes the row of the new table `sqlite_stat1`, whose root page is in `root_reg`.
+/// Returns the table for a cursor that the statement opens on `root_reg`: the root page
+/// of the returned table is 0, because no page has a number at this time.
+///
+/// `sqlite_stat1` is a table of SQLite in a database of each dialect, and sqlite3 reads
+/// its row. So the row has the text that SQLite writes for it.
+pub(crate) fn emit_create_sqlite_stat1_row(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    database_id: usize,
+    root_reg: usize,
+) -> Result<BTreeTable> {
+    let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
+    let table = engine_table_before_load(resolver, database_id, sql)?;
+    let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
+    emit_schema_entry(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        None,
+        SchemaEntryType::Table,
+        "sqlite_stat1",
+        "sqlite_stat1",
+        root_reg,
+        Some(sql.to_string()),
+    )?;
+    Ok(table)
+}
+
+/// A table that the engine makes for itself, built from the text `sql` of the row that
+/// the same statement writes for it. The statement needs the table for a cursor before
+/// a load reads the row. The root page of the table is 0.
+fn engine_table_before_load(
+    resolver: &Resolver,
+    database_id: usize,
+    sql: &str,
+) -> Result<BTreeTable> {
+    resolver.with_schema(database_id, |schema| {
+        resolver
+            .catalog
+            .dialect
+            .stored_sql()
+            .parse_table_sql(schema, sql, 0)
+    })
+}
+
 /// Opens `sqlite_schema` of the given database for writing and returns the
 /// cursor.
 pub(crate) fn open_sqlite_schema_for_write(
