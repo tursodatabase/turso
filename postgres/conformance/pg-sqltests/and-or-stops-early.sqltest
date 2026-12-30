@@ -129,19 +129,20 @@ expect error {
     division by zero
 }
 
-# tursopg folds no call (FIXME(pg-const-fold)), so it does not know that `10 / 5` does not fail. It
-# computes both operands if the second one has a constant that can fail.
-@compat-gap "syntax:constant-folding"
+# The other parts of the second operand do not run if the first operand decides the result.
 @setup zero
 test constant-that-does-not-fail-in-the-second-operand {
-    SELECT a > 0 AND 1 / a < 10 / 5 FROM t;
+    SELECT a > 0 AND 1 / a < 10 / 5, CASE WHEN a = 0 OR 1 / a < 10 / 5 THEN 1 ELSE 0 END FROM t;
+    SELECT count(*) FROM t WHERE a = 0 OR 1 / a < 10 / 5;
+    SELECT a FROM t GROUP BY a HAVING a = 0 OR 1 / a < 10 / 5;
+    CREATE TABLE c (a int CHECK (a = 0 OR 1 / a < 10 / 5));
+    INSERT INTO c VALUES (0) RETURNING a;
 }
 expect {
-    f
-}
-@sqlstate 22012
-expect @tursopg error {
-    division by zero
+    f|1
+    1
+    0
+    0
 }
 
 # PostgreSQL computes the second operand also if the first one is NULL.
@@ -195,6 +196,8 @@ expect error {
     division by zero
 }
 
+# tursopg skips an operand after a NULL in the complete WHERE clause.
+@compat-gap "syntax:and"
 @setup null-and-zero
 test operand-in-a-where-clause-does-not-stop-at-null {
     SELECT id FROM n WHERE (x AND 10 / a > 1) OR id = 3;
@@ -202,6 +205,9 @@ test operand-in-a-where-clause-does-not-stop-at-null {
 @sqlstate 22012
 expect error {
     division by zero
+}
+expect @tursopg {
+    3
 }
 
 # The operand after a NULL runs, so nextval() takes a value for the rows 1 and 3.
@@ -227,6 +233,33 @@ expect {
     3
 }
 
+# PostgreSQL makes NOT (a OR b) into NOT a AND NOT b, so these are two terms of the clause.
+setup null-and-true {
+    CREATE TABLE m (id int, x bool, a int);
+    INSERT INTO m VALUES (1, NULL, 0), (2, true, 0);
+}
+
+@setup null-and-true
+test negated-or-in-a-clause-stops-at-null {
+    SELECT count(*) FROM m WHERE NOT (x OR 10 / a > 9);
+    SELECT id FROM m GROUP BY id, x, a HAVING NOT (x OR 10 / a > 9);
+    SELECT count(*) FROM m WHERE NOT (NOT (x AND NOT x AND 10 / a > 9));
+}
+expect {
+    0
+    0
+}
+
+# PostgreSQL makes a constant NULL in a clause into FALSE, so it stops an AND.
+@setup null-and-true
+test constant-null-in-a-clause-stops-and {
+    SELECT count(*) FROM m WHERE (NULL::bool OR x) OR (NULL::bool AND 10 / a > 1);
+    SELECT id FROM m GROUP BY id, x, a HAVING (x AND 10 / a > 1 AND id = 1) OR NOT (NULL::bool);
+}
+expect {
+    1
+}
+
 @setup null-and-zero
 test where-of-a-partial-index-stops-at-null {
     CREATE INDEX n_i ON n (id) WHERE x AND 10 / a > 1;
@@ -238,6 +271,8 @@ expect {
     5
 }
 
+# tursopg computes the second operand also if the first one is NULL.
+@compat-gap "syntax:and"
 test where-of-do-update-stops-at-null {
     CREATE TABLE d (id int PRIMARY KEY, x bool, a int);
     INSERT INTO d VALUES (1, NULL, 0), (2, true, 1);
@@ -247,6 +282,10 @@ test where-of-do-update-stops-at-null {
 expect {
     1|0
     2|7
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
 }
 
 @setup null-and-zero
