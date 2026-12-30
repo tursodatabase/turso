@@ -19,8 +19,8 @@ use compact_str::CompactString;
 
 use super::{
     expr::{
-        bind_names_and_subqueries, find_unqualified_column, for_each_outer_read, walk_expr,
-        BindScope, QueryBindContext, WalkControl,
+        bind_names_and_subqueries, expr_contains_subquery, find_unqualified_column,
+        for_each_outer_read, walk_expr, BindScope, QueryBindContext, WalkControl,
     },
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
@@ -39,7 +39,6 @@ use crate::ast::{
 use crate::security::permission::Object;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::check_column_has_type;
-use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
@@ -331,6 +330,11 @@ impl<'a> CteScope<'a> {
             outer,
             outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
         })
+    }
+
+    /// Whether a CTE named `name`, a normalized name, is visible here.
+    pub(super) fn defines(&self, name: &str) -> bool {
+        self.find(name).is_some()
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like

@@ -450,6 +450,35 @@ pub fn expr_references_subquery_id(expr: &ast::Expr, subquery_id: TableInternalI
     found
 }
 
+/// Return whether an expression holds a subquery in any form: written out (scalar,
+/// EXISTS, an ARRAY sublink, `IN (SELECT ...)`, or `IN table`, which the binder reads as a subquery)
+/// or already resolved into a subquery result. Use [expr_references_any_subquery]
+/// to see only the results of planned subqueries.
+pub(in crate::translate) fn expr_contains_subquery(expr: &ast::Expr) -> bool {
+    let mut found = false;
+    let _ = walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        let is_array_sublink = matches!(
+            e,
+            ast::Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_))
+        );
+        if is_array_sublink
+            || matches!(
+                e,
+                ast::Expr::Subquery(_)
+                    | ast::Expr::Exists(_)
+                    | ast::Expr::InSelect { .. }
+                    | ast::Expr::InTable { .. }
+                    | ast::Expr::SubqueryResult { .. }
+            )
+        {
+            found = true;
+            return Ok(WalkControl::SkipChildren);
+        }
+        Ok(WalkControl::Continue)
+    });
+    found
+}
+
 pub fn expr_references_any_subquery(expr: &ast::Expr) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {

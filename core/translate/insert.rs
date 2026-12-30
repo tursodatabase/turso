@@ -31,10 +31,10 @@ use crate::{
         expand::CteScope,
         expr::{
             bind_names_and_subqueries, emit_returning_results, emit_returning_scan_back,
-            emit_typed_constraint_values_output, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, BindScope, NoConstantOptReason, QueryBindContext, ReturningBufferCtx,
-            WalkControl,
+            emit_typed_constraint_values_output, expr_contains_subquery,
+            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
+            NoConstantOptReason, QueryBindContext, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -2359,31 +2359,6 @@ struct BoundInsertValues {
     value_subqueries: Vec<NonFromClauseSubquery>,
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     inserting_multiple_rows: bool,
-}
-
-/// Check if an expression contains a subquery (Subquery, InSelect, Exists, or a typed
-/// dialect's ARRAY sublink).
-/// This is used to detect when single-row VALUES should be routed through the
-/// multi-row path which has proper subquery handling.
-pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
-    let mut found_subquery = false;
-    let _ = walk_expr(expr, &mut |e| {
-        let is_array_sublink = matches!(
-            e,
-            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_))
-        );
-        if is_array_sublink
-            || matches!(
-                e,
-                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
-            )
-        {
-            found_subquery = true;
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    });
-    found_subquery
 }
 
 /// Tells for each position of a VALUES list whether every row has DEFAULT there. Empty when no

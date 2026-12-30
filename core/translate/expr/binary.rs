@@ -90,6 +90,75 @@ fn emit_row_valued_binary_expr(
     Ok(target_register)
 }
 
+/// Compare the saved left operand with one of the two BETWEEN bounds.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn emit_between_comparison(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    lhs_reg: usize,
+    arity: usize,
+    result_reg: usize,
+    resolver: &Resolver,
+    mode: BinaryEmitMode,
+) -> Result<()> {
+    let ast::Expr::Binary(lhs, op, bound) = expr else {
+        unreachable!("BETWEEN terms must be comparisons");
+    };
+    let bound_reg = program.alloc_registers(arity);
+    translate_row_value(
+        program,
+        referenced_tables,
+        bound,
+        arity,
+        bound_reg,
+        resolver,
+    )?;
+    if arity == 1 {
+        return match mode {
+            BinaryEmitMode::Value => emit_binary_insn(
+                program,
+                op,
+                lhs_reg,
+                bound_reg,
+                result_reg,
+                lhs,
+                bound,
+                referenced_tables,
+                resolver,
+            ),
+            BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
+                program,
+                op,
+                lhs_reg,
+                bound_reg,
+                result_reg,
+                lhs,
+                bound,
+                referenced_tables,
+                metadata,
+                resolver,
+            ),
+        };
+    }
+    emit_binary_expr_row_valued(
+        program,
+        op,
+        lhs_reg,
+        bound_reg,
+        arity,
+        result_reg,
+        lhs,
+        bound,
+        referenced_tables,
+        resolver,
+    )?;
+    if let BinaryEmitMode::Condition(metadata) = mode {
+        emit_cond_jump(program, metadata, result_reg);
+    }
+    Ok(())
+}
+
 /// Function instructions read contiguous registers start_reg..start_reg+arg_count.
 /// The operands are in registers that [resolve_expr()] chose, which can be one
 /// shared register or two registers that are not next to each other, so copy
@@ -413,7 +482,7 @@ pub(super) fn row_component_affinity_collation(
 /// row subquery's result, so each component compares with its own type. A
 /// subquery column does not bring its text collation. Any other expression
 /// stands for itself.
-pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_, Expr>> {
+fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_, Expr>> {
     match unwrap_parens(expr)? {
         Expr::Parenthesized(exprs) if exprs.len() > 1 => {
             Ok(exprs.get(idx).map_or(Cow::Borrowed(expr), |component| {

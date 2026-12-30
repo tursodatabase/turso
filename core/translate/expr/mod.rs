@@ -88,7 +88,6 @@ pub(crate) use affinity::{
     comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
     StorageClassMask,
 };
-pub(crate) use binary::row_value_component_expr;
 pub(super) use binding::bind_names_and_subqueries;
 pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(crate) use binding::{
@@ -96,7 +95,10 @@ pub(crate) use binding::{
     bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
     check_typed_sql_function_body, DefaultBind, FinishMode,
 };
-pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
+pub(super) use binding::{
+    find_result_column_by_alias, find_unqualified_column, for_each_outer_read,
+    lookup_unqualified_column,
+};
 pub use columns::{emit_stored_column, emit_table_column};
 pub(in crate::translate) use comparison::KeyUse;
 pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
@@ -108,6 +110,7 @@ pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache, ReturningBufferCtx,
 };
+pub(super) use metadata::build_between_terms;
 pub use metadata::ConditionMetadata;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
@@ -125,6 +128,7 @@ pub(crate) use utils::{
     in_operand_columns,
 };
 pub use vectors::expr_vector_size;
+pub(super) use walk::expr_contains_subquery;
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,

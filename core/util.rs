@@ -2412,7 +2412,10 @@ where
 }
 
 /// Walk an expression and the subqueries in it.
-fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut V) -> Result<()> {
+pub(crate) fn visit_expr_with_subqueries<V: AstVisitor>(
+    expr: &ast::Expr,
+    visitor: &mut V,
+) -> Result<()> {
     walk_expr(expr, &mut |e| {
         let control = visitor.expr(e)?;
         if matches!(control, WalkControl::Continue) {
