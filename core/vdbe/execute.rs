@@ -18079,22 +18079,16 @@ pub(super) fn op_hash_build(
         },
     };
 
-    // The row is the pre-computed key values, then the payload values if
-    // provided. The registers do not change while the insert waits.
-    let mut row: SmallVec<[ValueRef; 8]> =
-        SmallVec::with_capacity(data.num_keys + data.num_payload);
-    let mut read_registers = |start: usize, count: usize| {
-        let registers = &state.registers[start..start + count];
-        row.extend(registers.iter().map(|reg| reg.get_value().as_ref()));
+    // The registers do not change while the insert waits.
+    let keys = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let payload = match data.payload_start_reg {
+        Some(start) => &state.registers[start..start + data.num_payload],
+        None => &[],
     };
-    read_registers(data.key_start_reg, data.num_keys);
-    if let Some(payload_reg) = data.payload_start_reg {
-        read_registers(payload_reg, data.num_payload);
-    }
     let hash_table =
         hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
-    let inserted = hash_table.insert_row(&row, rowid, Some(state.metrics.hash_join_mut()?))?;
-    drop(row);
+    let metrics = state.metrics.hash_join_mut()?;
+    let inserted = hash_table.insert_row(keys, payload, rowid, Some(metrics))?;
     if let IOResult::IO(io) = inserted {
         *state.active_op_state.hash_build() = Some(rowid);
         return Ok(state.suspend_on_io(io));
@@ -18194,7 +18188,7 @@ fn write_hash_payload_to_registers(
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
         let mut outputs = registers.write(dest_reg..dest_reg + num_payload);
-        for (output, value) in outputs.iter_mut().zip(entry.payload_values(num_keys)) {
+        for (output, value) in outputs.iter_mut().zip(entry.payload(num_keys)) {
             // try_clone_value_from reuses the destination register's allocation.
             output.try_clone_value_from(value)?;
         }
@@ -20180,7 +20174,7 @@ mod tests {
         let mut ht = HashTable::new(config, io).unwrap();
 
         for i in 0..1024 {
-            match ht.insert_row(&[Value::from_i64(i)], i, None).unwrap() {
+            match ht.insert_row(&[Value::from_i64(i)], &[], i, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO should complete synchronously"),
             }

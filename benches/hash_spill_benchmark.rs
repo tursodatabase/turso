@@ -34,17 +34,16 @@ fn create_hash_table(mem_budget: usize) -> HashTable {
 /// Insert entries with integer keys and no payload
 fn insert_integer_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
-        let _ = ht.insert_row(&[Value::from_i64(i as i64)], i as i64, None);
+        let _ = ht.insert_row(&[Value::from_i64(i as i64)], &[], i as i64, None);
     }
 }
 
-/// Insert entries with integer keys and text payload. The values of all the
-/// rows are in the same place, as the registers that HashBuild reads.
+/// Insert entries with integer keys and text payload. All the rows have the
+/// same payload value, as a register that HashBuild reads.
 fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size: usize) {
-    let mut values = [Value::Null, Value::Text("x".repeat(text_size).into())];
+    let payload = [Value::Text("x".repeat(text_size).into())];
     for i in 0..count {
-        values[0] = Value::from_i64(i as i64);
-        let _ = ht.insert_row(&values, i as i64, None);
+        let _ = ht.insert_row(&[Value::from_i64(i as i64)], &payload, i as i64, None);
     }
 }
 
@@ -52,7 +51,7 @@ fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size:
 fn insert_text_key_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
         let key = [Value::Text(format!("key_{i}").into())];
-        let _ = ht.insert_row(&key, i as i64, None);
+        let _ = ht.insert_row(&key, &[], i as i64, None);
     }
 }
 
@@ -366,7 +365,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut ht = create_in_memory_hash_table_with_collation(CollationSeq::NOCASE);
                     for i in 0..count {
                         let key = [Value::Text(format!("Key_{i}").into())];
-                        let _ = ht.insert_row(&key, i as i64, None);
+                        let _ = ht.insert_row(&key, &[], i as i64, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
@@ -410,7 +409,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut ht = create_in_memory_hash_table();
                     for i in 0..count {
                         let key = [Value::from_i64((i / 4) as i64)];
-                        let _ = ht.insert_row(&key, i as i64, None);
+                        let _ = ht.insert_row(&key, &[], i as i64, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;

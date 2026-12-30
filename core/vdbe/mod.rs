@@ -49,7 +49,7 @@ use crate::{
     schema::Trigger,
     state_machine::StateMachine,
     translate::plan::TableReferences,
-    types::{IOCompletions, IOResult},
+    types::{AsValueRef, IOCompletions, IOResult},
     vdbe::{
         execute::{
             OpAttachState, OpClearBtreeState, OpColumnState, OpDeleteState, OpDeleteSubState,
@@ -2556,6 +2556,13 @@ enum EndStatement {
     /// Rollback (abort) to the newest savepoint: read pages from the subjournal and restore them to the page cache.
     /// This is used to undo the changes made by the statement.
     RollbackSavepoint,
+}
+
+impl AsValueRef for Register {
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        self.get_value().as_ref()
+    }
 }
 
 impl Register {
