@@ -108,11 +108,14 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
     Ok(element_len)
 }
 
-pub(crate) fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
-    let mut json = Jsonb::from_raw_data(data)?;
+/// The array or object of a JSON aggregate. `elements` is the state of the
+/// aggregate: a header byte without the size, and then the elements. The
+/// document uses its buffer. Returns JSONB when `binary` is true, else text.
+pub(crate) fn json_from_agg_elements(elements: ValueBlob, binary: bool) -> crate::Result<Value> {
+    let mut json = Jsonb::from_owned_raw_data(elements);
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type)?;
-    if raw {
+    if binary {
         json_string_to_db_type(json, el_type, OutputVariant::Binary)
     } else {
         json_string_to_db_type(json, el_type, OutputVariant::ElementType)

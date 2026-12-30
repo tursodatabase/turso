@@ -2746,6 +2746,11 @@ impl Jsonb {
         })
     }
 
+    /// As [Self::from_raw_data], but the document takes the buffer `data`.
+    pub(super) fn from_owned_raw_data(data: ValueBlob) -> Self {
+        Self { data }
+    }
+
     /// Makes this document a copy of `source`. The copy uses the buffer that
     /// this document has already.
     pub(super) fn copy_from(&mut self, source: &Jsonb) -> std::result::Result<(), TryReserveError> {

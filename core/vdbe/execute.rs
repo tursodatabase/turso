@@ -164,10 +164,10 @@ use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
     json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
-    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
-    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
-    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
+    json::json_error_position, json::json_extract, json::json_from_agg_elements, json::json_object,
+    json::json_patch, json::json_quote, json::json_remove, json::json_type, json::jsonb,
+    json::raw_jsonb_element_len, json::Conv, json::OutputVariant, json::PathOperationMode,
+    vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -7601,7 +7601,8 @@ pub(crate) fn agg_payload_width(func: &AggFunc) -> Option<usize> {
 /// `take_first` is true, the caller does not use the payload again: a result
 /// that is the first payload value, as for MIN, MAX, group_concat and
 /// string_agg, moves out of the payload instead of being copied. A copy of a
-/// group_concat result copies each byte of the concatenation.
+/// group_concat result copies each byte of the concatenation. A JSON aggregate
+/// makes its result in the buffer of its first payload value.
 fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
@@ -7730,36 +7731,35 @@ fn finalize_agg_payload(
             ));
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
-                Value::Text(Text::json("{}".to_string()))
-            } else {
-                json_from_raw_bytes_agg(data, false)?
-            }
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonbGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => {
+            let binary = matches!(func, AggFunc::JsonbGroupObject);
+            let elements = json_agg_elements(payload, take_first);
+            if !elements.is_empty() {
+                json_from_agg_elements(elements, binary)?
+            } else if binary {
                 Value::Blob(json::jsonb::Jsonb::make_empty_obj(1)?.data())
             } else {
-                json_from_raw_bytes_agg(data, true)?
+                Value::Text(Text::json("{}".to_string()))
             }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, false)?
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonbGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, true)?
+        AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
+            let binary = matches!(func, AggFunc::JsonbGroupArray);
+            json_from_agg_elements(json_agg_elements(payload, take_first), binary)?
         }
     };
 
     Ok(val)
+}
+
+/// The elements that a JSON aggregate collected; `take` is as in
+/// [first_payload_value].
+#[cfg(feature = "json")]
+fn json_agg_elements(payload: &mut [Value], take: bool) -> crate::types::ValueBlob {
+    let Value::Blob(elements) = first_payload_value(payload, take) else {
+        unreachable!("a JSON aggregate collects its elements in a blob")
+    };
+    elements
 }
 
 /// The first value of an aggregate payload: moved out of the payload when
