@@ -16,6 +16,14 @@ expect {
     1|2
 }
 
+test equal-scalar-subqueries-run-separately {
+    CREATE SEQUENCE scalar_seq CACHE 1;
+    SELECT (SELECT nextval('scalar_seq')), (SELECT nextval('scalar_seq'));
+}
+expect {
+    1|2
+}
+
 @compat-gap "syntax:create-sequence"
 test create-sequence-with-cache-10 {
     CREATE SEQUENCE cache_ten CACHE 10;
