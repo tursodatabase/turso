@@ -1007,6 +1007,44 @@ fn reader_that_ends_in_its_scan_keeps_the_snapshot_of_a_reader() {
     }
 }
 
+/// A write that ends after it locked the database, and before it wrote,
+/// releases the lock and leaves the read transaction to an open SELECT.
+#[test]
+fn write_that_ends_before_it_writes_keeps_the_snapshot_of_a_reader() {
+    for fail in [true, false] {
+        let io = Arc::new(QueuedIo::new());
+        let (db, conn) = open(&io, &format!("ended-start-and-reader-{fail}.db"));
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+
+        // Between its rows, this SELECT needs no page that is in the cache.
+        let mut reader = conn
+            .prepare("SELECT value, (SELECT count(*) FROM t) FROM generate_series(1, 2)")
+            .unwrap();
+        step_to_row(&io, &mut reader);
+        let mut insert = conn.prepare("INSERT INTO t VALUES (3)").unwrap();
+        let pager = conn.get_pager();
+        pager.clear_page_cache(false);
+        assert!(matches!(insert.step().unwrap(), StepResult::IO));
+        assert!(pager.holds_write_lock());
+        if fail {
+            io.step_at(0, true).unwrap();
+            assert!(matches!(insert.step(), Err(LimboError::CompletionError(_))));
+        } else {
+            insert.reset().unwrap();
+        }
+        assert!(pager.holds_read_lock());
+        assert!(!pager.holds_write_lock());
+
+        let other = connect(&db);
+        other.execute("INSERT INTO t VALUES (4)").unwrap();
+        assert_eq!(finish_rows(&io, &mut reader), [2]);
+        assert!(!pager.holds_read_lock());
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t");
+        assert_eq!(rows, [(1,), (2,), (4,)]);
+    }
+}
+
 /// A write whose commit fails rolls back while a SELECT is open. With this
 /// back end the commit fails in its first call, before it waits for I/O.
 #[test]

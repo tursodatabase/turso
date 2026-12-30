@@ -4495,10 +4495,13 @@ impl Program {
             let other_statements_active =
                 connection.n_active_root_statements.load(Ordering::SeqCst)
                     > i32::from(self_counted);
-            if !state.can_have_written() {
+            if state.is_writing() && !state.can_have_written() {
                 // The statement ended before it could write. It is no sibling
                 // writer that must keep the transaction.
                 state.end_write(connection);
+                if !inside_explicit_transaction && other_statements_active {
+                    connection.end_unused_wal_write_txns();
+                }
             }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
