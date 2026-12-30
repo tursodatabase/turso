@@ -254,6 +254,13 @@ pub struct SchemaFacts {
     // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
     // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
     pub binds_names_at_create: bool,
+
+    /// Whether DROP COLUMN drops each CHECK constraint that reads the column. If not, it
+    /// drops only a CHECK that was written with the column, and a CHECK that was written
+    /// with another column or after the columns refuses the drop. Example: after
+    /// `CREATE TABLE t (a INT, b INT, CHECK (a < b))`, `ALTER TABLE t DROP COLUMN a` fails in
+    /// SQLite. PostgreSQL drops the CHECK with the column.
+    pub drop_column_drops_checks_that_read_it: bool,
 }
 
 /// The answers of SQLite.
@@ -308,5 +315,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[],
         registers_engine_table_modules: true,
         binds_names_at_create: false,
+        drop_column_drops_checks_that_read_it: false,
     },
 };

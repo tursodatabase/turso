@@ -16955,13 +16955,11 @@ pub(super) fn op_drop_column(
             &conn.syms.read(),
             |btree, indexes| {
                 btree.dialect_sql.clone_from(dialect_sql);
+                btree.drop_checks_of_column(
+                    *column_index,
+                    dialect.facts().schema.drop_column_drops_checks_that_read_it,
+                );
                 btree.columns_mut().remove(*column_index);
-                // Remove column-level CHECK constraints for the dropped column
-                btree.check_constraints.retain(|c| {
-                    c.column.as_ref().is_none_or(|col| {
-                        !crate::schema::ident::same(connection.ident_rules(), col, &column_name)
-                    })
-                });
                 btree.drop_foreign_keys_of_column(&column_name);
 
                 // Shift left pos_in_table in all indexes to account for the dropped column.

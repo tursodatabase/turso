@@ -803,6 +803,9 @@ fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
         // `only_b` was written after the columns, and `k` with another column.
         "CREATE TABLE u (a int CONSTRAINT k CHECK (b < 9), b int, c int, \
          CONSTRAINT only_b CHECK (b > 0))",
+        // `w_a_b` was written with `a`, and `w_b_c` after the columns.
+        "CREATE TABLE w (a int CONSTRAINT w_a_b CHECK (a < b), b int, c int, \
+         CONSTRAINT w_b_c CHECK (b < c), CONSTRAINT w_c CHECK (c > 0))",
         // The two CHECKs of `c` have the same default name before the number.
         "CREATE TABLE v (a int CHECK (c > 0), b int CHECK (c < 9), c int, \
          d int CHECK (true), e int)",
@@ -821,9 +824,6 @@ fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
     let db = db.reopen();
     let conn = db.connect_postgres();
     refuses(&conn, "INSERT INTO t VALUES (0, 5)", "a_second");
-    // `m_both` also uses the column `a`.
-    let refused = conn.execute("ALTER TABLE t DROP COLUMN b").unwrap_err();
-    assert_eq!(refused.sqlstate, "0A000");
     let all = [
         "a_second",
         "k",
@@ -832,6 +832,9 @@ fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
         "v_c_check",
         "v_c_check1",
         "v_check",
+        "w_a_b",
+        "w_b_c",
+        "w_c",
         "z_first",
     ];
     assert_eq!(checks(&conn), all);
@@ -864,13 +867,19 @@ fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
     refuses(&conn, "INSERT INTO v VALUES (1, 5, 200)", "e_small");
     // `only_b` and `k` use only `b`, so they go with it.
     conn.execute("ALTER TABLE u DROP COLUMN b").unwrap();
+    // A CHECK goes with each column that it uses: `m_both` with `b` of
+    // `t`, `w_a_b` with `a` of `w`, and then `w_b_c` with `b` of `w`.
+    conn.execute("ALTER TABLE t DROP COLUMN b").unwrap();
+    conn.execute("ALTER TABLE w DROP COLUMN a").unwrap();
+    refuses(&conn, "INSERT INTO w VALUES (5, 5)", "w_b_c");
+    conn.execute("ALTER TABLE w DROP COLUMN b").unwrap();
     let left = [
         "a_second",
         "e_small",
-        "m_both",
         "v_c_check",
         "v_c_check1",
         "v_check",
+        "w_c",
         "z_first",
     ];
     assert_eq!(checks(&conn), left);
@@ -881,6 +890,9 @@ fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
     assert_eq!(checks(&conn), left);
     refuses(&conn, "INSERT INTO v VALUES (1, 0, 1)", "v_c_check");
     refuses(&conn, "INSERT INTO v VALUES (1, 5, 200)", "e_small");
+    refuses(&conn, "INSERT INTO t VALUES (0)", "a_second");
+    refuses(&conn, "INSERT INTO w VALUES (0)", "w_c");
+    conn.execute("INSERT INTO w VALUES (5)").unwrap();
     // The stored text has no CHECK of the dropped column, so it takes a
     // new constraint and a row that the dropped CHECKs refused.
     conn.execute("ALTER TABLE u ADD CONSTRAINT c_small CHECK (c < 100)")

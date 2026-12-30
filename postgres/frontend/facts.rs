@@ -94,5 +94,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
         registers_engine_table_modules: false,
         binds_names_at_create: true,
+        drop_column_drops_checks_that_read_it: true,
     },
 };

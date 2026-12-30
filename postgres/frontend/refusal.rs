@@ -184,8 +184,10 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         // FIXME(pg-drop-column-constraints): PostgreSQL drops each constraint and index of
         // the table that uses the column (ATExecDropColumn in tablecmds.c deletes the column
         // and what depends on it with DEPENDENCY_AUTO), and it accepts a table with no
-        // columns or with only generated columns. Core keeps the constraint or index, and
-        // needs one column that is not generated, so it refuses the drop.
+        // columns or with only generated columns. Core keeps a PRIMARY KEY, a UNIQUE
+        // constraint or an index, and needs one column that is not generated, so it refuses
+        // the drop. A CHECK goes with the column
+        // (`SchemaFacts::drop_column_drops_checks_that_read_it`).
         Refusal::DropOfColumn {
             table,
             column,

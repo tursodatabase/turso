@@ -44,13 +44,12 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
         Ok(AlterTableType::AtDropColumn) => {
             let columns = create.table_elts.len();
             // PostgreSQL does not keep if a CHECK was written with a column or
-            // after the columns. It drops a CHECK with the one column that the
-            // CHECK uses. So a CHECK goes when it uses only the dropped column,
-            // also when it was written after the columns or with another column.
+            // after the columns. It drops a CHECK with each column that the CHECK
+            // uses. So a CHECK goes when it uses the dropped column, also when it
+            // uses other columns, and wherever the statement wrote it.
             let goes_with_the_column = |constraint: &Constraint| {
                 Ok::<_, ParseError>(
-                    columns_of_check(constraint)?
-                        .is_some_and(|used| used.len() == 1 && used.contains(&cmd.name)),
+                    columns_of_check(constraint)?.is_some_and(|used| used.contains(&cmd.name)),
                 )
             };
             let mut kept = Vec::new();
@@ -713,22 +712,23 @@ mod tests {
     }
 
     #[test]
-    fn drop_column_takes_each_check_that_uses_only_the_column() {
+    fn drop_column_takes_each_check_that_uses_the_column() {
         let stored = format!(
             "CREATE TABLE {T} (a int CHECK (b > 0), b int, c int, \
              CHECK (b < 9), CHECK (b < c), CHECK (t.b <> 5))"
         );
-        // The CHECKs of `b` go, also the one that was written with `a`. The
-        // CHECK of `b` and `c` stays: the engine refuses that drop.
+        // The CHECKs of `b` go, also the one that was written with `a` and
+        // the one that uses `c` too.
         assert_eq!(
             alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN b").unwrap(),
-            format!("CREATE TABLE {T} (a int, c int, CHECK (b < c))")
+            format!("CREATE TABLE {T} (a int, c int)")
         );
         // PostgreSQL keeps the CHECK of `b` that was written with `a`. It
         // moves after the columns.
         let stored = format!(
             "CREATE TABLE {T} (a int CONSTRAINT k CHECK (b > 0) CONSTRAINT n CHECK (true) \
-             CONSTRAINT own CHECK (a > 0) NOT NULL DEFAULT 1, b int, CONSTRAINT z CHECK (b < 9))"
+             CONSTRAINT own CHECK (a > 0) CONSTRAINT ab CHECK (a < b) NOT NULL DEFAULT 1, \
+             b int, CONSTRAINT z CHECK (b < 9))"
         );
         assert_eq!(
             alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN a").unwrap(),

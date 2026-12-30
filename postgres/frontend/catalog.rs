@@ -748,13 +748,6 @@ impl PostgresDialect {
                                 let position = positions.position(only)?;
                                 Some(table.columns()[position].name.clone())
                             }
-                            // FIXME(pg-drop-column-constraints): PostgreSQL drops a
-                            // CHECK with each column that it uses (CreateConstraintEntry
-                            // of pg_constraint.c records a DEPENDENCY_AUTO on each column
-                            // of `conkey`). A CHECK that uses two columns or more belongs
-                            // to no column here, so DROP COLUMN of one of them is refused
-                            // with 0A000, also for `a int CHECK (a < b)`. When DROP COLUMN
-                            // drops each CHECK that uses the column, remove this note.
                             _ => None,
                         },
                     )

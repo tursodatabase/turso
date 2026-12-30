@@ -55,7 +55,7 @@ pub(super) fn schema_expr_is(
 ///
 /// - `a + b` on table `t` -> returns table `t` plus a mask for `a` and `b`.
 /// - `t.a + u.b` -> returns `None` so we do not mis-apply a single-table expression index.
-pub(super) fn single_table_column_usage(
+pub(crate) fn single_table_column_usage(
     expr: &ast::Expr,
 ) -> Option<(TableInternalId, ColumnUsedMask)> {
     let mut table_id: Option<TableInternalId> = None;
