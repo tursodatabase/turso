@@ -80,8 +80,7 @@ fn keys_equal<V: AsValueRef>(entry: &HashEntry, key: &[V], collations: &[Collati
     turso_assert_eq!(key.len(), collations.len());
     let mut entry_keys = entry.values();
     key.iter().zip(collations).all(|(v2, collation)| {
-        let v1 = entry_keys.next().expect("an entry has all its keys");
-        values_equal(v1, v2.as_value_ref(), collation)
+        entry_keys.next_equals(v2.as_value_ref(), |v1, v2| values_equal(v1, v2, collation))
     })
 }
 
@@ -91,7 +90,7 @@ fn values_equal(v1: ValueRef, v2: ValueRef, collation: &CollationSeq) -> bool {
     match (v1, v2) {
         // NULL = NULL is false in SQL (actually NULL, which is falsy)
         (ValueRef::Null, _) | (_, ValueRef::Null) => false,
-        _ => values_equal_distinct(v1, v2, collation),
+        _ => collation.compare(v1, v2).is_eq(),
     }
 }
 
@@ -100,24 +99,8 @@ fn keys_equal_distinct(entry: &HashEntry, key: &[ValueRef], collations: &[Collat
     turso_assert_eq!(key.len(), collations.len());
     let mut entry_keys = entry.values();
     key.iter().zip(collations).all(|(v2, collation)| {
-        let v1 = entry_keys.next().expect("an entry has all its keys");
-        values_equal_distinct(v1, *v2, collation)
+        entry_keys.next_equals(*v2, |v1, v2| collation.compare(v1, v2).is_eq())
     })
-}
-
-/// DISTINCT equality of one value. It compares two integers, the usual keys,
-/// without a call.
-#[inline(always)]
-fn values_equal_distinct(v1: ValueRef, v2: ValueRef, collation: &CollationSeq) -> bool {
-    if let (
-        ValueRef::Numeric(Numeric::Integer(v1)),
-        ValueRef::Numeric(Numeric::Integer(v2)),
-        CollationSeq::Text(_),
-    ) = (v1, v2, collation)
-    {
-        return v1 == v2;
-    }
-    collation.compare(v1, v2).is_eq()
 }
 
 /// State machine states for hash table operations.
@@ -314,6 +297,35 @@ struct EntryValues<'a> {
 }
 
 impl<'a> EntryValues<'a> {
+    /// Whether the next value is equal to `key`. This function compares two
+    /// integers, the usual join keys, because all collations compare them in the
+    /// same way. `equal` compares all other values.
+    #[inline(always)]
+    fn next_equals(
+        &mut self,
+        key: ValueRef,
+        equal: impl FnOnce(ValueRef, ValueRef) -> bool,
+    ) -> bool {
+        if let ValueRef::Numeric(Numeric::Integer(key)) = key {
+            if let Some(integer) = self.next_integer() {
+                return integer == key;
+            }
+        }
+        let value = self.next().expect("an entry has all its keys");
+        equal(value, key)
+    }
+
+    /// The next value if it is an integer. If not, the next value stays the same.
+    #[inline(always)]
+    fn next_integer(&mut self) -> Option<i64> {
+        let (&[value_type, integer @ ..], rest) = self.rest.split_first_chunk::<9>()?;
+        if value_type != INT_HASH {
+            return None;
+        }
+        self.rest = rest;
+        Some(i64::from_le_bytes(integer))
+    }
+
     /// The type and the data of the next value.
     #[inline(always)]
     fn next_encoded(&mut self) -> Option<(u8, &'a [u8])> {
@@ -3393,6 +3405,52 @@ mod hashtests {
         let collations = vec![CollationSeq::BINARY, CollationSeq::BINARY];
         assert!(keys_equal(&key_entry(&key1), &key2, &collations));
         assert!(!keys_equal(&key_entry(&key1), &key3, &collations));
+    }
+
+    /// The first keys have each pair of types. The second keys show that the
+    /// compare of the first keys reads all the bytes of the first key.
+    #[test]
+    fn test_keys_equal_for_each_pair_of_types() {
+        let values = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_i64(10),
+            Value::from_i64(-10),
+            Value::from_i64(i64::MIN),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(-0.0),
+            Value::from_f64(10.0),
+            Value::from_f64(10.5),
+            Value::from_f64(i64::MAX as f64),
+            Value::Text("".into()),
+            Value::Text("10".into()),
+            Value::Text("a long text".into()),
+            Value::from_blob(vec![]),
+            Value::from_blob(vec![INT_HASH; 9]),
+        ];
+        let collations = [CollationSeq::BINARY, CollationSeq::BINARY];
+        let (last, other_last) = (Value::from_i64(7), Value::from_i64(8));
+        for v1 in &values {
+            let entry = key_entry(&[v1.clone(), last.clone()]);
+            for v2 in &values {
+                let equal = v1.as_ref().cmp(&v2.as_ref()).is_eq();
+                let has_null = matches!(v1, Value::Null) || matches!(v2, Value::Null);
+                let key = [v2.as_ref(), last.as_ref()];
+                assert_eq!(
+                    keys_equal(&entry, &key, &collations),
+                    equal && !has_null,
+                    "{v1:?} {v2:?}"
+                );
+                assert_eq!(
+                    keys_equal_distinct(&entry, &key, &collations),
+                    equal,
+                    "{v1:?} {v2:?}"
+                );
+                let key = [v2.as_ref(), other_last.as_ref()];
+                assert!(!keys_equal(&entry, &key, &collations));
+                assert!(!keys_equal_distinct(&entry, &key, &collations));
+            }
+        }
     }
 
     /// The keys of `hash_join_key` and the second keys of `keys_equal` can be
