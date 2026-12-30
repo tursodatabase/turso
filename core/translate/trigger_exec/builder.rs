@@ -23,7 +23,7 @@ use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::BindScope;
-use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::plan::{ColumnMask, Plan, QueryDestination};
 use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
@@ -95,12 +95,13 @@ impl<'a> TriggerBodyBuilder<'a> {
         // below find a table without a qualifier by the rules of SQLite, for
         // each dialect. PostgreSQL finds such a table by the search path when
         // the trigger runs: a trigger on s.t whose function writes `log`
-        // writes public.log with the default search path. A method of the
-        // Dialect trait will decide this. Also, `namespace` is the database
-        // of the table and not of the trigger, so a TEMP trigger on a table
-        // of an attached database qualifies its targets with that database,
-        // where SQLite finds them in temp, then main, then the attached
-        // databases.
+        // writes public.log with the default search path, and the value
+        // `(SELECT v FROM u)` of an assignment to NEW reads public.u. A
+        // method of the Dialect trait will decide this. Also, `namespace` is
+        // the database of the table and not of the trigger, so a TEMP trigger
+        // on a table of an attached database qualifies its targets with that
+        // database, where SQLite finds them in temp, then main, then the
+        // attached databases.
         let database = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
             || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
         {
@@ -241,9 +242,10 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// type of the column, and a later read of the column, in this body or
     /// after it, reads the new value. Fails if the trigger has no NEW row that
     /// it can change (an AFTER trigger, or a DELETE trigger), if the table has
-    /// no column `column`, or if the column is the rowid. An assignment to a
-    /// generated column has no effect on the row, because the firing statement
-    /// computes the column after its BEFORE triggers.
+    /// no column `column`, if the column is the rowid, or if the value has a
+    /// set-returning call. An assignment to a generated column has no effect
+    /// on the row, because the firing statement computes the column after its
+    /// BEFORE triggers.
     ///
     /// This function is not inlined, so that its values are not in the frame
     /// of its caller, through which the compilation of nested triggers
@@ -423,6 +425,17 @@ fn emit_typed_value(
         &BindScope::default(),
         true,
     )?;
+    // A set-returning call in a value, such as `generate_series(1, 3)`, gives the value one
+    // row for each row of the call, in a scan that the binding adds to the query. The column
+    // has one value: PostgreSQL gives NULL for no row, and fails for more than one row.
+    if let Plan::Select(plan) = &query.plan {
+        if !plan.joined_tables().is_empty() {
+            return Err(crate::LimboError::NotSupported(
+                "a set-returning function in a value that a trigger assigns to NEW is not supported"
+                    .to_string(),
+            ));
+        }
+    }
     resolver
         .typing
         .assign_insert_source(&mut query.plan, &|position| {

@@ -397,8 +397,54 @@ compiler, such as `42601` for a syntax error. With `check_function_bodies`
 off, PostgreSQL does not compile the body and accepts the function. tursopg
 needs the compiled body, so it compiles the body also then.
 
-The body can only return `NEW`, `OLD` or `NULL`, and a trigger runs it (see
-`CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
+The body can assign to columns of `NEW` and return `NEW`, `OLD` or `NULL`,
+and a trigger runs it (see `CREATE TRIGGER`):
+
+```sql
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  NEW.email := lower(NEW.email);
+  RETURN NEW;
+END $$;
+```
+
+An assignment `NEW.column := value`, or `NEW.column = value`, sets a column
+of the row that the statement writes. The value can read `NEW.column` and
+`OLD.column`, and a later assignment and a later trigger read the new
+value. The value is converted to the type of the column as an `INSERT`
+converts it, and the type modifier of the column applies. An assignment to a
+generated column has no effect on the row, as in PostgreSQL.
+
+PostgreSQL reports an error of an assignment when a row fires the trigger,
+such as `42703` for a field that `NEW` or `OLD` does not have. tursopg
+reports it when it prepares the statement that fires the trigger, also when
+the statement changes no row.
+
+A value finds a table without a schema in the schema of the table of the
+trigger. PostgreSQL finds it by the search path when the trigger fires.
+
+A statement that fires the trigger fails with `0A000` when it is prepared
+for these assignments:
+
+- An assignment in a `DELETE` trigger. PostgreSQL gives `NEW` as a `NULL`
+  row there, and an assignment makes it a row.
+- A value that reads `OLD` in an `INSERT` trigger. PostgreSQL gives `OLD` as
+  a `NULL` row there.
+- A value that reads a stored generated column of `NEW`. PostgreSQL gives
+  `NULL` for it, because it computes the column after the `BEFORE`
+  triggers.
+- An assignment to an integer primary key. In tursopg, such a key is the
+  rowid of the table, and a trigger cannot set it.
+- A value with a set-returning function, such as `generate_series(1, 3)`.
+  PostgreSQL gives `NULL` when the function returns no row, and fails with
+  `21000` when it returns more than one row.
+- A value with a subquery in a function that is `STABLE` or `IMMUTABLE`.
+  Such a function reads the tables as the statement found them, and does not
+  see the rows that the statement wrote before. In tursopg, the subquery
+  sees them.
+
+PostgreSQL refuses a call of a trigger function in SQL with
 `0A000` when the call runs, and refuses many uses of its result before that.
 tursopg refuses each call with `0A000` when it prepares the statement, also
 a call that does not run.
@@ -408,7 +454,18 @@ These are errors with SQLSTATE `0A000`:
 - A function in `plpgsql` that does not return `trigger`, and
   `RETURNS SETOF trigger`.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+  statement other than an assignment, `RETURN NEW`, `RETURN OLD` and
+  `RETURN NULL`.
+- An assignment to `OLD`, to the whole row `NEW`, to an element of an
+  array, to a field of a field or to a variable, such as `TG_OP`.
+- A value of an assignment that reads a variable other than a field of
+  `NEW` or `OLD`, such as `TG_OP` or `FOUND`, that reads the whole row `NEW`
+  or `OLD`, a system column or a parameter, or that is a query with `FROM`
+  or another clause, such as `NEW.b := v FROM t`. Also a query in the value
+  that names a table or an alias `new` or `old` in any case, a qualifier
+  that differs from `new` or `old` only in case, such as `"NEW".a`, and a
+  query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose
+  result has a field of `NEW` or `OLD` without an alias.
 - A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`
   when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.

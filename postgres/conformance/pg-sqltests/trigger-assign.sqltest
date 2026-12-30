@@ -4,16 +4,14 @@
 # assigns to NEW sets columns of NEW with `NEW.column := value` statements,
 # and returns NEW.
 #
-# tursopg cannot run an assignment to NEW in a PL/pgSQL function: CREATE
-# FUNCTION refuses it with 0A000. So each test is a gap test: its default
-# `expect` block is the answer of PostgreSQL 18, and its `expect @tursopg`
-# block is the error of tursopg. When tursopg gives the PostgreSQL answer,
-# the tursopg run fails with "gap fixed". Then delete only `@compat-gap` and
-# the `expect @tursopg` block, and keep the test.
+# A gap test has a `@compat-gap` label: its default `expect` block is the
+# answer of PostgreSQL 18, and its `expect @tursopg` block is the answer of
+# tursopg. When tursopg gives the PostgreSQL answer, the tursopg run fails
+# with "gap fixed". Then delete only `@compat-gap` and the `expect @tursopg`
+# block, and keep the test.
 
 @database :memory:
 
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-sets-column {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -27,12 +25,8 @@ expect {
     3|30
     5|50
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # Each assignment reads the row that the assignments before it made.
-@compat-gap "syntax:plpgsql-assignment"
 test assignments-run-in-order {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_a_and_b() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -49,14 +43,10 @@ test assignments-run-in-order {
 expect {
     3|200
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A trigger reads the assignments of the triggers that ran before it. The two
 # assignments add, so the result does not depend on the order of the
 # triggers.
-@compat-gap "syntax:plpgsql-assignment"
 test later-trigger-reads-assignment {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION add_one() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b + 1; RETURN NEW; END $$;
@@ -69,11 +59,7 @@ test later-trigger-reads-assignment {
 expect {
     1|111
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test value-with-subquery {
     CREATE TABLE names (k int, v text);
     INSERT INTO names VALUES (1, 'one'), (2, 'two');
@@ -92,13 +78,9 @@ expect {
     2|two
     3|none
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The DEFAULT is in NEW before the trigger runs, and the assignment for a
 # row does not change the DEFAULT of the next rows.
-@compat-gap "syntax:plpgsql-assignment"
 test default-for-each-row {
     CREATE TABLE t (a int, b int DEFAULT 5);
     CREATE FUNCTION add_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b + NEW.a; RETURN NEW; END $$;
@@ -111,11 +93,7 @@ expect {
     2|7
     3|8
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test returning-reads-assignment {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -125,12 +103,8 @@ test returning-reads-assignment {
 expect {
     1|10
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PostgreSQL computes a generated column after the BEFORE triggers.
-@compat-gap "syntax:plpgsql-assignment"
 test generated-column-reads-assignment {
     CREATE TABLE t (a int, b int, g int GENERATED ALWAYS AS (b * 2) STORED);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 21; RETURN NEW; END $$;
@@ -141,12 +115,8 @@ test generated-column-reads-assignment {
 expect {
     1|21|42
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # NOT NULL applies to the row after the BEFORE triggers.
-@compat-gap "syntax:plpgsql-assignment"
 test not-null-reads-assignment {
     CREATE TABLE t (a int, b int NOT NULL);
     CREATE FUNCTION fill_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := coalesce(NEW.b, 0); RETURN NEW; END $$;
@@ -157,11 +127,7 @@ test not-null-reads-assignment {
 expect {
     1|0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test not-null-refuses-assignment {
     CREATE TABLE t (a int, b int NOT NULL);
     CREATE FUNCTION clear_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NULL; RETURN NEW; END $$;
@@ -171,11 +137,7 @@ test not-null-refuses-assignment {
 @sqlstate 23502
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test check-refuses-assignment {
     CREATE TABLE t (a int, b int CHECK (b > 0));
     CREATE FUNCTION negate_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := -NEW.b; RETURN NEW; END $$;
@@ -185,11 +147,7 @@ test check-refuses-assignment {
 @sqlstate 23514
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test unique-refuses-assignment {
     CREATE TABLE t (a int, b text UNIQUE);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 'key'; RETURN NEW; END $$;
@@ -200,13 +158,9 @@ test unique-refuses-assignment {
 @sqlstate 23505
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The conflict check reads the row after the BEFORE INSERT triggers, and
 # `excluded` is that row.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text);
     CREATE FUNCTION mark_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b || '!'; RETURN NEW; END $$;
@@ -218,13 +172,9 @@ test upsert-reads-assignment {
 expect {
     1|y!
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The BEFORE triggers of an event run in the order of their names, not in
 # the order of their creation.
-@compat-gap "syntax:plpgsql-assignment"
 test triggers-run-in-name-order {
     CREATE TABLE t (a int, b text);
     CREATE FUNCTION append_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b || 'a'; RETURN NEW; END $$;
@@ -237,11 +187,7 @@ test triggers-run-in-name-order {
 expect {
     ab
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-that-divides-by-zero-fails {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION divide_by_zero() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a / 0; RETURN NEW; END $$;
@@ -251,14 +197,10 @@ test assignment-that-divides-by-zero-fails {
 @sqlstate 22012
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A BEFORE trigger whose function returns NULL skips the row, and the
 # triggers with later names do not run for the row. t_b would fail, as in
 # the test before this one.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-that-returns-null-stops-later-triggers {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -271,13 +213,9 @@ test trigger-that-returns-null-stops-later-triggers {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # t_b returns OLD, so the UPDATE writes the old row in place of the row that
 # t_a made. t_c reads the old row in NEW.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-that-returns-old-between-assignments {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 1);
@@ -293,13 +231,9 @@ test trigger-that-returns-old-between-assignments {
 expect {
     1|101
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # An assignment to a column that the table does not have fails when the
 # trigger runs.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-to-missing-column-fails {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_nope() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.nope := 1; RETURN NEW; END $$;
@@ -309,14 +243,11 @@ test assignment-to-missing-column-fails {
 @sqlstate 42703
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PostgreSQL also runs a function that assigns to NEW in an AFTER INSERT, an
 # AFTER UPDATE and a BEFORE DELETE trigger. The assignment of an AFTER
 # trigger changes nothing, and the BEFORE DELETE trigger deletes the row.
-@compat-gap "syntax:create-trigger"
+@compat-gap "syntax:trigger-after-row"
 test after-insert-trigger-with-assignment {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 1; RETURN NEW; END $$;
@@ -331,7 +262,7 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:create-trigger"
+@compat-gap "syntax:trigger-after-row"
 test after-update-trigger-with-assignment {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 2);
@@ -361,9 +292,9 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    an assignment to NEW in BEFORE DELETE trigger "t_set_b" is not supported
 }
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-trigger-sets-column {
     CREATE TABLE t (a int, b int, c text);
     INSERT INTO t VALUES (1, 0, 'x'), (2, 0, 'y');
@@ -376,14 +307,10 @@ expect {
     2|20|x
     3|30|y
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The trigger changes the value of a SET column. The SET value is a
 # constant, and the assignment for a row does not change it for the next
 # rows.
-@compat-gap "syntax:plpgsql-assignment"
 test update-trigger-changes-set-value {
     CREATE TABLE t (a int, c text);
     INSERT INTO t VALUES (1, 'x'), (2, 'y');
@@ -396,11 +323,7 @@ expect {
     1|z!
     2|z!
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-index-reads-assignment {
     CREATE TABLE t (a int, b int);
     CREATE INDEX t_b ON t (b);
@@ -415,12 +338,8 @@ expect {
     2
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # UPDATE OF picks the triggers from the SET columns.
-@compat-gap "syntax:plpgsql-assignment"
 test update-of-reads-set-columns {
     CREATE TABLE t (a int, b int, c text);
     INSERT INTO t VALUES (1, 0, 'x');
@@ -435,13 +354,9 @@ expect {
     1|0|y
     5|50|y
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # UPDATE OF picks the triggers from the SET columns, not from the columns
 # that a BEFORE trigger sets: t_b_mark_c does not fire.
-@compat-gap "syntax:plpgsql-assignment"
 test update-of-ignores-assigned-columns {
     CREATE TABLE t (a int, b int, c text);
     INSERT INTO t VALUES (1, 0, 'x');
@@ -455,13 +370,9 @@ test update-of-ignores-assigned-columns {
 expect {
     2|20|x
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # NOT NULL reads the row after the BEFORE triggers, so a trigger can replace
 # a NULL that SET gives.
-@compat-gap "syntax:plpgsql-assignment"
 test update-not-null-reads-assignment {
     CREATE TABLE t (a int, b int NOT NULL);
     INSERT INTO t VALUES (1, 1);
@@ -473,12 +384,8 @@ test update-not-null-reads-assignment {
 expect {
     3|5
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # CHECK reads the row after the BEFORE triggers.
-@compat-gap "syntax:plpgsql-assignment"
 test update-check-reads-assignment {
     CREATE TABLE t (a int, c int CHECK (c > 0));
     INSERT INTO t VALUES (1, 1);
@@ -490,11 +397,7 @@ test update-check-reads-assignment {
 expect {
     3|3
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-check-refuses-assignment {
     CREATE TABLE t (a int, c int CHECK (c > 0));
     INSERT INTO t VALUES (1, 1);
@@ -505,12 +408,8 @@ test update-check-refuses-assignment {
 @sqlstate 23514
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A stored generated column reads the value that a trigger sets.
-@compat-gap "syntax:plpgsql-assignment"
 test update-generated-column-reads-assignment {
     CREATE TABLE t (a int, b int, s int GENERATED ALWAYS AS (b + 1) STORED);
     INSERT INTO t (a, b) VALUES (1, 1);
@@ -522,12 +421,8 @@ test update-generated-column-reads-assignment {
 expect {
     2|20|21
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # When the trigger sets the value that it read, the value does not change.
-@compat-gap "syntax:plpgsql-assignment"
 test update-trigger-sets-date-column {
     CREATE TABLE t (a int, d date);
     INSERT INTO t VALUES (1, '2026-01-01');
@@ -546,13 +441,9 @@ expect {
     2|2026-01-02
     3|2026-01-02
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The statement converts a SET value from the type of its expression once,
 # before the BEFORE triggers run, also when a trigger sets the column.
-@compat-gap "syntax:plpgsql-assignment"
 test update-converts-set-date-once {
     CREATE TABLE t (a int, d date, b text);
     INSERT INTO t VALUES (1, NULL, NULL);
@@ -564,11 +455,7 @@ test update-converts-set-date-once {
 expect {
     1|2026-01-02|z
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-converts-set-date-that-trigger-sets-once {
     CREATE TABLE t (a int, d date);
     INSERT INTO t VALUES (1, NULL);
@@ -580,11 +467,7 @@ test update-converts-set-date-that-trigger-sets-once {
 expect {
     1|2026-01-03
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-returning-reads-assignment {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 0);
@@ -595,11 +478,7 @@ test update-returning-reads-assignment {
 expect {
     2|20
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-not-null-refuses-assignment {
     CREATE TABLE t (a int, b int NOT NULL);
     INSERT INTO t VALUES (1, 1);
@@ -610,11 +489,7 @@ test update-not-null-refuses-assignment {
 @sqlstate 23502
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-unique-refuses-assignment {
     CREATE TABLE t (a int, b int UNIQUE);
     INSERT INTO t VALUES (1, 1), (2, 2);
@@ -625,13 +500,9 @@ test update-unique-refuses-assignment {
 @sqlstate 23505
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The trigger reads and sets a numeric value, which the table stores as a
 # blob.
-@compat-gap "syntax:plpgsql-assignment"
 test update-trigger-sets-numeric-column {
     CREATE TABLE t (a int, n numeric(10, 2));
     INSERT INTO t VALUES (1, 1.50);
@@ -643,11 +514,7 @@ test update-trigger-sets-numeric-column {
 expect {
     2|3.50
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-triggers-run-in-name-order {
     CREATE TABLE t (a int, b text);
     INSERT INTO t VALUES (1, '');
@@ -661,13 +528,9 @@ test update-triggers-run-in-name-order {
 expect {
     ab
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The DO UPDATE of an upsert runs the BEFORE UPDATE triggers, and writes the
 # value that a trigger sets in place of the SET value.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-runs-update-trigger-that-sets-column {
     CREATE TABLE t (a int PRIMARY KEY, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 5; RETURN NEW; END $$;
@@ -679,13 +542,9 @@ test upsert-runs-update-trigger-that-sets-column {
 expect {
     1|5
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The trigger reads and sets a numeric column that the DO UPDATE does not
 # change.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-trigger-sets-numeric-column {
     CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
     INSERT INTO t VALUES (1, 1.50);
@@ -697,13 +556,9 @@ test upsert-trigger-sets-numeric-column {
 expect {
     1|2.50
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The DO UPDATE applies the type modifier to a SET value before the BEFORE
 # triggers run, as UPDATE does: the trigger reads 1.56, not 1.555.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-trigger-reads-rounded-numeric {
     CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
     INSERT INTO t VALUES (1, 1);
@@ -715,13 +570,9 @@ test upsert-trigger-reads-rounded-numeric {
 expect {
     3.12
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The checks of the DO UPDATE read the value that the trigger sets, not the
 # SET value.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-not-null-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b int NOT NULL);
     INSERT INTO t VALUES (1, 1);
@@ -733,11 +584,7 @@ test upsert-not-null-reads-assignment {
 expect {
     1|5
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-check-refuses-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b int CHECK (b < 10));
     INSERT INTO t VALUES (1, 1);
@@ -748,13 +595,9 @@ test upsert-check-refuses-assignment {
 @sqlstate 23514
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # NOT NULL refuses a NULL that the trigger sets in a column that the DO
 # UPDATE does not change.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-not-null-refuses-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int NOT NULL);
     INSERT INTO t VALUES (1, 'x', 0);
@@ -765,13 +608,9 @@ test upsert-not-null-refuses-assignment {
 @sqlstate 23502
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A unique index reads the value that the trigger sets, also a partial one,
 # so a duplicate of another row fails.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-unique-index-refuses-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, u int UNIQUE);
     INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2);
@@ -782,11 +621,7 @@ test upsert-unique-index-refuses-assignment {
 @sqlstate 23505
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-partial-unique-index-refuses-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     CREATE UNIQUE INDEX t_c_pos ON t (c) WHERE c > 0;
@@ -798,13 +633,9 @@ test upsert-partial-unique-index-refuses-assignment {
 @sqlstate 23505
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The row enters a partial index when the value that the trigger sets meets
 # the condition of the index. An expression index reads that value too.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-partial-index-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     CREATE INDEX t_c_pos ON t (c) WHERE c > 0;
@@ -819,11 +650,7 @@ expect {
     1|y|5
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-expression-index-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     CREATE INDEX t_c2 ON t ((c * 2));
@@ -838,13 +665,9 @@ expect {
     1|y|7
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A stored generated column, RETURNING and a later trigger read the value
 # that the trigger sets.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-generated-column-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int, g int GENERATED ALWAYS AS (c * 2) STORED);
     INSERT INTO t (a, b, c) VALUES (1, 'x', 0);
@@ -856,11 +679,7 @@ test upsert-generated-column-reads-assignment {
 expect {
     1|y|7|14
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-returning-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     INSERT INTO t VALUES (1, 'x', 0);
@@ -871,11 +690,7 @@ test upsert-returning-reads-assignment {
 expect {
     1|y|7
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-later-trigger-reads-assignment {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int, d int);
     INSERT INTO t VALUES (1, 'x', 0, 0);
@@ -889,13 +704,9 @@ test upsert-later-trigger-reads-assignment {
 expect {
     1|y|7|8
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The DO UPDATE fires the trigger once for each row that conflicts. A row
 # that does not conflict is inserted without the UPDATE trigger.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-trigger-runs-for-each-conflicting-row {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     INSERT INTO t VALUES (1, 'x', 0), (2, 'y', 0);
@@ -909,13 +720,9 @@ expect {
     2|q|20
     3|r|0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The WHERE of the DO UPDATE reads the row in the table, before the trigger
 # runs. When it is false, the trigger does not run.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-where-reads-row-before-trigger {
     CREATE TABLE t (a int PRIMARY KEY, b text, c int);
     INSERT INTO t VALUES (1, 'x', 0);
@@ -928,14 +735,10 @@ test upsert-where-reads-row-before-trigger {
 expect {
     1|y|7
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # Row-level security checks the row with the value that the trigger sets.
 # PostgreSQL roles belong to the whole server, so the role and the table
 # have names of their own.
-@compat-gap "syntax:plpgsql-assignment"
 test upsert-row-security-reads-assignment {
     CREATE ROLE ta_alice_1;
     CREATE TABLE ta_docs_1 (id int PRIMARY KEY, n int);
@@ -954,13 +757,9 @@ test upsert-row-security-reads-assignment {
 expect error {
     new row violates row-level security policy for table "ta_docs_1"
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The SET value is rounded to the scale of its numeric column before the
 # BEFORE triggers run, so the trigger reads 1.56 and not 1.555.
-@compat-gap "syntax:plpgsql-assignment"
 test update-trigger-reads-rounded-numeric {
     CREATE TABLE t (a int, n numeric(10, 2));
     INSERT INTO t VALUES (1, 1);
@@ -972,11 +771,9 @@ test update-trigger-reads-rounded-numeric {
 expect {
     3.12
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-# A trigger can set the primary key of the row.
+# A trigger can set the primary key of the row. An integer primary key is the
+# rowid of a table in tursopg, and a trigger cannot set the rowid.
 @compat-gap "syntax:plpgsql-assignment"
 test trigger-sets-primary-key {
     CREATE TABLE t (id serial PRIMARY KEY, b int);
@@ -990,10 +787,10 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    an assignment to the integer primary key NEW.id in trigger "t_set_id" is not supported
 }
 
 # PostgreSQL ignores an assignment to a generated column.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-sets-generated-column {
     CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
     CREATE FUNCTION set_g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.g := 1; RETURN NEW; END $$;
@@ -1004,11 +801,7 @@ test trigger-sets-generated-column {
 expect {
     5|10
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-trigger-sets-generated-column {
     CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
     INSERT INTO t (a) VALUES (5);
@@ -1020,14 +813,29 @@ test update-trigger-sets-generated-column {
 expect {
     6|12
 }
+
+# In a BEFORE trigger, NEW holds NULL for a stored generated column, because
+# the statement computes the column after its BEFORE triggers.
+@compat-gap "syntax:generated-column"
+test trigger-reads-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED, b int);
+    INSERT INTO t (a) VALUES (1);
+    CREATE FUNCTION copy_g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.g; RETURN NEW; END $$;
+    CREATE TRIGGER t_copy_g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION copy_g();
+    UPDATE t SET a = 5;
+    SELECT a, g, coalesce(b, -1) FROM t;
+}
+expect {
+    5|10|-1
+}
 @sqlstate 0A000
 expect @tursopg error {
+    a read of the generated column NEW.g in trigger "t_copy_g" is not supported
 }
 
 # A column can become generated after CREATE TRIGGER. The trigger then
 # sets it, and the statement computes the column after its BEFORE triggers,
 # so the assignment has no effect, as in PostgreSQL.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-sets-column-that-became-generated {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -1040,13 +848,9 @@ test trigger-sets-column-that-became-generated {
 expect {
     3|6
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # RENAME COLUMN of a column that the trigger function does not name keeps the
 # trigger.
-@compat-gap "syntax:plpgsql-assignment"
 test rename-column-of-table-with-trigger {
     CREATE TABLE t (a int, b int, z int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 1; RETURN NEW; END $$;
@@ -1058,13 +862,9 @@ test rename-column-of-table-with-trigger {
 expect {
     0|1|
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PostgreSQL applies the type modifier of the elements of an array column
 # before the BEFORE triggers run.
-@compat-gap "syntax:plpgsql-assignment"
 test insert-checks-array-element-length-before-trigger {
     CREATE TABLE t (a int, v varchar(3)[]);
     CREATE FUNCTION cut_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := ARRAY['ab']; RETURN NEW; END $$;
@@ -1075,11 +875,7 @@ test insert-checks-array-element-length-before-trigger {
 @sqlstate 22001
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-checks-array-element-length-before-trigger {
     CREATE TABLE t (a int, v varchar(3)[]);
     INSERT INTO t VALUES (1, ARRAY['a']);
@@ -1091,11 +887,7 @@ test update-checks-array-element-length-before-trigger {
 @sqlstate 22001
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-array-element-after-type-modifier {
     CREATE TABLE t (a int, v varchar(3)[], seen text);
     CREATE FUNCTION copy_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen := '[' || NEW.v[1] || ']'; RETURN NEW; END $$;
@@ -1106,13 +898,9 @@ test trigger-reads-array-element-after-type-modifier {
 expect {
     [ab ]
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A trigger reads an array of NEW as text, also an array whose elements have
 # a type modifier.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-array-with-type-modifier-as-text {
     CREATE TABLE t (k int, v varchar(3)[], b text, f boolean);
     CREATE FUNCTION set_b_and_f() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1128,14 +916,10 @@ test trigger-reads-array-with-type-modifier-as-text {
 expect {
     {abc,d}|{abc,d}|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # NEW holds the stored value of each column, also of a column that the
 # statement or an assignment gives, so a trigger reads a value as a query
 # reads it from the table.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-enum-as-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (a mood, b text);
@@ -1147,11 +931,7 @@ test trigger-reads-enum-as-text {
 expect {
     x|x
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-set-enum-as-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (a mood, b text);
@@ -1164,11 +944,7 @@ test trigger-reads-set-enum-as-text {
 expect {
     x|x
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-assigned-enum-as-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (a mood, b text);
@@ -1185,14 +961,10 @@ test trigger-reads-assigned-enum-as-text {
 expect {
     x|x
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # An array whose elements have no type modifier keeps the value that the
 # statement gives, because a read of a stored array through text gives the
 # bytes of the stored record. A trigger reads the array as text.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-array-as-text {
     CREATE TABLE t (a int[], b text);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a::text; RETURN NEW; END $$;
@@ -1203,11 +975,7 @@ test trigger-reads-array-as-text {
 expect {
     {1,2}
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-reads-set-array-as-text {
     CREATE TABLE t (a int[], b text);
     INSERT INTO t VALUES ('{7}', NULL);
@@ -1219,13 +987,9 @@ test trigger-reads-set-array-as-text {
 expect {
     {1,2}
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A value that the type of its column refuses fails before the triggers run,
 # so a trigger cannot replace it.
-@compat-gap "syntax:plpgsql-assignment"
 test insert-checks-enum-label-before-trigger {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (a mood);
@@ -1236,13 +1000,9 @@ test insert-checks-enum-label-before-trigger {
 @sqlstate 22P02
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A stored generated column reads a date that a trigger sets in a column
 # that SET does not change.
-@compat-gap "syntax:plpgsql-assignment"
 test update-generated-column-reads-date-that-trigger-sets {
     CREATE TABLE t (id int primary key, a int, d date, g date GENERATED ALWAYS AS (d + 1) STORED);
     INSERT INTO t (id, a, d) VALUES (1, 0, '2024-01-02');
@@ -1254,11 +1014,7 @@ test update-generated-column-reads-date-that-trigger-sets {
 expect {
     1|2025-05-05|2025-05-06
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-generated-column-reads-timestamp-that-trigger-sets {
     CREATE TABLE t (id int primary key, a int, ts timestamp, g timestamp GENERATED ALWAYS AS (ts + interval '1 hour') STORED);
     INSERT INTO t (id, a, ts) VALUES (1, 0, '2024-01-02 00:00:00');
@@ -1270,9 +1026,6 @@ test update-generated-column-reads-timestamp-that-trigger-sets {
 expect {
     1|2025-01-01 10:00:00|2025-01-01 11:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # An assignment converts its value to the type of its column as PL/pgSQL
 # does: with an implicit or an assignment cast when one exists, and else
@@ -1280,7 +1033,6 @@ expect @tursopg error {
 
 # The row that a BEFORE INSERT trigger reads has the types of the columns, as
 # the row that the statement writes: 2.6 becomes 3 in an int column.
-@compat-gap "syntax:plpgsql-assignment"
 test insert-trigger-reads-rounded-integer {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.b * 10; RETURN NEW; END $$;
@@ -1291,11 +1043,7 @@ test insert-trigger-reads-rounded-integer {
 expect {
     30|3
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test insert-trigger-reads-rounded-numeric {
     CREATE TABLE t (a int, n numeric(10, 2));
     CREATE FUNCTION double_n() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := NEW.n * 2; RETURN NEW; END $$;
@@ -1306,13 +1054,9 @@ test insert-trigger-reads-rounded-numeric {
 expect {
     3.12
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # An assignment applies the type modifier too, so the next assignment reads
 # the rounded value.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-rounds-numeric {
     CREATE TABLE t (a int, n numeric(10, 2), m numeric(10, 2));
     CREATE FUNCTION set_n_and_m() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1328,13 +1072,9 @@ test assignment-rounds-numeric {
 expect {
     1.56|3.12
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # An assignment applies the length of a varchar(n) column, so a trigger
 # cannot store a value that is too long.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-checks-varchar-length {
     CREATE TABLE t (a int, v varchar(3));
     CREATE FUNCTION set_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.a::text || 'bcdef'; RETURN NEW; END $$;
@@ -1345,13 +1085,9 @@ test assignment-checks-varchar-length {
 @sqlstate 22001
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # An assignment converts a value from the type of its expression, so an
 # integer becomes a numeric before the type modifier applies.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-integer-to-numeric {
     CREATE TABLE t (a int, n numeric(10, 2), m numeric(10, 2));
     CREATE FUNCTION set_n() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := 5; RETURN NEW; END $$;
@@ -1365,14 +1101,10 @@ test assignment-converts-integer-to-numeric {
 expect {
     2|5.00|6.00
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The type of a scalar subquery is known only after planning. An assignment
 # converts its value from that type, as INSERT does: an enum gives its label
 # and a date gives its text.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-scalar-subquery-of-enum {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
     CREATE TABLE t (id int, m mood, c text);
@@ -1384,11 +1116,7 @@ test assignment-converts-scalar-subquery-of-enum {
 expect {
     1|happy|happy
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-scalar-subquery-of-date {
     CREATE TABLE o (d date);
     INSERT INTO o VALUES ('2025-01-02');
@@ -1407,11 +1135,7 @@ test assignment-converts-scalar-subquery-of-date {
 expect {
     1|2025-01-02|2025-01-02 00:00:00|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-assignment-converts-scalar-subquery {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
     CREATE TABLE o (d date);
@@ -1431,9 +1155,6 @@ test update-assignment-converts-scalar-subquery {
 expect {
     1|happy|happy|2025-01-02
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PL/pgSQL converts a value that has no assignment cast to the type of its
 # column through text, so the input of the column type reads a text. An
@@ -1449,7 +1170,7 @@ test assignment-converts-text-to-integer {
 expect {
     12|12
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1465,7 +1186,7 @@ test assignment-converts-text-to-date {
 expect {
     2025-03-04|2025-03-04
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1482,11 +1203,10 @@ test assignment-converts-text-to-bytea {
 expect {
     \x0102|\x0102
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-string-literal-to-bytea {
     CREATE TABLE t (a int, c bytea);
     INSERT INTO t VALUES (1, NULL);
@@ -1497,9 +1217,6 @@ test assignment-converts-string-literal-to-bytea {
 }
 expect {
     2|\x0102
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # The type modifier applies after the input of the type.
@@ -1514,7 +1231,7 @@ test assignment-converts-text-to-numeric-with-scale {
 expect {
     1.56
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1528,7 +1245,7 @@ test assignment-of-text-fails-input-of-type {
 @sqlstate 22P02
 expect error {
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1548,7 +1265,7 @@ expect {
     0|f
     1|t
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1562,7 +1279,7 @@ test assignment-of-integer-fails-input-of-boolean {
 @sqlstate 22P02
 expect error {
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1577,7 +1294,7 @@ test assignment-converts-integer-to-jsonb-through-text {
 expect {
     5|10
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1592,12 +1309,11 @@ test assignment-converts-jsonb-to-integer-through-text {
 expect {
     5|5
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
 # PL/pgSQL converts an enum through its label.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-enum-to-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (a mood, b text);
@@ -1608,9 +1324,6 @@ test assignment-converts-enum-to-text {
 }
 expect {
     x|x
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -1625,7 +1338,7 @@ test assignment-converts-enum-to-integer-through-text {
 expect {
     1|1
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1642,7 +1355,7 @@ test assignment-converts-stored-enum-through-text {
 expect {
     2|1|1|1
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1660,7 +1373,7 @@ test assignment-converts-integer-to-enum-through-text {
 expect {
     1|1
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
@@ -1676,13 +1389,12 @@ test assignment-of-integer-that-is-not-an-enum-label-fails {
 @sqlstate 22P02
 expect error {
 }
-@sqlstate 0A000
+@sqlstate 42804
 expect @tursopg error {
 }
 
 # A SET value that is too long for its column fails before the trigger runs,
 # so the trigger cannot make it shorter.
-@compat-gap "syntax:plpgsql-assignment"
 test update-checks-length-before-trigger {
     CREATE TABLE t (a int, v varchar(3));
     INSERT INTO t VALUES (1, 'a');
@@ -1693,13 +1405,9 @@ test update-checks-length-before-trigger {
 @sqlstate 22001
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A varchar(3) value that is too long only by spaces at its end loses the
 # extra spaces before the trigger runs, so the trigger reads 'ab '.
-@compat-gap "syntax:plpgsql-assignment"
 test update-drops-extra-trailing-spaces-before-trigger {
     CREATE TABLE t (a int, w varchar(3));
     INSERT INTO t VALUES (1, 'ab');
@@ -1711,11 +1419,7 @@ test update-drops-extra-trailing-spaces-before-trigger {
 expect {
     1|ab
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test insert-drops-extra-trailing-spaces-before-trigger {
     CREATE TABLE t (a int, w varchar(3));
     CREATE FUNCTION cut_w() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.w := substr(NEW.w, 1, 2); RETURN NEW; END $$;
@@ -1726,13 +1430,9 @@ test insert-drops-extra-trailing-spaces-before-trigger {
 expect {
     1|ab
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The assignment applies the type modifier of the column to the value that
 # the trigger sets, also in a SET column.
-@compat-gap "syntax:plpgsql-assignment"
 test update-rounds-numeric-that-trigger-sets {
     CREATE TABLE t (a int, n numeric(5, 1));
     INSERT INTO t VALUES (1, 1);
@@ -1744,11 +1444,7 @@ test update-rounds-numeric-that-trigger-sets {
 expect {
     1|7.1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-checks-length-of-value-that-trigger-sets {
     CREATE TABLE t (a int, v varchar(3));
     INSERT INTO t VALUES (1, 'a');
@@ -1760,13 +1456,9 @@ test update-checks-length-of-value-that-trigger-sets {
 @sqlstate 22001
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PostgreSQL applies the type modifier of a column to the value that a
 # trigger sets in it, also when SET does not change the column.
-@compat-gap "syntax:plpgsql-assignment"
 test update-assignment-rounds-numeric-outside-set {
     CREATE TABLE u (id int primary key, a int, n numeric(10,2), v varchar(3));
     CREATE FUNCTION set_n() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := 3.333; RETURN NEW; END $$;
@@ -1778,11 +1470,7 @@ test update-assignment-rounds-numeric-outside-set {
 expect {
     1|3.33
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test update-assignment-checks-varchar-length-outside-set {
     CREATE TABLE u (id int primary key, a int, n numeric(10,2), v varchar(3));
     CREATE FUNCTION set_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := 'abcdef'; RETURN NEW; END $$;
@@ -1794,14 +1482,10 @@ test update-assignment-checks-varchar-length-outside-set {
 @sqlstate 22001
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # tursopg keeps the text of a function, and reads it again when it loads the
 # function. A role keyword in the value of an assignment is still the keyword
 # then.
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-assigns-a-role-keyword {
     CREATE TABLE t (a int, b text);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := current_user; RETURN NEW; END $$;
@@ -1812,11 +1496,7 @@ test trigger-assigns-a-role-keyword {
 expect {
     1|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test trigger-compares-a-column-with-a-role-keyword {
     CREATE TABLE t (a text, b text);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1832,9 +1512,6 @@ expect {
     me
     other
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A foreign key action changes rows as the owner of the table, so row-level
 # security does not limit the BEFORE UPDATE trigger that its cascade fires.
@@ -1842,7 +1519,6 @@ expect @tursopg error {
 # the UPDATE of ta_alice_2, whose policy shows one row, and two rows for the
 # cascade to the child row. The statement compiles the trigger for each of
 # the two roles.
-@compat-gap "syntax:plpgsql-assignment"
 test fk-action-trigger-reads-without-row-security {
     CREATE ROLE ta_alice_2;
     CREATE TABLE ta_secret_2 (v int);
@@ -1867,12 +1543,8 @@ expect {
     2|2
     11|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A trigger is not a relation, so its name does not give 42P07.
-@compat-gap "syntax:plpgsql-assignment"
 test create-trigger-that-exists {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a; RETURN NEW; END $$;
@@ -1881,6 +1553,3 @@ test create-trigger-that-exists {
 }
 @sqlstate 42710
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-}

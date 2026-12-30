@@ -42,7 +42,7 @@ use crate::error::{not_supported, sqlstate_error};
 use crate::function_catalog::{check_signature_is_free, Function};
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::namespace::acl::lookup_explicit_namespace;
-use crate::plpgsql::ReturnedRow;
+use crate::plpgsql::TriggerFunction;
 use crate::schema_state;
 use crate::typer::PgTyper;
 
@@ -86,8 +86,8 @@ enum Body {
     /// For a function in SQL, the body, with `$n` wherever it reads parameter n by number or
     /// name. The typer adds the casts to the parameter and return types.
     Sql(ast::Expr),
-    /// For a trigger function in PL/pgSQL, the row that the compiled body returns.
-    Trigger(ReturnedRow),
+    /// For a trigger function in PL/pgSQL, the compiled body.
+    Trigger(TriggerFunction),
 }
 
 /// The namespace of schema `name`, given `qualifier`, which is what looking
@@ -746,12 +746,11 @@ impl Definition {
         }
     }
 
-    /// The row that the compiled body of a trigger function returns. None for a function in
-    /// SQL.
-    pub(crate) fn trigger_body(&self) -> Option<ReturnedRow> {
-        match self.body {
+    /// The compiled body of a trigger function. None for a function in SQL.
+    pub(crate) fn trigger_body(&self) -> Option<&TriggerFunction> {
+        match &self.body {
             Body::Sql(_) => None,
-            Body::Trigger(returned) => Some(returned),
+            Body::Trigger(function) => Some(function),
         }
     }
 
