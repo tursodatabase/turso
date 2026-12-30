@@ -822,7 +822,8 @@ fn rewrite_as_semi_or_anti_join(
         plan.non_from_clause_subqueries.push(inner_subquery);
     }
 
-    replace_subquery_term_with_true(&mut plan.where_clause, where_term_index);
+    // The semi-join or anti-join added above runs the predicate of this term.
+    plan.where_clause.remove(where_term_index);
 
     plan.non_from_clause_subqueries.remove(subquery_index);
 
@@ -1917,9 +1918,4 @@ fn collect_table_refs(expr: &Expr) -> SmallVec<[TableInternalId; 2]> {
     })
     .expect("walking an expression cannot fail");
     tables
-}
-
-/// Replace a WHERE term after its join now performs the same test.
-fn replace_subquery_term_with_true(where_clause: &mut [WhereTerm], index: usize) {
-    where_clause[index].expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
 }
