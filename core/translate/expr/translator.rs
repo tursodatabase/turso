@@ -653,6 +653,7 @@ fn translate_binary_expr(
 
     if matches!(op, ast::Operator::And | ast::Operator::Or)
         && resolver.facts().values.and_or_stop_only_at_deciding_operand
+        && !has_constant_that_can_fail(e2, &ExprContext::new(referenced_tables, resolver))
     {
         return translate_and_or_in_order(
             program,
@@ -689,7 +690,6 @@ fn translate_and_or_in_order(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    emit_constants_that_can_fail(program, referenced_tables, e2, resolver)?;
     let e1_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
     let e1_decides = program.allocate_label();
     let done = program.allocate_label();
@@ -728,51 +728,26 @@ fn translate_and_or_in_order(
     Ok(target_register)
 }
 
-/// Computes each constant in `operand` that can fail, before the code of an AND or OR that can skip
-/// this operand. A dialect that computes its constants before the statement runs fails for such a
-/// constant also if the operand does not run. A constant that moves to the init section always runs.
+/// Whether `expr` has a constant that can fail, such as `1 / 0`. PostgreSQL computes its constants
+/// when it plans the statement. So such a constant gives an error also in an operand that AND or OR
+/// does not need.
 // FIXME(pg-const-fold): constant folding in the planner replaces this function.
-pub(super) fn emit_constants_that_can_fail(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    operand: &ast::Expr,
-    resolver: &Resolver,
-) -> Result<()> {
-    let stays_in_place =
-        !program.constants_move_to_init_section() || program.constant_span_is_open();
-    if resolver
-        .facts()
-        .values
-        .evaluates_failing_constants_when_reached
-        || !stays_in_place
-    {
-        return Ok(());
+pub(super) fn has_constant_that_can_fail(expr: &ast::Expr, ctx: &ExprContext) -> bool {
+    // This check visits each part one time, and the walk below visits the parts of each part.
+    if !expression_can_fail_on_input(expr, ctx) {
+        return false;
     }
-    let ctx = ExprContext::new(referenced_tables, resolver);
-    walk_expr(operand, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        if !expr.is_constant(resolver) || !expression_can_fail_on_input(expr, &ctx) {
-            // CASE and COALESCE do not compute each part, so a constant in them can stay unused.
-            let computes_each_part = !matches!(
-                expr,
-                ast::Expr::Typed(typed)
-                    if matches!(typed.as_ref(), ast::Typed::Case { .. } | ast::Typed::Coalesce { .. })
-            );
-            return Ok(if computes_each_part {
-                WalkControl::Continue
-            } else {
-                WalkControl::SkipChildren
-            });
-        }
-        let done = program.allocate_label();
-        program.emit_insn(Insn::Once {
-            target_pc_when_reentered: done,
-        });
-        let reg = program.alloc_register();
-        translate_expr(program, referenced_tables, expr, reg, resolver)?;
-        program.preassign_label_to_next_insn(done);
-        Ok(WalkControl::SkipChildren)
-    })?;
-    Ok(())
+    let mut found = false;
+    walk_expr(expr, &mut |part: &ast::Expr| -> Result<WalkControl> {
+        found |= part.is_constant(ctx.resolver()) && expression_can_fail_on_input(part, ctx);
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    found
 }
 
 #[inline(never)]

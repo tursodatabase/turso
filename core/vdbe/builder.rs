@@ -1262,22 +1262,28 @@ impl ProgramBuilder {
         self.constants_in_place_depth > 0
     }
 
-    /// Whether constant expressions move to the init section, which loads them
-    /// before every instruction that reads their registers. A subprogram does
-    /// not move its constants (see [Self::epilogue]), and
-    /// [Self::constants_in_place_start] keeps them where they are emitted.
-    pub(crate) const fn constants_move_to_init_section(&self) -> bool {
+    /// Whether the register of a constant can be given to an equal constant.
+    /// A subprogram does not move its constants to an init section (see
+    /// [Self::epilogue]), and [Self::constants_in_place_start] keeps them
+    /// where they are emitted, so in both a constant is not loaded before
+    /// every instruction that would read its register.
+    fn constants_are_reusable(&self) -> bool {
         !self.flags.is_subprogram() && self.constants_in_place_depth == 0
     }
 
     /// The register of a constant equal to `expr` that
     /// [Self::add_reusable_constant] recorded.
     pub(crate) fn reusable_constant_register(&self, expr: &ast::Expr) -> Option<usize> {
-        if !self.constants_move_to_init_section() {
+        if !self.constants_are_reusable() {
             return None;
         }
+        // A statement can have thousands of constants, for example in a CASE with a WHEN for each
+        // row to update. So compare `expr` only with the newest ones.
+        const MAX_COMPARED: usize = 64;
         self.reusable_constants
             .iter()
+            .rev()
+            .take(MAX_COMPARED)
             .find(|(constant, _)| constant == expr)
             .map(|(_, reg)| *reg)
     }
@@ -1288,7 +1294,7 @@ impl ProgramBuilder {
     /// are in that span: only then do they move to the init section, which
     /// runs before any instruction that can read `reg`.
     pub(crate) fn add_reusable_constant(&mut self, expr: &ast::Expr, reg: usize, span_idx: usize) {
-        if !self.constants_move_to_init_section() || self.constant_spans.len() != span_idx + 1 {
+        if !self.constants_are_reusable() || self.constant_spans.len() != span_idx + 1 {
             return;
         }
         let (start, end) = self.constant_spans[span_idx];

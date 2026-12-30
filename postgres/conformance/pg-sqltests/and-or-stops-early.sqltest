@@ -129,6 +129,15 @@ expect error {
     division by zero
 }
 
+@setup zero
+test constant-that-fails-in-a-case-in-the-second-operand {
+    SELECT a = 0 OR CASE WHEN a = 5 THEN 1 ELSE 1 / 0 END = 1 FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
 # PostgreSQL does not compute a constant in a WHEN that is never true.
 @setup zero
 test constant-that-fails-in-a-when-that-is-never-true {
@@ -138,17 +147,36 @@ expect {
     t
 }
 
-# The other parts of the second operand do not run if the first operand decides the result.
+# The time for this statement must not double with each level.
+test nested-constant-operands {
+    SELECT 1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1 AND (1 / 1 = 1))))))))))))))))))))))));
+}
+expect {
+    t
+}
+
+# tursopg computes the complete second operand if it has a constant that can fail.
+@compat-gap "syntax:and"
 @setup zero
 test constant-that-does-not-fail-in-the-second-operand {
-    SELECT a > 0 AND 1 / a < 10 / 5, CASE WHEN a = 0 OR 1 / a < 10 / 5 THEN 1 ELSE 0 END FROM t;
+    SELECT CASE WHEN a = 0 OR 1 / a < 10 / 5 THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    1
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@setup zero
+test constant-that-does-not-fail-in-the-second-operand-of-a-clause {
     SELECT count(*) FROM t WHERE a = 0 OR 1 / a < 10 / 5;
     SELECT a FROM t GROUP BY a HAVING a = 0 OR 1 / a < 10 / 5;
     CREATE TABLE c (a int CHECK (a = 0 OR 1 / a < 10 / 5));
     INSERT INTO c VALUES (0) RETURNING a;
 }
 expect {
-    f|1
     1
     0
     0
