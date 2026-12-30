@@ -140,6 +140,7 @@ impl Catalog for SqliteCatalog {
         )
     }
 
+    /// Builds each index from the text of its row, which `dialect` reads.
     fn build_views_and_indexes(
         &self,
         schema: &mut Schema,
@@ -149,7 +150,14 @@ impl Catalog for SqliteCatalog {
         mvcc_enabled: bool,
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
-        schema.populate_views_then_indices(dialect, syms, unbuilt, mvcc_enabled, bind)
+        schema.populate_views_then_indices(
+            dialect,
+            syms,
+            unbuilt,
+            &|sql| dialect.stored_sql().parse_index_sql(sql),
+            mvcc_enabled,
+            bind,
+        )
     }
 
     /// SQLite saves only the SQL text of an expression, and never a tree. So the answer

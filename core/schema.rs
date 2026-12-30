@@ -2435,12 +2435,14 @@ impl Schema {
 
     /// Populate indices parsed from the schema.
     /// from_sql_indexes: indices explicitly created with CREATE INDEX
+    /// read_index_sql: how the catalog reads the text of such an index into its statement
     /// automatic_indices: indices created automatically for primary key and unique constraints
     pub fn populate_indices(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         syms: &SymbolTable,
         from_sql_indexes: Vec<UnparsedFromSqlIndex>,
+        read_index_sql: &dyn Fn(&str) -> Result<Option<Cmd>>,
         automatic_indices: HashMap<String, Vec<(String, i64)>>,
         mvcc_enabled: bool,
     ) -> Result<()> {
@@ -2585,10 +2587,10 @@ impl Schema {
                     unparsed_sql_from_index.sql
                 ))
             })?;
-            let mut index = Index::from_sql(
+            let mut index = Index::from_statement(
                 dialect,
                 syms,
-                &unparsed_sql_from_index.sql,
+                read_index_sql(&unparsed_sql_from_index.sql)?,
                 unparsed_sql_from_index.root_page,
                 table.as_ref(),
                 self,
@@ -2925,7 +2927,8 @@ impl Schema {
     }
 
     /// Populate materialized views and then indices from rows collected while
-    /// loading or reparsing `sqlite_schema`. Refuses a schema with custom types.
+    /// loading or reparsing `sqlite_schema`. `read_index_sql` reads the text of a
+    /// `CREATE INDEX` row into its statement. Refuses a schema with custom types.
     /// Then binds the stored expressions, with `bind` as the kind of error. With None, a
     /// later load step binds them.
     ///
@@ -2939,6 +2942,7 @@ impl Schema {
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
         unbuilt: UnbuiltViewsAndIndexes,
+        read_index_sql: &dyn Fn(&str) -> Result<Option<Cmd>>,
         mvcc_enabled: bool,
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
@@ -2962,6 +2966,7 @@ impl Schema {
                 &**dialect,
                 syms,
                 from_sql_indexes,
+                read_index_sql,
                 automatic_indices,
                 mvcc_enabled,
             )?;
@@ -2971,6 +2976,7 @@ impl Schema {
                 &**dialect,
                 syms,
                 from_sql_indexes,
+                read_index_sql,
                 automatic_indices,
                 mvcc_enabled,
             )?;
@@ -8386,15 +8392,16 @@ fn written_automatic_index_name(name: &str, table: &BTreeTable) -> String {
 }
 
 impl Index {
-    pub fn from_sql(
+    /// Builds the index of `table` that the `CREATE INDEX` statement `cmd` describes.
+    /// The catalog reads `cmd` from what it stores for the index.
+    pub fn from_statement(
         dialect: &dyn crate::dialect::Dialect,
         syms: &SymbolTable,
-        sql: &str,
+        cmd: Option<Cmd>,
         root_page: i64,
         table: &BTreeTable,
         schema: &Schema,
     ) -> Result<Index> {
-        let cmd = dialect.stored_sql().parse_index_sql(sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateIndex {
                 idx_name,

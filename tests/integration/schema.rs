@@ -214,6 +214,7 @@ fn test_named_unique_constraint_propagates_through_schema() {
             &SqliteDialect,
             &SymbolTable::default(),
             vec![],
+            &|_| unreachable!("the rows have no CREATE INDEX"),
             automatic_indices,
             false,
         )
@@ -362,10 +363,13 @@ fn schema_wide_scans_see_every_namespace() {
         .add_index(
             other,
             Arc::new(
-                Index::from_sql(
+                Index::from_statement(
                     &SqliteDialect,
                     &SymbolTable::new(),
-                    "CREATE INDEX i ON t (x)",
+                    SqliteDialect
+                        .stored_sql()
+                        .parse_index_sql("CREATE INDEX i ON t (x)")
+                        .unwrap(),
                     4,
                     t.as_ref(),
                     &schema,
