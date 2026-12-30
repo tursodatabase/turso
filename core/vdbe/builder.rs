@@ -331,6 +331,9 @@ pub struct ProgramBuilder {
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
     emitted_abort: bool,
+    /// True once code that writes something else than the row of the statement was emitted. See
+    /// [`Self::mark_multi_write`].
+    emitted_extra_write: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -904,6 +907,7 @@ impl ProgramBuilder {
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
             emitted_abort: false,
+            emitted_extra_write: false,
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
@@ -1059,6 +1063,21 @@ impl ProgramBuilder {
     /// When false, statement journals are skipped since single-write statements are atomic.
     pub(crate) const fn set_multi_write(&mut self, is_multi_write: bool) {
         self.flags.set_is_multi_write(is_multi_write);
+    }
+
+    /// True if this statement can write more than one row. Combines the analysis of the translate
+    /// paths with the writes that [`Self::mark_multi_write`] records.
+    const fn is_multi_write(&self) -> bool {
+        self.flags.is_multi_write() || self.emitted_extra_write
+    }
+
+    /// Record that code emitted into this program writes something else than the row of the
+    /// statement. `nextval()` and `setval()` write the state row of the sequence before the
+    /// statement writes its row, and a later error of the statement must undo this write. The
+    /// mark is a separate monotonic bit, because the analysis calls [`Self::set_multi_write`]
+    /// after the emission of this code.
+    pub(crate) const fn mark_multi_write(&mut self) {
+        self.emitted_extra_write = true;
     }
 
     /// Mark that this statement may throw an ABORT exception (mirrors SQLite's sqlite3MayAbort).
@@ -2827,9 +2846,9 @@ impl ProgramBuilder {
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
         // need statement-level rollback. Both flags default to true; specific translate paths
         // (e.g., single-row INSERT) set is_multi_write=false to opt out.
-        let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
-            && self.flags.is_multi_write()
-            && self.may_abort();
+        let is_multi_write = self.is_multi_write();
+        let needs_stmt_subtransactions =
+            matches!(self.txn_mode, TransactionMode::Write) && is_multi_write && self.may_abort();
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,
@@ -2859,7 +2878,7 @@ impl ProgramBuilder {
             needs_stmt_subtransactions: crate::vdbe::CopiedAtomicBool::new(
                 needs_stmt_subtransactions,
             ),
-            is_multi_write: self.flags.is_multi_write(),
+            is_multi_write,
             hides_constraint_values: self.flags.hides_constraint_values(),
             checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),

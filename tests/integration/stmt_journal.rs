@@ -1189,12 +1189,13 @@ fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
 // ──────────────────────────────────────────────────────────
 
 /// `nextval()` compiles to custom bytecode (`SequenceComputeNext`) instead of
-/// `Insn::Function`, so it must taint `may_abort` explicitly. Every multi-write
-/// statement that calls `nextval()` — directly, through a column DEFAULT, or
-/// inside a trigger — must require a statement journal, while a single-row
-/// INSERT without triggers still skips it (matching `Insn::Function`).
+/// `Insn::Function`, so it must taint `may_abort` explicitly. It also writes the
+/// state of the sequence before the statement writes its row, so it must mark
+/// the statement as multi-write. Every statement that calls `nextval()` —
+/// directly, through a column DEFAULT, or inside a trigger — must require a
+/// statement journal, also a statement that writes one row.
 #[turso_macros::test(mvcc)]
-fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
+fn nextval_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.execute("CREATE SEQUENCE s MAXVALUE 2")?;
     conn.execute("CREATE TABLE t(a)")?;
@@ -1229,10 +1230,46 @@ fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> any
         "DELETE FROM t WHERE nextval('s') > 0"
     ));
     assert!(needs_stmt_journal(&conn, "INSERT INTO t_trig VALUES (1)"));
-    assert!(!needs_stmt_journal(
+    assert!(needs_stmt_journal(
         &conn,
         "INSERT INTO t VALUES (nextval('s'))"
     ));
+    assert!(needs_stmt_journal(&conn, "INSERT INTO t_def(b) VALUES (1)"));
+    Ok(())
+}
+
+/// `nextval()` and `setval()` write the state of the sequence before the statement writes its row.
+/// If the statement fails after this write, only the changes of this statement are undone. The
+/// transaction keeps the changes of its earlier statements.
+#[turso_macros::test(mvcc)]
+fn error_after_a_sequence_write_undoes_only_the_statement(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE SEQUENCE s")?;
+    conn.execute("CREATE TABLE t(x UNIQUE, y, z)")?;
+    conn.execute("INSERT INTO t VALUES (1, 0, 0)")?;
+
+    for statement in [
+        "INSERT INTO t VALUES (2, nextval('s'), abs(-9223372036854775807 - 1))",
+        "INSERT INTO t VALUES (2, setval('s', 5), abs(-9223372036854775807 - 1))",
+        "INSERT INTO t VALUES (1, nextval('s'), 0)",
+        "INSERT INTO t VALUES (1, 0, 0) ON CONFLICT(x) DO UPDATE \
+         SET z = nextval('s'), y = abs(-9223372036854775807 - 1)",
+        "UPDATE t SET z = nextval('s'), y = abs(-9223372036854775807 - 1) WHERE rowid = 1",
+        "DELETE FROM t WHERE rowid = 1 AND nextval('s') > 0 AND abs(-9223372036854775807 - 1)",
+    ] {
+        conn.execute("BEGIN")?;
+        conn.execute("INSERT INTO t VALUES (10, 0, 0)")?;
+        assert!(conn.execute(statement).is_err(), "{statement}");
+        conn.execute("COMMIT")?;
+        assert_eq!(
+            query_rows(&conn, "SELECT x, y, z FROM t ORDER BY x"),
+            vec!["1|0|0", "10|0|0"],
+            "{statement}"
+        );
+        conn.execute("DELETE FROM t WHERE x = 10")?;
+    }
     Ok(())
 }
 
