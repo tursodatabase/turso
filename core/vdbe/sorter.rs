@@ -1180,10 +1180,13 @@ impl ArenaSortableRecord {
         }
     }
 
-    /// Full key comparison; only reached when the normalized keys tie.
+    /// Full key comparison; only reached when the normalized keys tie. It is
+    /// never inlined, so that [Self::cmp_keys] is small enough for the sort to
+    /// inline it.
     ///
     /// # Safety
     /// The arena of the two records is not reset.
+    #[inline(never)]
     unsafe fn full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
         // SAFETY: as the caller promises.
         let (columns, payload) = unsafe { (self.key_columns(), self.payload()) };
