@@ -1,8 +1,8 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::new_values::{
-    checks_virtual_generated_early, emit_generated_column_type_checks, emit_input_conversion,
-    emit_row_conversion, emit_virtual_column_type_check, row_conversion, RowConversionPoint,
-    RowWrite, StatementValues,
+    emit_final_conversion, emit_generated_column_type_checks, emit_input_conversion,
+    emit_virtual_column_type_check, plan_conversion, ConversionFacts, FinalConversion,
+    StatementValues,
 };
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -1338,24 +1338,24 @@ fn emit_update_insns<'a>(
     // below).
     let new_rowid_without_replace = rowid_set_clause_reg
         .filter(|_| !matches!(effective_rowid_alias_conflict, ResolveType::Replace));
-    let conversion = target_btree.as_deref().map(|btree| {
-        row_conversion(
+    let conversion_plan = target_btree.as_deref().map(|btree| {
+        plan_conversion(
             &t_ctx.resolver,
             btree,
-            RowWrite {
+            ConversionFacts {
                 before_triggers_read_row: has_before_triggers,
                 evaluates_checks: !evaluated_checks.is_empty(),
-                checks_rowid_first: new_rowid_without_replace.is_some(),
+                rowid_check_can_precede_conversion: new_rowid_without_replace.is_some(),
             },
         )
     });
-    let converts_values_before_not_null =
-        conversion.is_some_and(|conversion| conversion.given_values_before_not_null);
+    let converts_before_not_null =
+        conversion_plan.is_some_and(|plan| plan.converts_before_not_null);
 
     // When the new row is converted before its NOT NULL checks, a wrong type of a STRICT
     // table wins over a NOT NULL violation. The BEFORE triggers defer the checks anyway.
     let notnull_checks_follow_type_check = !has_before_triggers
-        && converts_values_before_not_null
+        && converts_before_not_null
         && target_btree.as_deref().is_some_and(|btree| btree.is_strict);
 
     let table_column_was_read = emit_update_column_values(
@@ -1572,18 +1572,12 @@ fn emit_update_insns<'a>(
 
     let update_affects_virtual_columns = affected_columns.count() > changed_columns.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
-    let checks_virtual_early = match (target_btree.as_deref(), conversion) {
-        (Some(btree), Some(conversion)) => checks_virtual_generated_early(btree, conversion),
-        _ => false,
-    };
 
     if let Table::BTree(ref btree) = target_table.table {
         // With BEFORE triggers the row was converted before them. It is
         // converted again here when a NOT NULL check after them can put a
         // DEFAULT in it.
-        if converts_values_before_not_null
-            && (!has_before_triggers || can_replace_null_after_triggers)
-        {
+        if converts_before_not_null && (!has_before_triggers || can_replace_null_after_triggers) {
             emit_input_conversion(
                 program,
                 &t_ctx.resolver,
@@ -1664,9 +1658,10 @@ fn emit_update_insns<'a>(
                 &t_ctx.resolver,
                 btree,
             )?;
+
             // As in SQLite, the VIRTUAL generated columns are checked when they are computed,
             // and the STORED ones with the whole row below.
-            if checks_virtual_early {
+            if conversion_plan.is_some_and(|plan| plan.checks_virtual_early) {
                 emit_virtual_column_type_check(program, btree, start);
             }
         }
@@ -1693,8 +1688,8 @@ fn emit_update_insns<'a>(
     // The check of the conflict of a new rowid that does not REPLACE. As in
     // sqlite3GenerateConstraintChecks, it comes after the CHECK constraints and before the
     // indexes, so a PK ABORT, FAIL or ROLLBACK fires before an index IGNORE can skip the row.
-    let checks_rowid_before_conversion =
-        conversion.is_some_and(|conversion| conversion.row == RowConversionPoint::AfterRowidCheck);
+    let checks_rowid_before_conversion = conversion_plan
+        .is_some_and(|plan| plan.final_conversion == FinalConversion::AfterRowidCheck);
     let emit_new_rowid_check = |program: &mut ProgramBuilder| {
         if let Some(new_rowid_reg) = new_rowid_without_replace {
             emit_new_rowid_conflict_check(
@@ -1720,17 +1715,16 @@ fn emit_update_insns<'a>(
 
     // Evaluate STRICT type checks and CHECK constraints before any index mutations.
     // This ensures that if a constraint fails, indexes remain consistent.
-    if let (Some(btree_table), Some(conversion)) = (&target_btree, conversion) {
+    if let (Some(btree_table), Some(conversion_plan)) = (&target_btree, conversion_plan) {
         //TODO we should only type-check the generated columns whose dependencies were updated.
-        emit_row_conversion(
+        emit_final_conversion(
             program,
             &t_ctx.resolver,
             btree_table,
             start,
             &layout,
             StatementValues::Given,
-            conversion,
-            checks_virtual_early,
+            conversion_plan,
         )?;
 
         // Rows that row-level security does not let the role write fail

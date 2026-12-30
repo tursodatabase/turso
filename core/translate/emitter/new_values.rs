@@ -27,13 +27,31 @@ impl StatementValues {
     }
 }
 
-/// The point at which a statement converts a new row to the types of its
-/// columns: SQLite's `sqlite3TableAffinity`, which gives the affinity or, in a
-/// STRICT table, checks the types. The points are in the order in which the
-/// statement gets to them.
+/// When a statement converts a new row to the types of its columns: SQLite's
+/// `sqlite3TableAffinity`, which gives the affinity or, in a STRICT table,
+/// checks the types. Only some statements need an early conversion; each one
+/// has a final conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::translate) enum RowConversionPoint {
-    BeforeNotNullChecks,
+pub(in crate::translate) struct ConversionPlan {
+    /// Whether an early conversion converts the values that the statement gives
+    /// before the NOT NULL checks, because the dialect says so, or because
+    /// generated columns or BEFORE triggers read them.
+    pub(in crate::translate) converts_before_not_null: bool,
+    /// Whether a STRICT table checks its VIRTUAL generated columns when it
+    /// computes them, apart from the final conversion. This is needed only when
+    /// a check that SQLite runs after them could otherwise fail or skip the row
+    /// first: the NOT NULL check of a generated column, a conflict check of the
+    /// rowid before the final conversion, or the type check of a STORED
+    /// generated column, which is part of the final conversion.
+    pub(in crate::translate) checks_virtual_early: bool,
+    pub(in crate::translate) final_conversion: FinalConversion,
+}
+
+/// The point at which the whole row is converted, as SQLite's `bAffinityDone`.
+/// In a STRICT table, the types of the STORED generated columns are checked
+/// here, as SQLite does from 3.51.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::translate) enum FinalConversion {
     /// After the NOT NULL checks and before the CHECK constraints, also when
     /// the statement evaluates none.
     BeforeCheckConstraints,
@@ -42,33 +60,21 @@ pub(in crate::translate) enum RowConversionPoint {
     AfterRowidCheck,
 }
 
-/// What [row_conversion] must know about the statement that writes a row.
+/// The facts about a statement that decide its [ConversionPlan].
 #[derive(Clone, Copy)]
-pub(in crate::translate) struct RowWrite {
+pub(in crate::translate) struct ConversionFacts {
     /// Whether BEFORE triggers read the registers of the row itself. The
     /// BEFORE triggers of an INSERT read a converted copy of the row, as in
     /// SQLite, unless they assign NEW, which SQLite triggers cannot do.
     pub(in crate::translate) before_triggers_read_row: bool,
     pub(in crate::translate) evaluates_checks: bool,
-    /// Whether a conflict check of the rowid runs that can use a row that is
-    /// not converted yet: it skips the row or fails, and it runs before every
-    /// index check.
-    pub(in crate::translate) checks_rowid_first: bool,
+    /// Whether the statement has a conflict check of the rowid that can run on
+    /// a row that is not converted yet: it reads only the rowid, it skips the
+    /// row or fails, and it runs before every index check.
+    pub(in crate::translate) rowid_check_can_precede_conversion: bool,
 }
 
-/// When a statement converts a new row to the types of its columns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::translate) struct RowConversion {
-    /// Whether the statement converts the values that it gives before the NOT
-    /// NULL checks, because generated columns or BEFORE triggers read them.
-    pub(in crate::translate) given_values_before_not_null: bool,
-    /// The point at which the whole row is converted, as SQLite's
-    /// `bAffinityDone`. In a STRICT table, the types of the STORED generated
-    /// columns are checked here, as SQLite does from 3.51.
-    pub(in crate::translate) row: RowConversionPoint,
-}
-
-/// When a statement converts a new row of `table`, as in SQLite.
+/// Plans when a statement converts a new row of `table`, as in SQLite.
 ///
 /// In SQLite, sqlite3GenerateConstraintChecks converts the whole row before
 /// the first CHECK constraint that it evaluates or, without one, before the
@@ -77,45 +83,53 @@ pub(in crate::translate) struct RowConversion {
 /// them: the generated columns (sqlite3ComputeGeneratedColumns, which does not
 /// check the STORED generated columns yet) and the BEFORE triggers of an
 /// UPDATE.
-pub(in crate::translate) fn row_conversion(
+pub(in crate::translate) fn plan_conversion(
     resolver: &Resolver,
     table: &BTreeTable,
-    write: RowWrite,
-) -> RowConversion {
-    let row = if resolver.facts().writes.converts_new_row_before_constraints {
-        RowConversionPoint::BeforeNotNullChecks
-    } else if write.evaluates_checks || !write.checks_rowid_first {
-        RowConversionPoint::BeforeCheckConstraints
+    facts: ConversionFacts,
+) -> ConversionPlan {
+    let dialect_converts_first = resolver.facts().writes.converts_new_row_before_constraints;
+    let final_conversion = if !dialect_converts_first
+        && !facts.evaluates_checks
+        && facts.rowid_check_can_precede_conversion
+    {
+        FinalConversion::AfterRowidCheck
     } else {
-        RowConversionPoint::AfterRowidCheck
+        FinalConversion::BeforeCheckConstraints
     };
 
-    RowConversion {
-        given_values_before_not_null: row == RowConversionPoint::BeforeNotNullChecks
-            || write.before_triggers_read_row
-            || table.columns().iter().any(Column::is_generated),
-        row,
+    let columns = table.columns();
+    let checks_virtual_early = table.is_strict
+        && columns.iter().any(Column::is_virtual_generated)
+        && (final_conversion == FinalConversion::AfterRowidCheck
+            || columns.iter().any(|column| {
+                column.is_stored_generated() || (column.is_generated() && column.notnull())
+            }));
+
+    ConversionPlan {
+        converts_before_not_null: dialect_converts_first
+            || facts.before_triggers_read_row
+            || columns.iter().any(Column::is_generated),
+        checks_virtual_early,
+        final_conversion,
     }
 }
 
-/// Converts the whole row of `table` in the registers at `start_reg`, at
-/// [RowConversion::row]. In a STRICT table, this checks the types of the
+/// Emits the final conversion of the row of `table` in the registers at
+/// `start_reg`, as `plan` says. In a STRICT table, this checks the types of the
 /// STORED generated columns too, and of the VIRTUAL ones unless
-/// `virtual_checked_early`: [emit_virtual_column_type_check] checked them when
-/// they were computed.
-#[expect(clippy::too_many_arguments)]
-pub(in crate::translate) fn emit_row_conversion(
+/// [emit_virtual_column_type_check] checked them when they were computed.
+pub(in crate::translate) fn emit_final_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
     start_reg: usize,
     layout: &ColumnLayout,
     values: StatementValues,
-    conversion: RowConversion,
-    virtual_checked_early: bool,
+    plan: ConversionPlan,
 ) -> Result<()> {
     if table.is_strict {
-        let columns = if virtual_checked_early {
+        let columns = if plan.checks_virtual_early {
             TypeCheckColumns::ExceptVirtualGenerated
         } else {
             TypeCheckColumns::All
@@ -124,7 +138,7 @@ pub(in crate::translate) fn emit_row_conversion(
         return Ok(());
     }
 
-    if conversion.given_values_before_not_null {
+    if plan.converts_before_not_null {
         return Ok(());
     }
 
@@ -284,22 +298,4 @@ fn emit_type_check(
         columns,
         table_reference: Arc::clone(table),
     });
-}
-
-/// Whether a STRICT `table` checks its VIRTUAL generated columns when it
-/// computes them, apart from the type check of the whole row. This is needed
-/// only when a check that SQLite runs after them could otherwise fail or skip
-/// the row first: the NOT NULL check of a generated column, a conflict check
-/// of the rowid before the type check of the whole row, or the type check of a
-/// STORED generated column, which is part of the type check of the whole row.
-pub(in crate::translate) fn checks_virtual_generated_early(
-    table: &BTreeTable,
-    conversion: RowConversion,
-) -> bool {
-    table.is_strict
-        && table.columns().iter().any(Column::is_virtual_generated)
-        && (conversion.row == RowConversionPoint::AfterRowidCheck
-            || table.columns().iter().any(|column| {
-                column.is_stored_generated() || (column.is_generated() && column.notnull())
-            }))
 }

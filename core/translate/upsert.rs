@@ -10,9 +10,9 @@ use crate::ast::{self, TriggerEvent, TriggerTime, Upsert};
 
 use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::emitter::new_values::{
-    checks_virtual_generated_early, emit_generated_column_type_checks, emit_input_conversion,
-    emit_row_conversion, emit_virtual_column_type_check, row_conversion, RowConversionPoint,
-    RowWrite, StatementValues,
+    emit_final_conversion, emit_generated_column_type_checks, emit_input_conversion,
+    emit_virtual_column_type_check, plan_conversion, ConversionFacts, FinalConversion,
+    StatementValues,
 };
 use super::emitter::update::{checks_evaluated_by_update, emit_new_rowid_conflict_check};
 use super::insert::column_default_expr;
@@ -732,20 +732,20 @@ pub(super) fn emit_upsert(
         &affected_columns,
         rowid_changed,
     )?;
-    let conversion = row_conversion(
+    let conversion_plan = plan_conversion(
         resolver,
         ctx.table,
-        RowWrite {
+        ConversionFacts {
             before_triggers_read_row: !before_update_triggers.is_empty(),
             evaluates_checks: !evaluated_checks.is_empty(),
-            checks_rowid_first: rowid_changed,
+            rowid_check_can_precede_conversion: rowid_changed,
         },
     );
     // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
     // checks of the new row, so the NOT NULL checks of the SET values wait for
     // them. BEFORE triggers make the values convert before NOT NULL, so this
     // covers them.
-    let defers_notnull_checks = conversion.given_values_before_not_null;
+    let defers_notnull_checks = conversion_plan.converts_before_not_null;
     let mut new_rowid_reg: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -818,7 +818,7 @@ pub(super) fn emit_upsert(
         },
     )?;
 
-    if conversion.given_values_before_not_null {
+    if conversion_plan.converts_before_not_null {
         emit_input_conversion(
             program,
             resolver,
@@ -990,12 +990,12 @@ pub(super) fn emit_upsert(
         &layout,
         resolver,
     )?;
+
     // As in SQLite, the VIRTUAL generated columns are checked when they are
     // computed, and the STORED ones with the whole row below. The early check
     // is needed only when a step before the whole row can fail first.
-    let checks_virtual_early = checks_virtual_generated_early(ctx.table, conversion);
 
-    if checks_virtual_early {
+    if conversion_plan.checks_virtual_early {
         emit_virtual_column_type_check(program, ctx.table, new_start);
     }
     emit_generated_column_notnull_checks(program, ctx, new_start, &layout);
@@ -1003,19 +1003,18 @@ pub(super) fn emit_upsert(
     let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
     let table_ref = ctx.table;
     let convert_row = |program: &mut ProgramBuilder, resolver: &Resolver| -> crate::Result<()> {
-        emit_row_conversion(
+        emit_final_conversion(
             program,
             resolver,
             table_ref,
             new_start,
             &layout,
             StatementValues::of_insert(program),
-            conversion,
-            checks_virtual_early,
+            conversion_plan,
         )
     };
 
-    if conversion.row != RowConversionPoint::AfterRowidCheck {
+    if conversion_plan.final_conversion != FinalConversion::AfterRowidCheck {
         convert_row(program, resolver)?;
     }
 
@@ -1069,7 +1068,7 @@ pub(super) fn emit_upsert(
         );
     }
 
-    if conversion.row == RowConversionPoint::AfterRowidCheck {
+    if conversion_plan.final_conversion == FinalConversion::AfterRowidCheck {
         convert_row(program, resolver)?;
     }
 

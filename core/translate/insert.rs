@@ -10,9 +10,9 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
-    checks_virtual_generated_early, emit_generated_column_type_checks, emit_input_conversion,
-    emit_row_conversion, emit_virtual_column_type_check, row_conversion, RowConversionPoint,
-    RowWrite, StatementValues,
+    emit_final_conversion, emit_generated_column_type_checks, emit_input_conversion,
+    emit_virtual_column_type_check, plan_conversion, ConversionFacts, FinalConversion,
+    StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
@@ -838,21 +838,25 @@ pub(super) fn compile_insert(
     //      column types at the points of `conversion`
     //   4. MakeRecord, Insert, AFTER triggers
     let has_before_triggers = !before_triggers.is_empty();
-    let conversion = row_conversion(
+    let conversion_plan = plan_conversion(
         resolver,
         ctx.table,
-        RowWrite {
+        ConversionFacts {
             before_triggers_read_row: !before_triggers.assigned_new_columns().is_empty(),
             evaluates_checks: !connection.check_constraints_ignored()
                 && !ctx.table.check_constraints.is_empty(),
-            checks_rowid_first: checks_rowid_first(&ctx, &constraints, &upsert_actions),
+            rowid_check_can_precede_conversion: rowid_check_can_precede_conversion(
+                &ctx,
+                &constraints,
+                &upsert_actions,
+            ),
         },
     );
     let layout = ctx.table.column_layout()?;
     let values = StatementValues::of_insert(program);
     // Whether the row itself, not a copy, is converted before the BEFORE
     // triggers.
-    let converted_before_triggers = has_before_triggers && conversion.given_values_before_not_null;
+    let converted_before_triggers = has_before_triggers && conversion_plan.converts_before_not_null;
 
     if has_before_triggers {
         let new_key_reg =
@@ -970,7 +974,7 @@ pub(super) fn compile_insert(
     //
     // When the given values are converted before the NOT NULL checks, a wrong
     // type wins over a NOT NULL violation.
-    if conversion.given_values_before_not_null && !converted_before_triggers {
+    if conversion_plan.converts_before_not_null && !converted_before_triggers {
         emit_input_conversion(
             program,
             resolver,
@@ -986,24 +990,9 @@ pub(super) fn compile_insert(
         &ctx,
         &insertion,
         resolver,
-        conversion.given_values_before_not_null,
+        conversion_plan.converts_before_not_null,
         |column| !column.is_generated(),
     )?;
-
-    let table_ref = ctx.table;
-    let checks_virtual_early = checks_virtual_generated_early(ctx.table, conversion);
-    let convert_row = |program: &mut ProgramBuilder, resolver: &Resolver| -> Result<()> {
-        emit_row_conversion(
-            program,
-            resolver,
-            table_ref,
-            insertion.first_col_register(),
-            &layout,
-            values,
-            conversion,
-            checks_virtual_early,
-        )
-    };
 
     if insertion.has_generated_columns() {
         compute_generated_columns(
@@ -1014,7 +1003,7 @@ pub(super) fn compile_insert(
             &btree_table,
         )?;
 
-        if checks_virtual_early {
+        if conversion_plan.checks_virtual_early {
             emit_virtual_column_type_check(program, ctx.table, insertion.first_col_register());
         }
 
@@ -1028,8 +1017,16 @@ pub(super) fn compile_insert(
         )?;
     }
 
-    if conversion.row != RowConversionPoint::AfterRowidCheck {
-        convert_row(program, resolver)?;
+    if conversion_plan.final_conversion == FinalConversion::BeforeCheckConstraints {
+        emit_final_conversion(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &layout,
+            values,
+            conversion_plan,
+        )?;
     }
 
     // Rows that row-level security does not let the role write fail before
@@ -1124,14 +1121,41 @@ pub(super) fn compile_insert(
         .register_columns
         .insert(insertion.key_register(), RegisterColumn::rowid());
 
+    let mut checks = constraints.constraints_to_check.as_slice();
+
+    if conversion_plan.final_conversion == FinalConversion::AfterRowidCheck {
+        let (rowid_check, index_checks) = checks
+            .split_first()
+            .expect("a rowid check that precedes the conversion is the first check");
+        emit_constraint_check(
+            program,
+            &mut ctx,
+            resolver,
+            &insertion,
+            rowid_check,
+            constraints.upsert_catch_all_position,
+            &mut preflight_ctx,
+        )?;
+        emit_final_conversion(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &layout,
+            values,
+            conversion_plan,
+        )?;
+        checks = index_checks;
+    }
+
     let probed_keys = emit_preflight_constraint_checks(
         program,
         &mut ctx,
         resolver,
         &insertion,
-        &constraints,
+        checks,
+        constraints.upsert_catch_all_position,
         &mut preflight_ctx,
-        (conversion.row == RowConversionPoint::AfterRowidCheck).then_some(convert_row),
     )?;
 
     // Create and insert the record
@@ -3878,29 +3902,34 @@ fn emit_unique_index_check(
 //
 // otherwise, raise SQLITE_CONSTRAINT_UNIQUE
 //
-// `convert_after_rowid_check`, when given, converts the row. The rowid check is
-// then the first check (see `checks_rowid_first`).
+// `checks` are the checks of `constraints` that the caller did not emit yet.
+// The row is converted, because an index check reads it.
 fn emit_preflight_constraint_checks(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
     resolver: &mut Resolver,
     insertion: &Insertion,
-    constraints: &ConstraintsToCheck,
+    checks: &[ConstraintCheck],
+    upsert_catch_all_position: Option<usize>,
     preflight: &mut PreflightCtx,
-    mut convert_after_rowid_check: Option<
-        impl FnOnce(&mut ProgramBuilder, &Resolver) -> Result<()>,
-    >,
 ) -> Result<smallvec::SmallVec<[ProbedKey; 1]>> {
     let mut probed_keys = smallvec::SmallVec::new();
     let mut seen_replace = false;
-    for (constraint, position) in &constraints.constraints_to_check {
-        let effective = constraint_conflict_resolution(ctx, constraint);
-        // An UPSERT clause that handles the constraint takes precedence over REPLACE.
-        let on_replace = effective == ResolveType::Replace
-            && position.or(constraints.upsert_catch_all_position).is_none();
+
+    for check in checks {
+        probed_keys.extend(emit_constraint_check(
+            program,
+            ctx,
+            resolver,
+            insertion,
+            check,
+            upsert_catch_all_position,
+            preflight,
+        )?);
+
         // REPLACE constraints must sort after all non-REPLACE ones
         // (schema.rs:add_index, IPK deferral and UPSERT targets sorting first ensure this).
-        if on_replace {
+        if preflight.on_replace {
             seen_replace = true;
         } else {
             turso_assert!(
@@ -3908,44 +3937,8 @@ fn emit_preflight_constraint_checks(
                 "non-REPLACE constraint after REPLACE constraint — sort order invariant violated"
             );
         }
-        preflight.on_replace = on_replace;
-        preflight.effective_on_conflict = effective;
-
-        match constraint {
-            ResolvedUpsertTarget::PrimaryKey => {
-                emit_pk_uniqueness_check(
-                    program,
-                    ctx,
-                    resolver,
-                    insertion,
-                    *position,
-                    constraints.upsert_catch_all_position,
-                    preflight,
-                )?;
-
-                if let Some(convert_row) = convert_after_rowid_check.take() {
-                    convert_row(program, resolver)?;
-                }
-            }
-            ResolvedUpsertTarget::Index(index) => {
-                turso_assert!(
-                    convert_after_rowid_check.is_none(),
-                    "the row must be converted before an index check reads it"
-                );
-                probed_keys.extend(emit_index_uniqueness_check(
-                    program,
-                    ctx,
-                    resolver,
-                    insertion,
-                    index,
-                    *position,
-                    constraints.upsert_catch_all_position,
-                    preflight,
-                )?);
-            }
-            ResolvedUpsertTarget::CatchAll => unreachable!(),
-        }
     }
+
     // Foreign key actions run by a REPLACE delete can insert a row that
     // conflicts with the new row again. When any REPLACE delete ran, check the
     // rowid and every UNIQUE index once more, failing with ABORT on a conflict
@@ -3960,7 +3953,8 @@ fn emit_preflight_constraint_checks(
         preflight.on_replace = false;
         preflight.effective_on_conflict = ResolveType::Abort;
         emit_pk_uniqueness_check(program, ctx, resolver, insertion, None, None, preflight)?;
-        for (constraint, _) in &constraints.constraints_to_check {
+
+        for (constraint, _) in checks {
             if let ResolvedUpsertTarget::Index(index) = constraint {
                 emit_index_uniqueness_check(
                     program, ctx, resolver, insertion, index, None, None, preflight,
@@ -3970,12 +3964,53 @@ fn emit_preflight_constraint_checks(
         program.preassign_label_to_next_insn(recheck_done);
     }
 
-    turso_assert!(
-        convert_after_rowid_check.is_none(),
-        "the row must be converted before it is written"
-    );
-
     Ok(probed_keys)
+}
+
+/// Emits the uniqueness check of one constraint, with its conflict resolution.
+/// Returns the key of an index check that the insert into the index can use.
+fn emit_constraint_check(
+    program: &mut ProgramBuilder,
+    ctx: &mut InsertEmitCtx,
+    resolver: &mut Resolver,
+    insertion: &Insertion,
+    (constraint, position): &ConstraintCheck,
+    upsert_catch_all_position: Option<usize>,
+    preflight: &mut PreflightCtx,
+) -> Result<Option<ProbedKey>> {
+    let effective = constraint_conflict_resolution(ctx, constraint);
+    // An UPSERT clause that handles the constraint takes precedence over
+    // REPLACE.
+    preflight.on_replace =
+        effective == ResolveType::Replace && position.or(upsert_catch_all_position).is_none();
+    preflight.effective_on_conflict = effective;
+
+    match constraint {
+        ResolvedUpsertTarget::PrimaryKey => {
+            emit_pk_uniqueness_check(
+                program,
+                ctx,
+                resolver,
+                insertion,
+                *position,
+                upsert_catch_all_position,
+                preflight,
+            )?;
+
+            Ok(None)
+        }
+        ResolvedUpsertTarget::Index(index) => emit_index_uniqueness_check(
+            program,
+            ctx,
+            resolver,
+            insertion,
+            index,
+            *position,
+            upsert_catch_all_position,
+            preflight,
+        ),
+        ResolvedUpsertTarget::CatchAll => unreachable!(),
+    }
 }
 
 /// Whether the conflict check of the rowid can use a row that is not converted
@@ -3992,7 +4027,7 @@ fn emit_preflight_constraint_checks(
 /// - The check REPLACEs. Turso deletes the conflicting row there, so it
 ///   converts the row before the delete. A REPLACE never skips the row, so only
 ///   the reported error can differ from SQLite.
-fn checks_rowid_first(
+fn rowid_check_can_precede_conversion(
     ctx: &InsertEmitCtx,
     constraints: &ConstraintsToCheck,
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
@@ -4544,12 +4579,16 @@ fn emit_index_column_value_for_insert(
     Ok(())
 }
 
+/// A constraint, and the position of the UPSERT clause that names it as its
+/// target.
+type ConstraintCheck = (ResolvedUpsertTarget, Option<usize>);
+
 #[derive(Default)]
 struct ConstraintsToCheck {
     /// The uniqueness checks, in the order that they run. One check is
     /// inline, so that an insert with one check, for example an insert with
     /// a rowid into a table without indexes, makes no allocation for them.
-    constraints_to_check: smallvec::SmallVec<[(ResolvedUpsertTarget, Option<usize>); 1]>,
+    constraints_to_check: smallvec::SmallVec<[ConstraintCheck; 1]>,
     upsert_catch_all_position: Option<usize>,
 }
 

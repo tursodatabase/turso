@@ -193,12 +193,13 @@ pub struct WriteFacts {
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
 
-    /// Whether a statement converts the values of a new row to the types of their columns before
-    /// it checks any constraint of the row, also NOT NULL. PostgreSQL does: it converts each
-    /// value when it forms the row, so a value of a wrong type fails before a conflict can skip
-    /// the row, and a value that its conversion turns into NULL fails the NOT NULL check. SQLite
-    /// converts the row at a later point, which depends on the table and on the statement (see
-    /// `row_conversion`).
+    /// Whether a statement converts the values of a new row to the types of
+    /// their columns before it checks any constraint of the row, also NOT NULL.
+    /// PostgreSQL does: it converts each value when it forms the row, so a
+    /// value of a wrong type fails before a conflict can skip the row, and a
+    /// value that its conversion turns into NULL fails the NOT NULL check.
+    /// SQLite converts the row at a later point, which depends on the table and
+    /// on the statement (see `plan_conversion`).
     pub converts_new_row_before_constraints: bool,
 
     /// Whether an UPDATE, also the DO UPDATE of an upsert, evaluates every CHECK constraint of
