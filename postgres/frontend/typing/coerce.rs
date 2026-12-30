@@ -33,6 +33,10 @@ pub(crate) enum CoercionContext {
     /// A cast that the query does not write. Example: int4 to numeric in `SELECT 1 + 1.5`.
     Implicit,
     Assignment,
+    /// The value of an assignment in PL/pgSQL: an assignment cast, else a conversion through
+    /// text. Example: `NEW.b := 1` stores true in a boolean column, but `1::int4` has only an
+    /// explicit cast to boolean.
+    Plpgsql,
     /// A written cast: `CAST(x AS t)` or `x::t`.
     Explicit,
 }
@@ -1543,6 +1547,10 @@ impl TyperState {
             {
                 result = CoercionPath::CoerceViaIo;
             }
+        }
+        // An assignment in PL/pgSQL converts through text when no other conversion exists.
+        if result == CoercionPath::None && ccontext == CoercionContext::Plpgsql {
+            result = CoercionPath::CoerceViaIo;
         }
         Ok(result)
     }

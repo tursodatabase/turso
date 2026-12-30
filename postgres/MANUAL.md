@@ -412,9 +412,11 @@ END $$;
 An assignment `NEW.column := value`, or `NEW.column = value`, sets a column
 of the row that the statement writes. The value can read `NEW.column` and
 `OLD.column`, and a later assignment and a later trigger read the new
-value. The value is converted to the type of the column as an `INSERT`
-converts it, and the type modifier of the column applies. An assignment to a
-generated column has no effect on the row, as in PostgreSQL.
+value. The value is converted to the type of the column as PL/pgSQL
+converts it: with an implicit or an assignment cast when one exists, and else
+through text, so `NEW.f := 1` stores `true` in a `boolean` column. Then the
+type modifier of the column applies. An assignment to a generated column has
+no effect on the row, as in PostgreSQL.
 
 PostgreSQL reports an error of an assignment when a row fires the trigger,
 such as `42703` for a field that `NEW` or `OLD` does not have. tursopg

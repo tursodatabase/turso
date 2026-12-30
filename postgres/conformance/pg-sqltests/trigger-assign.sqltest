@@ -1174,7 +1174,6 @@ expect {
 # PL/pgSQL converts a value that has no assignment cast to the type of its
 # column through text, so the input of the column type reads a text. An
 # INSERT refuses the same text in an int column.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-text-to-integer {
     CREATE TABLE t (s text, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.s; RETURN NEW; END $$;
@@ -1185,11 +1184,7 @@ test assignment-converts-text-to-integer {
 expect {
     12|12
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-text-to-date {
     CREATE TABLE t (s text, d date);
     INSERT INTO t VALUES ('2024-01-02', NULL);
@@ -1201,13 +1196,9 @@ test assignment-converts-text-to-date {
 expect {
     2025-03-04|2025-03-04
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
 # The input of bytea reads the hex or the escape format of the bytes in a
 # text. An INSERT converts a string literal with the input of bytea.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-text-to-bytea {
     CREATE TABLE t (s text, c bytea);
     CREATE FUNCTION set_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.c := NEW.s; RETURN NEW; END $$;
@@ -1217,9 +1208,6 @@ test assignment-converts-text-to-bytea {
 }
 expect {
     \x0102|\x0102
-}
-@sqlstate 42804
-expect @tursopg error {
 }
 
 test assignment-converts-string-literal-to-bytea {
@@ -1235,7 +1223,6 @@ expect {
 }
 
 # The type modifier applies after the input of the type.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-text-to-numeric-with-scale {
     CREATE TABLE t (s text, n numeric(10, 2));
     CREATE FUNCTION set_n() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := NEW.s; RETURN NEW; END $$;
@@ -1246,11 +1233,7 @@ test assignment-converts-text-to-numeric-with-scale {
 expect {
     1.56
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-of-text-fails-input-of-type {
     CREATE TABLE t (s text, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.s; RETURN NEW; END $$;
@@ -1260,15 +1243,11 @@ test assignment-of-text-fails-input-of-type {
 @sqlstate 22P02
 expect error {
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
 # PL/pgSQL also converts a value of another type through text: the output
 # function of its type writes the value, and the input function of the
 # column type reads it. The explicit cast of int4 to bool is not used, so 2
 # fails where `2::boolean` gives true.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-integer-to-boolean-through-text {
     CREATE TABLE t (a int, f boolean);
     CREATE FUNCTION set_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.f := NEW.a; RETURN NEW; END $$;
@@ -1280,11 +1259,7 @@ expect {
     0|f
     1|t
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-of-integer-fails-input-of-boolean {
     CREATE TABLE t (a int, f boolean);
     CREATE FUNCTION set_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.f := NEW.a; RETURN NEW; END $$;
@@ -1294,11 +1269,67 @@ test assignment-of-integer-fails-input-of-boolean {
 @sqlstate 22P02
 expect error {
 }
-@sqlstate 42804
-expect @tursopg error {
+
+# The output of true is 't', which the input of int4 refuses. The explicit
+# cast of bool to int4 is not used.
+test assignment-of-boolean-fails-input-of-integer {
+    CREATE TABLE t (a int, i int);
+    CREATE FUNCTION set_i() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.i := true; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_i BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_i();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "t"
 }
 
-@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-integer-fails-input-of-date {
+    CREATE TABLE t (a int, d date);
+    CREATE FUNCTION set_d() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.d := 42; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_d BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_d();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "42"
+}
+
+# The input of bytea reads the text 5 as the byte of the character 5.
+test assignment-converts-integer-to-bytea-through-text {
+    CREATE TABLE t (a int, c bytea);
+    CREATE FUNCTION set_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.c := NEW.a; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_c();
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, c FROM t;
+}
+expect {
+    5|\x35
+}
+
+# The elements of an array convert through text too.
+test assignment-converts-integer-array-to-boolean-array-through-text {
+    CREATE TABLE t (a int, v boolean[]);
+    CREATE FUNCTION set_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := ARRAY[1, 0]; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_v();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, v FROM t;
+}
+expect {
+    1|{t,f}
+}
+
+# An assignment cast comes before a conversion through text: 4.6 becomes 5.
+test assignment-rounds-numeric-to-integer {
+    CREATE TABLE t (a int, i int);
+    CREATE FUNCTION set_i() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.i := 4.6; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_i BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_i();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, i FROM t;
+}
+expect {
+    1|5
+}
+
 test assignment-converts-integer-to-jsonb-through-text {
     CREATE TABLE t (a int, j jsonb);
     CREATE FUNCTION set_j() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.j := NEW.a * 2; RETURN NEW; END $$;
@@ -1309,11 +1340,7 @@ test assignment-converts-integer-to-jsonb-through-text {
 expect {
     5|10
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-jsonb-to-integer-through-text {
     CREATE TABLE t (j jsonb, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.j; RETURN NEW; END $$;
@@ -1323,9 +1350,6 @@ test assignment-converts-jsonb-to-integer-through-text {
 }
 expect {
     5|5
-}
-@sqlstate 42804
-expect @tursopg error {
 }
 
 # PL/pgSQL converts an enum through its label.
@@ -1341,7 +1365,6 @@ expect {
     x|x
 }
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-enum-to-integer-through-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (a mood, c int);
@@ -1353,11 +1376,7 @@ test assignment-converts-enum-to-integer-through-text {
 expect {
     1|1
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-stored-enum-through-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (k int, a mood, b text, c int);
@@ -1370,13 +1389,9 @@ test assignment-converts-stored-enum-through-text {
 expect {
     2|1|1|1
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
 # PL/pgSQL converts a value of another type to an enum through text too: the
 # output of the integer 1 is the label '1'.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-integer-to-enum-through-text {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (i int, a mood);
@@ -1388,12 +1403,8 @@ test assignment-converts-integer-to-enum-through-text {
 expect {
     1|1
 }
-@sqlstate 42804
-expect @tursopg error {
-}
 
 # The input of the enum refuses a text that is not a label.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-of-integer-that-is-not-an-enum-label-fails {
     CREATE TYPE mood AS ENUM ('1', 'x');
     CREATE TABLE t (i int, a mood);
@@ -1403,9 +1414,6 @@ test assignment-of-integer-that-is-not-an-enum-label-fails {
 }
 @sqlstate 22P02
 expect error {
-}
-@sqlstate 42804
-expect @tursopg error {
 }
 
 # A SET value that is too long for its column fails before the trigger runs,

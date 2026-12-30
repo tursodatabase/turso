@@ -425,6 +425,18 @@ impl TyperHandle {
         Ok(Some(default))
     }
 
+    /// Calls [crate::translate::select::assign_query_value].
+    pub(super) fn assign_query_value(
+        &self,
+        plan: &mut Plan,
+        target: &AssignTarget<'_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::select::assign_query_value(plan, target, typing),
+            None => Ok(()),
+        }
+    }
+
     /// Calls [crate::translate::select::assign_insert_source].
     pub(super) fn assign_insert_source(
         &self,
@@ -665,7 +677,7 @@ impl StatementTypingState {
     }
 
     /// Calls [StatementTyper::coerce_to_column], then [Self::finish_expr] as [ExprClauseKind::Stored].
-    fn coerce_to_column(
+    pub(super) fn coerce_to_column(
         &self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,

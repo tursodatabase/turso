@@ -16,6 +16,7 @@ use std::num::NonZero;
 
 use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerTime};
+use crate::dialect::{AssignKind, AssignTarget};
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
@@ -302,12 +303,16 @@ impl<'a> TriggerBodyBuilder<'a> {
         let resolver = &self.resolver;
         let connection = self.connection;
         let value_reg = match table_column.value_type() {
-            Some(_) => emit_typed_value(
+            Some(ty) => emit_typed_value(
                 &mut self.program,
                 resolver,
                 connection,
                 select,
-                table_column,
+                &AssignTarget {
+                    column: table_column.name.as_str(),
+                    ty,
+                    kind: AssignKind::NewRow,
+                },
             )?,
             None => emit_converted_value(
                 &mut self.program,
@@ -405,15 +410,16 @@ impl<'a> TriggerBodyBuilder<'a> {
     }
 }
 
-/// Compiles `select`, whose one column is a value that a trigger assigns to the typed `column`,
-/// into a new register. The typer casts the value to the column's type as it casts an
-/// INSERT value. Example: `NEW.n := '7'` stores 7 in an int4 column.
+/// Compiles `select`, whose one column is a value that a trigger assigns to a column of NEW,
+/// into a new register. The typer converts the value to the type of `target`, as the dialect
+/// converts the value of an assignment to NEW. Example: `NEW.n := '7'` stores 7 in an int4
+/// column.
 fn emit_typed_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     select: ast::Select,
-    column: &Column,
+    target: &AssignTarget<'_>,
 ) -> Result<usize> {
     let reg = program.alloc_register();
     let mut query = bind_query(
@@ -438,9 +444,7 @@ fn emit_typed_value(
     }
     resolver
         .typing
-        .assign_insert_source(&mut query.plan, &|position| {
-            (position == 0).then_some(column)
-        })?;
+        .assign_query_value(&mut query.plan, target)?;
     compile_query(query, resolver, program, connection)?;
     Ok(reg)
 }
