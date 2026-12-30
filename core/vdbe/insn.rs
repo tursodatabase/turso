@@ -31,8 +31,7 @@ use turso_macros::Description;
 /// prints the number of the variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeCheckColumns {
-    /// The columns that are not generated.
-    Given = 0,
+    NotGenerated = 0,
     All = 1,
     VirtualGenerated = 2,
     ExceptVirtualGenerated = 3,
@@ -41,7 +40,7 @@ pub enum TypeCheckColumns {
 impl TypeCheckColumns {
     pub(crate) fn contains(self, column: &Column) -> bool {
         match self {
-            Self::Given => !column.is_generated(),
+            Self::NotGenerated => !column.is_generated(),
             Self::All => true,
             Self::VirtualGenerated => column.is_virtual_generated(),
             Self::ExceptVirtualGenerated => !column.is_virtual_generated(),

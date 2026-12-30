@@ -167,7 +167,7 @@ pub(in crate::translate) fn emit_input_conversion(
             return Ok(());
         }
 
-        emit_type_check(program, table, start_reg, TypeCheckColumns::Given);
+        emit_type_check(program, table, start_reg, TypeCheckColumns::NotGenerated);
         return Ok(());
     }
 
@@ -286,7 +286,7 @@ fn emit_type_check(
     // The VIRTUAL columns are after the other ones in the registers of a row.
     let count = match columns {
         TypeCheckColumns::All | TypeCheckColumns::VirtualGenerated => table.columns().len(),
-        TypeCheckColumns::Given | TypeCheckColumns::ExceptVirtualGenerated => table
+        TypeCheckColumns::NotGenerated | TypeCheckColumns::ExceptVirtualGenerated => table
             .columns()
             .iter()
             .filter(|column| !column.is_virtual_generated())
