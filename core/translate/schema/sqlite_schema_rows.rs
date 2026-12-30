@@ -6,7 +6,7 @@ use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, ConstraintIndexName, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView,
     CreateVirtualTable, Dialect, DropIndex, DropSequence, DropTable, DropTrigger, DropView,
-    SchemaStateRow, TableText,
+    SchemaStateRow, TableChange, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
@@ -149,6 +149,37 @@ impl Catalog for SqliteCatalog {
         _expression: SchemaExpression<'_>,
     ) -> Option<ast::Expr> {
         None
+    }
+
+    /// The definition is the text that `dialect` wrote, and `dialect` changes it.
+    fn change_table_definition(
+        &self,
+        dialect: &dyn Dialect,
+        table: &mut BTreeTable,
+        change: &TableChange<'_>,
+    ) -> Result<()> {
+        table.rewrite_dialect_sql(dialect, change)
+    }
+
+    /// Parses the text that `dialect` wrote for the table.
+    fn own_definition_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+    ) -> Result<Option<BTreeTable>> {
+        table.read_dialect_sql(dialect, schema)
+    }
+
+    /// Parses the text of the row of the table.
+    fn table_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored_name: &str,
+    ) -> Result<BTreeTable> {
+        dialect.parse_table_sql(schema, &table.stored_sql_as(stored_name), table.root_page)
     }
 
     /// Builds each object from the text of its row, which the dialect of `connection`
