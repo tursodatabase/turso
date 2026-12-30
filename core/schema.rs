@@ -3662,91 +3662,78 @@ impl Schema {
         Ok(())
     }
 
-    pub(crate) fn handle_schema_row(
+    /// Adds the view of the `sqlite_schema` row with the name `name` and the root page
+    /// `root_page`. `sql` is the text of the row, which the view keeps. `statement` is
+    /// the statement that the catalog read from it, or None if the text gives no
+    /// statement. A materialized view, and a view that waits for the names of the
+    /// namespaces, goes to `unbuilt`.
+    pub(crate) fn add_stored_view(
         &mut self,
-        ty: &str,
         name: &str,
         root_page: i64,
-        maybe_sql: Option<&str>,
+        sql: &str,
+        statement: Option<Stmt>,
         unbuilt: &mut UnbuiltViewsAndIndexes,
-        dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         let rules = self.ident_rules;
-        match ty {
-            // The catalog adds a table, an index and a trigger itself:
-            // [Schema::add_stored_table], [Schema::add_stored_virtual_table],
-            // [UnbuiltViewsAndIndexes::add_stored_index], [Schema::add_stored_trigger].
-            "table" | "index" | "trigger" => {
-                unreachable!("the catalog adds the {ty} {name} with a method of its own")
+        let (namespace, view_name) = self.demangle_name(name);
+        let view_name = view_name.to_string();
+        if !namespace.is_root() {
+            self.add_namespace_of_object(namespace);
+        }
+
+        let Some(statement) = statement else {
+            // Tolerate view rows whose stored SQL no longer parses
+            // (e.g. older versions wrote view column lists without
+            // identifier quoting). The database stays usable; the
+            // name is tracked so DROP VIEW can remove the row.
+            tracing::warn!(
+                "view '{view_name}' has unparseable SQL in sqlite_schema; \
+                 it is unavailable but can be removed with DROP VIEW: {sql}"
+            );
+            self.namespace_mut(namespace)
+                .view_maps_mut()
+                .broken_views
+                .insert(view_name);
+            return Ok(());
+        };
+        match statement {
+            Stmt::CreateMaterializedView { .. } => {
+                // The view is built in a later pass, when the
+                // root pages of its hidden state tables are known.
+                // Its key is the row's name, namespace and all,
+                // normalized as the keys of its state tables are:
+                // the row keeps the case that CREATE gave the name.
+                unbuilt.views.view_info.insert(
+                    normalize_ident(rules, name),
+                    (namespace, sql.to_string(), root_page),
+                );
             }
-            "view" => {
-                use crate::ast::{Cmd, Stmt};
-
-                let sql = maybe_sql.expect("sql should be present for view");
-                let (namespace, view_name) = self.demangle_name(name);
-                let view_name = view_name.to_string();
-                if !namespace.is_root() {
-                    self.add_namespace_of_object(namespace);
-                }
-
-                // Parse the SQL to determine if it's a regular or materialized view
-                let parsed = crate::dialect::parse_statement(dialect, sql);
-                if !matches!(&parsed, Ok(Some(Cmd::Stmt(_)))) {
-                    // Tolerate view rows whose stored SQL no longer parses
-                    // (e.g. older versions wrote view column lists without
-                    // identifier quoting). The database stays usable; the
-                    // name is tracked so DROP VIEW can remove the row.
-                    tracing::warn!(
-                        "view '{view_name}' has unparseable SQL in sqlite_schema; \
-                         it is unavailable but can be removed with DROP VIEW: {sql}"
+            Stmt::CreateView {
+                view_name: _,
+                columns: column_names,
+                select,
+                ..
+            } => {
+                if !self.namespace_names_loaded {
+                    // Normalized like the key of a materialized
+                    // view, so the dependencies of views match.
+                    unbuilt.views.view_info.insert(
+                        normalize_ident(rules, name),
+                        (namespace, sql.to_string(), root_page),
                     );
-                    self.namespace_mut(namespace)
-                        .view_maps_mut()
-                        .broken_views
-                        .insert(view_name);
-                } else if let Ok(Some(Cmd::Stmt(stmt))) = parsed {
-                    match stmt {
-                        Stmt::CreateMaterializedView { .. } => {
-                            // The view is built in a later pass, when the
-                            // root pages of its hidden state tables are known.
-                            // Its key is the row's name, namespace and all,
-                            // normalized as the keys of its state tables are:
-                            // the row keeps the case that CREATE gave the name.
-                            unbuilt.views.view_info.insert(
-                                normalize_ident(rules, name),
-                                (namespace, sql.to_string(), root_page),
-                            );
-                        }
-                        Stmt::CreateView {
-                            view_name: _,
-                            columns: column_names,
-                            select,
-                            ..
-                        } => {
-                            if !self.namespace_names_loaded {
-                                // Normalized like the key of a materialized
-                                // view, so the dependencies of views match.
-                                unbuilt.views.view_info.insert(
-                                    normalize_ident(rules, name),
-                                    (namespace, sql.to_string(), root_page),
-                                );
-                            } else {
-                                self.populate_view(
-                                    namespace,
-                                    view_name,
-                                    sql.to_string(),
-                                    &column_names,
-                                    select,
-                                )?;
-                            }
-                        }
-                        _ => {}
-                    }
+                } else {
+                    self.populate_view(
+                        namespace,
+                        view_name,
+                        sql.to_string(),
+                        &column_names,
+                        select,
+                    )?;
                 }
             }
             _ => {}
-        };
-
+        }
         Ok(())
     }
 

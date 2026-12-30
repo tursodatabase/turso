@@ -2208,7 +2208,7 @@ fn translate_add_constraint(
         }
     }
     // The schema gets the constraints as a load of the new table SQL reads them
-    // (`Schema::handle_schema_row`). Then the schema does not change at the
+    // (`Catalog::add_stored_row`). Then the schema does not change at the
     // next load. The load parses the SQL and then resolves the types. When it
     // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
     // the rowid.
