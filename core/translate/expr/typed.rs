@@ -350,27 +350,24 @@ pub(super) fn translate_typed_node(
                 }
                 None => None,
             };
-            let condition_reg = program.alloc_register();
             let done = program.allocate_label();
             for (condition, result) in whens {
                 let next = program.allocate_label();
                 // A condition runs only when the ones before it are not true,
                 // so its constants are not hoisted to run once before the loop.
                 with_case_test(program, arg_reg, |program| {
-                    translate_expr_no_constant_opt(
+                    let next_span_idx = program.constants_in_place_start();
+                    translate_jump_if_not_true(
                         program,
                         referenced_tables,
                         condition,
-                        condition_reg,
+                        ConditionKind::Operand,
+                        next,
                         resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )
+                    )?;
+                    program.constant_spans_invalidate_after(next_span_idx);
+                    Ok(())
                 })?;
-                program.emit_insn(Insn::IfNot {
-                    reg: condition_reg,
-                    target_pc: next,
-                    jump_if_null: true,
-                });
                 translate_expr_no_constant_opt(
                     program,
                     referenced_tables,
@@ -729,39 +726,33 @@ pub(super) fn translate_typed_node(
             program.preassign_label_to_next_insn(done);
         }
         ast::Typed::BooleanTest { arg, test } => {
+            if let Some(test) = truth_test(expr) {
+                return translate_truth_test_expr(
+                    program,
+                    referenced_tables,
+                    &test,
+                    target_register,
+                    resolver,
+                );
+            }
+            // IS UNKNOWN and IS NOT UNKNOWN test for NULL.
             let reg = program.alloc_register();
             translate_expr(program, referenced_tables, arg, reg, resolver)?;
-            // (the value for NULL, whether to invert a value that is not NULL)
-            let (null_value, invert) = match test {
-                ast::BooleanTest::IsTrue => (false, false),
-                ast::BooleanTest::IsNotTrue => (true, true),
-                ast::BooleanTest::IsFalse => (false, true),
-                ast::BooleanTest::IsNotFalse => (true, false),
-                ast::BooleanTest::IsUnknown | ast::BooleanTest::IsNotUnknown => {
-                    let done = program.allocate_label();
-                    program.emit_int(1, target_register);
-                    program.emit_insn(if *test == ast::BooleanTest::IsUnknown {
-                        Insn::IsNull {
-                            reg,
-                            target_pc: done,
-                        }
-                    } else {
-                        Insn::NotNull {
-                            reg,
-                            target_pc: done,
-                        }
-                    });
-                    program.emit_int(0, target_register);
-                    program.preassign_label_to_next_insn(done);
-                    return Ok(target_register);
+            let done = program.allocate_label();
+            program.emit_int(1, target_register);
+            program.emit_insn(if *test == ast::BooleanTest::IsUnknown {
+                Insn::IsNull {
+                    reg,
+                    target_pc: done,
                 }
-            };
-            program.emit_insn(Insn::IsTrue {
-                reg,
-                dest: target_register,
-                null_value,
-                invert,
+            } else {
+                Insn::NotNull {
+                    reg,
+                    target_pc: done,
+                }
             });
+            program.emit_int(0, target_register);
+            program.preassign_label_to_next_insn(done);
         }
         ast::Typed::Aggregate { levels_up, .. } => {
             // A query keeps the aggregate's value in a register. With no such query the
