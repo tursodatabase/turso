@@ -303,12 +303,12 @@ pub(super) fn op_add(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Add { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_add(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_add)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_add,
+        Value::exec_add,
+    )
 }
 
 pub(super) fn op_subtract(
@@ -319,12 +319,12 @@ pub(super) fn op_subtract(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Subtract { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_sub(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_subtract)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_sub,
+        Value::exec_subtract,
+    )
 }
 
 pub(super) fn op_multiply(
@@ -335,12 +335,44 @@ pub(super) fn op_multiply(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Multiply { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_mul(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_multiply)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_mul,
+        Value::exec_multiply,
+    )
+}
+
+pub(super) fn op_divide(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(Divide { lhs, rhs, dest }, insn);
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_div,
+        Value::exec_divide,
+    )
+}
+
+/// The body of Add, Subtract, Multiply and Divide.
+#[inline(always)]
+fn op_arithmetic(
+    state: &mut ProgramState,
+    [lhs, rhs, dest]: [usize; 3],
+    numbers: fn(Numeric, Numeric) -> Option<Numeric>,
+    exec: fn(&Value, &Value) -> Value,
+) -> InsnResult {
+    let Some(result) = numeric_operands(state, lhs, rhs).and_then(|(l, r)| numbers(l, r)) else {
+        return op_arithmetic_slow(state, lhs, rhs, dest, exec);
+    };
+    state.registers.set_numeric(dest, result);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Arithmetic for every operand pair the fast path of the opcode does not
@@ -385,24 +417,6 @@ fn integer_operands(state: &ProgramState, lhs: usize, rhs: usize) -> Option<(i64
         ) => Some((*l, *r)),
         _ => None,
     }
-}
-
-pub(super) fn op_divide(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(Divide { lhs, rhs, dest }, insn);
-    // A zero divisor (NULL) and i64::MIN / -1 (a float quotient) stay on
-    // the slow path, which handles them like every other operand mix.
-    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_div(r)) {
-        state.registers.set_int(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_divide)
 }
 
 pub(super) fn op_drop_index(
@@ -885,8 +899,7 @@ pub(super) fn op_move(
     let dest_reg = *dest_reg;
     let count = *count;
     for i in 0..count {
-        state.registers.swap(source_reg + i, dest_reg + i);
-        state.registers.set_null(source_reg + i);
+        state.registers.move_register(source_reg + i, dest_reg + i);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -910,27 +923,23 @@ pub(super) fn op_if_pos(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(n)) if *n > 0 => {
-            state.pc = target_pc.as_offset_int();
-            if *decrement_by != 0 {
-                state.registers.set_int(reg, *n - *decrement_by as i64);
-            }
-        }
-        Value::Numeric(Numeric::Integer(_)) => {
-            state.pc += 1;
-        }
-        _ => {
-            mark_unlikely();
-            return Err(LimboError::InternalError(
-                "IfPos: the value in the register is not an integer".into(),
-            )
-            .into());
-        }
+    let Some(value) = state.registers.int_mut(*reg) else {
+        return Err(if_pos_without_integer());
+    };
+    if *value > 0 {
+        *value -= *decrement_by as i64;
+        state.pc = target_pc.as_offset_int();
+    } else {
+        state.pc += 1;
     }
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    #[cold]
+    #[inline(never)]
+    fn if_pos_without_integer() -> Box<LimboError> {
+        LimboError::InternalError("IfPos: the value in the register is not an integer".into())
+            .into()
+    }
 }
 
 pub(super) fn op_not_null(
@@ -944,15 +953,10 @@ pub(super) fn op_not_null(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match &state.registers[reg].get_value() {
-        Value::Null => {
-            state.pc += 1;
-        }
-        _ => {
-            state.pc = target_pc.as_offset_int();
-        }
+    if state.registers[*reg].is_null() {
+        state.pc += 1;
+    } else {
+        state.pc = target_pc.as_offset_int();
     }
     Ok(InsnFunctionStepResult::Step)
 }
@@ -2777,10 +2781,7 @@ pub(super) fn op_make_record<C, P>(
             ))
             .into());
         }
-        let registers = &mut *state.registers.write(start_reg..start_reg + count);
-        for (register, &affinity_code) in registers.iter_mut().zip(affinity_str.as_bytes()) {
-            apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-        }
+        state.registers.apply_affinities(start_reg, affinity_str);
     }
 
     if dest_reg.wrapping_sub(start_reg) < count {
@@ -5807,13 +5808,9 @@ pub(super) fn op_real_affinity(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RealAffinity { register }, insn);
-    if let Value::Numeric(Numeric::Integer(i)) = &state.registers[*register].get_value() {
-        state.registers.set_float(
-            *register,
-            Double::non_nan(*i as f64)
-                .expect("i64 passed to op_real_affinity should be a valid Double"),
-        );
-    };
+    if let Some(&mut integer) = state.registers.int_mut(*register) {
+        state.registers.set_float(*register, Double::from(integer));
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -13255,13 +13252,24 @@ pub(super) fn op_copy(
     if *extra_amount == 0 {
         state.registers.copy(*src_reg, *dst_reg)?;
     } else {
-        for i in 0..=*extra_amount {
-            state.registers.copy(*src_reg + i, *dst_reg + i)?;
-        }
+        copy_range(&mut state.registers, *src_reg, *dst_reg, *extra_amount)?;
     }
-
     state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    // not inlined, so that the usual copy of one register needs no stack frame for the loop
+    #[inline(never)]
+    fn copy_range(
+        registers: &mut super::registers::Registers,
+        src_reg: usize,
+        dst_reg: usize,
+        extra_amount: usize,
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        for i in 0..=extra_amount {
+            registers.copy(src_reg + i, dst_reg + i)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reopening a cursor slot invalidates any deferred seek that points to it or
@@ -16097,10 +16105,7 @@ pub(super) fn op_affinity(
         .into());
     }
 
-    let registers = &mut *state.registers.write(*start_reg..*start_reg + count.get());
-    for (register, &affinity_code) in registers.iter_mut().zip(affinities.as_bytes()) {
-        apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-    }
+    state.registers.apply_affinities(*start_reg, affinities);
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -18816,21 +18821,19 @@ fn hash_table_mut(
 }
 
 #[inline(always)]
-fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
+pub(super) fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
     // handle the common cases that don't require a conversion inline
     if let Register::Value(value) = target {
-        let settled = match affinity {
-            Affinity::Blob | Affinity::None => true,
-            Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
-            Affinity::Integer | Affinity::Numeric => matches!(
-                value,
-                Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
-            ),
-            Affinity::Real => match value {
-                Value::Numeric(Numeric::Float(f)) => *f != 0.0,
-                Value::Null | Value::Blob(_) => true,
-                _ => false,
-            },
+        let has_no_affinity = matches!(affinity, Affinity::Blob | Affinity::None);
+        let settled = match value {
+            Value::Null | Value::Blob(_) => true,
+            Value::Text(_) => has_no_affinity || affinity == Affinity::Text,
+            Value::Numeric(Numeric::Integer(_)) => {
+                !matches!(affinity, Affinity::Text | Affinity::Real)
+            }
+            Value::Numeric(Numeric::Float(f)) => {
+                has_no_affinity || (affinity == Affinity::Real && *f != 0.0)
+            }
         };
         if settled {
             return true;
