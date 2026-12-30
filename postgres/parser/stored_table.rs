@@ -43,26 +43,89 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
         }
         Ok(AlterTableType::AtDropColumn) => {
             let columns = create.table_elts.len();
-            create
-                .table_elts
-                .retain(|element| match element.node.as_ref() {
-                    Some(NodeEnum::ColumnDef(column)) => column.colname != cmd.name,
-                    // PostgreSQL drops a foreign key with one of its columns.
+            // PostgreSQL does not keep if a CHECK was written with a column or
+            // after the columns. It drops a CHECK with the one column that the
+            // CHECK uses. So a CHECK goes when it uses only the dropped column,
+            // also when it was written after the columns or with another column.
+            let goes_with_the_column = |constraint: &Constraint| {
+                Ok::<_, ParseError>(
+                    columns_of_check(constraint)?
+                        .is_some_and(|used| used.len() == 1 && used.contains(&cmd.name)),
+                )
+            };
+            let mut kept = Vec::new();
+            // The CHECKs that were written with the dropped column and stay.
+            let mut moved = Vec::new();
+            for mut element in std::mem::take(&mut create.table_elts) {
+                let keep = match element.node.as_mut() {
+                    Some(NodeEnum::ColumnDef(column)) if column.colname == cmd.name => {
+                        for written in std::mem::take(&mut column.constraints) {
+                            let Some(NodeEnum::Constraint(constraint)) = written.node.as_ref()
+                            else {
+                                continue;
+                            };
+                            if columns_of_check(constraint)?.is_none()
+                                || goes_with_the_column(constraint)?
+                            {
+                                continue;
+                            }
+                            // PostgreSQL keeps a CHECK that was written with the
+                            // dropped column and does not use it, such as
+                            // `a int CHECK (b > 0)`. So the CHECK moves after the
+                            // columns. It keeps its name: CREATE TABLE writes the
+                            // name of each CHECK into the stored text, and only
+                            // CREATE TABLE writes a CHECK with a column.
+                            if constraint.conname.is_empty() {
+                                return Err(ParseError::internal_error(format!(
+                                    "the stored text of the table has a CHECK without a \
+                                     name in column \"{}\"",
+                                    cmd.name
+                                )));
+                            }
+                            moved.push(written);
+                        }
+                        false
+                    }
+                    Some(NodeEnum::ColumnDef(column)) => {
+                        let mut constraints = Vec::new();
+                        for constraint in std::mem::take(&mut column.constraints) {
+                            let goes = match constraint.node.as_ref() {
+                                Some(NodeEnum::Constraint(constraint)) => {
+                                    goes_with_the_column(constraint)?
+                                }
+                                _ => false,
+                            };
+                            if !goes {
+                                constraints.push(constraint);
+                            }
+                        }
+                        column.constraints = constraints;
+                        true
+                    }
                     Some(NodeEnum::Constraint(constraint)) => {
-                        constraint.contype != ConstrType::ConstrForeign as i32
-                            || !constraint
+                        // PostgreSQL drops a foreign key with one of its columns.
+                        let is_key_of_the_column = constraint.contype
+                            == ConstrType::ConstrForeign as i32
+                            && constraint
                                 .fk_attrs
                                 .iter()
-                                .any(|key| string_value(key) == Some(cmd.name.as_str()))
+                                .any(|key| string_value(key) == Some(cmd.name.as_str()));
+                        !is_key_of_the_column && !goes_with_the_column(constraint)?
                     }
                     _ => true,
-                });
-            if create.table_elts.len() == columns {
+                };
+                if keep {
+                    kept.push(element);
+                }
+            }
+            if kept.len() == columns {
                 return Err(ParseError::internal_error(format!(
                     "the stored text of the table has no column \"{}\"",
                     cmd.name
                 )));
             }
+            kept.extend(moved);
+            create.table_elts = kept;
         }
         Ok(
             subtype @ (AlterTableType::AtColumnDefault
@@ -433,6 +496,29 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
     removed
 }
 
+/// The names of the columns that the condition of `constraint` uses, None when it is
+/// not a CHECK. Refuses an unknown node, because it can have a column in it.
+pub(crate) fn columns_of_check(
+    constraint: &Constraint,
+) -> Result<Option<std::collections::BTreeSet<String>>, ParseError> {
+    if constraint.contype != ConstrType::ConstrCheck as i32 {
+        return Ok(None);
+    }
+    let mut columns = std::collections::BTreeSet::new();
+    // The walk needs a tree that it can change.
+    if let Some(mut condition) = constraint.raw_expr.clone() {
+        for_each_node(&mut condition, &mut |node| {
+            if let NodeEnum::ColumnRef(column) = node {
+                // The last part is the column: a CHECK can write `t.a` for `a`.
+                if let Some(name) = column.fields.last().and_then(string_value) {
+                    columns.insert(name.to_string());
+                }
+            }
+        })?;
+    }
+    Ok(Some(columns))
+}
+
 pub(crate) fn print_create_table(create: CreateStmt) -> Result<String, ParseError> {
     NodeEnum::CreateStmt(create)
         .deparse(pg_query::DeparseOptions::default())
@@ -624,6 +710,38 @@ mod tests {
             format!("CREATE TABLE {T} (id int, q int, CHECK (q > 0))")
         );
         assert!(alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN z").is_err());
+    }
+
+    #[test]
+    fn drop_column_takes_each_check_that_uses_only_the_column() {
+        let stored = format!(
+            "CREATE TABLE {T} (a int CHECK (b > 0), b int, c int, \
+             CHECK (b < 9), CHECK (b < c), CHECK (t.b <> 5))"
+        );
+        // The CHECKs of `b` go, also the one that was written with `a`. The
+        // CHECK of `b` and `c` stays: the engine refuses that drop.
+        assert_eq!(
+            alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN b").unwrap(),
+            format!("CREATE TABLE {T} (a int, c int, CHECK (b < c))")
+        );
+        // PostgreSQL keeps the CHECK of `b` that was written with `a`. It
+        // moves after the columns.
+        let stored = format!(
+            "CREATE TABLE {T} (a int CONSTRAINT k CHECK (b > 0) CONSTRAINT n CHECK (true) \
+             CONSTRAINT own CHECK (a > 0) NOT NULL DEFAULT 1, b int, CONSTRAINT z CHECK (b < 9))"
+        );
+        assert_eq!(
+            alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN a").unwrap(),
+            format!(
+                "CREATE TABLE {T} (b int, CONSTRAINT z CHECK (b < 9), \
+                 CONSTRAINT k CHECK (b > 0), CONSTRAINT n CHECK (true))"
+            )
+        );
+        // CREATE TABLE writes the name of each CHECK into the stored text. A
+        // CHECK without a name could get another name after the move.
+        let stored = format!("CREATE TABLE {T} (a int CHECK (b > 0), b int)");
+        let error = alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN a").unwrap_err();
+        assert!(error.to_string().contains("without a name"), "{error}");
     }
 
     #[test]
