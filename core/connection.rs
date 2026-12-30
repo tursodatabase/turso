@@ -846,7 +846,7 @@ pub struct Connection {
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
     /// only the statement stepping the commit may step (see `Statement::_step`).
-    pub(crate) n_active_mvcc_commits: AtomicI32,
+    pub(crate) n_active_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -1065,7 +1065,7 @@ impl Connection {
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
-            n_active_mvcc_commits: AtomicI32::new(0),
+            n_active_commits: AtomicI32::new(0),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
@@ -2657,7 +2657,7 @@ impl Connection {
         }
         // Rolling back a transaction whose commit has built its log record
         // would remove its rows in memory while recovery still replays them.
-        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+        if self.n_active_commits.load(Ordering::SeqCst) > 0 {
             return Err(LimboError::StatementsInProgress(
                 "cannot close a connection while a commit is in progress",
             ));
