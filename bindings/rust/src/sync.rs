@@ -3131,7 +3131,7 @@ mod tests {
         );
     }
 
-    /// Push test: local drops a table or an index, and the remote
+    /// Push test: local drops a table, an index or a column, and the remote
     /// either still has it or already dropped it (e.g. another client pushed
     /// the same migration first). The push must succeed, the object must be
     /// gone from the remote, and the other changes must reach the remote.
@@ -3148,6 +3148,27 @@ mod tests {
                 "CREATE INDEX t_y ON t(y)",
                 "DROP INDEX t_y",
                 "SELECT 1 FROM sqlite_schema WHERE name = 't_y'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN z TEXT",
+                "ALTER TABLE t DROP COLUMN z",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'z'",
+            ),
+            // these names also refer to the rowid of t
+            (
+                "ALTER TABLE t ADD COLUMN rowid TEXT",
+                "ALTER TABLE t DROP COLUMN rowid",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'rowid'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN OID TEXT",
+                "ALTER TABLE t DROP COLUMN OID",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'OID'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN _rowid_ TEXT",
+                "ALTER TABLE t DROP COLUMN _rowid_",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = '_rowid_'",
             ),
         ];
         for (create, drop, find_dropped) in cases {
@@ -3193,6 +3214,54 @@ mod tests {
                     "{drop} (remote_drops_first={remote_drops_first})"
                 );
             }
+        }
+    }
+
+    /// Push test: a step fails before a DROP COLUMN that the remote already ran.
+    /// The push skips the DROP COLUMN, but must not commit the steps after it.
+    #[tokio::test]
+    async fn test_sync_push_skipped_drop_column_does_not_hide_error() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(x TEXT PRIMARY KEY, z TEXT)")
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+
+        server.db_sql("ALTER TABLE t DROP COLUMN z").await.unwrap();
+        server
+            .db_sql("INSERT INTO t VALUES ('remote')")
+            .await
+            .unwrap();
+        // the remote rejects this statement because its table has a row
+        conn.execute("ALTER TABLE t ADD COLUMN n TEXT NOT NULL", ())
+            .await
+            .unwrap();
+        conn.execute("ALTER TABLE t DROP COLUMN z", ())
+            .await
+            .unwrap();
+        conn.execute("CREATE TABLE later(v TEXT)", ())
+            .await
+            .unwrap();
+
+        // the second push fails too, because the remote did not record the change
+        // id of the first one
+        for _ in 0..2 {
+            let err = db.push().await.unwrap_err().to_string();
+            assert!(err.contains("Cannot add a NOT NULL column"), "{err}");
+            assert_eq!(
+                server
+                    .db_sql("SELECT 1 FROM sqlite_schema WHERE name = 'later'")
+                    .await
+                    .unwrap(),
+                Vec::<Vec<Value>>::new()
+            );
         }
     }
 
