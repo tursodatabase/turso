@@ -206,7 +206,7 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
-mod stored_text;
+pub mod stored_text;
 pub mod view;
 
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
@@ -2810,7 +2810,7 @@ impl Schema {
                 has_generated_columns,
                 logical_to_physical_map,
                 schema_order: None,
-                dialect_sql: None,
+                stored_definition: stored_text::StoredDefinition::printed_by_engine(),
                 constraint_index_name: ConstraintIndexName::TableAndNumber,
                 column_dependencies: Default::default(),
             })));
@@ -4671,7 +4671,7 @@ impl TryClone for BTreeTable {
             has_generated_columns: self.has_generated_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             schema_order: self.schema_order,
-            dialect_sql: self.dialect_sql.clone(),
+            stored_definition: self.stored_definition.clone(),
             constraint_index_name: self.constraint_index_name,
             column_dependencies: Default::default(),
         })
@@ -5451,12 +5451,9 @@ pub struct BTreeTable {
     /// table (see [Schema::resolved_fks_referencing]). `None` for a table that
     /// has no row in `sqlite_schema`.
     schema_order: Option<NonZeroU64>,
-    /// Workaround: the PostgreSQL text of the table, because core can print only SQLite
-    /// text ([`BTreeTable::to_sql_as`]). `ALTER TABLE` edits this text. None for SQLite.
-    // FIXME(pg-stored-text): keep the text in the frontend's own state (needs the
-    // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
-    // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
-    pub dialect_sql: Option<Arc<str>>,
+    /// Workaround: what the dialect stores as the definition of the table, because core
+    /// can print only SQLite text ([`BTreeTable::to_sql_as`]). `ALTER TABLE` changes it.
+    pub stored_definition: stored_text::StoredDefinition,
     /// How the indexes of the PRIMARY KEY and UNIQUE constraints of the table
     /// are named. The dialect whose statement made the table decides it
     /// ([crate::dialect::SchemaFacts::constraint_index_name]). A database of
@@ -5554,7 +5551,7 @@ impl BTreeTable {
             has_generated_columns,
             logical_to_physical_map,
             schema_order: None,
-            dialect_sql: None,
+            stored_definition: stored_text::StoredDefinition::printed_by_engine(),
             constraint_index_name: ConstraintIndexName::TableAndNumber,
             column_dependencies: Default::default(),
         }
@@ -6872,7 +6869,7 @@ pub fn create_table(
         has_generated_columns: false,
         logical_to_physical_map: vec![],
         schema_order: None,
-        dialect_sql: None,
+        stored_definition: stored_text::StoredDefinition::printed_by_engine(),
         constraint_index_name,
         column_dependencies: Default::default(),
     };
@@ -8162,7 +8159,7 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
         has_generated_columns: false,
         logical_to_physical_map,
         schema_order: None,
-        dialect_sql: None,
+        stored_definition: stored_text::StoredDefinition::printed_by_engine(),
         constraint_index_name: ConstraintIndexName::TableAndNumber,
         column_dependencies: Default::default(),
     })
@@ -9043,7 +9040,7 @@ mod tests {
             has_generated_columns: false,
             logical_to_physical_map,
             schema_order: None,
-            dialect_sql: None,
+            stored_definition: stored_text::StoredDefinition::printed_by_engine(),
             constraint_index_name: ConstraintIndexName::TableAndNumber,
             column_dependencies: Default::default(),
         };

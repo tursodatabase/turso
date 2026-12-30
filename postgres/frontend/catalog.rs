@@ -15,6 +15,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
 use turso_core::ast::{self, NullsOrder, SortOrder};
+use turso_core::schema::stored_text::StoredDefinition;
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
@@ -734,7 +735,7 @@ impl PostgresDialect {
                     },
                 )?;
                 // ALTER TABLE edits this text, not a print of the table.
-                table.dialect_sql = Some(sql.into());
+                table.stored_definition = StoredDefinition::dialect_text(sql);
                 Ok(table)
             }
             _ => Err(sqlstate_error(
@@ -4402,9 +4403,8 @@ mod tests {
             PostgresDialect
                 .read_stored_table(None, &own, 2)
                 .unwrap()
-                .dialect_sql
-                .as_deref(),
-            Some(own.as_str())
+                .stored_definition,
+            StoredDefinition::dialect_text(own.as_str())
         );
 
         // SQLite text of an engine table.
@@ -4423,7 +4423,11 @@ mod tests {
             let table = PostgresDialect
                 .read_stored_table(None, engine_table, 2)
                 .unwrap();
-            assert_eq!(table.dialect_sql, None, "{engine_table}");
+            assert_eq!(
+                table.stored_definition,
+                StoredDefinition::printed_by_engine(),
+                "{engine_table}"
+            );
         }
 
         // SQLite text of a user table, as old ALTER TABLE code stored it.
