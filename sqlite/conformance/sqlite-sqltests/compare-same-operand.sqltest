@@ -270,13 +270,13 @@ expect {
 @setup rows
 test same-operand-in-having {
     SELECT i, count(*) FROM t JOIN u ON u.k > 0 GROUP BY i HAVING length(max(x)) >= 1 AND length(max(x)) < 3 ORDER BY i;
-    SELECT max(r) FROM t HAVING max(r) + 1 > 1 AND max(r) + 1 < 100;
+    SELECT max(id) FROM t HAVING max(id) + 1 > 1 AND max(id) + 1 < 100;
 }
 expect {
     1|3
     5|3
     20|3
-    30.0
+    5
 }
 
 @setup rows
