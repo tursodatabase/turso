@@ -506,15 +506,15 @@ impl LogicalReplayTableMap {
 
 pub fn logical_txn_to_tape_operations(txn: &LogicalTxnData) -> Result<Vec<DatabaseTapeOperation>> {
     let mut table_map = LogicalReplayTableMap::default();
-    logical_txn_to_tape_operations_with_table_map(txn, &mut table_map)
+    logical_txn_to_tape_operations_with_table_map(txn.clone(), &mut table_map)
 }
 
 fn logical_txn_to_tape_operations_with_table_map(
-    txn: &LogicalTxnData,
+    txn: LogicalTxnData,
     table_map: &mut LogicalReplayTableMap,
 ) -> Result<Vec<DatabaseTapeOperation>> {
-    let mut operations = Vec::new();
-    for op in txn.ops.iter().cloned() {
+    let mut operations = Vec::with_capacity(txn.ops.len());
+    for op in txn.ops {
         let op_type = LogicalOpType::try_from(op.op_type).map_err(|_| {
             Error::DatabaseSyncEngineError(format!("unknown logical op type: {}", op.op_type))
         })?;
@@ -658,7 +658,7 @@ async fn replay_logical_transactions_from_file<Ctx>(
             replay_logical_transaction(
                 coro,
                 replay,
-                &txn,
+                txn,
                 excluded_client_id,
                 &mut table_map,
                 &mut stats,
@@ -682,17 +682,19 @@ async fn replay_logical_transactions_from_file<Ctx>(
 async fn replay_logical_transaction<Ctx>(
     coro: &Coro<Ctx>,
     replay: &mut DatabaseReplaySession,
-    txn: &LogicalTxnData,
+    txn: LogicalTxnData,
     excluded_client_id: Option<&str>,
     table_map: &mut LogicalReplayTableMap,
     stats: &mut LogicalReplayApplyStats,
 ) -> Result<()> {
+    let is_excluded = excluded_client_id
+        .map(|client_id| logical_txn_acknowledges_client(&txn, client_id))
+        .unwrap_or(Ok(false));
+    // This frees the transaction, which has a second copy of its rows, before the replay.
     let mut decoded_table_map = table_map.clone();
     let operations = logical_txn_to_tape_operations_with_table_map(txn, &mut decoded_table_map)?;
-    if let Some(excluded_client_id) = excluded_client_id {
-        if logical_txn_acknowledges_client(txn, excluded_client_id)? {
-            return Ok(());
-        }
+    if is_excluded? {
+        return Ok(());
     }
     *table_map = decoded_table_map;
     for operation in operations {
@@ -716,7 +718,8 @@ pub(crate) async fn apply_logical_transactions_staging_without_commit<Ctx>(
     let mut table_map =
         LogicalReplayTableMap::from_persisted(std::mem::take(table_names_by_stable_id));
     while let Some(record) = reader.next_record(coro).await? {
-        let mut bytes = record.as_slice();
+        // The decoded rows are slices of the record.
+        let mut bytes = Bytes::from(record);
         let txn = LogicalTxnData::decode(&mut bytes).map_err(|error| {
             Error::DatabaseSyncEngineError(format!("invalid staged logical transaction: {error}"))
         })?;
@@ -728,7 +731,7 @@ pub(crate) async fn apply_logical_transactions_staging_without_commit<Ctx>(
         replay_logical_transaction(
             coro,
             replay,
-            &txn,
+            txn,
             Some(excluded_client_id),
             &mut table_map,
             &mut stats,
