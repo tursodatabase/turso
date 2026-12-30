@@ -8881,9 +8881,7 @@ fn try_extract_create_function(
 }
 
 /// The name of the function that the CREATE FUNCTION statement text `sql`
-/// defines, without its schema, and what the statement defines. The
-/// frontend stores the statement's text and reads the definition back from
-/// it.
+/// defines, without its schema, and what the statement defines.
 pub fn parse_function_definition(sql: &str) -> Result<(String, FunctionDefinition), ParseError> {
     let parse_result = crate::parse(sql)?;
     let nodes = parse_result.protobuf.nodes();

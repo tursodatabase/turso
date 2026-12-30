@@ -36,6 +36,7 @@ use turso_pg_parser::errcodes::{
 use turso_pg_parser::translator::{
     parse_function_definition, FunctionBody, FunctionDefinition, FunctionPlannerHints,
     FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt, PgFunctionTarget,
+    PostgreSQLTranslator,
 };
 
 use crate::depends::{self, Address};
@@ -55,15 +56,15 @@ pub(crate) struct SqlFunction {
     pub(crate) owner: RoleId,
     /// The number of parameters.
     pub(crate) argument_count: usize,
-    /// What the CREATE FUNCTION statement of the function defines. It is
-    /// read when the function is made, and not at the first call: a call
-    /// can be deep in the compilation of an expression, and the parser
-    /// needs a large part of the stack for a deep body.
+    /// What the function defines. It is read when the function is made, and
+    /// not at the first call: a call can be deep in the compilation of an
+    /// expression, and the parser needs a large part of the stack for a
+    /// deep body.
     pub(crate) definition: Definition,
 }
 
-/// What the stored statement of a function defines, read once from its
-/// text.
+/// What a function defines, read once from its statement or from its row of
+/// `pg_proc`.
 #[derive(Debug, Clone)]
 pub(crate) struct Definition {
     /// `pg_proc.proargnames`: the name of each parameter that has one.
@@ -771,54 +772,6 @@ pub(crate) fn schema_has_functions(conn: &Connection, namespace: NamespaceId) ->
 }
 
 impl SqlFunction {
-    /// Rebuilds the stored function `oid` from its row in the functions table. `sql` is its
-    /// CREATE FUNCTION statement. Fails when `sql` does not parse or does not match the row's
-    /// `name` and `argument_count`.
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn from_stored(
-        oid: i64,
-        name: String,
-        namespace: NamespaceId,
-        owner: RoleId,
-        argument_count: usize,
-        argument_types: Vec<Oid>,
-        return_type: Oid,
-        sql: &str,
-    ) -> turso_core::Result<Self> {
-        let definition = parse_function_definition(sql)
-            .map_err(|error| {
-                LimboError::Corrupt(format!(
-                    "the stored definition of function {name} cannot be read: {error}"
-                ))
-            })
-            .and_then(|(defined_name, parsed)| {
-                // A call finds the function by the name and the number of
-                // parameters of the row, and the engine puts the body of the
-                // statement in place of the call. With fewer parameters in
-                // the row than in the statement, the body would read an
-                // argument that the call does not have.
-                let defined_count = parsed.parameters.len();
-                if defined_name != name
-                    || defined_count != argument_count
-                    || argument_types.len() != argument_count
-                {
-                    return Err(LimboError::Corrupt(format!(
-                        "the row of function {name} with {argument_count} parameters has the \
-                         definition of function {defined_name} with {defined_count} parameters"
-                    )));
-                }
-                Definition::of_stored_types(parsed, argument_types, return_type)
-            })?;
-        Ok(Self {
-            oid,
-            name,
-            namespace,
-            owner,
-            argument_count,
-            definition,
-        })
-    }
-
     /// The function with `oid` that a CREATE FUNCTION statement defines as
     /// `definition`.
     pub(crate) fn new(
@@ -899,24 +852,6 @@ impl Definition {
                 "a PL/pgSQL function that does not return trigger",
             ));
         }
-        Self::with_types(parsed, argument_types, return_type)
-    }
-
-    /// A stored function's definition. Types are stored as oids, so a later search path cannot
-    /// change them.
-    fn of_stored_types(
-        parsed: FunctionDefinition,
-        argument_types: Vec<Oid>,
-        return_type: Oid,
-    ) -> turso_core::Result<Self> {
-        Self::with_types(parsed, argument_types, return_type)
-    }
-
-    fn with_types(
-        parsed: FunctionDefinition,
-        argument_types: Vec<Oid>,
-        return_type: Oid,
-    ) -> turso_core::Result<Self> {
         let FunctionDefinition {
             parameters,
             return_type: _,
@@ -925,10 +860,64 @@ impl Definition {
             body,
             hints,
         } = parsed;
-        let parameter_names: Vec<Option<String>> = parameters
-            .into_iter()
-            .map(|parameter| parameter.name)
-            .collect();
+        Self::with_body(
+            parameters
+                .into_iter()
+                .map(|parameter| parameter.name)
+                .collect(),
+            argument_types,
+            return_type,
+            volatility,
+            source,
+            body,
+            hints,
+        )
+    }
+
+    /// The definition of the function that a row of `pg_proc` stores. `language` is its
+    /// `prolang`.
+    pub(crate) fn from_stored(
+        language: Oid,
+        parameter_names: Vec<Option<String>>,
+        argument_types: Vec<Oid>,
+        return_type: Oid,
+        volatility: FunctionVolatility,
+        source: String,
+        hints: FunctionPlannerHints,
+    ) -> turso_core::Result<Self> {
+        let body = if language == crate::type_catalog::plpgsql_language_oid() {
+            FunctionBody::Plpgsql
+        } else {
+            FunctionBody::Sql(
+                PostgreSQLTranslator::new()
+                    .translate_function_body(&source)
+                    .map_err(|error| {
+                        LimboError::Corrupt(format!(
+                            "the stored body of a function cannot be read: {error}"
+                        ))
+                    })?,
+            )
+        };
+        Self::with_body(
+            parameter_names,
+            argument_types,
+            return_type,
+            volatility,
+            source,
+            body,
+            hints,
+        )
+    }
+
+    fn with_body(
+        parameter_names: Vec<Option<String>>,
+        argument_types: Vec<Oid>,
+        return_type: Oid,
+        volatility: FunctionVolatility,
+        source: String,
+        body: FunctionBody,
+        hints: FunctionPlannerHints,
+    ) -> turso_core::Result<Self> {
         assert_eq!(
             argument_types.len(),
             parameter_names.len(),
@@ -942,7 +931,7 @@ impl Definition {
                 FunctionBody::Plpgsql
             }
             // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
-            // of the functions table has another one.
+            // of pg_proc has another one.
             FunctionBody::Plpgsql => {
                 return Err(LimboError::Corrupt(
                     "the stored definition of a function is in PL/pgSQL, and the function is \
