@@ -112,6 +112,18 @@ impl CheckpointReadLockState {
     }
 }
 
+/// Holds off a blocking checkpoint while it exists.
+#[must_use = "dropping it lets a blocking checkpoint start"]
+pub(crate) struct BlockingCheckpointHold<'a>(Option<&'a TursoRwLock>);
+
+impl Drop for BlockingCheckpointHold<'_> {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0 {
+            lock.unlock();
+        }
+    }
+}
+
 /// Convert a sequence backing-table row into the exclusive upper bound used by
 /// sync scans. This is intentionally tailored to ascending non-CYCLE sequences,
 /// which is the shape used by AUTOINCREMENT CDC ids.
@@ -6629,6 +6641,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    /// Keeps a blocking checkpoint from starting until the returned value is
+    /// dropped. Returns [`LimboError::Busy`] while one runs. An open transaction
+    /// holds it off too, and its connection can still call this.
+    ///
+    /// This does not hold off the experimental passive checkpoint.
+    pub(crate) fn hold_off_blocking_checkpoint(&self) -> Result<BlockingCheckpointHold<'_>> {
+        if self.experimental_mvcc_passive_checkpoint {
+            return Ok(BlockingCheckpointHold(None));
+        }
+
+        if !self.blocking_checkpoint_lock.read() {
+            return Err(LimboError::Busy);
+        }
+
+        Ok(BlockingCheckpointHold(Some(&self.blocking_checkpoint_lock)))
+    }
+
     /// Begin or upgrade a write MVCC transaction, optionally adopting a
     /// checkpoint gate that the VDBE already acquired.
     ///
@@ -8487,20 +8516,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Passive leaves them for Finalize `unlink_empty`. Skips `finalized_tx_states`
     /// pruning (checkpoint still does that).
     pub fn gc_incremental(&self, max_chains: usize) -> usize {
-        // Truncate checkpoints hold the write side for the whole pass; pin a read
-        // guard so inline GC cannot race them. Passive checkpoints use the publish
-        // drain bit instead, so skip the lifetime-style pin here.
-        let _ckpt_guard = if self.experimental_mvcc_passive_checkpoint {
-            None
-        } else if self.blocking_checkpoint_lock.read() {
-            struct CheckpointReadGuard<'a>(&'a TursoRwLock);
-            impl Drop for CheckpointReadGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.unlock();
-                }
-            }
-            Some(CheckpointReadGuard(&self.blocking_checkpoint_lock))
-        } else {
+        // GC must not run during a blocking checkpoint. A passive one uses the
+        // publish drain bit instead.
+        let Ok(_hold) = self.hold_off_blocking_checkpoint() else {
             return 0;
         };
 

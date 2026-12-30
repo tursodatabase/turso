@@ -46,6 +46,7 @@
 //! - `pin` reads the oids of the rule that says which objects are pinned,
 //!   and checks the rule against the rows of `pg_depend`.
 //! - `version` computes the version of the built-in rows of a catalog.
+//! - `size` measures the size of the built-in rows in a database file.
 //! - `emit` writes the struct, the table, the lookup, the SQL and the
 //!   built-in catalog of a catalog.
 //! - `text_out`, a file of `turso_pg_catalog`, gives the text that
@@ -135,6 +136,7 @@ mod grammar;
 mod pin;
 #[path = "../../src/pinned.rs"]
 mod pinned;
+mod size;
 mod sql;
 mod sql_bodies;
 mod table;
@@ -185,7 +187,9 @@ pub fn generate(upstream: &Upstream) -> Result<String, String> {
         emit::emit_catalog(&mut code, &table)?;
         tables.push(table);
     }
-    emit::emit_builtin_catalogs(&mut code, &tables);
+
+    let unshared_bytes = size::measure_unshared_catalogs(&tables)?;
+    emit::emit_builtin_catalogs(&mut code, &tables, unshared_bytes);
     emit::emit_sql_bodies(
         &mut code,
         &sql_bodies::read(&catalogs, upstream.system_functions)?,

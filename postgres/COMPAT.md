@@ -336,6 +336,14 @@ forms; the first schema of `search_path` that exists and that the current role h
 `obj_description()`, `col_description()` and `shobj_description()`: PostgreSQL writes them in SQL with a `BEGIN ATOMIC` body that is one `SELECT` from a catalog table, and runs that body for each call. tursopg puts the body in place of the call as a scalar subquery, with the arguments in it. A call fails with 0A000 where tursopg cannot plan a subquery (a column `DEFAULT`, a `CHECK` constraint, an index expression, the row of `INSERT ... VALUES`), and with an argument that has an aggregate function, a subquery or a volatile function;
 `pg_table_is_visible(oid)` checks the current search path and name shadowing,
 including the implicit position of `pg_catalog`, and returns NULL for an unknown OID.
+`pg_database_size(name)` and `pg_database_size(oid)` give the bytes of the pages in use, of the logical log,
+and of the built-in rows of the system catalogs (about 2 MB; a new PostgreSQL database has about 8 MB).
+The built-in rows of the catalogs that all databases share, such as `pg_authid`, do not count. Two things differ
+from PostgreSQL: the roles and memberships that statements create count, because they are in the pages of the
+database, and free pages do not count. The size of `template0` and `template1` is NULL, because they
+have no files. No role is refused, because no statement changes the privileges on a database. The size functions
+of a relation or a tablespace (`pg_relation_size()`, `pg_table_size()`, `pg_indexes_size()`,
+`pg_total_relation_size()`, `pg_tablespace_size()`) fail with 0A000.
 DML against pg_catalog is rejected.
 Configuration settings functions: `set_config()` and `current_setting()`,
 for `search_path` and for custom parameters (see Configuration Management).

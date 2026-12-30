@@ -39,6 +39,7 @@ use turso_pg_parser::errcodes::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::quote_identifier;
+use turso_pg_parser::translator::clip_to_identifier_length;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error, sqlstate_error_with_hint};
 use crate::ruleutils::{print_stored_expression, PrintMode};
@@ -2517,15 +2518,48 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
         })
         .collect()
 }
-/// The current database's name: its file stem, or `:memory:`. Every place that
-/// names the database uses this.
+
+/// `get_database_oid(name, true)` of `dbcommands.c`: the oid of the row of
+/// `pg_database` with the name `name`.
+pub(crate) fn database_oid_by_name(conn: &Connection, name: &str) -> Option<Oid> {
+    let current = current_database_name(conn);
+
+    turso_pg_catalog::PG_DATABASE
+        .iter()
+        .find(|row| listed_name(row, &current) == Some(name))
+        .map(|row| row.oid)
+}
+
+/// Whether `pg_database` has a row with the oid `oid`.
+pub(crate) fn database_exists(conn: &Connection, oid: Oid) -> bool {
+    PgDatabase::by_oid(oid)
+        .is_some_and(|row| listed_name(row, &current_database_name(conn)).is_some())
+}
+
+/// The name that `pg_database` lists for the built-in row `row` when the
+/// current database has the name `current`. None for a row that it does not
+/// list: when a file is named like a template database
+/// (`template1.db`), the current database takes the name, because datname is
+/// unique.
+fn listed_name<'a>(row: &PgDatabase, current: &'a str) -> Option<&'a str> {
+    if row.oid == turso_pg_catalog::MY_DATABASE_ID {
+        return Some(current);
+    }
+
+    (row.datname != current).then_some(row.datname)
+}
+
+/// The current database's name: its file stem, or `:memory:`, cut to the bytes
+/// that a `name` has, as `namein` cuts it. Every place that names the database
+/// uses this.
 pub(crate) fn current_database_name(conn: &Connection) -> String {
     let path = conn.db_file_path();
-    std::path::Path::new(path)
+    let name = std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(path)
-        .to_string()
+        .unwrap_or(path);
+
+    clip_to_identifier_length(name).to_string()
 }
 
 /// `pg_database`: the built-in rows, with `postgres` renamed to the current database.
@@ -2539,21 +2573,19 @@ impl SnapshotRows for PgDatabaseTable {
     const ESTIMATED_ROWS: u32 = 3;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let name = current_database_name(conn);
-        let oid = column_index::<Self>("oid");
+        let current = current_database_name(conn);
         let datname = column_index::<Self>("datname");
         let rows = turso_pg_catalog::PG_DATABASE_CATALOG.rows;
-        (0..rows.len())
-            .filter_map(|index| {
+
+        turso_pg_catalog::PG_DATABASE
+            .iter()
+            .enumerate()
+            .filter_map(|(index, database)| {
+                let name = listed_name(database, &current)?;
                 let mut row = Vec::new();
                 rows.row(index, &mut crate::catalog_columns::PrintedRow(&mut row));
-                if row[oid].as_int() == Some(i64::from(turso_pg_catalog::MY_DATABASE_ID)) {
-                    row[datname] = Value::build_text(name.clone());
-                    return Some(row);
-                }
-                // A file named like a template database (`template1.db`): the current database
-                // takes the name, and datname is unique.
-                (row[datname].to_text() != Some(name.as_str())).then_some(row)
+                row[datname] = Value::build_text(name.to_string());
+                Some(row)
             })
             .collect()
     }

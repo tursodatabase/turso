@@ -7439,6 +7439,8 @@ dependencies = [
  "quote",
  "ryu",
  "syn 2.0.100",
+ "turso_core",
+ "turso_sqlite",
 ]
 
 [[package]]

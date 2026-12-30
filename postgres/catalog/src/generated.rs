@@ -26417,6 +26417,11 @@ pub static BUILTIN_CATALOGS: [BuiltinCatalog; 64] = [
     PG_USER_MAPPING_CATALOG,
 ];
 
+/// The bytes of the pages that the rows of [`BUILTIN_CATALOGS`] and their indexes
+/// use as tables of a database file, without the catalogs that all databases of a
+/// server share.
+pub const UNSHARED_CATALOGS_BYTES: u64 = 2011136;
+
 /// The body of each function of `pg_catalog` that is written in SQL and has a `prosqlbody`,
 /// as `upstream/system_functions.sql` writes it: `RETURN` and an expression, or
 /// `BEGIN ATOMIC`, statements and `END`. `prosqlbody` has the same body as a query

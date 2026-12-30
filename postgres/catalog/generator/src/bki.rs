@@ -19,6 +19,8 @@ pub(crate) struct Catalog {
     /// The oid of the catalog: its row in `pg_class`, and the `tableoid` of
     /// its rows.
     pub(crate) oid: u32,
+    /// Whether all databases of a server share the catalog.
+    pub(crate) shared: bool,
     pub(crate) columns: Vec<Column>,
     pub(crate) rows: Vec<Vec<Token>>,
     /// Whether `initdb.bki` has the rows of the catalog.
@@ -97,10 +99,16 @@ pub(crate) fn parse(bki: &str) -> Result<Vec<Catalog>, String> {
     for (statement, span) in statements {
         let at = |message: String| format!("line {}: {message}", line_of(span.start));
         match statement {
-            Statement::Create { name, oid, columns } => {
+            Statement::Create {
+                name,
+                oid,
+                shared,
+                columns,
+            } => {
                 catalogs.push(Catalog {
                     name: name.to_string(),
                     oid,
+                    shared,
                     columns,
                     rows: Vec::new(),
                     dumped: false,

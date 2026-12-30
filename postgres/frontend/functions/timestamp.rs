@@ -29,6 +29,7 @@
 use std::fmt::Write;
 
 use turso_core::{Result, Value};
+use turso_pg_parser::translator::clip_to_identifier_length;
 use turso_pg_tz::Zone;
 
 use crate::functions::arrayfuncs::getarg_arraytype;
@@ -1184,16 +1185,10 @@ fn unit_not_supported(lowunits: &str, type_name: &str) -> turso_core::LimboError
 }
 
 /// `downcase_truncate_identifier` (scansup.c) without a warning: `ident`
-/// with the ASCII letters in lowercase, cut to the longest name of an
-/// identifier (`NAMEDATALEN - 1` bytes) between two characters. The names
-/// of the units of time go through it.
+/// with the ASCII letters in lowercase, cut to the length of a `name`. The
+/// names of the units of time go through it.
 pub(super) fn downcase_truncate_identifier(ident: &str) -> String {
-    const NAMEDATALEN: usize = 64;
-    let mut len = ident.len().min(NAMEDATALEN - 1);
-    while !ident.is_char_boundary(len) {
-        len -= 1;
-    }
-    ident[..len].to_ascii_lowercase()
+    clip_to_identifier_length(ident).to_ascii_lowercase()
 }
 
 /// `TZ_STRLEN_MAX`: the longest name of a time zone.

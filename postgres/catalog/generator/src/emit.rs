@@ -296,8 +296,9 @@ impl CatalogTable for {struct_name} {{
     Ok(())
 }
 
-/// Writes the list of the built-in catalogs.
-pub(crate) fn emit_builtin_catalogs(code: &mut String, tables: &[Table]) {
+/// Writes the list of the built-in catalogs, and the constant with the size of
+/// those that are not shared, `unshared_bytes`.
+pub(crate) fn emit_builtin_catalogs(code: &mut String, tables: &[Table], unshared_bytes: u64) {
     code.push_str(&format!(
         "\n/// Each catalog with its built-in rows, in the order of `postgres.bki`.\n\
          pub static BUILTIN_CATALOGS: [BuiltinCatalog; {}] = [\n",
@@ -310,6 +311,12 @@ pub(crate) fn emit_builtin_catalogs(code: &mut String, tables: &[Table]) {
         ));
     }
     code.push_str("];\n");
+    code.push_str(&format!(
+        "\n/// The bytes of the pages that the rows of [`BUILTIN_CATALOGS`] and their indexes\n\
+         /// use as tables of a database file, without the catalogs that all databases of a\n\
+         /// server share.\n\
+         pub const UNSHARED_CATALOGS_BYTES: u64 = {unshared_bytes};\n"
+    ));
 }
 
 /// Writes the SQL body text of each pg_catalog function that has a `prosqlbody`.
