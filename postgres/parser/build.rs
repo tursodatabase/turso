@@ -158,9 +158,10 @@ fn use_node_decoder(generated: &str) -> String {
 /// Use a wrapper that checks stack space before renewing Prost's count budget.
 fn use_select_stmt_links(generated: &str) -> String {
     let mut result = generated.to_owned();
-    for field in ["larg", "rarg"] {
-        let original =
-            format!("pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<SelectStmt>>");
+    for (field, tag) in [("larg", 19), ("rarg", 20)] {
+        let original = format!(
+            "#[prost(message, optional, boxed, tag = \"{tag}\")]\n    pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<SelectStmt>>"
+        );
         assert_eq!(
             result.matches(&original).count(),
             1,
@@ -169,7 +170,7 @@ fn use_select_stmt_links(generated: &str) -> String {
         result = result.replace(
             &original,
             &format!(
-                "pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<crate::select_stmt_link::SelectStmtLink>>"
+                "#[prost(message, optional, boxed, tag = \"{tag}\")]\n    pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<crate::select_stmt_link::SelectStmtLink>>"
             ),
         );
     }
