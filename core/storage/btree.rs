@@ -6638,15 +6638,25 @@ impl BTreeCursor {
     /// from the root on its next access. This does not save the position: a
     /// cursor without a saved position can only rewind or seek next, and
     /// next/prev land on `current_page == -1` and return Done(false).
+    /// A rewind, a seek or a move to the last row that waits for I/O starts
+    /// again from the root.
     fn drop_page_stack(&mut self) {
         self.stack.clear();
+        self.rewind_state = RewindState::Start;
+        self.seek_state = CursorSeekState::Start;
+        self.move_to_state = MoveToState::Start;
+        self.move_to_right_state = (MoveToRightState::Start, None);
+        self.seek_to_last_state = SeekToLastState::Start;
+        self.iteration_pending_descent = None;
+        // A seek reads the overflow pages of the keys that it compares. When
+        // it starts again, it can compare a different key first.
+        self.read_overflow_state = None;
         if let Some(balance_state) = self.balance_state.as_deref_mut() {
             balance_state.sub_state = BalanceSubState::Start;
             balance_state.balance_info = None;
         }
         self.has_record = false;
         self.noted_payload = NotedPayload::NONE;
-        self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
         self.reset_blob_cache();
     }
