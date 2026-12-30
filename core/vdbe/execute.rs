@@ -4198,6 +4198,11 @@ fn op_transaction_inner(
                             )
                         });
                         if !is_begin || !conn.active_writer_is_open.load(Ordering::SeqCst) {
+                            // The transaction can end before the caller steps
+                            // the statement again. It must start again then: a
+                            // COMMIT that records captured data changes checks
+                            // earlier that its transaction is open.
+                            state.pc = 0;
                             return Err(LimboError::StatementsInProgress(
                                 "cannot start a write statement",
                             )
@@ -4871,6 +4876,9 @@ pub(super) fn op_auto_commit(
         // A COMMIT that records captured data changes is itself the writer.
         let another_statement_writes = conn.is_writing() && !state.is_writing();
         if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && another_statement_writes {
+            // Start again at the next step, so that a COMMIT also records the
+            // changes that the transaction captures after this refusal.
+            state.pc = 0;
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
