@@ -1736,7 +1736,9 @@ impl Connection {
             // Cross-process schema changes can leave page 1 and sqlite_schema
             // pages cached from an earlier WAL snapshot. Drop the cache before
             // probing the cookie so reparsing observes the current committed view.
-            pager.clear_page_cache(false);
+            // If another connection has committed, the read transaction of the
+            // probe finds that and ends the open scans.
+            pager.clear_page_cache_of_same_data(false);
             pager.set_schema_cookie(None);
         }
 

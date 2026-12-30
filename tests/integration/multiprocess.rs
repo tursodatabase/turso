@@ -2454,3 +2454,37 @@ fn wait_for_file(path: &std::path::Path) {
     }
     panic!("timed out waiting for {}", path.display());
 }
+
+/// With a multiprocess WAL, a name that the connection does not know makes it
+/// clear its page cache and read the schema again. This and the automatic
+/// checkpoint change no data, so an open SELECT still returns each row.
+#[test]
+fn scan_continues_while_its_connection_reads_the_schema_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.db");
+    let db = open_multiprocess_db(multiprocess_test_io(), path.to_str().unwrap()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    for setup in [
+        "PRAGMA wal_autocheckpoint = 5",
+        "CREATE TABLE t(x)",
+        "CREATE TABLE w(x)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 2000)",
+    ] {
+        conn.execute(setup).unwrap();
+    }
+    let mut select = conn.prepare("SELECT x FROM t").unwrap();
+    let mut rows: Vec<i64> = Vec::new();
+    select
+        .run_with_row_callback(|row| {
+            rows.push(row.get(0)?);
+            if rows.len() % 100 == 0 {
+                conn.execute("INSERT INTO w VALUES (zeroblob(9000))")?;
+                assert!(conn.prepare("SELECT * FROM missing").is_err());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, (1..=2000).collect::<Vec<i64>>());
+}

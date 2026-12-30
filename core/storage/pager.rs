@@ -3547,10 +3547,17 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
+        let commit_count = wal.commit_count();
         let changed = wal.begin_read_tx()?;
         if changed {
             // Someone else changed the database -> assume our page cache is invalid (this is default SQLite behavior, we can probably do better with more granular invalidation)
-            self.clear_page_cache(false);
+            if wal.commit_count() == commit_count {
+                // Only a checkpoint ran, and it can be our own. Each b-tree is
+                // the same as before.
+                self.clear_page_cache_of_same_data(false);
+            } else {
+                self.clear_page_cache(false);
+            }
             // Invalidate cached schema cookie to force re-read on next access
             self.set_schema_cookie(None);
         }
@@ -5845,6 +5852,13 @@ impl Pager {
     /// different b-tree, and its other rows would come from a newer snapshot.
     pub fn clear_page_cache(&self, clear_dirty: bool) {
         self.cursors.lose_all_positions();
+        self.clear_page_cache_of_same_data(clear_dirty);
+    }
+
+    /// Clears the page cache, but the pages that are read next have the same
+    /// data. An open scan continues at the key of its row.
+    pub(crate) fn clear_page_cache_of_same_data(&self, clear_dirty: bool) {
+        self.cursors.invalidate_all();
         // A statement that waits for page 1 must read it again: its page is no
         // longer in the cache, and can be from an older snapshot.
         *self.header_ref_state.write() = HeaderRefState::Start;

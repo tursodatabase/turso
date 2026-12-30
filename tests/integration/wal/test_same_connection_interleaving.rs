@@ -790,6 +790,50 @@ fn new_snapshot_fails_a_scan_of_the_old_snapshot() {
     );
 }
 
+/// The INSERT statements that a loop runs for the rows of a SELECT checkpoint
+/// the WAL and then restart it. No other connection commits, so the SELECT
+/// still returns each row. A checkpoint of another connection changes no row
+/// either.
+#[test]
+fn scan_continues_after_a_checkpoint() {
+    for (name, setup, checkpoint_from_other) in [
+        ("auto", "PRAGMA wal_autocheckpoint = 5", false),
+        ("other", "PRAGMA wal_autocheckpoint = 0", true),
+    ] {
+        for sql in SCANS {
+            let io = Arc::new(QueuedIo::new());
+            let (db, conn) = open(&io, &format!("checkpoint-in-scan-{name}.db"));
+            create_scan_table(&conn, "main");
+            conn.execute("CREATE TABLE w(x)").unwrap();
+            conn.execute(setup).unwrap();
+            let other = connect(&db);
+            let mut insert = conn
+                .prepare("INSERT INTO w VALUES (zeroblob(3000))")
+                .unwrap();
+            let mut select = conn.prepare(sql).unwrap();
+            let mut rows: Vec<i64> = Vec::new();
+            while let StepResult::Row = step_past_io(&io, &mut select).unwrap() {
+                rows.push(select.row().unwrap().get(0).unwrap());
+                for _ in 0..3 {
+                    finish(&io, &mut insert);
+                    insert.reset().unwrap();
+                }
+                if checkpoint_from_other {
+                    let mode = ["PASSIVE", "RESTART", "TRUNCATE"][rows.len() % 3];
+                    let checkpoint: Vec<(i64, i64, i64)> =
+                        other.exec_rows(&format!("PRAGMA wal_checkpoint({mode})"));
+                    assert_eq!(checkpoint[0].0, 0, "the checkpoint is busy");
+                }
+            }
+            assert_eq!(rows, scan_result(sql), "{name}, {sql}");
+            let written: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM w");
+            assert_eq!(written, [(3 * SCAN_ROWS,)]);
+            let check: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+            assert_eq!(check, [("ok".to_string(),)]);
+        }
+    }
+}
+
 /// ROLLBACK ends the wait of a SELECT for page 1, but the read is still in
 /// progress. A statement that is prepared again reads page 1 in a blocking
 /// loop, and this loop must run the read.

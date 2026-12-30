@@ -641,6 +641,9 @@ pub trait Wal: Debug + Send + Sync {
     /// Begin a read transaction.
     /// Returns whether the database state has changed since the last read transaction.
     fn begin_read_tx(&self) -> Result<bool>;
+    /// The number of commits that the snapshot of this connection contains.
+    /// Commits of all connections count. A checkpoint does not change it.
+    fn commit_count(&self) -> u64;
     /// MVCC helper: check if WAL state changed without starting a read tx.
     fn mvcc_refresh_if_db_changed(&self) -> bool;
 
@@ -3773,6 +3776,10 @@ impl Wal for WalFile {
                 }
             }
         }
+    }
+
+    fn commit_count(&self) -> u64 {
+        self.transaction_count.load(Ordering::Acquire)
     }
 
     fn mvcc_refresh_if_db_changed(&self) -> bool {

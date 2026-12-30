@@ -94,7 +94,9 @@ A `SELECT` on the same connection that is between two rows continues after a `RO
 - An index key of the `SELECT` is too large for one page.
 - The `SELECT` waits for a page read. A write to the table that the `SELECT` reads also has this effect then.
 
-A `SELECT` between two rows also returns `SQLITE_ABORT` without a rollback, if a checkpoint runs or a different connection commits, and another statement of this connection then starts a new transaction.
+A checkpoint, for example the automatic checkpoint after a commit, has the same effect as a rollback in the last two cases when the connection starts its next transaction. In all other cases, a `SELECT` continues after a checkpoint.
+
+A `SELECT` between two rows also returns `SQLITE_ABORT` without a rollback, if a different connection commits and another statement of this connection then starts to read the new data.
 </Info>
 
 ## Errors Inside a Transaction
