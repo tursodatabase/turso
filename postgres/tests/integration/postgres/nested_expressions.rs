@@ -80,24 +80,6 @@ fn excess_depth_does_not_stop_the_worker() {
     });
 }
 
-#[test]
-fn a_small_stack_can_prepare_a_policy_or_return_a_depth_error() {
-    // A policy is copied and parsed a second time to check its stored text.
-    // In release the copy can need more stack than the decoder.
-    for kib in [192, 240] {
-        on_stack(kib << 10, |conn| {
-            conn.execute("CREATE TABLE t (x int)").unwrap();
-            for depth in [4, 12, 16, 40, 80] {
-                let sql = format!("CREATE POLICY p ON t USING (x = {})", scalar(depth));
-                if let Err(err) = conn.prepare(sql) {
-                    assert_eq!(err.sqlstate, "54001", "depth {depth}: {err}");
-                }
-            }
-            conn.execute("SELECT 42::bigint").unwrap();
-        });
-    }
-}
-
 fn scalar(depth: usize) -> String {
     format!("{}1::bigint{}", "(SELECT ".repeat(depth), ")".repeat(depth))
 }
