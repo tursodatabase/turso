@@ -166,8 +166,7 @@ impl CursorRegistry {
     }
 
     /// Invalidate the page stacks of every peer on `except`'s btree. Used
-    /// by clear_btree / btree_destroy where every page is freed; saving
-    /// positions would just stash keys that no longer exist.
+    /// by clear_btree / btree_destroy where every page is freed.
     pub(super) fn invalidate_peers(&self, except: &dyn CursorTrait) {
         let peers = self.snapshot_peers(except);
         for peer in peers {
