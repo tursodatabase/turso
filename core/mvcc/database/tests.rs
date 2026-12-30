@@ -2802,7 +2802,9 @@ fn test_gc_rule2_tombstone_guard_uncheckpointed() {
     // Tombstone: end is set, no current version, and e > ckpt_max.
     // Must be retained to prevent row resurrection via dual cursor.
     let mut versions: RowVersionChain = crate::alloc::vec![
-        make_rv(ts(3), ts(5)), // tombstone (sole version, no current)
+        // Tombstone of a B-tree row (sole version, no current). It has no begin:
+        // a version with begin > ckpt_max was never in the B-tree.
+        make_rv(None, ts(5)),
     ]
     .into();
     let dropped = MvStore::<MvccClock>::gc_version_chain(
@@ -3057,7 +3059,7 @@ fn test_gc_rule2_pending_insert_does_not_disable_tombstone_guard() {
     // has_current must NOT count the pending insert — if it rolls back,
     // the tombstone is the only thing hiding the B-tree row.
     let mut versions: RowVersionChain = crate::alloc::vec![
-        make_rv(ts(3), ts(5)), // tombstone: deletion at e=5, not checkpointed (ckpt_max=2)
+        make_rv(None, ts(5)), // tombstone: deletion at e=5, not checkpointed (ckpt_max=2)
         make_rv(txid(99), None), // pending insert (uncommitted)
     ]
     .into();
@@ -3194,6 +3196,46 @@ fn test_gc_rule2_checkpointed_insert_with_current_retained_until_checkpoint() {
     );
     assert_eq!(dropped, 2);
     assert!(versions.is_empty());
+}
+
+/// A version that a transaction inserted and deleted after the last checkpoint
+/// (ckpt_max < begin) was never written to the B-tree. Thus no stale B-tree row
+/// is under it, and GC removes it when no reader can see it, also when the
+/// chain has no current version.
+#[test]
+fn test_gc_rule2_uncheckpointed_insert_without_current_removed() {
+    let mut versions: RowVersionChain = crate::alloc::vec![make_rv(ts(5), ts(7))].into();
+    let dropped = MvStore::<MvccClock>::gc_version_chain(
+        &mut versions,
+        10,
+        2,
+        false,
+        crate::mvcc::database::WalPos::STAGED,
+    );
+    assert_eq!(dropped, 1);
+    assert!(versions.is_empty());
+}
+
+/// A deleted version with no current version stays until a checkpoint writes the
+/// delete, when the B-tree can have its row: a tombstone with no begin, a version
+/// whose insert a checkpoint wrote (begin <= ckpt_max), or a version that the
+/// cursor read from the B-tree (btree_resident).
+#[test]
+fn test_gc_rule2_btree_versions_without_current_retained() {
+    let mut resident = make_rv(ts(5), ts(7));
+    resident.btree_resident = true;
+    for rv in [make_rv(None, ts(7)), make_rv(ts(2), ts(7)), resident] {
+        let mut versions: RowVersionChain = crate::alloc::vec![rv].into();
+        let dropped = MvStore::<MvccClock>::gc_version_chain(
+            &mut versions,
+            10,
+            2,
+            false,
+            crate::mvcc::database::WalPos::STAGED,
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(versions.len(), 1);
+    }
 }
 
 /// Garbage collection removes only versions that are provably unreachable and keeps versions still required for visibility and safety.
@@ -3849,10 +3891,14 @@ fn prop_gc_tombstone_guard_preserves_btree_safety(chain: ArbitraryVersionChain) 
         .versions
         .iter()
         .any(|rv| rv.end().is_none() && matches!(&rv.begin(), Some(TxTimestampOrID::Timestamp(_))));
-    let had_uncheckpointed_tombstone = chain
-        .versions
-        .iter()
-        .any(|rv| matches!(&rv.end(), Some(TxTimestampOrID::Timestamp(e)) if *e > chain.ckpt_max));
+    // A version that a transaction after the checkpoint created and ended is not in the
+    // B-tree, so there is no B-tree row for the dual cursor to fall through to.
+    let had_uncheckpointed_tombstone = chain.versions.iter().any(|rv| {
+        let after_ckpt_only = !rv.btree_resident
+            && matches!(&rv.begin(), Some(TxTimestampOrID::Timestamp(b)) if *b > chain.ckpt_max);
+        !after_ckpt_only
+            && matches!(&rv.end(), Some(TxTimestampOrID::Timestamp(e)) if *e > chain.ckpt_max)
+    });
     // Only non-garbage versions matter (aborted garbage is always removed first)
     let had_non_garbage = chain
         .versions
