@@ -163,17 +163,22 @@ impl TyperHandle {
         }
     }
 
-    /// Calls [StatementTypingState::assign_insert_value].
-    pub(super) fn assign_insert_value<'c>(
+    /// Converts each value of an INSERT row to the type of its column. The names and subqueries of
+    /// the whole row are bound before, because PostgreSQL types the whole row before it converts a
+    /// value. So `VALUES ($1, $1)` into int and text columns fails.
+    pub(super) fn assign_insert_row<'c>(
         &self,
-        value: &mut Expr,
-        column: impl FnOnce() -> Option<&'c Column>,
+        row: &mut [Box<Expr>],
+        columns: impl FnOnce() -> Result<Vec<Option<&'c Column>>>,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
-        match &self.0 {
-            Some(typing) => typing.assign_insert_value(value, column(), tables),
-            None => Ok(()),
+        let Some(typing) = &self.0 else {
+            return Ok(());
+        };
+        for (value, column) in row.iter_mut().zip(columns()?) {
+            typing.assign_insert_value(value, column, tables)?;
         }
+        Ok(())
     }
 
     /// Calls [crate::translate::update::assign_set_values].

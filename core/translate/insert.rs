@@ -332,6 +332,7 @@ pub(super) fn bind_insert_statement(
         &scope,
         &table,
         &columns,
+        &is_default,
         &mut body,
         namespace,
         tbl_name.alias.as_ref(),
@@ -2487,6 +2488,7 @@ fn bind_insert_values(
     scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
+    is_default: &dyn Fn(usize) -> bool,
     body: &mut InsertBody,
     namespace: NamespaceRef,
     alias: Option<&ast::Name>,
@@ -2545,35 +2547,35 @@ fn bind_insert_values(
                             ctes: source_ctes.as_ref().or(scope.ctes),
                             ..*scope
                         };
-                        // FIXME(pg-insert-row): PostgreSQL types the whole row before it
-                        // casts, so `VALUES ($1, $1)` into int and text columns fails with
-                        // 42P08. Bind the whole row first, then cast.
-                        for row in values_expr.iter_mut() {
-                            for (position, expr) in row.iter_mut().enumerate() {
-                                bind_names_and_subqueries(
-                                    expr,
-                                    Some(&mut no_tables),
-                                    &value_scope,
-                                    resolver,
-                                    binder,
-                                    connection,
-                                )?;
-                                // Convert each value to its target column's type.
-                                resolver.typing.assign_insert_value(
-                                    expr,
-                                    || {
-                                        insert_target_column(
-                                            table,
-                                            columns,
-                                            position,
-                                            &*resolver.catalog.dialect,
-                                        )
-                                    },
-                                    Some(&no_tables),
-                                )?;
-                            }
+                        let mut row = values_expr.pop().expect("VALUES has one row");
+                        for expr in &mut row {
+                            bind_names_and_subqueries(
+                                expr,
+                                Some(&mut no_tables),
+                                &value_scope,
+                                resolver,
+                                binder,
+                                connection,
+                            )?;
                         }
-                        values = values_expr.pop().unwrap_or_else(Vec::new);
+                        let num_values = row.len();
+                        resolver.typing.assign_insert_row(
+                            &mut row,
+                            || {
+                                // PostgreSQL checks the target columns and the number of values
+                                // before it converts a value.
+                                let targets = bind_insert_columns(
+                                    table,
+                                    columns.to_vec(),
+                                    num_values,
+                                    is_default,
+                                    &*resolver.catalog.dialect,
+                                )?;
+                                Ok(targets.iter().map(|target| target.column(table)).collect())
+                            },
+                            Some(&no_tables),
+                        )?;
+                        values = row;
                     }
                     _ => inserting_multiple_rows = true,
                 }
