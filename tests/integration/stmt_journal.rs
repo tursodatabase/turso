@@ -1238,6 +1238,36 @@ fn nextval_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<
     Ok(())
 }
 
+/// If an immediate foreign key stops an INSERT, its deferred keys must not count a violation: the
+/// row does not exist, and COMMIT must succeed. An INSERT of one row has no statement journal that
+/// restores the counter.
+#[turso_macros::test(mvcc)]
+fn failed_immediate_foreign_key_leaves_no_deferred_violation(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE p(x PRIMARY KEY)")?;
+    conn.execute("CREATE TABLE other(k)")?;
+    for keys in [
+        "a REFERENCES p DEFERRABLE INITIALLY DEFERRED, b REFERENCES p",
+        "b REFERENCES p, a REFERENCES p DEFERRABLE INITIALLY DEFERRED",
+    ] {
+        conn.execute(format!("CREATE TABLE t({keys})"))?;
+        for on_conflict in ["", " ON CONFLICT DO NOTHING"] {
+            conn.execute("BEGIN")?;
+            conn.execute("INSERT INTO other VALUES (1)")?;
+            let insert = format!("INSERT INTO t(a, b) VALUES (8, 8){on_conflict}");
+            assert!(conn.execute(&insert).is_err(), "{keys}: {insert}");
+            conn.execute("COMMIT")?;
+        }
+        assert!(query_rows(&conn, "SELECT * FROM t").is_empty());
+        conn.execute("DROP TABLE t")?;
+    }
+    assert_eq!(query_rows(&conn, "SELECT count(*) FROM other"), vec!["4"]);
+    Ok(())
+}
+
 /// `nextval()` and `setval()` write the state of the sequence before the statement writes its row.
 /// If the statement fails after this write, only the changes of this statement are undone. The
 /// transaction keeps the changes of its earlier statements.
