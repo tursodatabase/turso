@@ -385,6 +385,9 @@ struct BuilderMaps {
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
     hash_tables_to_keep_open: BitSet,
+    /// The hash tables of the copied code that is emitted at this time, keyed by build table. See
+    /// [ProgramBuilder::with_own_hash_tables].
+    copy_hash_tables: Option<HashMap<TableInternalId, usize>>,
     /// Schema cookies for attached databases at prepare time. The main
     /// database is not in it: its cookie comes from the schema.
     write_database_cookies: HashMap<usize, u32>,
@@ -961,6 +964,33 @@ impl ProgramBuilder {
     /// should use this conflict resolution instead of their own OR clauses.
     pub(crate) const fn set_trigger_conflict_override(&mut self, resolve_type: ResolveType) {
         self.trigger_conflict_override = Some(resolve_type);
+    }
+
+    /// The id of the hash table that a hash join fills from `build_table`.
+    pub(crate) fn hash_join_table_id(&mut self, build_table: TableInternalId) -> usize {
+        let copy_hash_tables = self
+            .maps
+            .as_deref_mut()
+            .and_then(|maps| maps.copy_hash_tables.as_mut());
+        match copy_hash_tables {
+            Some(ids) => *ids
+                .entry(build_table)
+                .or_insert_with(|| self.table_reference_counter.next().into()),
+            None => build_table.into(),
+        }
+    }
+
+    /// Emit a copy of code that the program has already. The hash joins of the copy fill their
+    /// own hash tables. They cannot read the hash tables of the original code, because it fills
+    /// them only when it runs.
+    pub(crate) fn with_own_hash_tables<T>(
+        &mut self,
+        emit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = self.maps_mut().copy_hash_tables.replace(HashMap::default());
+        let result = emit(self);
+        self.maps_mut().copy_hash_tables = outer;
+        result
     }
 
     /// Returns true if the given hash table id should be kept open across subplans.

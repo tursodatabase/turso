@@ -349,6 +349,8 @@ pub enum JoinOrigin {
     Inner(TableInternalId),
     /// An ON or USING term from an outer join.
     Outer(TableInternalId),
+    /// A term from the subquery of a NOT EXISTS that became an anti-join.
+    Anti(TableInternalId),
 }
 
 impl JoinOrigin {
@@ -363,14 +365,14 @@ impl JoinOrigin {
     /// Get the right table of the JOIN.
     pub(crate) fn right_table(self) -> TableInternalId {
         match self {
-            Self::Inner(table) | Self::Outer(table) => table,
+            Self::Inner(table) | Self::Outer(table) | Self::Anti(table) => table,
         }
     }
 
     /// Get the right table only when the JOIN is outer.
     pub(super) fn outer_table(self) -> Option<TableInternalId> {
         match self {
-            Self::Inner(_) => None,
+            Self::Inner(_) | Self::Anti(_) => None,
             Self::Outer(table) => Some(table),
         }
     }
@@ -4141,16 +4143,40 @@ impl JoinedTable {
     /// Returns true if `term` can prove the predicate of a partial index on
     /// this table. A term can prove it only if it filters this table's rows.
     pub(super) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
-        let Some(join_info) = &self.join_info else {
-            return !term.origin.is_outer_join();
-        };
-        if join_info.is_full_outer() {
-            return false;
+        if let Some(join_info) = &self.join_info {
+            if join_info.is_full_outer() {
+                return false;
+            }
+            if join_info.is_outer() {
+                return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+            }
         }
-        if join_info.is_outer() {
-            return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+        self.is_filtered_by(term)
+    }
+
+    /// Whether the rows of this table for which `term` is not true cannot match. An outer join
+    /// to another table and a NOT EXISTS keep the rows of this table for which their terms are
+    /// not true.
+    pub(super) fn is_filtered_by(&self, term: &WhereTerm) -> bool {
+        match term.origin.join_origin() {
+            Some(JoinOrigin::Outer(table) | JoinOrigin::Anti(table)) => table == self.internal_id,
+            Some(JoinOrigin::Inner(_)) | None => true,
         }
-        true
+    }
+
+    /// Whether this is the inner table of a semi-join or an anti-join that runs as a nested
+    /// loop, so that it gives no rows of its own to the later loops. A hash anti-join gives them
+    /// the outer rows without a match, in a subroutine.
+    pub(super) fn is_nested_semi_or_anti_join(&self) -> bool {
+        let is_hash_anti_join = matches!(
+            &self.op,
+            Operation::HashJoin(join) if join.join_type == HashJoinType::LeftAnti
+        );
+        !is_hash_anti_join
+            && self
+                .join_info
+                .as_ref()
+                .is_some_and(|join_info| join_info.is_semi_or_anti())
     }
 
     /// Provided an index that may contain expression keys, remove any

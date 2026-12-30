@@ -13,7 +13,10 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{JoinedTable, OuterQueryReference, Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
+    expr::{
+        expr_is_nondeterministic, expr_is_volatile, expr_vector_size, skip_parens_and_collate,
+        truth_test_rhs, BindScope, WalkControl,
+    },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -1276,6 +1279,7 @@ fn count_and_parts(predicate: &Expr) -> usize {
             count_and_parts(left) + count_and_parts(right)
         }
         Expr::Parenthesized(exprs) if exprs.len() == 1 => count_and_parts(&exprs[0]),
+        Expr::Binary(left, operator, right) => row_value_len(left, *operator, right).unwrap_or(1),
         _ => 1,
     }
 }
@@ -1294,9 +1298,55 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
             let inner = exprs.pop().expect("one expression in the parentheses");
             push_and_parts(*inner, out_predicates);
         }
+        // `(a, b) = (x, y)` is true when `a = x AND b = y` is true. As in SQLite,
+        // the parts replace the row values, so that an index can search them.
+        // This is the same for IS.
+        Expr::Binary(mut left, operator, mut right)
+            if row_value_len(&left, operator, &right).is_some() =>
+        {
+            let (Expr::Parenthesized(left), Expr::Parenthesized(right)) =
+                (left.as_mut(), right.as_mut())
+            else {
+                unreachable!("row_value_len accepts only lists of expressions");
+            };
+            for (left, right) in left.drain(..).zip(right.drain(..)) {
+                out_predicates.push(Expr::Binary(left, operator, right).into());
+            }
+        }
         predicate => {
             out_predicates.push(predicate.into());
         }
+    }
+}
+
+/// The number of columns of the row values that `left = right` or `left IS right`
+/// compares. `None` if one comparison for each column is not the same.
+fn row_value_len(left: &Expr, operator: ast::Operator, right: &Expr) -> Option<usize> {
+    let (Expr::Parenthesized(left), Expr::Parenthesized(right)) = (left, right) else {
+        return None;
+    };
+    // A column that is a row value or a subquery can be an error. The check of the
+    // complete comparison must see it.
+    let mut columns = left.iter().chain(right);
+    if left.len() < 2
+        || left.len() != right.len()
+        || !columns.all(|column| matches!(expr_vector_size(column), Ok(1)))
+    {
+        return None;
+    }
+    match operator {
+        ast::Operator::Equals => Some(left.len()),
+        // `(a, b) IS (TRUE, 1)` compares `a` with 1, but `a IS TRUE` does not. A name in ON or
+        // HAVING is not resolved yet, and it can be an alias of TRUE.
+        ast::Operator::Is
+            if right.iter().all(|column| {
+                truth_test_rhs(column).is_none()
+                    && !matches!(skip_parens_and_collate(column), Expr::Id(_))
+            }) =>
+        {
+            Some(left.len())
+        }
+        _ => None,
     }
 }
 

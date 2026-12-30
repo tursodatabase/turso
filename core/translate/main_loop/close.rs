@@ -39,14 +39,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: emit Goto -> outer_next right after the body.
             // For semi-join: after body runs (one match found), skip inner's Next.
             // For anti-join: after body runs (inner exhausted), move to next outer row.
-            let is_hash_anti = matches!(table.op, Operation::HashJoin(ref hj) if
-                hj.join_type == HashJoinType::LeftAnti);
-            let uses_nested_semi_or_anti = !is_hash_anti
-                && table
-                    .join_info
-                    .as_ref()
-                    .is_some_and(|ji| ji.is_semi_or_anti());
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -197,7 +190,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: after loop_end (inner loop exhausted).
             // Semi-join: no match found -> skip outer row (Goto -> next_outer).
             // Anti-join: no match found -> run body (Goto -> label_body, jumps backward).
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -268,7 +261,7 @@ impl CloseLoop {
                 let table = &tables.joined_tables()[table_index];
                 if let Operation::HashJoin(hash_join_op) = &table.op {
                     let build_table = &tables.joined_tables()[hash_join_op.build_table_idx];
-                    let hash_table_reg: usize = build_table.internal_id.into();
+                    let hash_table_reg = program.hash_join_table_id(build_table.internal_id);
                     if !program.should_keep_hash_table_open(hash_table_reg) {
                         program.emit_insn(Insn::HashClose {
                             hash_table_id: hash_table_reg,
@@ -1051,14 +1044,16 @@ fn emit_unmatched_rows_subquery(
     cursor_overrides: &[(CursorKey, CursorID)],
 ) -> Result<()> {
     let subquery_plan = subquery.consume_plan(EvalAt::Loop(table_index));
-    program.with_cursor_overrides(cursor_overrides, |program| {
-        emit_non_from_clause_subquery(
-            program,
-            resolver,
-            *subquery_plan,
-            &subquery.query_type,
-            subquery.correlated,
-        )
+    program.with_own_hash_tables(|program| {
+        program.with_cursor_overrides(cursor_overrides, |program| {
+            emit_non_from_clause_subquery(
+                program,
+                resolver,
+                *subquery_plan,
+                &subquery.query_type,
+                subquery.correlated,
+            )
+        })
     })?;
     Ok(())
 }

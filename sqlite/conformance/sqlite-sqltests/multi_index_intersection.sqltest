@@ -318,3 +318,21 @@ expect {
     1
     3
 }
+
+# The LEFT JOIN keeps the rows of t that fail its ON clause. Thus t.id = 2 must not be one of
+# the two searches of t.
+test multi-index-and-does-not-use-the-on-clause-of-a-later-left-join {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
+    CREATE INDEX t_a ON t(a);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 2, 1), (2, 1, 3), (3, 2, 2);
+    INSERT INTO u VALUES (1);
+    SELECT t.id, u.x FROM t LEFT JOIN u ON t.id = 2 AND u.x = 1 WHERE t.a = 2 AND t.b IN (1, 2) ORDER BY t.id;
+    SELECT t.id, u.x FROM t LEFT JOIN u ON (t.id, u.x) = (2, 1) WHERE t.a = 2 AND t.b IN (1, 2) ORDER BY t.id;
+}
+expect {
+    1|
+    3|
+    1|
+    3|
+}

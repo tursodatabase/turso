@@ -402,6 +402,8 @@ fn search_key_is_unique_in_outer_table(
             .prefix
             .iter()
             .enumerate()
+            // The values of an IN list do not come from the outer table.
+            .filter(|(position, _)| !seek_def.is_in_key_component(*position))
             .filter_map(|(position, constraint)| match &constraint.eq {
                 Some((ast::Operator::Equals, expr, _)) => {
                     let collation = index
@@ -805,6 +807,13 @@ fn rewrite_as_semi_or_anti_join(
 
     // The terms now run in the outer plan, so prior access choices do not apply.
     for mut term in inner_plan.where_clause {
+        if join_type == JoinType::Anti {
+            let origin = JoinOrigin::Anti(inner_table_ids[0]);
+            term.origin = match term.origin {
+                WhereTermOrigin::TableFunction(_) => WhereTermOrigin::TableFunction(origin),
+                WhereTermOrigin::Where | WhereTermOrigin::Join(_) => WhereTermOrigin::Join(origin),
+            };
+        }
         term.consumed = false;
         plan.where_clause.push(term);
     }
