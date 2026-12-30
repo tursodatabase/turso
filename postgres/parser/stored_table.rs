@@ -47,7 +47,7 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
             // after the columns. It drops a CHECK with the one column that the
             // CHECK uses. So a CHECK goes when it uses only the dropped column,
             // also when it was written after the columns or with another column.
-            let goes_with_the_column = |constraint: &mut Constraint| {
+            let goes_with_the_column = |constraint: &Constraint| {
                 Ok::<_, ParseError>(
                     columns_of_check(constraint)?
                         .is_some_and(|used| used.len() == 1 && used.contains(&cmd.name)),
@@ -59,8 +59,8 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
             for mut element in std::mem::take(&mut create.table_elts) {
                 let keep = match element.node.as_mut() {
                     Some(NodeEnum::ColumnDef(column)) if column.colname == cmd.name => {
-                        for mut written in std::mem::take(&mut column.constraints) {
-                            let Some(NodeEnum::Constraint(constraint)) = written.node.as_mut()
+                        for written in std::mem::take(&mut column.constraints) {
+                            let Some(NodeEnum::Constraint(constraint)) = written.node.as_ref()
                             else {
                                 continue;
                             };
@@ -88,8 +88,8 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
                     }
                     Some(NodeEnum::ColumnDef(column)) => {
                         let mut constraints = Vec::new();
-                        for mut constraint in std::mem::take(&mut column.constraints) {
-                            let goes = match constraint.node.as_mut() {
+                        for constraint in std::mem::take(&mut column.constraints) {
+                            let goes = match constraint.node.as_ref() {
                                 Some(NodeEnum::Constraint(constraint)) => {
                                     goes_with_the_column(constraint)?
                                 }
@@ -498,15 +498,16 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
 
 /// The names of the columns that the condition of `constraint` uses, None when it is
 /// not a CHECK. Refuses an unknown node, because it can have a column in it.
-fn columns_of_check(
-    constraint: &mut Constraint,
+pub(crate) fn columns_of_check(
+    constraint: &Constraint,
 ) -> Result<Option<std::collections::BTreeSet<String>>, ParseError> {
     if constraint.contype != ConstrType::ConstrCheck as i32 {
         return Ok(None);
     }
     let mut columns = std::collections::BTreeSet::new();
-    if let Some(condition) = constraint.raw_expr.as_deref_mut() {
-        for_each_node(condition, &mut |node| {
+    // The walk needs a tree that it can change.
+    if let Some(mut condition) = constraint.raw_expr.clone() {
+        for_each_node(&mut condition, &mut |node| {
             if let NodeEnum::ColumnRef(column) = node {
                 // The last part is the column: a CHECK can write `t.a` for `a`.
                 if let Some(name) = column.fields.last().and_then(string_value) {

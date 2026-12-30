@@ -888,3 +888,39 @@ fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
     conn.execute("INSERT INTO u VALUES (1)").unwrap();
     refuses(&conn, "INSERT INTO u VALUES (200)", "c_small");
 }
+
+/// PostgreSQL puts the column in the default name of a CHECK that uses one
+/// column, also when the column is in a COLLATE, a subscript or an ARRAY.
+/// The CHECKs of a row are done in the order of their names, so a wrong
+/// name can make a statement report another CHECK.
+#[turso_macros::test(mvcc)]
+fn default_check_name_has_the_column_of_each_expression(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE o (a text, b int, c int[], CHECK (a COLLATE \"C\" > 'x'), \
+         CONSTRAINT o_b CHECK (b > 0), CHECK (c[1] > 0), CHECK (ARRAY[b] IS NOT NULL))",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE o ADD CHECK (a COLLATE \"C\" < 'z')")
+        .unwrap();
+    let names: Vec<String> = conn
+        .query(
+            "SELECT conname FROM pg_constraint
+             WHERE contype = 'c' AND conrelid >= 16384 ORDER BY 1",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["o_a_check", "o_a_check1", "o_b", "o_b_check", "o_c_check"]
+    );
+    // The row fails `o_a_check` and `o_b`.
+    let error = conn.execute("INSERT INTO o VALUES ('a', 0)").unwrap_err();
+    assert_eq!(error.sqlstate, "23514", "{error}");
+    assert!(error.to_string().contains("\"o_a_check\""), "{error}");
+}
