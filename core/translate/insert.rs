@@ -2931,9 +2931,14 @@ impl InsertColumns {
     fn bind(
         table: &Table,
         targets: Vec<InsertTarget>,
-        rowid: BoundRowid,
+        mut rowid: BoundRowid,
         resolver: &Resolver,
     ) -> Result<Self> {
+        // `rowid` was bound before the values were counted. With fewer values than
+        // columns, the rowid alias can be a column that gets its default.
+        if let BoundRowid::Alias { value_index, .. } = &mut rowid {
+            *value_index = value_index.filter(|index| *index < targets.len());
+        }
         let mut record: smallvec::SmallVec<[_; 4]> = table
             .columns()
             .iter()
@@ -3006,14 +3011,21 @@ fn bind_insert_columns(
         names.len()
     };
     if expected != num_values {
-        return Err(dialect.refusal_error(Refusal::InsertValueCount {
+        let refusal = Refusal::InsertValueCount {
             table,
             columns: expected,
             values: num_values,
-        }));
+        };
+        if names.is_empty() && num_values < expected {
+            dialect.checks().check_insert_fewer_values(refusal)?;
+        } else {
+            return Err(dialect.refusal_error(refusal));
+        }
     }
     if names.is_empty() {
+        // With fewer values than columns, the other columns get their defaults.
         return Ok(storable
+            .take(num_values)
             .map(|(index, _)| InsertTarget::Column(index))
             .collect());
     }

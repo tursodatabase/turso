@@ -79,7 +79,8 @@ pub enum Refusal<'a> {
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
-    /// An INSERT has `values` values for `columns` target columns.
+    /// An INSERT has `values` values for `columns` target columns. A dialect can accept
+    /// fewer values without a column list ([super::DialectChecks::check_insert_fewer_values]).
     InsertValueCount {
         table: &'a Table,
         columns: usize,
