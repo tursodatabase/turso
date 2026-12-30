@@ -49,6 +49,7 @@
 //! | `name` | a text of its own length | 64 bytes, with zero bytes after the text | smaller: `'id'` is 2 bytes here |
 //! | arrays, `int2vector`, `oidvector` | the layout in `arrayfuncs.rs` | `ArrayType` | smaller, and code does not walk over the elements before the one that it needs |
 //! | `jsonb` | no varlena header on a number and no alignment padding | both | 1.6 times smaller for an array of decimals |
+//! | `pg_node_tree` (`pg_attrdef.adbin`) | the oid of the default: `{"adbin":16406}` | the expression tree | the engine keeps the expression as SQL text. The documentation of `attrdefs.rs` has the form |
 //! | the oid of a user's type, or of a label of an enum | the oid that this database gave it | the oid that the server gave it | the two programs count oids from different numbers |
 //!
 //! A composite value also has a layout of its own (`rowtypes.rs`), but no
@@ -58,7 +59,7 @@
 //! a PostgreSQL server. Its module `layouts` has this table as code, and
 //! another difference fails the test. To add one, add its row here, specify
 //! its bytes in the module of the type, and add it to `as_tursopg_stores` in
-//! `layouts`.
+//! `layouts`. The test does not have `pg_node_tree`.
 //!
 //! A family of ports that adds a type adds the row of the type here and the
 //! functions that read and write its form.

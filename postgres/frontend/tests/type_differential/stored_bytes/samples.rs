@@ -1,15 +1,19 @@
-//! The values that the test stores: fixed edge cases, random values, arrays of them, and results of
-//! operators.
+//! The values that the test stores: fixed edge cases, random values, arrays of them, casts of them,
+//! and the results of [super::expressions].
 
 use super::super::generator::Lcg;
+use super::expressions::{constructors, operators, ARRAY_OPERATORS};
 use super::server::ColumnType;
 
 /// An expression to store in a column.
 pub(super) struct Sample {
     pub(super) sql: String,
-    /// Whether both programs can refuse the value: an operator can fail, and a value can be too
-    /// large for a type modifier. Another value that both refuse is a mistake in this file.
+    /// Whether both programs can refuse the value: an operator or a cast can fail, and a value can
+    /// be too large for a type modifier. Another value that both refuse is a mistake in the test.
     pub(super) can_fail: bool,
+    /// The operator that makes the value, as in [super::expressions]. At least one
+    /// value of each operator must be stored.
+    pub(super) operator: Option<&'static str>,
 }
 
 /// The samples of a type, or None for a type that has no edge cases here.
@@ -19,57 +23,81 @@ pub(super) fn samples_of(
     random_values: usize,
 ) -> Option<Vec<Sample>> {
     let base = column.base.as_str();
-    let mut texts: Vec<String> = edge_cases(base)?
+    let edge_cases_of_base = edge_cases(base)?;
+    let mut texts: Vec<String> = edge_cases_of_base
         .iter()
         .map(|text| text.to_string())
         .collect();
     texts.extend(large_text(base));
     texts.extend((0..random_values).filter_map(|_| random_text(base, r)));
-    let mut operators = operators(base);
     if column.is_array {
         texts = arrays_of(&texts, column.typdelim, r, random_values);
-        operators = ARRAY_OPERATORS;
     }
-
-    let mut samples = Vec::new();
-    let mut add = |sql: String, can_fail: bool| {
-        samples.push(Sample {
-            sql,
-            can_fail: can_fail || column.has_modifier,
-        });
+    let operators: Vec<&str> = if column.is_array {
+        let mut operators = ARRAY_OPERATORS.to_vec();
+        operators.retain(|operator| can_work_on_array_of(base, operator));
+        operators
+    } else {
+        operators(base).to_vec()
     };
-    add("NULL".to_string(), false);
+
+    let sample = |sql: String| Sample {
+        sql,
+        can_fail: column.has_modifier,
+        operator: None,
+    };
+    let value_of = |text: &str| format!("{}::{}", quoted(text), column.name);
+    let result_of = |operator: &'static str, text: &str| Sample {
+        sql: operator.replace('$', &format!("({})", value_of(text))),
+        can_fail: true,
+        operator: Some(operator),
+    };
+
+    let mut samples = vec![sample("NULL".to_string())];
     for text in &texts {
-        let value = format!("{}::{}", quoted(text), column.name);
+        samples.push(sample(value_of(text)));
         if !operators.is_empty() {
-            let operator = r.pick(operators);
-            add(operator.replace('$', &format!("({value})")), true);
-        }
-        add(value, false);
-    }
-    if column.name == "jsonb" {
-        for value in LONG_JSONB {
-            add(value.to_string(), false);
+            samples.push(result_of(r.pick::<&str>(&operators), text));
         }
     }
-    if column.is_array && matches!(base, "float4" | "float8") {
-        // The minus operator sets the sign bit of the NaN.
-        add(format!("ARRAY[-('NaN'::{base}), 0.1::{base}, NULL]"), false);
-        add(format!("ARRAY[-('NaN'::{base})]"), false);
+    // Each operator has some values that do not depend on SEED and GEN_CASES.
+    let fixed = if column.is_array {
+        6
+    } else {
+        edge_cases_of_base.len()
+    };
+    for operator in &operators {
+        let texts = texts.iter().take(fixed);
+        samples.extend(texts.map(|text| result_of(operator, text)));
+    }
+    for source in &column.cast_sources {
+        let texts = edge_cases(&source.typname).unwrap_or(&[]);
+        samples.extend(texts.iter().map(|text| Sample {
+            sql: format!("{}::{}::{}", quoted(text), source.name, column.name),
+            can_fail: true,
+            operator: None,
+        }));
+    }
+    if !column.is_user_type {
+        let constructors = constructors(base, column.is_array);
+        samples.extend(constructors.iter().map(|sql| sample(sql.to_string())));
     }
     Some(samples)
 }
 
-/// Each 32nd JEntry of a container has an offset in place of a length. These containers have more
-/// children than that, of each kind.
-const LONG_JSONB: &[&str] = &[
-    "(SELECT jsonb_agg(i) FROM generate_series(1, 32) i)",
-    "(SELECT jsonb_agg(i) FROM generate_series(1, 33) i)",
-    "(SELECT jsonb_agg(repeat('x', i % 7)) FROM generate_series(1, 100) i)",
-    "(SELECT jsonb_agg(CASE i % 4 WHEN 0 THEN to_jsonb(i) WHEN 1 THEN '[1.5]' WHEN 2 THEN '\"ab\"'
-                       ELSE 'null' END) FROM generate_series(1, 100) i)",
-    "(SELECT jsonb_object_agg('k' || i, i) FROM generate_series(1, 70) i)",
-];
+/// Whether PostgreSQL has the operator for arrays whose elements have the type `typname`.
+fn can_work_on_array_of(typname: &str, operator: &str) -> bool {
+    match typname {
+        // No operator class says when two values are equal.
+        "box" | "circle" | "json" | "line" | "lseg" | "path" | "point" | "polygon"
+        | "refcursor" => {
+            !operator.starts_with("array_remove") && !operator.starts_with("array_replace")
+        }
+        // PostgreSQL fails with `array is not a valid int2vector`.
+        "int2vector" | "oidvector" => !operator.contains("array_agg"),
+        _ => true,
+    }
+}
 
 /// Texts of arrays whose elements have the texts `elements`.
 fn arrays_of(elements: &[String], delimiter: char, r: &mut Lcg, count: usize) -> Vec<String> {
@@ -123,63 +151,6 @@ fn arrays_of(elements: &[String], delimiter: char, r: &mut Lcg, count: usize) ->
 /// The text of an array element that is not NULL.
 fn array_element(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Expressions that make an array from the array `$`.
-const ARRAY_OPERATORS: &[&str] = &[
-    "$ || $",
-    "$[1:2]",
-    "$[2:]",
-    "array_append($[:3], NULL)",
-    "array_append($, $[1])",
-    "array_prepend($[2], $)",
-    "array_remove($[1:8], NULL)",
-    "array_replace($, NULL, NULL)",
-    "array_reverse($)",
-    "trim_array($, 0)",
-    "(SELECT array_agg(e) FROM unnest($) e)",
-    "ARRAY[$, $]",
-];
-
-/// Expressions that make a value of the type `typname` from the value `$` of it.
-fn operators(typname: &str) -> &'static [&'static str] {
-    match typname {
-        "numeric" => &[
-            "$ + 1",
-            "$ - $",
-            "$ * $",
-            "- $",
-            "abs($)",
-            "$ / 7",
-            "round($, 2)",
-            "trunc($, -2)",
-            "$ % 10",
-            "trim_scale($)",
-            "sign($)",
-            "sqrt(abs($))",
-            "$ * 1e200",
-            "$ * 1e-200",
-        ],
-        "int2" | "int4" | "int8" => &["- $", "abs($)", "$ / 3"],
-        "float4" | "float8" => &["- $", "$ / 3", "$ * $", "abs($)"],
-        "text" => &["$ || $", "upper($)", "left($, -1)", "repeat($, 3)"],
-        "bytea" => &["$ || $", "substr($, 2)"],
-        "varbit" => &["$ || $", "~ $", "$ << 3", "substring($ from 2)"],
-        "path" => &["$ + point '(1,2)'", "popen($)", "pclose($)"],
-        // polygon(5, circle($)) depends on the sine of the C library, whose last bit differs.
-        "polygon" => &["polygon(box($))"],
-        "interval" => &["- $", "$ + $", "justify_interval($)", "$ / 7"],
-        "timestamptz" | "timestamp" => &["$ + interval '1 mon'"],
-        "jsonb" => &[
-            "$ || $",
-            "jsonb_build_array($, $)",
-            "jsonb_build_object('k', $, 'long key', 1)",
-            "jsonb_strip_nulls($)",
-            "to_jsonb($::text)",
-            "$ #- '{a}'",
-        ],
-        _ => &[],
-    }
 }
 
 /// Texts of values at the limits of the stored form of the type, or None for a type that the test

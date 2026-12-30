@@ -19,22 +19,37 @@ pub(super) struct ColumnType {
     pub(super) base: String,
     /// Whether the type or its domain has a type modifier, such as `(12,3)`.
     pub(super) has_modifier: bool,
+    /// Whether the type or its elements are an enum or a domain. The two programs give such a type
+    /// different oids.
+    pub(super) is_user_type: bool,
     /// The character between two elements in the text of an array.
     pub(super) typdelim: char,
+    /// The types that a cast makes this type from. Empty for a type with a modifier.
+    pub(super) cast_sources: Vec<CastSource>,
 }
 
-/// The types that a column can have: each type of the server that is not a pseudo-type or a row
-/// type, the user types, and some types with a modifier.
+pub(super) struct CastSource {
+    pub(super) typname: String,
+    /// The name, as in a cast.
+    pub(super) name: String,
+}
+
+/// The types of the test: each type in pg_catalog that is not a pseudo-type or a row type, except
+/// `pg_node_tree`, the user types, and some types with other names or with a modifier.
 pub(super) fn column_types(pg: &LivePg) -> Vec<ColumnType> {
     let built_in = "
         SELECT format_type(oid, NULL) FROM pg_type t
         WHERE typnamespace = 'pg_catalog'::regnamespace AND typtype IN ('b', 'r', 'm')
-          -- Its input function refuses each value.
+          -- Its input function refuses each value. The documentation of functions/datum.rs has the
+          -- difference between the two programs.
           AND typname <> 'pg_node_tree'
           AND NOT EXISTS (SELECT FROM pg_type e
                           WHERE e.typarray = t.oid AND e.typtype IN ('c', 'p'))
         ORDER BY oid";
-    let with_modifier = [
+    let other_names = [
+        // `character` and `bit` have the length 1. These have no length.
+        "bpchar",
+        "\"bit\"",
         "character(7)",
         "character varying(9)",
         "numeric(20,4)",
@@ -49,11 +64,13 @@ pub(super) fn column_types(pg: &LivePg) -> Vec<ColumnType> {
         "interval day to second(1)",
     ];
     let mut names: Vec<String> = rows(pg, built_in).into_iter().map(|[name]| name).collect();
-    let with_modifier = with_modifier.map(String::from);
-    for name in user_types(pg).into_iter().chain(with_modifier) {
+    let other_names = other_names.map(String::from);
+    for name in user_types(pg).into_iter().chain(other_names) {
         names.push(format!("{name}[]"));
         names.push(name);
     }
+    // A domain that is in each database.
+    names.push("information_schema.sql_identifier".to_string());
     names
         .into_iter()
         .map(|name| column_type(pg, name))
@@ -64,22 +81,49 @@ fn column_type(pg: &LivePg, name: String) -> ColumnType {
     // `value` is the type of the elements of an array type, and the type itself for another type.
     let sql = format!(
         "SELECT t.oid, t.typdelim, value.oid <> t.oid,
-                coalesce(base.typname, value.typname), value.typtypmod <> -1
+                coalesce(base.typname, value.typname), value.typtypmod <> -1,
+                value.typtype IN ('d', 'e')
          FROM pg_type t
          JOIN pg_type value ON value.oid = coalesce(
              (SELECT e.oid FROM pg_type e WHERE e.typarray = t.oid), t.oid)
          LEFT JOIN pg_type base ON base.oid = value.typbasetype
          WHERE t.oid = to_regtype('{name}')"
     );
-    let [oid, typdelim, is_array, base, domain_has_modifier] = rows(pg, &sql).remove(0);
+    let [oid, typdelim, is_array, base, domain_has_modifier, is_user_type] =
+        rows(pg, &sql).remove(0);
+    // A column of the type `character` or `bit` has the length 1.
+    let has_length_1 = matches!(name.trim_end_matches("[]"), "character" | "bit");
+    let has_modifier = has_length_1 || name.contains('(') || domain_has_modifier == "t";
+    let cast_sources = if has_modifier {
+        Vec::new()
+    } else {
+        cast_sources(pg, &oid)
+    };
     ColumnType {
         oid: oid.parse().unwrap(),
         is_array: is_array == "t",
         base,
-        has_modifier: name.contains('(') || domain_has_modifier == "t",
+        has_modifier,
+        is_user_type: is_user_type == "t",
+        cast_sources,
         typdelim: typdelim.parse().unwrap(),
         name,
     }
+}
+
+fn cast_sources(pg: &LivePg, oid: &str) -> Vec<CastSource> {
+    // The points of polygon(circle) depend on the sine of the C library, whose last bit differs.
+    let sql = format!(
+        "SELECT source.typname, format_type(source.oid, NULL)
+         FROM pg_cast JOIN pg_type source ON source.oid = castsource
+         WHERE casttarget = {oid} AND castsource <> casttarget
+           AND (castsource, casttarget) <> ('circle'::regtype, 'polygon'::regtype)
+         ORDER BY source.oid"
+    );
+    let sources = rows(pg, &sql).into_iter();
+    sources
+        .map(|[typname, name]| CastSource { typname, name })
+        .collect()
 }
 
 /// What the test needs from a row of pg_type to read a value in a page.

@@ -3,10 +3,11 @@
 //!
 //!     make -C postgres/conformance run-storage-fuzzer
 //!
-//! For each type that a table of tursopg can have, the test inserts the same values into both
-//! programs ([samples]). It reads the page of PostgreSQL with the extension `pageinspect`
-//! ([server]). From those bytes and the differences that the documentation of `functions/datum.rs`
-//! lists, it makes the value that tursopg must store ([layouts]), and compares it with
+//! For each built-in type that a table of tursopg can have, except `pg_node_tree`, and for some user
+//! types, the test inserts the same values into both programs ([samples]). It reads the page of
+//! PostgreSQL with the extension `pageinspect` ([server]). From those bytes and the differences that
+//! the documentation of `functions/datum.rs` lists, it makes the value that tursopg must store
+//! ([layouts]), and compares it with
 //!
 //! - the value that `SELECT` gives, and
 //! - the value that tursopg makes from the binary form that a client sends.
@@ -29,6 +30,7 @@ use layouts::{as_tursopg_receives, as_tursopg_stores, stored, Stored};
 use samples::{quoted, samples_of, Sample};
 use server::{column_types, postgres_rows, rows, ColumnType, Types};
 
+mod expressions;
 mod layouts;
 mod samples;
 mod server;
@@ -50,6 +52,14 @@ const REFUSED_TYPES: &[&str] = &[
     "daterange", "daterange[]", "datemultirange", "datemultirange[]",
     "tsrange", "tsrange[]", "tsmultirange", "tsmultirange[]",
     "tstzrange", "tstzrange[]", "tstzmultirange", "tstzmultirange[]",
+];
+
+/// The values that PostgreSQL stores and tursopg refuses with SQLSTATE 0A000. The test fails when
+/// tursopg accepts one of these, too.
+const REFUSED_VALUES: &[&str] = &[
+    // PostgreSQL stores the byte, which is not a character of UTF8. A `bpchar` of tursopg is a text.
+    r#"''::"char"::bpchar"#,
+    r#"'\377'::"char"::bpchar"#,
 ];
 
 /// An enum, and a domain over a type of each form.
@@ -79,7 +89,13 @@ fn stored_bytes_agree_with_postgres() {
 
     let programs = connect();
     let mut report = Report::default();
-    for column in column_types(&programs.pg) {
+    let columns = column_types(&programs.pg);
+    for (oid, typname) in types_of_tursopg(&programs.tursopg) {
+        if !columns.iter().any(|column| column.oid == oid) {
+            report.problem(&typname, "the test does not have this type".into());
+        }
+    }
+    for column in columns {
         let create = format!("CREATE TABLE stored (x {})", column.name);
         if let Err(error) = programs.tursopg.execute(&create) {
             if error.sqlstate == "0A000" {
@@ -127,6 +143,25 @@ fn connect() -> Programs {
     Programs { pg, tursopg, types }
 }
 
+/// The oid and the name of each type in pg_catalog of tursopg that a column can have. The test takes
+/// its types from the server, so this shows a type that it left out.
+fn types_of_tursopg(tursopg: &Connection) -> Vec<(u32, String)> {
+    let sql = "
+        SELECT t.oid, t.typname FROM pg_type t LEFT JOIN pg_type e ON e.typarray = t.oid
+        WHERE t.typnamespace = 'pg_catalog'::regnamespace AND t.typtype NOT IN ('c', 'p')
+          AND (e.oid IS NULL OR e.typtype NOT IN ('c', 'p')) AND t.typname <> 'pg_node_tree'";
+    let types = tursopg.prepare(sql).unwrap().run_collect_rows().unwrap();
+    let types: Vec<(u32, String)> = types
+        .iter()
+        .map(|row| match (stored(&row[0]), stored(&row[1])) {
+            (Stored::Integer(oid), Stored::Text(typname)) => (oid as u32, typname),
+            _ => panic!("{row:?} is not an oid and a name"),
+        })
+        .collect();
+    assert!(!types.is_empty());
+    types
+}
+
 fn create_in_postgres(programs: &Programs, column: &ColumnType, create: &str) {
     programs.pg.query(create).unwrap();
     // PostgreSQL does not compress a value then, and stores a large one in the TOAST table.
@@ -162,7 +197,7 @@ fn compare_column(
     let theirs = postgres_rows(&programs.pg, programs.types.of(column.oid).typlen);
     let received = received_rows(programs, column);
 
-    let mut compared = 0;
+    let (mut compared, mut compared_received) = (0, 0);
     for (Inserted { sql, ctid }, ours) in inserted.iter().zip(ours) {
         let Some(ctid) = ctid else {
             continue;
@@ -185,8 +220,9 @@ fn compare_column(
         compared += 1;
         let expected = as_tursopg_stores(bytes, column.oid, &programs.types);
         compare("stored", expected.in_a_record(), stored(&ours[0]));
-        match received.get(ctid) {
+        match received.as_ref().and_then(|received| received.get(ctid)) {
             Some(Ok(value)) => {
+                compared_received += 1;
                 let expected = as_tursopg_receives(bytes, column.oid, &programs.types);
                 compare(
                     "received",
@@ -200,7 +236,14 @@ fn compare_column(
             None => {}
         }
     }
+    if compared == 0 {
+        report.problem(&column.name, "no value was compared".into());
+    }
+    if received.is_some() && compared_received == 0 {
+        report.problem(&column.name, "no binary form was compared".into());
+    }
     report.compared.insert(column.name.clone(), compared);
+    report.compared_received += compared_received;
 }
 
 /// A row that tursopg stored.
@@ -220,12 +263,26 @@ fn insert<'a>(
     report: &mut Report,
 ) -> Vec<Inserted<'a>> {
     let mut inserted = Vec::new();
-    for Sample { sql, can_fail } in samples {
+    // Whether both programs stored a value of the operator.
+    let mut operators = BTreeMap::new();
+    for Sample {
+        sql,
+        can_fail,
+        operator,
+    } in samples
+    {
         let insert = format!("INSERT INTO stored SELECT {sql}");
         let theirs = insert_in_postgres(&programs.pg, &insert);
         let ours = programs.tursopg.execute(&insert);
         let ours = ours.map_err(|error| error.sqlstate.to_string());
+        if let Some(operator) = operator {
+            *operators.entry(operator).or_insert(false) |= theirs.is_ok() && ours.is_ok();
+        }
         let problem = match (&theirs, &ours) {
+            (Ok(_), Err(ours)) if ours == "0A000" && REFUSED_VALUES.contains(&sql.as_str()) => None,
+            (Ok(_), Ok(())) if REFUSED_VALUES.contains(&sql.as_str()) => {
+                Some("tursopg stores this value: remove it from REFUSED_VALUES".into())
+            }
             (Ok(_), Ok(())) => None,
             (Err(theirs), Err(ours)) if theirs == ours || ours == "0A000" => {
                 *report
@@ -253,6 +310,12 @@ fn insert<'a>(
             (Err(_), Err(_)) => {}
         }
     }
+    for (operator, was_stored) in operators {
+        // The results of an operator can all be too large for a type modifier.
+        if !was_stored && !column.has_modifier {
+            report.problem(&column.name, format!("no value of `{operator}` was stored"));
+        }
+    }
     inserted
 }
 
@@ -274,22 +337,19 @@ fn insert_in_postgres(pg: &LivePg, insert: &str) -> Result<String, String> {
 /// `stored` of the server, by the ctid of the row. The receive function of a type makes its
 /// stored bytes in code of its own.
 ///
-/// Empty for a type whose received value is not the sent value or that has no binary form:
-/// - `int2vectorrecv` and `oidvectorrecv` refuse an empty vector,
-/// - the type modifier is not applied here,
-/// - the oid of a user type is not the same in the two programs,
-/// - SQL cannot call the send function of `aclitem` or `refcursor`.
+/// None for a type that the test cannot send:
+/// - `aclitem` has no send function, and SQL cannot call the one of `refcursor`,
+/// - the receive function gets no type modifier here,
+/// - the binary form of an array of a user type has the oid of that type, which is not the same in
+///   the two programs.
 fn received_rows(
     programs: &Programs,
     column: &ColumnType,
-) -> BTreeMap<String, turso_core::Result<Value>> {
-    let has_no_binary_form = matches!(
-        column.base.as_str(),
-        "int2vector" | "oidvector" | "aclitem" | "refcursor"
-    );
-    let is_user_type = column.oid >= turso_pg_catalog::FIRST_NORMAL_OBJECT_ID;
-    if has_no_binary_form || column.has_modifier || is_user_type {
-        return BTreeMap::new();
+) -> Option<BTreeMap<String, turso_core::Result<Value>>> {
+    let base = column.base.as_str();
+    let has_no_send_function = base == "aclitem" || base == "refcursor" && !column.is_array;
+    if has_no_send_function || column.has_modifier || column.is_user_type {
+        return None;
     }
     let send = format!(
         "SELECT typsend::oid::regproc FROM pg_type WHERE oid = {}",
@@ -300,15 +360,22 @@ fn received_rows(
         id: TypeId(column.oid),
         modifier: TypeMod(-1),
     };
-    let sent = format!("SELECT ctid, encode({send}(x), 'hex') FROM stored WHERE x IS NOT NULL");
-    rows(&programs.pg, &sent)
-        .into_iter()
-        .map(|[ctid, sent]| {
-            let sent = hex::decode(sent).unwrap();
-            let value = crate::values::binary_value(&sent, ty, programs.tursopg.inner());
-            (ctid, value)
-        })
-        .collect()
+    // The receive functions of the vector types refuse an empty vector.
+    let has_empty_vector = match (base, column.is_array) {
+        ("int2vector" | "oidvector", false) => "x::text = ''",
+        ("int2vector" | "oidvector", true) => "x::text LIKE '%\"\"%'",
+        _ => "false",
+    };
+    let sent = format!(
+        "SELECT ctid, encode({send}(x), 'hex') FROM stored
+         WHERE x IS NOT NULL AND NOT {has_empty_vector}"
+    );
+    let received = rows(&programs.pg, &sent).into_iter().map(|[ctid, sent]| {
+        let sent = hex::decode(sent).unwrap();
+        let value = crate::values::binary_value(&sent, ty, programs.tursopg.inner());
+        (ctid, value)
+    });
+    Some(received.collect())
 }
 
 /// What the test found. A problem does not stop the test. Each map has the name of the column type
@@ -317,6 +384,8 @@ fn received_rows(
 struct Report {
     /// The number of values whose bytes were compared, without each NULL.
     compared: BTreeMap<String, usize>,
+    /// The number of values whose binary form was compared.
+    compared_received: usize,
     refused_by_both: BTreeMap<String, usize>,
     refused_types: BTreeSet<String>,
     problems: BTreeMap<String, Vec<String>>,
@@ -331,13 +400,13 @@ impl Report {
     /// Prints what was compared, and fails if there is a problem.
     fn finish(mut self) {
         self.check_refused_types();
-        self.check_compared();
 
         println!("types that tursopg refuses: {:?}", self.refused_types);
         println!(
             "values that both programs refuse: {:?}",
             self.refused_by_both
         );
+        println!("{} binary forms compared", self.compared_received);
         println!(
             "{} values of {} types compared: {:?}",
             self.compared.values().sum::<usize>(),
@@ -372,14 +441,6 @@ impl Report {
                 name,
                 "tursopg does not refuse this type: remove it from REFUSED_TYPES".into(),
             );
-        }
-    }
-
-    fn check_compared(&mut self) {
-        for (name, compared) in self.compared.clone() {
-            if compared == 0 {
-                self.problem(&name, "no value was compared".into());
-            }
         }
     }
 }
