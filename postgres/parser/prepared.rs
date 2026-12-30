@@ -60,7 +60,7 @@ pub fn wrong_argument_count(name: &str, expected: usize, given: usize) -> (Strin
 
 /// `PREPARE name [(type, ...)] AS query`.
 pub fn try_extract_prepare(
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
     let Some(NodeEnum::PrepareStmt(stmt)) = crate::first_statement_mut(parse_result) else {
         return Ok(None);

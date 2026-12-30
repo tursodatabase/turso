@@ -573,7 +573,7 @@ fn translate_statement<'a>(
 fn translate_parsed<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
-    parse_result: turso_pg_parser::ParseResult,
+    mut parse_result: turso_pg_parser::ParseResult,
     parameter_types: &[ast::Type],
 ) -> Result<Translation<'a>> {
     // In an aborted transaction block PostgreSQL accepts only the statements

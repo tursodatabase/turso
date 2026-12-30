@@ -27,9 +27,9 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
             }
         }
     })?;
-    let text = deparse_expr(&condition)?;
     let translator = PostgreSQLTranslator::new();
     let written = translator.translate_expr(&condition)?;
+    let text = deparse_expr_owned(condition)?;
     let read_back = translator.translate_function_body(&format!("SELECT {text}"));
     if read_back.ok() != Some(written) {
         return Err(ParseError::not_supported(
@@ -143,6 +143,10 @@ fn boxed(node: &mut Option<Box<Node>>) -> impl Iterator<Item = &mut Node> {
 
 /// The text pg_query prints for `expr`.
 pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
+    deparse_expr_owned(crate::copy_parse_tree(expr)?)
+}
+
+fn deparse_expr_owned(expr: Node) -> Result<String, ParseError> {
     use pg_query::protobuf::{LimitOption, ResTarget, SetOperation};
 
     let select = NodeEnum::SelectStmt(Box::new(SelectStmt {

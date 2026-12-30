@@ -638,7 +638,7 @@ fn a_type_of_another_database_setof_and_percent_type_are_not_supported() {
     assert_not_supported("SELECT CAST(a AS SETOF int)", "SETOF");
     let sql = "CREATE FUNCTION f(a t.c%TYPE) RETURNS int LANGUAGE sql AS 'SELECT 1'";
     assert!(matches!(
-        frontend_stmt(sql, &parse(sql).unwrap()),
+        frontend_stmt(sql, &mut parse(sql).unwrap()),
         Err(ParseError::Sqlstate { sqlstate: "0A000", message, .. }) if message.contains("%TYPE")
     ));
 }
@@ -1205,7 +1205,7 @@ fn the_frontend_runs_the_statements_of_a_domain() {
     ] {
         assert!(
             matches!(
-                frontend_stmt(sql, &parse(sql).unwrap()),
+                frontend_stmt(sql, &mut parse(sql).unwrap()),
                 Ok(Some(FrontendStmt::TypeCatalog(_)))
             ),
             "{sql}"
@@ -1320,7 +1320,7 @@ fn create_function_gives_the_types_next_to_the_statement() {
     let sql = "CREATE FUNCTION f(a int, numeric(10, 2), c text[]) RETURNS varchar(5) \
                LANGUAGE sql AS 'SELECT a + $2'";
     let Some(FrontendStmt::CreateFunction(function)) =
-        frontend_stmt(sql, &parse(sql).unwrap()).unwrap()
+        frontend_stmt(sql, &mut parse(sql).unwrap()).unwrap()
     else {
         panic!("not a CREATE FUNCTION");
     };
@@ -1354,7 +1354,7 @@ fn create_function_gives_the_types_next_to_the_statement() {
     // A type that the translator does not know is the typer's to refuse.
     let sql = "CREATE FUNCTION g(a mytype) RETURNS anyelement LANGUAGE sql AS 'SELECT a'";
     let Some(FrontendStmt::CreateFunction(function)) =
-        frontend_stmt(sql, &parse(sql).unwrap()).unwrap()
+        frontend_stmt(sql, &mut parse(sql).unwrap()).unwrap()
     else {
         panic!("not a CREATE FUNCTION");
     };
@@ -1364,7 +1364,7 @@ fn create_function_gives_the_types_next_to_the_statement() {
 
 #[test]
 fn prepare_gives_the_types_next_to_the_query() {
-    let prepare = |sql: &str| try_extract_prepare(&parse(sql).unwrap());
+    let prepare = |sql: &str| try_extract_prepare(&mut parse(sql).unwrap());
     let statement = prepare("PREPARE p (int, varchar(3), text[]) AS SELECT $1, $2, $3, $4")
         .unwrap()
         .unwrap();
@@ -1408,4 +1408,67 @@ fn prepare_gives_the_types_next_to_the_query() {
         .map(turso_pg_parser::prepared::argument_is_unknown)
         .collect::<Vec<_>>();
     assert_eq!(unknown, [false, true, true, false]);
+}
+
+#[test]
+fn flat_boolean_lists_keep_the_order_of_their_terms_in_a_shallow_tree() {
+    let names = (0..101).map(|i| format!("a{i}")).collect::<Vec<_>>();
+    for (separator, op) in [(" AND ", ast::Operator::And), (" OR ", ast::Operator::Or)] {
+        let tree = expr(&names.join(separator));
+        let mut args = names.iter();
+        assert_eq!(height(&tree, op, &mut args), 8);
+        assert!(args.next().is_none());
+    }
+
+    fn height(expr: &Expr, op: ast::Operator, args: &mut std::slice::Iter<String>) -> usize {
+        if let Expr::Binary(left, actual, right) = expr {
+            assert_eq!(*actual, op);
+            1 + height(left, op, args).max(height(right, op, args))
+        } else {
+            assert_eq!(*expr, id(args.next().unwrap()));
+            1
+        }
+    }
+}
+
+#[test]
+fn expression_height_counts_inserted_parentheses() {
+    let sum = format!("{}1{}", "1+(".repeat(50), ")".repeat(50));
+    translate(&format!("SELECT {sum}, {sum}")).unwrap();
+    assert_eq!(error(&format!("SELECT 1+({sum})")).0, "54001");
+}
+
+#[test]
+fn expression_height_counts_the_subquery_of_a_quantified_comparison() {
+    let args = format!("false{}", "::boolean".repeat(97));
+    translate(&format!("SELECT false <> ALL (SELECT {args})")).unwrap();
+    assert_eq!(
+        error(&format!("SELECT false <> ALL (SELECT {args}::boolean)")).0,
+        "54001"
+    );
+}
+
+#[test]
+fn expression_height_counts_the_wrapper_of_a_sql_syntax_call() {
+    let args = format!("now(){}", "::timestamp".repeat(97));
+    translate(&format!("SELECT EXTRACT(YEAR FROM {args})")).unwrap();
+    let sql = format!("SELECT EXTRACT(YEAR FROM {args}::timestamp)");
+    assert_eq!(error(&sql).0, "54001");
+}
+
+#[test]
+fn expression_height_counts_a_function_query_as_a_subquery() {
+    let translator = PostgreSQLTranslator::new();
+    let args = format!("false{}", "::boolean".repeat(98));
+    translator
+        .translate_function_query(&format!("SELECT {args} FROM t"))
+        .unwrap();
+    let sql = format!("SELECT {args}::boolean FROM t");
+    assert!(matches!(
+        translator.translate_function_query(&sql),
+        Err(ParseError::Sqlstate {
+            sqlstate: "54001",
+            ..
+        })
+    ));
 }
