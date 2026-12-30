@@ -1652,7 +1652,12 @@ fn bind_result_columns(
                         (None, Some(name.into_compact_string()), written_name)
                     }
                     Some(ast::As::ReplacedColumnName(name)) => {
-                        (None, None, Some(name.into_compact_string()))
+                        let name = name.into_compact_string();
+                        (
+                            None,
+                            resolver.typing.replaced_column_name(&name),
+                            Some(name),
+                        )
                     }
                     None => {
                         // A dialect can name a column without a name after a

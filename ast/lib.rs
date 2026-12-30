@@ -1406,9 +1406,10 @@ pub enum As {
     ImplicitColumnName(Name),
     /// The name, as written, of a column reference that a rewrite replaced
     /// before planning, such as a trigger's `NEW.x` or `OLD.x` (not
-    /// serialized to SQL). A FROM subquery or a CTE names its column by it,
-    /// as it names a column reference by its name as written. It is not an
-    /// alias: ORDER BY terms do not match it.
+    /// serialized to SQL). A FROM subquery and a CTE name their column by
+    /// it, as they name a column reference by its name as written, and a
+    /// typed statement names its result column by it. It is not an alias:
+    /// ORDER BY terms do not match it.
     ReplacedColumnName(Name),
 }
 

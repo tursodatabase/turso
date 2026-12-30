@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
@@ -332,6 +333,14 @@ impl TyperHandle {
             ));
         }
         Ok(())
+    }
+
+    /// The name of a result column whose column reference a rewrite replaced, such as a
+    /// trigger's `NEW.x`: `written`, the name of the reference as written, because a typed
+    /// statement names each result column. None without a typer: SQLite gives the column no
+    /// name, so that a compound ORDER BY does not match it by name.
+    pub(super) fn replaced_column_name(&self, written: &str) -> Option<CompactString> {
+        self.0.as_ref().map(|_| CompactString::from(written))
     }
 
     /// Asserts that a result column of a typed statement has a name. Otherwise it gets an
