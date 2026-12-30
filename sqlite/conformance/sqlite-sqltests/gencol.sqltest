@@ -7240,3 +7240,32 @@ test gencol_strict_virtual_type_check_before_stored {
 expect error {
     cannot store TEXT value in INT column t13.h
 }
+
+# INSERT also converts a DEFAULT after all the NOT NULL checks. So a NOT NULL
+# constraint of a later column skips the row, or fails, before the type error of
+# the DEFAULT.
+test gencol_strict_insert_not_null_ignore_before_type_check_of_default {
+    CREATE TABLE t14(a INT NOT NULL ON CONFLICT REPLACE DEFAULT 'x', b INT NOT NULL ON CONFLICT IGNORE, g INT AS (b)) STRICT;
+    INSERT INTO t14(a, b) VALUES (NULL, NULL);
+    SELECT count(*) FROM t14;
+}
+expect {
+    0
+}
+
+test gencol_strict_insert_or_replace_not_null_before_type_check_of_default {
+    CREATE TABLE t15(a INT NOT NULL DEFAULT 'x', b INT NOT NULL, g INT AS (b)) STRICT;
+    INSERT OR REPLACE INTO t15(a, b) VALUES (NULL, NULL);
+}
+expect error {
+    NOT NULL constraint failed: t15.b
+}
+
+test gencol_strict_insert_converts_default_before_generated_columns {
+    CREATE TABLE t16(a INT NOT NULL ON CONFLICT REPLACE DEFAULT '5', b REAL NOT NULL ON CONFLICT REPLACE DEFAULT 7, g TEXT AS (a || b) STORED, h TEXT AS (b)) STRICT;
+    INSERT INTO t16(a, b) VALUES (NULL, NULL);
+    SELECT quote(a), quote(b), g, h FROM t16;
+}
+expect {
+    5|7.0|57.0|7.0
+}

@@ -61,7 +61,6 @@ use crate::{
         },
     },
     vdbe::{
-        affinity::Affinity,
         builder::{CursorKey, CursorType, DmlColumnContext, ProgramBuilder, ProgramBuilderOpts},
         insn::{to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn},
         BranchOffset,
@@ -985,7 +984,7 @@ pub(super) fn compile_insert(
         )?;
     }
 
-    emit_notnulls(
+    let can_replace_null = emit_notnulls(
         program,
         &ctx,
         &insertion,
@@ -993,6 +992,21 @@ pub(super) fn compile_insert(
         conversion_plan.converts_before_not_null,
         |column| !column.is_generated(),
     )?;
+
+    // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), a DEFAULT is
+    // converted after all the NOT NULL checks, so that another NOT NULL
+    // constraint skips the row or fails before the type error of a DEFAULT.
+    // Without an early conversion, the final one converts the DEFAULT.
+    if conversion_plan.converts_before_not_null && can_replace_null {
+        emit_input_conversion(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &layout,
+            StatementValues::Given,
+        )?;
+    }
 
     if insertion.has_generated_columns() {
         compute_generated_columns(
@@ -2132,6 +2146,9 @@ fn reload_autoincrement_state(program: &mut ProgramBuilder, meta: AutoincMeta) {
     );
 }
 
+/// Emits the NOT NULL checks of the columns that `include_column` picks.
+/// Returns whether a check can put a DEFAULT in place of a NULL. The caller
+/// converts the DEFAULT to the type of its column.
 fn emit_notnulls(
     program: &mut ProgramBuilder,
     ctx: &InsertEmitCtx,
@@ -2139,7 +2156,9 @@ fn emit_notnulls(
     resolver: &Resolver,
     row_is_encoded: bool,
     include_column: impl Fn(&Column) -> bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut can_replace_null = false;
+
     for column_mapping in insertion
         .col_mappings
         .iter()
@@ -2182,36 +2201,7 @@ fn emit_notnulls(
                     resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
-                if row_is_encoded && ctx.table.is_strict {
-                    // The input conversion and its type check already ran on
-                    // the original (NULL) value, so the default must go
-                    // through them here, as a value that the statement gives
-                    // does.
-                    emit_input_conversion(
-                        program,
-                        resolver,
-                        ctx.table,
-                        insertion.first_col_register(),
-                        &ctx.table.column_layout()?,
-                        StatementValues::Given,
-                    )?;
-                }
-
-                // When the statement-level Affinity insn already ran on the
-                // original (NULL) value, the substituted default needs the
-                // column affinity applied here, or the table row and the index
-                // keys keep the default's literal type (e.g. text '5' for an INT
-                // column). When the row is converted later, that conversion gives
-                // the default its affinity.
-                let affinity = column_mapping.column.affinity();
-                if row_is_encoded && !ctx.table.is_strict && affinity != Affinity::Blob {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: column_mapping.register,
-                        count: NonZeroUsize::MIN,
-                        affinities: std::iter::once(affinity.aff_mask()).collect(),
-                    });
-                }
-
+                can_replace_null = true;
                 program.preassign_label_to_next_insn(skip_label);
             }
             // OR REPLACE but no DEFAULT, fall through to ABORT behavior
@@ -2288,7 +2278,8 @@ fn emit_notnulls(
             program.preassign_label_to_next_insn(value_not_null);
         }
     }
-    Ok(())
+
+    Ok(can_replace_null)
 }
 
 /// The columns of `table` that an INSERT gives a value to, as PostgreSQL
