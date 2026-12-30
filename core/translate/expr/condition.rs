@@ -1,4 +1,5 @@
 use super::*;
+use crate::translate::main_loop::emit_in_values_index;
 use compact_str::CompactString;
 
 /// Core implementation of IN expression logic that can be used in both conditional and expression contexts.
@@ -16,10 +17,8 @@ use compact_str::CompactString;
 /// means that it cannot be determined if the LHS is contained in the RHS due
 /// to the presence of NULL values.
 ///
-/// Currently, we do a simple full-scan, yet it's not ideal when there are many rows
-/// on RHS. (Check sqlite's in-operator.md)
-///
-/// Algorithm:
+/// A long list of constants is written to a temporary index, see [in_list_uses_index]. For other
+/// lists, the algorithm is:
 /// 1. Set the null-flag to false
 /// 2. For each row in the RHS:
 ///     - Compare LHS and RHS
@@ -52,6 +51,16 @@ pub(super) fn translate_in_list(
     // dest if null should be in ConditionMetadata
     resolver: &Resolver,
 ) -> Result<()> {
+    if in_list_uses_index(program, referenced_tables, lhs, rhs, resolver) {
+        return translate_in_list_with_index(
+            program,
+            referenced_tables,
+            lhs,
+            rhs,
+            condition_metadata,
+            resolver,
+        );
+    }
     let lhs_arity = expr_vector_size(lhs)?;
     let lhs_reg = program.alloc_registers(lhs_arity);
     translate_row_value(
@@ -263,6 +272,75 @@ pub(super) fn translate_in_list(
     // todo: deallocate check_null_reg
 
     Ok(())
+}
+
+/// Whether the test `lhs IN (rhs)` searches a temporary index with the values of the list.
+fn in_list_uses_index(
+    program: &ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    rhs: &[Box<ast::Expr>],
+    resolver: &Resolver,
+) -> bool {
+    let Some(tables) = referenced_tables else {
+        return false;
+    };
+    // SQLite makes an index for three values or more. Here, the comparisons are faster for a short
+    // list, and for a few rows. A scan usually tests many rows. Then the index is not slower for 30
+    // values, also if each row matches. A search usually finds fewer rows. For 100 values, the index
+    // is faster if the program tests about 60 rows.
+    let min_values = if tables.scans_a_table() { 30 } else { 100 };
+    rhs.len() >= min_values
+        && !tables
+            .joined_tables()
+            .iter()
+            .all(|table| table.op.affects_max_1_row())
+        // The code of a schema condition runs for each row that a statement inserts. This is often
+        // one row.
+        && !program.constants_in_place()
+        && expr_vector_size(lhs).is_ok_and(|size| size == 1)
+        && rhs.iter().all(|value| value.is_constant(resolver))
+}
+
+/// Translates `lhs IN (rhs)` for a long list of constants. As in SQLite, the first test writes the
+/// list to a temporary index, and then each test is a search.
+fn translate_in_list_with_index(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    rhs: &[Box<ast::Expr>],
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let context = ExprContext::new(referenced_tables, resolver);
+    let affinity = match in_expr_affinity(lhs, &context) {
+        // As in SQLite, because REAL rounds a large integer of the list.
+        Affinity::Real => Affinity::Numeric,
+        affinity => affinity,
+    };
+    let cursor_id = emit_in_values_index(
+        program,
+        referenced_tables,
+        rhs.iter().map(|value| value.as_ref()),
+        affinity,
+        in_list_collation(lhs, rhs, &context)?,
+        true,
+        resolver,
+    )?;
+    emit_in_test(
+        program,
+        referenced_tables,
+        lhs,
+        false,
+        &InRows {
+            cursor_id,
+            affinities: affinity.aff_mask().encode_utf8(&mut [0; 4]),
+            tests: &[],
+            can_have_null: rhs.iter().any(|value| value.can_be_null()),
+        },
+        condition_metadata,
+        resolver,
+    )
 }
 
 /// The values on the right side of an IN, in a B-tree that the test searches.

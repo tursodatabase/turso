@@ -2142,6 +2142,7 @@ fn translate_in_list_expr(
     )?;
 
     // condition true: set result to 1
+    program.preassign_label_to_next_insn(dest_if_true);
     program.emit_insn(Insn::Integer {
         value: 1,
         dest: tmp,

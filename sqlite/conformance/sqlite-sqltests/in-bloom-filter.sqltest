@@ -1,7 +1,7 @@
 @database :memory:
 
-# The rows of `x IN (SELECT ...)` go to a temporary index and to a Bloom filter. The test searches
-# the index only if the filter can have the value. So the filter must have each value.
+# The rows of `x IN (SELECT ...)` and long lists go to a temporary index and to a Bloom filter. The
+# test searches the index only if the filter can have the value. So the filter must have each value.
 
 setup tables {
     CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, y TEXT, z, i INTEGER);
@@ -20,6 +20,15 @@ setup tables {
 @skip-if sqlite "sqlite3 prints the program in another format"
 test in-filter-is-built-and-tested {
     EXPLAIN SELECT id FROM t WHERE z IN (SELECT z FROM s);
+}
+expect pattern {
+    ^(?s:.*)\|FilterAdd\|(?s:.*)\|Filter\|(?s:.*)$
+}
+
+@setup tables
+@skip-if sqlite "SQLite makes no filter for a list"
+test in-filter-is-built-and-tested-for-a-list {
+    EXPLAIN SELECT id FROM t WHERE z IN (101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132);
 }
 expect pattern {
     ^(?s:.*)\|FilterAdd\|(?s:.*)\|Filter\|(?s:.*)$
