@@ -6634,6 +6634,23 @@ impl BTreeCursor {
         }
     }
 
+    /// Drop the page stack and auxiliary caches so the cursor will re-navigate
+    /// from the root on its next access. This does not save the position: a
+    /// cursor without a saved position can only rewind or seek next, and
+    /// next/prev land on `current_page == -1` and return Done(false).
+    fn drop_page_stack(&mut self) {
+        self.stack.clear();
+        if let Some(balance_state) = self.balance_state.as_deref_mut() {
+            balance_state.sub_state = BalanceSubState::Start;
+            balance_state.balance_info = None;
+        }
+        self.has_record = false;
+        self.noted_payload = NotedPayload::NONE;
+        self.move_to_right_state.1 = None;
+        self.invalidate_count_cache();
+        self.reset_blob_cache();
+    }
+
     pub fn read_page_blocking(&self, page_idx: i64) -> Result<(PageRef, Option<Completion>)> {
         self.pager.io.block(|| self.pager.read_page(page_idx))
     }
@@ -7734,23 +7751,8 @@ impl CursorTrait for BTreeCursor {
         self.skip_advance
     }
 
-    /// Drop the page stack and auxiliary caches so the cursor will re-navigate
-    /// from the root on its next access. Used when saving the position via
-    /// try_save_position_for_external_balance isn't applicable (the peer
-    /// btree was cleared/destroyed, or the position can't be expressed).
-    /// valid_state stays Valid — only rewind/seek-style entry points are safe
-    /// next; next/prev land on `current_page == -1` and return Done(false).
     fn invalidate_btree_cache(&mut self) {
-        self.stack.clear();
-        if let Some(balance_state) = self.balance_state.as_deref_mut() {
-            balance_state.sub_state = BalanceSubState::Start;
-            balance_state.balance_info = None;
-        }
-        self.has_record = false;
-        self.noted_payload = NotedPayload::NONE;
-        self.move_to_right_state.1 = None;
-        self.invalidate_count_cache();
-        self.reset_blob_cache();
+        self.drop_page_stack();
     }
 
     fn note_external_row_write(&mut self, rowid: Option<i64>) {
@@ -7912,7 +7914,7 @@ impl CursorTrait for BTreeCursor {
         // A new cursor has no page stack. Without the pages of the old
         // position, no operation can use that position before the next seek.
         // This also drops the row and a finished count.
-        self.invalidate_btree_cache();
+        self.drop_page_stack();
         self.set_null_flag(false);
         self.invalidate_record();
     }
