@@ -310,7 +310,7 @@ pub(crate) fn translate_check_constraint_jumps(
         program,
         referenced_tables,
         expr,
-        ConditionKind::Operand,
+        ConditionKind::Clause,
         ConditionMetadata {
             jump_if_condition_is_true: true,
             jump_target_when_true: passed_label,
@@ -349,14 +349,17 @@ fn translate_schema_condition_expr(
     Ok(())
 }
 
-/// Where a condition is in the statement.
+/// Which operands of AND and OR a condition skips in a dialect with
+/// [crate::dialect::ValueFacts::and_or_stop_only_at_deciding_operand].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConditionKind {
-    /// A complete WHERE, ON or HAVING clause, the WHEN of a trigger, or a term of the top-level
-    /// AND of such a clause. In every dialect, the first term that is not true ends the clause.
+    /// A WHERE, ON or HAVING clause, or a CHECK. The jumps skip each operand that cannot change
+    /// what the clause does with the row. So they also skip an operand after a NULL, as PostgreSQL
+    /// does for the terms of the top-level AND. For other operands, a statement that fails in
+    /// PostgreSQL can give a result here.
     Clause,
-    /// The condition of CASE, iif() or FILTER, or an operand in another condition. See
-    /// [crate::dialect::ValueFacts::and_or_stop_only_at_deciding_operand].
+    /// Any other condition, for example of CASE or FILTER, or the operand of a truth test. The
+    /// jumps skip an operand only if the operand before it decides the result.
     Operand,
 }
 
@@ -457,7 +460,9 @@ pub(super) fn translate_condition(
             resolver,
         );
     }
-    if jumps_skip_a_computed_operand(expr, referenced_tables, kind, condition_metadata, resolver)? {
+    if kind == ConditionKind::Operand
+        && null_skips_a_computed_operand(expr, referenced_tables, condition_metadata, resolver)?
+    {
         let reg = program.alloc_register();
         translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
         emit_cond_jump(program, condition_metadata, reg);
@@ -474,6 +479,9 @@ pub(super) fn translate_condition(
             let jump_target_when_true = program.allocate_label();
             let null_is_false = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_false;
+            if kind == ConditionKind::Operand {
+                emit_constants_that_can_fail(program, Some(referenced_tables), rhs, resolver)?;
+            }
             translate_condition(
                 program,
                 referenced_tables,
@@ -513,11 +521,14 @@ pub(super) fn translate_condition(
             let jump_target_when_false = program.allocate_label();
             let null_is_true = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_true;
+            if kind == ConditionKind::Operand {
+                emit_constants_that_can_fail(program, Some(referenced_tables), rhs, resolver)?;
+            }
             translate_condition(
                 program,
                 referenced_tables,
                 lhs,
-                ConditionKind::Operand,
+                kind,
                 ConditionMetadata {
                     jump_if_condition_is_true: true,
                     jump_target_when_false,
@@ -535,7 +546,7 @@ pub(super) fn translate_condition(
                 program,
                 referenced_tables,
                 rhs,
-                ConditionKind::Operand,
+                kind,
                 condition_metadata,
                 resolver,
             )
@@ -556,7 +567,7 @@ pub(super) fn translate_condition(
             program,
             referenced_tables,
             inner,
-            ConditionKind::Operand,
+            kind,
             ConditionMetadata {
                 jump_if_condition_is_true: !condition_metadata.jump_if_condition_is_true,
                 jump_target_when_true: condition_metadata.jump_target_when_false,
@@ -576,18 +587,14 @@ pub(super) fn translate_condition(
     }
 }
 
-/// Whether the jumps of the AND or OR `expr` can skip its second operand, although the dialect
-/// computes this operand and that can be observed.
-fn jumps_skip_a_computed_operand(
+/// Whether the jumps of the AND or OR `expr` skip its second operand after a NULL, although the
+/// dialect computes this operand and that can be observed: the operand can fail, or it is volatile.
+fn null_skips_a_computed_operand(
     expr: &ast::Expr,
     referenced_tables: &TableReferences,
-    kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<bool> {
-    if !resolver.facts().values.and_or_stop_only_at_deciding_operand {
-        return Ok(false);
-    }
     let (deciding_target, rhs) = match expr {
         ast::Expr::Binary(_, ast::Operator::And, rhs) => {
             (condition_metadata.jump_target_when_false, rhs)
@@ -597,14 +604,12 @@ fn jumps_skip_a_computed_operand(
         }
         _ => return Ok(false),
     };
-    let ctx = ExprContext::new(Some(referenced_tables), resolver);
-    if contains_failing_constant(rhs, &ctx) {
-        return Ok(true);
-    }
-    let stops_at_null = kind == ConditionKind::Operand
-        && condition_metadata.jump_target_when_null == deciding_target;
-    Ok(stops_at_null
-        && (expression_can_fail_on_input(rhs, &ctx) || expr_is_volatile(rhs, resolver)?))
+    Ok(resolver.facts().values.and_or_stop_only_at_deciding_operand
+        && condition_metadata.jump_target_when_null == deciding_target
+        && (expression_can_fail_on_input(
+            rhs,
+            &ExprContext::new(Some(referenced_tables), resolver),
+        ) || expr_is_volatile(rhs, resolver)?))
 }
 
 /// `expr` without the operands of AND and OR that a known TRUE or FALSE

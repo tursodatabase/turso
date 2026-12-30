@@ -1064,7 +1064,7 @@ fn emit_trigger_when_clause(
         program,
         None,
         &when_expr,
-        ConditionKind::Clause,
+        ConditionKind::Operand,
         skip_label,
         resolver,
     )?;

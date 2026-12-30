@@ -524,24 +524,6 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, ctx: &ExprContext) 
     can_fail
 }
 
-/// Whether `expr` contains a constant that can fail, such as `1 / 0`. A dialect that computes its
-/// constants before the statement runs then fails, also if no row needs this constant.
-// FIXME(pg-const-fold): constant folding in the planner replaces this check. Until then, a constant
-// that can fail and does not, such as `10 / 5`, makes AND and OR compute both operands.
-pub(super) fn contains_failing_constant(expr: &ast::Expr, ctx: &ExprContext) -> bool {
-    let mut found = false;
-    walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        found |= expr.is_constant(ctx.resolver()) && expression_can_fail_on_input(expr, ctx);
-        Ok(if found {
-            WalkControl::SkipChildren
-        } else {
-            WalkControl::Continue
-        })
-    })
-    .expect("walking an expression cannot fail");
-    found
-}
-
 /// Return whether reading a column can fail. A virtual generated column
 /// computes its expression on each read. In a STRICT table the read then also
 /// converts the value to the type of the column, which can fail.

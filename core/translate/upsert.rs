@@ -700,7 +700,7 @@ pub(super) fn emit_upsert(
                     program,
                     Some(&do_update.tables),
                     pred,
-                    ConditionKind::Clause,
+                    ConditionKind::Operand,
                     ctx.loop_labels.row_done,
                     resolver,
                 )
