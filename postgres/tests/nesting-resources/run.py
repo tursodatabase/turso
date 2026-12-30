@@ -118,8 +118,9 @@ def cases():
     for depth in (1, 4, 8, 12, 16, 18):
         yield "prepare", "case", depth, "SELECT " + "CASE WHEN true THEN " * depth + "1" + " ELSE 0 END" * depth
     for terms in (90, 120, 256, 512):
-        yield "execute", "union", terms, "SELECT count(*) FROM (" + \
-            " UNION ALL ".join(["SELECT 1"] * terms) + ") s"
+        sql = "SELECT count(*) FROM (" + " UNION ALL ".join(["SELECT 1"] * terms) + ") s"
+        for phase in ("parse", "prepare", "execute"):
+            yield phase, "union", terms, sql
 
 
 def measure(binary, phase, sql, timeout=15):
