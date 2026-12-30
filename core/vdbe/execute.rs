@@ -4142,11 +4142,11 @@ fn op_transaction_inner(
                 // second writer would make reset/drop cleanup hard to get right.
                 // A statement does not count as a writer while its commit waits
                 // for I/O, but the commit must not get only a part of the
-                // changes of a second writer (see `Pager::commit_has_batches`).
+                // changes of a second writer (see `Pager::is_committing`).
                 if statement_writes_db
                     && !conn.is_nested_stmt()
                     && !state.is_writing()
-                    && (connection_is_writing || (mv_store.is_none() && pager.commit_has_batches()))
+                    && (connection_is_writing || (mv_store.is_none() && pager.is_committing()))
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
