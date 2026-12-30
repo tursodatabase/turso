@@ -316,8 +316,10 @@ pub(super) fn bind_insert_statement(
         false
     };
     let gives_default_values = matches!(body, InsertBody::DefaultValues);
+    let all_defaults = gives_default_values && columns.is_empty();
     let default_positions = positions_of_only_defaults(&table, &body);
-    let is_default = |position: usize| default_positions.get(position).copied().unwrap_or(false);
+    let is_default =
+        |position: usize| all_defaults || default_positions.get(position).copied().unwrap_or(false);
     let BoundInsertValues {
         values,
         value_subqueries,
@@ -468,7 +470,13 @@ pub(super) fn bind_insert_statement(
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
         _ => values.len(),
     };
-    let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
+    let targets = bind_insert_columns(
+        &table,
+        columns,
+        num_values,
+        &is_default,
+        &*resolver.catalog.dialect,
+    )?;
     if !overriding_system_value && !connection.writes_stored_values() {
         for (position, target) in targets.iter().enumerate() {
             match target.column(&table) {
@@ -494,9 +502,12 @@ pub(super) fn bind_insert_statement(
         resolver
             .typing
             .assign_insert_source(&mut query.plan, &|position| {
+                // The row computes a generated column. The source has a NULL there, which a
+                // domain can refuse.
                 targets
                     .get(position)
                     .and_then(|target| target.column(&table))
+                    .filter(|column| !column.is_generated())
             })?;
     }
     let columns = InsertColumns::bind(&table, targets, rowid, resolver)?;
@@ -2359,8 +2370,8 @@ pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
 }
 
 /// Tells for each position of a VALUES list whether every row has DEFAULT there. Empty when no
-/// column of `table` needs to know: a `GENERATED ALWAYS AS IDENTITY` column takes no other
-/// value.
+/// column of `table` needs to know: a generated column and a `GENERATED ALWAYS AS IDENTITY`
+/// column take no other value.
 fn positions_of_only_defaults(table: &Table, body: &InsertBody) -> Vec<bool> {
     let InsertBody::Select(select, _) = body else {
         return Vec::new();
@@ -2371,7 +2382,7 @@ fn positions_of_only_defaults(table: &Table, body: &InsertBody) -> Vec<bool> {
     let needs_defaults = table
         .columns()
         .iter()
-        .any(|column| column.identity == Some(ast::IdentityKind::Always));
+        .any(|column| column.is_generated() || column.identity == Some(ast::IdentityKind::Always));
     if !needs_defaults || !select.body.compounds.is_empty() {
         return Vec::new();
     }
@@ -2398,9 +2409,10 @@ fn resolve_defaults_in_row(
         }
         // An omitted column gets the DEFAULT as the schema bound it. Like PostgreSQL,
         // the statement needs no USAGE on what the DEFAULT names.
-        *expr = match insert_target_column(table, columns, i) {
-            Some(col) => column_default_expr(col, resolver)?,
-            None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
+        *expr = match insert_target_column(table, columns, i, &*resolver.catalog.dialect) {
+            Some(col) if !col.is_generated() => column_default_expr(col, resolver)?,
+            // The row computes a generated column, and nothing reads this NULL.
+            _ => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
     Ok(())
@@ -2411,17 +2423,30 @@ fn insert_target_column<'a>(
     table: &'a Table,
     columns: &[ast::Name],
     position: usize,
+    dialect: &dyn crate::Dialect,
 ) -> Option<&'a Column> {
     if columns.is_empty() {
-        return table
-            .columns()
-            .iter()
-            .filter(|c| !c.hidden() && !c.is_generated())
-            .nth(position);
+        return positional_columns(table, dialect)
+            .nth(position)
+            .map(|(_, column)| column);
     }
     columns
         .get(position)
         .and_then(|name| table.get_column_by_name(name.as_str()).map(|(_, col)| col))
+}
+
+/// The columns that the values of an INSERT without a column list go to, in order, each with
+/// its position in the table.
+fn positional_columns<'a>(
+    table: &'a Table,
+    dialect: &dyn crate::Dialect,
+) -> impl Iterator<Item = (usize, &'a Column)> + Clone {
+    let counts_generated = dialect.facts().writes.insert_counts_generated_columns;
+    table
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(move |(_, column)| !column.hidden() && (counts_generated || !column.is_generated()))
 }
 
 /// The value a column takes when a statement writes DEFAULT to it, for a
@@ -2470,11 +2495,8 @@ fn bind_insert_values(
     match body {
         InsertBody::DefaultValues => {
             // Generate default values for the table.
-            values = table
-                .columns()
-                .iter()
-                .filter(|c| !c.hidden() && !c.is_generated())
-                .map(|c| column_default_expr(c, resolver))
+            values = positional_columns(table, &*resolver.catalog.dialect)
+                .map(|(_, column)| column_default_expr(column, resolver))
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
@@ -2525,7 +2547,14 @@ fn bind_insert_values(
                                     // Convert each value to its target column's type.
                                     resolver.typing.assign_insert_value(
                                         expr,
-                                        || insert_target_column(table, columns, position),
+                                        || {
+                                            insert_target_column(
+                                                table,
+                                                columns,
+                                                position,
+                                                &*resolver.catalog.dialect,
+                                            )
+                                        },
                                         Some(&no_tables),
                                     )?;
                                 }
@@ -2907,7 +2936,8 @@ impl InsertColumns {
             .collect();
         for (value_index, target) in targets.iter().enumerate() {
             if let InsertTarget::Column(index) = target {
-                if !table.columns()[*index].is_rowid_alias() {
+                let column = &table.columns()[*index];
+                if !column.is_rowid_alias() && !column.is_generated() {
                     record[*index].value_index.get_or_insert(value_index);
                 }
             }
@@ -2955,19 +2985,19 @@ impl InsertTarget {
     }
 }
 
+/// Returns the column that each value goes to. `is_default` tells for the position of a value
+/// whether every row has DEFAULT there. A generated column takes no other value, and in SQLite
+/// mode it takes no value at all.
 fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
     num_values: usize,
+    is_default: &dyn Fn(usize) -> bool,
     dialect: &dyn crate::Dialect,
 ) -> Result<Vec<InsertTarget>> {
-    let storable = table
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| !col.hidden() && !col.is_generated());
+    let positional = positional_columns(table, dialect);
     let expected = if names.is_empty() {
-        storable.clone().count()
+        positional.clone().count()
     } else {
         names.len()
     };
@@ -2983,23 +3013,32 @@ fn bind_insert_columns(
             return Err(dialect.refusal_error(refusal));
         }
     }
+    let check_generated = |position: usize, column: &Column, name: &str| {
+        let takes_value =
+            dialect.facts().writes.insert_counts_generated_columns && is_default(position);
+        if column.is_generated() && !takes_value {
+            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: name }));
+        }
+        Ok(())
+    };
     if names.is_empty() {
         // With fewer values than columns, the other columns get their defaults.
-        return Ok(storable
+        return positional
             .take(num_values)
-            .map(|(index, _)| InsertTarget::Column(index))
-            .collect());
+            .enumerate()
+            .map(|(position, (index, column))| {
+                check_generated(position, column, &column.name)?;
+                Ok(InsertTarget::Column(index))
+            })
+            .collect();
     }
     names
         .into_iter()
-        .map(|name| {
+        .enumerate()
+        .map(|(position, name)| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
-                if column.is_generated() {
-                    return Err(
-                        dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
-                    );
-                }
+                check_generated(position, column, &key)?;
                 Ok(InsertTarget::Column(index))
             } else if names_row_id(dialect, &key) {
                 Ok(InsertTarget::Rowid(name))
@@ -3137,11 +3176,7 @@ fn rowid_value_index(
     dialect: &dyn crate::Dialect,
 ) -> Option<usize> {
     if columns.is_empty() {
-        table
-            .columns()
-            .iter()
-            .filter(|c| !c.hidden() && !c.is_generated())
-            .position(|c| c.is_rowid_alias())
+        positional_columns(table, dialect).position(|(_, column)| column.is_rowid_alias())
     } else {
         columns
             .iter()

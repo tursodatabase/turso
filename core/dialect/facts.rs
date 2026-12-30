@@ -187,6 +187,12 @@ pub struct WriteFacts {
     /// the NULL, and gives a key that is not given the column DEFAULT.
     pub generates_integer_primary_keys: bool,
 
+    /// Whether a generated column has a place among the values of an INSERT, where it takes only
+    /// DEFAULT. Example: when the second column is generated, PostgreSQL takes
+    /// `INSERT INTO t VALUES (1, DEFAULT, 3)` and SQLite takes `INSERT INTO t VALUES (1, 3)`.
+    /// In SQLite, a column list that names the column is an error, also with DEFAULT.
+    pub insert_counts_generated_columns: bool,
+
     /// Whether a statement converts the new values of a row to the types of their columns before
     /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
     /// the check. SQLite checks NOT NULL first, unless the table is STRICT and has generated
@@ -282,6 +288,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_rejects_row_written_by_same_statement: false,
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
+        insert_counts_generated_columns: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
