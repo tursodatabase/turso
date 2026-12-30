@@ -5484,6 +5484,134 @@ impl Drop for ColumnsMut<'_> {
 }
 
 impl BTreeTable {
+    /// What `self`, a table that a catalog made from its own rows, and
+    /// `of_text`, the same table as the stored text makes it, do not have in
+    /// common. Empty when they are the same table.
+    ///
+    /// The function names each field of the table and of a column. So a new
+    /// field does not compile until it says here whether to compare it.
+    ///
+    /// Some parts are not compared, because the rows cannot say them or say
+    /// them in another way. The comments in the function give the reason for
+    /// each.
+    // FIXME(pg-stored-text): only the PostgreSQL frontend calls this, to check
+    // the table of its catalog rows against the table of the text. Remove
+    // the function when the text is not stored.
+    pub fn differences_from_table_of_text(&self, of_text: &BTreeTable) -> std::vec::Vec<String> {
+        let parts = |table: &BTreeTable| {
+            let BTreeTable {
+                // The caller gives the root page: only `sqlite_schema` has it.
+                root_page: _,
+                name,
+                primary_key_columns,
+                // Whether the statement wrote a constraint with a column or
+                // after the columns. The rows do not keep this.
+                primary_key_placement: _,
+                columns,
+                has_rowid,
+                is_strict,
+                has_autoincrement,
+                unique_sets,
+                foreign_keys,
+                check_constraints,
+                rowid_alias_conflict_clause,
+                // The text has the name of a PRIMARY KEY only when the
+                // statement wrote one. The rows always have the name that
+                // the constraint got.
+                primary_key_constraint_name: _,
+                has_virtual_columns,
+                has_generated_columns,
+                logical_to_physical_map,
+                // The place of the row of the table in `sqlite_schema`.
+                schema_order: _,
+                // The text itself.
+                dialect_sql: _,
+                // A cache that the table fills from its columns.
+                column_dependencies: _,
+            } = table;
+            // `Vec` of this crate can have its own allocator, and an iterator
+            // does not collect into it. So the lists here are of std.
+            let mut parts: std::vec::Vec<(String, String)> = std::vec::Vec::new();
+            parts.push((
+                "the table".to_string(),
+                format!(
+                    "{:?}",
+                    (
+                        name.key(),
+                        primary_key_columns,
+                        has_rowid,
+                        is_strict,
+                        has_autoincrement,
+                        rowid_alias_conflict_clause,
+                        has_virtual_columns,
+                        has_generated_columns,
+                        logical_to_physical_map,
+                    )
+                ),
+            ));
+            parts.push((
+                "the number of columns".to_string(),
+                columns.len().to_string(),
+            ));
+            for (position, column) in columns.iter().enumerate() {
+                parts.push((format!("the column {position}"), column.compared_parts()));
+            }
+            // The name of a UNIQUE constraint and where the statement wrote
+            // it are not compared, for the reasons of the primary key above.
+            let sets: std::vec::Vec<_> = unique_sets
+                .iter()
+                .map(|set| (&set.columns, set.is_primary_key, set.conflict_clause))
+                .collect();
+            parts.push(("the unique sets".to_string(), format!("{sets:?}")));
+            // FIXME(pg-stored-text): `REFERENCES p` without a list of columns
+            // is in the text as it was written, and the engine finds the
+            // columns of `p` when it uses the key. The rows have the columns
+            // that the statement found. So the referenced columns are
+            // compared only when the text has them.
+            let keys: std::vec::Vec<_> = foreign_keys
+                .iter()
+                .zip(&of_text.foreign_keys)
+                .map(|(key, of_text)| {
+                    (
+                        &key.constraint_name,
+                        &key.child_columns,
+                        key.parent_table.key(),
+                        key.parent_namespace,
+                        (!of_text.parent_columns.is_empty()).then_some(&key.parent_columns),
+                        key.on_delete,
+                        key.on_update,
+                        key.deferred,
+                    )
+                })
+                .collect();
+            parts.push((
+                "the foreign keys".to_string(),
+                format!("{:?}", (foreign_keys.len(), keys)),
+            ));
+            // FIXME(pg-stored-text): the text has the CHECKs of the table
+            // before the CHECKs of its columns. The rows have them in the
+            // order of their oids. So the CHECKs are compared without their
+            // order, and only by their names: the rows have the typed tree
+            // of each condition, and the text has it as the statement wrote
+            // it.
+            let mut checks: std::vec::Vec<_> =
+                check_constraints.iter().map(|check| &check.name).collect();
+            checks.sort();
+            parts.push(("the CHECK constraints".to_string(), format!("{checks:?}")));
+            parts
+        };
+        parts(self)
+            .into_iter()
+            .zip(parts(of_text))
+            .filter(|((_, rows), (_, text))| rows != text)
+            .map(|((what, rows), (_, text))| {
+                format!("{what}: the rows give {rows}, the text gives {text}")
+            })
+            .collect()
+    }
+}
+
+impl BTreeTable {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         rules: &'static dyn IdentRules,
@@ -5682,6 +5810,7 @@ impl BTreeTable {
                         typer: dialect.typer(None),
                         search_order: &[],
                         usage_role: &crate::UsageRole::none(),
+                        column_types: None,
                     },
                 )
             }
@@ -6884,11 +7013,14 @@ pub fn create_table(
             // Issue: https://github.com/tursodatabase/turso/issues/3665
             let mut primary_key_desc_columns_constraint = false;
 
-            for ast::ColumnDefinition {
-                col_name,
-                col_type,
-                constraints,
-            } in columns
+            for (
+                position,
+                ast::ColumnDefinition {
+                    col_name,
+                    col_type,
+                    constraints,
+                },
+            ) in columns.iter().enumerate()
             {
                 let name = col_name.as_str().to_string();
                 // Regular sqlite tables have an integer rowid that uniquely identifies a row.
@@ -6939,6 +7071,7 @@ pub fn create_table(
                 // Type the column first. The constraint loop skips COLLATE for a typed column.
                 let value_type = declared_value_type(
                     col_name.as_str(),
+                    position,
                     col_type.as_ref(),
                     constraints,
                     is_strict,
@@ -7784,6 +7917,11 @@ pub struct ColumnTyping<'a> {
     pub search_order: &'a [NamespaceRef],
     /// The role that needs USAGE on the schema of a qualified type, such as `app` in `app.mood`.
     pub usage_role: &'a crate::UsageRole,
+    /// The type of each column of the table, in the order of the columns, when the caller
+    /// has the types already. The typer then looks up no type name. None when the types
+    /// come from the declarations.
+    /// Example: PostgreSQL stores the id of the type of a column in `pg_attribute.atttypid`.
+    pub column_types: Option<&'a [ast::ValueType]>,
 }
 
 /// Whether a single-column PRIMARY KEY is the rowid. The typer decides for typed columns.
@@ -7802,8 +7940,10 @@ fn primary_key_is_row_id(
 }
 
 /// Returns the dialect type of a declared column, or None in SQLite.
+/// `position` is the position of the column in its table, for [ColumnTyping::column_types].
 fn declared_value_type(
     column: &str,
+    position: usize,
     col_type: Option<&ast::Type>,
     constraints: &[ast::NamedColumnConstraint],
     in_strict_table: bool,
@@ -7817,6 +7957,9 @@ fn declared_value_type(
         return Err(LimboError::NotSupported(
             "a STRICT table with typed columns".to_string(),
         ));
+    }
+    if let Some(types) = typing.column_types {
+        return Ok(Some(types[position]));
     }
     let Some(col_type) = col_type else {
         bail_parse_error!("column \"{column}\" has no type");
@@ -7913,6 +8056,65 @@ impl GeneratedType {
 }
 
 impl Column {
+    /// The parts of the column that [BTreeTable::differences_from_table_of_text]
+    /// compares, as text.
+    fn compared_parts(&self) -> String {
+        let Column {
+            name,
+            // The text has the name of the type as the statement wrote it,
+            // with its parameters. The rows have the id of the type, which
+            // `value_type` has.
+            ty_str: _,
+            written_ty_str: _,
+            ty_params: _,
+            default,
+            // The load binds the default after it makes the table.
+            default_bound: _,
+            generated_type,
+            generated_always,
+            identity,
+            // The bit that says UNIQUE is set only for a constraint that the
+            // statement wrote with the column, which the rows do not keep.
+            // The other bits are compared one by one below.
+            info: _,
+            collation,
+            explicit_notnull,
+            notnull_conflict_clause,
+            value_type,
+        } = self;
+        // The rows have the typed tree of an expression, and the text has
+        // the expression as the statement wrote it. So only the kind of a
+        // generated column and that a column has a default are compared.
+        // The default of an identity column is not written: both tables get
+        // it from the sequence of the column, so it is compared whole.
+        let generated = match generated_type {
+            GeneratedType::Virtual { .. } => "virtual",
+            GeneratedType::Stored { .. } => "stored",
+            GeneratedType::NotGenerated => "not generated",
+        };
+        format!(
+            "{:?}",
+            (
+                name,
+                value_type,
+                collation,
+                (
+                    self.affinity(),
+                    self.primary_key(),
+                    self.is_rowid_alias(),
+                    self.notnull(),
+                    self.hidden(),
+                    self.array_dimensions(),
+                ),
+                (explicit_notnull, notnull_conflict_clause),
+                (generated, generated_always),
+                identity,
+                default.is_some(),
+                identity.is_some().then_some(default),
+            )
+        )
+    }
+
     #[inline]
     pub fn affinity(&self) -> Affinity {
         self.info.affinity()
@@ -8028,8 +8230,13 @@ impl Column {
         let mut primary_key_order = SortOrder::Asc;
         let mut collation = None;
         // Type the column first. The constraint loop skips COLLATE for a typed column.
+        turso_assert!(
+            typing.column_types.is_none(),
+            "the types of the columns of a table are not for one column definition"
+        );
         let value_type = declared_value_type(
             name,
+            0,
             value.col_type.as_ref(),
             &value.constraints,
             flags.contains(FromDefinitionFlags::InStrictTable),

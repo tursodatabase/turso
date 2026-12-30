@@ -273,6 +273,17 @@ impl SchemaStateLoad {
         defaults.check(load.schema(), &state.classes)?;
         state.defaults = Arc::new(defaults);
         state.make_typer(load.schema().namespaces());
+        // The check makes each table a second time, so only a debug build
+        // pays for it. The tests run it on each load.
+        if cfg!(debug_assertions) {
+            crate::table_of_rows::CatalogRows {
+                classes: &state.classes,
+                columns: &self.columns,
+                defaults: &state.defaults,
+                constraints: &state.constraints,
+            }
+            .check_tables(load.schema(), state.typer())?;
+        }
         load.schema_mut()?.dialect_schema = Some(Arc::new(state));
         Ok(())
     }

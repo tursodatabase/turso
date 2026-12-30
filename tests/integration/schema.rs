@@ -58,6 +58,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             typer: SqliteDialect.typer(None),
             search_order: &[],
             usage_role: &usage_role,
+            column_types: None,
         };
         let table = create_table(
             "t",

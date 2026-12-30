@@ -118,6 +118,12 @@ and ADD CONSTRAINT update them. `relnatts` counts the dropped columns too, as
 in PostgreSQL, and `relhasindex` stays true after the last
 index of a table is dropped, as in PostgreSQL before a VACUUM. `relacl` is
 stored with role names, as `pg_namespace.nspacl` is.
+`relfilenode` is 0 for a user relation, where PostgreSQL has the number of
+its file. The one exception is the index of a PRIMARY KEY or UNIQUE
+constraint: its `relfilenode` is the number of the index among the constraint
+indexes of its table, starting at 1. tursopg uses it to find the storage of
+the index. A primary key that is the row id of its table, such as one `int`
+or `bigint` column, has no index of its own, so its `relfilenode` is 0.
 `pg_attribute` is a stored catalog with the 25 PostgreSQL 18 columns and a
 hidden `tableoid`. The stored table has the name, the columns and the indexes
 of PostgreSQL's `pg_attribute`, and it holds the rows of the columns of the

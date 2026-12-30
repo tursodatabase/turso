@@ -17179,6 +17179,7 @@ pub(super) fn op_alter_column(
                         search_order: &search_order,
                         // The statement already checked USAGE for its role.
                         usage_role: &crate::UsageRole::none(),
+                        column_types: None,
                     },
                 )
         });

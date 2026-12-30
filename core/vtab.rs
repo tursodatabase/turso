@@ -232,6 +232,7 @@ impl VirtualTable {
                 typer,
                 search_order: &[],
                 usage_role: &crate::UsageRole::none(),
+                column_types: None,
             };
             let mut column = if typer.is_some() {
                 // HIDDEN marks the column and is not part of the type name, so strip it before

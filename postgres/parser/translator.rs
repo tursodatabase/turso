@@ -1126,29 +1126,13 @@ impl PostgreSQLTranslator {
                 )
             }
         };
-        let sequence = [schema.as_str(), seq_name.as_str()];
         serial_sequences.push(SerialSequence {
             column: column.to_string(),
             schema: schema.clone(),
             name: seq_name.clone(),
             options,
         });
-        // Same form as PostgreSQL: `pg_catalog.nextval('schema.seq'::pg_catalog.regclass)`.
-        Ok(function_call(
-            &qualified_function_name("pg_catalog", "nextval"),
-            vec![ast::Expr::Cast {
-                expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
-                    "'{}'",
-                    crate::sequence_name_text(&sequence).replace('\'', "''")
-                )))),
-                type_name: Some(ast::Type {
-                    namespace: None,
-                    name: "regclass".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                }),
-            }],
-        ))
+        Ok(nextval_of_sequence(&schema, &seq_name))
     }
 
     /// Translates `GENERATED ALWAYS AS (expr) STORED` of a column.
@@ -9049,6 +9033,27 @@ fn deparse_default_expr(node: &pg_query::protobuf::Node) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The default of a serial column or of an identity column: a call of
+/// `nextval` for the sequence `name` of the schema `schema`. It has the form
+/// of PostgreSQL: `pg_catalog.nextval('schema.seq'::pg_catalog.regclass)`.
+pub fn nextval_of_sequence(schema: &str, name: &str) -> ast::Expr {
+    function_call(
+        &qualified_function_name("pg_catalog", "nextval"),
+        vec![ast::Expr::Cast {
+            expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                "'{}'",
+                crate::sequence_name_text(&[schema, name]).replace('\'', "''")
+            )))),
+            type_name: Some(ast::Type {
+                namespace: None,
+                name: "regclass".to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        }],
+    )
 }
 
 fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {

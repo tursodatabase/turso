@@ -30,5 +30,6 @@ mod sequence;
 mod special_date_strings;
 mod sql_functions;
 mod table;
+mod table_of_rows;
 mod type_aliases;
 mod update_from;
