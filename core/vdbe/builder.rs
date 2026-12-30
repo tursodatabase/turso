@@ -46,6 +46,7 @@ use super::{
     explain::ExplainInfo,
     BranchOffset, CursorID, Insn, InsnReference, PrepareContext, PreparedProgram, Program,
 };
+use crate::mvcc::database::read_set::{CommitCheck, CursorMark};
 use crate::translate::eqp::{EqpCteMaterialization, EqpDetail};
 use crate::translate::plan::BitSet;
 use std::num::NonZeroUsize;
@@ -319,6 +320,9 @@ pub struct ProgramBuilder {
     write_databases: BitSet,
     /// Set of attached database IDs that need read transactions.
     read_databases: BitSet,
+    /// What COMMIT checks for the reads of marked cursors. See
+    /// [`PreparedProgram::commit_checks`].
+    commit_checks: CommitChecks,
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
@@ -905,6 +909,7 @@ impl ProgramBuilder {
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
+            commit_checks: CommitChecks::default(),
             mode: BuilderQueryMode::new(query_mode),
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
@@ -1508,6 +1513,7 @@ impl ProgramBuilder {
     pub(crate) fn release_cursor_id(&mut self, cursor_id: usize) {
         turso_assert!(cursor_id < self.next_free_cursor_id);
         turso_assert!(!self.free_cursor_ids.contains(&cursor_id));
+        self.commit_checks.clear(cursor_id);
 
         if cursor_id + 1 == self.next_free_cursor_id {
             self.cursor_ref.pop();
@@ -2547,6 +2553,15 @@ impl ProgramBuilder {
         Ok(schema_cookie)
     }
 
+    /// Marks `cursor_id`, so that COMMIT makes `check` for its reads.
+    pub(crate) fn check_at_commit(
+        &mut self,
+        cursor_id: usize,
+        check: CommitCheck,
+    ) -> Result<(), alloc::TryReserveError> {
+        self.commit_checks.mark(cursor_id, check)
+    }
+
     pub(crate) const fn begin_concurrent_operation(&mut self) {
         self.txn_mode = TransactionMode::Concurrent;
     }
@@ -2938,6 +2953,7 @@ impl ProgramBuilder {
             custom_collations,
             write_databases: self.write_databases,
             read_databases: self.read_databases,
+            commit_checks: self.commit_checks,
             destroys_btree,
             statement_times_at_compile: self.statement_times_at_compile,
         };
@@ -2959,6 +2975,45 @@ impl ProgramBuilder {
             sql,
         )?;
         Ok(Program::from_prepared(Arc::new(prepared)))
+    }
+}
+
+/// What COMMIT checks for the reads of the marked cursors of a program.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CommitChecks {
+    key_existence: BitSet,
+    any_change: BitSet,
+}
+
+impl CommitChecks {
+    /// The mark of `cursor_id`.
+    pub(super) fn mark_of(&self, cursor_id: usize) -> CursorMark {
+        if self.key_existence.get(cursor_id) {
+            CursorMark::Check(CommitCheck::KeyExistence)
+        } else if self.any_change.get(cursor_id) {
+            CursorMark::Check(CommitCheck::AnyChange)
+        } else {
+            CursorMark::TransactionDefault
+        }
+    }
+
+    /// The marked cursors.
+    pub(super) fn cursor_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.key_existence.iter().chain(self.any_change.iter())
+    }
+
+    fn mark(&mut self, cursor_id: usize, check: CommitCheck) -> Result<(), alloc::TryReserveError> {
+        self.clear(cursor_id);
+
+        match check {
+            CommitCheck::KeyExistence => self.key_existence.set(cursor_id),
+            CommitCheck::AnyChange => self.any_change.set(cursor_id),
+        }
+    }
+
+    fn clear(&mut self, cursor_id: usize) {
+        self.key_existence.clear(cursor_id);
+        self.any_change.clear(cursor_id);
     }
 }
 

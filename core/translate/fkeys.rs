@@ -5,6 +5,7 @@ use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::alloc::StatementAllocationSite;
+use crate::mvcc::database::read_set::{ColumnSource, CommitCheck, CursorMark, NewRowCheckColumn};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{
@@ -213,14 +214,25 @@ pub(super) fn affected_parent_fks_for_update(
 
 /// Open a read cursor on an index and return its cursor id.
 #[inline]
-pub(super) fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize) -> usize {
+pub(super) fn open_read_index(
+    program: &mut ProgramBuilder,
+    idx: &Arc<Index>,
+    db: usize,
+    mark: CursorMark,
+) -> Result<usize> {
     let icur = program.alloc_cursor_id(CursorType::BTreeIndex(idx.clone()));
+
+    if let CursorMark::Check(check) = mark {
+        program.check_at_commit(icur, check)?;
+    }
+
     program.emit_insn(Insn::OpenRead {
         cursor_id: icur,
         root_page: idx.root_page,
         db,
     });
-    icur
+
+    Ok(icur)
 }
 
 /// Open a read cursor on a table and return its cursor id.
@@ -229,14 +241,21 @@ pub(super) fn open_read_table(
     program: &mut ProgramBuilder,
     tbl: &Arc<BTreeTable>,
     db: usize,
-) -> usize {
+    mark: CursorMark,
+) -> Result<usize> {
     let tcur = program.alloc_cursor_id(CursorType::BTreeTable(tbl.clone()));
+
+    if let CursorMark::Check(check) = mark {
+        program.check_at_commit(tcur, check)?;
+    }
+
     program.emit_insn(Insn::OpenRead {
         cursor_id: tcur,
         root_page: tbl.root_page,
         db,
     });
-    tcur
+
+    Ok(tcur)
 }
 
 /// Ends the use of `cursor_id`, which a check of `fk_ref` opened on the child
@@ -480,7 +499,24 @@ where
         .iter()
         .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
 
-    let ccur = open_read_table(program, child_tbl, database_id);
+    // With a new-row check, COMMIT checks the new rows of the child table that
+    // can have the key, and the cursor records nothing. Without one, the cursor
+    // records that the scan read the whole table.
+    let new_row_check = new_row_check_columns(program, fk_ref, search, database_id)?;
+    let mark = match &new_row_check {
+        Some(_) => CursorMark::TransactionDefault,
+        None => CursorMark::Check(CommitCheck::AnyChange),
+    };
+    let ccur = open_read_table(program, child_tbl, database_id, mark)?;
+
+    if let Some(columns) = new_row_check {
+        program.emit_insn(Insn::CheckNewRowsAtCommit {
+            cursor_id: ccur,
+            key_start_reg: parent_key_start,
+            columns,
+        });
+    }
+
     let done = program.allocate_label();
     program.emit_insn(Insn::Rewind {
         cursor_id: ccur,
@@ -1582,7 +1618,12 @@ pub(super) fn emit_fk_child_new_key_check(
     }
 
     if fk_ref.parent_uses_rowid {
-        let pcur = open_read_table(program, parent_tbl, database_id);
+        let pcur = open_read_table(
+            program,
+            parent_tbl,
+            database_id,
+            CursorMark::Check(CommitCheck::KeyExistence),
+        )?;
 
         // The first child column holds the rowid, in the stored form of the
         // parent column. Copy it, so that MustBeInt does not change the value
@@ -1635,7 +1676,12 @@ pub(super) fn emit_fk_child_new_key_check(
             .parent_unique_index
             .as_ref()
             .expect("parent unique index required");
-        let icur = open_read_index(program, idx, database_id);
+        let icur = open_read_index(
+            program,
+            idx,
+            database_id,
+            CursorMark::Check(CommitCheck::KeyExistence),
+        )?;
 
         // The probe holds the NEW child key in the order of the parent index
         // columns, in the stored form of the parent columns, with the
@@ -2213,6 +2259,11 @@ fn child_namespace_name(
 /// Compile and emit the action of `fk_ref` as a sub-program: its ON DELETE
 /// action when `ctx` is for a deleted parent row, its ON UPDATE action when
 /// `ctx` is for an updated parent key.
+///
+/// The cursors of the action have no [`CommitCheck`]. The statement
+/// checked the same key before it runs the action, and that check records the
+/// read. The action writes each child row that it finds, so the write set has
+/// these rows.
 fn fire_fk_action(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -2238,6 +2289,68 @@ fn fire_fk_action(
         fk_ref.fk.clone(),
         description,
     )
+}
+
+/// The foreign key columns of `fk_ref` for an [Insn::CheckNewRowsAtCommit] of
+/// the child rows of a key, or None when COMMIT cannot check these rows one by
+/// one. `search` selects how a child key and the key compare. Without a new-row
+/// check, a scan of the child table records that it read the whole table.
+///
+/// COMMIT compares the stored values of a new child row with the key, as the
+/// comparison opcodes do without a conversion. So each child column must be the
+/// rowid or a stored column, the key must compare stored values, and the
+/// comparison must have the SQLite order of values: the comparison function of
+/// a typed dialect can compare stored values in another way.
+fn new_row_check_columns(
+    program: &ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
+    database_id: usize,
+) -> Result<Option<Box<[NewRowCheckColumn]>>> {
+    // Only an MVCC transaction checks its reads, and the temp database never
+    // uses MVCC. For an attached database in the WAL mode, the instruction does
+    // nothing.
+    if !program.is_mvcc_enabled() || database_id == crate::TEMP_DB_ID {
+        return Ok(None);
+    }
+
+    let child_table = &fk_ref.child_table;
+
+    if !child_table.has_rowid {
+        return Ok(None);
+    }
+
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(fk_ref.columns.len())?;
+
+    for column in fk_ref.columns.iter() {
+        match &column.comparison {
+            ForeignKeyComparison::StoredValues => {}
+            ForeignKeyComparison::CastChildToType { .. } => return Ok(None),
+        }
+
+        // A child key matches a parent key when they compare equal under the
+        // collation of the parent column.
+        let collation = match &column.parent.collation {
+            CollationSeq::Text(collation) => *collation,
+            CollationSeq::Dialect(_) => return Ok(None),
+        };
+        let child_column = &child_table.columns()[column.child_pos];
+        let source = if child_column.is_rowid_alias() {
+            ColumnSource::Rowid
+        } else if child_column.is_virtual_generated() {
+            return Ok(None);
+        } else {
+            ColumnSource::Field(child_table.logical_to_physical_column(column.child_pos))
+        };
+        columns.push(NewRowCheckColumn {
+            source,
+            affinity: search.affinity(column),
+            collation,
+        });
+    }
+
+    Ok(Some(columns.into_boxed_slice()))
 }
 
 /// A prepared foreign key step to run after a parent row is deleted: either
@@ -2747,7 +2860,12 @@ where
         seek_columns,
     }) = child_index_for_fk(resolver, database_id, fk_ref, search)
     {
-        let icur = open_read_index(program, &index, database_id);
+        let icur = open_read_index(
+            program,
+            &index,
+            database_id,
+            CursorMark::Check(CommitCheck::KeyExistence),
+        )?;
         index_scan_match_any(
             program,
             icur,

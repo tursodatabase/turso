@@ -2925,6 +2925,10 @@ pub struct PreparedProgram {
     pub(crate) write_databases: BitSet,
     /// Set of attached database indices that need read transactions.
     pub(crate) read_databases: BitSet,
+    /// What COMMIT checks for the reads of marked cursors. In a BEGIN
+    /// CONCURRENT transaction, these cursors record the key ranges that they
+    /// read (see `ReadTracking`).
+    commit_checks: builder::CommitChecks,
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     destroys_btree: bool,
