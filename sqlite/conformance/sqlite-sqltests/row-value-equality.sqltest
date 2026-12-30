@@ -136,6 +136,26 @@ expect {
     1
 }
 
+# In HAVING and ON, the name of a result column can be an alias of TRUE.
+@setup rows
+test row-value-is-an-alias-of-true {
+    SELECT a, TRUE AS q FROM t WHERE a > 0 GROUP BY a HAVING (a, 2) IS (q, 2);
+    SELECT t.id, u.w, TRUE AS q FROM t JOIN u ON (t.a, u.k) IS (q, 1) ORDER BY 1, 2;
+    SELECT t.id, u.w, TRUE AS q FROM t LEFT JOIN u ON (t.id, u.k) IS ((q) COLLATE nocase, 1) WHERE t.id < 3 ORDER BY 1, 2;
+}
+expect {
+    1|1
+    1|10|1
+    1|20|1
+    2|10|1
+    2|20|1
+    4|10|1
+    4|20|1
+    1|10|1
+    1|20|1
+    2||1
+}
+
 # As a comparison of single columns, a row value proves the WHERE of a partial index.
 @setup rows
 test row-value-equality-proves-the-where-of-a-partial-index {

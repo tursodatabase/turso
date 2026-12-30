@@ -14,8 +14,8 @@ use crate::translate::plan::{JoinedTable, OuterQueryReference, Window, WindowFun
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        expr_is_nondeterministic, expr_is_volatile, expr_vector_size, truth_test_rhs, BindScope,
-        WalkControl,
+        expr_is_nondeterministic, expr_is_volatile, expr_vector_size, skip_parens_and_collate,
+        truth_test_rhs, BindScope, WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
@@ -1336,8 +1336,14 @@ fn row_value_len(left: &Expr, operator: ast::Operator, right: &Expr) -> Option<u
     }
     match operator {
         ast::Operator::Equals => Some(left.len()),
-        // `(a, b) IS (TRUE, 1)` compares `a` with 1, but `a IS TRUE` does not.
-        ast::Operator::Is if right.iter().all(|column| truth_test_rhs(column).is_none()) => {
+        // `(a, b) IS (TRUE, 1)` compares `a` with 1, but `a IS TRUE` does not. A name in ON or
+        // HAVING is not resolved yet, and it can be an alias of TRUE.
+        ast::Operator::Is
+            if right.iter().all(|column| {
+                truth_test_rhs(column).is_none()
+                    && !matches!(skip_parens_and_collate(column), Expr::Id(_))
+            }) =>
+        {
             Some(left.len())
         }
         _ => None,
