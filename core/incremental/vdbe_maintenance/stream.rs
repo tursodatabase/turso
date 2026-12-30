@@ -6,6 +6,7 @@ use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, InsertFlags, Insn};
 use crate::Result;
+use compact_str::CompactString;
 
 #[derive(Debug, Clone)]
 pub(super) struct EphemeralDelta {
@@ -68,7 +69,7 @@ impl EphemeralDelta {
             key_reg: rowid_reg,
             record_reg,
             flag: InsertFlags::new().is_ephemeral_table_insert(),
-            table_name: String::new(),
+            table_name: CompactString::default(),
         });
     }
 }
@@ -344,7 +345,7 @@ pub(super) fn emit_ephemeral_delta_row(
 /// columns and nothing else.
 pub(super) fn scratch_table(name: &str, num_columns: usize) -> Result<BTreeTable> {
     let columns: crate::alloc::Vec<Column> = (0..num_columns)
-        .map(|i| Column::new_default_text(Some(format!("c{i}")), String::new(), None))
+        .map(|i| Column::new_default_text(format!("c{i}"), String::new(), None))
         .try_collect()?;
     Ok(BTreeTable::new(
         crate::schema::ident::SqliteIdentRules::get(),
@@ -368,10 +369,10 @@ pub(super) fn synthesized_view_table(
     num_view_columns: usize,
 ) -> Result<BTreeTable> {
     let mut columns: crate::alloc::Vec<Column> = (0..num_view_columns)
-        .map(|i| Column::new_default_text(Some(format!("c{i}")), String::new(), None))
+        .map(|i| Column::new_default_text(format!("c{i}"), String::new(), None))
         .try_collect()?;
     columns.try_push(Column::new_default_text(
-        Some("__ivm_weight".to_string()),
+        "__ivm_weight".to_string(),
         String::new(),
         None,
     ))?;

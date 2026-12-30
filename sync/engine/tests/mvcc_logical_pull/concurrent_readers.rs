@@ -1,7 +1,6 @@
 //! What reads on other connections return while pulls and checkpoints run on a WAL database.
-//! Pulls run without the SDK's SyncBusyGate, as they do in the SDK on a WAL database. The SDK
-//! takes the gate for every checkpoint, so each checkpoint here waits for the other connections'
-//! statements to finish and blocks new ones until it ends (`SyncBusyGate` below).
+//! Pulls and checkpoints run without the SDK's SyncBusyGate, as they do in the SDK on a WAL
+//! database.
 //!
 //! Rows are only ever inserted, locally and on the remote:
 //! - a read outside a transaction must contain every row an earlier such read saw;
@@ -11,22 +10,25 @@
 //!
 //! Busy is allowed for the clients: turso_core returns it when another connection holds a lock,
 //! and every client here retries on it. A pull waits for the locks it needs (up to the sync busy
-//! timeout), so it is not retried. A checkpoint has no other connection running, so it must not
-//! return Busy. Each client sleeps 1 ms between operations, so pulls and checkpoints can acquire
-//! their locks. Without the sleep, a client that is always in a transaction makes every pull fail
-//! with Busy, as it would any other writer.
+//! timeout), so it is not retried. A checkpoint also waits: for readers of older snapshots
+//! before it copies the synced frames, and for the locks it needs. It leaves the WAL in place
+//! when the writer's frames or a reader stop the TRUNCATE, so it is not retried either. Each
+//! client sleeps 1 ms between operations, so pulls and checkpoints can acquire their locks.
+//! Without the sleep, a client that is always in a transaction makes every pull fail with Busy,
+//! as it would any other writer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use turso_core::{Connection, LimboError, Value};
-use turso_sync_engine::errors::Error;
 use turso_sync_engine::Result;
 
-use crate::harness::{database_opts, InProcessServer, Remote, Replica};
+use crate::harness::{
+    database_opts, is_busy, retry_on_busy, step_error, InProcessServer, Remote, Replica,
+};
 
 const ROUNDS: usize = 50;
 const PAUSE: Duration = Duration::from_millis(1);
@@ -65,10 +67,6 @@ fn wal_page_pull(checkpoint: bool) -> Result<()> {
 
 const TABLE: &str = "CREATE TABLE t(x TEXT)";
 
-/// This test's replacement for the SDK's SyncBusyGate. Statements on the other connections hold
-/// it for reading; a checkpoint holds it for writing.
-type SyncBusyGate = Arc<RwLock<()>>;
-
 #[derive(Default)]
 struct Flags {
     stop: AtomicBool,
@@ -97,12 +95,9 @@ impl Flags {
 
 fn run(remote: &Remote, replica: &Replica, checkpoint: bool) -> Result<()> {
     let flags = Arc::new(Flags::default());
-    let sync_busy_gate = SyncBusyGate::default();
-    let writer = spawn_writer(replica.connect()?, flags.clone(), sync_busy_gate.clone());
-    let autocommit =
-        spawn_autocommit_reader(replica.connect()?, flags.clone(), sync_busy_gate.clone());
-    let in_txn =
-        spawn_transaction_reader(replica.connect()?, flags.clone(), sync_busy_gate.clone());
+    let writer = spawn_writer(replica.connect()?, flags.clone());
+    let autocommit = spawn_autocommit_reader(replica.connect()?, flags.clone());
+    let in_txn = spawn_transaction_reader(replica.connect()?, flags.clone());
 
     let mut checkpoints = 0;
     for round in 0..ROUNDS {
@@ -111,8 +106,6 @@ fn run(remote: &Remote, replica: &Replica, checkpoint: bool) -> Result<()> {
             .run_pull_or_checkpoint(|| replica.pull())
             .map_err(|e| step_error("pull", round, e))?;
         if checkpoint {
-            // Waiting for the gate is outside the flag: nothing else runs while the checkpoint does.
-            let _sync_busy_gate = sync_busy_gate.write().unwrap();
             flags
                 .run_pull_or_checkpoint(|| replica.checkpoint())
                 .map_err(|e| step_error("checkpoint", round, e))?;
@@ -185,14 +178,12 @@ impl ReaderReport {
 fn spawn_writer(
     conn: Arc<Connection>,
     flags: Arc<Flags>,
-    sync_busy_gate: SyncBusyGate,
 ) -> thread::JoinHandle<Result<WriterReport>> {
     thread::spawn(move || {
         let mut report = WriterReport::default();
         while !flags.stopped() && report.inserted < LOCAL_ROWS {
             let inserted = report.inserted;
-            retry_on_busy(BUSY_LIMIT, || {
-                let _sync_busy_gate = sync_busy_gate.read().unwrap();
+            retry_on_busy(|| {
                 let started_during_pull_or_checkpoint = flags.pull_or_checkpoint_running();
                 conn.execute(format!("INSERT INTO t VALUES ('local-{inserted}')"))?;
                 if started_during_pull_or_checkpoint && flags.pull_or_checkpoint_running() {
@@ -211,17 +202,13 @@ fn spawn_writer(
 fn spawn_autocommit_reader(
     conn: Arc<Connection>,
     flags: Arc<Flags>,
-    sync_busy_gate: SyncBusyGate,
 ) -> thread::JoinHandle<ReaderReport> {
     thread::spawn(move || {
         let mut report = ReaderReport::default();
         let mut seen = BTreeSet::new();
         while !flags.stopped() {
             let started_during_pull_or_checkpoint = flags.pull_or_checkpoint_running();
-            let result = {
-                let _sync_busy_gate = sync_busy_gate.read().unwrap();
-                read(&conn)
-            };
+            let result = read(&conn);
             match result {
                 Ok(rows) => {
                     report.reads += 1;
@@ -250,17 +237,14 @@ fn spawn_autocommit_reader(
 fn spawn_transaction_reader(
     conn: Arc<Connection>,
     flags: Arc<Flags>,
-    sync_busy_gate: SyncBusyGate,
 ) -> thread::JoinHandle<ReaderReport> {
     thread::spawn(move || {
         let mut report = ReaderReport::default();
         while !flags.stopped() {
-            let sync_busy_gate_guard = sync_busy_gate.read().unwrap();
             match conn.execute("BEGIN") {
                 Ok(()) => {}
                 Err(LimboError::Busy) => {
                     report.busy += 1;
-                    drop(sync_busy_gate_guard);
                     thread::sleep(PAUSE);
                     continue;
                 }
@@ -296,36 +280,10 @@ fn spawn_transaction_reader(
                 report.anomaly(format!("COMMIT failed: {error}"));
                 break;
             }
-            drop(sync_busy_gate_guard);
             thread::sleep(PAUSE);
         }
         report
     })
-}
-
-const BUSY_LIMIT: Duration = Duration::from_secs(10);
-
-fn retry_on_busy(limit: Duration, mut operation: impl FnMut() -> Result<()>) -> Result<()> {
-    let started = Instant::now();
-    loop {
-        match operation() {
-            Err(error) if is_busy(&error) && started.elapsed() < limit => {
-                thread::sleep(Duration::from_millis(1));
-            }
-            result => return result,
-        }
-    }
-}
-
-fn step_error(step: &str, round: usize, error: Error) -> Error {
-    Error::DatabaseSyncEngineError(format!("{step} in round {round}: {error:?}"))
-}
-
-fn is_busy(error: &Error) -> bool {
-    match error {
-        Error::TursoError(LimboError::Busy) => true,
-        other => other.to_string().contains("Database is busy"),
-    }
 }
 
 fn read(conn: &Arc<Connection>) -> Result<BTreeSet<String>> {

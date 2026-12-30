@@ -1,26 +1,23 @@
 use crate::turso_assert_eq;
 use crate::{
+    function::{AccumulatorFunc, AggFunc},
+    translate::collate::CollationSeq,
     vdbe::{
         builder::ProgramBuilder,
-        insn::{to_u32, IdxInsertFlags, InsertFlags, Insn},
+        insn::{to_u32, AggStepData, IdxInsertFlags, InsertFlags, Insn},
         BranchOffset,
     },
     Result,
 };
+use compact_str::CompactString;
 
 use crate::ast;
 
 use super::{
     emitter::{LimitCtx, Resolver},
-    expr::{
-        expr_type::{type_of, TypeEnv},
-        translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
-    },
+    expr::{translate_expr, translate_expr_no_constant_opt, NoConstantOptReason},
     expr_context::ExprContext,
-    plan::{
-        Distinctness, QueryDestination, RecursiveCteQueue, ResultSetColumn, SelectPlan,
-        TableReferences,
-    },
+    plan::{Distinctness, QueryDestination, RecursiveCteQueue, SelectPlan},
 };
 
 /// Emits the bytecode for:
@@ -28,7 +25,7 @@ use super::{
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
 #[expect(clippy::too_many_arguments)]
-pub fn emit_select_result(
+pub(super) fn emit_select_result(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &SelectPlan,
@@ -128,17 +125,6 @@ pub fn emit_select_result(
         }
     }
 
-    // Emit ArrayDecode for result columns that produce array blobs.
-    // Array values are stored as record-format blobs internally; decode
-    // them to JSON text for user-facing display.
-    emit_array_decode_for_results(
-        program,
-        &plan.result_columns,
-        &plan.table_references,
-        start_reg,
-        resolver,
-    )?;
-
     // Handle SELECT DISTINCT deduplication
     if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
         let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
@@ -165,7 +151,7 @@ pub fn emit_select_result(
 /// - `start_reg`: First register containing column values
 /// - `num_columns`: Number of columns to emit
 /// - `destination`: Where to send the columns (ResultRow, EphemeralIndex, etc.)
-pub fn emit_columns_to_destination(
+pub(super) fn emit_columns_to_destination(
     program: &mut ProgramBuilder,
     destination: &QueryDestination,
     start_reg: usize,
@@ -253,8 +239,10 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(record_start),
                     count: to_u32(record_count),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(dedupe_index.name.as_str().to_string()),
-                    affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+                    index_name: Some(dedupe_index.name.as_str().into()),
+                    affinity_str: affinity_str
+                        .as_ref()
+                        .map(|s| CompactString::from(s.as_str())),
                 });
                 program.emit_insn(Insn::IdxInsert {
                     cursor_id: *index_cursor_id,
@@ -293,7 +281,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     } else if num_columns > 1 {
@@ -301,7 +289,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns - 1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     }
@@ -312,7 +300,7 @@ pub fn emit_columns_to_destination(
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                     if let Some(skip_row) = skip_row {
                         program.preassign_label_to_next_insn(skip_row);
@@ -324,7 +312,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     }
@@ -339,7 +327,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
             }
@@ -361,7 +349,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(start_reg),
                     count: to_u32(num_columns),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(index.name.as_str().to_string()),
+                    index_name: Some(index.name.as_str().into()),
                     affinity_str: None,
                 });
                 program.emit_insn(Insn::Found {
@@ -390,7 +378,7 @@ pub fn emit_columns_to_destination(
                                 start_reg: to_u32(start_reg),
                                 count: to_u32(num_columns),
                                 dest_reg: to_u32(record_reg),
-                                index_name: Some(table.name.key()),
+                                index_name: Some(table.name.compact_key()),
                                 affinity_str: None,
                             });
                             record_reg
@@ -407,7 +395,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {
@@ -458,7 +446,7 @@ pub fn emit_columns_to_destination(
                         start_reg: to_u32(queue_row_start_reg),
                         count: to_u32(sort_key_column_count + 1 + num_columns),
                         dest_reg: to_u32(record_reg),
-                        index_name: Some(index.name.as_str().to_string()),
+                        index_name: Some(index.name.as_str().into()),
                         affinity_str: None,
                     });
                     program.emit_insn(Insn::IdxInsert {
@@ -525,6 +513,22 @@ pub fn emit_columns_to_destination(
                 extra_amount: num_regs - 1,
             });
         }
+        QueryDestination::ArraySubqueryResult {
+            result_reg,
+            aggregate,
+        } => {
+            turso_assert_eq!(num_columns, 1, "an ARRAY subquery has one column");
+            program.emit_insn(Insn::AggStep {
+                data: Box::new(AggStepData {
+                    acc_reg: *result_reg,
+                    col: start_reg,
+                    delimiter: 0,
+                    func: AccumulatorFunc::Agg(AggFunc::Dialect(aggregate.clone())),
+                    collation: CollationSeq::BINARY,
+                    minmax_keeps_best_reg: None,
+                }),
+            });
+        }
         QueryDestination::RowSet { rowset_reg } => {
             turso_assert_eq!(
                 num_columns,
@@ -544,7 +548,7 @@ pub fn emit_columns_to_destination(
 /// Emits the bytecode for:
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
-pub fn emit_result_row_and_limit(
+pub(super) fn emit_result_row_and_limit(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     result_columns_start_reg: usize,
@@ -572,7 +576,11 @@ pub fn emit_result_row_and_limit(
     Ok(())
 }
 
-pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offset: Option<usize>) {
+pub(super) fn emit_offset(
+    program: &mut ProgramBuilder,
+    jump_to: BranchOffset,
+    reg_offset: Option<usize>,
+) {
     let Some(reg_offset) = &reg_offset else {
         return;
     };
@@ -581,30 +589,4 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
         target_pc: jump_to,
         decrement_by: 1,
     });
-}
-
-/// Emit ArrayDecode for result columns that produce array record blobs.
-/// Array values are stored as record-format blobs internally; this converts
-/// them to JSON text for user-facing display, just before ResultRow.
-pub(crate) fn emit_array_decode_for_results(
-    program: &mut ProgramBuilder,
-    result_columns: &[ResultSetColumn],
-    table_references: &TableReferences,
-    start_reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    if program.flags.reads_stored_values() {
-        return Ok(());
-    }
-    let env = TypeEnv::new(Some(table_references), resolver);
-    for (i, rc) in result_columns.iter().enumerate() {
-        let ty = type_of(&rc.expr, &env);
-        if ty.is_array() {
-            program.emit_insn(Insn::ArrayDecode {
-                reg: start_reg + i,
-                element_output: ty.element_output(resolver.schema()),
-            });
-        }
-    }
-    Ok(())
 }

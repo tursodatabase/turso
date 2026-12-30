@@ -115,6 +115,7 @@ expect {
     Foo_Id_seq
 }
 
+@compat-gap "syntax:create-view"
 test renaming-a-column-keeps-the-column-that-differs-in-case {
     CREATE TABLE rc ("A" int, a int);
     CREATE VIEW rcv AS SELECT "A", a FROM rc;
@@ -127,6 +128,8 @@ expect {
     1|2
     1|2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test dropping-an-index-keeps-the-index-that-differs-in-case {
     CREATE TABLE di (a int);
@@ -218,6 +221,7 @@ expect {
     1
 }
 
+@compat-gap "syntax:create-view"
 test columns-of-a-subquery-keep-the-columns-that-differ-in-case {
     CREATE TABLE sq (a int, "A" int);
     INSERT INTO sq VALUES (1, 2);
@@ -231,6 +235,8 @@ expect {
     1|2
     1|2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test a-star-in-a-subquery-keeps-the-columns-that-differ-in-case {
     CREATE TABLE "T" ("X" int, x int);

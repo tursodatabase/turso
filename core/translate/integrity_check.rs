@@ -23,10 +23,11 @@ use crate::{
     HashSet,
 };
 use crate::{types::StrictType, Result};
+use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
-pub const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
+pub(super) const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
 
 enum BoundIndexColumn {
     Column(usize),
@@ -43,7 +44,7 @@ struct BoundIntegrityIndex {
 }
 
 /// Translate PRAGMA integrity_check.
-pub fn translate_integrity_check(
+pub(super) fn translate_integrity_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -61,7 +62,7 @@ pub fn translate_integrity_check(
 }
 
 /// Translate PRAGMA quick_check.
-pub fn translate_quick_check(
+pub(super) fn translate_quick_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -127,9 +128,9 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: 0,
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
-        description: String::new(),
+        description: CompactString::default(),
     });
     program.preassign_label_to_next_insn(continue_label);
 }
@@ -269,7 +270,7 @@ fn translate_integrity_check_for_schema(
                 }),
                 unmatched_right_rows_plan: None,
                 table: Table::BTree(btree_table.clone()),
-                identifier: btree_table.name.key(),
+                identifier: btree_table.name.compact_key(),
                 has_alias: false,
                 internal_id: table_ref_id,
                 join_info: None,
@@ -280,6 +281,7 @@ fn translate_integrity_check_for_schema(
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
+                permissions: None,
             }],
             vec![],
         );
@@ -346,7 +348,6 @@ fn translate_integrity_check_for_schema(
             value: 1,
         });
 
-        let type_check_table = BTreeTable::type_check_table_ref(btree_table, schema, None);
         // check for NOT NULL columns, plus all non-IPK columns in strict tables
         let checked_columns = btree_table
             .columns()
@@ -354,10 +355,9 @@ fn translate_integrity_check_for_schema(
             .enumerate()
             .filter(|(_, c)| !c.is_rowid_alias()) // nothing to check on IPK cols
             .filter(|(_, c)| c.notnull() || btree_table.is_strict)
-            .map(|(idx, col)| (idx, col, &type_check_table.columns()[idx]))
             .collect::<Vec<_>>();
 
-        for (idx, col, type_check_col) in &checked_columns {
+        for (idx, col) in &checked_columns {
             let col_reg = emit_checked_column(
                 program,
                 resolver,
@@ -368,7 +368,7 @@ fn translate_integrity_check_for_schema(
                 *idx,
             )?;
 
-            let col_name = col.name.as_deref().unwrap_or("");
+            let col_name = col.name.as_str();
             // As in SQLite, a NULL in a NOT NULL column is reported once and
             // skips the type check: a stored NaN reads as NULL but has the
             // REAL serial type, so the type check would report it again.
@@ -396,7 +396,7 @@ fn translate_integrity_check_for_schema(
                     program,
                     &registers,
                     btree_table,
-                    type_check_col,
+                    col,
                     col_name,
                     col_reg,
                     stored_column,
@@ -720,12 +720,12 @@ fn emit_strict_type_check(
     program: &mut ProgramBuilder,
     registers: &Registers,
     btree_table: &Arc<BTreeTable>,
-    type_check_col: &Column,
+    column: &Column,
     col_name: &str,
     col_reg: usize,
     stored_column: Option<(CursorID, usize)>,
 ) -> Result<()> {
-    let value_type = match type_check_col.strict_type(&btree_table.name)? {
+    let value_type = match column.strict_type(&btree_table.name)? {
         StrictType::Stores(storage_class) => storage_class.value_type(),
         StrictType::Any => return Ok(()),
     };
@@ -740,7 +740,7 @@ fn emit_strict_type_check(
     program.emit_string8(
         format!(
             "non-{} value in {}.{}",
-            type_check_col.ty_str.to_ascii_uppercase(),
+            column.ty_str.to_ascii_uppercase(),
             btree_table.name.key(),
             col_name
         ),
@@ -803,13 +803,7 @@ fn emit_checked_column(
             resolver,
         )?;
     } else {
-        emit_stored_column(
-            program,
-            table_cursor_id,
-            column_index,
-            col_value_reg,
-            resolver,
-        )?;
+        emit_stored_column(program, table_cursor_id, column_index, col_value_reg);
     }
     Ok(col_value_reg)
 }

@@ -1005,3 +1005,230 @@ expect {
     1|1
     2|2
 }
+
+# A correlated `count(*)` compared with 0 or 1 by `> 0`, `>= 1`, `<> 0`,
+# `= 0`, `< 1` or `<= 0` asks only whether a row matches. Turso runs these
+# comparisons as a semi-join or an anti-join, like EXISTS and NOT EXISTS.
+# Other comparisons and other subqueries must stay as they are.
+
+setup count_schema {
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k INT);
+    CREATE TABLE c(p_id INT, v TEXT);
+    CREATE INDEX c_p ON c(p_id);
+    INSERT INTO p VALUES (1, 1), (2, 1), (3, 2), (4, NULL), (5, 5);
+    INSERT INTO c VALUES (1, '{"a":1}'), (1, 'bad'), (3, NULL), (NULL, 'x'), (5, '{"a":1}'), (5, '{"a":2}');
+}
+
+@setup count_schema
+test count-comparisons-for-some-rows {
+    SELECT id FROM p
+    WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id) > 0
+      AND (SELECT count(*) FROM c WHERE c.p_id = p.id) >= 1
+      AND (SELECT count(*) FROM c WHERE c.p_id = p.id) <> 0
+      AND 0 < (SELECT count(*) FROM c WHERE c.p_id = p.id)
+      AND 1 <= (SELECT count(*) FROM c WHERE c.p_id = p.id)
+      AND 0 <> (SELECT count(*) FROM c WHERE c.p_id = p.id)
+    ORDER BY id;
+}
+expect {
+    1
+    3
+    5
+}
+
+@setup count_schema
+test count-comparisons-for-no-rows {
+    SELECT id FROM p
+    WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id) = 0
+      AND (SELECT count(*) FROM c WHERE c.p_id = p.id) < 1
+      AND (SELECT count(*) FROM c WHERE c.p_id = p.id) <= 0
+      AND 0 = (SELECT count(*) FROM c WHERE c.p_id = p.id)
+      AND 1 > (SELECT count(*) FROM c WHERE c.p_id = p.id)
+      AND 0 >= (SELECT count(*) FROM c WHERE c.p_id = p.id)
+    ORDER BY id;
+}
+expect {
+    2
+    4
+}
+
+# With the subquery on the right, these comparisons ask more than whether a
+# row matches, or do not depend on the count.
+@setup count_schema
+test count-comparisons-that-are-not-row-tests {
+    SELECT 'gt', id FROM p WHERE 1 < (SELECT count(*) FROM c WHERE c.p_id = p.id)
+    UNION ALL
+    SELECT 'le', id FROM p WHERE 1 >= (SELECT count(*) FROM c WHERE c.p_id = p.id)
+    UNION ALL
+    SELECT 'all', id FROM p WHERE 0 <= (SELECT count(*) FROM c WHERE c.p_id = p.id)
+    UNION ALL
+    SELECT 'none', id FROM p WHERE 0 > (SELECT count(*) FROM c WHERE c.p_id = p.id)
+    UNION ALL
+    SELECT 'two', id FROM p WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id) >= 2
+    ORDER BY 1, 2;
+}
+expect {
+    all|1
+    all|2
+    all|3
+    all|4
+    all|5
+    gt|1
+    gt|5
+    le|2
+    le|3
+    le|4
+    two|1
+    two|5
+}
+
+# These subqueries do not return a plain count(*) of their rows.
+@setup count_schema
+test count-comparisons-on-other-subqueries {
+    SELECT 'limit0', id FROM p WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id LIMIT 0) = 0
+    UNION ALL
+    SELECT 'having', id FROM p
+    WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id HAVING count(*) > 1) > 0
+    UNION ALL
+    SELECT 'filter', id FROM p
+    WHERE (SELECT count(*) FILTER (WHERE c.v IS NOT NULL) FROM c WHERE c.p_id = p.id) > 0
+    UNION ALL
+    SELECT 'column', id FROM p WHERE (SELECT count(c.v) FROM c WHERE c.p_id = p.id) = 0
+    UNION ALL
+    SELECT 'times0', id FROM p WHERE (SELECT count(*) * 0 FROM c WHERE c.p_id = p.id) = 0
+    ORDER BY 1, 2;
+}
+expect {
+    column|2
+    column|3
+    column|4
+    filter|1
+    filter|5
+    having|1
+    having|5
+    times0|1
+    times0|2
+    times0|3
+    times0|4
+    times0|5
+}
+
+# p.k repeats and can be NULL. A NULL key matches no row of c, not even the
+# row whose p_id is NULL.
+@setup count_schema
+test count-comparison-with-repeated-and-null-outer-keys {
+    SELECT id,
+           (SELECT count(*) FROM c WHERE c.p_id = p.k) > 0,
+           (SELECT count(*) FROM c WHERE c.p_id = p.k) = 0
+    FROM p
+    WHERE (SELECT count(*) FROM c WHERE c.p_id = p.k) > 0
+       OR (SELECT count(*) FROM c WHERE c.p_id = p.k) = 0
+    ORDER BY id;
+}
+expect {
+    1|1|0
+    2|1|0
+    3|0|1
+    4|0|1
+    5|1|0
+}
+
+@setup count_schema
+test count-comparison-on-repeated-outer-key {
+    SELECT id FROM p WHERE (SELECT count(*) FROM c WHERE c.p_id = p.k) > 0 ORDER BY id;
+}
+expect {
+    1
+    2
+    5
+}
+
+# The WHERE term reads the count through the alias of a result column.
+@setup count_schema
+test count-comparison-through-a-result-alias {
+    SELECT id, (SELECT count(*) FROM c WHERE c.p_id = p.id) AS n FROM p WHERE n > 0 ORDER BY id;
+}
+expect {
+    1|2
+    3|1
+    5|2
+}
+
+# Each use of the alias n is a copy of the subquery that reads the same table
+# c. Only one copy can become a join, because a table can be in the join only
+# one time.
+@setup count_schema
+test count-comparisons-through-a-repeated-result-alias {
+    SELECT id, (SELECT count(*) FROM c WHERE c.p_id = p.id) AS n FROM p
+    WHERE n = 0 AND n <= 0
+    ORDER BY id;
+}
+expect {
+    2|0
+    4|0
+}
+
+# The count reads every matching row, so it reaches the row that is not JSON
+# after the first match of p.id = 1. A join that stops at the first match
+# would skip that row and hide the error.
+@setup count_schema
+test count-comparison-keeps-the-error-of-a-later-row {
+    SELECT id FROM p
+    WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id AND json_extract(c.v, '$.a') = 1) > 0;
+}
+expect error {
+    malformed JSON
+}
+
+# The same for a row that a FROM clause subquery reads.
+@setup count_schema
+test count-comparison-keeps-the-error-of-a-later-row-of-a-from-subquery {
+    SELECT id FROM p
+    WHERE p.id = 1
+      AND (SELECT count(*)
+           FROM (SELECT p_id FROM c WHERE json_extract(v, '$.a') = 1) AS sub
+           WHERE sub.p_id = p.id) > 0;
+}
+expect error {
+    malformed JSON
+}
+
+# The same for a virtual generated column, which is computed when it is read.
+# ALTER TABLE does not compute the column for the rows that the table holds.
+@setup count_schema
+test count-comparison-keeps-the-error-of-a-later-row-of-a-virtual-column {
+    ALTER TABLE c ADD COLUMN a GENERATED ALWAYS AS (json_extract(v, '$.a')) VIRTUAL;
+    SELECT id FROM p WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id AND c.a = 1) > 0;
+}
+expect error {
+    malformed JSON
+}
+
+# No row of p passes p.id > 100, so the subquery never runs, and neither does
+# the subquery inside it that fails on the row of c that is not JSON.
+@setup count_schema
+test count-comparison-does-not-run-an-inner-subquery-for-no-outer-rows {
+    SELECT id FROM p
+    WHERE p.id > 100
+      AND (SELECT count(*) FROM c
+           WHERE c.p_id = p.id
+             AND c.v = (SELECT json_extract(v, '$') FROM c WHERE p_id IS NULL)) > 0;
+}
+expect {
+}
+
+# In an outer join condition a false comparison keeps the outer row with NULLs.
+@setup count_schema
+test count-comparison-in-left-join-condition {
+    SELECT p.id, x.id
+    FROM p LEFT JOIN p AS x
+      ON x.id = p.id AND (SELECT count(*) FROM c WHERE c.p_id = p.id) > 0
+    ORDER BY p.id;
+}
+expect {
+    1|1
+    2|
+    3|3
+    4|
+    5|5
+}

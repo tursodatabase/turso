@@ -14,13 +14,13 @@ use crate::schema::Schema;
 #[derive(Debug, Clone)]
 pub struct CreateViewStatement {
     /// Whether to use IF NOT EXISTS clause.
-    pub if_not_exists: bool,
+    if_not_exists: bool,
     /// View name.
-    pub view_name: String,
+    view_name: String,
     /// Column names (optional).
-    pub columns: Vec<String>,
+    columns: Vec<String>,
     /// SELECT statement as string.
-    pub select_sql: String,
+    select_sql: String,
 }
 
 impl fmt::Display for CreateViewStatement {
@@ -42,9 +42,9 @@ impl fmt::Display for CreateViewStatement {
 #[derive(Debug, Clone)]
 pub struct DropViewStatement {
     /// Whether to use IF EXISTS clause.
-    pub if_exists: bool,
+    if_exists: bool,
     /// View name.
-    pub view_name: String,
+    view_name: String,
 }
 
 impl fmt::Display for DropViewStatement {

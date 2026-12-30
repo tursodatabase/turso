@@ -1,0 +1,73 @@
+# The ORDER BY of a SELECT DISTINCT names result columns. A term of a type
+# with a collation matches its result column: by the same expression, by
+# the alias and by the column number.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int4, b int4, s text);
+    INSERT INTO t VALUES (10, 1, 'x'), (9, 2, 'y'), (10, 3, 'x');
+}
+
+@setup rows
+test distinct-order-by-the-same-cast {
+    SELECT DISTINCT a::text FROM t ORDER BY a::text;
+}
+expect {
+    10
+    9
+}
+
+@setup rows
+test distinct-order-by-the-alias-of-a-cast {
+    SELECT DISTINCT a::text AS x FROM t ORDER BY x;
+}
+expect {
+    10
+    9
+}
+
+@setup rows
+test distinct-order-by-the-number-of-a-cast {
+    SELECT DISTINCT a::text FROM t ORDER BY 1;
+}
+expect {
+    10
+    9
+}
+
+@setup rows
+test distinct-order-by-a-text-column {
+    SELECT DISTINCT s FROM t ORDER BY s DESC;
+}
+expect {
+    y
+    x
+}
+
+@setup rows
+test distinct-on-a-text-column-with-order-by {
+    SELECT DISTINCT ON (s) s, a FROM t ORDER BY s, a DESC;
+}
+expect {
+    x|10
+    y|9
+}
+
+@setup rows
+test distinct-on-a-cast-with-order-by {
+    SELECT DISTINCT ON (a::text) a::text, b FROM t ORDER BY a::text, b;
+}
+expect {
+    10|1
+    9|2
+}
+
+@setup rows
+test distinct-order-by-a-column-that-is-not-a-result-column-errors {
+    SELECT DISTINCT a FROM t ORDER BY b;
+}
+@sqlstate 42P10
+expect error {
+    for SELECT DISTINCT, ORDER BY expressions must appear in select list
+}

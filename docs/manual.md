@@ -117,6 +117,7 @@ MVCC is a supported journal mode. It has the following limitations:
 * Indexes on `WITHOUT ROWID` tables are not supported.
 * Incremental blob I/O (`blob_open`, `sqlite3_blob_open`) is not supported.
 * If a database is written to using MVCC and then opened again without MVCC, the changes are not visible unless first checkpointed
+* With `PRAGMA foreign_keys = ON`, foreign key checks read only the snapshot of their transaction and do not conflict with other writes. So when `BEGIN CONCURRENT` is used, a transaction that deletes a parent row and another transaction that adds a child row of it can both commit. The child row then has no parent. `PRAGMA foreign_key_check` finds such rows. To prevent this, write the parent row in each transaction that writes a child row, for example with `UPDATE parent SET id = id WHERE id = ?`. See [BEGIN CONCURRENT](sql-reference/statements/transactions.mdx#begin-concurrent).
 
 ## The SQL shell
 
@@ -926,10 +927,13 @@ CREATE INDEX idx_tags ON articles USING fts (tag) WITH (tokenizer = 'raw');
 | Tokenizer | Description | Use Case |
 |-----------|-------------|----------|
 | `default` | Lowercase, punctuation split, 40 char limit | General English text |
+| `ru_stem` | Folds `ё` to `е` before Russian Snowball stemming | Russian text with inflected word forms |
 | `raw` | No tokenization - exact match only | IDs, UUIDs, tags |
 | `simple` | Basic whitespace/punctuation split | Simple text without lowercase |
 | `whitespace` | Split on whitespace only | Space-separated tokens |
 | `ngram` | 2-3 character n-grams | Autocomplete, substring matching |
+
+`ru_stem` also applies this `ё` to `е` folding to JSON string values when selected as the `json_tokenizer`.
 
 ### JSON Fields
 

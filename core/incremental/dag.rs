@@ -29,19 +29,19 @@ use crate::{error::LimboError, Result};
 
 /// Index into [`MaintenanceDag::nodes`]. A node's inputs always have smaller
 /// indices, so iterating `0..nodes.len()` visits the DAG in topological order.
-pub type NodeId = usize;
+pub(super) type NodeId = usize;
 
 /// Base-table namespace needed to bind expressions carried across an
 /// ephemeral operator edge. The physical stream may have one cursor, but its
 /// values retain the logical names from all contributing inputs.
 #[derive(Debug, Clone)]
-pub struct StreamBinding {
-    pub table: Arc<BTreeTable>,
-    pub identifier: String,
+pub(super) struct StreamBinding {
+    pub(super) table: Arc<BTreeTable>,
+    pub(super) identifier: String,
     /// Stable logical binding assigned by the main planner. Physical emitter
     /// phases remap this id mechanically to their local cursor binding; names
     /// are presentation metadata and are never resolved again.
-    pub logical_id: TableInternalId,
+    pub(super) logical_id: TableInternalId,
 }
 
 /// The value layout of an operator's delta stream.
@@ -53,8 +53,8 @@ pub struct StreamSchema {
     /// Canonical expression used by downstream operators to bind each value
     /// slot. Base-table columns without a SQL name cannot be referenced by a
     /// later expression, so their slot deliberately has no expression.
-    pub columns: Vec<Option<ast::Expr>>,
-    pub bindings: Vec<StreamBinding>,
+    pub(super) columns: Vec<Option<ast::Expr>>,
+    pub(super) bindings: Vec<StreamBinding>,
 }
 
 impl StreamSchema {
@@ -74,7 +74,7 @@ pub struct KeyColumn {
     /// leaves open which of them a result shows. The operator then keeps
     /// every exact value of the class with its count, and shows the smallest
     /// one (see `vdbe_maintenance::members`).
-    pub ambiguous: bool,
+    pub(super) ambiguous: bool,
 }
 
 /// Join semantics supported by one maintenance node.
@@ -83,7 +83,7 @@ pub struct KeyColumn {
 /// `A LEFT JOIN B` is `(A JOIN B) UNION ALL pad(A ANTI JOIN B)`, RIGHT pads
 /// `B ANTI JOIN A` instead, and FULL pads both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinKind {
+pub(super) enum JoinKind {
     /// Every pair of input rows that satisfies the ON predicates.
     Inner,
     /// Rows of the first input that some row of the second input matches,
@@ -113,7 +113,7 @@ pub enum JoinKind {
 /// is why the old engine kept a `LogicalSchema` per node.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
-pub enum OpNode {
+pub(super) enum OpNode {
     /// A base table: the leaf of every DAG. Produces the table's captured
     /// transaction delta (or, during population, a full scan), and exposes
     /// its btree as the post-state arrangement a [`OpNode::Join`] probes.
@@ -224,7 +224,7 @@ pub enum OpNode {
 
 impl OpNode {
     /// The input node ids this operator consumes, in order.
-    pub fn inputs(&self) -> &[NodeId] {
+    fn inputs(&self) -> &[NodeId] {
         match self {
             OpNode::Scan { .. } => &[],
             OpNode::Filter { input, .. }
@@ -242,17 +242,17 @@ impl OpNode {
 /// `nodes[i].inputs()` are all `< i`, and `root == nodes.len() - 1`.
 #[derive(Debug, Clone)]
 pub struct MaintenanceDag {
-    pub nodes: Vec<OpNode>,
+    pub(super) nodes: Vec<OpNode>,
     output_schemas: Vec<Arc<StreamSchema>>,
     pub root: NodeId,
 }
 
 impl MaintenanceDag {
-    pub fn output_schema(&self, node: NodeId) -> &Arc<StreamSchema> {
+    pub(super) fn output_schema(&self, node: NodeId) -> &Arc<StreamSchema> {
         &self.output_schemas[node]
     }
 
-    pub fn root_schema(&self) -> &StreamSchema {
+    pub(super) fn root_schema(&self) -> &StreamSchema {
         self.output_schema(self.root).as_ref()
     }
 }
@@ -283,7 +283,7 @@ impl DagBuilder {
         Ok(self.nodes.len() - 1)
     }
 
-    pub fn output_schema(&self, node: NodeId) -> &Arc<StreamSchema> {
+    pub(super) fn output_schema(&self, node: NodeId) -> &Arc<StreamSchema> {
         &self.output_schemas[node]
     }
 
@@ -438,7 +438,7 @@ fn table_stream_columns(
         .iter()
         .enumerate()
         .map(|(column_index, column)| {
-            column.name.as_ref().map(|_| ast::Expr::Column {
+            Some(ast::Expr::Column {
                 database: None,
                 table: logical_id,
                 column: column_index,

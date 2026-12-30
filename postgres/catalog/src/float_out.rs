@@ -31,6 +31,23 @@ pub fn float_numeric_text(value: f64, digits: usize) -> String {
     float_text(&format!("{:.*e}", digits - 1, value), -1000..1000)
 }
 
+/// A float8 as PostgreSQL's `snprintf` writes it for `%g` with a zero-padded
+/// field of `zero_pad_width`: six significant digits, no zeros at the end of the
+/// fraction, and scientific notation when the exponent is below -4 or 6 or more.
+/// NaN and the infinities are written as in [float8_text] and are not padded.
+pub fn printf_g(value: f64, zero_pad_width: usize) -> String {
+    if let Some(text) = float_special_text(value) {
+        return text;
+    }
+    let text = float_text(&format!("{value:.5e}"), -4..6);
+    let (sign, number) = match text.strip_prefix('-') {
+        Some(number) => ("-", number),
+        None => ("", text.as_str()),
+    };
+    let width = zero_pad_width.saturating_sub(sign.len());
+    format!("{sign}{number:0>width$}")
+}
+
 fn float_special_text(value: f64) -> Option<String> {
     if value.is_nan() {
         return Some("NaN".to_string());
@@ -147,6 +164,33 @@ fn float_text(text: &str, plain_exponents: std::ops::Range<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printf_g_is_the_g_conversion_of_postgres_snprintf() {
+        for (value, width, text) in [
+            (0.0, 2, "00"),
+            (-0.0, 2, "-0"),
+            (5.0, 2, "05"),
+            (5.0, 0, "5"),
+            (0.5, 2, "0.5"),
+            (1.5, 2, "1.5"),
+            (-5.0, 2, "-5"),
+            (123456.0, 2, "123456"),
+            (1234567.0, 2, "1.23457e+06"),
+            (1234565.0, 2, "1.23456e+06"),
+            (0.0001, 2, "0.0001"),
+            (0.00001, 2, "1e-05"),
+            (0.000012345678, 2, "1.23457e-05"),
+            (1e30, 2, "1e+30"),
+            (59.999999, 2, "60"),
+            (999999.5, 2, "1e+06"),
+            (f64::NAN, 2, "NaN"),
+            (f64::INFINITY, 2, "Infinity"),
+            (f64::NEG_INFINITY, 2, "-Infinity"),
+        ] {
+            assert_eq!(printf_g(value, width), text, "{value:e} in {width}");
+        }
+    }
 
     #[test]
     fn float8_text_is_postgres_float8_output() {

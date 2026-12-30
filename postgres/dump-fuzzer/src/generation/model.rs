@@ -4,7 +4,7 @@ use std::fmt::{self, Display};
 pub struct Identifier(String);
 
 impl Identifier {
-    pub fn new(name: impl Into<String>) -> Self {
+    pub(super) fn new(name: impl Into<String>) -> Self {
         let name = name.into();
         assert!(
             !name.is_empty() && name.len() <= 63 && !name.contains('\0'),
@@ -13,7 +13,7 @@ impl Identifier {
         Self(name)
     }
 
-    pub fn numbered(prefix: &str, index: usize) -> Self {
+    pub(super) fn numbered(prefix: &str, index: usize) -> Self {
         Self::new(format!("{prefix} {index}"))
     }
 
@@ -23,59 +23,87 @@ impl Identifier {
 }
 
 #[derive(Clone, Debug)]
-pub struct Table {
-    pub name: Identifier,
-    pub index: usize,
-    pub columns: Vec<Column>,
+pub(super) struct Table {
+    pub(super) name: Identifier,
+    pub(super) index: usize,
+    pub(super) columns: Vec<Column>,
 }
 
 #[derive(Clone, Debug)]
-pub struct Column {
-    pub name: Identifier,
-    pub data_type: DataType,
-    pub constraints: Vec<Constraint>,
+pub(super) struct Column {
+    pub(super) name: Identifier,
+    pub(super) data_type: DataType,
+    pub(super) constraints: Vec<Constraint>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum DataType {
+pub(super) enum DataType {
     Integer,
     BigInt,
     Text,
     Boolean,
+    SmallSerial,
+    Serial,
+    BigSerial,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Constraint {
+pub(super) enum Constraint {
     PrimaryKey,
     NotNull,
     Default(i32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Value {
+pub(super) enum Value {
     Null,
     Integer(i64),
     Text(String),
     Boolean(bool),
+    Default,
 }
 
 #[derive(Clone, Debug)]
-pub struct Row(pub Vec<Value>);
+pub(super) struct SequenceOptions {
+    pub(super) start: i64,
+    pub(super) increment: i64,
+    pub(super) min: i64,
+    pub(super) max: i64,
+    pub(super) cycle: bool,
+}
 
 #[derive(Clone, Debug)]
-pub struct IndexKey {
-    pub column: Identifier,
-    pub direction: SortDirection,
+pub(super) struct Sequence {
+    pub(super) name: Identifier,
+    /// The type that `AS` names, or none for the default, bigint.
+    pub(super) data_type: Option<SequenceType>,
+    pub(super) options: Option<SequenceOptions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SortDirection {
+pub(super) enum SequenceType {
+    SmallInt,
+    Integer,
+    BigInt,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Row(pub(super) Vec<Value>);
+
+#[derive(Clone, Debug)]
+pub(super) struct IndexKey {
+    pub(super) column: Identifier,
+    pub(super) direction: SortDirection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SortDirection {
     Ascending,
     Descending,
 }
 
 #[derive(Clone, Debug)]
-pub enum Predicate {
+pub(super) enum Predicate {
     IsNull {
         column: Identifier,
         negated: bool,
@@ -88,13 +116,13 @@ pub enum Predicate {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Comparison {
+pub(super) enum Comparison {
     GreaterOrEqual,
     NotEqual,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
+pub(super) enum Command {
     All,
     Select,
     Insert,
@@ -103,38 +131,47 @@ pub enum Command {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum PolicyMode {
+pub(super) enum PolicyMode {
     Permissive,
     Restrictive,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum RlsAction {
+pub(super) enum RlsAction {
     Enable,
     Force,
     Disable,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum PrivilegeAction {
+pub(super) enum PrivilegeAction {
     Grant,
     Revoke,
 }
 
 #[derive(Clone, Debug)]
-pub struct Policy {
-    pub name: Identifier,
-    pub table: Identifier,
-    pub mode: PolicyMode,
-    pub command: Command,
-    pub using: Option<Predicate>,
-    pub check: Option<Predicate>,
+pub(super) struct Policy {
+    pub(super) name: Identifier,
+    pub(super) table: Identifier,
+    pub(super) mode: PolicyMode,
+    pub(super) command: Command,
+    pub(super) using: Option<Predicate>,
+    pub(super) check: Option<Predicate>,
 }
 
 #[derive(Clone, Debug)]
-pub enum Statement {
+pub(super) enum Statement {
     StandardConformingStrings,
     CreateTable(Table),
+    CreateSequence(Sequence),
+    SequenceNextval {
+        name: Identifier,
+    },
+    SequenceSetval {
+        name: Identifier,
+        value: i64,
+        is_called: bool,
+    },
     Insert {
         table: Identifier,
         row: Row,
@@ -171,26 +208,34 @@ pub enum Statement {
 }
 
 #[derive(Clone, Debug)]
-pub struct Workload(pub Vec<Statement>);
+pub(super) struct Workload(pub(super) Vec<Statement>);
 
 impl Table {
-    pub fn has_primary_key(&self) -> bool {
+    pub(super) fn has_primary_key(&self) -> bool {
         self.columns.iter().any(Column::is_primary_key)
     }
 }
 
 impl Column {
-    pub fn is_primary_key(&self) -> bool {
+    pub(super) fn is_primary_key(&self) -> bool {
         self.constraints
             .iter()
             .any(|c| matches!(c, Constraint::PrimaryKey))
     }
 
-    pub fn is_nullable(&self) -> bool {
-        !self
-            .constraints
-            .iter()
-            .any(|c| matches!(c, Constraint::PrimaryKey | Constraint::NotNull))
+    pub(super) fn is_serial(&self) -> bool {
+        matches!(
+            self.data_type,
+            DataType::SmallSerial | DataType::Serial | DataType::BigSerial
+        )
+    }
+
+    pub(super) fn is_nullable(&self) -> bool {
+        !self.is_serial()
+            && !self
+                .constraints
+                .iter()
+                .any(|c| matches!(c, Constraint::PrimaryKey | Constraint::NotNull))
     }
 }
 
@@ -212,6 +257,36 @@ impl Display for Statement {
                 separated(f, &table.columns)?;
                 f.write_str(")")
             }
+            Self::CreateSequence(sequence) => {
+                write!(f, "CREATE SEQUENCE {}", sequence.name)?;
+                if let Some(data_type) = sequence.data_type {
+                    write!(f, " AS {data_type}")?;
+                }
+                if let Some(options) = &sequence.options {
+                    write!(
+                        f,
+                        " START {} INCREMENT {} MINVALUE {} MAXVALUE {} {}CYCLE",
+                        options.start,
+                        options.increment,
+                        options.min,
+                        options.max,
+                        if options.cycle { "" } else { "NO " }
+                    )?;
+                }
+                Ok(())
+            }
+            Self::SequenceNextval { name } => {
+                write!(f, "SELECT nextval({})", regclass_literal(name))
+            }
+            Self::SequenceSetval {
+                name,
+                value,
+                is_called,
+            } => write!(
+                f,
+                "SELECT setval({}, {value}, {is_called})",
+                regclass_literal(name)
+            ),
             Self::Insert { table, row } => {
                 write!(f, "INSERT INTO {table} VALUES (")?;
                 separated(f, &row.0)?;
@@ -297,6 +372,19 @@ impl Display for DataType {
             Self::BigInt => "BIGINT",
             Self::Text => "TEXT",
             Self::Boolean => "BOOLEAN",
+            Self::SmallSerial => "SMALLSERIAL",
+            Self::Serial => "SERIAL",
+            Self::BigSerial => "BIGSERIAL",
+        })
+    }
+}
+
+impl Display for SequenceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SmallInt => "SMALLINT",
+            Self::Integer => "INTEGER",
+            Self::BigInt => "BIGINT",
         })
     }
 }
@@ -323,6 +411,7 @@ impl Display for Value {
             Self::Null => f.write_str("NULL"),
             Self::Integer(value) => write!(f, "{value}"),
             Self::Boolean(value) => write!(f, "{value}"),
+            Self::Default => f.write_str("DEFAULT"),
             Self::Text(value) => {
                 assert!(!value.contains('\0'), "PostgreSQL text cannot contain NUL");
                 write!(f, "'{}'", value.replace('\'', "''"))
@@ -376,6 +465,10 @@ impl Display for Command {
             Self::Delete => "DELETE",
         })
     }
+}
+
+fn regclass_literal(name: &Identifier) -> String {
+    format!("'{}'", name.to_string().replace('\'', "''"))
 }
 
 fn separated<T: Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {

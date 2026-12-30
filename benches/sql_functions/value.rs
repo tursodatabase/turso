@@ -61,6 +61,12 @@ fn length_long_text(bencher: Bencher) {
 }
 
 #[turso_macros::divan_bench]
+fn length_4k_text(bencher: Bencher) {
+    let value = Value::build_text("x".repeat(4096));
+    bencher.bench_local(|| black_box(black_box(&value).exec_length()));
+}
+
+#[turso_macros::divan_bench]
 fn length_unicode_text(bencher: Bencher) {
     let value = Value::build_text("héllo wörld 你好世界");
     bencher.bench_local(|| black_box(black_box(&value).exec_length()));
@@ -250,6 +256,31 @@ fn instr_blob(bencher: Bencher) {
     bencher.bench_local(|| black_box(black_box(&value).exec_instr(black_box(&pattern))));
 }
 
+#[turso_macros::divan_bench]
+fn instr_long_text_found_late(bencher: Bencher) {
+    let value = Value::build_text("x".repeat(4090) + "needle");
+    let pattern = Value::build_text("needle");
+    bencher.bench_local(|| black_box(black_box(&value).exec_instr(black_box(&pattern))));
+}
+
+#[turso_macros::divan_bench]
+fn instr_long_blob_found_late(bencher: Bencher) {
+    let mut bytes = vec![7u8; 4096];
+    bytes[4090..].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+    let value = Value::from_slice(&bytes).expect(turso_core::alloc::ALLOC_ERR_MSG);
+    let pattern = Value::from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02])
+        .expect(turso_core::alloc::ALLOC_ERR_MSG);
+    bencher.bench_local(|| black_box(black_box(&value).exec_instr(black_box(&pattern))));
+}
+
+#[turso_macros::divan_bench]
+fn instr_long_blob_not_found(bencher: Bencher) {
+    let value = Value::from_slice(&vec![7u8; 4096]).expect(turso_core::alloc::ALLOC_ERR_MSG);
+    let pattern = Value::from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02])
+        .expect(turso_core::alloc::ALLOC_ERR_MSG);
+    bencher.bench_local(|| black_box(black_box(&value).exec_instr(black_box(&pattern))));
+}
+
 // =============================================================================
 // Replace Function
 // =============================================================================
@@ -322,6 +353,24 @@ fn quote_integer(bencher: Bencher) {
 fn quote_blob(bencher: Bencher) {
     let value =
         Value::from_slice(&[0x01, 0x02, 0xAB, 0xCD, 0xEF]).expect(turso_core::alloc::ALLOC_ERR_MSG);
+    bencher.bench_local(|| black_box(black_box(&value).exec_quote()));
+}
+
+#[turso_macros::divan_bench]
+fn quote_long_text_no_quotes(bencher: Bencher) {
+    let value = Value::build_text("x".repeat(4096));
+    bencher.bench_local(|| black_box(black_box(&value).exec_quote()));
+}
+
+#[turso_macros::divan_bench]
+fn quote_long_text_with_quotes(bencher: Bencher) {
+    let value = Value::build_text("x'".repeat(2048));
+    bencher.bench_local(|| black_box(black_box(&value).exec_quote()));
+}
+
+#[turso_macros::divan_bench]
+fn quote_long_blob(bencher: Bencher) {
+    let value = Value::from_slice(&vec![0xABu8; 2048]).expect(turso_core::alloc::ALLOC_ERR_MSG);
     bencher.bench_local(|| black_box(black_box(&value).exec_quote()));
 }
 
@@ -448,6 +497,12 @@ fn hex_text(bencher: Bencher) {
 fn hex_blob(bencher: Bencher) {
     let value =
         Value::from_slice(&[0x01, 0x02, 0xAB, 0xCD, 0xEF]).expect(turso_core::alloc::ALLOC_ERR_MSG);
+    bencher.bench_local(|| black_box(black_box(&value).exec_hex()));
+}
+
+#[turso_macros::divan_bench]
+fn hex_long_blob(bencher: Bencher) {
+    let value = Value::from_slice(&vec![0xABu8; 2048]).expect(turso_core::alloc::ALLOC_ERR_MSG);
     bencher.bench_local(|| black_box(black_box(&value).exec_hex()));
 }
 

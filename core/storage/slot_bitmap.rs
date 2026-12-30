@@ -65,12 +65,12 @@ impl AtomicSlotBitmap {
     }
 
     /// Returns the number of slots that the bitmap tracks.
-    pub fn n_slots(&self) -> u32 {
+    pub(super) fn n_slots(&self) -> u32 {
         self.n_slots
     }
 
     /// Returns whether a slot is currently free (snapshot, may be stale).
-    pub fn is_free(&self, slot: u32) -> bool {
+    pub(super) fn is_free(&self, slot: u32) -> bool {
         if slot >= self.n_slots {
             return false;
         }
@@ -81,7 +81,7 @@ impl AtomicSlotBitmap {
     /// Allocates a single free slot from the bitmap. Lock-free.
     ///
     /// Returns `Some(slot_index)` on success, `None` if all slots are allocated.
-    pub fn alloc_one(&self) -> Option<u32> {
+    pub(super) fn alloc_one(&self) -> Option<u32> {
         let n_words = self.words.len();
         if n_words == 0 {
             return None;
@@ -125,7 +125,7 @@ impl AtomicSlotBitmap {
     }
 
     /// Frees a previously allocated slot. Wait-free (single atomic op).
-    pub fn free_one(&self, slot: u32) {
+    pub(super) fn free_one(&self, slot: u32) {
         turso_assert!(slot < self.n_slots, "free_one out of bounds");
         let (word_idx, bit) = slot_to_word_and_bit(slot);
         let mask = 1u64 << bit;

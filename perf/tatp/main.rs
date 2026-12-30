@@ -24,7 +24,7 @@ use std::{
 use workload::{Kind, Mix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Engine {
+enum Engine {
     Sqlite,
     Turso,
 }
@@ -39,7 +39,7 @@ impl Engine {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum TxnMode {
+enum TxnMode {
     /// WAL journal, one writer at a time: writes start with `BEGIN IMMEDIATE`.
     Immediate,
     /// MVCC journal, every transaction starts with `BEGIN CONCURRENT`.
@@ -242,39 +242,39 @@ const DEFAULT_IO: &str = "io_uring";
 #[cfg(not(target_os = "linux"))]
 const DEFAULT_IO: &str = "syscall";
 
-pub struct PopulateConfig {
-    pub db_path: String,
-    pub subscribers: u64,
-    pub seed: u64,
-    pub mode: TxnMode,
-    pub io: String,
-    pub timeout: Duration,
+struct PopulateConfig {
+    db_path: String,
+    subscribers: u64,
+    seed: u64,
+    mode: TxnMode,
+    io: String,
+    timeout: Duration,
 }
 
 /// What populating wrote, counted back through a fresh connection.
-pub struct TableCounts {
-    pub subscriber: u64,
-    pub access_info: u64,
-    pub special_facility: u64,
-    pub call_forwarding: u64,
+struct TableCounts {
+    subscriber: u64,
+    access_info: u64,
+    special_facility: u64,
+    call_forwarding: u64,
 }
 
-pub struct Config {
-    pub db_path: String,
-    pub subscribers: u64,
-    pub cache_size_mb: u64,
-    pub run: usize,
-    pub connections: usize,
-    pub mix: Mix,
-    pub uniform: bool,
-    pub seed: u64,
-    pub warmup: Duration,
-    pub duration: Duration,
-    pub timeout: Duration,
-    pub mode: TxnMode,
-    pub io: String,
-    pub checkpointer: Option<Duration>,
-    pub group_commit: bool,
+struct Config {
+    db_path: String,
+    subscribers: u64,
+    cache_size_mb: u64,
+    run: usize,
+    connections: usize,
+    mix: Mix,
+    uniform: bool,
+    seed: u64,
+    warmup: Duration,
+    duration: Duration,
+    timeout: Duration,
+    mode: TxnMode,
+    io: String,
+    checkpointer: Option<Duration>,
+    group_commit: bool,
 }
 
 impl Config {
@@ -284,7 +284,7 @@ impl Config {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
+enum Outcome {
     /// Completed and found the rows it looked for.
     Found,
     /// Completed, but the rows were not there. The specification counts
@@ -306,53 +306,53 @@ impl Outcome {
 }
 
 /// One transaction, as its connection saw it.
-pub struct Sample {
+struct Sample {
     /// When it started, from the start of the run.
-    pub started_ns: u64,
+    started_ns: u64,
     /// True during warmup. Kept so the start of a run can be looked at; left
     /// out of every summary and plot.
-    pub warmup: bool,
-    pub kind: Kind,
-    pub outcome: Outcome,
+    warmup: bool,
+    kind: Kind,
+    outcome: Outcome,
     /// How many times it had to start over on a conflict with another
     /// transaction.
-    pub restarts: u32,
+    restarts: u32,
     /// `BEGIN` to the end of `COMMIT` or `ROLLBACK`, restarts included.
-    pub total_ns: u64,
+    total_ns: u64,
 }
 
-pub struct Checkpoint {
+struct Checkpoint {
     /// When it started, from the start of the run.
-    pub at: Duration,
-    pub took: Duration,
+    at: Duration,
+    took: Duration,
 }
 
-pub struct Run {
-    pub subscribers: u64,
-    pub per_connection: Vec<Vec<Sample>>,
-    pub checkpoints: Vec<Checkpoint>,
+struct Run {
+    subscribers: u64,
+    per_connection: Vec<Vec<Sample>>,
+    checkpoints: Vec<Checkpoint>,
     /// Wall time from the first transaction to the last one ending.
-    pub elapsed: Duration,
+    elapsed: Duration,
 }
 
 /// The run's clock, shared by every connection. It starts when the first
 /// one asks for work, after every connection is open and prepared, so setup
 /// does not eat into the measured time.
-pub struct Clock {
+struct Clock {
     start: OnceLock<Instant>,
     stop_at: Duration,
     warmup: Duration,
 }
 
-pub struct Start {
-    pub at: Instant,
+struct Start {
+    at: Instant,
     /// The same, from the start of the run.
-    pub offset: Duration,
-    pub warmup: bool,
+    offset: Duration,
+    warmup: bool,
 }
 
 impl Clock {
-    pub fn new(config: &Config) -> Self {
+    fn new(config: &Config) -> Self {
         Self {
             start: OnceLock::new(),
             stop_at: config.stop_at(),
@@ -360,16 +360,16 @@ impl Clock {
         }
     }
 
-    pub fn started_at(&self) -> Instant {
+    fn started_at(&self) -> Instant {
         *self.start.get_or_init(Instant::now)
     }
 
-    pub fn elapsed(&self) -> Duration {
+    fn elapsed(&self) -> Duration {
         self.start.get().map(Instant::elapsed).unwrap_or_default()
     }
 
     /// The start of the next transaction, or `None` once the run is over.
-    pub fn next(&self) -> Option<Start> {
+    fn next(&self) -> Option<Start> {
         let offset = self.started_at().elapsed();
         if offset >= self.stop_at {
             return None;
@@ -384,7 +384,7 @@ impl Clock {
 
 /// Transactions completed so far, over every connection. The sampler reads
 /// it once a second.
-pub static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     match Cli::parse().command {

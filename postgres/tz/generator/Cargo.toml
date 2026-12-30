@@ -1,0 +1,16 @@
+[package]
+name = "turso_pg_tz_gen"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Builds the time zone data of turso_pg_tz from the tzdata.zi of PostgreSQL"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+tempfile = { workspace = true }

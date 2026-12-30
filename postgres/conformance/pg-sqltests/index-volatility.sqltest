@@ -1,0 +1,32 @@
+# An index expression and the WHERE clause of a partial index must be
+# immutable. PostgreSQL reads the volatility of each function from pg_proc
+# (CheckMutability).
+
+@database :memory:
+
+test index-expression-with-a-volatile-function-is-an-error {
+    CREATE TABLE t (a float8);
+    CREATE INDEX t_r ON t ((a + random()));
+}
+@sqlstate 42P17
+expect error {
+    functions in index expression must be marked IMMUTABLE
+}
+
+test partial-index-with-a-volatile-function-is-an-error {
+    CREATE TABLE t (a float8);
+    CREATE INDEX t_r ON t (a) WHERE a < random();
+}
+@sqlstate 42P17
+expect error {
+    functions in index predicate must be marked IMMUTABLE
+}
+
+test partial-index-with-a-stable-cast-is-an-error {
+    CREATE TABLE t (a timestamptz);
+    CREATE INDEX t_d ON t (a) WHERE a::date > '2026-01-01';
+}
+@sqlstate 42P17
+expect error {
+    functions in index predicate must be marked IMMUTABLE
+}

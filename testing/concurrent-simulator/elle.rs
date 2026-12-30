@@ -33,7 +33,7 @@ impl ElleOp {
     /// Convert to EDN format.
     /// Append: [:append "key" value]
     /// Read: [:r "key" nil] or [:r "key" [1 2 3]]
-    pub fn to_edn(&self) -> String {
+    pub(crate) fn to_edn(&self) -> String {
         match self {
             ElleOp::Append { key, value } => {
                 format!("[:append \"{}\" {}]", escape_edn_string(key), value)
@@ -69,7 +69,7 @@ impl ElleOp {
 
 /// Event types matching Jepsen's expected values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ElleEventType {
+pub(crate) enum ElleEventType {
     /// Operation invoked but not yet completed
     Invoke,
     /// Operation completed successfully
@@ -95,19 +95,19 @@ impl fmt::Display for ElleEventType {
 #[derive(Debug, Clone)]
 pub struct ElleEvent {
     /// Event type (invoke, ok, fail, info)
-    pub event_type: ElleEventType,
+    event_type: ElleEventType,
     /// Operations in this transaction
     pub value: Vec<ElleOp>,
     /// Process ID (fiber_id in our case)
-    pub process: usize,
+    process: usize,
     /// Monotonically increasing event index
-    pub index: u64,
+    index: u64,
 }
 
 impl ElleEvent {
     /// Convert to EDN format.
     /// Example: {:type :ok, :f :txn, :value [[:append "x" 1] [:r "y" [1 2]]], :process 0, :index 5}
-    pub fn to_edn(&self) -> String {
+    fn to_edn(&self) -> String {
         let ops_str: Vec<String> = self.value.iter().map(|op| op.to_edn()).collect();
         format!(
             "{{:type {}, :f :txn, :value [{}], :process {}, :index {}}}",
@@ -172,7 +172,7 @@ impl ElleHistory {
 
     /// Record an info event (crash, etc.).
     #[allow(dead_code)]
-    pub fn record_info(&mut self, process: usize, ops: Vec<ElleOp>) {
+    fn record_info(&mut self, process: usize, ops: Vec<ElleOp>) {
         let event = ElleEvent {
             event_type: ElleEventType::Info,
             value: ops,
@@ -209,13 +209,13 @@ fn escape_edn_string(s: &str) -> String {
 }
 
 /// Number of Elle keys for list-append model (larger space is fine — appends always create version deps).
-pub const ELLE_LIST_APPEND_KEY_COUNT: usize = 10;
+pub(crate) const ELLE_LIST_APPEND_KEY_COUNT: usize = 10;
 
 /// Number of Elle keys for rw-register model (small space increases contention for wfr/wfw edges).
-pub const ELLE_RW_REGISTER_KEY_COUNT: usize = 4;
+pub(crate) const ELLE_RW_REGISTER_KEY_COUNT: usize = 4;
 
 /// Generate an Elle key name from an index.
-pub fn elle_key_name(index: usize) -> String {
+pub(crate) fn elle_key_name(index: usize) -> String {
     format!("k{index}")
 }
 

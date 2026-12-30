@@ -676,7 +676,7 @@ struct Specifier {
 
 /// Info about a generated specifier, kept for argument generation.
 pub struct SpecInfo {
-    pub spec_type: char,
+    spec_type: char,
     pub flags: Vec<char>,
 }
 

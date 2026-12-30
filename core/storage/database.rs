@@ -20,14 +20,14 @@ pub struct IOContext {
 }
 
 impl IOContext {
-    pub fn encryption_context(&self) -> Option<&EncryptionContext> {
+    pub(crate) fn encryption_context(&self) -> Option<&EncryptionContext> {
         match &self.page_transform {
             PageTransform::Codec(codec) => page_codec_encryption_context(codec.as_ref()),
             _ => None,
         }
     }
 
-    pub fn get_reserved_space_bytes(&self) -> u8 {
+    pub(crate) fn get_reserved_space_bytes(&self) -> u8 {
         match &self.page_transform {
             PageTransform::Checksum(ctx) => ctx.required_reserved_bytes(),
             PageTransform::Codec(ctx) => ctx.required_reserved_bytes(),
@@ -35,11 +35,11 @@ impl IOContext {
         }
     }
 
-    pub fn set_encryption(&mut self, encryption_ctx: EncryptionContext) {
+    pub(crate) fn set_encryption(&mut self, encryption_ctx: EncryptionContext) {
         self.page_transform = PageTransform::Codec(page_codec_from_encryption(encryption_ctx));
     }
 
-    pub(crate) fn reset_page_size_in_encryption_ctx(&mut self, page_size: PageSize) {
+    pub(super) fn reset_page_size_in_encryption_ctx(&mut self, page_size: PageSize) {
         let PageTransform::Codec(codec) = &mut self.page_transform else {
             return;
         };
@@ -55,15 +55,15 @@ impl IOContext {
         self.page_transform = PageTransform::Codec(codec);
     }
 
-    pub(crate) fn has_encryption(&self) -> bool {
+    fn has_encryption(&self) -> bool {
         self.encryption_context().is_some()
     }
 
-    pub(crate) fn has_external_page_codec(&self) -> bool {
+    pub(super) fn has_external_page_codec(&self) -> bool {
         matches!(self.page_transform, PageTransform::Codec(_)) && !self.has_encryption()
     }
 
-    pub(crate) fn page_codec_external(&self) -> Option<Arc<dyn PageCodec>> {
+    pub(super) fn page_codec_external(&self) -> Option<Arc<dyn PageCodec>> {
         match &self.page_transform {
             PageTransform::Codec(codec) if !self.has_encryption() => Some(codec.clone()),
             _ => None,
@@ -81,7 +81,7 @@ impl IOContext {
         matches!(self.page_transform, PageTransform::Codec(_))
     }
 
-    pub fn reset_checksum(&mut self) {
+    pub(crate) fn reset_checksum(&mut self) {
         if matches!(self.page_transform, PageTransform::Checksum(_)) {
             self.page_transform = PageTransform::None;
         }
@@ -228,7 +228,7 @@ impl DatabaseStorage for DatabaseFile {
                             }
                         }
                     });
-                let wrapped_completion = Completion::new_read(read_buffer, decode_complete);
+                let wrapped_completion = Completion::new_read_boxed(read_buffer, decode_complete);
                 self.file.pread(pos, wrapped_completion)
             }
             PageTransform::Checksum(ctx) => {
@@ -269,7 +269,7 @@ impl DatabaseStorage for DatabaseFile {
                         }
                     });
 
-                let wrapped_completion = Completion::new_read(read_buffer, verify_complete);
+                let wrapped_completion = Completion::new_read_boxed(read_buffer, verify_complete);
                 self.file.pread(pos, wrapped_completion)
             }
             PageTransform::None => self.file.pread(pos, c),

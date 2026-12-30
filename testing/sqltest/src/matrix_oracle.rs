@@ -17,7 +17,7 @@ use rusqlite::types::ValueRef;
 
 /// Outcome of running one statement against the oracle.
 #[derive(Debug, Clone, PartialEq)]
-pub enum OracleOutcome {
+pub(crate) enum OracleOutcome {
     /// Rows, each pipe-joined with the shared value formatting.
     Rows(Vec<Vec<String>>),
     /// SQLite rejected the statement (prepare- or step-time).
@@ -27,7 +27,7 @@ pub enum OracleOutcome {
 /// Run `setups` then `sql` on a fresh in-memory bundled-SQLite connection.
 /// Setup failures are harness errors (`Err`); statement failures are an
 /// ordinary `OracleOutcome::Error` to be matched against Turso's.
-pub fn run_oracle(setups: &[String], sql: &str) -> Result<OracleOutcome, String> {
+pub(crate) fn run_oracle(setups: &[String], sql: &str) -> Result<OracleOutcome, String> {
     let conn = rusqlite::Connection::open_in_memory()
         .map_err(|e| format!("oracle: failed to open in-memory sqlite: {e}"))?;
     for setup in setups {

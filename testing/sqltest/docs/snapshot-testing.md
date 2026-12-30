@@ -12,6 +12,8 @@ Snapshot tests capture the output of `EXPLAIN QUERY PLAN` and `EXPLAIN` (bytecod
 
 Unlike regular tests that compare query results, snapshot tests validate that the *way* a query executes remains consistent.
 
+A snapshot records every opcode, register and root page, so a change that is not related to the test makes it fail. Use a snapshot only when the test must check the full plan or program. To check one fact, such as an index, an opcode or a name in a comment, write a Rust integration test that asserts only that fact. The testing skill (`.claude/skills/testing/SKILL.md`) lists the assertions.
+
 > **Note:** Snapshot tests currently only run on the **Rust backend**. Other backends (CLI, JS) skip snapshot tests automatically. This is because EXPLAIN output format can differ between backends.
 
 ## Quick Start

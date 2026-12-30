@@ -345,3 +345,51 @@ test after-trigger-child-does-not-cancel-other-deferred-violation {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# A trigger does not fire while it runs, also through a foreign key action.
+# The cascade of the DELETE in the body of c_ad runs the action that fires
+# c_ad, and this action deletes a row of c. c_ad does not fire for this row,
+# so the cascade stops after one level.
+@cross-check-integrity
+test fk-delete-cascade-does-not-fire-a-running-trigger {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE, n);
+    INSERT INTO p VALUES (1, 0), (2, 0), (3, 0);
+    INSERT INTO c VALUES (10, 1, 0), (20, 2, 0), (30, 3, 0);
+    CREATE TRIGGER c_ad AFTER DELETE ON c BEGIN
+        DELETE FROM p WHERE id = OLD.pid + 1;
+    END;
+    DELETE FROM p WHERE id = 1;
+    SELECT * FROM p ORDER BY id;
+    SELECT * FROM c ORDER BY id;
+}
+expect {
+    3|0
+    30|3|0
+}
+
+# The same with ON UPDATE CASCADE: the cascade of the UPDATE in the body of
+# c_au updates a row of c, and c_au does not fire for this row.
+@cross-check-integrity
+test fk-update-cascade-does-not-fire-a-running-trigger {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON UPDATE CASCADE, n);
+    INSERT INTO p VALUES (1, 0), (2, 0), (3, 0);
+    INSERT INTO c VALUES (10, 1, 0), (20, 2, 0), (30, 3, 0);
+    CREATE TRIGGER c_au AFTER UPDATE ON c BEGIN
+        UPDATE p SET id = id + 100 WHERE id = OLD.pid + 1;
+    END;
+    UPDATE p SET id = 101 WHERE id = 1;
+    SELECT * FROM p ORDER BY id;
+    SELECT * FROM c ORDER BY id;
+}
+expect {
+    3|0
+    101|0
+    102|0
+    10|101|0
+    20|102|0
+    30|3|0
+}

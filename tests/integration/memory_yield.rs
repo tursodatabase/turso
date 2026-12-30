@@ -1,8 +1,6 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use turso_core::io::clock::MonotonicInstant;
-use turso_core::io::clock::WallClockInstant;
 use turso_core::io::Clock;
 use turso_core::io::File;
 use turso_core::io::IO;
@@ -34,15 +32,8 @@ impl StepGuardedIO {
     }
 }
 
-impl Clock for StepGuardedIO {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for StepGuardedIO {}
 
 impl IO for StepGuardedIO {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
@@ -326,7 +317,7 @@ fn overflow_delete_yields_for_header_validation_without_internal_step() {
 /// The trigger is mid-transaction cache spilling: a small page cache with
 /// spilling enabled and a single transaction that dirties far more pages
 /// than the cache can hold. The pager spills dirty pages to the WAL via
-/// `WalFile::append_frames_vectored`, which awaits the write with a blocking
+/// `WalFile::write_frames_before_commit`, which awaits the write with a blocking
 /// `io.drain_completions(...)` (core/storage/wal.rs) instead of yielding
 /// `StepResult::IO`. That blocking wait is the bug.
 ///

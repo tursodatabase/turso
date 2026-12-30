@@ -804,6 +804,34 @@ expect {
     NULL
 }
 
+test unhex-multiple-args-first-stop {
+    SELECT quote(unhex('12' || char(0) || '34', ' '));
+}
+expect {
+    X'12'
+}
+
+test unhex-multiple-args-stop-at-nul-in-ignore-set {
+    SELECT quote(unhex('12' || char(0) || '34', char(0)));
+}
+expect {
+    X'12'
+}
+
+test unhex-multiple-args-leading-nul {
+    SELECT quote(unhex(char(0) || '12', ' '));
+}
+expect {
+    X''
+}
+
+test unhex-multiple-args-nul-after-one-digit {
+    SELECT quote(unhex('1' || char(0) || '2', ' '));
+}
+expect {
+    NULL
+}
+
 test trim {
     SELECT trim('   Limbo    ');
 }

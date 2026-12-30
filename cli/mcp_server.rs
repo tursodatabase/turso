@@ -75,17 +75,16 @@ impl StmtClass {
             Stmt::Update(_) => Some(Self::Update),
             Stmt::Delete { .. } => Some(Self::Delete),
             Stmt::AlterTable(_)
-            | Stmt::AlterType { .. }
             | Stmt::CreateIndex { .. }
             | Stmt::CreateTable { .. }
             | Stmt::CreateTrigger { .. }
             | Stmt::CreateView { .. }
             | Stmt::CreateMaterializedView { .. }
             | Stmt::CreateVirtualTable(_)
-            | Stmt::CreateType { .. }
-            | Stmt::CreateDomain { .. }
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
+            | Stmt::CreateFunction { .. }
+            | Stmt::DropFunction { .. }
             | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
             | Stmt::CreateSchema { .. }
@@ -96,10 +95,9 @@ impl StmtClass {
             | Stmt::DropTable { .. }
             | Stmt::DropTrigger { .. }
             | Stmt::DropView { .. }
-            | Stmt::DropType { .. }
-            | Stmt::DropDomain { .. }
             | Stmt::DropSequence { .. }
-            | Stmt::AlterSequenceOwnedBy { .. } => Some(Self::Schema),
+            | Stmt::AlterSequenceOwnedBy { .. }
+            | Stmt::DialectCatalog { .. } => Some(Self::Schema),
             Stmt::Analyze { .. }
             | Stmt::Attach { .. }
             | Stmt::Begin { .. }
@@ -246,7 +244,7 @@ impl TursoMcpServer {
         }
     }
 
-    pub fn run(&self) -> Result<()> {
+    pub(crate) fn run(&self) -> Result<()> {
         let stdout = io::stdout();
         let mut stdout_lock = stdout.lock();
 

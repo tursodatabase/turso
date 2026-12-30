@@ -5,19 +5,29 @@ use crate::ast::{BinOp, Expr, Literal, UnaryOp};
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::error::GenError;
-use crate::functions::{FunctionCategory, FunctionDef};
+use crate::functions::FunctionDef;
 use crate::generate::literal::generate_literal;
 use crate::generate::select::{generate_exists_select, generate_in_select, generate_simple_select};
+use crate::generate::typed::{
+    choose_operand_type, choose_stored_pg_literal, generate_column_pg_literal, generate_typed_expr,
+    pg_like_pattern, stored_literal_table_key,
+};
+use crate::policy::Dialect;
 use crate::schema::{ColumnDef, DataType};
 use crate::trace::{ExprKind, Origin};
 use sql_gen_macros::trace_gen;
 
-/// Generate an expression.
-pub fn generate_expr<C: Capabilities>(
+/// Generate an expression. In the PostgreSQL dialect, the expression has the
+/// type of a column in scope or another PostgreSQL type.
+pub(super) fn generate_expr<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     depth: usize,
 ) -> Result<Expr, GenError> {
+    if generator.policy().dialect == Dialect::Postgres {
+        let want = choose_operand_type(ctx);
+        return generate_typed_expr(generator, ctx, depth, want);
+    }
     let candidates = build_expr_candidates::<C>(generator, ctx, depth)?;
 
     let expr_type = generator
@@ -87,10 +97,6 @@ fn collect_capability_allowed_exprs<C: Capabilities>() -> Vec<ExprKind> {
         candidates.push(ExprKind::WindowFunction);
     }
 
-    // Array expressions (default weight 0)
-    candidates.push(ExprKind::ArrayLiteral);
-    candidates.push(ExprKind::ArraySubscript);
-
     // Always available (but weight 0)
     candidates.push(ExprKind::Collate);
     candidates.push(ExprKind::Raise);
@@ -144,7 +150,7 @@ fn filter_by_depth_validity<C: Capabilities>(
 }
 
 /// Check if an expression kind is valid given the current depth state.
-fn is_expr_valid_for_depth(
+pub(super) fn is_expr_valid_for_depth(
     kind: ExprKind,
     depth: usize,
     max_expr_depth: usize,
@@ -176,9 +182,6 @@ fn is_expr_valid_for_depth(
         // Window functions require depth budget and subquery budget (they contain nested SELECTs conceptually)
         ExprKind::WindowFunction => depth < max_expr_depth,
 
-        // Array expressions require depth budget
-        ExprKind::ArrayLiteral | ExprKind::ArraySubscript => depth < max_expr_depth,
-
         // Collate and Raise require depth budget
         ExprKind::Collate | ExprKind::Raise => depth < max_expr_depth,
     }
@@ -207,8 +210,6 @@ fn dispatch_expr_generation<C: Capabilities>(
         ExprKind::Exists => generate_exists(generator, ctx),
         // Parenthesized is not generated directly - it's just for grouping
         ExprKind::Parenthesized => unreachable!("parenthesized is not generated directly"),
-        ExprKind::ArrayLiteral => generate_array_literal_expr(generator, ctx, depth),
-        ExprKind::ArraySubscript => generate_array_subscript_expr(generator, ctx, depth),
         // Stubs
         ExprKind::WindowFunction => todo!("window function generation"),
         ExprKind::Collate => todo!("COLLATE expression generation"),
@@ -314,7 +315,6 @@ fn generate_binary_op<C: Capabilities>(
         (OpType::Arithmetic, category_weights.arithmetic),
         (OpType::String, category_weights.string),
         (OpType::Bitwise, category_weights.bitwise),
-        (OpType::Array, category_weights.array),
     ];
 
     let op_type = generator.policy().select_weighted(ctx, &candidates)?;
@@ -323,7 +323,6 @@ fn generate_binary_op<C: Capabilities>(
         OpType::Comparison => *ctx.choose(BinOp::comparison()).unwrap(),
         OpType::Logical => *ctx.choose(BinOp::logical()).unwrap(),
         OpType::Arithmetic => *ctx.choose(BinOp::arithmetic()).unwrap(),
-        OpType::Array => *ctx.choose(BinOp::array()).unwrap(),
         OpType::String | OpType::Bitwise => {
             let weights = &generator.policy().binop_weights;
             let ops = if matches!(op_type, OpType::String) {
@@ -343,13 +342,6 @@ fn generate_binary_op<C: Capabilities>(
             generator.policy().select_weighted(ctx, &ops)?
         }
     };
-
-    // For array operators, generate array operands
-    if matches!(op_type, OpType::Array) {
-        let left = generate_array_operand(generator, ctx, depth)?;
-        let right = generate_array_operand(generator, ctx, depth)?;
-        return Ok(Expr::binary_op(ctx, left, op, right));
-    }
 
     if matches!(op, BinOp::Like | BinOp::Glob) {
         return generate_pattern_match(generator, ctx, depth, op);
@@ -428,11 +420,11 @@ fn choose_pattern_column(ctx: &mut Context) -> Option<(Option<String>, String, C
 
 /// Returns the text that LIKE or GLOB sees for `lit`, or `None` for values
 /// whose text form is not worth building a pattern from.
-fn literal_pattern_source(lit: &Literal) -> Option<String> {
+pub(super) fn literal_pattern_source(lit: &Literal) -> Option<String> {
     match lit {
         Literal::Text(s) => Some(s.clone()),
         Literal::Integer(i) => Some(i.to_string()),
-        Literal::Null | Literal::Real(_) | Literal::Blob(_) => None,
+        Literal::Null | Literal::Real(_) | Literal::Blob(_) | Literal::Boolean(_) => None,
     }
 }
 
@@ -443,7 +435,12 @@ fn literal_pattern_source(lit: &Literal) -> Option<String> {
 /// character so that the pattern no longer matches. With an escape character,
 /// literal `%` and `_` in `source` are escaped, and an escaped wildcard is
 /// sometimes added.
-fn build_pattern(ctx: &mut Context, source: &str, op: BinOp, escape: Option<char>) -> String {
+pub(super) fn build_pattern(
+    ctx: &mut Context,
+    source: &str,
+    op: BinOp,
+    escape: Option<char>,
+) -> String {
     let (any, one) = if matches!(op, BinOp::Glob) {
         ('*', '?')
     } else {
@@ -515,45 +512,6 @@ fn flip_ascii_case(c: char) -> char {
     }
 }
 
-/// Generate an array operand for array binary operators.
-/// 60% probability of using an array column from scope, 40% falls back to array literal.
-fn generate_array_operand<C: Capabilities>(
-    generator: &SqlGen<C>,
-    ctx: &mut Context,
-    _depth: usize,
-) -> Result<Expr, GenError> {
-    // Try to pick an array column from scope
-    if ctx.gen_bool_with_prob(0.6) {
-        let array_col_names: Vec<(Option<String>, String)> = ctx
-            .tables_in_scope()
-            .iter()
-            .flat_map(|st| {
-                let qualifier = st.qualifier.clone();
-                st.table
-                    .array_columns()
-                    .map(move |c| (Some(qualifier.clone()), c.name.clone()))
-            })
-            .collect();
-
-        if !array_col_names.is_empty() {
-            let (qualifier, col_name) = ctx.choose(&array_col_names).unwrap().clone();
-            return Ok(Expr::column_ref(ctx, qualifier, col_name));
-        }
-    }
-
-    // Fall back to a simple array literal (don't recurse into generate_array_literal_expr
-    // which calls generate_expr — that can pick ArrayLiteral or BinaryOp(Array) again,
-    // causing exponential stack growth).
-    let config = &generator.policy().literal_config;
-    let size = ctx.gen_range_inclusive(config.array_min_size, config.array_max_size);
-    let mut elements = Vec::with_capacity(size);
-    for _ in 0..size {
-        let lit = generate_literal(ctx, DataType::Integer, generator.policy());
-        elements.push(Expr::literal(ctx, lit));
-    }
-    Ok(Expr::array_literal(ctx, elements))
-}
-
 /// Generate the left operand of a binary operation.
 #[trace_gen(Origin::BinaryOpLeft)]
 fn generate_binop_left<C: Capabilities>(
@@ -581,7 +539,6 @@ enum OpType {
     Arithmetic,
     String,
     Bitwise,
-    Array,
 }
 
 /// Generate a unary operation.
@@ -651,28 +608,6 @@ fn generate_function_arg<C: Capabilities>(
         if func.arg_types.is_empty() {
             let val = ctx.gen_range_inclusive(0, max_val as usize) as i64;
             return Ok(Expr::literal(ctx, Literal::Integer(val)));
-        }
-    }
-
-    // For Array-category functions with ANY arg type, sometimes use an array column ref
-    if func.category == FunctionCategory::Array
-        && func.arg_type_at(arg_index).is_none()
-        && ctx.gen_bool_with_prob(0.5)
-    {
-        let array_col_names: Vec<(Option<String>, String)> = ctx
-            .tables_in_scope()
-            .iter()
-            .flat_map(|st| {
-                let qualifier = st.qualifier.clone();
-                st.table
-                    .array_columns()
-                    .map(move |c| (Some(qualifier.clone()), c.name.clone()))
-            })
-            .collect();
-
-        if !array_col_names.is_empty() {
-            let (qualifier, col_name) = ctx.choose(&array_col_names).unwrap().clone();
-            return Ok(Expr::column_ref(ctx, qualifier, col_name));
         }
     }
 
@@ -861,7 +796,7 @@ fn generate_exists<C: Capabilities>(
 
 /// Generate a WHERE clause condition.
 #[trace_gen(Origin::Where)]
-pub fn generate_condition<C: Capabilities>(
+pub(super) fn generate_condition<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
@@ -873,6 +808,9 @@ pub fn generate_condition<C: Capabilities>(
         if let Some(condition) = generate_indexed_column_condition(generator, ctx) {
             return Ok(condition);
         }
+    }
+    if generator.policy().dialect == Dialect::Postgres {
+        return generate_typed_expr(generator, ctx, 0, DataType::Boolean);
     }
     generate_expr(generator, ctx, 0)
 }
@@ -916,8 +854,8 @@ fn generate_indexed_column_condition<C: Capabilities>(
 
 /// Returns, for each table in scope, the column lists that an index can seek
 /// on: the leading columns of each index, and each PRIMARY KEY or UNIQUE
-/// column. Each entry carries the table name and the qualifier to put in
-/// front of the columns.
+/// column. Each entry carries the key of the table's stored literals and the
+/// qualifier to put in front of the columns.
 fn indexed_column_lists<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &Context,
@@ -930,13 +868,7 @@ fn indexed_column_lists<C: Capabilities>(
         // column name that two tables share is not ambiguous.
         let qualifier =
             (scope.len() > 1 || scoped.qualifier != table.name).then(|| scoped.qualifier.clone());
-        let usable_column = |name: &str| {
-            table
-                .columns
-                .iter()
-                .find(|c| c.name == name && !c.data_type.is_array())
-                .cloned()
-        };
+        let usable_column = |name: &str| table.columns.iter().find(|c| c.name == name).cloned();
         for index in generator
             .schema()
             .indexes_for_table_in_database(&table.name, table.database.as_deref())
@@ -949,12 +881,20 @@ fn indexed_column_lists<C: Capabilities>(
                 .map_while(|name| usable_column(name))
                 .collect();
             if !columns.is_empty() {
-                lists.push((table.name.clone(), qualifier.clone(), columns));
+                lists.push((
+                    stored_literal_table_key(generator.policy(), table),
+                    qualifier.clone(),
+                    columns,
+                ));
             }
         }
         for column in &table.columns {
-            if (column.primary_key || column.unique) && !column.data_type.is_array() {
-                lists.push((table.name.clone(), qualifier.clone(), vec![column.clone()]));
+            if column.primary_key || column.unique {
+                lists.push((
+                    stored_literal_table_key(generator.policy(), table),
+                    qualifier.clone(),
+                    vec![column.clone()],
+                ));
             }
         }
     }
@@ -989,7 +929,8 @@ fn generate_indexed_column_term<C: Capabilities>(
         }
         2 if weights.weight_for(ExprKind::IsNull) > 0 => Expr::is_null(ctx, column_ref, false),
         3 if column.data_type == DataType::Text => {
-            let op = if ctx.gen_bool_with_prob(0.5) {
+            let postgres = generator.policy().dialect == Dialect::Postgres;
+            let op = if postgres || ctx.gen_bool_with_prob(0.5) {
                 BinOp::Like
             } else {
                 BinOp::Glob
@@ -999,6 +940,11 @@ fn generate_indexed_column_term<C: Capabilities>(
                 .and_then(|lit| literal_pattern_source(&lit))
                 .unwrap_or_default();
             let pattern = build_pattern(ctx, &source, op, None);
+            let pattern = if postgres {
+                pg_like_pattern(pattern, None)
+            } else {
+                pattern
+            };
             let pattern = Expr::literal(ctx, Literal::Text(pattern));
             Expr::pattern_match(ctx, column_ref, op, pattern, None)
         }
@@ -1022,55 +968,31 @@ fn generate_column_literal<C: Capabilities>(
     table_name: &str,
     column: &ColumnDef,
 ) -> Expr {
+    let postgres = generator.policy().dialect == Dialect::Postgres;
     let stored = if ctx.gen_bool_with_prob(0.5) {
-        ctx.choose_stored_literal(table_name, &column.name)
+        if postgres {
+            choose_stored_pg_literal(ctx, table_name, column)
+        } else {
+            ctx.choose_stored_literal(table_name, &column.name)
+        }
     } else {
         None
     };
-    let literal =
-        stored.unwrap_or_else(|| generate_literal(ctx, column.data_type, generator.policy()));
+    let literal = stored.unwrap_or_else(|| {
+        if postgres {
+            generate_column_pg_literal(ctx, generator.policy(), table_name, column)
+        } else {
+            generate_literal(ctx, column.data_type, generator.policy())
+        }
+    });
     Expr::literal(ctx, literal)
 }
 
 /// Pick the escape character of a LIKE ... ESCAPE expression.
 #[trace_gen(Origin::LikeEscape)]
-fn generate_like_escape(ctx: &mut Context) -> char {
+pub(super) fn generate_like_escape(ctx: &mut Context) -> char {
     const ESCAPES: [char; 5] = ['!', '\\', '#', '^', 'x'];
     ESCAPES[ctx.gen_range(ESCAPES.len())]
-}
-
-/// Generate an ARRAY[...] literal expression.
-fn generate_array_literal_expr<C: Capabilities>(
-    generator: &SqlGen<C>,
-    ctx: &mut Context,
-    depth: usize,
-) -> Result<Expr, GenError> {
-    let config = &generator.policy().literal_config;
-    let size = ctx.gen_range_inclusive(config.array_min_size, config.array_max_size);
-
-    let mut elements = Vec::with_capacity(size);
-    for _ in 0..size {
-        let elem = generate_expr(generator, ctx, depth + 1)?;
-        elements.push(elem);
-    }
-
-    Ok(Expr::array_literal(ctx, elements))
-}
-
-/// Generate an array subscript expression: expr[index].
-fn generate_array_subscript_expr<C: Capabilities>(
-    generator: &SqlGen<C>,
-    ctx: &mut Context,
-    depth: usize,
-) -> Result<Expr, GenError> {
-    // The array part: either a column ref or an array literal
-    let array_expr = generate_expr(generator, ctx, depth + 1)?;
-
-    // The index: generate a small positive integer
-    let idx_val = ctx.gen_range_inclusive(1, 10) as i64;
-    let index_expr = Expr::literal(ctx, crate::ast::Literal::Integer(idx_val));
-
-    Ok(Expr::array_subscript(ctx, array_expr, index_expr))
 }
 
 #[cfg(test)]
@@ -1228,8 +1150,6 @@ mod tests {
             in_subquery: 0,
             is_null: 0,
             exists: 0,
-            array_literal: 0,
-            array_subscript: 0,
             window_function: 0,
             collate: 0,
             raise: 0,
@@ -1278,8 +1198,6 @@ mod tests {
             in_subquery: 0,
             is_null: 0,
             exists: 0,
-            array_literal: 0,
-            array_subscript: 0,
             window_function: 0,
             collate: 0,
             raise: 0,
@@ -1339,8 +1257,6 @@ mod tests {
             in_subquery: 0,
             is_null: 0,
             exists: 0,
-            array_literal: 0,
-            array_subscript: 0,
             window_function: 0,
             collate: 0,
             raise: 0,
@@ -1398,8 +1314,6 @@ mod tests {
                 in_subquery: 30,
                 is_null: 0,
                 exists: 30,
-                array_literal: 0,
-                array_subscript: 0,
                 window_function: 0,
                 collate: 0,
                 raise: 0,
@@ -1474,8 +1388,6 @@ mod tests {
             in_subquery: 40,
             is_null: 0,
             exists: 40,
-            array_literal: 0,
-            array_subscript: 0,
             window_function: 0,
             collate: 0,
             raise: 0,

@@ -1,0 +1,53 @@
+---
+source: foreign_keys.sqltest
+expression: DELETE FROM tree WHERE id = 1;
+info:
+  statement_type: DELETE
+  tables:
+  - tree
+  setup_blocks:
+  - schema
+  database: ':memory:'
+---
+QUERY PLAN
+`--SEARCH tree USING INTEGER PRIMARY KEY (rowid=?)
+
+BYTECODE
+addr  opcode       p1  p2  p3  p4          p5  comment
+   0  Init          0  34   0               0  Start at 34
+   1  OpenWrite     0  16   0               0  root=16; iDb=0
+   2  OpenWrite     1  17   0               0  root=17; iDb=0
+   3  SeekRowid     0   1  33               0  if (r[1]!=cursor 0 for table tree.rowid) goto 33
+   4  RowId         0   2   0               0  r[2]=tree.rowid
+   5  FkIfZero     16   0   0               0
+   6  Column        0   2   3               0  r[3]=tree.parent_k
+   7  IsNull        3  16   0               0  if (r[3]==NULL) goto 16
+   8  OpenRead      2  17   0  k(2,B)       0  =sqlite_autoindex_tree_1, root=17, iDb=0
+   9  Copy          3   4   0               0  r[4]=r[3]
+  10  Affinity      4   1   0               0  r[4..5] = B
+  11  Found         2  15   4               0  if found goto 15
+  12  Close         2   0   0               0
+  13  FkIfZero     15   0   0               0
+  14  FkCounter    -1   0   0               0
+  15  Close         2   0   0               0
+  16  Column        0   1   5               0  r[5]=tree.k
+  17  IsNull        5  29   0               0  if (r[5]==NULL) goto 29
+  18  OpenRead      3  16   0  k(3,B,B,B)   0  =tree, root=16, iDb=0
+  19  Rewind        3  28   0               0  Rewind  tree
+  20    Column      3   2   6               0  r[6]=tree.parent_k
+  21    IsNull      6  27   0               0  if (r[6]==NULL) goto 27
+  22    Eq          6   5  24  Binary       0  if r[6]==r[5] goto 24
+  23    Goto        0  27   0               0
+  24    RowId       3   7   0               0  r[7]=tree.rowid
+  25    Eq          7   2  27  Binary       0  if r[7]==r[2] goto 27
+  26    FkCounter   1   0   0               0
+  27  Next          3  20   0               0
+  28  Close         3   0   0               0
+  29  Column        0   1   8               0  r[8]=tree.k
+  30  RowId         0   9   0               0  r[9]=tree.rowid
+  31  IdxDelete     1   8   2               1
+  32  Delete        0   0   0  tree         0
+  33  Halt          0   0   0               0
+  34  Transaction   0   2  12               0  iDb=0 tx_mode=Write
+  35  Integer       1   1   0               0  r[1]=1
+  36  Goto          0   1   0               0

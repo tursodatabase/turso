@@ -1,0 +1,74 @@
+@database :memory:
+
+# The name of a table of the query is not a value. SQLite reads the name as
+# a column, and finds none.
+
+setup two-tables {
+    CREATE TABLE t(a);
+    CREATE TABLE u(a);
+    INSERT INTO t VALUES (1);
+}
+
+@setup two-tables
+test table-name-as-a-result-column {
+    SELECT t FROM t;
+}
+expect error {
+    no such column: t
+}
+
+@setup two-tables
+test table-alias-as-a-result-column {
+    SELECT x FROM t AS x;
+}
+expect error {
+    no such column: x
+}
+
+@setup two-tables
+test schema-qualified-table-name-as-a-result-column {
+    SELECT main.t FROM t;
+}
+expect error {
+    no such column: main.t
+}
+
+@setup two-tables
+test table-name-in-a-condition {
+    SELECT a FROM t WHERE t IS NULL;
+}
+expect error {
+    no such column: t
+}
+
+@setup two-tables
+test table-name-as-a-function-argument {
+    SELECT length(t) FROM t;
+}
+expect error {
+    no such column: t
+}
+
+@setup two-tables
+test table-name-as-an-aggregate-argument {
+    SELECT count(u) FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a;
+}
+expect error {
+    no such column: u
+}
+
+@setup two-tables
+test table-name-of-the-outer-query-in-a-subquery {
+    SELECT (SELECT t) FROM t;
+}
+expect error {
+    no such column: t
+}
+
+@setup two-tables
+test table-name-in-returning {
+    INSERT INTO t VALUES (2) RETURNING t;
+}
+expect error {
+    no such column: t
+}

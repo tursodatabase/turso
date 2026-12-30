@@ -12,12 +12,16 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, BranchOffset, CmdContext, CursorType, IdxInsertFlags, InsertFlags, Insn, LimboError,
-    ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, HaltAction,
+    IdxInsertFlags, InsertFlags, Insn, LimboError, Numeric, ProgramBuilder, RegisterOrLiteral,
+    Result, Value, MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
+use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
+
 use crate::catalog_table::Catalog;
-use crate::oids::emit_allocate_oid;
+use crate::error::sqlstate_error;
+use crate::oids::{emit_allocate_oid, FIRST_NORMAL_OBJECT_ID};
 
 /// The cursors of one statement's writes to the stored table of a catalog.
 pub(crate) struct CatalogWriter {
@@ -28,6 +32,9 @@ pub(crate) struct CatalogWriter {
     /// of a catalog that has one. The record of a row holds NULL there, and
     /// the value is the rowid.
     rowid_alias: Option<usize>,
+    /// The position of the column with the oid of the object that a row
+    /// belongs to. None for a table that has no built-in rows.
+    object_oid_column: Option<usize>,
     indexes: Vec<IndexCursor>,
 }
 
@@ -55,16 +62,6 @@ impl RowRegs {
     }
 }
 
-/// What a write does when a unique index already has the key of the row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Duplicates {
-    /// The statement fails, as in PostgreSQL.
-    Refuse,
-    /// The key is added without a check. For a statement that gives the row
-    /// with the same key another key, or deletes it, before it ends.
-    Allow,
-}
-
 impl CatalogWriter {
     /// Opens the stored table of `catalog` in the main database and its
     /// indexes for writing. None when the database has no such table, which
@@ -74,7 +71,28 @@ impl CatalogWriter {
         schema: &Schema,
         catalog: &Catalog,
     ) -> Result<Option<Self>> {
-        Self::open_table(program, schema, catalog.name(), catalog.index_count())
+        let writer = Self::open_table(program, schema, catalog.name(), catalog.index_count())?;
+        Ok(writer.map(|writer| Self {
+            object_oid_column: Some(catalog.object_oid_column()),
+            ..writer
+        }))
+    }
+
+    /// [`Self::open`] for a statement that needs the table. Fails when the
+    /// database has no such table, which only happens for a database that
+    /// the frontend never opened writable.
+    pub(crate) fn open_existing(
+        program: &mut ProgramBuilder,
+        schema: &Schema,
+        catalog: &Catalog,
+    ) -> Result<Self> {
+        Self::open(program, schema, catalog)?.ok_or_else(|| {
+            sqlstate_error(
+                ERRCODE_READ_ONLY_SQL_TRANSACTION,
+                format!("the database has no {} table", catalog.name()),
+                None,
+            )
+        })
     }
 
     /// Opens the table `table_name` of the frontend in the main database and
@@ -136,6 +154,7 @@ impl CatalogWriter {
             table_cursor,
             column_count: columns.len(),
             rowid_alias: columns.iter().position(|column| column.is_rowid_alias()),
+            object_oid_column: None,
             indexes,
         }))
     }
@@ -162,7 +181,8 @@ impl CatalogWriter {
     /// The registers of a new row whose rowid is the next oid of the
     /// database. The rowid of a catalog table is the oid of the object that
     /// the row describes, so every catalog takes its oids here, from the one
-    /// counter of [`crate::oids`].
+    /// counter of [`crate::oids`]. The insert of the row puts the oid in the
+    /// column `oid` of a catalog whose `oid` is not the rowid.
     pub(crate) fn alloc_row_with_oid(
         &self,
         program: &mut ProgramBuilder,
@@ -178,13 +198,29 @@ impl CatalogWriter {
         Ok(row)
     }
 
-    /// Inserts `row`. Fails when a unique index already has its key.
+    /// Inserts `row`. Fails when a unique index already has its key, and
+    /// when the row belongs to a built-in object.
     pub(crate) fn insert(&self, program: &mut ProgramBuilder, row: &RowRegs) {
+        self.refuse_builtin_object(program, row);
         for index in &self.indexes {
-            self.insert_key(program, index, row, Duplicates::Refuse);
+            self.insert_key(program, index, row);
         }
         // The caller can take the rowid from a place that does not move the
         // table cursor, such as the oid counter, so the insert seeks.
+        self.write_row(
+            program,
+            row,
+            InsertFlags::new().require_seek().skip_all_change_counts(),
+        );
+    }
+
+    /// Inserts `row`, which replaces a built-in row with the same key. The
+    /// caller writes the tombstone of the built-in row in the same
+    /// statement. Fails when a unique index already has its key.
+    pub(crate) fn insert_replacing_builtin(&self, program: &mut ProgramBuilder, row: &RowRegs) {
+        for index in &self.indexes {
+            self.insert_key(program, index, row);
+        }
         self.write_row(
             program,
             row,
@@ -266,8 +302,8 @@ impl CatalogWriter {
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_ERROR,
-            description: missing,
-            on_error: None,
+            description: missing.into(),
+            on_error: HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(found);
@@ -282,7 +318,7 @@ impl CatalogWriter {
         // Marked as part of an update so that changes() does not count it.
         program.emit_insn(Insn::Delete {
             cursor_id: self.table_cursor,
-            table_name: self.table_name.clone(),
+            table_name: self.table_name.as_str().into(),
             is_part_of_update: true,
         });
     }
@@ -290,13 +326,13 @@ impl CatalogWriter {
     /// Changes `row`, the row that the table cursor is on. `change` emits
     /// the bytecode that puts the new values into the registers of the
     /// columns at the positions `changed`, and changes no other register of
-    /// the row. Only the indexes on those columns get a new key.
+    /// the row. Only the indexes on those columns get a new key. Fails when
+    /// the change gives the row to a built-in object.
     pub(crate) fn update(
         &self,
         program: &mut ProgramBuilder,
         row: &RowRegs,
         changed: &[usize],
-        duplicates: Duplicates,
         change: impl FnOnce(&mut ProgramBuilder),
     ) {
         assert!(
@@ -316,14 +352,22 @@ impl CatalogWriter {
             self.delete_key(program, index, row);
         }
         change(program);
+        // A change of the oid of the object can move the row to a built-in
+        // object.
+        if self
+            .object_oid_column
+            .is_some_and(|column| changed.contains(&column))
+        {
+            self.refuse_builtin_object(program, row);
+        }
         for index in changed_indexes() {
-            self.insert_key(program, index, row, duplicates);
+            self.insert_key(program, index, row);
         }
         // A PostgreSQL database is in MVCC mode, where an update is a delete
         // and an insert: the delete ends the old version of the row.
         program.emit_insn(Insn::Delete {
             cursor_id: self.table_cursor,
-            table_name: self.table_name.clone(),
+            table_name: self.table_name.as_str().into(),
             is_part_of_update: true,
         });
         self.write_row(
@@ -331,6 +375,45 @@ impl CatalogWriter {
             row,
             InsertFlags::new().skip_all_change_counts().require_seek(),
         );
+    }
+
+    /// Stops the statement when `row` belongs to an object of PostgreSQL
+    /// itself. The catalog has the rows of such an object as built-in rows.
+    /// A statement can replace only some of them, and each replacement needs
+    /// a tombstone, which only the statements of [`Catalog`] write.
+    fn refuse_builtin_object(&self, program: &mut ProgramBuilder, row: &RowRegs) {
+        let Some(column) = self.object_oid_column else {
+            return;
+        };
+        let oid_reg = if self.rowid_alias == Some(column) {
+            row.rowid
+        } else {
+            row.column(column)
+        };
+        let first_normal_reg = program.alloc_register();
+        program.emit_int(FIRST_NORMAL_OBJECT_ID, first_normal_reg);
+        let allowed = program.allocate_label();
+        // The comparison with NULL does not jump, so a row without the oid
+        // of its object stops the statement too.
+        program.emit_insn(Insn::Ge {
+            lhs: oid_reg,
+            rhs: first_normal_reg,
+            target_pc: allowed,
+            flags: CmpInsFlags::default(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        program.emit_insn(Insn::Halt {
+            constraint_info: None,
+            err_code: SQLITE_ERROR,
+            description: format!(
+                "cannot insert a row of a built-in object into {}",
+                self.table_name
+            )
+            .into(),
+            on_error: HaltAction::ABORT,
+            description_reg: None,
+        });
+        program.preassign_label_to_next_insn(allowed);
     }
 
     fn write_row(&self, program: &mut ProgramBuilder, row: &RowRegs, flag: InsertFlags) {
@@ -347,7 +430,7 @@ impl CatalogWriter {
             key_reg: row.rowid,
             record_reg,
             flag,
-            table_name: self.table_name.clone(),
+            table_name: self.table_name.as_str().into(),
         });
     }
 
@@ -372,16 +455,10 @@ impl CatalogWriter {
         key_reg
     }
 
-    fn insert_key(
-        &self,
-        program: &mut ProgramBuilder,
-        index: &IndexCursor,
-        row: &RowRegs,
-        duplicates: Duplicates,
-    ) {
+    fn insert_key(&self, program: &mut ProgramBuilder, index: &IndexCursor, row: &RowRegs) {
         let key_reg = self.key(program, index, row);
         let key_len = index.columns.len() + 1;
-        if index.unique && duplicates == Duplicates::Refuse {
+        if index.unique {
             let no_conflict = program.allocate_label();
             program.emit_insn(Insn::NoConflict {
                 cursor_id: index.cursor,
@@ -395,8 +472,9 @@ impl CatalogWriter {
                 description: format!(
                     "duplicate key value violates unique constraint \"{}\"",
                     index.name
-                ),
-                on_error: None,
+                )
+                .into(),
+                on_error: HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(no_conflict);
@@ -406,7 +484,7 @@ impl CatalogWriter {
             start_reg: to_u32(key_reg),
             count: to_u32(key_len),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -427,4 +505,76 @@ impl CatalogWriter {
             raise_error_if_no_matching_entry: true,
         });
     }
+}
+
+/// Emits the text `before`, the oid that the register `oid_reg` holds, and
+/// `after` into the register `dest`.
+pub(crate) fn emit_text_around_oid(
+    program: &mut ProgramBuilder,
+    before: String,
+    oid_reg: usize,
+    after: &str,
+    dest: usize,
+) {
+    program.emit_insn(Insn::String8 {
+        value: before,
+        dest,
+    });
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: oid_reg,
+        dest,
+    });
+    let end_reg = program.emit_string8_new_reg(after.to_string());
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: end_reg,
+        dest,
+    });
+}
+
+/// Emits `value` into the register `dest`. `value` is a value of a row of
+/// a catalog in the form of the built-in rows, as `write_values` of the
+/// struct of the catalog writes it.
+pub(crate) fn emit_stored_value(program: &mut ProgramBuilder, value: Value, dest: usize) {
+    match value {
+        Value::Null => program.emit_insn(Insn::Null {
+            dest,
+            dest_end: None,
+        }),
+        Value::Numeric(Numeric::Integer(value)) => program.emit_insn(Insn::Integer { value, dest }),
+        Value::Numeric(Numeric::Float(value)) => program.emit_insn(Insn::Real {
+            value: f64::from(value),
+            dest,
+        }),
+        Value::Text(text) => program.emit_insn(Insn::String8 {
+            value: text.as_str().to_string(),
+            dest,
+        }),
+        Value::Blob(_) => unreachable!("a row of a catalog holds no blob"),
+    }
+}
+
+/// Emits `value` into a new register, and returns the register.
+pub(crate) fn emit_int_new_reg(program: &mut ProgramBuilder, value: i64) -> usize {
+    let reg = program.alloc_register();
+    program.emit_int(value, reg);
+    reg
+}
+
+/// Emits a jump to `next` unless the registers `value_reg` and
+/// `expected_reg` hold equal values.
+pub(crate) fn emit_skip_row_unless_equal(
+    program: &mut ProgramBuilder,
+    value_reg: usize,
+    expected_reg: usize,
+    next: BranchOffset,
+) {
+    program.emit_insn(Insn::Ne {
+        lhs: value_reg,
+        rhs: expected_reg,
+        target_pc: next,
+        flags: CmpInsFlags::default().jump_if_null(),
+        collation: CollationSeq::for_internal_values(),
+    });
 }

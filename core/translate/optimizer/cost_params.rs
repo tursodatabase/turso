@@ -15,81 +15,81 @@
 pub struct CostModelParams {
     // === Cardinality Fallbacks (when no ANALYZE stats) ===
     /// Assumed rows per table when statistics unavailable.
-    pub rows_per_table_fallback: f64,
+    pub(super) rows_per_table_fallback: f64,
 
     /// Estimated rows per table B-tree page.
-    pub rows_per_table_page: f64,
+    pub(super) rows_per_table_page: f64,
 
     // === Selectivity Fallbacks ===
     /// Selectivity for equality predicate on unindexed column (e.g., `x = 5`).
-    pub sel_eq_unindexed: f64,
+    pub(super) sel_eq_unindexed: f64,
 
     /// Selectivity for equality predicate on indexed column.
     /// Should be <= sel_eq_unindexed since indexes imply higher selectivity.
-    pub sel_eq_indexed: f64,
+    pub(super) sel_eq_indexed: f64,
 
     /// Selectivity for range predicates (>, >=, <, <=).
-    pub sel_range: f64,
+    pub(super) sel_range: f64,
 
     /// Selectivity for IS NULL predicate.
-    pub sel_is_null: f64,
+    pub(super) sel_is_null: f64,
 
     /// Selectivity for IS NOT NULL predicate.
-    pub sel_is_not_null: f64,
+    pub(super) sel_is_not_null: f64,
 
     /// Selectivity for LIKE predicate.
-    pub sel_like: f64,
+    pub(super) sel_like: f64,
 
     /// Selectivity for NOT LIKE predicate.
-    pub sel_not_like: f64,
+    pub(super) sel_not_like: f64,
 
     /// Selectivity for other/unknown predicates.
-    pub sel_other: f64,
+    pub(super) sel_other: f64,
 
     /// Estimated rows from IN subquery when actual count unknown.
     /// Matches SQLite's estimate (where.c line 3230).
-    pub in_subquery_rows: f64,
+    pub(super) in_subquery_rows: f64,
 
     // === Scan/Seek Cost Weights ===
     /// Cost multiplier for repeated page reads during scans and index searches.
     /// Range: [0, 1). Lower values assume more cache reuse.
     /// A value of 0.2 charges a repeated page read at 20% of its first-read cost.
-    pub cache_reuse_factor: f64,
+    pub(super) cache_reuse_factor: f64,
 
     /// CPU cost per row processed (relative to page IO = 1.0).
-    pub cpu_cost_per_row: f64,
+    pub(super) cpu_cost_per_row: f64,
 
     /// CPU cost for one extra operation in a `WHERE` condition.
-    pub cpu_cost_per_where_step: f64,
+    pub(super) cpu_cost_per_where_step: f64,
 
     /// CPU cost per index seek (key comparisons).
-    pub cpu_cost_per_seek: f64,
+    pub(super) cpu_cost_per_seek: f64,
 
     /// Bonus subtracted from cost when using an index (encourages index usage).
-    pub index_bonus: f64,
+    pub(super) index_bonus: f64,
 
     // === Sort Cost ===
     /// CPU cost per row for sorting (used in O(n log n) estimate).
     /// This is used when estimating the cost saved by using an ordered index.
-    pub sort_cpu_per_row: f64,
+    pub(super) sort_cpu_per_row: f64,
 
     // === Hash Join Cost ===
     /// CPU cost to compute hash of a row.
-    pub hash_cpu_cost: f64,
+    pub(super) hash_cpu_cost: f64,
 
     /// CPU cost to insert row into hash table.
-    pub hash_insert_cost: f64,
+    pub(super) hash_insert_cost: f64,
 
     /// CPU cost to probe hash table.
-    pub hash_lookup_cost: f64,
+    pub(super) hash_lookup_cost: f64,
 
     /// Estimated bytes per row for hash table spill estimation.
-    pub hash_bytes_per_row: f64,
+    pub(super) hash_bytes_per_row: f64,
 
     // === Join Optimization ===
     /// Selectivity heuristic factor for closed ranges (e.g., `x > 5 AND x < 10`).
     /// Applied when both lower and upper bounds exist on an index column.
-    pub closed_range_selectivity_factor: f64,
+    pub(super) closed_range_selectivity_factor: f64,
 }
 
 impl CostModelParams {
@@ -151,7 +151,7 @@ impl CostModelParams {
     ///
     /// Returns default parameters if the file cannot be read, parsed, or validated.
     #[cfg(feature = "optimizer_params")]
-    pub fn load_from_file(path: &std::path::Path) -> Self {
+    fn load_from_file(path: &std::path::Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(contents) => match serde_json::from_str::<Self>(&contents) {
                 Ok(params) => {
@@ -188,7 +188,7 @@ impl CostModelParams {
 /// Lazily-loaded parameters from `TURSO_OPTIMIZER_PARAMS` env var (cached process-wide).
 /// Falls back to defaults if env var not set or loading fails.
 #[cfg(feature = "optimizer_params")]
-pub static LOADED_PARAMS: std::sync::LazyLock<CostModelParams> =
+pub(super) static LOADED_PARAMS: std::sync::LazyLock<CostModelParams> =
     std::sync::LazyLock::new(CostModelParams::from_env_or_default);
 
 #[cfg(feature = "optimizer_params")]
@@ -197,7 +197,7 @@ impl CostModelParams {
     ///
     /// Returns an error message if any parameter is invalid.
     #[cfg(feature = "optimizer_params")]
-    pub fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), String> {
         // Selectivity must be in (0, 1]
         let selectivity_params = [
             ("sel_eq_unindexed", self.sel_eq_unindexed),

@@ -174,9 +174,9 @@ impl ResultSet {
 /// An inconsistent result supplied by a test backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidResultSet {
-    pub column_count: usize,
-    pub row_index: usize,
-    pub row_column_count: usize,
+    column_count: usize,
+    row_index: usize,
+    row_column_count: usize,
 }
 
 impl fmt::Display for InvalidResultSet {
@@ -193,18 +193,18 @@ impl std::error::Error for InvalidResultSet {}
 
 /// One distinct row and the amount by which its multiplicity differs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CountedRow {
-    pub row: Row,
-    pub count: u64,
+struct CountedRow {
+    row: Row,
+    count: u64,
 }
 
 /// Deterministic, multiplicity-aware difference between two result sets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultSetDiff {
-    pub left_column_count: usize,
-    pub right_column_count: usize,
-    pub only_in_left: Vec<CountedRow>,
-    pub only_in_right: Vec<CountedRow>,
+    left_column_count: usize,
+    right_column_count: usize,
+    only_in_left: Vec<CountedRow>,
+    only_in_right: Vec<CountedRow>,
     pub total_only_in_left: u64,
     pub total_only_in_right: u64,
 }

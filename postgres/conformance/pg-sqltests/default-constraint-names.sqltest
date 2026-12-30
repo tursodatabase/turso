@@ -1,0 +1,236 @@
+# Tests of the names that CREATE TABLE gives to constraints without a name,
+# through the PostgreSQL frontend. PostgreSQL chooses a name that no
+# constraint of the schema has.
+#
+# The tests of these names after a reopen of the database are in
+# tests/integration/postgres/default_constraint_names.rs.
+
+@database :memory:
+
+# A table that got a new name keeps the names of its constraints. A new
+# table with the old name must not use them again.
+test default-name-avoids-the-constraints-of-a-renamed-table {
+    CREATE TABLE swn_p (id int PRIMARY KEY);
+    CREATE TABLE swn_c (
+        a int REFERENCES swn_p CHECK (a > 0),
+        FOREIGN KEY (a) REFERENCES swn_p,
+        CHECK (a < 9)
+    );
+    ALTER TABLE swn_c RENAME TO swn_old;
+    CREATE TABLE swn_c (a int REFERENCES swn_p CHECK (a > 0));
+    SELECT conrelid::regclass, conname FROM pg_constraint
+    WHERE contype IN ('c', 'f') AND conrelid IN ('swn_c'::regclass, 'swn_old'::regclass)
+    ORDER BY conname;
+}
+expect {
+    swn_old|swn_c_a_check
+    swn_old|swn_c_a_check1
+    swn_c|swn_c_a_check2
+    swn_old|swn_c_a_fkey
+    swn_old|swn_c_a_fkey1
+    swn_c|swn_c_a_fkey2
+}
+
+# The table swx with the column a_b and the table swx_a with the column b
+# give the same default names.
+test default-name-avoids-the-constraints-of-another-table {
+    CREATE TABLE swx_p (id int PRIMARY KEY);
+    CREATE TABLE swx (a_b int REFERENCES swx_p CHECK (a_b > 0));
+    CREATE TABLE swx_a (b int REFERENCES swx_p CHECK (b > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'swx_a'::regclass ORDER BY conname;
+}
+expect {
+    swx_a_b_check1
+    swx_a_b_fkey1
+}
+
+# A PRIMARY KEY or UNIQUE constraint is a constraint of the schema too.
+test default-name-avoids-the-key-constraints-of-the-schema {
+    CREATE TABLE swk_p (id int PRIMARY KEY);
+    CREATE TABLE swk_other (
+        z int CONSTRAINT swk_a_fkey PRIMARY KEY,
+        y int CONSTRAINT swk_a_check UNIQUE
+    );
+    CREATE TABLE swk (a int REFERENCES swk_p CHECK (a > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'swk'::regclass ORDER BY conname;
+}
+expect {
+    swk_a_check1
+    swk_a_fkey1
+}
+
+# PostgreSQL looks only at the constraints of the schema of the new table.
+# A table or an index can have the name, and so can a constraint of another
+# schema.
+test default-name-can-be-the-name-of-a-relation-or-of-a-constraint-of-another-schema {
+    CREATE TABLE swr_p (id int PRIMARY KEY);
+    CREATE TABLE swr_a_fkey (z int);
+    CREATE INDEX swr_a_check ON swr_p (id);
+    CREATE SCHEMA swr_s;
+    CREATE TABLE swr_s.swr (a int REFERENCES swr_p CHECK (a > 0));
+    CREATE TABLE swr (a int REFERENCES swr_p CHECK (a > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'swr'::regclass ORDER BY conname;
+}
+expect {
+    swr_a_check
+    swr_a_fkey
+}
+
+# DROP TABLE removes the constraints of the table, so their names are free.
+test default-name-is-free-again-after-drop-table {
+    CREATE TABLE swd_p (id int PRIMARY KEY);
+    CREATE TABLE swd (a int REFERENCES swd_p CHECK (a > 0));
+    ALTER TABLE swd RENAME TO swd_old;
+    DROP TABLE swd_old;
+    CREATE TABLE swd (a int REFERENCES swd_p CHECK (a > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'swd'::regclass ORDER BY conname;
+}
+expect {
+    swd_a_check
+    swd_a_fkey
+}
+
+# The index of a PRIMARY KEY or UNIQUE constraint gets the name of the
+# constraint. PostgreSQL chooses a default name that no relation and no
+# constraint of the schema has.
+test default-name-of-a-key-constraint-avoids-the-constraints-of-the-schema {
+    CREATE TABLE swi_o (
+        z int CONSTRAINT swi_t_pkey CHECK (z > 0),
+        y int CONSTRAINT swi_t_a_key CHECK (y > 0)
+    );
+    CREATE TABLE swi_t (id int PRIMARY KEY, a int UNIQUE);
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'swi_t'::regclass AND contype IN ('p', 'u') ORDER BY conname;
+}
+expect {
+    swi_t_a_key1
+    swi_t_pkey1
+}
+
+# PostgreSQL adds the CHECK constraints of a new table before its keys. So
+# the default name of a key avoids the name of a CHECK constraint of the
+# same statement.
+test default-name-of-a-key-constraint-avoids-the-checks-of-the-statement {
+    CREATE TABLE swj_t (
+        a int CONSTRAINT swj_t_pkey CHECK (a > 0),
+        id int PRIMARY KEY,
+        b int UNIQUE,
+        CONSTRAINT swj_t_b_key CHECK (b > 0)
+    );
+    SELECT conname, contype FROM pg_constraint
+    WHERE conrelid = 'swj_t'::regclass AND contype IN ('c', 'p', 'u') ORDER BY conname;
+}
+expect {
+    swj_t_b_key|c
+    swj_t_b_key1|u
+    swj_t_pkey|c
+    swj_t_pkey1|p
+}
+
+# PostgreSQL adds the foreign keys of a new table after its keys. A foreign
+# key with the name of a key fails.
+test foreign-key-with-the-default-name-of-a-key-fails {
+    CREATE TABLE swf_p (id int PRIMARY KEY);
+    CREATE TABLE swf_f (
+        id int PRIMARY KEY,
+        CONSTRAINT swf_f_pkey FOREIGN KEY (id) REFERENCES swf_p
+    );
+}
+@sqlstate 42710
+expect error {constraint "swf_f_pkey" for relation "swf_f" already exists}
+
+# PostgreSQL cuts a default name to 63 bytes. It cuts the longer of the
+# table name and the column name first, and keeps the label and the number.
+test default-check-name-is-cut-to-the-length-of-an-identifier {
+    CREATE TABLE swl_a_table_with_a_long_name_for_default_names (
+        a_column_with_a_long_name_for_default_names int
+            CHECK (a_column_with_a_long_name_for_default_names > 0),
+        b int,
+        CHECK (a_column_with_a_long_name_for_default_names < 9),
+        CHECK (a_column_with_a_long_name_for_default_names < b)
+    );
+    SELECT conname, length(conname) FROM pg_constraint
+    WHERE conrelid = 'swl_a_table_with_a_long_name_for_default_names'::regclass
+        AND contype = 'c'
+    ORDER BY conname;
+}
+expect {
+    swl_a_table_with_a_long_name_a_column_with_a_long_name_f_check1|63
+    swl_a_table_with_a_long_name_a_column_with_a_long_name_fo_check|63
+    swl_a_table_with_a_long_name_for_default_names_check|52
+}
+
+# A default name avoids the name of a CHECK of a domain of the schema, also
+# when no table has a column of the domain. A name that the statement gives
+# can be the name of a CHECK of a domain.
+test default-constraint-name-avoids-the-check-of-a-domain {
+    CREATE DOMAIN dcn_d AS int CONSTRAINT dcn_u_b_check CHECK (VALUE < 10);
+    CREATE TABLE dcn_u (b int CHECK (b > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'dcn_u'::regclass;
+    CREATE DOMAIN dcn_e AS int CONSTRAINT dcn_w_a_fkey CHECK (VALUE < 10);
+    CREATE TABLE dcn_p (id int PRIMARY KEY);
+    CREATE TABLE dcn_w (a int REFERENCES dcn_p, x dcn_e);
+    ALTER TABLE dcn_w ADD CHECK (a > 0);
+    ALTER TABLE dcn_w ADD CONSTRAINT dcn_w_a_fkey CHECK (a < 100);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'dcn_w'::regclass ORDER BY conname;
+}
+expect {
+    dcn_u_b_check1
+    dcn_w_a_check
+    dcn_w_a_fkey
+    dcn_w_a_fkey1
+}
+
+# A CHECK without a name gets a name that differs from the names of the
+# CHECK constraints before it and of the constraints of the schema
+# (AddRelationNewConstraints of heap.c). PostgreSQL then adds the keys and
+# the foreign keys, and a later constraint with that name fails.
+test an-unnamed-check-takes-a-name-that-a-later-check-has {
+    CREATE TABLE swc (a int CHECK (a > 0), CONSTRAINT swc_a_check CHECK (a < 9));
+}
+@sqlstate 42710
+expect error {
+    check constraint "swc_a_check" already exists
+}
+
+test an-unnamed-check-takes-a-name-that-a-later-table-check-has {
+    CREATE TABLE swc (a int, b int CHECK (a > 0), CHECK (a < b), CONSTRAINT swc_check CHECK (b > 0));
+}
+@sqlstate 42710
+expect error {
+    check constraint "swc_check" already exists
+}
+
+test an-unnamed-check-takes-a-name-that-a-unique-constraint-has {
+    CREATE TABLE swc (a int CONSTRAINT swc_a_check UNIQUE, CHECK (a > 0));
+}
+@sqlstate 42710
+expect error {
+    constraint "swc_a_check" for relation "swc" already exists
+}
+
+test an-unnamed-check-takes-a-name-that-a-primary-key-has {
+    CREATE TABLE swc (a int CHECK (a > 0), CONSTRAINT swc_a_check PRIMARY KEY (a));
+}
+@sqlstate 42710
+expect error {
+    constraint "swc_a_check" for relation "swc" already exists
+}
+
+test an-unnamed-check-takes-a-name-that-a-foreign-key-has {
+    CREATE TABLE swc_p (id int PRIMARY KEY);
+    CREATE TABLE swc (a int CHECK (a > 0) CONSTRAINT swc_a_check REFERENCES swc_p);
+}
+@sqlstate 42710
+expect error {
+    constraint "swc_a_check" for relation "swc" already exists
+}
+
+test an-unnamed-check-after-a-check-with-the-name-takes-the-next-name {
+    CREATE TABLE swc (CONSTRAINT swc_a_check CHECK (a < 9), a int CHECK (a > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'swc'::regclass ORDER BY conname;
+}
+expect {
+    swc_a_check
+    swc_a_check1
+}

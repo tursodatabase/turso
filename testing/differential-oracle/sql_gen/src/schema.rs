@@ -18,29 +18,8 @@ pub enum DataType {
     /// No declared type, so the column stores every value as it is given.
     /// In a STRICT table it is declared ANY.
     Any,
-    IntegerArray,
-    RealArray,
-    TextArray,
-}
-
-impl DataType {
-    /// Returns true if this is an array type.
-    pub fn is_array(&self) -> bool {
-        matches!(
-            self,
-            DataType::IntegerArray | DataType::RealArray | DataType::TextArray
-        )
-    }
-
-    /// Returns the element type for array types, or None for scalars.
-    pub fn array_element_type(&self) -> Option<DataType> {
-        match self {
-            DataType::IntegerArray => Some(DataType::Integer),
-            DataType::RealArray => Some(DataType::Real),
-            DataType::TextArray => Some(DataType::Text),
-            _ => None,
-        }
-    }
+    /// PostgreSQL `boolean`. Only the PostgreSQL dialect generates it.
+    Boolean,
 }
 
 impl fmt::Display for DataType {
@@ -53,9 +32,7 @@ impl fmt::Display for DataType {
             DataType::Null => write!(f, "NULL"),
             DataType::Numeric => write!(f, "NUMERIC"),
             DataType::Any => Ok(()),
-            DataType::IntegerArray => write!(f, "INTEGER[]"),
-            DataType::RealArray => write!(f, "REAL[]"),
-            DataType::TextArray => write!(f, "TEXT[]"),
+            DataType::Boolean => write!(f, "BOOLEAN"),
         }
     }
 }
@@ -66,6 +43,12 @@ impl fmt::Display for DataType {
 pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
+    /// The type as the engine reports it: the declared type in SQLite
+    /// (`DECIMAL(10,2)`), `format_type` in PostgreSQL (`character
+    /// varying(8)`). `None` when the schema was not read from an engine or
+    /// SQLite reports no declared type.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) declared_type: Option<String>,
     pub nullable: bool,
     pub primary_key: bool,
     pub unique: bool,
@@ -78,11 +61,18 @@ impl ColumnDef {
         Self {
             name: name.into(),
             data_type,
+            declared_type: None,
             nullable: true,
             primary_key: false,
             unique: false,
             default: None,
         }
+    }
+
+    /// Set the type that the engine reports for the column.
+    pub fn declared_type(mut self, declared_type: impl Into<String>) -> Self {
+        self.declared_type = Some(declared_type.into());
+        self
     }
 
     /// Mark the column as NOT NULL.
@@ -135,17 +125,78 @@ impl fmt::Display for ColumnDef {
     }
 }
 
+/// What a foreign key does to the child rows when their parent key is deleted
+/// or updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum FkAction {
+    NoAction,
+    Restrict,
+    SetNull,
+    SetDefault,
+    Cascade,
+}
+
+impl fmt::Display for FkAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+            FkAction::Cascade => "CASCADE",
+        })
+    }
+}
+
+/// A foreign key of a table, as the engines report it after introspection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ForeignKey {
+    /// Child columns, in key order.
+    pub columns: Vec<String>,
+    /// Database (SQLite) or schema (PostgreSQL) of the parent table, with
+    /// the same convention as `Table::database`: `None` means the main
+    /// database (SQLite) or the `public` schema (PostgreSQL). SQLite requires
+    /// the parent to be in the child's database, so in SQLite this is always
+    /// the child's database. PostgreSQL allows a parent in another schema.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub parent_database: Option<String>,
+    /// Unqualified name of the parent table.
+    pub parent_table: String,
+    /// Parent key columns, in key order, matched one to one with `columns`.
+    /// Empty when the foreign key names no parent columns and so references
+    /// the parent's primary key: SQLite reports no parent column then.
+    pub parent_columns: Vec<String>,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
+    /// `DEFERRABLE INITIALLY DEFERRED`: the key is checked at COMMIT. SQLite
+    /// introspection reads it from the stored CREATE TABLE, because `PRAGMA
+    /// foreign_key_list` does not report it.
+    pub deferred: bool,
+}
+
 /// A table schema definition.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Table {
     pub name: String,
     pub columns: Vec<ColumnDef>,
-    /// The database this table belongs to (e.g. "temp" or "aux").
-    /// `None` means the main database.
+    /// The database this table belongs to: "temp" or "aux" in SQLite, a
+    /// schema such as "auth" in PostgreSQL. `None` means the main database
+    /// (SQLite) or the `public` schema (PostgreSQL).
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub database: Option<String>,
     pub strict: bool,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub foreign_keys: Vec<ForeignKey>,
+    /// Every column list that the table keeps unique through a PRIMARY KEY
+    /// or UNIQUE constraint, single or composite, with the columns in key
+    /// order. Indexes made by CREATE UNIQUE INDEX are not here: they are in
+    /// `Schema::indexes`. Partial and expression keys are not here, because
+    /// a foreign key cannot reference them.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub unique_keys: Vec<Vec<String>>,
 }
 
 impl Table {
@@ -154,6 +205,8 @@ impl Table {
             name: name.into(),
             columns,
             database: None,
+            foreign_keys: Vec::new(),
+            unique_keys: Vec::new(),
             strict: false,
         }
     }
@@ -163,6 +216,8 @@ impl Table {
             name: name.into(),
             columns,
             database: None,
+            foreign_keys: Vec::new(),
+            unique_keys: Vec::new(),
             strict: true,
         }
     }
@@ -176,7 +231,7 @@ impl Table {
     }
 
     /// Returns the unqualified table name.
-    pub fn unqualified_name(&self) -> &str {
+    pub(crate) fn unqualified_name(&self) -> &str {
         &self.name
     }
 
@@ -186,20 +241,59 @@ impl Table {
         self
     }
 
-    /// Returns columns that can be used in WHERE clauses (non-blob types).
-    pub fn filterable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
-        self.columns
-            .iter()
-            .filter(|c| c.data_type != DataType::Blob && !c.data_type.is_array())
+    /// Add a foreign key.
+    pub fn with_foreign_key(mut self, fk: ForeignKey) -> Self {
+        self.foreign_keys.push(fk);
+        self
     }
 
-    /// Returns only array-typed columns.
-    pub fn array_columns(&self) -> impl Iterator<Item = &ColumnDef> {
-        self.columns.iter().filter(|c| c.data_type.is_array())
+    /// Add a column list that the table keeps unique.
+    pub fn with_unique_key(mut self, columns: Vec<String>) -> Self {
+        self.unique_keys.push(columns);
+        self
+    }
+
+    /// The columns of the primary key, in table order. The generator
+    /// declares a composite primary key in table order, so this is also its
+    /// key order.
+    pub fn primary_key_columns(&self) -> Vec<String> {
+        self.columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// The INTEGER PRIMARY KEY column of the table, which is its rowid, if
+    /// it has one.
+    pub(crate) fn rowid_alias(&self) -> Option<&ColumnDef> {
+        let mut primary_key = self.columns.iter().filter(|c| c.primary_key);
+        match (primary_key.next(), primary_key.next()) {
+            (Some(column), None) if column.data_type == DataType::Integer => Some(column),
+            _ => None,
+        }
+    }
+
+    /// The foreign key that `column` is a child column of, with the position
+    /// of `column` in it, if any.
+    pub(crate) fn foreign_key_of_column(&self, column: &str) -> Option<(&ForeignKey, usize)> {
+        self.foreign_keys.iter().find_map(|fk| {
+            fk.columns
+                .iter()
+                .position(|c| c == column)
+                .map(|position| (fk, position))
+        })
+    }
+
+    /// Returns columns that can be used in WHERE clauses (non-blob types).
+    pub(crate) fn filterable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
+        self.columns
+            .iter()
+            .filter(|c| c.data_type != DataType::Blob)
     }
 
     /// Returns columns with a specific data type.
-    pub fn columns_of_type(&self, data_type: DataType) -> impl Iterator<Item = &ColumnDef> {
+    pub(crate) fn columns_of_type(&self, data_type: DataType) -> impl Iterator<Item = &ColumnDef> {
         self.columns
             .iter()
             .filter(move |c| c.data_type == data_type)
@@ -258,6 +352,9 @@ pub struct Trigger {
     pub name: String,
     pub table_name: String,
     pub database: Option<String>,
+    /// The names of the tables that the body inserts into, updates or
+    /// deletes from, as the body writes them.
+    pub written_tables: Vec<String>,
 }
 
 impl Trigger {
@@ -266,11 +363,18 @@ impl Trigger {
             name: name.into(),
             table_name: table_name.into(),
             database: None,
+            written_tables: Vec::new(),
         }
     }
 
     pub fn in_database(mut self, db: impl Into<String>) -> Self {
         self.database = Some(db.into());
+        self
+    }
+
+    /// Record that the body of the trigger writes the table `table`.
+    pub fn with_written_table(mut self, table: impl Into<String>) -> Self {
+        self.written_tables.push(table.into());
         self
     }
 
@@ -344,7 +448,7 @@ pub struct Schema {
 
 impl Schema {
     /// Returns all table names in the schema.
-    pub fn table_names(&self) -> HashSet<String> {
+    pub(crate) fn table_names(&self) -> HashSet<String> {
         self.tables.iter().map(|t| t.name.clone()).collect()
     }
 
@@ -363,7 +467,7 @@ impl Schema {
     }
 
     /// Returns all index names in a specific database scope.
-    pub fn index_names_in_database(&self, database: Option<&str>) -> HashSet<String> {
+    pub(crate) fn index_names_in_database(&self, database: Option<&str>) -> HashSet<String> {
         self.indexes
             .iter()
             .filter(|i| i.database.as_deref() == database)
@@ -374,6 +478,16 @@ impl Schema {
     /// Returns all trigger names in the schema.
     pub fn trigger_names(&self) -> HashSet<String> {
         self.triggers.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// Whether a trigger fires on writes to `table`. A TEMP trigger can
+    /// target a table of another database.
+    pub(crate) fn has_trigger(&self, table: &Table) -> bool {
+        self.triggers.iter().any(|trigger| {
+            trigger.table_name == table.name
+                && (trigger.database == table.database
+                    || trigger.database.as_deref() == Some("temp"))
+        })
     }
 
     /// Returns a table by name.
@@ -390,7 +504,7 @@ impl Schema {
     }
 
     /// Returns indexes for a specific table in a specific database.
-    pub fn indexes_for_table_in_database(
+    pub(crate) fn indexes_for_table_in_database(
         &self,
         table_name: &str,
         database: Option<&str>,
@@ -402,9 +516,83 @@ impl Schema {
     }
 
     /// Returns true if the schema has at least one table.
-    pub fn has_tables(&self) -> bool {
+    pub(crate) fn has_tables(&self) -> bool {
         !self.tables.is_empty()
     }
+
+    /// Returns the table `name` in `database`, where `None` is the main
+    /// database (SQLite) or the `public` schema (PostgreSQL).
+    pub fn table_in_database(&self, name: &str, database: Option<&str>) -> Option<&Table> {
+        self.tables
+            .iter()
+            .find(|t| t.name == name && t.database.as_deref() == database)
+    }
+
+    /// Every column list of `table` that a foreign key can reference or an
+    /// ON CONFLICT clause can name: its primary key, its UNIQUE constraints
+    /// and its unique indexes. Each list appears once.
+    pub(crate) fn candidate_keys(&self, table: &Table) -> Vec<Vec<String>> {
+        self.candidate_keys_except_index(table, None)
+    }
+
+    /// The candidate keys of `table` that stay after DROP INDEX of the
+    /// index named `dropped_index`.
+    pub(crate) fn candidate_keys_after_drop(
+        &self,
+        table: &Table,
+        dropped_index: &str,
+    ) -> Vec<Vec<String>> {
+        self.candidate_keys_except_index(table, Some(dropped_index))
+    }
+
+    fn candidate_keys_except_index(&self, table: &Table, except: Option<&str>) -> Vec<Vec<String>> {
+        let mut keys: Vec<Vec<String>> = Vec::new();
+        let mut push = |key: Vec<String>| {
+            if !key.is_empty() && !keys.contains(&key) {
+                keys.push(key);
+            }
+        };
+        push(table.primary_key_columns());
+        for column in table.columns.iter().filter(|c| c.unique) {
+            push(vec![column.name.clone()]);
+        }
+        for key in &table.unique_keys {
+            push(key.clone());
+        }
+        for index in self.indexes_for_table_in_database(&table.name, table.database.as_deref()) {
+            if index.unique && Some(index.name.as_str()) != except {
+                push(index.columns.clone());
+            }
+        }
+        keys
+    }
+
+    /// The parent table of `fk`, if it exists.
+    pub(crate) fn parent_of(&self, fk: &ForeignKey) -> Option<&Table> {
+        self.table_in_database(&fk.parent_table, fk.parent_database.as_deref())
+    }
+
+    /// The parent columns that `fk` references, matched one to one with its
+    /// child columns: the named ones, or the parent's primary key when the
+    /// foreign key names none. `None` when the parent does not exist.
+    pub(crate) fn referenced_columns(&self, fk: &ForeignKey) -> Option<Vec<String>> {
+        if !fk.parent_columns.is_empty() {
+            return Some(fk.parent_columns.clone());
+        }
+        self.parent_of(fk).map(Table::primary_key_columns)
+    }
+}
+
+/// Whether SQLite can use the unique index or key `index`, which lists a
+/// column more than once, for a foreign key to the parent key `key`.
+/// SQLite's `sqlite3FkLocateIndex` checks only that every index column is
+/// in the key, so `(c, c)` matches `(c, c)` and also `(c, d)`.
+pub(crate) fn repeated_index_matches(index: &[String], key: &[String]) -> bool {
+    let repeats_column = index
+        .iter()
+        .enumerate()
+        .any(|(i, c)| index[..i].contains(c));
+    repeats_column && index.len() == key.len() && index.iter().all(|c| key.contains(c))
 }
 
 #[cfg(test)]

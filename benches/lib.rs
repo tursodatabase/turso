@@ -1,6 +1,11 @@
 //! Benchmarks for the Turso engine. The benchmarks are the bench targets
 //! of this crate; the library holds code they share.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, Statement};
+use turso_sqlite::SqliteDialect;
+
 /// Number of calls in one CodSpeed measurement of a divan benchmark.
 #[cfg(feature = "codspeed")]
 const CODSPEED_BATCH: usize = 100;
@@ -77,4 +82,26 @@ impl<'a, 'b, I, G: FnMut() -> I> BencherWithInputs<'a, 'b, G> {
             .with_inputs(self.gen_input)
             .bench_local_values(benched);
     }
+}
+
+/// Opens a new database on `MemoryIO`, executes the statements of `setup`, and
+/// prepares `sql`.
+pub fn prepare_on_new_database<'a>(
+    setup: impl IntoIterator<Item = &'a str>,
+    sql: &str,
+) -> Statement {
+    /// Each database gets its own file name, because a file name that is
+    /// open already gives the open Database again.
+    static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io = Arc::new(MemoryIO::new());
+    let path = format!("bench-{}.db", NEXT_DB.fetch_add(1, Ordering::Relaxed));
+    let db = Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    for statement in setup {
+        conn.execute(statement).unwrap();
+    }
+    conn.prepare(sql).unwrap()
 }
