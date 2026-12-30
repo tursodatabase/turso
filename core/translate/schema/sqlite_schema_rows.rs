@@ -142,14 +142,18 @@ impl Catalog for SqliteCatalog {
                 };
                 schema.add_stored_trigger(row.name, sql, statement, resolve_attached_db)
             }
-            _ => schema.handle_schema_row(
-                row.kind,
-                row.name,
-                row.root_page,
-                row.definition,
-                unbuilt,
-                dialect,
-            ),
+            "view" => {
+                let sql = row.definition.expect("sql should be present for view");
+                // A view whose text gives no statement stays in the schema as a broken
+                // view, so the parse error is not an error of the load.
+                let statement = match crate::dialect::parse_statement(dialect, sql) {
+                    Ok(Some(ast::Cmd::Stmt(statement))) => Some(statement),
+                    _ => None,
+                };
+                schema.add_stored_view(row.name, row.root_page, sql, statement, unbuilt)
+            }
+            // The schema has no object for any other kind of row.
+            _ => Ok(()),
         }
     }
 

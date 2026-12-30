@@ -1287,7 +1287,7 @@ mod tests {
 
     /// Regression test: DROP SEQUENCE previously used ParseSchema with
     /// where_clause=None (full rescan) which re-encountered existing
-    /// tables via handle_schema_row → add_btree_table → "already exists"
+    /// tables via Catalog::add_stored_row → add_btree_table → "already exists"
     /// error. That error leaked auto_commit=false, causing subsequent
     /// writes to be silently uncommitted. Fixed by removing the invalid
     /// ParseSchema call and relying on the schema cookie mechanism
