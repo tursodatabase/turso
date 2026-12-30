@@ -11,7 +11,7 @@ use turso_core::schema::{Column, ColumnTyping, FromDefinitionFlags};
 use turso_core::types::IOResultOr;
 use turso_core::{ast, Connection, IOResult, Numeric, Result, Value};
 use turso_ext::{ConstraintInfo, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode};
-use turso_pg_catalog::{BuiltinCatalog, PgType, RowSink};
+use turso_pg_catalog::{BuiltinCatalog, PgType, RowSink, StoredValue};
 
 use crate::catalog::PostgresDialect;
 use crate::environment::input_function_call;
@@ -551,6 +551,20 @@ impl RowSink for PrintedRow<'_> {
     fn text_owned(&mut self, value: String) {
         self.0.push(Value::from_text(value));
     }
+}
+
+/// The values of a stored catalog row, as the structs of the catalogs read them. None when a
+/// value is a blob.
+pub(crate) fn stored_values(row: &[Value]) -> Option<Vec<StoredValue<'_>>> {
+    row.iter()
+        .map(|value| match value {
+            Value::Null => Some(StoredValue::Null),
+            Value::Numeric(Numeric::Integer(integer)) => Some(StoredValue::Integer(*integer)),
+            Value::Numeric(Numeric::Float(float)) => Some(StoredValue::Real(f64::from(*float))),
+            Value::Text(text) => Some(StoredValue::Text(text.as_str())),
+            Value::Blob(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ use crate::catalog_table::TOMBSTONE_TABLE_NAME;
 use crate::classes::{self, ClassCatalog};
 use crate::constraints::{self, ConstraintCatalog};
 use crate::depends::{self, DependCatalog};
+use crate::extension_catalog::{self, ExtensionCatalog};
 use crate::facts::POSTGRES_FACTS;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes::{self, IndexKey};
@@ -46,6 +47,7 @@ pub(crate) struct SchemaState {
     pub(crate) constraints: Arc<ConstraintCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
+    pub(crate) extensions: Arc<ExtensionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
     pub(crate) types: Arc<TypeCatalog>,
     pub(crate) depends: Arc<DependCatalog>,
@@ -119,6 +121,7 @@ struct SchemaStateLoad {
     constraints: ConstraintCatalog,
     roles: RoleCatalog,
     functions: FunctionCatalog,
+    extensions: ExtensionCatalog,
     namespace_acls: NamespaceAcls,
     depends: DependCatalog,
 }
@@ -151,13 +154,15 @@ enum Table {
     Constraints,
 
     Functions,
+    /// `pg_extension`, for the installed extensions.
+    Extensions,
     Namespaces,
     /// `pg_depend`, for the dependencies of the objects of users.
     Dependencies,
 }
 
 impl Table {
-    const ALL: [Table; 12] = [
+    const ALL: [Table; 13] = [
         Table::Roles,
         Table::Memberships,
         Table::Classes,
@@ -168,6 +173,7 @@ impl Table {
         Table::Defaults,
         Table::Constraints,
         Table::Functions,
+        Table::Extensions,
         Table::Namespaces,
         Table::Dependencies,
     ];
@@ -186,6 +192,7 @@ impl Table {
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
+            Table::Extensions => extension_catalog::schema_state_query(schema),
             Table::Namespaces => namespace::acl::schema_state_query(schema),
             Table::Dependencies => depends::dependencies_query(schema),
         }
@@ -234,6 +241,7 @@ impl LoadStep for SchemaStateLoad {
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
+            Table::Extensions => self.extensions = ExtensionCatalog::new(rows)?,
             Table::Namespaces => {
                 self.namespace_acls = NamespaceAcls::new(rows, &self.roles)?;
             }
@@ -256,6 +264,7 @@ impl SchemaStateLoad {
             constraints: Arc::new(std::mem::take(&mut self.constraints)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
+            extensions: Arc::new(std::mem::take(&mut self.extensions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
             types,
             depends: Arc::new(std::mem::take(&mut self.depends)),
@@ -306,6 +315,7 @@ pub(crate) fn apply_recovered_rows(
                 constraints: Arc::default(),
                 roles: Arc::default(),
                 functions: Arc::default(),
+                extensions: Arc::default(),
                 namespace_acls: Arc::default(),
                 types: Arc::default(),
                 depends: Arc::default(),

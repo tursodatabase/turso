@@ -352,16 +352,8 @@ impl CatalogLookup for CatalogSession {
         if !self.path().schemas().contains(&procform.pronamespace) {
             return Ok(false);
         }
-        let candidates = self.typer().funcname_get_candidates(
-            None,
-            &procform.proname,
-            Some(procform.proargtypes.len()),
-            false,
-        )?;
-        Ok(candidates
-            .iter()
-            .find(|(_, args)| args[..] == procform.proargtypes[..])
-            .is_some_and(|(oid, _)| *oid == funcid))
+        self.typer()
+            .function_is_visible(funcid, &procform.proname, &procform.proargtypes)
     }
 
     fn get_func_name(&self, funcid: Oid) -> Result<Option<String>> {

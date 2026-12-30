@@ -11,6 +11,7 @@ mod depends;
 mod descriptions;
 mod dialect;
 mod domain;
+mod extensions;
 mod foreign_key_types;
 mod functions;
 mod gaps;

@@ -123,12 +123,12 @@ pub(crate) fn create_statement(
     let schema = conn.current_schema();
     let existing = schema_state::schema_state(&schema)
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
-    if let Some(Function::Sql(existing)) = existing {
-        let existing_definition = &existing.definition;
+    let mut replaced: Option<&Arc<SqlFunction>> = None;
+    if let Some(existing_function) = existing {
         // FIXME(pg-catalog): the engine's CREATE FUNCTION and DROP FUNCTION statements name a
         // function by schema, name and number of parameters, and `FunctionCatalog` finds it by
         // them. PostgreSQL finds it by oid. Statements that carry the oid would replace this.
-        if existing_definition.argument_types != definition.argument_types {
+        if existing_function.argument_types() != definition.argument_types {
             return Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
@@ -150,6 +150,13 @@ pub(crate) fn create_statement(
                 None,
             ));
         }
+        let Some(existing) = existing_function.as_sql() else {
+            return Err(not_supported(
+                "CREATE OR REPLACE FUNCTION on a function of an extension",
+            ));
+        };
+        replaced = Some(existing);
+        let existing_definition = &existing.definition;
         // As in PostgreSQL's ProcedureCreate, only an owner may replace the
         // function, and that comes before the checks of the new definition.
         check_owner(conn, &schema, existing.owner, &existing.name)?;
@@ -196,7 +203,7 @@ pub(crate) fn create_statement(
         }
         None => false,
     };
-    if let Some(Function::Sql(existing)) = existing {
+    if let Some(existing) = replaced {
         refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
     }
     let types = (!has_polymorphic_argument).then(|| ast::FunctionTypes {
@@ -260,8 +267,7 @@ fn refuse_replace_of_function_that_an_index_uses(
     let mut found_more = true;
     while found_more {
         found_more = false;
-        for function in state.functions.iter() {
-            let Function::Sql(function) = function;
+        for function in state.functions.sql_functions() {
             if changed.iter().any(|known| known.oid == function.oid) {
                 continue;
             }
@@ -433,6 +439,11 @@ pub(crate) fn drop_statement(
             // PostgreSQL drops a function once when the statement names it
             // more than once.
             Some(function) if dropped.iter().any(|dropped| dropped.oid == function.oid()) => {}
+            Some(Function::Native(member)) => {
+                return Err(crate::extension_catalog::drop_of_member_error(
+                    conn, &schema, &member,
+                ));
+            }
             Some(Function::Sql(function)) => {
                 // PostgreSQL checks the owner of each function when it has
                 // found the function, before it looks for dependent objects.
@@ -1013,7 +1024,7 @@ fn numbered_parameters(
 /// parameters with a comma and no space between them. The name has the schema when a name
 /// without one does not find the function on the search path of `conn`, so that a statement with
 /// the name from the message finds the function.
-fn function_signature(
+pub(crate) fn function_signature(
     conn: &Connection,
     schema: &Schema,
     oid: i64,
@@ -1025,15 +1036,12 @@ fn function_signature(
         .iter()
         .map(|&oid| type_name(conn, schema, oid))
         .collect::<turso_core::Result<Vec<String>>>()?;
-    let is_visible = find_function(
-        conn,
-        schema,
-        None,
+    let is_visible = searching_typer(conn, schema).function_is_visible(
+        Oid::try_from(oid)
+            .map_err(|_| LimboError::InternalError(format!("{oid} is not an oid")))?,
         name,
-        Some(argument_types.to_vec()),
-        true,
-    )?
-    .is_some_and(|found| found.oid() == oid);
+        argument_types,
+    )?;
     let name = if is_visible {
         name.to_string()
     } else {

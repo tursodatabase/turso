@@ -89,9 +89,7 @@ impl PgCatalog {
     }
 
     pub(crate) fn sql_function(&self, oid: Oid) -> Option<&Arc<SqlFunction>> {
-        self.functions
-            .by_oid(oid)
-            .map(|Function::Sql(function)| function)
+        self.functions.by_oid(oid)?.as_sql()
     }
 }
 
@@ -103,6 +101,7 @@ pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {
 fn function_proc_row(function: &Function) -> ProcRow {
     match function {
         Function::Sql(function) => user_proc_row(function),
+        Function::Native(function) => function.row.clone(),
     }
 }
 

@@ -1,6 +1,7 @@
 //! How the functions that users define with `CREATE FUNCTION ... LANGUAGE sql` are stored: one row
 //! of the stored `pg_proc` table each, which the in-memory [`FunctionCatalog`] mirrors.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::sqlstate_error;
+use crate::functions::C_LANGUAGE;
 use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{
@@ -28,6 +30,7 @@ use crate::schema_state::{
 };
 use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
 use crate::type_catalog::{plpgsql_language_oid, SQL_LANGUAGE_OID};
+use crate::typing::ProcRow;
 
 /// The positions of the columns of `pg_proc` that a function writes.
 const PRONAME_COLUMN: usize = column_position(PgProc::COLUMNS, "proname");
@@ -62,45 +65,53 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .then(|| {
             "SELECT oid, proname, pronamespace, proowner, prolang, procost, proleakproof, \
              proisstrict, provolatile, proparallel, pronargs, prorettype, proargtypes, \
-             proargnames, prosrc FROM pg_proc"
+             proargnames, prosrc, provariadic, prokind, proretset, pronargdefaults, \
+             proallargtypes, proargmodes, proargdefaults FROM pg_proc"
                 .to_string()
         })
 }
 
-/// A function of a database.
+/// A function of a database: one that a user defined in SQL, or one that an
+/// extension made.
 #[derive(Debug, Clone)]
 pub(crate) enum Function {
     Sql(Arc<SqlFunction>),
+    Native(Arc<NativeFunction>),
 }
 
 impl Function {
     pub(crate) fn oid(&self) -> i64 {
         match self {
             Self::Sql(function) => function.oid,
+            Self::Native(function) => function.oid,
         }
     }
 
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Sql(function) => &function.name,
+            Self::Native(function) => &function.name,
         }
     }
 
     pub(crate) fn namespace(&self) -> NamespaceId {
         match self {
             Self::Sql(function) => function.namespace,
+            Self::Native(function) => function.namespace,
         }
     }
 
     pub(crate) fn owner(&self) -> RoleId {
         match self {
             Self::Sql(function) => function.owner,
+            Self::Native(function) => function.owner,
         }
     }
 
     fn argument_count(&self) -> usize {
         match self {
             Self::Sql(function) => function.argument_count,
+            Self::Native(function) => function.row.proargtypes.len(),
         }
     }
 
@@ -108,8 +119,26 @@ impl Function {
     pub(crate) fn argument_types(&self) -> &[crate::typing::Oid] {
         match self {
             Self::Sql(function) => &function.definition.argument_types,
+            Self::Native(function) => &function.row.proargtypes,
         }
     }
+
+    pub(crate) fn as_sql(&self) -> Option<&Arc<SqlFunction>> {
+        match self {
+            Self::Sql(function) => Some(function),
+            Self::Native(_) => None,
+        }
+    }
+}
+
+/// A function that an extension made, with its row of `pg_proc`.
+#[derive(Debug)]
+pub(crate) struct NativeFunction {
+    pub(crate) oid: i64,
+    pub(crate) name: String,
+    pub(crate) namespace: NamespaceId,
+    pub(crate) owner: RoleId,
+    pub(crate) row: ProcRow,
 }
 
 /// The functions of a database.
@@ -151,6 +180,11 @@ impl FunctionCatalog {
         self.by_oid.values()
     }
 
+    /// The functions that users defined in SQL, in the order of their oids.
+    pub(crate) fn sql_functions(&self) -> impl Iterator<Item = &Arc<SqlFunction>> {
+        self.iter().filter_map(Function::as_sql)
+    }
+
     /// The functions of schema `namespace`.
     pub(crate) fn in_namespace(&self, namespace: NamespaceId) -> impl Iterator<Item = &Function> {
         self.iter()
@@ -188,7 +222,7 @@ impl FunctionCatalog {
 /// The function of a row read with [`schema_state_query`].
 fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgProc::NAME));
-    let [oid, name, namespace, owner, language, cost, leakproof, strict, volatility, parallel, argument_count, return_type, argument_types, argument_names, source] =
+    let [oid, name, namespace, owner, language, cost, leakproof, strict, volatility, parallel, argument_count, return_type, argument_types, argument_names, source, variadic, kind, returns_set, default_count, all_argument_types, argument_modes, argument_defaults] =
         row
     else {
         return Err(corrupt());
@@ -211,11 +245,6 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
         u32::try_from(integer(namespace).ok_or_else(corrupt)?).map_err(|_| corrupt())?,
     );
     let owner = role_id_from_oid(integer(owner).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
-    let language = crate::typing::Oid::try_from(integer(language).ok_or_else(corrupt)?)
-        .map_err(|_| corrupt())?;
-    if ![SQL_LANGUAGE_OID, plpgsql_language_oid()].contains(&language) {
-        return Err(corrupt());
-    }
     let argument_types = text(argument_types)
         .ok_or_else(corrupt)?
         .split_whitespace()
@@ -247,40 +276,84 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
         single_letter(text(volatility).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
     let leakproof = flag(integer(leakproof).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
     let strict = flag(integer(strict).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
-    let Value::Numeric(Numeric::Float(cost)) = cost else {
-        return Err(corrupt());
-    };
-    let volatility = match volatility_letter {
-        'i' => FunctionVolatility::Immutable,
-        's' => FunctionVolatility::Stable,
-        'v' => FunctionVolatility::Volatile,
-        _ => return Err(corrupt()),
-    };
-    let hints = FunctionPlannerHints {
-        strict,
-        leakproof,
-        parallel: single_letter(text(parallel).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
-        cost: f64::from(*cost),
-    };
-    let parameter_names = match names {
-        Some(names) => names
-            .into_iter()
-            .map(|name| (!name.is_empty()).then_some(name))
-            .collect(),
-        None => vec![None; argument_count],
-    };
-    let definition = Definition::from_stored(
-        language,
-        parameter_names,
-        argument_types,
-        return_type,
-        volatility,
-        text(source).ok_or_else(corrupt)?.to_string(),
-        hints,
-    )?;
-    Ok(Function::Sql(Arc::new(SqlFunction::new(
-        oid, name, namespace, owner, definition,
-    ))))
+    match integer(language) {
+        Some(language)
+            if language == i64::from(SQL_LANGUAGE_OID)
+                || language == i64::from(plpgsql_language_oid()) =>
+        {
+            let Value::Numeric(Numeric::Float(cost)) = cost else {
+                return Err(corrupt());
+            };
+            let volatility = match volatility_letter {
+                'i' => FunctionVolatility::Immutable,
+                's' => FunctionVolatility::Stable,
+                'v' => FunctionVolatility::Volatile,
+                _ => return Err(corrupt()),
+            };
+            let hints = FunctionPlannerHints {
+                strict,
+                leakproof,
+                parallel: single_letter(text(parallel).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
+                cost: f64::from(*cost),
+            };
+            let parameter_names = match names {
+                Some(names) => names
+                    .into_iter()
+                    .map(|name| (!name.is_empty()).then_some(name))
+                    .collect(),
+                None => vec![None; argument_count],
+            };
+            let definition = Definition::from_stored(
+                crate::typing::Oid::try_from(language).map_err(|_| corrupt())?,
+                parameter_names,
+                argument_types,
+                return_type,
+                volatility,
+                text(source).ok_or_else(corrupt)?.to_string(),
+                hints,
+            )?;
+            Ok(Function::Sql(Arc::new(SqlFunction::new(
+                oid, name, namespace, owner, definition,
+            ))))
+        }
+        Some(language) if language == i64::from(C_LANGUAGE) => {
+            // The members of the extensions of this build have no OUT parameter and no default.
+            if !matches!(
+                (all_argument_types, argument_modes, argument_defaults),
+                (Value::Null, Value::Null, Value::Null)
+            ) {
+                return Err(corrupt());
+            }
+            let row = ProcRow {
+                oid: crate::typing::Oid::try_from(oid).map_err(|_| corrupt())?,
+                proname: Cow::Owned(name.clone()),
+                pronamespace: crate::type_catalog::pg_namespace_oid(namespace),
+                provariadic: crate::typing::Oid::try_from(integer(variadic).ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?,
+                prokind: single_letter(text(kind).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
+                proleakproof: leakproof,
+                proisstrict: strict,
+                proretset: flag(integer(returns_set).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
+                provolatile: volatility_letter,
+                pronargdefaults: usize::try_from(integer(default_count).ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?,
+                prorettype: return_type,
+                proargtypes: Cow::Owned(argument_types),
+                proallargtypes: None,
+                proargmodes: None,
+                proargnames: names.map(|names| names.into_iter().map(Cow::Owned).collect()),
+                proargdefaults: None,
+            };
+            Ok(Function::Native(Arc::new(NativeFunction {
+                oid,
+                name,
+                namespace,
+                owner,
+                row,
+            })))
+        }
+        _ => Err(corrupt()),
+    }
 }
 
 fn flag(value: i64) -> Option<bool> {
@@ -324,6 +397,9 @@ pub(crate) fn emit_create_function(
             format!("function \"{name}\" already exists with same argument types"),
             None,
         )),
+        Some(Function::Native(_)) => {
+            unreachable!("a function of an extension is refused before its rows are written")
+        }
         // The function keeps its oid, name, schema and owner.
         Some(Function::Sql(function)) => {
             let row = emit_seek_function(program, &writer, function.oid);
@@ -672,7 +748,7 @@ impl CatalogApply for FunctionReplaced {
             let functions = Arc::make_mut(&mut state.functions);
             let Some(Function::Sql(old)) = functions.remove(self.oid) else {
                 return Err(LimboError::InternalError(format!(
-                    "no function with oid {}",
+                    "no SQL function with oid {}",
                     self.oid
                 )));
             };

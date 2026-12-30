@@ -239,6 +239,9 @@ const FAMILIES: &[&[Port]] = &[
 /// pg_language `internal`: `prosrc` names a C function of the server.
 const INTERNAL_LANGUAGE: Oid = 12;
 
+/// pg_language `c`.
+pub(crate) const C_LANGUAGE: Oid = 13;
+
 /// The port of pg_proc row `function`. None when there is no port.
 /// A built-in SQL function has no port: name binding inlines its body.
 pub(crate) fn port(function: Oid) -> Option<PortFn> {
@@ -276,7 +279,7 @@ fn internal_symbol(function: Oid) -> Option<&'static str> {
 mod tests {
     use super::*;
     use turso_core::LimboError;
-    use turso_pg_catalog::PG_PROC;
+    use turso_pg_catalog::{PG_LANGUAGE, PG_PROC};
 
     /// A port that no pg_proc row names cannot be called. The kind of a port must also match the
     /// row's `proretset` and `prorettype`.
@@ -302,6 +305,19 @@ mod tests {
                 "no pg_proc row of the kind of the port runs {symbol}"
             );
         }
+    }
+
+    #[test]
+    fn the_language_constants_are_the_oids_of_the_language_rows() {
+        let oid_of = |name: &str| {
+            PG_LANGUAGE
+                .iter()
+                .find(|row| row.lanname == name)
+                .map(|row| row.oid)
+        };
+        assert_eq!(oid_of("internal"), Some(INTERNAL_LANGUAGE));
+        assert_eq!(oid_of("c"), Some(C_LANGUAGE));
+        assert_eq!(oid_of("sql"), Some(crate::type_catalog::SQL_LANGUAGE_OID));
     }
 
     /// Prints how many pg_proc rows have a port. Run with `--nocapture`.

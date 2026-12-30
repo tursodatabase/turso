@@ -472,6 +472,17 @@ pub(crate) struct Dependents {
 }
 
 impl DependCatalog {
+    /// The oid of the extension that the function `oid` is a member of.
+    pub(crate) fn extension_of_function(&self, oid: i64) -> Option<i64> {
+        self.rows
+            .iter()
+            .find(|row| {
+                row.kind == DependencyKind::Extension
+                    && row.dependent == Address::whole(i64::from(PgProc::OID), oid)
+            })
+            .map(|row| row.referenced.oid)
+    }
+
     /// The catalog of `rows`, the rows that [`dependencies_query`] read.
     /// Stored rows are input from disk, so an invalid row is corruption.
     pub(crate) fn from_rows(rows: &[Vec<Value>]) -> Result<Self> {
