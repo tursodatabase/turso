@@ -76,42 +76,109 @@ impl StorageStats {
 /// A read of [`StorageStats`], started by [`Connection::storage_stats`].
 pub struct StorageStatsRead {
     connection: Arc<Connection>,
-    statement: Option<Statement>,
-    stats: Option<StorageStats>,
+    state: StorageStatsReadState,
+}
+
+enum StorageStatsReadState {
+    Start,
+    Running {
+        statement: Box<Statement>,
+        /// The result for the row of the statement. An error stays here until
+        /// the statement has ended its transaction.
+        stats: Option<Result<StorageStats>>,
+    },
+    /// The statement and its transaction have ended. A read that pauses here
+    /// does not run the statement again.
+    Finished(StorageStats),
+}
+
+#[cfg(any(test, injected_yields))]
+#[derive(Debug, Clone, Copy)]
+pub enum StorageStatsYieldPoint {
+    /// The transaction of the statement no longer keeps a checkpoint away.
+    AfterStatement,
+}
+
+#[cfg(any(test, injected_yields))]
+impl crate::mvcc::yield_hooks::YieldPointMarker for StorageStatsYieldPoint {
+    const POINT_COUNT: u8 = 1;
+
+    fn ordinal(self) -> u8 {
+        match self {
+            StorageStatsYieldPoint::AfterStatement => 0,
+        }
+    }
 }
 
 impl StorageStatsRead {
-    /// Reads the counts with a query of the engine's own, which the role the
-    /// connection's user set does not limit. It runs like a top-level
-    /// statement, in its own read transaction when no transaction is open.
-    /// Returns [`IOResult::IO`] when the query waits for storage: wait for
-    /// the completions and call `read` again. Do not run other statements
-    /// on the connection until it returns [`IOResult::Done`] or an error,
-    /// or until this value is dropped. Returns [`LimboError::Corrupt`]
-    /// when the header counts free pages, but not more pages than free
-    /// pages. That error is about the read only: it does not undo a write
-    /// that the caller made before the read.
+    /// Reads the counts in a read transaction, or in the open transaction of
+    /// the connection, whatever role the user set.
+    ///
+    /// On [`IOResult::IO`], wait for the completions and call `read` again. Do
+    /// not run other statements on the connection until the read has returned
+    /// [`IOResult::Done`] or an error, or is dropped.
+    ///
+    /// # Errors
+    ///
+    /// No error undoes a write that the caller made before the read.
+    ///
+    /// - [`LimboError::Busy`]: a checkpoint ran for longer than the busy
+    ///   handler of the connection waits.
+    /// - [`LimboError::Corrupt`]: the header counts free pages, but not more
+    ///   pages than free pages.
     pub fn read(&mut self) -> Result<IOResult<StorageStats>> {
-        let statement = match &mut self.statement {
-            Some(statement) => statement,
-            None => self
-                .statement
-                .insert(self.connection.prepare_engine_metadata_read(
-                "SELECT * FROM pragma_page_size(), pragma_page_count(), pragma_freelist_count()",
-            )?),
-        };
-        let stats = &mut self.stats;
-        crate::return_if_io!(statement.run_with_row_callback_nonblock(|row| {
-            *stats = Some(StorageStats::from_pragma_row(row)?);
-            Ok(())
-        }));
-        let mut stats = self.stats.ok_or_else(|| {
-            LimboError::InternalError("storage stats query returned no row".to_string())
-        })?;
-        if let Some(mv_store) = self.connection.mv_store().as_ref() {
-            stats.logical_log_bytes = mv_store.logical_log_offset();
+        loop {
+            match &mut self.state {
+                StorageStatsReadState::Start => {
+                    let statement = self.connection.prepare_engine_metadata_read(
+                        "SELECT * FROM pragma_page_size(), pragma_page_count(), pragma_freelist_count()",
+                    )?;
+                    self.state = StorageStatsReadState::Running {
+                        statement: Box::new(statement),
+                        stats: None,
+                    };
+                }
+                StorageStatsReadState::Running { statement, stats } => {
+                    crate::return_if_io!(statement.run_with_row_callback_nonblock(|row| {
+                        // Under MVCC the row is not used, but the statement is
+                        // needed. It waits for a checkpoint with the busy
+                        // handler, and its transaction holds off the next one
+                        // until both counts are read. Otherwise a checkpoint
+                        // could move rows from the log into pages between the
+                        // two reads, and neither would count them.
+                        *stats = Some(match self.connection.storage_stats_without_io() {
+                            Ok(Some(stats)) => Ok(stats),
+                            Ok(None) => StorageStats::from_pragma_row(row),
+                            Err(error) => Err(error),
+                        });
+                        Ok(())
+                    }));
+                    let stats = stats.take();
+                    // If the result is an error, the next call reads again.
+                    self.state = StorageStatsReadState::Start;
+                    let stats = stats.ok_or_else(|| {
+                        LimboError::InternalError("storage stats query returned no row".to_string())
+                    })??;
+                    self.state = StorageStatsReadState::Finished(stats);
+
+                    #[cfg(any(test, injected_yields))]
+                    if let Some(result) = crate::mvcc::yield_hooks::maybe_inject_io_yield(
+                        self.connection.yield_injector().as_ref(),
+                        0,
+                        0,
+                        StorageStatsYieldPoint::AfterStatement,
+                    ) {
+                        return Ok(result);
+                    }
+                }
+                StorageStatsReadState::Finished(stats) => {
+                    let stats = *stats;
+                    self.state = StorageStatsReadState::Start;
+
+                    return Ok(IOResult::Done(stats));
+                }
+            }
         }
-        Ok(IOResult::Done(stats))
     }
 }
 
@@ -171,8 +238,7 @@ impl Connection {
     pub fn storage_stats(self: &Arc<Connection>) -> StorageStatsRead {
         StorageStatsRead {
             connection: self.clone(),
-            statement: None,
-            stats: None,
+            state: StorageStatsReadState::Start,
         }
     }
 

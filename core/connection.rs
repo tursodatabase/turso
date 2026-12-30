@@ -63,6 +63,8 @@ mod reparse;
 pub use reparse::{ReparseSchemaInner, ReparseSchemaState};
 
 mod storage_stats;
+#[cfg(any(test, injected_yields))]
+pub use storage_stats::StorageStatsYieldPoint;
 pub use storage_stats::{StorageStats, StorageStatsRead};
 
 #[cfg(feature = "simulator")]

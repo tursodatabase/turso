@@ -682,7 +682,7 @@ fn test_storage_stats_without_io_refuses_as_many_free_pages_as_pages() {
 
 /// Page 1 is never free. So a header that counts as many free pages as
 /// pages, or more, is damaged. The read reports the damage, and gives no
-/// size.
+/// size. A caller that reads again gets the same error.
 #[cfg(not(feature = "checksum"))]
 #[turso_macros::test]
 fn test_storage_stats_refuses_as_many_free_pages_as_pages(db: TempDatabase) {
@@ -709,11 +709,15 @@ fn test_storage_stats_refuses_as_many_free_pages_as_pages(db: TempDatabase) {
 
         let db = TempDatabase::new_with_existent(&path);
         let conn = db.connect_limbo();
-        let error = read_storage_stats(&db, &conn).unwrap_err();
-        assert!(
-            matches!(error, turso_core::LimboError::Corrupt(_)),
-            "{free_pages} free pages in {page_count} pages: {error}"
-        );
+        let mut read = conn.storage_stats();
+
+        for attempt in 1..=2 {
+            let error = finish_storage_stats_read(&db, &mut read).unwrap_err();
+            assert!(
+                matches!(error, turso_core::LimboError::Corrupt(_)),
+                "{free_pages} free pages in {page_count} pages, attempt {attempt}: {error}"
+            );
+        }
     }
 }
 
@@ -722,7 +726,13 @@ fn read_storage_stats(
     db: &TempDatabase,
     conn: &Arc<Connection>,
 ) -> turso_core::Result<StorageStats> {
-    let mut read = conn.storage_stats();
+    finish_storage_stats_read(db, &mut conn.storage_stats())
+}
+
+fn finish_storage_stats_read(
+    db: &TempDatabase,
+    read: &mut turso_core::StorageStatsRead,
+) -> turso_core::Result<StorageStats> {
     loop {
         match read.read()? {
             IOResult::Done(stats) => return Ok(stats),
