@@ -402,6 +402,8 @@ fn search_key_is_unique_in_outer_table(
             .prefix
             .iter()
             .enumerate()
+            // The values of an IN list do not come from the outer table.
+            .filter(|(position, _)| !seek_def.is_in_key_component(*position))
             .filter_map(|(position, constraint)| match &constraint.eq {
                 Some((ast::Operator::Equals, expr, _)) => {
                     let collation = index
