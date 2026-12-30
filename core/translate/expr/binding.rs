@@ -2464,11 +2464,9 @@ fn bind_typed_window(
     };
     match &window_func {
         Some(window_func) => use_own_frame_of_function(&mut window, window_func, resolver)?,
-        // FIXME(pg-moving-aggregate): when the first row of the frame moves, as in `ROWS 1
-        // PRECEDING`, PostgreSQL takes a row out of `sum(int4)` with the aggregate's inverse
-        // transition function (aggminvtransfn). We have ports of these functions, but the window
-        // code does not call them yet. With an EXCLUDE it computes the whole frame again for each
-        // row, so use the EXCLUDE that drops nothing.
+        // When the first row of the frame moves, as in `ROWS 1 PRECEDING`, a row can leave the
+        // aggregate. NoOthers drops nothing, but it tells the window code to keep the rows of the
+        // frame, so that it can take them out or read the frame again.
         None if !matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) => {
             window
                 .frame
@@ -2539,10 +2537,13 @@ fn bind_typed_window(
         None => crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
             crate::dialect::DialectAggregate {
                 site,
-                func: resolver
-                    .catalog
-                    .typer()
-                    .agg_func(crate::dialect::AggregateRequest::Function(function))?,
+                func: resolver.catalog.typer().agg_func(
+                    if rows_can_leave_aggregate(expr, window, query, resolver)? {
+                        crate::dialect::AggregateRequest::Moving(function)
+                    } else {
+                        crate::dialect::AggregateRequest::Function(function)
+                    },
+                )?,
                 // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
                 direct_count: 0,
             },
@@ -2554,20 +2555,6 @@ fn bind_typed_window(
     // value of a call by comparing expressions, so we cannot tell the two apart.
     let volatile = expr_is_volatile(expr, resolver)?;
     let windows = &mut query.windows.borrow_mut().0;
-    // PostgreSQL computes the argument of `sum(nextval('s')) OVER (ORDER BY a ROWS 1 PRECEDING)`
-    // again only when the first row of the frame changes. We do it for each output row.
-    if aggregate
-        && volatile
-        && matches!(
-            windows[window].frame.exclude,
-            Some(ast::FrameExclude::NoOthers)
-        )
-    {
-        return Err(LimboError::NotSupported(
-            "an aggregate with a volatile argument over a frame whose start moves is not supported"
-                .to_string(),
-        ));
-    }
     // We run a subquery once for each row of the table. PostgreSQL runs it each time the function
     // reads the row.
     if calls_volatile_in_subquery(expr, query)? {
@@ -2595,6 +2582,28 @@ fn bind_typed_window(
         });
     }
     Ok(())
+}
+
+/// May core take rows out of the aggregate `call` when they leave the frame? Not when the frame
+/// always starts at the first row, because then no row leaves. Also not when the call has a
+/// volatile function or a subquery: the row could have other values the second time. Same rules as
+/// PostgreSQL's initialize_peragg (nodeWindowAgg.c).
+fn rows_can_leave_aggregate(
+    call: &Expr,
+    window: usize,
+    query: &QueryBindContext,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    let start = query.windows.borrow().0[window].frame.start.clone();
+    if matches!(start, ast::FrameBound::UnboundedPreceding) || expr_is_volatile(call, resolver)? {
+        return Ok(false);
+    }
+    let mut has_subquery = false;
+    walk_expr(call, &mut |node: &Expr| -> Result<WalkControl> {
+        has_subquery |= matches!(node, Expr::SubqueryResult { .. });
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(!has_subquery)
 }
 
 /// Whether a subquery in `expr` calls a volatile function. [expr_is_volatile] does not look into
