@@ -1286,16 +1286,17 @@ pub(super) fn compile_insert(
                 connection,
             )
         });
+        let has_returning = !result_columns.is_empty();
         set_insert_stmt_journal_flags(
             program,
             resolver,
-            &table_references.joined_tables()[0],
+            namespace,
             ctx.table,
             has_statement_conflict,
             ctx.on_conflict,
             inserting_multiple_rows,
             has_triggers,
-            &result_columns,
+            has_returning,
             has_fks,
             has_upsert,
             has_upsert_do_update,
