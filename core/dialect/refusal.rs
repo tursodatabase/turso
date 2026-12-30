@@ -79,6 +79,14 @@ pub enum Refusal<'a> {
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
+    /// An INSERT has `values` values for `columns` target columns.
+    InsertValueCount {
+        table: &'a Table,
+        columns: usize,
+        values: usize,
+    },
+    /// An INSERT gives the generated column `column` a value other than DEFAULT.
+    InsertIntoGeneratedColumn { column: &'a str },
     /// ALTER TABLE DROP COLUMN of a column that core cannot remove from the table, because
     /// of `reason`. PostgreSQL drops the column, and the constraints and indexes that use
     /// it. Turso fails with 0A000.
@@ -144,7 +152,9 @@ impl Refusal<'_> {
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::SetValueCount { .. }
-            | Self::ReservedObjectName { .. } => LimboError::ParseError,
+            | Self::ReservedObjectName { .. }
+            | Self::InsertValueCount { .. }
+            | Self::InsertIntoGeneratedColumn { .. } => LimboError::ParseError,
             Self::DropOfColumn {
                 reason: DropOfColumnReason::IndexExpression { .. },
                 ..
@@ -229,6 +239,17 @@ impl Refusal<'_> {
             }
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
+            }
+            Self::InsertValueCount {
+                table,
+                columns,
+                values,
+            } => format!(
+                "table {} has {columns} columns but {values} values were supplied",
+                table.legacy_name()
+            ),
+            Self::InsertIntoGeneratedColumn { column } => {
+                format!("cannot INSERT into generated column \"{column}\"")
             }
             Self::DropOfColumn {
                 table,

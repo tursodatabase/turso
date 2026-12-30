@@ -3006,12 +3006,11 @@ fn bind_insert_columns(
         names.len()
     };
     if expected != num_values {
-        crate::bail_parse_error!(
-            "table {} has {} columns but {} values were supplied",
-            &table.legacy_name(),
-            expected,
-            num_values
-        );
+        return Err(dialect.refusal_error(Refusal::InsertValueCount {
+            table,
+            columns: expected,
+            values: num_values,
+        }));
     }
     if names.is_empty() {
         return Ok(storable
@@ -3023,7 +3022,11 @@ fn bind_insert_columns(
         .map(|name| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
-                column.ensure_not_generated("INSERT into", &key)?;
+                if column.is_generated() {
+                    return Err(
+                        dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
+                    );
+                }
                 Ok(InsertTarget::Column(index))
             } else if names_row_id(dialect, &key) {
                 Ok(InsertTarget::Rowid(name))
