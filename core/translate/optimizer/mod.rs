@@ -96,6 +96,9 @@ mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
+mod untyped_nodes;
+
+pub(super) use untyped_nodes::debug_assert_no_untyped_nodes;
 
 #[derive(Debug, Default)]
 pub(super) struct AvailableIndexes {
@@ -716,6 +719,7 @@ pub(crate) fn optimize_plan(
     {
         program.release_registers(*start, *count);
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
     // When debug tracing is enabled, print the optimized plan as a SQL string for debugging
     tracing::debug!(plan_sql = plan.to_string());
     Ok(())
@@ -912,6 +916,8 @@ fn transform_match_to_fts_match(
                     };
                     args.push(rhs.clone());
 
+                    // A typed statement has no `Expr::Like`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     let func_call = Expr::FunctionCall {
                         name: Name::exact("fts_match".to_string()),
                         distinctness: None,
@@ -1476,6 +1482,8 @@ fn simplify_select_plan_form(plan: &mut SelectPlan, resolver: &Resolver) -> Resu
                     .select_limit_mut()
                     .expect("an EXISTS subquery is a SELECT");
                 if limit.is_none() {
+                    // `emit_limit_counter` accepts an untyped number.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     *limit = Some(Box::new(Expr::Literal(ast::Literal::Numeric(
                         "1".to_string(),
                     ))));
@@ -3503,6 +3511,8 @@ fn plan_unmatched_right_rows(
                 || term.origin.join_origin().is_some()
                 || !available_tables.contains_all_set_bits_of(&term_tables)
             {
+                // `conditions` below leaves out consumed terms, so this is never emitted.
+                // ast-grep-ignore: no-untyped-node-after-typing
                 term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
                 term.consumed = true;
             }

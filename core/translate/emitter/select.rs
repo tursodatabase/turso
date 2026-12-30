@@ -1141,6 +1141,8 @@ fn build_materialized_build_input_plan(
     // would fail. The term can prove the predicate of a partial index that the subplan
     // reads, so the loop above needs the term itself.
     for term in where_clause.iter_mut().filter(|term| term.consumed) {
+        // This subplan does not emit the term, because it is consumed.
+        // ast-grep-ignore: no-untyped-node-after-typing
         term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
     }
 

@@ -40,7 +40,7 @@ use crate::{
             bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
             walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
-        optimizer::optimize_select_plan,
+        optimizer::{debug_assert_no_untyped_nodes, optimize_select_plan},
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
             JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
@@ -1077,7 +1077,7 @@ pub(super) fn plan_subqueries_in_expr_without_from_clause(
 /// Optimize each SELECT of a subquery plan.
 fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
     match plan {
-        Plan::Select(select_plan) => optimize_select_plan(select_plan, resolver),
+        Plan::Select(select_plan) => optimize_select_plan(select_plan, resolver)?,
         Plan::CompoundSelect {
             left, right_most, ..
         } => {
@@ -1085,10 +1085,11 @@ fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
             for (select_plan, _) in left.iter_mut() {
                 optimize_select_plan(select_plan, resolver)?;
             }
-            Ok(())
         }
         _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
+    Ok(())
 }
 
 /// We make decisions about when to evaluate expressions or whether to use covering indexes based on
