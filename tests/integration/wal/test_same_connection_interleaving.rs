@@ -1165,6 +1165,101 @@ fn failed_commit_rolls_back_while_a_reader_is_open() {
     }
 }
 
+/// A SELECT that moves to its first row waits for a page read, and a write is
+/// rolled back in that time. The rollback drops the pages that the SELECT has
+/// visited, so the SELECT must start its move again.
+#[test]
+fn rollback_while_a_reader_moves_to_its_first_row() {
+    let key = |x: &str| format!("printf('%03d', {x}) || hex(zeroblob(3000))");
+    let selects = [
+        ("SELECT x FROM t ORDER BY x LIMIT 1".to_string(), 1),
+        ("SELECT x FROM t ORDER BY x DESC LIMIT 1".to_string(), 400),
+        ("SELECT max(x) FROM t".to_string(), 400),
+        ("SELECT count(*) FROM t NOT INDEXED".to_string(), 400),
+        ("SELECT x FROM t WHERE x = 300".to_string(), 300),
+        ("SELECT x FROM t WHERE x > 300 LIMIT 1".to_string(), 301),
+        // The search compares keys that have overflow pages.
+        (format!("SELECT x FROM t WHERE y = {}", key("7")), 7),
+        (format!("SELECT x FROM t WHERE y > {} LIMIT 1", key("7")), 8),
+    ];
+    let io = Arc::new(QueuedIo::new());
+    let (db, setup) = open(&io, "rollback-and-first-row.db");
+    setup
+        .execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y, z)")
+        .unwrap();
+    setup.execute("CREATE TABLE u(x CHECK (x < 3))").unwrap();
+    setup
+        .execute(format!(
+            "INSERT INTO t SELECT value, {}, zeroblob(300) FROM generate_series(1, 400)",
+            key("value")
+        ))
+        .unwrap();
+    setup.execute("CREATE INDEX t_y ON t(y)").unwrap();
+
+    for (sql, expected) in selects {
+        for wait in 1.. {
+            // The page cache of a new connection is empty.
+            let conn = connect(&db);
+            let mut select = conn.prepare(&sql).unwrap();
+            if !step_to_wait(&io, &mut select, wait) {
+                assert!(wait > 2, "{sql} did not wait for a page below the root");
+                break;
+            }
+            // The third row fails after two rows have changed a page.
+            let mut insert = conn
+                .prepare("INSERT INTO u SELECT value FROM generate_series(1, 3)")
+                .unwrap();
+            let result = step_past_io(&io, &mut insert);
+            assert!(
+                matches!(result, Err(LimboError::Constraint(_))),
+                "{result:?}"
+            );
+            drop(insert);
+            assert_eq!(finish_rows(&io, &mut select), [expected], "{sql}, {wait}");
+            assert!(!conn.get_pager().holds_read_lock());
+        }
+    }
+    let rows: Vec<(i64,)> = setup.exec_rows("SELECT count(*) FROM u");
+    assert_eq!(rows, [(0,)]);
+}
+
+/// A write to the table of an open SELECT saves the position of the SELECT.
+/// The SELECT then seeks to this position, and a second write is rolled back
+/// while the seek waits for a page read.
+#[test]
+fn rollback_while_a_reader_seeks_to_its_saved_position() {
+    let io = Arc::new(QueuedIo::new());
+    let (db, setup) = open(&io, "rollback-and-saved-position.db");
+    setup
+        .execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO t SELECT value, zeroblob(3000) FROM generate_series(1, 8)")
+        .unwrap();
+
+    let conn = connect(&db);
+    let mut select = conn.prepare("SELECT x FROM t").unwrap();
+    step_to_row(&io, &mut select);
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (10, zeroblob(6000))")
+        .unwrap();
+    assert!(step_to_wait(&io, &mut insert, 2));
+    drop(insert);
+    while io.step_one().unwrap().is_some() {}
+    let _: Vec<(i64,)> = conn.exec_rows("PRAGMA schema_version");
+
+    assert!(matches!(select.step().unwrap(), StepResult::IO));
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (11, zeroblob(6000))")
+        .unwrap();
+    let result = insert.step().unwrap();
+    assert!(!matches!(result, StepResult::Done), "the INSERT ended");
+    drop(insert);
+    assert_eq!(finish_rows(&io, &mut select), [2, 3, 4, 5, 6, 7, 8]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+    assert_eq!(rows, [(8,)]);
+}
+
 /// A SELECT can fail because the page cache could not write a changed page to
 /// the WAL. It leaves the transaction to the active write, and the transaction
 /// must then not commit.
