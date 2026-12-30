@@ -9,6 +9,7 @@ use turso_core::vdbe::StepResult;
 use turso_core::ConnectOpts;
 use turso_core::Database;
 use turso_core::IOResult;
+use turso_core::LimboError;
 use turso_core::MemoryYieldIO;
 use turso_core::OpenFlags;
 use turso_core::Result;
@@ -524,6 +525,122 @@ fn hash_join_row_that_waits_for_io_keeps_its_rowid() {
         }
     }
     assert!(deleted, "the hash table must write rows to a file");
+}
+
+/// A commit writes the pages of a large transaction to the WAL one batch at a
+/// time. Another statement of the connection can read while the commit waits for
+/// a batch. If its pages do not fit in the page cache, it must not write the
+/// dirty pages of the next batch to the WAL, because the commit already uses the
+/// next frames.
+#[test]
+fn read_between_two_batches_of_a_commit_keeps_the_frames_of_the_commit() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        "read_between_two_batches.db",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
+    };
+    let conn = connect();
+    // The other connection must read the pages from the WAL.
+    conn.wal_auto_actions_disable();
+    // Each row uses one page.
+    let insert = |table: &str, rows: i64| {
+        let sql = format!(
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < {rows})
+             INSERT INTO {table} SELECT n, zeroblob(3000) FROM c"
+        );
+        run_to_end(&conn, io.as_ref(), &sql);
+    };
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE small(n, x)");
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE large(n, x)");
+    insert("small", 200);
+
+    // The dirty pages of the transaction need two batches, and they fill most of
+    // the cache. The cache does not write them to the WAL before the commit.
+    run_to_end(&conn, io.as_ref(), "PRAGMA cache_size = 1200");
+    run_to_end(&conn, io.as_ref(), "BEGIN");
+    insert("large", 1030);
+
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    assert!(matches!(commit.step().unwrap(), StepResult::IO));
+    // Each of these statements keeps one page of `small` in the cache.
+    let mut reads = Vec::new();
+    for rowid in 1..=200 {
+        let sql = format!("SELECT n FROM small WHERE rowid = {rowid}");
+        let mut read = conn.prepare(sql).unwrap();
+        while !matches!(read.step().unwrap(), StepResult::Row) {
+            io.step().unwrap();
+        }
+        reads.push(read);
+    }
+    while !matches!(commit.step().unwrap(), StepResult::Done) {
+        io.step().unwrap();
+    }
+    drop(reads);
+
+    let other = connect();
+    let (check, _) = run_to_end(&other, io.as_ref(), "PRAGMA integrity_check");
+    assert_eq!(check, vec![turso_core::Value::build_text("ok")]);
+    let (sum, _) = run_to_end(&other, io.as_ref(), "SELECT sum(n) FROM large");
+    assert_eq!(sum, vec![turso_core::Value::from_i64(1030 * 1031 / 2)]);
+}
+
+/// A commit writes the pages of a large transaction to the WAL one batch at a
+/// time. A statement that changes a page of the next batch while the commit waits
+/// would get only a part of its changes into the commit. Thus the connection
+/// refuses it, as it refuses a second write statement at other times.
+#[test]
+fn write_between_two_batches_of_a_commit_is_refused() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        "write_between_two_batches.db",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
+    };
+    let conn = connect();
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE t(n, x)");
+    run_to_end(&conn, io.as_ref(), "BEGIN");
+    // Each row uses one page, thus the commit needs two batches.
+    run_to_end(
+        &conn,
+        io.as_ref(),
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1100)
+         INSERT INTO t SELECT n, zeroblob(3000) FROM c",
+    );
+
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    assert!(matches!(commit.step().unwrap(), StepResult::IO));
+    let mut update = conn
+        .prepare("UPDATE t SET n = 0 WHERE rowid > 1000")
+        .unwrap();
+    let error = update.step().unwrap_err();
+    assert!(
+        matches!(error, LimboError::StatementsInProgress(_)),
+        "{error:?}"
+    );
+    drop(update);
+    while !matches!(commit.step().unwrap(), StepResult::Done) {
+        io.step().unwrap();
+    }
+
+    let (sum, _) = run_to_end(&connect(), io.as_ref(), "SELECT sum(n) FROM t");
+    assert_eq!(sum, vec![turso_core::Value::from_i64(1100 * 1101 / 2)]);
+    // The next write statement can start after the commit.
+    run_to_end(&conn, io.as_ref(), "UPDATE t SET n = 0 WHERE rowid > 1000");
+    let (sum, _) = run_to_end(&connect(), io.as_ref(), "SELECT sum(n) FROM t");
+    assert_eq!(sum, vec![turso_core::Value::from_i64(1000 * 1001 / 2)]);
 }
 
 /// Steps `sql` to the end. Returns the first column of each row and the

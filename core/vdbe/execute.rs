@@ -4140,10 +4140,13 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
+                // A statement does not count as a writer while its commit waits
+                // for I/O, but the commit must not get only a part of the
+                // changes of a second writer (see `Pager::commit_has_batches`).
                 if statement_writes_db
                     && !conn.is_nested_stmt()
                     && !state.is_writing()
-                    && connection_is_writing
+                    && (connection_is_writing || (mv_store.is_none() && pager.commit_has_batches()))
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),

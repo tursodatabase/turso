@@ -4508,6 +4508,12 @@ impl Pager {
                 .unwrap_or(SpillState::Idle);
             match state {
                 SpillState::Idle => {
+                    // The batches of a commit are in the frames that follow the last
+                    // published frame, and a spill writes to the same frames. Thus the
+                    // cache grows over its capacity until the commit ends.
+                    if self.commit_has_batches() {
+                        return Ok(IOResult::Done(()));
+                    }
                     // Check if spilling is needed
                     let spill_result = {
                         let cache = self.page_cache.read();
@@ -5139,6 +5145,14 @@ impl Pager {
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }
         }
+    }
+
+    /// True while the WAL has batches of a commit that it did not publish yet. The
+    /// commit can wait for I/O in this state, and other statements of the
+    /// connection can run. They must not write to the WAL, and they must not change
+    /// a page, because that change can get into a later batch of the commit.
+    pub(crate) fn commit_has_batches(&self) -> bool {
+        !self.commit_info.read().prepared_frames.is_empty()
     }
 
     /// The completion for the reads or writes of the current commit step.
