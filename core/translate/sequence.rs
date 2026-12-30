@@ -36,6 +36,7 @@ use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
+    SequenceBeginInnerTxData,
 };
 use crate::vdbe::BranchOffset;
 use crate::Connection;
@@ -239,13 +240,25 @@ pub(crate) fn emit_disk_read_nextval(
     let have_row_label = program.allocate_label();
     let empty_label = program.allocate_label();
 
+    // The value of the watermark row that this nextval replaces. It stays
+    // NULL when the table is empty.
+    let old_value_reg = program.alloc_register();
     program.emit_insn(Insn::Integer {
         dest: was_empty_reg,
         value: 0,
     });
+    program.emit_insn(Insn::Null {
+        dest: old_value_reg,
+        dest_end: None,
+    });
     emit_seek_state_row(program, cursor_id, seq, empty_label);
     program.emit_column_or_rowid(cursor_id, 0, col_base);
     program.emit_column_or_rowid(cursor_id, 1, col_base + 1);
+    program.emit_insn(Insn::Copy {
+        src_reg: col_base,
+        dst_reg: old_value_reg,
+        extra_amount: 0,
+    });
     program.emit_insn(Insn::Goto {
         target_pc: have_row_label,
     });
@@ -351,10 +364,14 @@ pub(super) fn emit_sequence_state_read(
     let saved_outer_reg = program.alloc_register();
     let status_reg = program.alloc_register();
     program.emit_insn(Insn::SequenceBeginInnerTx {
-        db: database_id,
-        path_kind_reg,
-        saved_outer_reg,
-        read_only: true,
+        data: Box::new(SequenceBeginInnerTxData {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: seq_name.to_string(),
+            path_kind_reg,
+            saved_outer_reg,
+            read_only: true,
+        }),
     });
     program.emit_insn(Insn::OpenRead {
         cursor_id,
@@ -416,6 +433,12 @@ pub(super) fn emit_disk_advance_past(
     let done_seek_label = program.allocate_label();
     let do_advance_label = program.allocate_label();
     let col_value_reg = program.alloc_register();
+    // A retry runs this again, so clear the value that an earlier run read.
+    // It stays NULL when the table is empty.
+    program.emit_insn(Insn::Null {
+        dest: col_value_reg,
+        dest_end: None,
+    });
 
     // Direction-aware seek to the current watermark row. If the backing
     // table is empty, we always advance.
@@ -750,11 +773,53 @@ pub(super) fn emit_autonomous_setval(
     Ok(())
 }
 
+/// Emit the compaction of the backing table of a non-CYCLE sequence after
+/// nextval or advance_past inserted the watermark row `new_value_reg`. It
+/// depends on the path kind in `path_kind_reg` that `SequenceBeginInnerTx`
+/// chose; see the comment in [`emit_disk_read_nextval`]. `old_value_reg`
+/// has the value of the prior watermark row, or NULL.
+fn emit_non_cycle_compaction(
+    program: &mut ProgramBuilder,
+    cursor_id: usize,
+    seq_name: &str,
+    path_kind_reg: usize,
+    old_value_reg: usize,
+    new_value_reg: usize,
+) {
+    let full_compaction_label = program.allocate_label();
+    let done_label = program.allocate_label();
+    program.emit_insn(Insn::IfNot {
+        reg: path_kind_reg,
+        target_pc: full_compaction_label,
+        jump_if_null: false,
+    });
+    let wrapped_reg = program.alloc_register();
+    program.emit_insn(Insn::Integer {
+        dest: wrapped_reg,
+        value: crate::vdbe::execute::SEQ_PATH_WRAPPED,
+    });
+    program.emit_insn(Insn::Eq {
+        lhs: path_kind_reg,
+        rhs: wrapped_reg,
+        target_pc: done_label,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    emit_delete_old_watermark_row(program, cursor_id, seq_name, old_value_reg, new_value_reg);
+    program.emit_insn(Insn::Goto {
+        target_pc: done_label,
+    });
+    program.preassign_label_to_next_insn(full_compaction_label);
+    emit_backing_table_compaction(program, cursor_id, seq_name, new_value_reg);
+    program.preassign_label_to_next_insn(done_label);
+}
+
 /// Emit a scan-and-delete loop over a sequence backing table that
 /// keeps only the row whose `value` (== rowid, since `value` is the
 /// table's `INTEGER PRIMARY KEY`) equals `keep_value_reg`. Runs every
-/// time nextval / advance_past inserts a new watermark row, so the
-/// backing table stays at exactly one row across the run.
+/// time nextval / advance_past inserts a new watermark row, except where
+/// [`emit_non_cycle_compaction`] skips it, so the backing table stays at
+/// exactly one row across the run.
 ///
 /// Replaces the legacy commit-time compaction that ran via
 /// `prepare_internal()` from inside a vdbe handler. Keeping the loop
@@ -939,7 +1004,7 @@ pub fn emit_sqlite_sequence_row_read(
 
 /// Emits the bytecode that makes `value_reg` the `seq` of the
 /// `sqlite_sequence` row named `name`, by deleting the rows of that name
-/// and inserting one. `sseq_table` is the `sqlite_sequence` table of
+/// and inserting one with the rowid of the first deleted row. `sseq_table` is the `sqlite_sequence` table of
 /// database `database_id`. The write counts neither for `changes()` nor
 /// for `last_insert_rowid()`.
 pub fn emit_sqlite_sequence_row_write(
@@ -981,8 +1046,16 @@ fn emit_sqlite_sequence_row_write_of_table(
     });
 
     let name_reg = program.emit_string8_new_reg(name.to_string());
+    let rowid_reg = program.alloc_register();
+    program.emit_insn(Insn::Null {
+        dest: rowid_reg,
+        dest_end: None,
+    });
 
-    // Delete every existing row matching `name` or `normalized_name`.
+    // Delete every existing row matching `name` or `normalized_name`, and
+    // keep the rowid of the first row named `name` for the new row, as SQLite
+    // does. A new rowid for each write leaves a deleted key in MVCC, and each
+    // later scan of the table in the same transaction must skip all of them.
     let insert_label = program.allocate_label();
     let loop_top_label = program.allocate_label();
     let skip_delete_label = program.allocate_label();
@@ -1008,6 +1081,14 @@ fn emit_sqlite_sequence_row_write_of_table(
         flags: CmpInsFlags::default().jump_if_null(),
         collation: CollationSeq::for_internal_values(),
     });
+    program.emit_insn(Insn::NotNull {
+        reg: rowid_reg,
+        target_pc: delete_label,
+    });
+    program.emit_insn(Insn::RowId {
+        cursor_id: sseq_cursor,
+        dest: rowid_reg,
+    });
     program.preassign_label_to_next_insn(delete_label);
     program.emit_insn(Insn::Delete {
         cursor_id: sseq_cursor,
@@ -1024,7 +1105,8 @@ fn emit_sqlite_sequence_row_write_of_table(
     });
     program.preassign_label_to_next_insn(insert_label);
 
-    // Insert the new (name, seq) row with an auto-allocated rowid.
+    // Insert the new (name, seq) row with the kept rowid, or with a new
+    // rowid when there was no row.
     let col_base = program.alloc_registers(2);
     program.emit_insn(Insn::Copy {
         src_reg: name_reg,
@@ -1044,12 +1126,17 @@ fn emit_sqlite_sequence_row_write_of_table(
         index_name: None,
         affinity_str: None,
     });
-    let rowid_reg = program.alloc_register();
+    let have_rowid_label = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg: rowid_reg,
+        target_pc: have_rowid_label,
+    });
     program.emit_insn(Insn::NewRowid {
         cursor: sseq_cursor,
         rowid_reg,
         prev_largest_reg: 0,
     });
+    program.preassign_label_to_next_insn(have_rowid_label);
     program.emit_insn(Insn::Insert {
         cursor: sseq_cursor,
         key_reg: rowid_reg,
