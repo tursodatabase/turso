@@ -706,13 +706,14 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
 /// column refuses. SQLite raises it from OP_TypeCheck with the default error
 /// action, ABORT, whatever the OR clause says. So OR IGNORE does not skip the
 /// row or a row whose trigger fails this way, OR ROLLBACK does not end the
-/// transaction, and in autocommit mode OR FAIL does not keep the rows written
-/// before the error. But, as for a datatype mismatch (see
-/// `test_datatype_mismatch_ignores_conflict_clause`), ABORT does not undo
-/// these rows in an explicit transaction when the statement opened no
-/// statement journal. SQLite 3.50.2, which rusqlite bundles, does the same.
-/// SQLite 3.54 undoes them when the statement writes an INTEGER PRIMARY KEY
-/// value, as the INSERT cases here do, and keeps them for the UPDATE cases.
+/// transaction, and OR FAIL does not keep the rows written before the error.
+///
+/// From 3.55, SQLite opens a statement journal for each statement that can
+/// raise this error and writes several rows, and so does Turso. SQLite 3.50.2,
+/// which rusqlite bundles, does not, so in an explicit transaction it keeps
+/// the rows. A trigger with RAISE(ABORT) makes it open one in each case here.
+/// `stmt_journal::type_error_undoes_the_earlier_rows_of_the_statement` tests
+/// the statements without such a trigger.
 #[turso_macros::test(mvcc)]
 fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let mvcc = tmp_db.enable_mvcc;
@@ -737,16 +738,6 @@ fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
             setup: &[
                 "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
                 "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
-            ],
-            failing_sql: own_row_errors,
-            verify_sql: &["SELECT id, v FROM t ORDER BY id"],
-        },
-        // RAISE(ABORT) in a trigger body makes the statement may-abort, so it
-        // opens a statement journal.
-        Case {
-            setup: &[
-                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
-                "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
                 "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
                  SELECT RAISE(ABORT, 'never') WHERE new.v = x'ff'; END",
                 "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
@@ -763,6 +754,7 @@ fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
                 "CREATE TABLE s(id INTEGER PRIMARY KEY, v BLOB) STRICT",
                 "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
                 "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                 SELECT RAISE(ABORT, 'never') WHERE new.v = x'ff'; \
                  INSERT INTO s VALUES (new.id, CASE WHEN new.id = 11 THEN 5 ELSE new.v END); END",
             ],
             failing_sql: |clause| {
@@ -783,6 +775,7 @@ fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
                 "CREATE TABLE s(id INTEGER PRIMARY KEY, v BLOB) STRICT",
                 "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
                 "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+                 SELECT RAISE(ABORT, 'never') WHERE new.v = x'ff'; \
                  INSERT INTO s VALUES (new.id, CASE WHEN new.id = 2 THEN 5 ELSE new.v END); END",
             ],
             failing_sql: |clause| vec![format!("UPDATE OR {clause} t SET v = x'09'")],
