@@ -1440,6 +1440,13 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
     ))
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // The schema has the table, so a connection that loads an extension does not create it again.
+    let other = conn
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    other.reparse_schema_after_extension_load().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     schema
         .handle_schema_row(
@@ -2176,6 +2183,25 @@ fn c_table_inserts_with_native_arguments_block_other_writes_and_transaction_end(
             .unwrap(),
         vec![vec![Value::from_i64(43)], vec![Value::from_i64(92)]]
     );
+
+    // DROP TABLE frees the table of a C module, also when a rollback undoes the DROP.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TABLE c_store").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    for sql in [
+        "SELECT * FROM c_store",
+        "INSERT INTO c_store VALUES (5)",
+        "ALTER TABLE c_store RENAME TO c_store2",
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(
+            err.to_string().contains("destroyed by DROP TABLE"),
+            "{sql}: {err}"
+        );
+    }
+    // The table can still be removed from the schema.
+    conn.execute("DROP TABLE c_store").unwrap();
+    conn.prepare("SELECT * FROM c_store").unwrap_err();
 }
 
 #[test]
@@ -2320,6 +2346,192 @@ fn c_and_native_tables_share_cursor_dispatch() {
             vec![Value::from_i64(2), Value::from_i64(17), Value::from_i64(17),],
         ]
     );
+}
+
+/// VACUUM loads the schema again, which makes a new instance of each virtual table.
+#[test]
+fn virtual_table_can_be_renamed_after_vacuum() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = writable_rows_connection(&queue, &Arc::new(Mutex::new(Vec::new())));
+    conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+    let mut insert = conn.prepare("INSERT INTO t(value) VALUES (13)").unwrap();
+    collect(&mut insert, &queue);
+    conn.execute("VACUUM").unwrap();
+    conn.execute("ALTER TABLE t RENAME TO t2").unwrap();
+    let mut select = conn.prepare("SELECT value FROM t2").unwrap();
+    assert_eq!(
+        collect(&mut select, &queue),
+        vec![vec![Value::from_i64(13)]]
+    );
+}
+
+#[test]
+fn virtual_table_can_be_written_after_vacuum() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = writable_rows_connection(&queue, &events);
+    conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+    conn.execute("VACUUM").unwrap();
+    for (end, last_event) in [("COMMIT", "commit"), ("ROLLBACK", "rollback")] {
+        events.lock().clear();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO t(value) VALUES (13)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", last_event]);
+    }
+}
+
+/// Like in SQLite, the end of the transaction does not call the table that DROP TABLE destroyed.
+#[test]
+fn virtual_table_can_be_written_and_dropped_in_one_transaction() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = writable_rows_connection(&queue, &events);
+        conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+        events.lock().clear();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO t(value) VALUES (13)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute("DROP TABLE t").unwrap();
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", "destroy"], "{end}");
+    }
+}
+
+/// DROP TABLE destroys the table whatever its name was when it was created, and whichever
+/// instance of it the schema has.
+#[test]
+fn virtual_table_can_be_dropped_after_rename_rollback_and_vacuum() {
+    for (statements, name) in [
+        (&["ALTER TABLE t RENAME TO t2"][..], "t2"),
+        (
+            &["BEGIN", "ALTER TABLE t RENAME TO t2", "ROLLBACK"][..],
+            "t",
+        ),
+        (
+            &[
+                "ALTER TABLE t RENAME TO t2",
+                "CREATE VIRTUAL TABLE t USING rows",
+            ][..],
+            "t2",
+        ),
+        (&["VACUUM"][..], "t"),
+        (&["VACUUM", "ALTER TABLE t RENAME TO t2"][..], "t2"),
+    ] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = writable_rows_connection(&Arc::new(Mutex::new(Vec::new())), &events);
+        conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+        for sql in statements {
+            conn.execute(sql).unwrap();
+        }
+        events.lock().clear();
+        conn.execute(format!("DROP TABLE {name}")).unwrap();
+        assert_eq!(*events.lock(), vec!["destroy"], "{statements:?}");
+        let mut select = conn
+            .prepare(format!(
+                "SELECT count(*) FROM sqlite_schema WHERE name = '{name}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            select.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(0)]],
+            "{statements:?}"
+        );
+    }
+}
+
+#[test]
+fn virtual_table_can_be_renamed_written_and_dropped_on_another_connection() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = writable_rows_connection(&queue, &events);
+    conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+    let other = conn
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    events.lock().clear();
+    other.execute("ALTER TABLE t RENAME TO t2").unwrap();
+    let mut insert = other.prepare("INSERT INTO t2(value) VALUES (13)").unwrap();
+    collect(&mut insert, &queue);
+    other.execute("DROP TABLE t2").unwrap();
+    assert_eq!(*events.lock(), vec!["begin", "write", "commit", "destroy"]);
+}
+
+/// A schema reload makes each virtual table from its row in sqlite_schema, not from the table
+/// that this connection created under the same name before.
+#[test]
+fn schema_reload_uses_the_module_of_the_current_virtual_table() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let module = |value| RowsModule {
+        queue: queue.clone(),
+        rows: Arc::new(Mutex::new(vec![(1, value)])),
+        events: Arc::new(Mutex::new(Vec::new())),
+        writable: false,
+    };
+    // Each statement runs on the connection that reloads the schema, or on another one.
+    for statements in [
+        &[
+            (true, "CREATE VIRTUAL TABLE u USING rows_9"),
+            (true, "ALTER TABLE t RENAME TO t2"),
+            (true, "ALTER TABLE u RENAME TO t"),
+        ][..],
+        &[
+            (false, "DROP TABLE t"),
+            (false, "CREATE VIRTUAL TABLE t USING rows_9"),
+        ][..],
+    ] {
+        let conn = connection(
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .native_module("rows_4", VTabKind::VirtualTable, module(4))
+                .native_module("rows_9", VTabKind::VirtualTable, module(9)),
+        );
+        let other = conn
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE VIRTUAL TABLE t USING rows_4").unwrap();
+        for (on_conn, sql) in statements {
+            if *on_conn { &conn } else { &other }.execute(sql).unwrap();
+        }
+        conn.force_reparse_schema().unwrap();
+        let mut select = conn.prepare("SELECT value FROM t").unwrap();
+        assert_eq!(
+            collect(&mut select, &queue),
+            vec![vec![Value::from_i64(9)]],
+            "{statements:?}"
+        );
+    }
+}
+
+/// A connection with the module `rows`, whose tables are writable and record their callbacks
+/// in `events`. VACUUM is enabled.
+fn writable_rows_connection(
+    queue: &Arc<Mutex<Vec<Completion>>>,
+    events: &Arc<Mutex<Vec<&'static str>>>,
+) -> Arc<Connection> {
+    // VACUUM does not run on `:memory:`, and connections of one process share a database by
+    // its path.
+    static DATABASES: AtomicUsize = AtomicUsize::new(0);
+    let path = format!("rows-{}.db", DATABASES.fetch_add(1, Ordering::SeqCst));
+    let options = OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(turso_core::DatabaseOpts::new().with_vacuum(true))
+        .native_module(
+            "rows",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: Arc::new(Mutex::new(Vec::new())),
+                events: events.clone(),
+                writable: true,
+            },
+        );
+    Database::open(Arc::new(MemoryIO::new()), &path, options)
+        .unwrap()
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
 }
 
 fn connection(options: OpenOptions) -> Arc<Connection> {

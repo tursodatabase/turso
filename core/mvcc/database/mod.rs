@@ -10365,6 +10365,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     // page as orphaned ("never used").
                     root_page: self.resolve_root_page(row.root_page),
                     definition: row.sql,
+                    created_virtual_table: None,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

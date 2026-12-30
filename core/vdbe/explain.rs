@@ -606,12 +606,12 @@ fn insn_to_row(
                 0,
                 "".to_string(),
             ),
-            Insn::VDestroy { db, table_name } => (
+            Insn::VDestroy { db, table } => (
                 "VDestroy",
                 *db as i64,
                 0,
                 0,
-                Value::build_text(table_name.clone()),
+                Value::build_text(table.name.clone()),
                 0,
                 "".to_string(),
             ),

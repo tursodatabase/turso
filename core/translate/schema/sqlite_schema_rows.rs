@@ -113,6 +113,9 @@ impl Catalog for SqliteCatalog {
         resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
         dialect: &dyn Dialect,
     ) -> Result<()> {
+        if let Some(table) = row.created_virtual_table {
+            return schema.add_virtual_table(NamespaceId::ROOT, table.clone());
+        }
         schema.handle_schema_row(
             row.kind,
             row.name,
