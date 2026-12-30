@@ -1324,14 +1324,15 @@ pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
 
 /// Whether `message`, the message of an UndefinedColumn error of the rename
 /// of the names of a view or a trigger, says that the rename leaves a name
-/// without a column or makes a name or a join ambiguous. SQLite finds these
-/// errors when it tests the schema after the rename, so its error names the
-/// view or trigger "after rename".
+/// or a USING clause without a column, or makes a name or a join ambiguous.
+/// SQLite finds these errors when it tests the schema after the rename, so
+/// its error names the view or trigger "after rename".
 pub(crate) fn is_error_after_rename(message: &str) -> bool {
     [
         "no such column: ",
         "ambiguous column name: ",
         "ambiguous reference to ",
+        "cannot join using column ",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))

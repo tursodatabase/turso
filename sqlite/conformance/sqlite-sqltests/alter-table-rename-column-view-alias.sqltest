@@ -2770,6 +2770,30 @@ expect error {
     cannot join using column a - column not present in both tables
 }
 
+# As in SQLite, the error of such a USING clause names the view or the
+# trigger.
+test rename-column-names-the-view-in-the-error-of-a-using-clause {
+    CREATE TABLE p(b, c);
+    CREATE TABLE x(b, d);
+    CREATE VIEW v AS SELECT 1 FROM p JOIN x USING (b);
+    ALTER TABLE x RENAME COLUMN b TO q;
+}
+expect error {
+    error in view v after rename: cannot join using column b - column not present in both tables
+}
+
+test rename-column-names-the-trigger-in-the-error-of-a-using-clause {
+    CREATE TABLE p(b, c);
+    CREATE TABLE x(b, d);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN INSERT INTO log SELECT 1 FROM p JOIN x USING (b); END;
+    ALTER TABLE x RENAME COLUMN b TO q;
+}
+expect error {
+    error in trigger g after rename: cannot join using column b - column not present in both tables
+}
+
 # As in SQLite's sqlite3ProcessJoin, a USING clause needs the column in the
 # joined table and in one table on its left. So the rename succeeds when
 # another table on the left keeps the column.
