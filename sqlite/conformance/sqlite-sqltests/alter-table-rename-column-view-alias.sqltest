@@ -656,6 +656,34 @@ expect {
     1|20
 }
 
+# SQLite keeps a name that reads the column through a view, and accepts the
+# rename when the name then names another column of the view, as `a` here,
+# which then reads `t.a`. Turso gives such a name the new name, in views and
+# in triggers, so that it still reads the renamed column.
+@skip-if sqlite "sqlite keeps a name through a view that then names another column"
+test rename-column-renames-a-name-through-a-view-that-then-names-another-column {
+    CREATE TABLE u(a, b);
+    CREATE TABLE t(a, c);
+    INSERT INTO u VALUES (1, 2);
+    INSERT INTO t VALUES (3, 4);
+    CREATE VIEW v AS SELECT * FROM u, t;
+    CREATE VIEW w AS SELECT a FROM v;
+    CREATE TABLE ev(z);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN INSERT INTO log SELECT a FROM v; END;
+    ALTER TABLE u RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name IN ('g', 'w') ORDER BY name;
+    SELECT * FROM w;
+    INSERT INTO ev VALUES (0);
+    SELECT y FROM log;
+}
+expect {
+    CREATE TRIGGER g AFTER INSERT ON ev BEGIN INSERT INTO log SELECT q FROM v; END
+    CREATE VIEW w AS SELECT q FROM v
+    1
+    1
+}
+
 # A column of a view, a subquery or a CTE takes the new name only when no
 # other column of it has that name. Else a name of the renamed column through
 # it would read the other column, so the rename fails, as in SQLite, which
