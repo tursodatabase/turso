@@ -953,10 +953,7 @@ fn prepare_policy_expr(
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
-            ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_error!(NotSupported, "subqueries in policies are not supported")
-            }
-            ast::Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_)) => {
+            expr if expr.is_subquery() => {
                 bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {

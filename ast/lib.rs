@@ -899,6 +899,64 @@ impl Expr {
         Box::new(self)
     }
 
+    /// Whether this node is a subquery that is not bound yet. Does not look at its children.
+    pub fn is_subquery(&self) -> bool {
+        // Do not add a `_` arm. A new kind of node must not compile until this match has it.
+        match self {
+            Expr::Exists(..)
+            | Expr::InSelect { .. }
+            | Expr::InTable { .. }
+            | Expr::Subquery(..) => true,
+            Expr::Unresolved(node) => match &**node {
+                Unresolved::ArraySubLink(_) => true,
+                // A subquery on the right side is a child: `Expr::Subquery`.
+                Unresolved::Quantified { .. } => false,
+                Unresolved::Operator { .. }
+                | Unresolved::BooleanTest { .. }
+                | Unresolved::NullIf { .. }
+                | Unresolved::Coalesce(..)
+                | Unresolved::MinMax { .. }
+                | Unresolved::BetweenSymmetric { .. }
+                | Unresolved::Row(..)
+                | Unresolved::Array(..)
+                | Unresolved::WholeRow(..)
+                | Unresolved::BitString(..)
+                | Unresolved::SqlValueFunction { .. }
+                | Unresolved::Subscript { .. }
+                | Unresolved::FieldSelect { .. }
+                | Unresolved::SqlSyntaxCall(..) => false,
+            },
+            Expr::Between { .. }
+            | Expr::Binary(..)
+            | Expr::Register { .. }
+            | Expr::AggregateOfEnclosingQuery { .. }
+            | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Collate(..)
+            | Expr::DoublyQualified(..)
+            | Expr::FunctionCall { .. }
+            | Expr::FunctionCallStar { .. }
+            | Expr::MergedColumn(..)
+            | Expr::Id(..)
+            | Expr::Column { .. }
+            | Expr::RowId { .. }
+            | Expr::InList { .. }
+            | Expr::IsNull(..)
+            | Expr::Like { .. }
+            | Expr::Literal(..)
+            | Expr::Name(..)
+            | Expr::NotNull(..)
+            | Expr::Parenthesized(..)
+            | Expr::Qualified(..)
+            | Expr::Raise(..)
+            | Expr::Unary(..)
+            | Expr::Parameter(..)
+            | Expr::SubqueryResult { .. }
+            | Expr::Default
+            | Expr::Typed(..) => false,
+        }
+    }
+
     pub fn unary(operator: UnaryOperator, expr: Expr) -> Expr {
         Expr::Unary(operator, Box::new(expr))
     }
