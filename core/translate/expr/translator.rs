@@ -641,18 +641,14 @@ fn translate_binary_expr(
     };
     // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE specially.
     // These use truth semantics (only non-zero numbers are truthy) rather than equality.
-    if matches!(op, ast::Operator::Is | ast::Operator::IsNot) {
-        if let Some(is_true_literal) = truth_test_rhs(e2) {
-            return translate_truth_test_expr(
-                program,
-                referenced_tables,
-                e1,
-                *op == ast::Operator::IsNot,
-                is_true_literal,
-                target_register,
-                resolver,
-            );
-        }
+    if let Some(test) = truth_test(expr) {
+        return translate_truth_test_expr(
+            program,
+            referenced_tables,
+            &test,
+            target_register,
+            resolver,
+        );
     }
 
     binary_expr_shared(
@@ -669,24 +665,20 @@ fn translate_binary_expr(
 }
 
 #[inline(never)]
-fn translate_truth_test_expr(
+pub(super) fn translate_truth_test_expr(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
-    operand: &ast::Expr,
-    is_not: bool,
-    is_true_literal: bool,
+    test: &TruthTest<'_>,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
     let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, operand, reg, resolver)?;
-    // For NULL: IS variants return 0, IS NOT variants return 1
-    // For non-NULL: IS TRUE/IS NOT FALSE return truthy, IS FALSE/IS NOT TRUE return !truthy
+    translate_expr(program, referenced_tables, test.operand, reg, resolver)?;
     program.emit_insn(Insn::IsTrue {
         reg,
         dest: target_register,
-        null_value: is_not,
-        invert: is_not == is_true_literal,
+        null_value: test.result_when_null,
+        invert: !test.result_when_true,
     });
     Ok(target_register)
 }

@@ -151,6 +151,33 @@ expect {
     3
 }
 
+# The WHEN clause of a trigger and the WHERE clause of a DO UPDATE are conditions too.
+@requires trigger "uses CREATE TRIGGER"
+test trigger-when-does-not-run-an-operand-that-cannot-change-the-result {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(a);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.a > 0 AND abs(NEW.b) = 5 BEGIN INSERT INTO log VALUES (NEW.a); END;
+    INSERT INTO t VALUES (0, -9223372036854775808), (3, -5), (4, 6), (NULL, 5);
+    SELECT * FROM log;
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+    4
+}
+
+test do-update-where-does-not-run-an-operand-that-cannot-change-the-result {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
+    INSERT INTO t VALUES (1, 0, -9223372036854775808), (2, 3, 5), (3, NULL, 5);
+    INSERT INTO t VALUES (1, 9, 9), (2, 9, 9), (3, 9, 9) ON CONFLICT(id) DO UPDATE SET a = excluded.a WHERE t.a > 0 AND abs(t.b) = 5;
+    SELECT * FROM t;
+}
+expect {
+    1|0|-9223372036854775808
+    2|9|5
+    3||5
+}
+
 # A NULL operand of a truth test is not true and not false.
 @setup rows
 test truth-test-of-a-null-operand {

@@ -199,6 +199,41 @@ pub(crate) fn column_reference_name(expr: &ast::Expr) -> Option<&ast::Name> {
     }
 }
 
+/// A test of the truth of a value, such as `x IS NOT TRUE`.
+pub(super) struct TruthTest<'e> {
+    pub(super) operand: &'e ast::Expr,
+    pub(super) result_when_true: bool,
+    pub(super) result_when_null: bool,
+}
+
+/// `None` if `expr` is not a truth test. The PostgreSQL frontend has a node of
+/// its own for truth tests.
+pub(super) fn truth_test(expr: &ast::Expr) -> Option<TruthTest<'_>> {
+    use ast::BooleanTest::*;
+    let (operand, is_not, value) = match expr {
+        ast::Expr::Binary(operand, op @ (ast::Operator::Is | ast::Operator::IsNot), literal) => {
+            let is_not = *op == ast::Operator::IsNot;
+            (operand.as_ref(), is_not, truth_test_rhs(literal)?)
+        }
+        ast::Expr::Typed(typed) => match typed.as_ref() {
+            ast::Typed::BooleanTest { arg, test } => match test {
+                IsTrue => (arg, false, true),
+                IsNotTrue => (arg, true, true),
+                IsFalse => (arg, false, false),
+                IsNotFalse => (arg, true, false),
+                IsUnknown | IsNotUnknown => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(TruthTest {
+        operand,
+        result_when_true: value != is_not,
+        result_when_null: is_not,
+    })
+}
+
 /// If the right-hand side of `IS` / `IS NOT` is the TRUE or FALSE keyword —
 /// possibly inside parentheses or under COLLATE — return its boolean value.
 /// `x IS TRUE` and friends then test the truth of x instead of comparing
