@@ -16617,7 +16617,11 @@ pub(super) fn op_rename_table(
                 // The name keeps the case that the statement gave the new
                 // name, as the schema row does.
                 btree.name = Ident::with_rules(to.clone(), btree.name.rules());
-                btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                dialect.catalog().change_table_definition(
+                    dialect.as_ref(),
+                    btree,
+                    &stored_change,
+                )?;
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -16658,7 +16662,11 @@ pub(super) fn op_rename_table(
                         fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
                 }
-                child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                dialect.catalog().change_table_definition(
+                    dialect.as_ref(),
+                    child_btree,
+                    &stored_change,
+                )?;
             }
         }
 
@@ -17300,7 +17308,6 @@ pub(super) fn op_alter_column(
                 }
                 match &new_column {
                     None => {
-                        btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
                         btree.columns_mut()[*column_index]
                             .name
                             .clone_from(&new_name);
@@ -17445,6 +17452,14 @@ pub(super) fn op_alter_column(
                     }
                 }
 
+                // The catalog gets the table when all its parts have the new name.
+                if new_column.is_none() {
+                    dialect.catalog().change_table_definition(
+                        dialect.as_ref(),
+                        btree,
+                        &stored_rename,
+                    )?;
+                }
                 Ok(())
             },
         )?;
@@ -17490,7 +17505,11 @@ pub(super) fn op_alter_column(
                 // The schema row of the child names the new column, so its text in memory
                 // does too.
                 if *rename {
-                    child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
+                    dialect.catalog().change_table_definition(
+                        dialect.as_ref(),
+                        child_btree,
+                        &stored_rename,
+                    )?;
                 }
             }
         }
