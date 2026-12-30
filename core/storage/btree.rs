@@ -2360,10 +2360,10 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_move_to_unpacked: index_info required");
 
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        let mut key_values = SmallVec::<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]>::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         self.indexbtree_move_to_internal(cmp, record_comparer, &key_values)
     }
@@ -2597,11 +2597,12 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_seek_unpacked: index_info required");
 
-        // SmallVec stores up to MAX_STACK_KEY_VALUES on the stack, spilling to heap only if exceeded
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        // SmallVec stores up to STACK_ALLOC_KEY_VALS_MAX values on the stack, spilling to heap only
+        // if exceeded. The loop pushes each value, because a collect moves the complete buffer.
+        let mut key_values = SmallVec::<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]>::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         tracing::debug!(
             "Using record comparison strategy for seek: {:?}",
@@ -2623,8 +2624,15 @@ impl BTreeCursor {
             }
             CursorSeekState::Start
             | CursorSeekState::MovingBetweenPages { .. }
-            | CursorSeekState::InteriorPageBinarySearch { .. } => {
+            | CursorSeekState::InteriorPageBinarySearch { .. } => 'search: {
                 if matches!(self.seek_state, CursorSeekState::Start) {
+                    if let Some(search) = self.try_start_seek_on_current_index_leaf(
+                        seek_op,
+                        record_comparer,
+                        key_values,
+                    )? {
+                        break 'search (search, false);
+                    }
                     if let Some(c) = return_if_io!(self.move_to_root_nonblock()) {
                         return Ok(IOResult::IO(IOCompletions(c)));
                     }
@@ -2688,6 +2696,84 @@ impl BTreeCursor {
             // The match can be on the next page. As index keys are not necessarily unique, this is
             // also possible for eq_only=true if an interior page had a cell equal to the key.
             SeekResult::TryAdvance
+        }))
+    }
+
+    /// Starts an index seek on the leaf page that the cursor is on, if the place of the key is on
+    /// this page. The keys that a join seeks and the keys that a statement inserts are often in the
+    /// order of the index, so that the next key is on the same page as the last one.
+    ///
+    /// The cursor must be registered with the pager. Only then does it learn that another cursor
+    /// writes to the tree or that a savepoint rolls back, and its page can have old contents
+    /// otherwise. The cursors of index methods are not registered.
+    ///
+    /// These checks of the cursor state are inlined, as in
+    /// [Self::try_start_seek_on_current_table_leaf].
+    #[inline(always)]
+    fn try_start_seek_on_current_index_leaf(
+        &self,
+        seek_op: SeekOp,
+        record_comparer: RecordCompare,
+        key_values: &[ValueRef<'_>],
+    ) -> Result<Option<IndexPageSearch>> {
+        // If the leaf page is the root page, a seek from the root page reads only this page too.
+        if self.valid_state != CursorValidState::Valid
+            || !self.has_record
+            || !matches!(self.move_to_state, MoveToState::Start)
+            || !self.stack.has_parent()
+            || !self
+                .did_register
+                .load(crate::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
+        self.start_seek_on_current_index_leaf(seek_op, record_comparer, key_values)
+    }
+
+    /// The part of [Self::try_start_seek_on_current_index_leaf] after the checks of the cursor
+    /// state: it compares the first and the last cell of the current leaf with the key.
+    #[inline(never)]
+    fn start_seek_on_current_index_leaf(
+        &self,
+        seek_op: SeekOp,
+        record_comparer: RecordCompare,
+        key_values: &[ValueRef<'_>],
+    ) -> Result<Option<IndexPageSearch>> {
+        let contents = self.stack.top_ref().get_contents();
+        let last_cell = contents.cell_count() as isize - 1;
+        if !contents.is_leaf() || last_cell < 0 {
+            return Ok(None);
+        }
+        let index_info = self
+            .index_info
+            .as_ref()
+            .expect("start_seek_on_current_index_leaf: index_info required");
+        let cells = contents.index_cells(&self.payload_limits)?;
+        let tie_breaker = get_tie_breaker_from_seek_op(seek_op);
+        let mut eq_seen = false;
+        let mut is_after_key = |cell_idx: isize| -> Result<Option<bool>> {
+            let Some(payload) = cells.payload_without_overflow(cell_idx as usize) else {
+                return Ok(None);
+            };
+            let cell_vs_key =
+                record_comparer.compare_payload(payload, key_values, index_info, tie_breaker)?;
+            eq_seen |= cell_vs_key.is_eq();
+            Ok(Some(is_after_seek(cell_vs_key, seek_op)))
+        };
+        if is_after_key(0)? != Some(false) {
+            return Ok(None);
+        }
+        let (min_cell_idx, max_cell_idx) = match is_after_key(last_cell)? {
+            // The place is between the first and the last cell.
+            Some(true) => (1, last_cell - 1),
+            // The place is after the last cell of the index.
+            Some(false) if !self.ancestor_pages_have_more_children() => (last_cell + 1, last_cell),
+            _ => return Ok(None),
+        };
+        Ok(Some(IndexPageSearch {
+            min_cell_idx,
+            max_cell_idx,
+            eq_seen,
         }))
     }
 
@@ -7035,9 +7121,8 @@ impl CursorTrait for BTreeCursor {
         // pCur->info.nSize to 0 in sqlite3BtreeInsert for the same reason.
         self.invalidate_record();
         self.invalidate_count_cache();
-        if key.maybe_rowid().is_some() {
-            self.set_has_record(true);
-        }
+        // The cursor is on the new entry.
+        self.set_has_record(true);
         Ok(IOResult::Done(()))
     }
 
