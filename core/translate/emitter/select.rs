@@ -456,7 +456,7 @@ pub(in crate::translate) fn emit_materialized_build_inputs(
     for table in plan.table_references.joined_tables().iter() {
         if let Operation::HashJoin(hash_join_op) = &table.op {
             let build_table = &plan.table_references.joined_tables()[hash_join_op.build_table_idx];
-            hash_tables_to_keep_open.set(build_table.internal_id.into())?;
+            hash_tables_to_keep_open.set(program.hash_join_table_id(build_table.internal_id))?;
         }
     }
 

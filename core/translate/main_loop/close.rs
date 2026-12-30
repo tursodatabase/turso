@@ -266,7 +266,7 @@ impl CloseLoop {
                 let table = &tables.joined_tables()[table_index];
                 if let Operation::HashJoin(hash_join_op) = &table.op {
                     let build_table = &tables.joined_tables()[hash_join_op.build_table_idx];
-                    let hash_table_reg: usize = build_table.internal_id.into();
+                    let hash_table_reg = program.hash_join_table_id(build_table.internal_id);
                     if !program.should_keep_hash_table_open(hash_table_reg) {
                         program.emit_insn(Insn::HashClose {
                             hash_table_id: hash_table_reg,
@@ -1055,14 +1055,16 @@ fn emit_unmatched_rows_subquery(
     cursor_overrides: &[(CursorKey, CursorID)],
 ) -> Result<()> {
     let subquery_plan = subquery.consume_plan(EvalAt::Loop(table_index));
-    program.with_cursor_overrides(cursor_overrides, |program| {
-        emit_non_from_clause_subquery(
-            program,
-            resolver,
-            *subquery_plan,
-            &subquery.query_type,
-            subquery.correlated,
-        )
+    program.with_own_hash_tables(|program| {
+        program.with_cursor_overrides(cursor_overrides, |program| {
+            emit_non_from_clause_subquery(
+                program,
+                resolver,
+                *subquery_plan,
+                &subquery.query_type,
+                subquery.correlated,
+            )
+        })
     })?;
     Ok(())
 }

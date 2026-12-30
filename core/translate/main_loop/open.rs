@@ -230,7 +230,7 @@ impl OpenLoop {
                     HashJoinType::LeftOuter | HashJoinType::FullOuter
                 ) {
                     let build_table = &table_references.joined_tables()[hj.build_table_idx];
-                    let hash_table_id: usize = build_table.internal_id.into();
+                    let hash_table_id = program.hash_join_table_id(build_table.internal_id);
                     program.emit_insn(Insn::HashMarkMatched { hash_table_id });
 
                     // FULL OUTER: also set the probe-side match flag.
@@ -280,7 +280,7 @@ impl OpenLoop {
                             unreachable!("anti hash join must use left anti semantics");
                         }
                         let build_table = &table_references.joined_tables()[hj.build_table_idx];
-                        let hash_table_id: usize = build_table.internal_id.into();
+                        let hash_table_id = program.hash_join_table_id(build_table.internal_id);
                         program.emit_insn(Insn::HashMarkMatched { hash_table_id });
                         program.emit_insn(Insn::Goto {
                             target_pc: condition_fail_target,

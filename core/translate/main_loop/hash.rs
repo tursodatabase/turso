@@ -571,7 +571,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
     /// Ensure the build cursor exists and the hash table is ready for probing.
     fn prepare_build(&mut self, key_uses: &[HashUse<'_>]) -> Result<PreparedProbeBuild> {
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
-        let hash_table_id: usize = build_table.internal_id.into();
+        let hash_table_id = self.program.hash_join_table_id(build_table.internal_id);
         let btree = build_table
             .btree()
             .expect("Hash join build table must be a BTree table");
@@ -633,7 +633,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             payload_info,
         } = prepared;
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
-        let hash_table_id: usize = build_table.internal_id.into();
+        let hash_table_id = self.program.hash_join_table_id(build_table.internal_id);
         let num_keys = self.hash_join_op.join_keys.len();
 
         // The build runs once; every pass through this loop probes it again and
@@ -763,7 +763,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             grace_flag_reg,
         } = state;
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
-        let hash_table_id: usize = build_table.internal_id.into();
+        let hash_table_id = self.program.hash_join_table_id(build_table.internal_id);
         let payload_columns = payload_info.payload_columns.clone();
 
         let mut labels = HashLabels::new(match_found_label, hash_next_label);
