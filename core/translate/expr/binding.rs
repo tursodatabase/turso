@@ -2977,7 +2977,7 @@ fn bind_expr(
             return Ok(WalkControl::SkipChildren);
         }
         let is_name = is_name(node);
-        let is_subquery = is_subquery_expr(node);
+        let is_subquery = node.is_subquery();
         let is_parentheses = matches!(node, Expr::Parenthesized(exprs) if exprs.len() == 1);
         if binding.error.is_some() && !is_name && !is_subquery && !is_parentheses {
             stopped = true;
@@ -3439,7 +3439,7 @@ fn bind_node(
         {
             return Ok(WalkControl::SkipChildren)
         }
-        expr if is_subquery_expr(expr) => {
+        expr if expr.is_subquery() => {
             let Some((binder, connection)) = subquery_context.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
@@ -4256,7 +4256,7 @@ fn not_valid_in_schema(
     // SQLite allows functions such as random() in a CHECK constraint only.
     let deterministic_only = kind != SelfReference::Check;
     let (name, args) = match expr {
-        expr if is_subquery_expr(expr) => {
+        expr if expr.is_subquery() => {
             crate::bail_parse_error!("subqueries prohibited in {place}")
         }
         Expr::Parameter(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
@@ -4515,15 +4515,6 @@ fn hold_misused_aggregate(scope: &BindScope<'_>, name: &str) {
         *held.borrow_mut() = Some(LimboError::MisusedAggregate(format!(
             "misuse of aggregate: {name}()"
         )));
-    }
-}
-
-/// Whether `expr` is a subquery expression, which [bind_subquery] binds.
-fn is_subquery_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => true,
-        Expr::Unresolved(node) => matches!(**node, ast::Unresolved::ArraySubLink(_)),
-        _ => false,
     }
 }
 
