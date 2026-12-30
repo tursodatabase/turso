@@ -2025,6 +2025,63 @@ async fn query_i64(conn: &turso::Connection, sql: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn finish_returns_the_error_of_a_failed_commit() {
+    use turso::transaction::DropBehavior;
+
+    let mut conn = Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .await
+    .unwrap();
+
+    let mut tx = conn.transaction().await.unwrap();
+    tx.execute("INSERT INTO child VALUES (99)", ())
+        .await
+        .unwrap();
+    tx.set_drop_behavior(DropBehavior::Commit);
+    let result = tx.finish().await;
+
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
+}
+
+/// The COMMIT of a batch fails while another connection holds the exclusive
+/// lock. The error of the batch is that conflict.
+#[tokio::test]
+async fn test_transactional_batch_returns_the_conflict_of_its_commit() {
+    use turso::transaction::TransactionBehavior;
+
+    let (db, _dir) = setup_mvcc_db_with_options("CREATE TABLE t(x INTEGER)").await;
+    let conn = db.connect().unwrap();
+    let other = db.connect().unwrap();
+    other.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+
+    let result = conn
+        .transactional_batch(
+            [("INSERT INTO t VALUES (?1)", (1,))],
+            TransactionBehavior::Concurrent,
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Error(message)) if message == "Write-write conflict"),
+        "{result:?}"
+    );
+
+    other.execute("COMMIT", ()).await.unwrap();
+    conn.execute("INSERT INTO t VALUES (2)", ()).await.unwrap();
+    assert_eq!(query_i64(&conn, "SELECT x FROM t").await, 2);
+}
+
+#[tokio::test]
 async fn test_mvcc_reopen_rollback_does_not_reuse_restored_rowid() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("mvcc-rowid-rollback.db");

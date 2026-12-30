@@ -810,6 +810,49 @@ async fn transaction_finish_applies_drop_behavior() {
 }
 
 #[tokio::test]
+async fn finish_returns_the_error_of_a_failed_commit() {
+    let config = config_or_skip!();
+    let mut conn = connect(&config.url, &config.auth_token).await;
+    let parent = unique_name("t_txp");
+    let child = unique_name("t_txch");
+
+    conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+    conn.execute(
+        format!("CREATE TABLE {parent} (id INTEGER PRIMARY KEY)"),
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        format!(
+            "CREATE TABLE {child} (parent_id INTEGER REFERENCES {parent}(id) \
+             DEFERRABLE INITIALLY DEFERRED)"
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+
+    let mut tx = conn.transaction().await.unwrap();
+    tx.execute(format!("INSERT INTO {child} VALUES (99)"), ())
+        .await
+        .unwrap();
+    tx.set_drop_behavior(DropBehavior::Commit);
+    tx.finish().await.unwrap_err();
+
+    assert!(conn.is_autocommit().unwrap());
+    let mut rows = conn
+        .query(format!("SELECT count(*) FROM {child}"), ())
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 0);
+
+    drop_table(&conn, &child).await;
+    drop_table(&conn, &parent).await;
+}
+
+#[tokio::test]
 async fn unchecked_transaction_rejects_nesting_at_runtime() {
     let config = config_or_skip!();
     let conn = connect(&config.url, &config.auth_token).await;

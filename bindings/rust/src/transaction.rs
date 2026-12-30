@@ -203,11 +203,25 @@ impl Transaction<'_> {
         }
         match self.drop_behavior() {
             DropBehavior::Commit => {
-                if (self._commit().await).is_err() {
-                    self._rollback().await
-                } else {
-                    Ok(())
+                let Err(error) = self._commit().await else {
+                    return Ok(());
+                };
+
+                // A conflict has already rolled the transaction back. Other
+                // errors, such as a deferred foreign key violation, leave it
+                // open.
+                if !self.conn.is_autocommit()? {
+                    self.drop_behavior = DropBehavior::Rollback;
+
+                    // The caller needs the error of the COMMIT. If the ROLLBACK
+                    // fails too, the connection runs it again before its next
+                    // statement and returns its error there.
+                    if self._rollback().await.is_err() {
+                        return Err(error);
+                    }
                 }
+
+                Err(error)
             }
             DropBehavior::Rollback => self._rollback().await,
             DropBehavior::Ignore => Ok(()),
