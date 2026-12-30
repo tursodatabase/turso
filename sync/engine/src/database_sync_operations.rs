@@ -19,7 +19,7 @@ use crate::{
     client_proto::{
         LogicalOp, LogicalOpType, LogicalSchemaAction, LogicalSchemaKind, LogicalTxnData,
     },
-    database_replay_generator::DatabaseReplayGenerator,
+    database_replay_generator::{DatabaseReplayGenerator, ReplayInfoCache},
     database_sync_engine::{DataStats, DatabaseSyncEngineOpts},
     database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo},
     database_tape::{
@@ -3059,6 +3059,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()),
     ];
 
+    let mut replay_infos = ReplayInfoCache::default();
     let mut rows_changed: i64 = 0;
     for (i, change) in batch_changes.iter().enumerate() {
         let change_id = change.change_id;
@@ -3095,12 +3096,14 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                 sql_over_http_requests.push(step(replay.sql, convert_to_args(replay.values)))
             }
             DatabaseRowTransformResult::Keep => {
-                let mut replay_info = generator.replay_info(ctx.coro, change).await?;
+                let replay_info = generator
+                    .cached_replay_info(ctx.coro, change, &mut replay_infos)
+                    .await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
                 // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
                 let is_alter_add_column =
                     replay_info.is_ddl_replay && is_alter_table_add_column(&replay_info.query);
-                if replay_info.is_ddl_replay {
+                let rewritten = if replay_info.is_ddl_replay {
                     // the remote may already have this schema object because another
                     // client pushed its own version of the DDL first - replay CREATE
                     // statements with IF NOT EXISTS so the push stays idempotent.
@@ -3114,11 +3117,11 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // remote schema before choosing what to send, so rewriting the
                     // SQL text (or ignoring specific step errors, as done for ALTER
                     // TABLE ADD COLUMN above) is the only available lever
-                    if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
-                    {
-                        replay_info.query = rewritten;
-                    }
-                }
+                    rewrite_create_ddl_as_if_not_exists(&replay_info.query)
+                } else {
+                    None
+                };
+                let query = rewritten.unwrap_or_else(|| replay_info.query.clone());
                 match &change.change {
                     DatabaseTapeRowChangeType::Delete { before, key } => {
                         let values = generator.replay_delete_values(
@@ -3127,8 +3130,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             before.clone(),
                             key.clone(),
                         )?;
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)))
+                        sql_over_http_requests.push(step(query, convert_to_args(values)))
                     }
                     DatabaseTapeRowChangeType::Insert { after } => {
                         if generator.upsert_needs_null_safe_predelete(&replay_info, after) {
@@ -3157,8 +3159,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             None,
                             None,
                         );
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)));
+                        sql_over_http_requests.push(step(query, convert_to_args(values)));
                     }
                     DatabaseTapeRowChangeType::Update {
                         before,
@@ -3173,8 +3174,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             Some(updates.clone()),
                             Some(before.clone()),
                         );
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)));
+                        sql_over_http_requests.push(step(query, convert_to_args(values)));
                     }
                     DatabaseTapeRowChangeType::Update {
                         after,
@@ -3189,8 +3189,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             None,
                             None,
                         );
-                        sql_over_http_requests
-                            .push(step(replay_info.query.clone(), convert_to_args(values)));
+                        sql_over_http_requests.push(step(query, convert_to_args(values)));
                     }
                 }
                 if is_alter_add_column {
@@ -3276,8 +3275,11 @@ pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
         Ok(())
     };
 
+    let mut replay_infos = ReplayInfoCache::default();
     for change in changes {
-        let replay_info = generator.replay_info(ctx.coro, change).await?;
+        let replay_info = generator
+            .cached_replay_info(ctx.coro, change, &mut replay_infos)
+            .await?;
         if !replay_info.is_ddl_replay {
             mutations.push(generator.create_mutation(&replay_info, change)?);
         } else {
