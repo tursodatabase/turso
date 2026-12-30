@@ -370,7 +370,8 @@ pub(super) fn emit_row_filter(
         ConditionKind::Clause,
         condition_fail_target,
         &t_ctx.resolver,
-    )
+    )?;
+    Ok(())
 }
 
 /// The cursors one table read uses.

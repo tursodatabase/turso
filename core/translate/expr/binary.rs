@@ -11,7 +11,7 @@ pub(super) fn binary_expr_shared(
     target_register: usize,
     resolver: &Resolver,
     emit_mode: BinaryEmitMode,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
     let lhs_arity = expr_vector_size(e1)?;
     let rhs_arity = expr_vector_size(e2)?;
     if lhs_arity != rhs_arity {
@@ -19,7 +19,7 @@ pub(super) fn binary_expr_shared(
     }
 
     if lhs_arity == 1 {
-        emit_binary_expr_scalar(
+        let e1_reg = emit_binary_expr_scalar(
             program,
             referenced_tables,
             e1,
@@ -29,7 +29,7 @@ pub(super) fn binary_expr_shared(
             resolver,
             emit_mode,
         )?;
-        return Ok(target_register);
+        return Ok(Some(e1_reg));
     }
 
     emit_row_valued_binary_expr(
@@ -42,7 +42,8 @@ pub(super) fn binary_expr_shared(
         target_register,
         resolver,
         emit_mode,
-    )
+    )?;
+    Ok(None)
 }
 
 /// Row-valued comparisons are rare, so they get their own function that is
@@ -61,7 +62,7 @@ fn emit_row_valued_binary_expr(
     target_register: usize,
     resolver: &Resolver,
     emit_mode: BinaryEmitMode,
-) -> Result<usize> {
+) -> Result<()> {
     if !supports_row_value_binary_comparison(op) {
         crate::bail_parse_error!("row value misused");
     }
@@ -87,7 +88,7 @@ fn emit_row_valued_binary_expr(
     if let BinaryEmitMode::Condition(metadata) = emit_mode {
         emit_cond_jump(program, metadata, target_register);
     }
-    Ok(target_register)
+    Ok(())
 }
 
 /// Function instructions read contiguous registers start_reg..start_reg+arg_count.
@@ -152,7 +153,7 @@ fn emit_binary_expr_scalar(
                 resolver,
             )?,
         }
-        Ok(target_register)
+        Ok(shared_reg)
     } else {
         let (e1_reg, e2_reg) = (
             resolve_expr(program, referenced_tables, e1, resolver)?,
@@ -184,7 +185,7 @@ fn emit_binary_expr_scalar(
                 resolver,
             )?,
         }
-        Ok(target_register)
+        Ok(e1_reg)
     }
 }
 

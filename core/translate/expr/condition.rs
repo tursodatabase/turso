@@ -369,16 +369,18 @@ pub(crate) enum ConditionKind {
 ///
 /// As in SQLite's sqlite3ExprIfFalse(), comparisons jump directly, and an AND or OR does not run an
 /// operand that cannot change the result.
-pub(crate) fn translate_jump_if_not_true(
+///
+/// Returns the operand that `condition` always computes, see [translate_condition()].
+pub(crate) fn translate_jump_if_not_true<'e>(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
-    condition: &ast::Expr,
+    condition: &'e ast::Expr,
     kind: ConditionKind,
     not_true: BranchOffset,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<ComputedOperand<'e>>> {
     let is_true = program.allocate_label();
-    translate_condition(
+    let operand = translate_condition(
         program,
         referenced_tables.unwrap_or(&TableReferences::new_empty()),
         condition,
@@ -392,26 +394,121 @@ pub(crate) fn translate_jump_if_not_true(
         resolver,
     )?;
     program.preassign_label_to_next_insn(is_true);
+    Ok(operand)
+}
+
+/// Jumps to `not_true` at the first of `terms` that is false or NULL, and continues with the next
+/// instruction when all terms are true. `terms` are terms of the top-level AND of a clause.
+pub(in crate::translate) fn translate_jump_if_not_all_true<'e>(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    terms: impl IntoIterator<Item = &'e ast::Expr>,
+    not_true: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    translate_terms(
+        terms,
+        |term| term,
+        resolver,
+        |term, resolver| {
+            translate_jump_if_not_true(
+                program,
+                Some(referenced_tables),
+                term,
+                ConditionKind::Clause,
+                not_true,
+                resolver,
+            )
+        },
+    )
+}
+
+/// Calls `translate` for each of `terms`, which are the terms of a clause in the order in which
+/// they run. `translate` returns the operand that the term always computes. If the next term
+/// contains this operand, the resolver for it has the register of the operand.
+pub(in crate::translate) fn translate_terms<'e, T: Copy>(
+    terms: impl IntoIterator<Item = T>,
+    expr_of: impl Fn(T) -> &'e ast::Expr,
+    resolver: &Resolver,
+    mut translate: impl FnMut(T, &Resolver) -> Result<Option<ComputedOperand<'e>>>,
+) -> Result<()> {
+    let mut terms = terms.into_iter().peekable();
+    // Has the register of an operand that the terms before the current one computed.
+    let mut term_resolver: Option<Box<Resolver>> = None;
+    while let Some(term) = terms.next() {
+        let current = term_resolver.as_deref().unwrap_or(resolver);
+        let new_operand = translate(term, current)?
+            .filter(|operand| current.resolve_cached_expr_reg(operand.expr).is_none());
+        if let Some(&next) = terms.peek() {
+            // This starts from `resolver`, so that the cache does not grow with each operand.
+            let next_resolver = resolver_with_operand(new_operand, expr_of(next), resolver)?;
+            term_resolver = next_resolver.or(term_resolver);
+        }
+    }
     Ok(())
 }
 
-/// Translates a condition as jumps to the targets in `condition_metadata`.
+/// The left operand of the comparison, or other binary operator, that a condition runs first, and
+/// the register of its value. The condition computes this operand before its first jump, so a
+/// condition that runs later for the same row can read the register.
+#[derive(Clone, Copy)]
+pub(crate) struct ComputedOperand<'e> {
+    expr: &'e ast::Expr,
+    pub(super) reg: usize,
+}
+
+/// The resolver for `next`, a condition that runs only after another condition computed `operand`.
+/// It has the register of the operand. Returns `None` if `next` does not contain this expression,
+/// or must compute it again.
+fn resolver_with_operand<'a>(
+    operand: Option<ComputedOperand<'a>>,
+    next: &ast::Expr,
+    resolver: &Resolver<'a>,
+) -> Result<Option<Box<Resolver<'a>>>> {
+    let Some(ComputedOperand { expr, reg }) = operand else {
+        return Ok(None);
+    };
+    // The columns of a row that a statement writes are in registers already. The fork of the
+    // resolver costs more than it saves for the condition of a partial index on them.
+    if matches!(expr, ast::Expr::Column { table, .. } if table.is_self_table()) {
+        return Ok(None);
+    }
+    // A cache that is not enabled yet has expressions for registers that nothing has written.
+    let cache_is_usable =
+        resolver.expr_to_reg_cache_enabled || resolver.expr_to_reg_cache.is_empty();
+    if !cache_is_usable
+        || !expr_contains(next, expr)
+        || resolver.resolve_cached_expr_reg(expr).is_some()
+        || expr.is_constant(resolver)
+        || expr_is_volatile(expr, resolver)?
+    {
+        return Ok(None);
+    }
+    let mut resolver = Box::new(resolver.fork_with_expr_cache());
+    resolver.enable_expr_to_reg_cache();
+    resolver.cache_expr_reg(std::borrow::Cow::Borrowed(expr), reg);
+    Ok(Some(resolver))
+}
+
+/// Translates a condition as jumps to the targets in `condition_metadata`. Returns the operand that
+/// the condition always computes. This is `None` if the condition does not start with a binary
+/// operator, or if a register or an index already has the result.
 #[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
-pub(super) fn translate_condition(
+pub(super) fn translate_condition<'e>(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
-    expr: &ast::Expr,
+    expr: &'e ast::Expr,
     kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<ComputedOperand<'e>>> {
     // A register or an index can have the value of `expr`, but not the value of one of its operands.
     // So look for the value of `expr` before an operand without an effect goes away.
     if resolver.resolve_cached_expr_reg(expr).is_some() {
         let reg = program.alloc_register();
         translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
         emit_cond_jump(program, condition_metadata, reg);
-        return Ok(());
+        return Ok(None);
     }
     if has_expression_index_values(program, Some(referenced_tables)) {
         let index_value_reg = program.alloc_register();
@@ -423,7 +520,7 @@ pub(super) fn translate_condition(
             resolver,
         )? {
             emit_cond_jump(program, condition_metadata, index_value_reg);
-            return Ok(());
+            return Ok(None);
         }
         program.release_registers(index_value_reg, 1);
     }
@@ -478,7 +575,7 @@ pub(super) fn translate_condition(
         let reg = program.alloc_register();
         translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
         emit_cond_jump(program, condition_metadata, reg);
-        return Ok(());
+        return Ok(None);
     }
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
@@ -491,7 +588,7 @@ pub(super) fn translate_condition(
             let jump_target_when_true = program.allocate_label();
             let null_is_false = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_false;
-            translate_condition(
+            let operand = translate_condition(
                 program,
                 referenced_tables,
                 lhs,
@@ -509,14 +606,16 @@ pub(super) fn translate_condition(
                 resolver,
             )?;
             program.preassign_label_to_next_insn(jump_target_when_true);
+            let rhs_resolver = resolver_with_operand(operand, rhs, resolver)?;
             translate_condition(
                 program,
                 referenced_tables,
                 rhs,
                 kind,
                 condition_metadata,
-                resolver,
-            )
+                rhs_resolver.as_deref().unwrap_or(resolver),
+            )?;
+            Ok(operand)
         }
         ast::Expr::Binary(lhs, ast::Operator::Or, rhs) => {
             // In a binary OR, never jump to the parent 'jump_target_when_false' or
@@ -530,7 +629,7 @@ pub(super) fn translate_condition(
             let jump_target_when_false = program.allocate_label();
             let null_is_true = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_true;
-            translate_condition(
+            let operand = translate_condition(
                 program,
                 referenced_tables,
                 lhs,
@@ -548,14 +647,16 @@ pub(super) fn translate_condition(
                 resolver,
             )?;
             program.preassign_label_to_next_insn(jump_target_when_false);
+            let rhs_resolver = resolver_with_operand(operand, rhs, resolver)?;
             translate_condition(
                 program,
                 referenced_tables,
                 rhs,
                 kind,
                 condition_metadata,
-                resolver,
-            )
+                rhs_resolver.as_deref().unwrap_or(resolver),
+            )?;
+            Ok(operand)
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => translate_condition(
             program,
@@ -684,14 +785,15 @@ fn known_truth_value(expr: &ast::Expr) -> Option<bool> {
 /// condition. It is never inlined, so that the recursion over AND and OR in
 /// [translate_condition()] does not pay for its stack frame at every level.
 #[inline(never)]
-fn translate_leaf_condition_expr(
+fn translate_leaf_condition_expr<'e>(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
-    expr: &ast::Expr,
+    expr: &'e ast::Expr,
     kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<ComputedOperand<'e>>> {
+    let mut operand = None;
     match expr {
         ast::Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { result_reg } => {
@@ -725,8 +827,13 @@ fn translate_leaf_condition_expr(
                 "DoublyQualified/Qualified should have been rewritten to Column during binding"
             );
         }
-        ast::Expr::Between { .. } => {
-            translate_between_condition(
+        ast::Expr::Between {
+            lhs,
+            not: _not,
+            start: _start,
+            end: _end,
+        } => {
+            let lhs_reg = translate_between_condition(
                 program,
                 referenced_tables,
                 expr,
@@ -734,6 +841,7 @@ fn translate_leaf_condition_expr(
                 condition_metadata,
                 resolver,
             )?;
+            operand = lhs_reg.map(|reg| ComputedOperand { expr: lhs, reg });
         }
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
             unreachable!("AND and OR are translated by translate_condition()")
@@ -746,6 +854,10 @@ fn translate_leaf_condition_expr(
         {
             let cur_reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
+            operand = Some(ComputedOperand {
+                expr: e1,
+                reg: cur_reg,
+            });
             if condition_metadata.jump_if_condition_is_true {
                 program.emit_insn(Insn::IsNull {
                     reg: cur_reg,
@@ -763,6 +875,10 @@ fn translate_leaf_condition_expr(
         {
             let cur_reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
+            operand = Some(ComputedOperand {
+                expr: e1,
+                reg: cur_reg,
+            });
             if condition_metadata.jump_if_condition_is_true {
                 program.emit_insn(Insn::NotNull {
                     reg: cur_reg,
@@ -777,7 +893,7 @@ fn translate_leaf_condition_expr(
         }
         ast::Expr::Binary(e1, op, e2) => {
             let result_reg = program.alloc_register();
-            binary_expr_shared(
+            let e1_reg = binary_expr_shared(
                 program,
                 Some(referenced_tables),
                 e1,
@@ -787,6 +903,7 @@ fn translate_leaf_condition_expr(
                 resolver,
                 BinaryEmitMode::Condition(condition_metadata),
             )?;
+            operand = e1_reg.map(|reg| ComputedOperand { expr: e1, reg });
         }
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
@@ -933,5 +1050,5 @@ fn translate_leaf_condition_expr(
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
     }
-    Ok(())
+    Ok(operand)
 }

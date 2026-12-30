@@ -102,8 +102,9 @@ pub(in crate::translate) use comparison::KeyUse;
 pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
 pub(crate) use condition::{
     emit_schema_condition_flag, translate_check_constraint_jumps, translate_jump_if_not_true,
-    ConditionKind,
+    ComputedOperand, ConditionKind,
 };
+pub(in crate::translate) use condition::{translate_jump_if_not_all_true, translate_terms};
 pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
 pub use emission::{emit_function_call, emit_literal, process_returning_clause};
 pub(crate) use emission::{
@@ -126,6 +127,7 @@ pub(crate) use utils::{
     in_operand_columns,
 };
 pub use vectors::expr_vector_size;
+pub(in crate::translate) use walk::expr_contains;
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,

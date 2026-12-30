@@ -18,51 +18,50 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode       p1  p2  p3  p4            p5  comment
-   0  Init          0  43   0                 0  Start at 43
+   0  Init          0  42   0                 0  Start at 42
    1  Null          0   8   0                 0  r[8]=NULL
    2  Integer       0   5   0                 0  r[5]=0; clear group by abort flag
    3  Null          0   6   0                 0  r[6]=NULL; initialize group by comparison registers to NULL
-   4  Gosub        12  39   0                 0  ; go to clear accumulator subroutine
+   4  Gosub        12  38   0                 0  ; go to clear accumulator subroutine
    5  OpenRead      0   5   0  k(5,B,B,B,B)   0  index=ordered_input_idx, root=5, iDb=0
-   6  Rewind        0  28   0                 0  Rewind index ordered_input_idx
+   6  Rewind        0  27   0                 0  Rewind index ordered_input_idx
    7    Column      0   1  14                 0  r[14]=ordered_input_idx.d
-   8    Lt         14  15  27  Binary         0  if r[14]<r[15] goto 27
-   9    Column      0   1  17                 0  r[17]=ordered_input_idx.d
-  10    Gt         17  18  27  Binary         0  if r[17]>r[18] goto 27
-  11    Column      0   0  10                 0  r[10]=ordered_input_idx.a
-  12    Column      0   2  20                 0  r[20]=ordered_input_idx.b ->> 'x'
-  13    Ne         20  21  16  Binary         0  if r[20]!=r[21] goto 16
-  14    Column      0   3  11                 0  r[11]=ordered_input_idx.c
-  15    Goto        0  17   0                 0
-  16    Null        0  11   0                 0  r[11]=NULL
-  17    Compare     6  10   1  k(1, Binary)   0  r[6..6]==r[10..10]
-  18    Jump       19  23  19                 0  ; start new group if comparison is not equal
-  19    Gosub       3  32   0                 0  ; check if ended group had data, and output if so
-  20    Move       10   6   1                 0  r[6..6]=r[10..10]
-  21    IfPos       5  42   0                 0  r[5]>0 -> r[5]-=0, goto 42; check abort flag
-  22    Gosub      12  39   0                 0  ; goto clear accumulator subroutine
-  23    AggStep     0  11   8  sum            0  accum=r[8] step(r[11])
-  24    If          4  26   0                 0  if r[4] goto 26; don't emit group columns if continuing existing group
-  25    Column      0   0   7                 0  r[7]=ordered_input_idx.a
-  26    Integer     1   4   0                 0  r[4]=1; indicate data in accumulator
-  27  Next          0   7   0                 1
-  28  Gosub         3  32   0                 0  ; emit row for final group
-  29  Goto          0  42   0                 0  ; group by finished
-  30  Integer       1   5   0                 0  r[5]=1
-  31  Return        3   0   0                 0
-  32  IfPos         4  34   0                 0  r[4]>0 -> r[4]-=0, goto 34; output group by row subroutine start
-  33  Return        3   0   0                 0
-  34  AggFinal      0   8   0  sum            0  accum=r[8]
-  35  Copy          7   1   0                 0  r[1]=r[7]
-  36  Copy          8   2   0                 0  r[2]=r[8]
-  37  ResultRow     1   2   0                 0  output=r[1..2]
-  38  Return        3   0   0                 0
-  39  Null          0   7   8                 0  r[7..8]=NULL; clear accumulator subroutine start
-  40  Integer       0   4   0                 0  r[4]=0
-  41  Return       12   0   0                 0
-  42  Halt          0   0   0                 0
-  43  Transaction   0   1   4                 0  iDb=0 tx_mode=Read
-  44  Integer       0  15   0                 0  r[15]=0
-  45  Integer      10  18   0                 0  r[18]=10
-  46  Integer       1  21   0                 0  r[21]=1
-  47  Goto          0   1   0                 0
+   8    Lt         14  15  26  Binary         0  if r[14]<r[15] goto 26
+   9    Gt         14  17  26  Binary         0  if r[14]>r[17] goto 26
+  10    Column      0   0  10                 0  r[10]=ordered_input_idx.a
+  11    Column      0   2  19                 0  r[19]=ordered_input_idx.b ->> 'x'
+  12    Ne         19  20  15  Binary         0  if r[19]!=r[20] goto 15
+  13    Column      0   3  11                 0  r[11]=ordered_input_idx.c
+  14    Goto        0  16   0                 0
+  15    Null        0  11   0                 0  r[11]=NULL
+  16    Compare     6  10   1  k(1, Binary)   0  r[6..6]==r[10..10]
+  17    Jump       18  22  18                 0  ; start new group if comparison is not equal
+  18    Gosub       3  31   0                 0  ; check if ended group had data, and output if so
+  19    Move       10   6   1                 0  r[6..6]=r[10..10]
+  20    IfPos       5  41   0                 0  r[5]>0 -> r[5]-=0, goto 41; check abort flag
+  21    Gosub      12  38   0                 0  ; goto clear accumulator subroutine
+  22    AggStep     0  11   8  sum            0  accum=r[8] step(r[11])
+  23    If          4  25   0                 0  if r[4] goto 25; don't emit group columns if continuing existing group
+  24    Column      0   0   7                 0  r[7]=ordered_input_idx.a
+  25    Integer     1   4   0                 0  r[4]=1; indicate data in accumulator
+  26  Next          0   7   0                 1
+  27  Gosub         3  31   0                 0  ; emit row for final group
+  28  Goto          0  41   0                 0  ; group by finished
+  29  Integer       1   5   0                 0  r[5]=1
+  30  Return        3   0   0                 0
+  31  IfPos         4  33   0                 0  r[4]>0 -> r[4]-=0, goto 33; output group by row subroutine start
+  32  Return        3   0   0                 0
+  33  AggFinal      0   8   0  sum            0  accum=r[8]
+  34  Copy          7   1   0                 0  r[1]=r[7]
+  35  Copy          8   2   0                 0  r[2]=r[8]
+  36  ResultRow     1   2   0                 0  output=r[1..2]
+  37  Return        3   0   0                 0
+  38  Null          0   7   8                 0  r[7..8]=NULL; clear accumulator subroutine start
+  39  Integer       0   4   0                 0  r[4]=0
+  40  Return       12   0   0                 0
+  41  Halt          0   0   0                 0
+  42  Transaction   0   1   4                 0  iDb=0 tx_mode=Read
+  43  Integer       0  15   0                 0  r[15]=0
+  44  Integer      10  17   0                 0  r[17]=10
+  45  Integer       1  20   0                 0  r[20]=1
+  46  Goto          0   1   0                 0

@@ -4,7 +4,9 @@ use crate::translate::expr_context::ExprContext;
 
 use super::{
     emitter::TranslateCtx,
-    expr::{translate_expr, translate_jump_if_not_true, ConditionKind},
+    expr::{
+        translate_expr, translate_jump_if_not_all_true, translate_jump_if_not_true, ConditionKind,
+    },
     plan::{Distinctness, GroupBy, SelectPlan, SubqueryEvalPhase, SubqueryOrigin},
     result_row::emit_select_result,
 };
@@ -20,7 +22,7 @@ use crate::translate::{
 };
 use crate::translate::{
     emitter::Resolver,
-    expr::{walk_expr, WalkControl},
+    expr::{expr_contains, walk_expr, WalkControl},
     optimizer::Optimizable,
 };
 use crate::{
@@ -477,16 +479,6 @@ fn group_by_exprs_come_first(exprs: &[(&ast::Expr, bool)], group_by_exprs: &[ast
             .iter()
             .zip(group_by_exprs)
             .all(|((expr, _), group_expr)| std::ptr::eq(*expr, group_expr))
-}
-
-fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {
-    let mut found = false;
-    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-        found |= exprs_are_equivalent(e, part);
-        Ok(WalkControl::Continue)
-    })
-    .expect("walking an expression cannot fail");
-    found
 }
 
 /// Collects columns from different parts of a SELECT that are needed for
@@ -1153,16 +1145,13 @@ pub(super) fn group_by_emit_row_phase<'a>(
             |subquery| matches!(subquery.origin, SubqueryOrigin::SelectHaving),
         )?;
 
-        for expr in having.iter() {
-            translate_jump_if_not_true(
-                program,
-                Some(&plan.table_references),
-                expr,
-                ConditionKind::Clause,
-                labels.label_group_by_end_without_emitting_row,
-                &t_ctx.resolver,
-            )?;
-        }
+        translate_jump_if_not_all_true(
+            program,
+            &plan.table_references,
+            having,
+            labels.label_group_by_end_without_emitting_row,
+            &t_ctx.resolver,
+        )?;
     }
 
     emit_non_from_clause_subqueries_for_phase(

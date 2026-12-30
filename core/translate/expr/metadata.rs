@@ -67,7 +67,8 @@ pub(super) fn translate_between_expr(
 }
 
 /// [translate_between_expr] for a condition: the two comparisons jump directly,
-/// as in SQLite's exprCodeBetween().
+/// as in SQLite's exprCodeBetween(). Returns the register of the left operand, or `None` if it is
+/// a row value.
 #[inline(never)]
 pub(super) fn translate_between_condition(
     program: &mut ProgramBuilder,
@@ -76,17 +77,19 @@ pub(super) fn translate_between_condition(
     kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let (lower_expr, upper_expr, combine_op, between_resolver) =
         translate_between_operand(program, Some(referenced_tables), between_expr, resolver)?;
-    translate_condition(
+    let comparisons = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));
+    let operand = translate_condition(
         program,
         referenced_tables,
-        &ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr)),
+        &comparisons,
         kind,
         condition_metadata,
         &between_resolver,
-    )
+    )?;
+    Ok(operand.map(|operand| operand.reg))
 }
 
 /// Computes the left operand of `between_expr` one time. Returns the two

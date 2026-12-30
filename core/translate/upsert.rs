@@ -703,7 +703,8 @@ pub(super) fn emit_upsert(
                     ConditionKind::Operand,
                     ctx.loop_labels.row_done,
                     resolver,
-                )
+                )?;
+                Ok(())
             },
         )?;
     }

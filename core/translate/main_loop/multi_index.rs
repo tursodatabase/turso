@@ -22,18 +22,13 @@ fn emit_multi_index_or_residual_filters(
         }
     }
 
-    for residual_expr in residual_exprs {
-        translate_jump_if_not_true(
-            program,
-            Some(table_references),
-            residual_expr,
-            ConditionKind::Clause,
-            jump_target,
-            &t_ctx.resolver,
-        )?;
-    }
-
-    Ok(())
+    translate_jump_if_not_all_true(
+        program,
+        table_references,
+        residual_exprs,
+        jump_target,
+        &t_ctx.resolver,
+    )
 }
 
 fn emit_seek_multi_index_branch(

@@ -829,15 +829,17 @@ fn translate_case_expr(
                 });
             }
             // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
-            None => translate_jump_if_not_true(
-                program,
-                referenced_tables,
-                when_expr,
-                ConditionKind::Operand,
-                next_case_label,
-                resolver,
-            )?,
-        };
+            None => {
+                translate_jump_if_not_true(
+                    program,
+                    referenced_tables,
+                    when_expr,
+                    ConditionKind::Operand,
+                    next_case_label,
+                    resolver,
+                )?;
+            }
+        }
         // THEN...
         translate_expr_no_constant_opt(
             program,
