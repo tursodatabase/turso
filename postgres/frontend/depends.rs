@@ -93,6 +93,7 @@ pub(crate) enum DependencyKind {
     Normal,
     Auto,
     Internal,
+    Extension,
 }
 
 impl DependencyKind {
@@ -102,6 +103,7 @@ impl DependencyKind {
             Self::Normal => "n",
             Self::Auto => "a",
             Self::Internal => "i",
+            Self::Extension => "e",
         }
     }
 }
@@ -490,6 +492,7 @@ impl DependCatalog {
                         DependencyKind::Normal,
                         DependencyKind::Auto,
                         DependencyKind::Internal,
+                        DependencyKind::Extension,
                     ]
                     .into_iter()
                     .find(|kind| kind.stored() == letter.as_str())?;
