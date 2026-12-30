@@ -433,14 +433,16 @@ pub(in crate::translate) fn translate_terms<'e, T: Copy>(
     mut translate: impl FnMut(T, &Resolver) -> Result<Option<ComputedOperand<'e>>>,
 ) -> Result<()> {
     let mut terms = terms.into_iter().peekable();
-    // Has the registers of the operands that the terms before the current one computed.
-    let mut resolver_with_operands: Option<Box<Resolver>> = None;
+    // Has the register of an operand that the terms before the current one computed.
+    let mut term_resolver: Option<Box<Resolver>> = None;
     while let Some(term) = terms.next() {
-        let term_resolver = resolver_with_operands.as_deref().unwrap_or(resolver);
-        let operand = translate(term, term_resolver)?;
+        let current = term_resolver.as_deref().unwrap_or(resolver);
+        let new_operand = translate(term, current)?
+            .filter(|operand| current.resolve_cached_expr_reg(operand.expr).is_none());
         if let Some(&next) = terms.peek() {
-            let next_resolver = resolver_with_operand(operand, expr_of(next), term_resolver)?;
-            resolver_with_operands = next_resolver.or(resolver_with_operands);
+            // This starts from `resolver`, so that the cache does not grow with each operand.
+            let next_resolver = resolver_with_operand(new_operand, expr_of(next), resolver)?;
+            term_resolver = next_resolver.or(term_resolver);
         }
     }
     Ok(())
@@ -459,7 +461,7 @@ pub(crate) struct ComputedOperand<'e> {
 /// It has the register of the operand. Returns `None` if `next` does not contain this expression,
 /// or must compute it again.
 fn resolver_with_operand<'a>(
-    operand: Option<ComputedOperand>,
+    operand: Option<ComputedOperand<'a>>,
     next: &ast::Expr,
     resolver: &Resolver<'a>,
 ) -> Result<Option<Box<Resolver<'a>>>> {
@@ -484,7 +486,7 @@ fn resolver_with_operand<'a>(
     }
     let mut resolver = Box::new(resolver.fork_with_expr_cache());
     resolver.enable_expr_to_reg_cache();
-    resolver.cache_expr_reg(std::borrow::Cow::Owned(expr.clone()), reg);
+    resolver.cache_expr_reg(std::borrow::Cow::Borrowed(expr), reg);
     Ok(Some(resolver))
 }
 
