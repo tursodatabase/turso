@@ -1,5 +1,5 @@
 use crate::alloc::{
-    DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
+    DropSpareRoom, DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
@@ -7685,11 +7685,8 @@ fn finalize_agg_payload(
                     ..
                 }) = &mut result
                 {
-                    // The text doubled its buffer each time that it was full. A
-                    // long text gives the rest of the buffer back.
-                    if text.capacity() - text.len() >= 1024 {
-                        text.shrink_to_fit();
-                    }
+                    // The text doubled its buffer each time that it was full.
+                    text.drop_spare_room();
                 }
                 result
             }

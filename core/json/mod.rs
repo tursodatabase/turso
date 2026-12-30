@@ -5,7 +5,7 @@ mod ops;
 pub(crate) mod path;
 pub(crate) mod vtab;
 
-use crate::alloc::TryClone;
+use crate::alloc::{DropSpareRoom, TryClone};
 use crate::json::error::Error as JsonError;
 pub use crate::json::ops::{json_edit, json_patch, json_remove};
 use crate::json::path::{json_path, JsonPath, PathElement};
@@ -116,11 +116,11 @@ pub(crate) fn json_text_from_agg_elements(
     elements: &mut ValueBlob,
     is_last_use: bool,
 ) -> crate::Result<Value> {
-    let mut json = Jsonb::from_owned_raw_data(std::mem::replace(elements, crate::alloc::vec![]));
     if is_last_use {
         // The state doubled its buffer each time that it was full.
-        json.drop_spare_room();
+        elements.drop_spare_room();
     }
+    let json = Jsonb::from_owned_raw_data(std::mem::replace(elements, crate::alloc::vec![]));
     let text = json.unsized_container_to_string();
     *elements = json.data();
     Ok(Value::Text(Text::json(text?)))
@@ -132,9 +132,10 @@ pub(crate) fn jsonb_from_agg_elements(elements: ValueBlob) -> crate::Result<Valu
     let mut json = Jsonb::from_owned_raw_data(elements);
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type)?;
+    let mut data = json.data();
     // The state doubled its buffer each time that it was full.
-    json.drop_spare_room();
-    Ok(Value::Blob(json.data()))
+    data.drop_spare_room();
+    Ok(Value::Blob(data))
 }
 
 pub fn convert_dbtype_to_jsonb(val: impl AsValueRef, strict: Conv) -> crate::Result<Jsonb> {
