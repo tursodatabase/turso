@@ -100,7 +100,6 @@ pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_un
 pub use columns::{emit_stored_column, emit_table_column};
 pub(in crate::translate) use comparison::KeyUse;
 pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
-pub use condition::translate_condition_expr;
 pub(crate) use condition::{
     emit_schema_condition_flag, translate_check_constraint_jumps, translate_jump_if_not_true,
     ConditionKind,
@@ -113,7 +112,6 @@ pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache,
 };
-pub use metadata::ConditionMetadata;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };

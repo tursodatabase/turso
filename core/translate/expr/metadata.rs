@@ -1,11 +1,11 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy)]
-pub struct ConditionMetadata {
-    pub(crate) jump_if_condition_is_true: bool,
-    pub(crate) jump_target_when_true: BranchOffset,
-    pub(crate) jump_target_when_false: BranchOffset,
-    pub(crate) jump_target_when_null: BranchOffset,
+pub(super) struct ConditionMetadata {
+    pub(super) jump_if_condition_is_true: bool,
+    pub(super) jump_target_when_true: BranchOffset,
+    pub(super) jump_target_when_false: BranchOffset,
+    pub(super) jump_target_when_null: BranchOffset,
 }
 
 impl ConditionMetadata {
@@ -73,15 +73,17 @@ pub(super) fn translate_between_condition(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     between_expr: &ast::Expr,
+    kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
     let (lower_expr, upper_expr, combine_op, between_resolver) =
         translate_between_operand(program, Some(referenced_tables), between_expr, resolver)?;
-    translate_condition_expr(
+    translate_condition(
         program,
         referenced_tables,
         &ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr)),
+        kind,
         condition_metadata,
         &between_resolver,
     )

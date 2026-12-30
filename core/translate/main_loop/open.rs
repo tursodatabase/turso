@@ -363,21 +363,14 @@ pub(super) fn emit_row_filter(
         ),
         "a table with a row-level security filter is read by a loop that checks it"
     );
-    let passed = program.allocate_label();
-    translate_condition_expr(
+    translate_jump_if_not_true(
         program,
-        table_references,
+        Some(table_references),
         row_filter,
-        ConditionMetadata {
-            jump_if_condition_is_true: false,
-            jump_target_when_true: passed,
-            jump_target_when_false: condition_fail_target,
-            jump_target_when_null: condition_fail_target,
-        },
+        ConditionKind::Clause,
+        condition_fail_target,
         &t_ctx.resolver,
-    )?;
-    program.preassign_label_to_next_insn(passed);
-    Ok(())
+    )
 }
 
 /// The cursors one table read uses.

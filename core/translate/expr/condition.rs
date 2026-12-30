@@ -391,26 +391,9 @@ pub(crate) fn translate_jump_if_not_true(
     Ok(())
 }
 
-/// Translates a clause, or a term of it, as jumps. See [ConditionKind::Clause].
-pub fn translate_condition_expr(
-    program: &mut ProgramBuilder,
-    referenced_tables: &TableReferences,
-    expr: &ast::Expr,
-    condition_metadata: ConditionMetadata,
-    resolver: &Resolver,
-) -> Result<()> {
-    translate_condition(
-        program,
-        referenced_tables,
-        expr,
-        ConditionKind::Clause,
-        condition_metadata,
-        resolver,
-    )
-}
-
+/// Translates a condition as jumps to the targets in `condition_metadata`.
 #[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
-fn translate_condition(
+pub(super) fn translate_condition(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     expr: &ast::Expr,
@@ -586,6 +569,7 @@ fn translate_condition(
             program,
             referenced_tables,
             expr,
+            kind,
             condition_metadata,
             resolver,
         ),
@@ -690,6 +674,7 @@ fn translate_leaf_condition_expr(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     expr: &ast::Expr,
+    kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -731,6 +716,7 @@ fn translate_leaf_condition_expr(
                 program,
                 referenced_tables,
                 expr,
+                kind,
                 condition_metadata,
                 resolver,
             )?;
