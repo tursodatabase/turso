@@ -4,11 +4,11 @@
 # text. Code that needs a stored object asks the catalog (Catalog in
 # core/dialect/catalog.rs), which decides how it reads and writes the object.
 #
-# The files under `ignores` are the code of the catalog of SQLite, and four files that
+# The files under `ignores` are the code of the catalog of SQLite, and three files that
 # still read the text themselves.
-# FIXME(pg-stored-text): core/schema.rs, core/translate/analyze.rs,
-# core/translate/sequence.rs and core/vdbe/vacuum.rs still call it. Give each a method
-# of the catalog, and remove the file from `ignores`.
+# FIXME(pg-stored-text): core/translate/analyze.rs, core/translate/sequence.rs and
+# core/vdbe/vacuum.rs still call it. Give each a method of the catalog, and remove the
+# file from `ignores`.
 id: stored-sql-only-in-catalog
 language: rust
 severity: error
@@ -21,7 +21,6 @@ ignores:
   - core/translate/schema/sqlite_schema_rows.rs
   - core/translate/schema/sqlite_schema_alter_rows.rs
   - core/translate/schema/sqlite_schema_alter_text.rs
-  - core/schema.rs
   - core/translate/analyze.rs
   - core/translate/sequence.rs
   - core/vdbe/vacuum.rs

@@ -1441,21 +1441,24 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
-    schema
-        .handle_schema_row(
-            "table",
-            "reloaded",
-            "reloaded",
-            0,
-            Some(&format!(
+    turso_core::Catalog::add_stored_row(
+        &turso_core::SqliteCatalog,
+        &mut schema,
+        &turso_core::StoredSchemaRow {
+            kind: "table",
+            name: "reloaded",
+            table_name: "reloaded",
+            root_page: 0,
+            definition: Some(&format!(
                 "create virtual table reloaded using argument_module{args}"
             )),
-            &conn.syms.read(),
-            &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+        },
+        &conn.syms.read(),
+        &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
+        &|_| None,
+        &SqliteDialect,
+    )
+    .unwrap();
     assert!(matches!(
         schema
             .get_table(NamespaceId::ROOT, "reloaded")
