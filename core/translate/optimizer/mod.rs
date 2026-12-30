@@ -59,13 +59,13 @@ use crate::{
     },
     vdbe::{
         affinity::Affinity,
-        builder::{CursorKey, CursorType, ProgramBuilder},
+        builder::{CursorKey, CursorType, ProgramBuilder, TableRefIdCounter},
     },
     LimboError, Result,
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use cardinality::JoinCardinality;
-use cascades::find_best_join_plan;
+use cascades::{find_join_plans, JoinPlans, JoinShape, NestedJoinPlan, PlanElement};
 use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, null_test, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
@@ -95,6 +95,7 @@ mod cost_params;
 pub(crate) mod join;
 mod lift_common_subexpressions;
 pub(crate) mod multi_index;
+mod nest;
 pub(crate) mod order;
 pub(crate) mod unnest;
 
@@ -105,27 +106,36 @@ pub(super) struct AvailableIndexes {
 
 impl AvailableIndexes {
     fn for_table_references(resolver: &Resolver, table_references: &TableReferences) -> Self {
-        let indexes_by_table_id: HashMap<TableInternalId, VecDeque<Arc<Index>>> = table_references
-            .joined_tables()
-            .iter()
-            .filter(|jt| Self::table_can_have_indexes(jt))
-            .filter_map(|jt| {
-                let indexes: VecDeque<_> =
-                    resolver.with_schema(jt.namespace.database_id, |schema| {
-                        schema
-                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name_ref())
-                            .cloned()
-                            .collect()
-                    });
-                if indexes.is_empty() {
-                    return None;
-                }
-                Some((jt.internal_id, indexes))
-            })
-            .collect();
+        let mut indexes = Self::default();
+        indexes.add_tables(resolver, table_references);
+        indexes
+    }
 
-        Self {
-            indexes_by_table_id,
+    /// Add the indexes of the joined tables of `table_references`, and of
+    /// the tables of each derived table that only selects columns of its
+    /// tables. The row estimate reads the statistics of such a table for a
+    /// column of the derived table ([constraints::base_column]).
+    fn add_tables(&mut self, resolver: &Resolver, table_references: &TableReferences) {
+        for table in table_references.joined_tables() {
+            if let Some(nested_plan) = constraints::plan_of_plain_derived_table(table) {
+                self.add_tables(resolver, &nested_plan.table_references);
+            }
+            if !Self::table_can_have_indexes(table) {
+                continue;
+            }
+            let indexes: VecDeque<_> =
+                resolver.with_schema(table.namespace.database_id, |schema| {
+                    schema
+                        .indices_including_backing(
+                            table.namespace.id,
+                            &table.table.legacy_name_ref(),
+                        )
+                        .cloned()
+                        .collect()
+                });
+            if !indexes.is_empty() {
+                self.indexes_by_table_id.insert(table.internal_id, indexes);
+            }
         }
     }
 
@@ -688,15 +698,27 @@ pub(crate) fn optimize_plan(
 ) -> Result<()> {
     let resources_before = subquery_resources(plan);
     match plan {
-        Plan::Select(plan) => optimize_select_plan(plan, resolver)?,
+        Plan::Select(plan) => optimize_select_plan_with_nested_plans(
+            plan,
+            resolver,
+            &mut program.table_reference_counter,
+        )?,
         Plan::Delete(plan) => optimize_delete_plan(plan, resolver)?,
         Plan::Update(plan) => optimize_update_plan(program, plan, resolver, connection)?,
         Plan::CompoundSelect {
             left, right_most, ..
         } => {
-            optimize_select_plan(right_most, resolver)?;
+            optimize_select_plan_with_nested_plans(
+                right_most,
+                resolver,
+                &mut program.table_reference_counter,
+            )?;
             for (plan, _) in left {
-                optimize_select_plan(plan, resolver)?;
+                optimize_select_plan_with_nested_plans(
+                    plan,
+                    resolver,
+                    &mut program.table_reference_counter,
+                )?;
             }
         }
         Plan::RecursiveCte(recursive_cte) => {
@@ -1088,14 +1110,35 @@ struct TableAccessPlan {
     order_target: Option<OrderTarget>,
     sort_eliminated: bool,
     initial_input_rows: f64,
+    /// A plan with nested plans that the join search proposes in place of
+    /// `join`. [plan_nested_form] plans the statement in that form.
+    nested_join: Option<NestedJoinPlan>,
+}
+
+/// What the caller of [find_table_access_plan] permits for the shape of the
+/// plan.
+#[derive(Clone, Copy)]
+enum PlanShape<'a> {
+    /// The right input of each join is a table.
+    LeftDeep,
+    /// As `LeftDeep`, and the search can propose a plan with nested plans
+    /// ([TableAccessPlan::nested_join]).
+    ProposeNestedPlans,
+    /// The plan joins the tables with these ids in this order, and the join
+    /// has this estimate of its rows after each table.
+    FixedOrder(&'a [TableInternalId], &'a [f64]),
 }
 
 #[derive(Default)]
-struct SubqueryPlanCache {
+struct SubqueryPlanCache<'a> {
     // The original and changed forms copy the same child subqueries. Keep a
     // finished child plan so the next copy does not plan that child again.
     from_clause: HashMap<TableInternalId, Plan>,
     correlated: HashMap<CorrelatedPlanKey, Plan>,
+    /// The counter that gives the id of a derived table that the optimizer
+    /// makes for a nested plan. Without it, the optimizer makes no nested
+    /// plans.
+    table_ids: Option<&'a mut TableRefIdCounter>,
 }
 
 /// Identifies a planned correlated subquery. Two copies of a subquery, such as
@@ -1138,6 +1181,20 @@ impl CorrelatedPlanKey {
 #[turso_macros::trace_stack]
 pub(super) fn optimize_select_plan(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
     let mut cache = SubqueryPlanCache::default();
+    optimize_select_plan_with_cache(plan, resolver, &mut cache)
+}
+
+/// As [optimize_select_plan]. The optimizer can also move joined tables into
+/// a nested plan, and `table_ids` gives the id of its derived table.
+fn optimize_select_plan_with_nested_plans(
+    plan: &mut SelectPlan,
+    resolver: &Resolver,
+    table_ids: &mut TableRefIdCounter,
+) -> Result<()> {
+    let mut cache = SubqueryPlanCache {
+        table_ids: Some(table_ids),
+        ..Default::default()
+    };
     optimize_select_plan_with_cache(plan, resolver, &mut cache)
 }
 
@@ -1519,27 +1576,40 @@ fn choose_select_table_plan(
 
     plan.simple_aggregate = detect_simple_aggregate(plan, resolver)?;
     let distinct_on_order_by = order_by_of_distinct_on(plan);
-    let mut table_plan = find_table_access_plan(
-        schema,
-        resolver,
-        &mut plan.result_columns,
-        &mut plan.table_references,
-        &available_indexes,
-        &mut plan.where_clause,
-        &mut plan.order_by,
-        &mut plan.group_by,
-        plan.simple_aggregate.as_ref(),
-        &plan.non_from_clause_subqueries,
-        &mut plan.limit,
-        &mut plan.offset,
-        plan.input_cardinality_hint.unwrap_or(1.0),
-        cost_limit,
-        // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
-        // comes between.
-        !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
-        true,
-    )?;
+    let shape = if cache.table_ids.is_some()
+        && distinct_on_order_by.is_none()
+        && nest::can_have_nested_plans(plan)
+    {
+        PlanShape::ProposeNestedPlans
+    } else {
+        PlanShape::LeftDeep
+    };
+    let mut table_plan =
+        find_select_table_access_plan(plan, resolver, &available_indexes, cost_limit, shape)?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
+
+    // The search proposed a plan with nested plans. Keep the form of the
+    // statement with these nested plans if it costs less.
+    let nested_join = table_plan
+        .as_mut()
+        .and_then(|table_plan| table_plan.nested_join.take());
+    if let (Some(nested_join), Some(flat_table_plan)) = (nested_join, table_plan.as_ref()) {
+        let flat_cost = flat_table_plan.join.cost
+            + required_group_sort_and_read_cost(plan, flat_table_plan, params);
+        let nested_form = plan_nested_form(
+            plan,
+            flat_cost,
+            &nested_join,
+            resolver,
+            cache,
+            cost_limit,
+            params,
+        )?;
+        if let Some((nested_form, nested_table_plan)) = nested_form {
+            *plan = *nested_form;
+            table_plan = Some(nested_table_plan);
+        }
+    }
 
     if matches!(plan.simple_aggregate, Some(SimpleAggregate::MinMax(_)))
         && !table_plan
@@ -1649,6 +1719,140 @@ fn choose_select_table_plan(
     }
 
     Ok(table_plan.map(Box::new))
+}
+
+/// Plan `plan` in the form in which the tables of each nested plan of
+/// `nested_join` are a derived table of the statement. Return that form and
+/// its table reads if they cost less than `flat_cost`, the cost of the best
+/// plan without nested plans.
+///
+/// The join search estimated that `nested_join` costs less. But the loop
+/// code joins one table at each step, so the tables of a nested plan must
+/// become a derived table, and the cost of that form decides: the search of
+/// the derived table finds its own plan, and the tables after it have other
+/// conditions.
+///
+/// This function is not inlined, so that the copy of the statement is not
+/// in the frame of [choose_select_table_plan].
+#[inline(never)]
+fn plan_nested_form(
+    plan: &SelectPlan,
+    flat_cost: Cost,
+    nested_join: &NestedJoinPlan,
+    resolver: &Resolver,
+    cache: &mut SubqueryPlanCache,
+    cost_limit: Option<Cost>,
+    params: &cost_params::CostModelParams,
+) -> Result<Option<(Box<SelectPlan>, TableAccessPlan)>> {
+    let mut form = Box::new(plan.clone());
+    // The elements name the tables by their position in `plan`. A position
+    // changes when tables move, so the ids find the tables.
+    let ids: SmallVec<[TableInternalId; 8]> = plan
+        .joined_tables()
+        .iter()
+        .map(|table| table.internal_id)
+        .collect();
+    let mut order: SmallVec<[TableInternalId; 8]> = SmallVec::new();
+    let mut derived_tables: SmallVec<[TableInternalId; 2]> = SmallVec::new();
+    for element in &nested_join.elements {
+        match element {
+            PlanElement::Table(table) => order.push(ids[*table]),
+            PlanElement::Nested(tables) => {
+                let positions: SmallVec<[usize; 4]> = tables
+                    .iter()
+                    .filter_map(|table| {
+                        form.joined_tables()
+                            .iter()
+                            .position(|joined_table| joined_table.internal_id == ids[*table])
+                    })
+                    .collect();
+                let Some(table_ids) = cache.table_ids.as_deref_mut() else {
+                    return Ok(None);
+                };
+                if positions.len() != tables.len()
+                    || !nest::can_nest_tables(&form, &positions, resolver)
+                {
+                    return Ok(None);
+                }
+                let derived_table = table_ids.next();
+                nest::nest_tables(&mut form, &positions, derived_table, resolver)?;
+                order.push(derived_table);
+                derived_tables.push(derived_table);
+            }
+        }
+    }
+
+    for table in form.table_references.joined_tables_mut() {
+        if !derived_tables.contains(&table.internal_id) {
+            continue;
+        }
+        let Table::FromClauseSubquery(subquery) = &mut table.table else {
+            unreachable!("a nested plan is a derived table");
+        };
+        let Plan::Select(nested_plan) = Arc::make_mut(subquery).plan.as_mut() else {
+            unreachable!("a nested plan is one SELECT");
+        };
+        optimize_select_plan_with_cache(nested_plan, resolver, cache)?;
+    }
+
+    let available_indexes =
+        AvailableIndexes::for_table_references(resolver, &form.table_references);
+    let Some(table_plan) = find_select_table_access_plan(
+        &mut form,
+        resolver,
+        &available_indexes,
+        cost_limit,
+        // The rows of the join after each element are the rows that the
+        // search estimated for the plan without nested plans. Thus the two
+        // forms of the statement have costs for the same rows.
+        PlanShape::FixedOrder(&order, &nested_join.rows),
+    )?
+    else {
+        return Ok(None);
+    };
+    let cost = table_plan.join.cost + required_group_sort_and_read_cost(&form, &table_plan, params);
+    tracing::debug!(
+        flat_cost = flat_cost.0,
+        proposed_cost = nested_join.cost.0,
+        nested_form_cost = cost.0,
+        "nested plan form"
+    );
+    // EXPERIMENT, not for a commit.
+    if std::env::var("TURSO_X_FORCE_NESTED").is_ok() {
+        return Ok(Some((form, table_plan)));
+    }
+    Ok((cost < flat_cost).then_some((form, table_plan)))
+}
+
+/// [find_table_access_plan] for the tables and the clauses of `plan`.
+fn find_select_table_access_plan(
+    plan: &mut SelectPlan,
+    resolver: &Resolver,
+    available_indexes: &AvailableIndexes,
+    cost_limit: Option<Cost>,
+    shape: PlanShape<'_>,
+) -> Result<Option<TableAccessPlan>> {
+    find_table_access_plan(
+        resolver.schema(),
+        resolver,
+        &mut plan.result_columns,
+        &mut plan.table_references,
+        available_indexes,
+        &mut plan.where_clause,
+        &mut plan.order_by,
+        &mut plan.group_by,
+        plan.simple_aggregate.as_ref(),
+        &plan.non_from_clause_subqueries,
+        &mut plan.limit,
+        &mut plan.offset,
+        plan.input_cardinality_hint.unwrap_or(1.0),
+        cost_limit,
+        // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
+        // comes between.
+        !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
+        true,
+        shape,
+    )
 }
 
 fn required_group_sort_and_read_cost(
@@ -3095,6 +3299,7 @@ fn optimize_table_access(
         true,
         // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
         false,
+        PlanShape::LeftDeep,
     )?
     else {
         return Ok(None);
@@ -3129,6 +3334,7 @@ fn find_table_access_plan(
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
     in_seek_keys: bool,
+    shape: PlanShape<'_>,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3383,7 +3589,36 @@ fn find_table_access_plan(
         &index_method_candidates,
         initial_input_cardinality,
     )?;
-    let Some(best_plan) = find_best_join_plan(
+    // The tables that can be in a nested plan are known after the changes
+    // of the outer joins above.
+    let nestable_tables = match shape {
+        PlanShape::ProposeNestedPlans => Some(nest::nestable_tables(
+            table_references,
+            where_clause,
+            subqueries,
+            resolver,
+        )?),
+        PlanShape::LeftDeep | PlanShape::FixedOrder(..) => None,
+    };
+    let fixed_order = match shape {
+        PlanShape::FixedOrder(order, _) => Some(
+            order
+                .iter()
+                .map(|id| {
+                    table_references
+                        .joined_tables()
+                        .iter()
+                        .position(|table| table.internal_id == *id)
+                        .expect("a table of the fixed order is a joined table")
+                })
+                .collect::<SmallVec<[usize; 8]>>(),
+        ),
+        PlanShape::LeftDeep | PlanShape::ProposeNestedPlans => None,
+    };
+    let Some(JoinPlans {
+        best: best_plan,
+        nested: nested_join,
+    }) = find_join_plans(
         table_references.joined_tables(),
         initial_input_cardinality,
         planning_context,
@@ -3392,6 +3627,13 @@ fn find_table_access_plan(
         &mut access_methods_arena,
         &index_method_candidates,
         &cardinality,
+        JoinShape {
+            nestable_tables: nestable_tables.as_ref(),
+            fixed_order: match (&fixed_order, shape) {
+                (Some(order), PlanShape::FixedOrder(_, rows)) => Some((order, rows)),
+                _ => None,
+            },
+        },
     )?
     else {
         return Ok(None);
@@ -3427,6 +3669,7 @@ fn find_table_access_plan(
         order_target: maybe_order_target,
         sort_eliminated,
         initial_input_rows: initial_input_cardinality,
+        nested_join,
     }))
 }
 
@@ -3784,6 +4027,8 @@ fn apply_table_access_plan(
         order_target: maybe_order_target,
         sort_eliminated,
         initial_input_rows,
+        // The caller planned the form of the statement with nested plans.
+        nested_join: _,
     } = plan;
 
     if sort_eliminated {

@@ -25,7 +25,8 @@ use crate::{
         expr::expr_references_subquery_id,
         optimizer::{
             access_method::{
-                estimate_hash_join_cost, seek_key_has_hash_join_key, tables_in_hashable_equal_test,
+                estimate_hash_join_cost, materialized_subquery_seek_cost,
+                seek_key_has_hash_join_key, tables_in_hashable_equal_test,
                 try_hash_join_access_method, AccessMethodParams,
             },
             cost::{
@@ -425,6 +426,11 @@ pub struct JoinN {
     pub(super) cost: Cost,
     /// Estimated output rows after each table access in `data`.
     pub(super) prefix_cardinalities: SmallVec<[f64; JOIN_TABLES_INLINE]>,
+    /// Whether the last tables of `data` run as a nested plan
+    /// ([join_lhs_and_nested]). The rows of such tables come from a
+    /// temporary index, so the last table cannot be the build table of a
+    /// hash join.
+    pub(super) ends_with_nested_plan: bool,
 }
 
 /// The number of tables for which a [JoinN] keeps its data without a heap
@@ -656,6 +662,7 @@ pub(super) fn join_lhs_and_rhs(
         // RHS can seek a join key. The seek key of the best access method
         // shows this without the checks of the build table.
         let hash_join_is_refused = hash_join_cannot_cost_less
+            || lhs.ends_with_nested_plan
             || match &best_access_method.params {
                 AccessMethodParams::BTreeTable {
                     build_index: false,
@@ -1173,6 +1180,105 @@ pub(super) fn join_lhs_and_rhs(
         output_cardinality,
         cost,
         prefix_cardinalities,
+        ends_with_nested_plan: false,
+    }))
+}
+
+/// Join the plan `lhs` with the plan `nested` of other tables, which runs as
+/// a nested plan: the statement runs `nested` one time, puts its rows into a
+/// temporary index, and searches the index for each row of `lhs`. This is a
+/// bushy join: the right input of the join is a join. The loop code joins
+/// one table at each step, so the tables of `nested` become a derived table
+/// of the statement before the code is made (see `nest_tables`).
+///
+/// `lhs_mask` and `nested_mask` are the tables of the two plans, and
+/// `output_rows` is the estimate of the rows of the join. Return `None` if
+/// no condition of the two plans can be a search key of the index, or if
+/// the join costs `cost_upper_bound` or more.
+///
+/// The cost is the cost that the access method search gives to a derived
+/// table that it reads through a temporary index
+/// ([materialized_subquery_seek_cost]).
+pub(super) fn join_lhs_and_nested(
+    search: &JoinSearch,
+    lhs: &JoinN,
+    nested: &JoinN,
+    lhs_mask: &TableMask,
+    nested_mask: &TableMask,
+    output_rows: f64,
+    cost_upper_bound: Cost,
+) -> Result<Option<JoinN>> {
+    let params = search.planning_context.params;
+    let has_search_key = nested_mask.iter().any(|table| {
+        search.constraints[table]
+            .constraints
+            .iter()
+            .any(|constraint| {
+                constraint.usable
+                    && constraint.table_col_pos.is_some()
+                    && !constraint.lhs_mask.is_empty()
+                    && lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+                    && matches!(
+                        constraint.operator.as_ast_operator(),
+                        Some(
+                            Operator::Equals
+                                | Operator::Greater
+                                | Operator::GreaterEquals
+                                | Operator::Less
+                                | Operator::LessEquals
+                        )
+                    )
+            })
+    });
+    if !has_search_key {
+        return Ok(None);
+    }
+
+    let input_cardinality = lhs.output_cardinality;
+    let rows_per_outer_row = output_rows / input_cardinality.max(1.0);
+    let access_cost = materialized_subquery_seek_cost(
+        input_cardinality,
+        nested.output_cardinality,
+        rows_per_outer_row,
+        nested.cost.0,
+        false,
+        params,
+        search.planning_context.statement_tables,
+    );
+    // The terms that read tables of the two plans run for each row of the
+    // join. The terms of one plan are in the cost of that plan.
+    let mut joined_mask = lhs_mask.try_clone()?;
+    for table in nested_mask.iter() {
+        joined_mask.set(table)?;
+    }
+    let where_steps: usize = search
+        .where_terms
+        .terms_with_extra_work
+        .iter()
+        .filter(|term| {
+            term.outer_table.is_none()
+                && term.table_mask.intersects(nested_mask)
+                && term.table_mask.intersects(lhs_mask)
+                && joined_mask.contains_all_set_bits_of(&term.table_mask)
+        })
+        .map(|term| term.extra_steps)
+        .sum();
+    let where_cost = Cost(output_rows * where_steps as f64 * params.cpu_cost_per_where_step);
+
+    let cost = lhs.cost + access_cost + where_cost;
+    if cost >= cost_upper_bound {
+        return Ok(None);
+    }
+    let mut data = lhs.data.clone();
+    data.extend_from_slice(&nested.data);
+    let mut prefix_cardinalities = lhs.prefix_cardinalities.clone();
+    prefix_cardinalities.extend(std::iter::repeat_n(output_rows, nested.data.len()));
+    Ok(Some(JoinN {
+        data,
+        output_cardinality: output_rows,
+        cost,
+        prefix_cardinalities,
+        ends_with_nested_plan: true,
     }))
 }
 
@@ -1993,69 +2099,55 @@ fn get_best_seek_score(
     best_score
 }
 
-/// The plan that joins the tables in the order of `join_order`, which is the
-/// order of the tables in the statement. Its cost is the first cost limit of
-/// the search: the search drops a plan when it costs more.
-pub(super) fn plan_in_written_order(
+/// The plan that joins the tables in the order of `join_order`. Return
+/// `None` if a table of the order has no access method at its place.
+///
+/// `rows` gives the estimate of the rows of the join after each table, when
+/// the caller has it from another form of the statement. Without it, the
+/// estimate of the search gives the rows.
+///
+/// For the order of the tables in the statement, the cost of this plan is
+/// the first cost limit of the search: the search drops a plan when it costs
+/// more.
+pub(super) fn plan_in_order(
     search: &JoinSearch,
     join_order: &[JoinOrderMember],
+    rows: Option<&[f64]>,
     access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<JoinN>> {
-    let joined_tables = search.joined_tables;
-    let n = joined_tables.len();
-    turso_assert_greater_than!(n, 0);
-
-    // Start with first table
+    turso_assert_greater_than!(join_order.len(), 0);
     let mut lhs_mask = TableMask::default();
-    let mut best_plan = join_lhs_and_rhs(
-        search,
-        None,
-        JoinStep {
-            lhs_mask: &lhs_mask,
-            ready_where: &ready_where_after_join(
-                search.where_terms,
-                &lhs_mask,
-                0,
-                joined_tables[0].internal_id,
-            )?,
-            output_rows: search.rows_after_join(&lhs_mask, 0)?,
-        },
-        &join_order[..1],
-        access_methods_arena,
-        Cost(f64::MAX),
-        Cost(f64::INFINITY),
-    )?;
-    if best_plan.is_none() {
-        return Ok(None);
-    }
-
-    // Add remaining tables one at a time from left to right
-    for i in 1..n {
-        lhs_mask.set(i - 1)?;
-        best_plan = join_lhs_and_rhs(
+    let mut plan: Option<JoinN> = None;
+    // Add the tables one at a time from left to right.
+    for (place, member) in join_order.iter().enumerate() {
+        let table = member.original_idx;
+        plan = join_lhs_and_rhs(
             search,
-            best_plan.as_ref(),
+            plan.as_ref(),
             JoinStep {
                 lhs_mask: &lhs_mask,
                 ready_where: &ready_where_after_join(
                     search.where_terms,
                     &lhs_mask,
-                    i,
-                    joined_tables[i].internal_id,
+                    table,
+                    member.table_id,
                 )?,
-                output_rows: search.rows_after_join(&lhs_mask, i)?,
+                output_rows: match rows {
+                    Some(rows) => rows[place],
+                    None => search.rows_after_join(&lhs_mask, table)?,
+                },
             },
-            &join_order[..=i],
+            &join_order[..=place],
             access_methods_arena,
             Cost(f64::MAX),
             Cost(f64::INFINITY),
         )?;
-        if best_plan.is_none() {
+        if plan.is_none() {
             return Ok(None);
         }
+        lhs_mask.set(table)?;
     }
-
-    Ok(best_plan)
+    Ok(plan)
 }
 
 impl JoinSearch<'_, '_> {

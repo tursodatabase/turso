@@ -44,6 +44,7 @@
 //!   ([plan_of_large_join], [Band]).
 //! - The rule for two plans with the same cost (`Search::best_plan`).
 
+mod bushy;
 mod memo;
 mod rules;
 mod search;
@@ -56,16 +57,17 @@ use super::{
     constraints::TableConstraints,
     cost::{Cost, RowCountEstimate, TableRows},
     join::{
-        first_tables_by_promise, greedy_join_plan, plan_in_written_order, JoinN,
-        JoinPlanningContext, JoinSearch, TableOrderRules, WhereTermsInfo, GREEDY_JOIN_THRESHOLD,
-        JOIN_TABLES_INLINE,
+        first_tables_by_promise, greedy_join_plan, plan_in_order, JoinN, JoinPlanningContext,
+        JoinSearch, TableOrderRules, WhereTermsInfo, GREEDY_JOIN_THRESHOLD, JOIN_TABLES_INLINE,
     },
     multi_index::MultiIndexTableWork,
     IndexMethodCandidate,
 };
 use crate::translate::plan::{JoinOrderMember, JoinedTable};
+use crate::translate::planner::TableMask;
 use crate::{turso_assert, LimboError, Result};
 
+pub(super) use bushy::{NestedJoinPlan, PlanElement};
 use rules::{Band, Guidance, MemoSize};
 use search::Search;
 
@@ -132,6 +134,26 @@ const BAND_WIDTH: usize = 2;
 /// 1.3 and 3.8 times the tasks.
 const WIDE_BAND_WIDTH: usize = 3;
 
+/// The plans that [find_join_plans] gives.
+pub(super) struct JoinPlans {
+    /// The best plan in which each join has a table as its right input.
+    pub(super) best: JoinN,
+    /// A plan with nested plans that costs less than `best` in the estimate
+    /// of [bushy::bushy_plan].
+    pub(super) nested: Option<NestedJoinPlan>,
+}
+
+/// What limits the plans of [find_join_plans].
+#[derive(Clone, Copy, Default)]
+pub(super) struct JoinShape<'a> {
+    /// The tables that can be in a nested plan. Without them, the search
+    /// proposes no plan with nested plans.
+    pub(super) nestable_tables: Option<&'a TableMask>,
+    /// The join order of the plan, and the estimate of the rows of the join
+    /// after each table. Without them, the search finds the order.
+    pub(super) fixed_order: Option<(&'a [usize], &'a [f64])>,
+}
+
 /// Find the best plan that joins `joined_tables`. `planning_context` holds
 /// the inputs of the statement, and the choices that change the cost of a
 /// table read, such as an order target for sort elimination or simple MIN/MAX
@@ -149,6 +171,34 @@ pub(super) fn find_best_join_plan<'a>(
     index_method_candidates: &[IndexMethodCandidate],
     cardinality: &JoinCardinality,
 ) -> Result<Option<JoinN>> {
+    let plans = find_join_plans(
+        joined_tables,
+        initial_input_cardinality,
+        planning_context,
+        constraints,
+        base_table_rows,
+        access_methods_arena,
+        index_method_candidates,
+        cardinality,
+        JoinShape::default(),
+    )?;
+    Ok(plans.map(|plans| plans.best))
+}
+
+/// As [find_best_join_plan], with the limits of `shape`, and with a
+/// proposal for a plan with nested plans.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn find_join_plans<'a>(
+    joined_tables: &[JoinedTable],
+    initial_input_cardinality: f64,
+    planning_context: JoinPlanningContext<'_>,
+    constraints: &'a [TableConstraints],
+    base_table_rows: &[RowCountEstimate],
+    access_methods_arena: &'a mut Vec<AccessMethod>,
+    index_method_candidates: &[IndexMethodCandidate],
+    cardinality: &JoinCardinality,
+    shape: JoinShape<'_>,
+) -> Result<Option<JoinPlans>> {
     if joined_tables.is_empty() {
         return Ok(None);
     }
@@ -195,13 +245,21 @@ pub(super) fn find_best_join_plan<'a>(
         cardinality,
     };
     let members = join_order_members(joined_tables);
-    let plan = if num_tables > GREEDY_JOIN_THRESHOLD {
+    let plans = if let Some((order, rows)) = shape.fixed_order {
+        let order: SmallVec<[JoinOrderMember; JOIN_TABLES_INLINE]> =
+            order.iter().map(|&table| members[table]).collect();
+        plan_in_order(&join, &order, Some(rows), access_methods_arena)?
+            .map(|best| JoinPlans { best, nested: None })
+    } else if num_tables > GREEDY_JOIN_THRESHOLD {
+        // FIXME: the stage of the bushy plans needs the memo of each join
+        // order, which a join of this many tables does not have.
         plan_of_large_join(&join, &members, access_methods_arena)?
+            .map(|best| JoinPlans { best, nested: None })
     } else {
-        plan_of_small_join(&join, &members, access_methods_arena)?
+        plan_of_small_join(&join, &members, access_methods_arena, shape.nestable_tables)?
     };
-    match plan {
-        Some(plan) => Ok(Some(plan)),
+    match plans {
+        Some(plans) => Ok(Some(plans)),
         None => Err(LimboError::PlanningError("no query solution".to_string())),
     }
 }
@@ -209,11 +267,18 @@ pub(super) fn find_best_join_plan<'a>(
 /// Find the best plan of a join of at most [GREEDY_JOIN_THRESHOLD] tables:
 /// the search of the memo looks at each join order. Return `None` if no join
 /// order has a plan.
+///
+/// The search has one more stage when `nestable_tables` has the tables that
+/// can be in a nested plan: [bushy::bushy_plan] looks for a plan with nested
+/// plans that costs less. Section 2.4 of the monograph ("Multi-stage
+/// optimization") describes stages that look at more plans after a stage
+/// found a good plan.
 fn plan_of_small_join(
     join: &JoinSearch,
     members: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
-) -> Result<Option<JoinN>> {
+    nestable_tables: Option<&TableMask>,
+) -> Result<Option<JoinPlans>> {
     // Each plan that the search keeps adds its access method to the arena.
     // For the searches of the TPC-H, TPC-DS, JOB and ClickBench queries, the
     // arena ends with at most 2^(n+2) access methods for n tables, except for
@@ -230,9 +295,9 @@ fn plan_of_small_join(
         access_methods_arena.reserve(4 << num_tables);
     }
 
-    let written_plan = plan_in_written_order(join, members, access_methods_arena)?;
+    let written_plan = plan_in_order(join, members, None, access_methods_arena)?;
     if num_tables == 1 {
-        return Ok(written_plan);
+        return Ok(written_plan.map(|best| JoinPlans { best, nested: None }));
     }
 
     // The search keeps a plan, or a part of a plan, only when it costs less
@@ -288,11 +353,19 @@ fn plan_of_small_join(
     // The plan in the written order wins over a plan of the search with the
     // same cost. A plan of the search wins over the greedy plan with the
     // same cost.
-    Ok(if quick_plan_is_greedy {
+    let best = if quick_plan_is_greedy {
         search.best_plan(all_tables, None, limit).or(quick_plan)
     } else {
         search.best_plan(all_tables, quick_plan, limit)
-    })
+    };
+    let Some(best) = best else {
+        return Ok(None);
+    };
+    let nested = match nestable_tables {
+        Some(nestable) => bushy::bushy_plan(&mut search, join, members, &best, nestable)?,
+        None => None,
+    };
+    Ok(Some(JoinPlans { best, nested }))
 }
 
 /// Find the plan of a join of more than [GREEDY_JOIN_THRESHOLD] tables.
@@ -701,8 +774,8 @@ mod tests {
                 &equal_columns,
                 |join| {
                     let members = join_order_members(join.joined_tables);
-                    let plan = plan_of_small_join(join, &members, &mut Vec::new())?;
-                    let cost = plan.map(|plan| plan.cost);
+                    let plan = plan_of_small_join(join, &members, &mut Vec::new(), None)?;
+                    let cost = plan.map(|plans| plans.best.cost);
                     assert!(cost.is_some(), "{name}");
                     assert_eq!(cost, lowest_cost_of_each_join_order(join)?, "{name}");
                     Ok(())
@@ -794,8 +867,8 @@ mod tests {
     fn stages_do_tasks_in_proportion_to_the_cost_of_the_best_plan() -> Result<()> {
         with_join_search(&[None], &[], &[], |join| {
             let members = join_order_members(join.joined_tables);
-            let plan = plan_of_small_join(join, &members, &mut Vec::new())?;
-            let mut plan = plan.expect("the read of a table has a plan");
+            let plan = plan_of_small_join(join, &members, &mut Vec::new(), None)?;
+            let mut plan = plan.expect("the read of a table has a plan").best;
             plan.cost = Cost(100.0);
             assert_eq!(
                 max_tasks_of_stages(&plan),

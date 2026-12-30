@@ -20,8 +20,8 @@ use crate::{
         expression_index::{index_expression_position, schema_expr_is},
         plan::{
             is_non_null_literal, InSeekSource, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
-            NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
-            WhereTerm, WhereTermOrigin,
+            NonFromClauseSubquery, Plan, QueryDestination, SelectPlan, SubqueryState,
+            TableReferences, WhereTerm, WhereTermOrigin,
         },
         planner::{
             break_predicate_at_and_boundaries, rewrite_between_exprs, table_mask_from_expr,
@@ -477,6 +477,28 @@ fn estimate_selectivity(
     params: &CostModelParams,
     is_rowid: bool,
 ) -> f64 {
+    // A column of a derived table that is a column of one of its tables has
+    // the values of that column. `index` is then an index of that table
+    // ([selectivity_index_for_column]).
+    let column_pos = column.and_then(|column| {
+        table_reference
+            .columns()
+            .iter()
+            .position(|other| std::ptr::eq(other, column))
+    });
+    if let Some((base_table, base_column_pos)) =
+        column_pos.and_then(|column_pos| base_column(table_reference, column_pos))
+    {
+        return estimate_selectivity(
+            schema,
+            base_table,
+            base_column_pos.and_then(|pos| base_table.columns().get(pos)),
+            index,
+            op,
+            params,
+            base_column_pos.is_none(),
+        );
+    }
     // Get ANALYZE stats for this table if available
     let table_stats = schema
         .analyze_stats
@@ -556,6 +578,14 @@ fn selectivity_index_for_column<'a>(
     available_indexes: &'a AvailableIndexes,
     column_pos: usize,
 ) -> Option<&'a Index> {
+    if let Some((base_table, base_column_pos)) = base_column(table_reference, column_pos) {
+        return selectivity_index_for_column(
+            schema,
+            base_table,
+            available_indexes,
+            base_column_pos?,
+        );
+    }
     let table_stats = schema
         .analyze_stats
         .table_stats(table_reference.namespace.id, table_reference.table.name());
@@ -580,6 +610,53 @@ fn selectivity_index_for_column<'a>(
         })
 }
 
+/// The table and the column that give the values of the column
+/// `column_pos` of the derived table `table`: the derived table selects that
+/// column without a change. The column is `None` for the rowid of the
+/// table. Return `None` if `table` is no such derived table.
+///
+/// A row of the derived table has a value of the column with the same
+/// probability as a row of the table, when the conditions of the derived
+/// table are independent of the column. Thus the statistics of the column
+/// give the selectivity of a condition on the column of the derived table.
+/// PostgreSQL reads the statistics of a column through a subquery in the
+/// same way (`examine_simple_variable()` in selfuncs.c).
+pub(super) fn base_column(
+    table: &JoinedTable,
+    column_pos: usize,
+) -> Option<(&JoinedTable, Option<usize>)> {
+    let nested_plan = plan_of_plain_derived_table(table)?;
+    let (table_id, column) = match nested_plan.result_columns.get(column_pos)?.expr {
+        ast::Expr::Column { table, column, .. } => (table, Some(column)),
+        ast::Expr::RowId { table, .. } => (table, None),
+        _ => return None,
+    };
+    let base_table = nested_plan
+        .table_references
+        .find_joined_table_by_internal_id(table_id)?;
+    Some((base_table, column))
+}
+
+/// The plan of `table`, if `table` is a derived table whose rows are the
+/// rows of a join of its tables: one SELECT without an aggregate, DISTINCT,
+/// a window, VALUES, LIMIT or OFFSET.
+pub(super) fn plan_of_plain_derived_table(table: &JoinedTable) -> Option<&SelectPlan> {
+    let Table::FromClauseSubquery(subquery) = &table.table else {
+        return None;
+    };
+    let Plan::Select(plan) = subquery.plan.as_ref() else {
+        return None;
+    };
+    let is_plain = plan.group_by.is_none()
+        && plan.aggregates.is_empty()
+        && !plan.distinctness.is_distinct()
+        && plan.window.is_none()
+        && plan.values.is_empty()
+        && plan.limit.is_none()
+        && plan.offset.is_none();
+    is_plain.then_some(plan)
+}
+
 fn expression_matches_table(
     expr: &ast::Expr,
     table_reference: &JoinedTable,
@@ -601,14 +678,26 @@ pub(super) fn add_implied_column_equalities(
     table_references: &TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
+    let inferred = implied_column_equalities(where_clause.iter(), table_references, resolver)?;
+    where_clause.extend(inferred);
+    Ok(())
+}
+
+/// The equalities of two columns that the equalities of `terms` imply, and
+/// that are not in `terms`: `a.x = c.z` for `a.x = b.y AND b.y = c.z`.
+///
+/// Each of them is a consumed term: it can select an access path, and the
+/// equalities of `terms` still verify the result during execution.
+pub(super) fn implied_column_equalities<'a>(
+    terms: impl Iterator<Item = &'a WhereTerm>,
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<Vec<WhereTerm>> {
     let mut columns = Vec::new();
     let mut parents = Vec::new();
     let mut direct_pairs = Vec::new();
 
-    for term in where_clause
-        .iter()
-        .filter(|term| !term.origin.is_outer_join())
-    {
+    for term in terms.filter(|term| !term.origin.is_outer_join()) {
         let Some((left, operator, right)) = turso_macros::funnel_bypass!(
             id = "comparison-read",
             reason = "the pass writes a comparison node of the engine from each pair that it reads, so it reads only that node",
@@ -693,8 +782,7 @@ pub(super) fn add_implied_column_equalities(
         });
     }
 
-    where_clause.extend(inferred);
-    Ok(())
+    Ok(inferred)
 }
 
 fn both_columns_are_rowid_aliases(left: &ast::Expr, right: &ast::Expr) -> bool {

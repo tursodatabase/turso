@@ -44,7 +44,7 @@ use super::{
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
         estimate_index_cost, estimate_rows_per_seek, estimate_scan_cost, estimate_seek_cost,
-        estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo, TableRows,
+        estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo, StatementTables, TableRows,
     },
     join::JoinPlanningContext,
     multi_index::{MultiIndexBranchParams, MultiIndexTableWork},
@@ -2464,37 +2464,20 @@ impl AccessMethodSearch<'_, '_> {
                     None,
                 )
             };
-        let one_pass_scan_cost = estimate_cost_for_scan_or_seek(
-            None,
-            &[],
-            &[],
-            1.0,
-            base_row_count,
-            false,
-            params,
-            None,
-            self.planning_context.statement_tables,
-        );
-        let append_build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
-        let seek_setup_cost = if table_materialization_required || can_direct_materialize_index {
+        let total_cost = materialized_subquery_seek_cost(
+            input_cardinality,
+            *base_row_count,
+            estimated_rows_per_outer_row,
+            subquery_cost,
             // Both table-backed materialization and direct-index materialization avoid
             // the extra "scan table into probe index" pass. They differ in storage,
-            // not in setup work.
-            one_pass_scan_cost + append_build_cost
-        } else {
-            // Compound SELECTs and other table-backed materializations need two passes:
-            // first produce the ephemeral table, then scan it once to build the probe
-            // index used by SEARCH.
-            one_pass_scan_cost + one_pass_scan_cost + append_build_cost
-        };
-        let seek_cost = Cost(
-            self.planning_context.statement_tables.searches_cpu_cost(
-                input_cardinality,
-                *base_row_count,
-                params,
-            ) + input_cardinality * estimated_rows_per_outer_row * params.cpu_cost_per_row,
+            // not in setup work. Compound SELECTs and other table-backed
+            // materializations need two passes: first produce the ephemeral table,
+            // then scan it once to build the probe index used by SEARCH.
+            !(table_materialization_required || can_direct_materialize_index),
+            params,
+            self.planning_context.statement_tables,
         );
-        let total_cost = Cost(subquery_cost) + seek_setup_cost + seek_cost;
         let scan_method = AccessMethod {
             cost: scan_cost,
             estimated_rows_per_outer_row: *base_row_count,
@@ -2526,6 +2509,37 @@ impl AccessMethodSearch<'_, '_> {
             Ok(Some(index_method))
         }
     }
+}
+
+/// The cost to search the rows of a derived table through a temporary index,
+/// one time for each of `input_cardinality` rows of the tables before it.
+///
+/// The statement runs the plan of the derived table one time, which costs
+/// `subquery_cost` and gives `rows` rows, and puts the rows into the index.
+/// `scans_stored_rows` tells that the rows go into a temporary table first,
+/// and that a scan of this table makes the index. Each search then reads
+/// `rows_per_outer_row` rows.
+pub(super) fn materialized_subquery_seek_cost(
+    input_cardinality: f64,
+    rows: f64,
+    rows_per_outer_row: f64,
+    subquery_cost: f64,
+    scans_stored_rows: bool,
+    params: &CostModelParams,
+    statement_tables: StatementTables,
+) -> Cost {
+    let one_pass_scan_cost = estimate_scan_cost(rows, 1.0, params);
+    let append_build_cost = estimate_ephemeral_index_build_cost(rows, params);
+    let seek_setup_cost = if scans_stored_rows {
+        one_pass_scan_cost + one_pass_scan_cost + append_build_cost
+    } else {
+        one_pass_scan_cost + append_build_cost
+    };
+    let seek_cost = Cost(
+        statement_tables.searches_cpu_cost(input_cardinality, rows, params)
+            + input_cardinality * rows_per_outer_row * params.cpu_cost_per_row,
+    );
+    Cost(subquery_cost) + seek_setup_cost + seek_cost
 }
 
 /// Whether `constraint_refs` have `=` on each column of the group key of

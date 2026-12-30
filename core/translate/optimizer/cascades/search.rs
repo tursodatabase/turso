@@ -11,6 +11,7 @@
 
 use smallvec::SmallVec;
 
+use crate::alloc::TryClone;
 use crate::translate::optimizer::{
     access_method::AccessMethod,
     cost::Cost,
@@ -153,6 +154,25 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
     /// number of tasks that it can do. The memo then does not have the best
     /// plans.
     pub(super) fn optimize(&mut self, group: GroupId, limit: Cost) -> Result<bool> {
+        if !self.search_group(group, limit)? {
+            return Ok(false);
+        }
+        tracing::debug!(
+            tables = self.members.len(),
+            groups = self.memo.group_count(),
+            expressions = self.memo.expr_count(),
+            tasks = self.tasks_done,
+            plans_costed = self.plans_costed,
+            max_plans_costed = self.guidance.memo_size().costed_plans,
+            "join search done"
+        );
+        Ok(true)
+    }
+
+    /// Do the tasks that find the best plans of `group` that cost less than
+    /// `limit`. Return `false` if the search stopped because it did the
+    /// largest number of tasks that it can do.
+    fn search_group(&mut self, group: GroupId, limit: Cost) -> Result<bool> {
         self.root = Some(group);
         self.limit_of_root = limit;
         self.tasks.push(Task::OptimizeGroup {
@@ -190,20 +210,51 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
                 } => self.optimize_inputs(expr, next_left_expr, waited, self.lowered(limit))?,
             }
         }
-        tracing::debug!(
-            tables = self.members.len(),
-            groups = self.memo.group_count(),
-            expressions = self.memo.expr_count(),
-            tasks = self.tasks_done,
-            plans_costed = self.plans_costed,
-            max_plans_costed = self.guidance.memo_size().costed_plans,
-            "join search done"
-        );
         Ok(true)
     }
 
     pub(super) fn tasks_done(&self) -> u64 {
         self.tasks_done
+    }
+
+    /// The access methods of the plans that the search keeps.
+    pub(super) fn access_methods(&mut self) -> &mut Vec<AccessMethod> {
+        self.access_methods
+    }
+
+    /// The best plan that joins only `tables`, as the first tables of a
+    /// statement, if one costs less than `limit`. The stage of the bushy
+    /// plans runs such a plan as a nested plan.
+    ///
+    /// The memo has the group of these tables when a join order of the
+    /// search started with them. Its winners are then final for each limit
+    /// up to the cost of the best plan of all tables, because that cost was
+    /// the lowest limit of the search.
+    ///
+    /// Return `None` also if the search stopped because it did the largest
+    /// number of tasks that it can do.
+    pub(super) fn best_plan_of_tables(
+        &mut self,
+        tables: &TableMask,
+        limit: Cost,
+    ) -> Result<Option<JoinN>> {
+        turso_debug_assert!(tables.count() > 1);
+        let group = match self.memo.find_group(tables) {
+            Some(group) => group,
+            None => self.memo.add_join_set_group(tables.try_clone()?)?,
+        };
+        // The search of these tables has its own root: each better plan of
+        // them lowers its limit.
+        let root = self.root;
+        let limit_of_root = self.limit_of_root;
+        let has_ended = self.search_group(group, limit)?;
+        self.root = root;
+        self.limit_of_root = limit_of_root;
+        Ok(if has_ended {
+            self.best_plan(group, None, limit)
+        } else {
+            None
+        })
     }
 
     /// The best plan of all tables: `quick_plan`, or a plan of the search for
@@ -553,7 +604,7 @@ mod tests {
     use super::*;
     use crate::translate::optimizer::{
         cascades::join_order_members,
-        join::{plan_in_written_order, tests::with_join_search, TableOrderRules},
+        join::{plan_in_order, tests::with_join_search, TableOrderRules},
     };
     use crate::translate::plan::JoinType;
 
@@ -825,7 +876,7 @@ mod tests {
             let order_rules = TableOrderRules::new(join)?;
             let guidance = Guidance::new(&order_rules, &join.where_terms.table_connections, None)?;
             let mut access_methods = Vec::new();
-            let written_plan = plan_in_written_order(join, &members, &mut access_methods)?
+            let written_plan = plan_in_order(join, &members, None, &mut access_methods)?
                 .expect("a cross join has a plan in the written order");
             let mut search = Search::new(join, &members, &guidance, &mut access_methods, u64::MAX)?;
             let all_tables = search.add_join_of_all_tables()?;
