@@ -21,7 +21,7 @@ pub mod eqp;
 pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
-mod expression_index;
+pub(crate) mod expression_index;
 mod fkeys;
 mod foreign_key_check;
 pub(crate) mod group_by;

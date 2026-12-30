@@ -6150,6 +6150,27 @@ impl BTreeTable {
         });
     }
 
+    /// Removes each CHECK constraint that goes away with the column at
+    /// `column_index`, for ALTER TABLE DROP COLUMN: a CHECK that was written
+    /// with the column, and with `each_that_reads_it` also each CHECK that
+    /// reads the column. Call it before the column is removed, because a
+    /// bound expression names a column by its position.
+    pub(crate) fn drop_checks_of_column(&mut self, column_index: usize, each_that_reads_it: bool) {
+        let rules = self.name.rules();
+        let column_name = self.columns()[column_index].name.clone();
+        self.check_constraints.retain(|check| {
+            let written_with_it = check
+                .column
+                .as_ref()
+                .is_some_and(|column| crate::schema::ident::same(rules, column, &column_name));
+            let reads_it = || {
+                crate::translate::expression_index::single_table_column_usage(check.bound_expr())
+                    .is_some_and(|(_, columns)| columns.get(column_index))
+            };
+            !(written_with_it || each_that_reads_it && reads_it())
+        });
+    }
+
     /// Replaces the column-level foreign keys of the column `column_name` with
     /// the `REFERENCES` clauses in `constraints`, keeps the `FOREIGN KEY (...)`
     /// table constraints, and numbers all the foreign keys of the table again

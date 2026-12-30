@@ -155,7 +155,6 @@ expect error {
     new row for relation "t" violates check constraint "t_check"
 }
 
-@compat-gap "syntax:alter-table"
 test drop-column-used-by-table-check {
     CREATE TABLE t (a int, b int, CHECK (a < b));
     ALTER TABLE t DROP COLUMN a;
@@ -166,12 +165,7 @@ test drop-column-used-by-table-check {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    DROP COLUMN of column "a" of table "t" is not supported: a CHECK constraint of the table uses the column
-}
 
-@compat-gap "syntax:alter-table"
 test drop-column-used-by-table-check-then-insert {
     CREATE TABLE t (a int, b int, CHECK (a < b));
     ALTER TABLE t DROP COLUMN a;
@@ -180,10 +174,6 @@ test drop-column-used-by-table-check-then-insert {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    DROP COLUMN of column "a" of table "t" is not supported: a CHECK constraint of the table uses the column
 }
 
 @compat-gap "syntax:alter-table"

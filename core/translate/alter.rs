@@ -787,6 +787,7 @@ pub(super) fn translate_alter_table(
             // - CHECK constraints on the dropped column are removed with the column.
             // - Any other CHECK constraint, table-level or on another column, that
             //   references the dropped column causes an error.
+            // A dialect can drop each CHECK that reads the column instead.
             // If the dropped column is named rowid, oid or _rowid_ and the table has a
             // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
             // that uses the name stays valid, and SQLite allows the drop.
@@ -795,6 +796,10 @@ pub(super) fn translate_alter_table(
                     &*resolver.catalog.dialect,
                     &col_normalized,
                 );
+            let drops_checks_that_read_it = resolver
+                .facts()
+                .schema
+                .drop_column_drops_checks_that_read_it;
             for check in &btree.check_constraints {
                 if check.column.as_ref().is_some_and(|col| {
                     crate::schema::ident::same(
@@ -806,16 +811,14 @@ pub(super) fn translate_alter_table(
                     // Constraint on the dropped column: removed below
                     continue;
                 }
-                if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
+                if !drops_checks_that_read_it
+                    && !name_means_rowid_after_drop
+                    && reads_dropped_column(check.bound_expr())
+                {
                     return Err(refuse_drop(DropOfColumnReason::Check));
                 }
             }
-            // Remove column-level CHECK constraints for the dropped column
-            btree.check_constraints.retain(|c| {
-                c.column.as_ref().is_none_or(|col| {
-                    !crate::schema::ident::same(resolver.schema().ident_rules(), col, column_name)
-                })
-            });
+            btree.drop_checks_of_column(dropped_index, drops_checks_that_read_it);
 
             // Check if any generated column depends on the dropped column
             {
