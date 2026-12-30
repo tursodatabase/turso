@@ -3272,8 +3272,8 @@ where
     }
 }
 
-/// Compares the fields after the first one if they are integers, as the rowid
-/// at the end of an index entry is, or ASCII TEXT with the BINARY collation.
+/// Compares the fields after the first one if they are numbers, as the rowid
+/// at the end of an index entry is, or TEXT with the BINARY collation.
 /// Returns `None` in all other cases, and [compare_payload_generic] then
 /// compares the record or returns its error.
 #[inline(always)]
@@ -3301,16 +3301,14 @@ where
             break;
         };
         let (comparison, serial_type_len, size) = match rhs_value.as_value_ref() {
-            ValueRef::Numeric(Numeric::Integer(rhs))
-                if matches!(key_info.collation, CollationSeq::Text(_)) =>
-            {
-                let (lhs, size) = try_read_integer(data, serial_type)?;
+            ValueRef::Numeric(rhs) if matches!(key_info.collation, CollationSeq::Text(_)) => {
+                let (lhs, size) = read_number(data, serial_type)?;
                 (lhs.cmp(&rhs), 1, size)
             }
             ValueRef::Text(rhs) if key_info.collation == CollationSeq::BINARY => {
                 let (serial_type, serial_type_len) = read_short_varint(serial_types)?;
-                let lhs = ascii_text(data, serial_type)?;
-                (lhs.cmp(rhs.as_str().as_bytes()), serial_type_len, lhs.len())
+                let lhs = validate_utf8(text_bytes(data, serial_type)?)?;
+                (lhs.cmp(rhs.as_str()), serial_type_len, lhs.len())
             }
             _ => return None,
         };
@@ -3326,6 +3324,21 @@ where
     Some(std::cmp::Ordering::Equal)
 }
 
+/// The number at the start of `data` and its size. A `REAL` column stores a
+/// number without a fraction as an integer. `None` for a value of another type,
+/// and for a `data` that is too short.
+#[inline(always)]
+fn read_number(data: &[u8], serial_type: u8) -> Option<(Numeric, usize)> {
+    if serial_type != 7 {
+        let (value, size) = try_read_integer(data, serial_type)?;
+        return Some((Numeric::Integer(value), size));
+    }
+    match ValueRef::from_record_real(*data.first_chunk()?) {
+        ValueRef::Numeric(value) => Some((value, 8)),
+        _ => None,
+    }
+}
+
 /// Compares the first column of the record `left_packed` with `rhs` byte by
 /// byte, as the BINARY collation does, when this column is an ASCII TEXT value
 /// that is in the payload. Returns `None` in all other cases, and
@@ -3339,20 +3352,19 @@ pub(crate) fn compare_first_text_binary(
 ) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
-    let lhs = ascii_text(left_packed.get(header_size as usize..)?, serial_type)?;
-    Some(lhs.cmp(rhs))
+    let lhs = text_bytes(left_packed.get(header_size as usize..)?, serial_type)?;
+    is_ascii(lhs).then(|| lhs.cmp(rhs))
 }
 
-/// The bytes of the ASCII TEXT value with the serial type `serial_type` at the
-/// start of `data`. `None` for a value of another type, for text that is not
-/// ASCII, and for a value that is longer than `data`.
+/// The bytes of the TEXT value with the serial type `serial_type` at the start
+/// of `data`. `None` for a value of another type, and for a value that is
+/// longer than `data`.
 #[inline(always)]
-fn ascii_text(data: &[u8], serial_type: u64) -> Option<&[u8]> {
+fn text_bytes(data: &[u8], serial_type: u64) -> Option<&[u8]> {
     if serial_type < 13 || serial_type & 1 == 0 {
         return None;
     }
-    let text = data.get(..((serial_type - 13) / 2) as usize)?;
-    is_ascii(text).then_some(text)
+    data.get(..((serial_type - 13) / 2) as usize)
 }
 
 /// The value and the length of a varint of one or two bytes at the start of
@@ -5257,7 +5269,10 @@ mod tests {
             Value::Null,
             Value::from_i64(1),
             Value::from_i64(300),
+            Value::from_i64((1 << 53) + 1),
             Value::from_f64(1.5),
+            Value::from_f64(300.0),
+            Value::from_f64((1i64 << 53) as f64),
             Value::build_text(""),
             Value::build_text("a"),
             Value::build_text("B"),
