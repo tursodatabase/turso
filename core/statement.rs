@@ -1147,6 +1147,19 @@ impl Statement {
 
     fn rollback_autocommit_txn(&mut self) -> Result<()> {
         let conn = self.connection.clone();
+        // The statements of a connection share its implicit transaction, so a
+        // rollback would lose the changes and the read snapshot of the
+        // others. Prepare this statement again inside the transaction, as in
+        // an explicit one.
+        if conn.get_auto_commit()
+            && conn.n_active_root_statements.load(Ordering::SeqCst)
+                > i32::from(self.counted_as_active_root)
+        {
+            if !conn.is_nested_stmt() && !conn.is_writing() {
+                conn.end_unused_wal_write_txns();
+            }
+            return Ok(());
+        }
         let main_pager = conn.pager.load().clone();
 
         // SchemaUpdated bypasses the normal abort rollback path, so in

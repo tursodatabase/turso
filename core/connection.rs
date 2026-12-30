@@ -5545,6 +5545,28 @@ impl Connection {
         });
     }
 
+    /// Ends the write transactions that a statement opened and did not use,
+    /// and keeps the read transactions, which other statements read in. The
+    /// locks would otherwise stay until the last of those statements ends.
+    ///
+    /// Call this only in autocommit mode and while no write statement is
+    /// active. An MVCC transaction ends with its last statement instead.
+    pub(crate) fn end_unused_wal_write_txns(&self) {
+        if self.mv_store().is_none()
+            && matches!(self.get_tx_state(), TransactionState::Write { .. })
+        {
+            self.pager.load().end_write_tx();
+            self.set_tx_state(TransactionState::Read);
+        }
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (db_id, pager) in pagers {
+                if self.mv_store_for_db(*db_id).is_none() && pager.holds_write_lock() {
+                    pager.end_write_tx();
+                }
+            }
+        });
+    }
+
     pub(crate) fn with_named_savepoints<F, T>(&self, f: F) -> T
     where
         F: FnOnce(&[NamedSavepointFrame]) -> T,
