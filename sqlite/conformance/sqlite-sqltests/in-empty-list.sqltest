@@ -231,3 +231,57 @@ expect {
     2|2|8
     6|6|8
 }
+
+# SQLite does not resolve the names of a column DEFAULT, so there IS compares
+# values and does not test the truth of a value: `2 IS (1 NOT IN ())` compares
+# 2 with 1. In a SELECT, a CHECK and a generated column, it tests whether 2 is
+# true.
+test default-is-compares-with-an-empty-in-list {
+    CREATE TABLE t(a, b DEFAULT (2 IS (1 NOT IN ())), c DEFAULT ('x' IS (1 IN ())), d DEFAULT (0.5 IS NOT (1 NOT IN ())));
+    INSERT INTO t(a) VALUES (1);
+    INSERT INTO t DEFAULT VALUES;
+    SELECT a, b, c, d FROM t;
+    SELECT 2 IS (1 NOT IN ());
+}
+expect {
+    1|0|0|1
+    |0|0|1
+    1
+}
+
+# REPLACE of a NOT NULL column computes the DEFAULT for the row too, in an
+# INSERT and in an UPDATE.
+test replace-default-is-compares-with-an-empty-in-list {
+    CREATE TABLE t(a, b NOT NULL ON CONFLICT REPLACE DEFAULT (2 IS (1 NOT IN ())));
+    INSERT INTO t VALUES (1, NULL);
+    INSERT INTO t VALUES (2, 7);
+    UPDATE t SET b = NULL WHERE a = 2;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|0
+}
+
+# A TRUE or a FALSE written as a word is a value in a DEFAULT too: there IS
+# compares 2 with 1, also for an omitted column, DEFAULT VALUES, and the
+# REPLACE of a NOT NULL column. In a SELECT, IS tests the truth of 2.
+test default-is-compares-with-true-and-false {
+    CREATE TABLE t(a, b DEFAULT (2 IS TRUE), c DEFAULT ('x' IS FALSE), d DEFAULT (2 IS NOT TRUE), e DEFAULT (NULL IS NOT FALSE));
+    CREATE TABLE r(a, b NOT NULL ON CONFLICT REPLACE DEFAULT (2 IS (TRUE)));
+    INSERT INTO t(a) VALUES (1);
+    INSERT INTO t DEFAULT VALUES;
+    INSERT INTO r VALUES (1, NULL);
+    INSERT INTO r VALUES (2, 7);
+    UPDATE r SET b = NULL WHERE a = 2;
+    SELECT a, b, c, d, e FROM t;
+    SELECT a, b FROM r ORDER BY a;
+    SELECT 2 IS TRUE, 'x' IS FALSE, 2 IS NOT TRUE;
+}
+expect {
+    1|0|0|1|1
+    |0|0|1|1
+    1|0
+    2|0
+    1|1|0
+}

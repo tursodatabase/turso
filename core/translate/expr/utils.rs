@@ -262,6 +262,62 @@ pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
     }
 }
 
+/// `default`, a column DEFAULT, as a statement computes it for a row. SQLite
+/// does not resolve the names of a DEFAULT, so there no IS tests the truth of
+/// a value (see [truth_test_rhs]): in `DEFAULT (2 IS TRUE)`, IS compares 2
+/// with TRUE, which is 1. So a TRUE or a FALSE on the right of IS or IS NOT,
+/// as a word or as the constant of `x IN ()`, is the number 1 or 0 here, as
+/// in SQLite.
+pub(crate) fn default_for_row(default: &ast::Expr) -> Result<std::borrow::Cow<'_, ast::Expr>> {
+    let mut compares_true_or_false = false;
+    walk_expr(default, &mut |expr: &ast::Expr| -> Result<WalkControl> {
+        if let ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, rhs) = expr {
+            compares_true_or_false |= matches!(
+                skip_parens_and_collate(rhs),
+                ast::Expr::Literal(ast::Literal::True(_) | ast::Literal::False(_))
+            );
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if !compares_true_or_false {
+        return Ok(std::borrow::Cow::Borrowed(default));
+    }
+    let mut default = default.clone();
+    walk_expr_mut(
+        &mut default,
+        &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, rhs) = expr {
+                let literal = skip_parens_and_collate_mut(rhs);
+                let number = match literal {
+                    ast::Expr::Literal(ast::Literal::True(_)) => "1",
+                    ast::Expr::Literal(ast::Literal::False(_)) => "0",
+                    _ => return Ok(WalkControl::Continue),
+                };
+                *literal = ast::Expr::Literal(ast::Literal::Numeric(number.to_string()));
+            }
+            Ok(WalkControl::Continue)
+        },
+    )?;
+    Ok(std::borrow::Cow::Owned(default))
+}
+
+/// [skip_parens_and_collate] of a mutable expression.
+fn skip_parens_and_collate_mut(expr: &mut ast::Expr) -> &mut ast::Expr {
+    let skips = match expr {
+        ast::Expr::Parenthesized(exprs) => exprs.len() == 1,
+        ast::Expr::Collate(..) => true,
+        _ => false,
+    };
+    if !skips {
+        return expr;
+    }
+    match expr {
+        ast::Expr::Parenthesized(exprs) => skip_parens_and_collate_mut(&mut exprs[0]),
+        ast::Expr::Collate(inner, _) => skip_parens_and_collate_mut(inner),
+        _ => unreachable!("only parentheses with one expression and COLLATE are skipped"),
+    }
+}
+
 /// Skip parentheses and COLLATE around an expression. SQLite's parser keeps
 /// no node for parentheses, and SQLite's sqlite3ExprSkipCollate() skips
 /// COLLATE, so `(t.x) COLLATE nocase` names a column like `t.x` does.

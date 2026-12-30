@@ -2069,6 +2069,7 @@ fn emit_notnulls(
         // or if the column has no default value, then the ABORT algorithm is used
         if on_replace {
             if let Some(default_expr) = column_mapping.column.bound_default() {
+                let default_expr = crate::translate::expr::default_for_row(default_expr)?;
                 let skip_label = program.allocate_label();
 
                 program.emit_insn(Insn::NotNull {
@@ -2079,7 +2080,7 @@ fn emit_notnulls(
                 translate_expr_no_constant_opt(
                     program,
                     None,
-                    default_expr,
+                    &default_expr,
                     column_mapping.register,
                     resolver,
                     NoConstantOptReason::RegisterReuse,
@@ -2484,7 +2485,7 @@ pub(super) fn bound_column_default<'a>(
     resolver: &Resolver,
 ) -> Result<Option<Cow<'a, Expr>>> {
     if let Some(default) = column.bound_default() {
-        return Ok(Some(Cow::Borrowed(default)));
+        return Ok(Some(crate::translate::expr::default_for_row(default)?));
     }
     Ok(resolver
         .typing
@@ -3432,8 +3433,11 @@ fn translate_column_default(
     resolver: &Resolver,
     default_load: DefaultLoad,
 ) -> Result<()> {
-    let default_expr = column.bound_default().or(type_default);
-    let Some(default_expr) = default_expr else {
+    let default_expr = match column.bound_default() {
+        Some(default) => Some(crate::translate::expr::default_for_row(default)?),
+        None => type_default.map(Cow::Borrowed),
+    };
+    let Some(default_expr) = default_expr.as_deref() else {
         program.emit_insn(Insn::Null {
             dest: column_register,
             dest_end: None,
