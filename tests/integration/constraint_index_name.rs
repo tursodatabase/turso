@@ -50,16 +50,6 @@ impl Dialect for NamesIndexAfterConstraint {
         Ok((Some(ast::Cmd::Stmt(statement)), sql.len()))
     }
 
-    /// A table of the stored schema gets the answers of this dialect.
-    fn parse_table_sql(
-        &self,
-        _schema: &turso_core::schema::Schema,
-        sql: &str,
-        root_page: i64,
-    ) -> Result<turso_core::schema::BTreeTable> {
-        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, true)
-    }
-
     fn catalog(&self) -> &dyn turso_core::Catalog {
         &self.catalog
     }
@@ -74,6 +64,23 @@ impl Dialect for NamesIndexAfterConstraint {
             ..SQLITE_FACTS
         };
         &FACTS
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for NamesIndexAfterConstraint {
+    /// A table of the stored schema gets the answers of this dialect.
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<turso_core::schema::BTreeTable> {
+        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, true)
     }
 }
 

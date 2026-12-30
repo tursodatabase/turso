@@ -53,7 +53,7 @@ A release build takes several times longer than a debug build and doubles the si
 
   Each dialect decides each field and method explicitly. There are no defaults and no
   fallbacks, and `scripts/lint/run.sh` refuses them: declare a method of `Dialect`,
-  `DialectChecks`, `DialectTyper` or `StatementTyper` without a body, and list every field
+  `DialectChecks`, `DialectTyper`, `StatementTyper` or `StoredSql` without a body, and list every field
   of `DialectFacts` with no `..`. A test dialect writes only what differs: it takes the
   other fields from `..SQLITE_FACTS`, and forwards the other methods with
   `#[turso_macros::delegate]`. The lint cannot see a check that is written as a `bool`.

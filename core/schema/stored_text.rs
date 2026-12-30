@@ -66,7 +66,7 @@ impl BTreeTable {
         let Some(sql) = &self.stored_definition.0 else {
             return Ok(());
         };
-        match dialect.rewrite_stored_table_sql(sql, change)? {
+        match dialect.stored_sql().rewrite_stored_table_sql(sql, change)? {
             crate::dialect::StoredRewrite::Text(sql) => {
                 self.stored_definition = StoredDefinition::dialect_text(sql);
             }
@@ -90,6 +90,7 @@ impl BTreeTable {
             return Ok(None);
         };
         dialect
+            .stored_sql()
             .parse_table_sql(schema, sql, self.root_page)
             .map(Some)
     }
