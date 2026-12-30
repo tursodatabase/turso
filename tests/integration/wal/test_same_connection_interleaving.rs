@@ -1223,6 +1223,35 @@ fn rollback_while_a_reader_moves_to_its_first_row() {
     assert_eq!(rows, [(0,)]);
 }
 
+/// An INSERT that is dropped after its first row commits. The back end first
+/// completes the read that a SELECT has queued, so the commit must continue to
+/// wait for its own request.
+#[test]
+fn dropped_insert_commits_while_a_reader_waits_for_a_page() {
+    let io = Arc::new(QueuedIo::new());
+    let (db, setup) = open(&io, "dropped-insert-and-reader.db");
+    setup.execute("CREATE TABLE t(x)").unwrap();
+    setup.execute("CREATE TABLE u(x)").unwrap();
+    setup.execute("INSERT INTO t VALUES (1)").unwrap();
+    // The next commit writes a new WAL header.
+    let _: Vec<(i64, i64, i64)> = setup.exec_rows("PRAGMA wal_checkpoint(TRUNCATE)");
+
+    // The page cache of a new connection is empty.
+    let conn = connect(&db);
+    let mut insert = conn
+        .prepare("INSERT INTO u VALUES (1) RETURNING x")
+        .unwrap();
+    step_to_row(&io, &mut insert);
+    let mut select = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(select.step().unwrap(), StepResult::IO));
+    drop(insert);
+    assert_eq!(finish_rows(&io, &mut select), [1]);
+
+    let observer = connect(&db);
+    let rows: Vec<(i64,)> = observer.exec_rows("SELECT x FROM u");
+    assert_eq!(rows, [(1,)]);
+}
+
 /// A write to the table of an open SELECT saves the position of the SELECT.
 /// The SELECT then seeks to this position, and a second write is rolled back
 /// while the seek waits for a page read.

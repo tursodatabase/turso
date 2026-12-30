@@ -1812,11 +1812,12 @@ impl Statement {
                             break;
                         }
                         Ok(vdbe::execute::InsnFunctionStepResult::IO) => {
-                            // halt() is re-entered until it finishes; the
-                            // IO loop runs once per attempt, as before the
-                            // completion was parked in the state.
-                            drop(self.state.take_suspended_io());
-                            if let Err(e) = self.pager.io.step() {
+                            // The I/O back end can complete a request of
+                            // another statement first. halt() expects that its
+                            // own request is complete when it continues.
+                            let io = self.state.take_suspended_io();
+                            let pager_io = self.pager.io.as_ref();
+                            if let Err(e) = pager_io.step().and_then(|()| io.wait(pager_io)) {
                                 capture_reset_error(
                                     &mut reset_error,
                                     e,
