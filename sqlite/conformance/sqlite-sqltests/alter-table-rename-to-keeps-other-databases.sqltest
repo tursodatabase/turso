@@ -971,3 +971,117 @@ test rename-main-table-keeps-a-qualifier-of-an-alias-in-update-from-of-a-temp-tr
 expect {
     7
 }
+
+# As in SQLite's lookupName, a qualifier that names the renamed table and
+# another FROM item names the item that has the column. So `t.c`, a column
+# of temp.t, keeps its name when main.t gets the name u. The rename finds the
+# item with the lookup of RENAME COLUMN (find_from_item).
+test alter-table-rename-to-keeps-a-qualifier-of-another-item-with-the-old-name-in-a-temp-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(c);
+    INSERT INTO temp.t VALUES (4);
+    CREATE TEMP VIEW tv AS SELECT t.a, t.c FROM main.t JOIN temp.t;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT * FROM tv;
+}
+expect {
+    1|4
+}
+
+test alter-table-rename-to-keeps-a-qualifier-of-another-item-with-the-old-name-in-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(c);
+    INSERT INTO temp.t VALUES (4);
+    CREATE TABLE l(k);
+    CREATE TABLE log(x, y);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT t.a, t.c FROM main.t JOIN temp.t; END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (0);
+    SELECT x, y FROM log;
+}
+expect {
+    1|4
+}
+
+# A USING clause or a NATURAL join merges a column of two tables with the old
+# name. As in SQLite's lookupName, `t.a` then names the leftmost of them, or
+# the rightmost after a RIGHT JOIN. So `t.a` keeps its name when it names
+# temp.t, and gets the new name when it names main.t.
+test alter-table-rename-to-keeps-a-qualifier-of-the-left-table-of-a-using-clause-in-a-temp-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(a, c);
+    INSERT INTO temp.t VALUES (1, 4), (5, 6);
+    CREATE TEMP VIEW tv AS SELECT t.a, t.c FROM temp.t LEFT JOIN main.t USING (a);
+    CREATE TEMP VIEW nv AS SELECT t.a, t.c FROM temp.t NATURAL LEFT JOIN main.t;
+    CREATE TEMP VIEW rv AS SELECT t.a, t.b FROM temp.t RIGHT JOIN main.t USING (a);
+    ALTER TABLE main.t RENAME TO u;
+    SELECT * FROM tv;
+    SELECT * FROM nv;
+    SELECT * FROM rv;
+}
+expect {
+    1|4
+    5|6
+    1|4
+    5|6
+    1|2
+}
+
+test alter-table-rename-to-keeps-a-qualifier-of-the-left-table-of-a-using-clause-in-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(a, c);
+    INSERT INTO temp.t VALUES (1, 4), (5, 6);
+    CREATE TABLE l(k);
+    CREATE TABLE log(x, y);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+        INSERT INTO log SELECT t.a, t.c FROM temp.t LEFT JOIN main.t USING (a);
+        INSERT INTO log SELECT t.a, t.c FROM temp.t NATURAL LEFT JOIN main.t;
+        INSERT INTO log SELECT t.a, t.b FROM temp.t RIGHT JOIN main.t USING (a);
+    END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (0);
+    SELECT x, y FROM log;
+}
+expect {
+    1|4
+    5|6
+    1|4
+    5|6
+    1|2
+}
+
+# As in SQLite's lookupName, a name looks in the SELECT around its subquery
+# when no FROM item of the subquery with its qualifier has the column. So `t.c`
+# names the column of temp.t, and keeps its name when main.t gets the name u.
+test alter-table-rename-to-keeps-a-qualifier-of-an-outer-table-in-a-subquery-of-a-temp-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(c);
+    INSERT INTO temp.t VALUES (4);
+    CREATE TEMP VIEW tv AS SELECT (SELECT t.c FROM main.t) FROM temp.t;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT * FROM tv;
+}
+expect {
+    4
+}
+
+test alter-table-rename-to-keeps-a-qualifier-of-an-outer-table-in-a-subquery-of-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(c);
+    INSERT INTO temp.t VALUES (4);
+    CREATE TABLE l(k);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT (SELECT t.c FROM main.t) FROM temp.t; END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (0);
+    SELECT x FROM log;
+}
+expect {
+    4
+}

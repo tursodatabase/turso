@@ -960,6 +960,7 @@ mod rename_column_view {
                             join_info: None,
                             nested: Vec::new(),
                             star: false,
+                            renamed_table: ReadsRenamedTable::No,
                         });
                     };
                     let schema = location.schemas.schema();
@@ -1012,6 +1013,7 @@ mod rename_column_view {
                             join_info: None,
                             nested: Vec::new(),
                             star: false,
+                            renamed_table: ReadsRenamedTable::No,
                         });
                     }
                     let table = schema.get_table(location.namespace, &table_name_norm);
@@ -1037,6 +1039,7 @@ mod rename_column_view {
                         join_info: None,
                         nested: Vec::new(),
                         star: false,
+                        renamed_table: ReadsRenamedTable::No,
                     })
                 }
                 ast::SelectTable::Select {
@@ -1101,6 +1104,7 @@ mod rename_column_view {
                         join_info: None,
                         nested: Vec::new(),
                         star: false,
+                        renamed_table: ReadsRenamedTable::No,
                     })
                 }
             }
@@ -1162,6 +1166,7 @@ mod rename_column_view {
                 join_info: None,
                 nested: Vec::new(),
                 star: false,
+                renamed_table: ReadsRenamedTable::No,
             }
         }
 
@@ -1615,7 +1620,9 @@ pub(crate) fn rewrite_inline_col_fk_target_if_needed(
 /// decide whether a qualifier with that name names the table or the row of
 /// the trigger, see [TableRenameScope::column_names_table]. Without them,
 /// such a qualifier names the table wherever a FROM item or the table of a
-/// command has the old name.
+/// command has the old name. `tables` are the tables and views with the old
+/// name that the trigger can read, which decide what a column name with the
+/// old name as its qualifier names, see [TableRenameScope::table_of_name].
 ///
 /// Returns the error of the first name that the rename breaks, which SQLite
 /// finds after the rename and refuses: a column name that keeps the old name
@@ -1639,6 +1646,7 @@ pub(crate) fn rewrite_trigger_table_refs(
     unqualified_targets_table: bool,
     table_qualifiers: Option<&[String]>,
     row_columns: Option<TriggerRowColumns<'_>>,
+    tables: Option<&TablesWithOldName>,
 ) -> Option<String> {
     let kept_name = RefCell::new(None);
     let scope = TableRenameScope {
@@ -1646,6 +1654,7 @@ pub(crate) fn rewrite_trigger_table_refs(
         unqualified_targets_table,
         table_qualifiers,
         kept_name: Some(&kept_name),
+        tables,
         ..TableRenameScope::new(rules, old_tbl, new_tbl)
     };
     // As SQLite's lookupName finds it, a qualifier `new` or `old` that names
@@ -1664,7 +1673,10 @@ pub(crate) fn rewrite_trigger_table_refs(
     };
     let scope = TableRenameScope {
         qualifier_is_table: !names_trigger_row,
-        table_columns: row_columns.map(|columns| columns.table),
+        table_columns: row_columns
+            .and(tables)
+            .and_then(TablesWithOldName::renamed)
+            .and_then(|table| table.columns.as_ref()),
         trigger_row_columns: row_columns
             .filter(has_row)
             .and_then(|columns| columns.trigger_table),
@@ -1687,8 +1699,6 @@ pub(crate) struct TriggerRowColumns<'a> {
     /// The event of the trigger, which decides whether it has a row `new`
     /// and a row `old`.
     pub(crate) event: &'a ast::TriggerEvent,
-    /// The columns of the renamed table.
-    pub(crate) table: &'a [String],
     /// The names that NEW and OLD read in the table of the trigger: its
     /// columns, and the names of its rowid when it has one. None when they
     /// are not known.
@@ -1730,17 +1740,21 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
             where_clause,
             ..
         } => {
+            let frame = scope.command_frame(tbl_name, from.as_ref());
             let target_scope = scope.inside_command_target(tbl_name);
             scope.rename_command_target(tbl_name);
-            let expr_scope = from.as_ref().map_or(target_scope, |from| {
-                target_scope.inside_update_from_clause(from)
-            });
+            let expr_scope = from
+                .as_ref()
+                .map_or(target_scope, |from| {
+                    target_scope.inside_update_from_clause(from)
+                })
+                .with_frame(&frame);
             for set in sets {
                 rewrite_expr_table_refs(&mut set.expr, expr_scope);
             }
             if let Some(ref mut from) = from {
                 scope.rename_update_from_items(from);
-                rewrite_from_clause_table_refs(from, scope);
+                rewrite_from_clause_table_refs(from, scope, &frame);
             }
             if let Some(ref mut wc) = where_clause {
                 rewrite_expr_table_refs(wc, expr_scope);
@@ -1752,7 +1766,8 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
             upsert,
             ..
         } => {
-            let target_scope = scope.inside_command_target(tbl_name);
+            let frame = scope.command_frame(tbl_name, None);
+            let target_scope = scope.inside_command_target(tbl_name).with_frame(&frame);
             scope.rename_command_target(tbl_name);
             rewrite_select_in_scope(select, scope);
             if let Some(ref mut upsert) = upsert {
@@ -1763,7 +1778,8 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
             tbl_name,
             where_clause,
         } => {
-            let target_scope = scope.inside_command_target(tbl_name);
+            let frame = scope.command_frame(tbl_name, None);
+            let target_scope = scope.inside_command_target(tbl_name).with_frame(&frame);
             scope.rename_command_target(tbl_name);
             if let Some(ref mut wc) = where_clause {
                 rewrite_expr_table_refs(wc, target_scope);
@@ -1858,6 +1874,76 @@ pub(crate) struct RenameFromItem {
     /// SELECT has a `*`. SQLite's rename also reads the name of a column of
     /// a `*` as an alias, see [check_renamed_name].
     pub(crate) star: bool,
+    /// How the item reads the table that RENAME TO renames, see
+    /// [TableRenameScope::table_of_name]. Always [ReadsRenamedTable::No] in
+    /// RENAME COLUMN.
+    pub(crate) renamed_table: ReadsRenamedTable,
+}
+
+/// How a FROM item reads the table that RENAME TO renames, see
+/// [RenameFromItem::renamed_table].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadsRenamedTable {
+    /// The item does not read the renamed table.
+    No,
+    /// The search of the name of the item finds the renamed table. A column
+    /// name of the item then gets the new name as its qualifier.
+    Yes,
+    /// The item is the table of a trigger command, or a FROM item of an
+    /// UPDATE of a trigger, that SQLite gives the new name by its name,
+    /// although the search of its name finds another table. A column name of
+    /// the item keeps its qualifier, which then names no table, so SQLite
+    /// refuses the rename, see [TableRenameScope::rename_command_target].
+    ByNameOnly,
+}
+
+/// The tables and views that a view or a trigger can read by the old name
+/// of a table that RENAME TO renames, with their columns from before the
+/// rename. The rename finds with them the FROM item that a column name with
+/// the old name as its qualifier names, see [TableRenameScope::table_of_name].
+#[derive(Default)]
+pub(crate) struct TablesWithOldName {
+    /// The tables and views, in the order in which a name without a database
+    /// name finds them: for a TEMP view or trigger, the one of temp, of
+    /// main, then of each attached database. For a view or a trigger of
+    /// another database, only the renamed table.
+    pub(crate) tables: Vec<TableWithOldName>,
+}
+
+/// A table or view of [TablesWithOldName].
+pub(crate) struct TableWithOldName {
+    /// The normalized name of its database.
+    pub(crate) database: String,
+    /// Whether it is the renamed table.
+    pub(crate) renamed: bool,
+    /// Its normalized column names. None for a view, whose columns the
+    /// rename does not read.
+    pub(crate) columns: Option<HashSet<String>>,
+    /// Whether it has a row id, see [RenameFromItem::row_id].
+    pub(crate) row_id: bool,
+}
+
+impl TablesWithOldName {
+    /// The renamed table.
+    fn renamed(&self) -> Option<&TableWithOldName> {
+        self.tables.iter().find(|table| table.renamed)
+    }
+
+    /// The table or view that a name with the old name finds, with the
+    /// database name `database`, or without one.
+    fn found_by(
+        &self,
+        rules: &dyn IdentRules,
+        database: Option<&str>,
+    ) -> Option<&TableWithOldName> {
+        match database {
+            Some(database) => self
+                .tables
+                .iter()
+                .find(|table| same(rules, &table.database, database)),
+            None => self.tables.first(),
+        }
+    }
 }
 
 impl RenameFromItem {
@@ -3182,6 +3268,7 @@ pub(crate) fn result_alias_item(
         join_info: None,
         nested: Vec::new(),
         star,
+        renamed_table: ReadsRenamedTable::No,
     })
 }
 
@@ -3308,6 +3395,8 @@ fn name_resolves_after_rename(
 /// name the table. `unqualified_names_table` says whether a name without a
 /// qualifier names the table, and `table_qualifiers` are the qualifiers
 /// that name the table's database or namespace, or None for any qualifier.
+/// `tables` are the tables and views with the old name that the view can
+/// read, see [TableRenameScope::table_of_name].
 pub(crate) fn rewrite_view_for_table_rename(
     rules: &dyn IdentRules,
     view: ast::Stmt,
@@ -3315,6 +3404,7 @@ pub(crate) fn rewrite_view_for_table_rename(
     to: &str,
     unqualified_names_table: bool,
     table_qualifiers: Option<&[String]>,
+    tables: Option<&TablesWithOldName>,
 ) -> Option<(String, ast::Select)> {
     let ast::Stmt::CreateView {
         temporary,
@@ -3334,6 +3424,7 @@ pub(crate) fn rewrite_view_for_table_rename(
         to,
         unqualified_names_table,
         table_qualifiers,
+        tables,
     );
     if select == old_select {
         return None;
@@ -3583,7 +3674,9 @@ pub(crate) fn rename_order_by_name(term: &mut ast::Expr, new_name: ast::Name) ->
 /// `unqualified_names_table`, that is, when the view is in the table's
 /// namespace; a qualified name is the table only when its qualifier is one
 /// of `table_qualifiers`, the names of the table's database or namespace,
-/// or for any qualifier when `table_qualifiers` is None.
+/// or for any qualifier when `table_qualifiers` is None. `tables` are the
+/// tables and views with the old name that the view can read, see
+/// [TableRenameScope::table_of_name].
 fn rewrite_select_namespace_table_refs(
     rules: &dyn IdentRules,
     select: &mut ast::Select,
@@ -3591,12 +3684,14 @@ fn rewrite_select_namespace_table_refs(
     new_tbl: &str,
     unqualified_names_table: bool,
     table_qualifiers: Option<&[String]>,
+    tables: Option<&TablesWithOldName>,
 ) {
     rewrite_select_in_scope(
         select,
         TableRenameScope {
             unqualified_names_table,
             table_qualifiers,
+            tables,
             ..TableRenameScope::new(rules, old_tbl, new_tbl)
         },
     );
@@ -3654,7 +3749,7 @@ struct TableRenameScope<'a> {
     kept_name: Option<&'a RefCell<Option<String>>>,
     /// The columns of the renamed table, when its name is also the name of a
     /// row of the trigger, see [Self::column_names_table].
-    table_columns: Option<&'a [String]>,
+    table_columns: Option<&'a HashSet<String>>,
     /// The names that the row of the trigger with the old name has, when the
     /// trigger has such a row: its columns, and the names of its rowid, see
     /// [Self::column_names_table].
@@ -3663,6 +3758,28 @@ struct TableRenameScope<'a> {
     /// table of the command that a qualifier with the old name names, see
     /// [Self::column_names_table].
     qualifier_item_is_local: bool,
+    /// The tables and views with the old name, when the caller knows them,
+    /// see [Self::table_of_name].
+    tables: Option<&'a TablesWithOldName>,
+    /// The FROM items in scope, see [Self::table_of_name].
+    frame: Option<&'a ItemFrame<'a>>,
+    /// Whether a qualifier `excluded` that names no FROM item names the row
+    /// that the INSERT did not insert: in the DO UPDATE clause of an upsert,
+    /// see [Self::inside_do_update].
+    excluded_names_row: bool,
+}
+
+/// The FROM items of one SELECT, or the table of a trigger command with the
+/// FROM items of an UPDATE, as one scope of [find_from_item], for the rename
+/// of a table, see [TableRenameScope::table_of_name].
+struct ItemFrame<'a> {
+    items: Vec<RenameFromItem>,
+    /// Whether an item of the frame has the old name as its alias. As in
+    /// SQLite's lookupName, a column name with the old name as its qualifier
+    /// then keeps the qualifier when the search reaches the frame.
+    old_name_is_alias: bool,
+    /// The frame of the SELECT or command around this one.
+    outer: Option<&'a ItemFrame<'a>>,
 }
 
 impl<'a> TableRenameScope<'a> {
@@ -3683,6 +3800,9 @@ impl<'a> TableRenameScope<'a> {
             table_columns: None,
             trigger_row_columns: None,
             qualifier_item_is_local: false,
+            tables: None,
+            frame: None,
+            excluded_names_row: false,
         }
     }
 
@@ -3875,13 +3995,17 @@ impl<'a> TableRenameScope<'a> {
     /// keeps the old name while the table of the command gets the new name
     /// names that row after the rename, and does not break.
     fn inside_do_update(self) -> Self {
+        let scope = Self {
+            excluded_names_row: true,
+            ..self
+        };
         if same(self.rules, self.old_tbl, "excluded") {
             Self {
                 qualifier_is_kept_target: false,
-                ..self
+                ..scope
             }
         } else {
-            self
+            scope
         }
     }
 
@@ -3896,6 +4020,22 @@ impl<'a> TableRenameScope<'a> {
         from_scope_items(from, from.joins.len())
             .iter()
             .find_map(|(table, _)| self.qualifier_target(table))
+    }
+
+    /// Whether an item of `from` has the old name as its alias, among the
+    /// items that the planner puts in scope ([from_scope_items]).
+    fn has_item_with_old_name_as_alias(&self, from: &ast::FromClause) -> bool {
+        from_scope_items(from, from.joins.len())
+            .iter()
+            .any(|(table, _)| match table.as_ref() {
+                ast::SelectTable::Table(_, Some(alias), _)
+                | ast::SelectTable::TableCall(_, _, Some(alias), _)
+                | ast::SelectTable::Select {
+                    alias: Some(alias), ..
+                }
+                | ast::SelectTable::Sub(_, Some(alias)) => self.is_old_name(alias.name()),
+                _ => false,
+            })
     }
 
     fn qualifier_target(&self, table: &ast::SelectTable) -> Option<bool> {
@@ -4009,8 +4149,9 @@ impl<'a> TableRenameScope<'a> {
 
     /// Whether `column`, with a qualifier that names the FROM item or the
     /// table of the command with the old name, names the renamed table, when
-    /// the old name is also the name of a row of the trigger. As SQLite's
-    /// lookupName finds it, the item has only its own columns. In each
+    /// [Self::table_of_name] does not decide. When the old name is also the
+    /// name of a row of the trigger, as SQLite's lookupName finds it, the item
+    /// has only its own columns. In each
     /// SELECT, the row of the trigger comes after the items of that SELECT,
     /// and before the items of the SELECTs around it. So `new.a` in `UPDATE
     /// new SET x = new.a` names the row when the table `new` has no column
@@ -4029,6 +4170,313 @@ impl<'a> TableRenameScope<'a> {
             return self.qualifier_item_is_local || !row_has_column;
         }
         crate::translate::planner::ROWID_STRS.contains(&column.as_str()) && !row_has_column
+    }
+
+    /// Renames `tbl` in the column name `tbl.column` without a database name,
+    /// when [Self::table_of_name] decides what the name names, and returns
+    /// whether it decides.
+    fn rename_by_frames(&self, tbl: &mut ast::Name, column: &ast::Name) -> bool {
+        if self.new_qualifier.is_some() || !self.is_old_name(tbl) {
+            return false;
+        }
+        match self.table_of_name(tbl, column) {
+            Some(renames) => {
+                if renames {
+                    *tbl = self.new_name();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What the column name `tbl.column`, with the old name as `tbl` and no
+    /// database name, names among the FROM items in scope, as SQLite's
+    /// lookupName finds it with [find_from_item]: in the frame of the SELECT
+    /// or the command of the name, then in each frame around it
+    /// ([ItemFrame]). So a FROM item of a subquery hides an item of a SELECT
+    /// around it only for the columns that it has, and between two items with
+    /// the old name, the rule of a USING clause or a NATURAL join decides, as
+    /// `t.a` in `FROM temp.t LEFT JOIN main.t USING (a)` names `temp.t`.
+    /// Some(true) when the name names the renamed table and its qualifier
+    /// gets the new name, Some(false) when the qualifier keeps the old name,
+    /// and None when the caller does not know the tables with the old name
+    /// ([TablesWithOldName]) or no item in scope has the column. The flags of
+    /// the scope decide then, see [Self::rename_column_table].
+    fn table_of_name(&self, tbl: &ast::Name, column: &ast::Name) -> Option<bool> {
+        self.tables?;
+        let qualifier = normalize_ident(self.rules, tbl.as_str());
+        let column_name = normalize_ident(self.rules, column.as_str());
+        let mut frame = self.frame;
+        while let Some(current) = frame {
+            // As in SQLite's lookupName, which keeps a qualifier when the
+            // search reaches an item with the qualifier as its alias.
+            if current.old_name_is_alias {
+                return Some(false);
+            }
+            match find_from_item(
+                self.rules,
+                std::iter::once(current.items.as_slice()),
+                None,
+                Some(&qualifier),
+                &column_name,
+            ) {
+                FoundFromItem::Item(item) => return Some(self.renames_name_of(item, tbl, column)),
+                FoundFromItem::Ambiguous => return Some(false),
+                FoundFromItem::NotFound => {}
+            }
+            // As in SQLite's lookupName, the row of the trigger comes after
+            // the items of each SELECT, and then the row id of the one item
+            // with the name that has a row id.
+            if self.trigger_row_has_column(column) {
+                return Some(false);
+            }
+            if crate::translate::planner::ROWID_STRS.contains(&column_name.as_str()) {
+                let mut row_ids = current.items.iter().filter(|item| {
+                    item.row_id && item.qualifier.as_deref() == Some(qualifier.as_str())
+                });
+                match (row_ids.next(), row_ids.next()) {
+                    (Some(item), None) => return Some(self.renames_name_of(item, tbl, column)),
+                    (Some(_), Some(_)) => return Some(false),
+                    (None, _) => {}
+                }
+            }
+            frame = current.outer;
+        }
+        self.trigger_row_has_column(column).then_some(false)
+    }
+
+    /// Whether the column name `tbl.column` names the renamed table when it
+    /// names `item`, see [Self::table_of_name]. Notes the name when it keeps
+    /// the old name while the item gets the new name by its name
+    /// ([ReadsRenamedTable::ByNameOnly]): the name then names no table.
+    fn renames_name_of(&self, item: &RenameFromItem, tbl: &ast::Name, column: &ast::Name) -> bool {
+        match item.renamed_table {
+            ReadsRenamedTable::Yes => true,
+            ReadsRenamedTable::No => false,
+            ReadsRenamedTable::ByNameOnly => {
+                // As SQLite's lookupName finds it, a qualifier `new` or `old`
+                // that names no FROM item names the row of the trigger, and a
+                // qualifier `excluded` in the DO UPDATE of an upsert names the
+                // row that the INSERT did not insert. So such a qualifier does
+                // not break when the item gets the new name, if the row has the
+                // column.
+                let names_row = (self.old_name_is_trigger_row()
+                    && self.trigger_row_has_column(column))
+                    || (self.excluded_names_row && same(self.rules, self.old_tbl, "excluded"));
+                if !names_row {
+                    self.note_broken_name(format!(
+                        "no such column: {}.{}",
+                        tbl.as_str(),
+                        column.as_str()
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    /// This scope with the FROM items of `frame` in scope, see
+    /// [Self::table_of_name].
+    fn with_frame<'b>(self, frame: &'b ItemFrame<'b>) -> TableRenameScope<'b>
+    where
+        'a: 'b,
+    {
+        TableRenameScope {
+            frame: Some(frame),
+            ..self
+        }
+    }
+
+    /// The frame of the FROM items of `one` inside the frames of this scope,
+    /// see [Self::table_of_name]. A SELECT without a FROM clause has a frame
+    /// without items, because SQLite looks up the row of a trigger after the
+    /// items of each SELECT.
+    fn select_frame(&self, one: &ast::OneSelect) -> ItemFrame<'a> {
+        match one {
+            ast::OneSelect::Select {
+                from: Some(from), ..
+            } => self.frame_of_from(from),
+            _ => ItemFrame {
+                items: Vec::new(),
+                old_name_is_alias: false,
+                outer: self.frame,
+            },
+        }
+    }
+
+    /// The frame of the FROM items of `from` inside the frames of this scope.
+    fn frame_of_from(&self, from: &ast::FromClause) -> ItemFrame<'a> {
+        let mut items = Vec::new();
+        self.push_from_items(from, &mut items);
+        ItemFrame {
+            items,
+            old_name_is_alias: self.has_item_with_old_name_as_alias(from),
+            outer: self.frame,
+        }
+    }
+
+    /// The frame of a trigger command that changes `target`, with the FROM
+    /// clause `from` of an UPDATE, inside the frames of this scope. As SQLite's
+    /// sqlite3TriggerStepSrc puts them in scope, the table of the command is
+    /// the first item, and the FROM items of an UPDATE come after it.
+    /// [Self::rename_update_from_items] gives a FROM item of an UPDATE with
+    /// the old name the new name by its name, as the table of the command.
+    fn command_frame(&self, target: &ast::Name, from: Option<&ast::FromClause>) -> ItemFrame<'a> {
+        let mut items = vec![self.command_item(target)];
+        let Some(from) = from else {
+            return ItemFrame {
+                items,
+                old_name_is_alias: false,
+                outer: self.frame,
+            };
+        };
+        for (table, join) in from_scope_items(from, from.joins.len()) {
+            let mut item = self.item_of(&table);
+            if let ast::SelectTable::Table(name, None, _) = table.as_ref() {
+                if name.namespace.is_none()
+                    && item.renamed_table == ReadsRenamedTable::No
+                    && self.unqualified_targets_table
+                    && self.is_old_name(&name.name)
+                {
+                    item.renamed_table = ReadsRenamedTable::ByNameOnly;
+                }
+            }
+            if let Some(join) = join {
+                item.set_join(self.rules, join, &items);
+            }
+            items.push(item);
+        }
+        ItemFrame {
+            items,
+            old_name_is_alias: self.has_item_with_old_name_as_alias(from),
+            outer: self.frame,
+        }
+    }
+
+    /// `target`, the table of a trigger command, as a FROM item, see
+    /// [Self::command_frame]. Its name finds the renamed table when a name
+    /// without a qualifier does ([Self::inside_command_target]), and
+    /// [Self::rename_command_target] gives it the new name by its name in
+    /// other cases too.
+    fn command_item(&self, target: &ast::Name) -> RenameFromItem {
+        if !self.is_old_name(target) {
+            return Self::item_without_columns(Some(normalize_ident(self.rules, target.as_str())));
+        }
+        let renamed_table = if self.unqualified_names_table {
+            ReadsRenamedTable::Yes
+        } else if self.unqualified_targets_table {
+            ReadsRenamedTable::ByNameOnly
+        } else {
+            ReadsRenamedTable::No
+        };
+        self.old_name_item(renamed_table == ReadsRenamedTable::Yes, None, renamed_table)
+    }
+
+    /// Adds to `items` the FROM items that `from` puts in scope
+    /// ([from_scope_items]), as [find_from_item] reads them, with their joins.
+    fn push_from_items(&self, from: &ast::FromClause, items: &mut Vec<RenameFromItem>) {
+        for (table, join) in from_scope_items(from, from.joins.len()) {
+            let mut item = self.item_of(&table);
+            if let Some(join) = join {
+                item.set_join(self.rules, join, items);
+            }
+            items.push(item);
+        }
+    }
+
+    /// `table`, a FROM item, as [find_from_item] reads it. Only the columns of
+    /// a table or view with the old name and without an alias decide what a
+    /// column name with the old name as its qualifier names, so the item has
+    /// columns only then, see [Self::table_of_name].
+    fn item_of(&self, table: &ast::SelectTable) -> RenameFromItem {
+        let rules = self.rules;
+        match table {
+            ast::SelectTable::Table(name, alias, _)
+            | ast::SelectTable::TableCall(name, _, alias, _) => {
+                if alias.is_none() && self.is_old_name(&name.name) {
+                    // A CTE with the old name hides the table, see
+                    // [Self::inside_with_clause]. Its columns are not known.
+                    if name.namespace.is_none() && !self.table_is_visible {
+                        return Self::item_without_columns(Some(normalize_ident(
+                            rules,
+                            name.name.as_str(),
+                        )));
+                    }
+                    let renamed = self.renames_table(name);
+                    let database = name
+                        .namespace
+                        .as_ref()
+                        .map(|database| normalize_ident(rules, database.as_str()));
+                    let renamed_table = if renamed {
+                        ReadsRenamedTable::Yes
+                    } else {
+                        ReadsRenamedTable::No
+                    };
+                    return self.old_name_item(renamed, database.as_deref(), renamed_table);
+                }
+                let table_name = normalize_ident(rules, name.name.as_str());
+                Self::item_without_columns(item_qualifier(rules, alias, Some(&table_name)))
+            }
+            ast::SelectTable::Select { alias, .. } => {
+                Self::item_without_columns(item_qualifier(rules, alias, None))
+            }
+            ast::SelectTable::Sub(group, alias) => {
+                let mut nested = Vec::new();
+                self.push_from_items(group, &mut nested);
+                RenameFromItem {
+                    nested,
+                    ..Self::item_without_columns(item_qualifier(rules, alias, None))
+                }
+            }
+        }
+    }
+
+    /// A table or view with the old name and without an alias as a FROM item,
+    /// with the columns of the renamed table when `renamed`, else of the table
+    /// or view that the old name with the database name `database`, or
+    /// without one, finds ([TablesWithOldName::found_by]).
+    fn old_name_item(
+        &self,
+        renamed: bool,
+        database: Option<&str>,
+        renamed_table: ReadsRenamedTable,
+    ) -> RenameFromItem {
+        let table = self.tables.and_then(|tables| {
+            if renamed {
+                tables.renamed()
+            } else {
+                tables
+                    .found_by(self.rules, database)
+                    .filter(|table| !table.renamed)
+            }
+        });
+        RenameFromItem {
+            columns: table.and_then(|table| table.columns.clone()),
+            row_id: table.is_some_and(|table| table.row_id),
+            renamed_table,
+            ..Self::item_without_columns(Some(normalize_ident(self.rules, self.old_tbl)))
+        }
+    }
+
+    /// A FROM item with the qualifier `qualifier` whose columns the rename does
+    /// not know, see [Self::item_of].
+    fn item_without_columns(qualifier: Option<String>) -> RenameFromItem {
+        RenameFromItem {
+            qualifier,
+            databases: Vec::new(),
+            columns: None,
+            row_id: false,
+            renames_column: false,
+            gains_new_name: false,
+            renames_through_query: false,
+            string_with_new_name: false,
+            natural: false,
+            join_info: None,
+            nested: Vec::new(),
+            renamed_table: ReadsRenamedTable::No,
+            star: false,
+        }
     }
 
     /// Notes the column name `[schema.]tbl.column` when it keeps the old name
@@ -4110,10 +4558,18 @@ fn rewrite_select_in_scope(select: &mut ast::Select, scope: TableRenameScope) {
             rewrite_select_in_scope(&mut cte.select, scope);
         }
     }
-    let order_by_scope = if select.body.compounds.is_empty() {
-        scope.inside_one_select(&select.body.select)
-    } else {
-        scope
+    // The ORDER BY of a SELECT without compounds reads the FROM items of that
+    // SELECT.
+    let frame = select
+        .body
+        .compounds
+        .is_empty()
+        .then(|| scope.select_frame(&select.body.select));
+    let order_by_scope = match &frame {
+        Some(frame) => scope
+            .inside_one_select(&select.body.select)
+            .with_frame(frame),
+        None => scope,
     };
     rewrite_one_select_table_refs(&mut select.body.select, scope);
     for compound in &mut select.body.compounds {
@@ -4131,7 +4587,8 @@ fn rewrite_select_in_scope(select: &mut ast::Select, scope: TableRenameScope) {
 }
 
 fn rewrite_one_select_table_refs(one: &mut ast::OneSelect, scope: TableRenameScope) {
-    let inner_scope = scope.inside_one_select(one);
+    let frame = scope.select_frame(one);
+    let inner_scope = scope.inside_one_select(one).with_frame(&frame);
     match one {
         ast::OneSelect::Select {
             from,
@@ -4142,7 +4599,7 @@ fn rewrite_one_select_table_refs(one: &mut ast::OneSelect, scope: TableRenameSco
             distinctness,
         } => {
             if let Some(ref mut from) = from {
-                rewrite_from_clause_table_refs(from, scope);
+                rewrite_from_clause_table_refs(from, scope, &frame);
             }
             for window_def in window_clause {
                 for expr in &mut window_def.window.partition_by {
@@ -4193,8 +4650,15 @@ fn rewrite_one_select_table_refs(one: &mut ast::OneSelect, scope: TableRenameSco
     }
 }
 
-fn rewrite_from_clause_table_refs(from: &mut ast::FromClause, scope: TableRenameScope) {
-    let from_scope = scope.inside_from_clause(from);
+/// Renames the table in `from`, a FROM clause in the scope `scope`. Its ON
+/// terms, and the arguments of its table-valued functions, read the FROM
+/// items of `frame`, see [TableRenameScope::table_of_name].
+fn rewrite_from_clause_table_refs(
+    from: &mut ast::FromClause,
+    scope: TableRenameScope,
+    frame: &ItemFrame,
+) {
+    let from_scope = scope.inside_from_clause(from).with_frame(frame);
     rewrite_select_table_entry_table_refs(&mut from.select, scope, from_scope);
     for join in &mut from.joins {
         rewrite_select_table_entry_table_refs(&mut join.table, scope, from_scope);
@@ -4231,7 +4695,8 @@ fn rewrite_select_table_entry_table_refs(
             rewrite_select_in_scope(select, if *lateral { from_scope } else { scope });
         }
         ast::SelectTable::Sub(ref mut from, _) => {
-            rewrite_from_clause_table_refs(from, scope);
+            let frame = scope.frame_of_from(from);
+            rewrite_from_clause_table_refs(from, scope, &frame);
         }
     }
 }
@@ -4242,8 +4707,10 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
         &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
             match e {
                 ast::Expr::Qualified(tbl, column) => {
-                    scope.rename_column_table(None, tbl, column);
-                    scope.note_kept_name(None, tbl, column);
+                    if !scope.rename_by_frames(tbl, column) {
+                        scope.rename_column_table(None, tbl, column);
+                        scope.note_kept_name(None, tbl, column);
+                    }
                 }
                 ast::Expr::DoublyQualified(schema, tbl, column) => {
                     scope.rename_column_table(Some(schema), tbl, column);

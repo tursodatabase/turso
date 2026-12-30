@@ -375,25 +375,27 @@ pub(crate) fn exec_alter_table_function(
                         let qualifiers = connection.with_schema(crate::MAIN_DB_ID, |schema| {
                             table_qualifiers(schema, table_namespace, &database_name, rows_of_temp)
                         });
-                        // A qualifier `new` or `old` of the trigger can
-                        // name the renamed table or the row of the
-                        // trigger, see [TriggerRowColumns]. The schema
-                        // still has the table under its old name.
+                        // The tables and views with the old name, see
+                        // [rewrite_trigger_table_refs]. A qualifier
+                        // `new` or `old` of the trigger can name the
+                        // renamed table or the row of the trigger, see
+                        // [TriggerRowColumns]. The schema still has the
+                        // table under its old name.
                         let rows_database_id =
                             connection.get_database_id_by_name(&database_name).ok();
-                        let (renamed_columns, trigger_table_columns) = match rows_database_id
-                            .filter(|_| names_trigger_row(connection.ident_rules(), from))
-                        {
+                        let names_row = names_trigger_row(connection.ident_rules(), from);
+                        let (tables, trigger_table_columns) = match rows_database_id {
                             Some(database_id) => with_alter_resolver(connection, |resolver| {
-                                let renamed = crate::translate::alter::table_or_view_columns(
+                                let tables = crate::translate::alter::tables_with_old_name(
                                     resolver,
+                                    database_id,
                                     crate::namespace::NamespaceRef {
                                         database_id,
                                         id: table_namespace,
                                     },
                                     from,
                                 );
-                                let trigger_table = renamed.as_ref().and_then(|_| {
+                                let trigger_table = names_row.then_some(()).and_then(|_| {
                                     crate::translate::alter::trigger_row_column_names(
                                         resolver,
                                         database_id,
@@ -407,7 +409,7 @@ pub(crate) fn exec_alter_table_function(
                                             .map(|database| database.as_str()),
                                     )
                                 });
-                                (renamed, trigger_table)
+                                (Some(tables), trigger_table)
                             }),
                             None => (None, None),
                         };
@@ -437,11 +439,11 @@ pub(crate) fn exec_alter_table_function(
                             row_namespace == table_namespace,
                             row_namespace == table_namespace,
                             qualifiers.as_deref(),
-                            renamed_columns.as_deref().map(|table| TriggerRowColumns {
+                            tables.as_ref().map(|_| TriggerRowColumns {
                                 event: &event,
-                                table,
                                 trigger_table: trigger_table_columns.as_deref(),
                             }),
+                            tables.as_ref(),
                         );
                         // ALTER TABLE refuses a rename that breaks a
                         // name of a TEMP trigger before this program
@@ -481,6 +483,24 @@ pub(crate) fn exec_alter_table_function(
                         let qualifiers = connection.with_schema(crate::MAIN_DB_ID, |schema| {
                             table_qualifiers(schema, table_namespace, &database_name, rows_of_temp)
                         });
+                        // The tables and views with the old name, see
+                        // [rewrite_view_for_table_rename]. The schema
+                        // still has the table under its old name.
+                        let tables = connection.get_database_id_by_name(&database_name).ok().map(
+                            |database_id| {
+                                with_alter_resolver(connection, |resolver| {
+                                    crate::translate::alter::tables_with_old_name(
+                                        resolver,
+                                        database_id,
+                                        crate::namespace::NamespaceRef {
+                                            database_id,
+                                            id: table_namespace,
+                                        },
+                                        from,
+                                    )
+                                })
+                            },
+                        );
                         rewrite_view_for_table_rename(
                             connection.ident_rules(),
                             view,
@@ -488,6 +508,7 @@ pub(crate) fn exec_alter_table_function(
                             to,
                             row_namespace == table_namespace,
                             qualifiers.as_deref(),
+                            tables.as_ref(),
                         )
                         .map(|(new_sql, _)| new_sql)
                     }
