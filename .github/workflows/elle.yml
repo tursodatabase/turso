@@ -26,6 +26,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The same profile settings as in rust.yml, so that the jobs can use its
+  # "dev" cache entry.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   ELLE_CLI_REV: 65fafcfa939cced8b7d279db1b2a666929885e65
 
 jobs:
@@ -41,10 +45,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
 
 
       - name: Setup Java

@@ -18,7 +18,7 @@ mod commands {
 mod input {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[allow(dead_code)]
-    pub enum OutputMode {
+    pub(crate) enum OutputMode {
         List,
         Pretty,
         Line,
@@ -50,10 +50,10 @@ use turso_pg_server::TursoPgServer;
 // Statics
 // ---------------------------------------------------------------------------
 
-pub static HOME_DIR: LazyLock<PathBuf> =
+static HOME_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| dirs::home_dir().expect("Could not determine home directory"));
 
-pub static HISTORY_FILE: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".tursopg_history"));
+static HISTORY_FILE: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".tursopg_history"));
 
 const PROMPT: &str = "tursopg> ";
 const PROMPT_CONT: &str = "tursopg-> ";
@@ -200,7 +200,7 @@ fn cmd_list_tables(conn: &Connection, w: &mut dyn Write) -> bool {
 fn cmd_describe_table(conn: &Connection, table_name: &str, w: &mut dyn Write) -> bool {
     let safe_name = table_name.replace('\'', "''");
     let sql = format!(
-        "SELECT a.attname, t.typname, a.attnotnull, COALESCE(d.adbin, ''), a.attnum \
+        "SELECT a.attname, t.typname, a.attnotnull, COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), a.attnum \
          FROM pg_attribute a \
          JOIN pg_class c ON a.attrelid = c.oid \
          JOIN pg_type t ON a.atttypid = t.oid \
@@ -556,6 +556,7 @@ fn cmd_describe_table_extended(conn: &Connection, table_name: &str, w: &mut dyn 
                 "u" => "UNIQUE",
                 "c" => "CHECK",
                 "f" => "FOREIGN KEY",
+                "n" => "NOT NULL",
                 _ => &ctype,
             };
             constraints.push(format!("{name} ({kind})"));
@@ -707,7 +708,7 @@ fn execute_sql(
     expanded: bool,
     w: &mut dyn Write,
 ) -> bool {
-    let runner = conn.query_runner(sql.as_bytes());
+    let runner = conn.query_runner(sql);
     let mut had_error = false;
     for mut output in runner {
         match output {
@@ -787,7 +788,7 @@ fn print_result_set(
         let mut table_row = Row::new();
         table_row.max_height(1);
         for (idx, value) in row.get_values().enumerate() {
-            let content = value_content(value, &text_types[idx], &connection);
+            let content = value_content(value, &text_types[idx], &connection)?;
             let alignment = match value {
                 Value::Numeric(_) => CellAlignment::Right,
                 _ => CellAlignment::Left,
@@ -819,12 +820,8 @@ fn value_content(
     value: &Value,
     text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
-) -> String {
-    match value {
-        Value::Null => "NULL".to_string(),
-        _ => turso_pg::value_text(value, text_type, connection)
-            .map_or_else(|| format!("{value}"), |text| text.into_owned()),
-    }
+) -> turso_core::Result<String> {
+    Ok(turso_pg::value_text(value, text_type, connection)?.unwrap_or_else(|| "NULL".to_string()))
 }
 
 fn print_result_set_expanded(stmt: &mut Statement, w: &mut dyn Write) -> Result<(), Error> {
@@ -850,7 +847,7 @@ fn print_result_set_expanded(stmt: &mut Statement, w: &mut dyn Write) -> Result<
             .map_err(|e| turso_core::io_error(e, "write"))?;
         for (idx, value) in row.get_values().enumerate() {
             let col = &column_names[idx];
-            let val_str = value_content(value, &text_types[idx], &connection);
+            let val_str = value_content(value, &text_types[idx], &connection)?;
             writeln!(w, "{col:<max_col_width$} | {val_str}")
                 .map_err(|e| turso_core::io_error(e, "write"))?;
         }

@@ -404,6 +404,14 @@ expect error {
     WITH ORDINALITY cannot be used with a column definition list
 }
 
+test rows-from-with-a-column-definition-list-in-and-after-it-errors {
+    SELECT * FROM ROWS FROM (json_to_recordset('[{"a":1}]') AS (a int)) AS t(a int);
+}
+@sqlstate 42601
+expect error {
+    multiple column definition lists are not allowed for the same function
+}
+
 test ordinality-of-a-record-function-without-a-column-definition-list-errors {
     SELECT * FROM json_to_recordset('[{"a":1}]') WITH ORDINALITY;
 }
@@ -498,4 +506,20 @@ test ordinality-is-a-valid-column-name {
 }
 expect {
     7
+}
+
+test unnest-of-a-long-array-gives-each-element-once-and-in-order {
+    SELECT count(*), count(x), bool_and(x = 'v' || n)
+    FROM (SELECT array_agg('v' || g) AS a FROM generate_series(1, 100) g) t, unnest(a) WITH ORDINALITY AS u(x, n);
+}
+expect {
+    100|100|t
+}
+
+test unnest-of-a-long-array-with-nulls-gives-each-element-once-and-in-order {
+    SELECT count(*), count(x), bool_and(x IS NOT DISTINCT FROM CASE WHEN n % 3 <> 0 THEN n END)
+    FROM (SELECT array_agg(CASE WHEN g % 3 <> 0 THEN g END) AS a FROM generate_series(1, 2500) g) t, unnest(a) WITH ORDINALITY AS u(x, n);
+}
+expect {
+    2500|1667|t
 }

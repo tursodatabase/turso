@@ -1,0 +1,66 @@
+@database :memory:
+
+# PostgreSQL types the `=` of a USING column before it looks for the common
+# type of the two columns. So two types that have no `=` operator fail with
+# 42883, and not with 42804 "JOIN/USING types ... cannot be matched".
+test join-using-columns-with-no-equality-operator {
+    CREATE TABLE uo (i4 int, t text);
+    SELECT x FROM (SELECT i4 AS x FROM uo) a JOIN (SELECT t AS x FROM uo) b USING (x);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer = text
+}
+
+# The differential fuzzer found these two gaps. A RIGHT or FULL JOIN USING
+# merges the column x of both tables into one column. A later join can add
+# another column x, and can join to the merged column with USING.
+setup three_tables_with_x {
+    CREATE TABLE ja (x int);
+    CREATE TABLE jb (x int, y int);
+    CREATE TABLE jc (x int);
+    INSERT INTO ja VALUES (1);
+    INSERT INTO jb VALUES (1, 10), (2, 20);
+    INSERT INTO jc VALUES (2);
+}
+
+# The star gives the merged x, y and jc.x. That x is not ambiguous.
+@compat-gap "syntax:join-using"
+@setup three_tables_with_x
+test star-of-a-right-join-using-and-a-table-with-the-same-column {
+    SELECT * FROM ja RIGHT JOIN jb USING (x) CROSS JOIN jc ORDER BY y;
+}
+expect {
+    1|10|2
+    2|20|2
+}
+@sqlstate 42702
+expect @tursopg error {
+    ambiguous column name: x
+}
+
+@compat-gap "syntax:join-using"
+@setup three_tables_with_x
+test join-using-the-column-that-a-right-join-merged {
+    SELECT x, y FROM ja RIGHT JOIN jb USING (x) JOIN jc USING (x);
+}
+expect {
+    2|20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
+}
+
+@compat-gap "syntax:join-using"
+@setup three_tables_with_x
+test right-join-using-the-column-that-an-inner-join-merged {
+    SELECT x FROM ja JOIN jb USING (x) RIGHT JOIN jc USING (x);
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
+}

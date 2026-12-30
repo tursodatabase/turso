@@ -7,7 +7,7 @@ use turso_stress::sync::AsyncMutex as Mutex;
 use turso_stress::ThreadId;
 
 /// A wrapper around `Database` that simplifies dropping the db.
-pub struct StressDb {
+pub(crate) struct StressDb {
     db: Option<turso::Database>,
     db_file: String,
     vfs: Option<String>,
@@ -42,14 +42,14 @@ impl StressDb {
         Ok(self.db.as_ref().unwrap())
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         let old = self.db.take();
         if old.is_none() {
             panic!("cannot reset uninitialized StressDb");
         }
     }
 
-    pub async fn connect(
+    pub(crate) async fn connect(
         this: &Arc<Mutex<Self>>,
         thread: ThreadId,
         busy_timeout: u64,
@@ -66,7 +66,7 @@ impl StressDb {
     }
 }
 
-pub struct StressConn {
+pub(crate) struct StressConn {
     thread: ThreadId,
     sql_logger: Arc<SqlLogger>,
     conn: Connection,
@@ -81,7 +81,7 @@ impl StressConn {
         }
     }
 
-    pub async fn execute(
+    pub(crate) async fn execute(
         &self,
         sql: &str,
         params: impl IntoParams,
@@ -96,7 +96,7 @@ impl StressConn {
 
     /// Run a query and read all of its rows, so that errors hit while
     /// scanning are seen too.
-    pub async fn query_all(&self, sql: &str) -> turso::Result<()> {
+    pub(crate) async fn query_all(&self, sql: &str) -> turso::Result<()> {
         let result = async {
             let mut rows = self.conn.query(sql, ()).await?;
             while rows.next().await?.is_some() {}
@@ -113,7 +113,7 @@ impl StressConn {
     /// Give this connection a random cache size and checkpoint threshold.
     /// Small values make cache spills and checkpoints happen far more often
     /// than the defaults would.
-    pub async fn apply_random_settings(
+    pub(crate) async fn apply_random_settings(
         &self,
         rng: &mut ThreadRng,
         tx_mode: TxMode,
@@ -134,14 +134,14 @@ impl StressConn {
         Ok(())
     }
 
-    pub async fn rollback_if_open(&self) -> turso::Result<()> {
+    pub(crate) async fn rollback_if_open(&self) -> turso::Result<()> {
         if !self.conn.is_autocommit()? {
             self.execute("ROLLBACK", ()).await?;
         }
         Ok(())
     }
 
-    pub async fn pragma_update<V: std::fmt::Display>(
+    pub(crate) async fn pragma_update<V: std::fmt::Display>(
         &self,
         pragma_name: &str,
         pragma_value: V,
@@ -149,11 +149,14 @@ impl StressConn {
         self.conn.pragma_update(pragma_name, pragma_value).await
     }
 
-    pub fn busy_timeout(&self, duration: std::time::Duration) -> turso::connection::Result<()> {
+    pub(crate) fn busy_timeout(
+        &self,
+        duration: std::time::Duration,
+    ) -> turso::connection::Result<()> {
         self.conn.busy_timeout(duration)
     }
 
-    pub async fn query(
+    pub(crate) async fn query(
         &self,
         sql: impl AsRef<str>,
         params: impl IntoParams,
@@ -164,7 +167,7 @@ impl StressConn {
 
 /// Fail the run on errors that only a broken engine returns. Busy, constraint,
 /// conflict and I/O errors are normal under this workload and pass through.
-pub fn assert_not_engine_bug(thread: &ThreadId, sql: &str, error: &turso::Error) {
+pub(crate) fn assert_not_engine_bug(thread: &ThreadId, sql: &str, error: &turso::Error) {
     if is_engine_bug(error) {
         turso_macros::turso_assert_unreachable!("statement failed with an engine bug error", { "thread": thread, "sql": sql, "error": error });
     }

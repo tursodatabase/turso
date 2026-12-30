@@ -299,16 +299,11 @@ expect {
 
 # tursopg cannot check the types of the arguments of jsonb_delete as
 # PostgreSQL does, so a call by name is refused. The operator - checks them.
-@compat-gap "function:jsonb_delete"
 test jsonb-delete-function {
     SELECT jsonb_delete('{"a":1,"b":2,"c":3}', 'a', 'b') ->> 'c', jsonb_delete('[1,2]', 0);
 }
 expect {
     3|[2]
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: jsonb_delete
 }
 
 # -> gives jsonb for a jsonb value, so - deletes from its result.
@@ -331,6 +326,7 @@ expect {
 
 # Core runs - on jsonb values, so an index expression can use it.
 @setup items_with_jsonb_rows
+@compat-gap "syntax:index-key-order"
 test jsonb-delete-in-index-expression {
     CREATE INDEX items_without_name ON items ((data - 'name'));
     UPDATE items SET data = data - 'note' WHERE id = 2;
@@ -339,6 +335,10 @@ test jsonb-delete-in-index-expression {
 expect {
     1
     2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
 }
 
 # A generation expression runs - on a cast to jsonb too.

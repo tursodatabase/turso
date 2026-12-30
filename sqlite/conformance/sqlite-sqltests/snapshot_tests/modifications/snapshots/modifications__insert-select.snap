@@ -45,13 +45,13 @@ addr  opcode            p1  p2  p3  p4                         p5  comment
   23    MustBeInt       11   0   0                              0
   24    Goto             0  26   0                              0
   25    NewRowid         1  11   0                              0  r[11]=rowid
-  26    HaltIfNull    1299   0  13  order_archive.user_id       0
-  27    HaltIfNull    1299   0  14  order_archive.product_id    0
-  28    HaltIfNull    1299   0  15  order_archive.quantity      0
-  29    HaltIfNull    1299   0  16  order_archive.total_price   0
+  26    HaltIfNull    1299   0  13  order_archive.user_id       0  ABORT
+  27    HaltIfNull    1299   0  14  order_archive.product_id    0  ABORT
+  28    HaltIfNull    1299   0  15  order_archive.quantity      0  ABORT
+  29    HaltIfNull    1299   0  16  order_archive.total_price   0  ABORT
   30    Affinity        12   6   0                              0  r[12..18] = D, D, D, D, E, B
   31    NotExists        1  33  11                              0
-  32    Halt          1555   0   0  order_archive.id            0
+  32    Halt          1555   0   0  order_archive.id            0  ABORT
   33    MakeRecord      12   6  18                              0  r[18]=mkrec(r[12..17])
   34    Insert           1  18  11  order_archive               8  intkey=r[11] data=r[18]
   35    Goto             0  36   0                              0

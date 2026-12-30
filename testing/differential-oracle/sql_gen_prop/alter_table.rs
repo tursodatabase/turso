@@ -21,9 +21,9 @@ use crate::schema::{ColumnDef, Schema, Table};
 #[derive(Debug, Clone)]
 pub struct AlterTableContext<'a> {
     /// The table being altered.
-    pub table: &'a Table,
+    table: &'a Table,
     /// The schema containing the table.
-    pub schema: &'a Schema,
+    schema: &'a Schema,
 }
 
 impl SqlGeneratorKind for AlterTableOpKind {
@@ -137,7 +137,7 @@ impl AlterTableOpWeights {
     }
 
     /// Returns the total weight (sum of all weights).
-    pub fn total_weight(&self) -> u32 {
+    fn total_weight(&self) -> u32 {
         self.rename_to + self.rename_column + self.add_column + self.drop_column
     }
 
@@ -147,7 +147,7 @@ impl AlterTableOpWeights {
     }
 
     /// Returns the weight for a given operation kind.
-    pub fn weight_for(&self, kind: AlterTableOpKind) -> u32 {
+    fn weight_for(&self, kind: AlterTableOpKind) -> u32 {
         match kind {
             AlterTableOpKind::RenameTo => self.rename_to,
             AlterTableOpKind::RenameColumn => self.rename_column,
@@ -157,7 +157,7 @@ impl AlterTableOpWeights {
     }
 
     /// Returns an iterator over all operation kinds with weight > 0.
-    pub fn enabled_operations(&self) -> impl Iterator<Item = (AlterTableOpKind, u32)> + '_ {
+    fn enabled_operations(&self) -> impl Iterator<Item = (AlterTableOpKind, u32)> + '_ {
         AlterTableOpKind::iter()
             .map(|kind| (kind, self.weight_for(kind)))
             .filter(|(_, w)| *w > 0)
@@ -196,9 +196,9 @@ impl fmt::Display for AlterTableOp {
 #[derive(Debug, Clone)]
 pub struct AlterTableStatement {
     /// Table name to alter.
-    pub table_name: String,
+    table_name: String,
     /// The alteration operation.
-    pub operation: AlterTableOp,
+    operation: AlterTableOp,
 }
 
 impl fmt::Display for AlterTableStatement {

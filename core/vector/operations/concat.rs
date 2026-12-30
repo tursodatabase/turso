@@ -5,7 +5,7 @@ use crate::{
 };
 
 #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::Concat)]
-pub fn vector_concat(v1: &Vector, v2: &Vector) -> Result<Vector<'static>> {
+pub(in crate::vector) fn vector_concat(v1: &Vector, v2: &Vector) -> Result<Vector<'static>> {
     if v1.vector_type != v2.vector_type {
         return Err(LimboError::ConversionError(
             "Mismatched vector types".into(),

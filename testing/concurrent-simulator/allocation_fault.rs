@@ -21,7 +21,7 @@ impl Default for AllocationFaultConfig {
 }
 
 impl AllocationFaultConfig {
-    pub fn is_enabled(self) -> bool {
+    fn is_enabled(self) -> bool {
         self.probability > 0.0
     }
 }

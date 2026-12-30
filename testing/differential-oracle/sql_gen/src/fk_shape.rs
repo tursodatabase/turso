@@ -58,14 +58,14 @@ pub enum FkShape {
 
 /// The statement that builds a missing shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShapeBuilder {
+pub(crate) enum ShapeBuilder {
     CreateTable,
     CreateTrigger,
 }
 
 impl FkShape {
     /// Whether the shape can exist in `dialect`.
-    pub fn applies_to(self, dialect: Dialect) -> bool {
+    pub(crate) fn applies_to(self, dialect: Dialect) -> bool {
         match self {
             FkShape::CompositeKey
             | FkShape::CompositePrimaryKeyParent
@@ -82,7 +82,7 @@ impl FkShape {
     }
 
     /// The statement that builds the shape when the schema lacks it.
-    pub fn builder(self) -> ShapeBuilder {
+    pub(crate) fn builder(self) -> ShapeBuilder {
         match self {
             FkShape::CompositeKey
             | FkShape::CompositePrimaryKeyParent
@@ -220,7 +220,7 @@ impl FkShape {
 
 /// Every shape that applies to the policy's dialect and that `schema`
 /// lacks, in declaration order. A run must reach every shape that applies.
-pub fn missing_shapes(policy: &Policy, schema: &Schema) -> Vec<FkShape> {
+pub(crate) fn missing_shapes(policy: &Policy, schema: &Schema) -> Vec<FkShape> {
     FkShape::iter()
         .filter(|shape| {
             shape.applies_to(policy.dialect) && !shape.is_present(schema, policy.dialect)

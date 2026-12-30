@@ -33,7 +33,7 @@ use crate::{
 pub struct VectorSparseInvertedIndexMethod;
 
 #[derive(Debug)]
-pub struct VectorSparseInvertedIndexMethodAttachment {
+struct VectorSparseInvertedIndexMethodAttachment {
     configuration: IndexMethodConfiguration,
     patterns: Vec<ast::Select>,
 }
@@ -229,7 +229,7 @@ enum SearchStep {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum ScanOrder {
+enum ScanOrder {
     DatasetFrequencyAsc,
     QueryWeightDesc,
 }

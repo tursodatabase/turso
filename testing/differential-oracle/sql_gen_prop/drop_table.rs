@@ -9,8 +9,8 @@ use crate::schema::{Schema, TableRef};
 /// A DROP TABLE statement.
 #[derive(Debug, Clone)]
 pub struct DropTableStatement {
-    pub table_name: String,
-    pub if_exists: bool,
+    table_name: String,
+    if_exists: bool,
 }
 
 impl fmt::Display for DropTableStatement {

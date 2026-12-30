@@ -290,7 +290,7 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
     ///
     /// Layout: tag(1) | flags(1) | table_id(4) | payload_len(varint) | payload.
     #[inline(always)]
-    pub(crate) fn serialize_op_entry(
+    pub(in crate::mvcc) fn serialize_op_entry(
         &mut self,
         row_id: &RowID,
         row_version: &RowVersion,
@@ -376,7 +376,10 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
     }
 
     #[inline(always)]
-    pub(crate) fn serialize_header_entry(&mut self, header: &DatabaseHeader) -> Result<()> {
+    pub(in crate::mvcc) fn serialize_header_entry(
+        &mut self,
+        header: &DatabaseHeader,
+    ) -> Result<()> {
         // Header operations use tag-only addressing (table_id=0, flags=0).
         log_write!(
             self,
@@ -391,13 +394,13 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
     }
 
     #[inline(always)]
-    pub(crate) fn serialize_tx_trailer(&mut self, crc: u32) -> Result<()> {
+    pub(super) fn serialize_tx_trailer(&mut self, crc: u32) -> Result<()> {
         log_write!(self, [crc.to_le_bytes(), END_MAGIC.to_le_bytes()])
     }
 }
 
 impl<B: LogBufferExt + ?Sized> LogSerializer<'_, B> {
-    pub(crate) fn encrypt_payload_in_place(&mut self, payload: EncryptedPayload<'_>) -> Result<()> {
+    pub(super) fn encrypt_payload_in_place(&mut self, payload: EncryptedPayload<'_>) -> Result<()> {
         let tag_size = payload.enc_ctx.tag_size();
         let nonce_size = payload.enc_ctx.nonce_size();
         let on_disk_size = encrypted_payload_blob_size(
@@ -481,7 +484,7 @@ impl<B: LogBufferExt + ?Sized> LogSerializer<'_, B> {
 
 #[cfg(feature = "conn_raw_api")]
 impl LogSerializer<'_, Vec<u8>> {
-    pub(crate) fn encode_delete_portable_extension(
+    pub(in crate::mvcc) fn encode_delete_portable_extension(
         identity_record: Option<&[u8]>,
         pk_record: Option<&[u8]>,
         rowid: Option<i64>,
@@ -803,7 +806,7 @@ pub(super) fn extension_record_len(
         .ok_or_else(log_buffer_len_overflow)
 }
 
-pub(crate) struct EncryptedPayload<'a> {
+pub(super) struct EncryptedPayload<'a> {
     pub(super) enc_ctx: &'a EncryptionContext,
     pub(super) payload_start: usize,
     pub(super) plaintext_size: usize,

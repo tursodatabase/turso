@@ -3,12 +3,14 @@
 ///
 /// These tests mirror SQLite's usesStmtJournal = isMultiWrite && mayAbort (vdbeaux.c:2685).
 use crate::common::TempDatabase;
+use std::num::NonZero;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use turso_core::{LimboError, Value};
 
 /// Returns true if the statement will need a statement subtransaction
 /// if the statement is part of an interactive transaction.
-fn needs_stmt_journal(conn: &Arc<turso_core::Connection>, sql: &str) -> bool {
+pub(crate) fn needs_stmt_journal(conn: &Arc<turso_core::Connection>, sql: &str) -> bool {
     let stmt = conn.prepare(sql).unwrap();
     stmt.get_program()
         .prepared()
@@ -845,6 +847,116 @@ fn insert_or_replace_expr_index_error_restores_row(tmp_db: TempDatabase) -> anyh
     Ok(())
 }
 
+/// A statement that writes one row has no statement journal, except with RETURNING or ON CONFLICT.
+/// The key of an index and the condition of a partial index can give an error, so they must run
+/// before the first write, also if the statement writes the entry of another index first.
+#[turso_macros::test(mvcc)]
+fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    for index in ["t(abs(b))", "t(a) WHERE abs(b) > 0"] {
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")?;
+        conn.execute(format!("CREATE INDEX t_expr ON {index}"))?;
+        conn.execute("CREATE INDEX t_a ON t(a)")?;
+        conn.execute("INSERT INTO t VALUES (1, 1, 1)")?;
+        conn.execute("BEGIN")?;
+        conn.execute("INSERT INTO t VALUES (2, 2, 2)")?;
+        for sql in [
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808)",
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808) RETURNING id",
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808) ON CONFLICT DO NOTHING",
+            "INSERT INTO t VALUES (3, 3, -9223372036854775808) ON CONFLICT(id) DO UPDATE SET a = 5",
+            "INSERT INTO t VALUES (1, 3, 3) ON CONFLICT(id) DO UPDATE SET a = 5, b = -9223372036854775808",
+            "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1",
+            "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1 RETURNING id",
+        ] {
+            let has_journal = sql.contains("RETURNING") || sql.contains("ON CONFLICT");
+            assert_eq!(needs_stmt_journal(&conn, sql), has_journal, "{sql}");
+            let err = conn.execute(sql).expect_err(sql);
+            assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
+            assert_eq!(
+                query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+                vec!["1|1|1", "2|2|2"],
+                "{index}: {sql}"
+            );
+            assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+        }
+        conn.execute("COMMIT")?;
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+            vec!["1|1|1", "2|2|2"]
+        );
+        conn.execute("DROP TABLE t")?;
+    }
+    Ok(())
+}
+
+/// A row that is too large gives an error when the statement makes its record. This must be before
+/// the statement writes an index entry for the row, because most of these statements have no
+/// statement journal.
+#[turso_macros::test(mvcc)]
+fn row_that_is_too_large_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")?;
+    conn.execute("CREATE INDEX t_a ON t(a)")?;
+    conn.execute("INSERT INTO t VALUES (1, 1, 1)")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES (2, 2, 2)")?;
+    // A value can have this size, but a record with this value is larger than the limit.
+    let largest_value = vec![0; 1_000_000_000];
+    for sql in [
+        "INSERT INTO t VALUES (3, 3, ?) RETURNING id",
+        "INSERT INTO t VALUES (1, 3, 3) ON CONFLICT(id) DO UPDATE SET a = 5, b = ?",
+        "UPDATE t SET a = 5, b = ? WHERE id = 1",
+        "UPDATE t SET a = 5, b = ? WHERE id = 1 RETURNING id",
+        "UPDATE t SET a = 5, b = ?",
+    ] {
+        let has_journal = sql.contains("RETURNING") || sql.contains("ON CONFLICT");
+        assert_eq!(needs_stmt_journal(&conn, sql), has_journal, "{sql}");
+        let mut stmt = conn.prepare(sql)?;
+        stmt.bind_at(NonZero::<usize>::MIN, Value::from_slice(&largest_value)?)?;
+        let err = stmt.run_ignore_rows().expect_err(sql);
+        assert!(matches!(err, LimboError::TooBig), "{sql}: {err}");
+        drop(stmt);
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+            vec!["1|1|1", "2|2|2"],
+            "{sql}"
+        );
+        assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    }
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+        vec!["1|1|1", "2|2|2"]
+    );
+    Ok(())
+}
+
+/// An INSERT of one row makes its index entries before it counts the violation of a deferred
+/// foreign key. A failed INSERT must not leave a violation for the COMMIT.
+#[turso_macros::test(mvcc)]
+fn failed_index_expression_of_one_row_leaves_no_foreign_key_violation(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")?;
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, p_id REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    )?;
+    conn.execute("CREATE INDEX t_expr ON t(abs(a))")?;
+    for clause in ["", " RETURNING id", " ON CONFLICT DO NOTHING"] {
+        conn.execute("BEGIN")?;
+        let sql = format!("INSERT INTO t VALUES (1, -9223372036854775808, 9){clause}");
+        assert_eq!(needs_stmt_journal(&conn, &sql), !clause.is_empty(), "{sql}");
+        let err = conn.execute(&sql).expect_err(&sql);
+        assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
+        conn.execute("COMMIT")?;
+    }
+    assert!(query_rows(&conn, "SELECT * FROM t").is_empty());
+    Ok(())
+}
+
 /// A throwing function in the statement's own expressions (not an index)
 /// must also force the journal: SQLite emits usesStmtJournal=1 for this
 /// statement because any OP_Function taints mayAbort (sqlite3VdbeAddFunctionCall).
@@ -934,4 +1046,618 @@ fn upsert_or_replace_do_update_unique_failure_no_index_corruption(
         vec!["1|u1|a1", "2|u2|a2"]
     );
     Ok(())
+}
+
+/// A multi-row upsert that fails on a later row undoes the row that its DO
+/// UPDATE arm changed before, as SQLite 3.54 does. The bundled SQLite 3.50.2
+/// keeps the change, so the differential fuzzer avoids these statements (sql_gen
+/// `KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`). With OR
+/// REPLACE, which the fuzzer found, only the DO UPDATE arm can abort.
+#[turso_macros::test]
+fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER) STRICT")?;
+    conn.execute("INSERT INTO t VALUES(4, 1)")?;
+    for insert in ["INSERT", "INSERT OR REPLACE"] {
+        conn.execute("BEGIN")?;
+        let err = conn
+            .execute(format!(
+                "{insert} INTO t VALUES(4, 8), (5, 1.5) ON CONFLICT(a) DO UPDATE SET b = excluded.b"
+            ))
+            .expect_err("the second row has the wrong type");
+        assert!(
+            format!("{err}").contains("cannot store REAL value in INTEGER column t.b"),
+            "{insert}: unexpected error: {err}"
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT a, b FROM t"),
+            vec!["4|1"],
+            "{insert}"
+        );
+        conn.execute("COMMIT")?;
+    }
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────
+// Regression: issue #13659 — nextval() exhaustion must roll back statement
+// ──────────────────────────────────────────────────────────
+
+/// `nextval()` compiles to custom bytecode (`SequenceComputeNext`) instead of
+/// `Insn::Function`, so it must taint `may_abort` explicitly. Every multi-write
+/// statement that calls `nextval()` — directly, through a column DEFAULT, or
+/// inside a trigger — must require a statement journal, while a single-row
+/// INSERT without triggers still skips it (matching `Insn::Function`).
+#[turso_macros::test(mvcc)]
+fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE SEQUENCE s MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("CREATE TABLE src(x)")?;
+    conn.execute("CREATE TABLE t_def(a DEFAULT (nextval('s')), b)")?;
+    conn.execute("CREATE TABLE t_trig(a)")?;
+    conn.execute("CREATE TABLE t_log(x)")?;
+    conn.execute(
+        "CREATE TRIGGER tr_after AFTER INSERT ON t_trig \
+         BEGIN INSERT INTO t_log VALUES (nextval('s')); END",
+    )?;
+
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (nextval('s')), (nextval('s'))"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT OR IGNORE INTO t VALUES (nextval('s')), (nextval('s'))"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t SELECT nextval('s') FROM src"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t_def(b) VALUES (1), (2)"
+    ));
+    assert!(needs_stmt_journal(&conn, "UPDATE t SET a = nextval('s')"));
+    assert!(needs_stmt_journal(
+        &conn,
+        "DELETE FROM t WHERE nextval('s') > 0"
+    ));
+    assert!(needs_stmt_journal(&conn, "INSERT INTO t_trig VALUES (1)"));
+    assert!(!needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (nextval('s'))"
+    ));
+    Ok(())
+}
+
+/// End-to-end regression for issue #13659: inside an explicit transaction, a
+/// statement that writes some rows and then fails in `nextval()` must undo all
+/// rows it wrote before the error (while keeping earlier statements in the
+/// same transaction).
+#[turso_macros::test(mvcc)]
+fn nextval_exhaustion_rolls_back_statement_changes(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    // 1. INSERT ... VALUES
+    conn.execute("CREATE TABLE t_vals(a)")?;
+    conn.execute("CREATE SEQUENCE s_vals MAXVALUE 2")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t_vals VALUES (99)")?;
+    assert!(conn
+        .execute("INSERT INTO t_vals VALUES (nextval('s_vals')), (nextval('s_vals')), (nextval('s_vals'))")
+        .is_err());
+    assert_eq!(query_rows(&conn, "SELECT a FROM t_vals"), vec!["99"]);
+    conn.execute("COMMIT")?;
+    assert_eq!(query_rows(&conn, "SELECT a FROM t_vals"), vec!["99"]);
+
+    // 2. INSERT OR IGNORE ... VALUES
+    conn.execute("CREATE TABLE t_ign(a)")?;
+    conn.execute("CREATE SEQUENCE s_ign MAXVALUE 2")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("INSERT OR IGNORE INTO t_ign VALUES (nextval('s_ign')), (nextval('s_ign')), (nextval('s_ign'))")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a FROM t_ign").is_empty());
+
+    // 3. INSERT ... SELECT
+    conn.execute("CREATE TABLE src(x)")?;
+    conn.execute("INSERT INTO src VALUES (1), (2), (3)")?;
+    conn.execute("CREATE TABLE t_sel(a)")?;
+    conn.execute("CREATE SEQUENCE s_sel MAXVALUE 2")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("INSERT INTO t_sel SELECT nextval('s_sel') FROM src")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a FROM t_sel").is_empty());
+
+    // 4. INSERT with column DEFAULT (nextval(...))
+    conn.execute("CREATE SEQUENCE s_def MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_def(a DEFAULT (nextval('s_def')), b)")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("INSERT INTO t_def(b) VALUES (1), (2), (3)")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a, b FROM t_def").is_empty());
+
+    // 5. UPDATE
+    conn.execute("CREATE SEQUENCE s_upd MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_upd(a)")?;
+    conn.execute("INSERT INTO t_upd VALUES (0), (0), (0)")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("UPDATE t_upd SET a = nextval('s_upd')")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_upd ORDER BY rowid"),
+        vec!["0", "0", "0"]
+    );
+
+    // 6. DELETE
+    conn.execute("CREATE SEQUENCE s_del MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_del(a)")?;
+    conn.execute("INSERT INTO t_del VALUES (1), (2), (3)")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("DELETE FROM t_del WHERE nextval('s_del') > 0")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_del ORDER BY a"),
+        vec!["1", "2", "3"]
+    );
+
+    // 7. Single-row INSERT whose AFTER INSERT trigger fails in nextval()
+    conn.execute("CREATE SEQUENCE s_trig MAXVALUE 2")?;
+    conn.execute("SELECT nextval('s_trig')")?;
+    conn.execute("SELECT nextval('s_trig')")?;
+    conn.execute("CREATE TABLE t_trig(a)")?;
+    conn.execute("CREATE TABLE t_log(x)")?;
+    conn.execute(
+        "CREATE TRIGGER tr_after AFTER INSERT ON t_trig \
+         BEGIN INSERT INTO t_log VALUES (nextval('s_trig')); END",
+    )?;
+    conn.execute("BEGIN")?;
+    assert!(conn.execute("INSERT INTO t_trig VALUES (100)").is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a FROM t_trig").is_empty());
+    assert!(query_rows(&conn, "SELECT x FROM t_log").is_empty());
+
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+/// Under MVCC `BEGIN CONCURRENT`, `nextval()` wraps its backing-table update in
+/// an autonomous inner transaction. A failing `nextval()` mid-statement must
+/// still roll back the outer transaction's statement savepoint and keep
+/// earlier statements in the concurrent transaction intact.
+#[test]
+fn nextval_exhaustion_rolls_back_in_begin_concurrent() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_with_mvcc("nextval_begin_concurrent.db");
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("CREATE SEQUENCE s MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_upd(a)")?;
+    conn.execute("INSERT INTO t_upd VALUES (0), (0), (0)")?;
+    conn.execute("CREATE SEQUENCE s_upd MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_del(a)")?;
+    conn.execute("INSERT INTO t_del VALUES (1), (2), (3)")?;
+    conn.execute("CREATE SEQUENCE s_del MAXVALUE 2")?;
+
+    conn.execute("BEGIN CONCURRENT")?;
+    conn.execute("INSERT INTO t VALUES (99)")?;
+    assert!(conn
+        .execute("INSERT INTO t VALUES (nextval('s')), (nextval('s')), (nextval('s'))")
+        .is_err());
+    assert!(conn
+        .execute("UPDATE t_upd SET a = nextval('s_upd')")
+        .is_err());
+    assert!(conn
+        .execute("DELETE FROM t_del WHERE nextval('s_del') > 0")
+        .is_err());
+    assert_eq!(query_rows(&conn, "SELECT a FROM t"), vec!["99"]);
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_upd ORDER BY rowid"),
+        vec!["0", "0", "0"]
+    );
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_del ORDER BY a"),
+        vec!["1", "2", "3"]
+    );
+    conn.execute("COMMIT")?;
+    assert_eq!(query_rows(&conn, "SELECT a FROM t"), vec!["99"]);
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_upd ORDER BY rowid"),
+        vec!["0", "0", "0"]
+    );
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_del ORDER BY a"),
+        vec!["1", "2", "3"]
+    );
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────
+// The journal decision of each kind of statement
+// ──────────────────────────────────────────────────────────
+
+/// Asserts that each statement of `cases` needs a statement journal exactly
+/// when its value is true.
+fn assert_journal_decisions(conn: &Arc<turso_core::Connection>, cases: &[(&str, bool)]) {
+    for &(sql, expected) in cases {
+        assert_eq!(needs_stmt_journal(conn, sql), expected, "{sql}");
+    }
+}
+
+/// Whether `sql` needs a statement journal in a new database, after `schema`
+/// made the tables and the triggers that `sql` uses.
+fn needs_stmt_journal_after(schema: &str, sql: &str) -> bool {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_limbo();
+    conn.execute(schema).unwrap();
+    needs_stmt_journal(&conn, sql)
+}
+
+/// INSERT with RETURNING, UPSERT, conflict clauses and `nextval`. The tests
+/// before cover the other cases of INSERT.
+#[turso_macros::test]
+fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t (a, b);
+         CREATE TABLE k (x UNIQUE, y);
+         CREATE TABLE u (x INTEGER PRIMARY KEY, y TEXT NOT NULL UNIQUE);
+         CREATE SEQUENCE s;",
+    )?;
+    assert_journal_decisions(
+        &conn,
+        &[
+            // RETURNING computes its expressions after the row is written,
+            // also when the statement writes one row.
+            ("INSERT INTO t VALUES (1, 2) RETURNING a", true),
+            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING a", true),
+            ("INSERT INTO t SELECT a, b FROM t", false),
+            // A DO UPDATE always runs with ABORT.
+            (
+                "INSERT INTO k VALUES (1, 2) ON CONFLICT(x) DO UPDATE SET y = excluded.y",
+                true,
+            ),
+            (
+                "INSERT INTO k VALUES (1, 2), (3, 4) ON CONFLICT(x) DO UPDATE SET y = excluded.y",
+                true,
+            ),
+            (
+                "INSERT INTO k VALUES (1, 2), (3, 4) ON CONFLICT DO NOTHING",
+                true,
+            ),
+            ("INSERT INTO u VALUES (1, 'a') ON CONFLICT DO NOTHING", true),
+            ("INSERT OR IGNORE INTO k VALUES (1, 2), (3, 4)", false),
+            ("INSERT OR FAIL INTO k VALUES (1, 2), (3, 4)", false),
+            ("INSERT OR ROLLBACK INTO k VALUES (1, 2), (3, 4)", false),
+            ("INSERT OR REPLACE INTO k VALUES (1, 2), (3, 4)", false),
+            // REPLACE uses ABORT for a NOT NULL constraint.
+            ("INSERT OR REPLACE INTO u VALUES (1, 'a'), (2, 'b')", true),
+            ("INSERT OR IGNORE INTO u VALUES (1, 'a'), (2, 'b')", false),
+            // `nextval` fails when its sequence is at its limit.
+            ("INSERT INTO t VALUES (nextval('s'), 1), (2, 3)", true),
+            // A function call can raise an error.
+            ("INSERT INTO t VALUES (abs(1), 1), (2, 3)", true),
+        ],
+    );
+    Ok(())
+}
+
+/// UPDATE and DELETE with RETURNING, conflict clauses and function calls.
+#[turso_macros::test]
+fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t (a, b);
+         CREATE TABLE u (x INTEGER PRIMARY KEY, y TEXT NOT NULL UNIQUE);",
+    )?;
+    assert_journal_decisions(
+        &conn,
+        &[
+            ("UPDATE t SET a = 1 RETURNING a", true),
+            ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING a", true),
+            ("UPDATE t SET a = abs(b)", true),
+            ("UPDATE u SET y = 'z'", true),
+            ("UPDATE OR IGNORE u SET y = 'z'", false),
+            ("UPDATE OR FAIL u SET y = 'z'", false),
+            ("UPDATE OR REPLACE u SET y = 'z'", true),
+            ("DELETE FROM t RETURNING a", true),
+            ("DELETE FROM t WHERE rowid = 1 RETURNING a", true),
+            ("DELETE FROM t WHERE abs(a) = 1", true),
+            // A DELETE does not check NOT NULL and UNIQUE constraints.
+            ("DELETE FROM u", false),
+        ],
+    );
+    Ok(())
+}
+
+/// A statement on the child or the parent table of a foreign key can abort
+/// while foreign keys are on.
+#[test]
+fn foreign_key_journal_decisions() {
+    let schema = "CREATE TABLE parent (id INTEGER PRIMARY KEY, v);
+         CREATE TABLE child (pid REFERENCES parent(id));
+         CREATE TABLE cascaded (pid REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);";
+    for (sql, with_foreign_keys, without_foreign_keys) in [
+        ("INSERT INTO child VALUES (1), (2)", true, false),
+        // An immediate violation halts before the row is written.
+        ("INSERT INTO child VALUES (1)", false, false),
+        ("UPDATE child SET pid = 2", true, false),
+        ("DELETE FROM child", true, false),
+        ("INSERT INTO parent (v) VALUES (1), (2)", true, false),
+        ("UPDATE parent SET v = 0", true, false),
+        // A new rowid can be the rowid of another row.
+        ("UPDATE parent SET id = id + 1", true, true),
+        ("DELETE FROM parent", true, false),
+        ("DELETE FROM parent WHERE id = 1", true, false),
+    ] {
+        assert_eq!(
+            needs_stmt_journal_after(&format!("PRAGMA foreign_keys = ON; {schema}"), sql),
+            with_foreign_keys,
+            "{sql} with foreign keys on"
+        );
+        assert_eq!(
+            needs_stmt_journal_after(schema, sql),
+            without_foreign_keys,
+            "{sql} with foreign keys off"
+        );
+    }
+}
+
+/// The maintenance of a materialized view computes its expressions after the
+/// row of the table is written, so a write to the table can abort, also for
+/// one row.
+#[test]
+fn materialized_view_journal_decisions() {
+    let db = TempDatabase::builder().with_views(true).build();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (a, b)").unwrap();
+    assert!(needs_stmt_journal(
+        &conn,
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t"
+    ));
+    conn.execute("CREATE MATERIALIZED VIEW mv AS SELECT a FROM t")
+        .unwrap();
+    assert_journal_decisions(
+        &conn,
+        &[
+            ("INSERT INTO t VALUES (1, 2)", true),
+            ("UPDATE t SET a = 1 WHERE rowid = 1", true),
+            ("DELETE FROM t WHERE rowid = 1", true),
+        ],
+    );
+}
+
+/// The statements that are not INSERT, UPDATE, DELETE or SELECT. A statement
+/// whose program starts a write transaction needs a statement journal. The
+/// others do not.
+#[turso_macros::test]
+fn other_statement_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t (a, b);
+         CREATE INDEX t_a ON t(a);
+         CREATE VIEW v AS SELECT a FROM t;
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;
+         CREATE SEQUENCE s;",
+    )?;
+    assert_journal_decisions(
+        &conn,
+        &[
+            ("CREATE TABLE n (a)", true),
+            ("CREATE TABLE IF NOT EXISTS t (a)", true),
+            ("CREATE TEMP TABLE n (a)", true),
+            ("CREATE TABLE n AS SELECT * FROM t", true),
+            ("CREATE INDEX n ON t(b)", true),
+            ("CREATE UNIQUE INDEX n ON t(b)", true),
+            ("DROP INDEX t_a", true),
+            ("DROP TABLE t", true),
+            ("DROP TABLE IF EXISTS n", true),
+            ("ALTER TABLE t ADD COLUMN c", true),
+            ("ALTER TABLE t ADD COLUMN c NOT NULL DEFAULT 1", true),
+            ("ALTER TABLE t RENAME TO n", true),
+            ("ALTER TABLE t RENAME COLUMN a TO n", true),
+            ("ALTER TABLE t DROP COLUMN b", true),
+            ("CREATE VIEW n AS SELECT 1", true),
+            ("DROP VIEW v", true),
+            (
+                "CREATE TRIGGER n AFTER INSERT ON t BEGIN SELECT 1; END",
+                true,
+            ),
+            ("DROP TRIGGER tr", true),
+            ("ANALYZE", true),
+            ("ANALYZE t", true),
+            ("REINDEX", true),
+            ("CREATE SEQUENCE n", true),
+            ("DROP SEQUENCE s", true),
+            ("PRAGMA user_version = 5", true),
+            ("PRAGMA user_version", false),
+            ("PRAGMA foreign_keys = ON", false),
+            ("PRAGMA table_info(t)", false),
+            ("PRAGMA integrity_check", false),
+            ("VACUUM", false),
+            ("BEGIN", false),
+            ("COMMIT", false),
+            ("SAVEPOINT n", false),
+            ("RELEASE n", false),
+            ("ROLLBACK", false),
+            ("ATTACH ':memory:' AS n", false),
+            ("DETACH n", false),
+        ],
+    );
+    Ok(())
+}
+
+/// `nextval` and `setval` write the table of a sequence, so a SELECT that
+/// calls them is a write statement, and it needs a statement journal.
+/// `currval` only reads.
+#[turso_macros::test]
+fn select_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a, b); CREATE SEQUENCE s;")?;
+    assert_journal_decisions(
+        &conn,
+        &[
+            ("SELECT * FROM t", false),
+            ("SELECT abs(a) FROM t", false),
+            ("SELECT nextval('s')", true),
+            ("SELECT nextval('s') FROM t", true),
+            ("SELECT setval('s', 5)", true),
+            ("SELECT currval('s')", false),
+        ],
+    );
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────
+// Triggers
+// ──────────────────────────────────────────────────────────
+
+/// The tables of the trigger tests. `t` fires the triggers. It has no
+/// constraints, so the analysis of a statement on `t` finds no case that can
+/// abort, and the triggers decide. An INSERT into `strict_log` can abort,
+/// because of its NOT NULL constraint, and an UPDATE of `uniq` can abort,
+/// because of its UNIQUE constraint. `log` has no constraints.
+const TRIGGER_TABLES: &str = "CREATE TABLE t (a, b);
+     CREATE TABLE log (x);
+     CREATE TABLE strict_log (x NOT NULL);
+     CREATE TABLE uniq (x UNIQUE);
+     CREATE TABLE parent (id INTEGER PRIMARY KEY);
+     CREATE TABLE child (pid REFERENCES parent(id));";
+
+/// Whether a multi-row INSERT into `t` needs a statement journal when `t`
+/// has an AFTER INSERT trigger with `body`.
+fn insert_with_trigger_needs_stmt_journal(body: &str) -> bool {
+    needs_stmt_journal_after(
+        &format!(
+            "PRAGMA foreign_keys = ON; {TRIGGER_TABLES}
+             CREATE TRIGGER tr AFTER INSERT ON t BEGIN {body} END;"
+        ),
+        "INSERT INTO t VALUES (1, 2), (3, 4)",
+    )
+}
+
+/// A trigger makes the statement that fires it need a statement journal only
+/// when the body of the trigger can abort. Each command of the body counts,
+/// not only the last one.
+#[test]
+fn trigger_body_decides_journal() {
+    for (body, can_abort) in [
+        ("SELECT 1;", false),
+        ("INSERT INTO log VALUES (new.a);", false),
+        ("INSERT INTO strict_log VALUES (new.a);", true),
+        ("UPDATE log SET x = new.a;", false),
+        ("UPDATE uniq SET x = new.a;", true),
+        ("DELETE FROM log WHERE x = new.a;", false),
+        // A DELETE of a parent row can abort while foreign keys are on.
+        ("DELETE FROM parent WHERE id = new.a;", true),
+        ("INSERT INTO log VALUES (abs(new.a));", true),
+        ("SELECT abs(new.a);", true),
+        ("SELECT RAISE(ABORT, 'no') WHERE new.a < 0;", true),
+        ("SELECT RAISE(FAIL, 'no') WHERE new.a < 0;", false),
+        ("SELECT RAISE(ROLLBACK, 'no') WHERE new.a < 0;", false),
+        ("SELECT RAISE(IGNORE) WHERE new.a < 0;", false),
+        (
+            "INSERT INTO strict_log VALUES (new.a); INSERT INTO log VALUES (new.a);",
+            true,
+        ),
+        (
+            "INSERT INTO log VALUES (new.a); INSERT INTO strict_log VALUES (new.a);",
+            true,
+        ),
+        ("INSERT INTO strict_log VALUES (new.a); SELECT 1;", true),
+        ("SELECT abs(new.a); INSERT INTO log VALUES (new.a);", true),
+        (
+            "INSERT INTO log VALUES (new.a); DELETE FROM log WHERE x = new.b;",
+            false,
+        ),
+        // The INSERT into `t` does not fire this trigger again.
+        ("INSERT INTO t VALUES (new.a + 1, 0);", false),
+    ] {
+        assert_eq!(
+            insert_with_trigger_needs_stmt_journal(body),
+            can_abort,
+            "{body}"
+        );
+    }
+}
+
+/// The body of a trigger decides for each event and each time of the trigger.
+#[test]
+fn trigger_body_decides_journal_for_each_event() {
+    for (trigger, firing) in [
+        ("BEFORE INSERT", "INSERT INTO t VALUES (1, 2), (3, 4)"),
+        ("AFTER INSERT", "INSERT INTO t VALUES (1, 2), (3, 4)"),
+        ("BEFORE UPDATE", "UPDATE t SET b = 0"),
+        ("AFTER UPDATE", "UPDATE t SET b = 0"),
+        ("BEFORE DELETE", "DELETE FROM t"),
+        ("AFTER DELETE", "DELETE FROM t"),
+    ] {
+        for (body, can_abort) in [
+            ("INSERT INTO log VALUES (1);", false),
+            ("INSERT INTO strict_log VALUES (1);", true),
+        ] {
+            assert_eq!(
+                needs_stmt_journal_after(
+                    &format!("{TRIGGER_TABLES} CREATE TRIGGER tr {trigger} ON t BEGIN {body} END;"),
+                    firing,
+                ),
+                can_abort,
+                "{firing} with {trigger} trigger {body}"
+            );
+        }
+    }
+}
+
+/// A trigger body that fires another trigger can abort when the body of the
+/// other trigger can abort.
+#[test]
+fn nested_trigger_body_decides_journal() {
+    for (inner_body, can_abort) in [
+        ("INSERT INTO log VALUES (new.x);", false),
+        ("INSERT INTO strict_log VALUES (new.x);", true),
+    ] {
+        assert_eq!(
+            needs_stmt_journal_after(
+                &format!(
+                    "{TRIGGER_TABLES} CREATE TABLE t2 (x);
+                     CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t2 VALUES (new.a); END;
+                     CREATE TRIGGER tr2 AFTER INSERT ON t2 BEGIN {inner_body} END;"
+                ),
+                "INSERT INTO t VALUES (1, 2), (3, 4)",
+            ),
+            can_abort,
+            "{inner_body}"
+        );
+    }
+}
+
+/// The statement computes the WHEN clause of a trigger itself, so a function
+/// call in the WHEN clause makes the statement need a statement journal, also
+/// when the body cannot abort.
+#[test]
+fn trigger_when_clause_decides_journal() {
+    for (when, can_abort) in [("new.a > 0", false), ("abs(new.a) > 0", true)] {
+        assert_eq!(
+            needs_stmt_journal_after(
+                &format!(
+                    "{TRIGGER_TABLES} CREATE TRIGGER tr AFTER INSERT ON t WHEN {when}
+                     BEGIN INSERT INTO log VALUES (new.a); END;"
+                ),
+                "INSERT INTO t VALUES (1, 2), (3, 4)",
+            ),
+            can_abort,
+            "{when}"
+        );
+    }
 }

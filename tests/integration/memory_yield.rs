@@ -317,7 +317,7 @@ fn overflow_delete_yields_for_header_validation_without_internal_step() {
 /// The trigger is mid-transaction cache spilling: a small page cache with
 /// spilling enabled and a single transaction that dirties far more pages
 /// than the cache can hold. The pager spills dirty pages to the WAL via
-/// `WalFile::append_frames_vectored`, which awaits the write with a blocking
+/// `WalFile::write_frames_before_commit`, which awaits the write with a blocking
 /// `io.drain_completions(...)` (core/storage/wal.rs) instead of yielding
 /// `StepResult::IO`. That blocking wait is the bug.
 ///

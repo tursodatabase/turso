@@ -14,11 +14,11 @@ use crate::select::select_for_table;
 #[derive(Debug, Clone)]
 pub struct CreateTableAsStatement {
     /// Whether to use IF NOT EXISTS clause.
-    pub if_not_exists: bool,
+    if_not_exists: bool,
     /// Table name.
-    pub table_name: String,
+    table_name: String,
     /// SELECT statement as string.
-    pub select_sql: String,
+    select_sql: String,
 }
 
 impl fmt::Display for CreateTableAsStatement {

@@ -27,8 +27,6 @@ pub enum FunctionCategory {
     Blob,
     /// Aggregate functions (COUNT, SUM, AVG, etc.)
     Aggregate,
-    /// Array functions (array_length, array_append, etc.)
-    Array,
     /// Miscellaneous functions
     Other,
 }
@@ -40,23 +38,23 @@ pub struct FunctionDef {
     pub name: &'static str,
     /// The expected argument types. `None` means any type is accepted.
     /// For variadic functions, the last type is repeated.
-    pub arg_types: &'static [Option<DataType>],
+    pub(crate) arg_types: &'static [Option<DataType>],
     /// Minimum number of arguments.
-    pub min_args: usize,
+    min_args: usize,
     /// Maximum number of arguments.
-    pub max_args: usize,
+    max_args: usize,
     /// The return type. `None` means the return type depends on arguments (first arg type).
     pub return_type: Option<DataType>,
     /// The function category.
     pub category: FunctionCategory,
     /// Whether this is an aggregate function.
-    pub is_aggregate: bool,
+    is_aggregate: bool,
     /// Whether this is a window function.
-    pub is_window: bool,
+    is_window: bool,
     /// Whether this function is deterministic (same inputs always give same output).
     pub is_deterministic: bool,
     /// Maximum value for integer arguments (for functions like ZEROBLOB that allocate memory).
-    pub int_arg_max: Option<i64>,
+    pub(crate) int_arg_max: Option<i64>,
 }
 
 impl FunctionDef {
@@ -85,7 +83,7 @@ impl FunctionDef {
     }
 
     /// Set the arity for variadic functions.
-    pub const fn arity(mut self, min: usize, max: usize) -> Self {
+    const fn arity(mut self, min: usize, max: usize) -> Self {
         self.min_args = min;
         self.max_args = max;
         self
@@ -104,25 +102,25 @@ impl FunctionDef {
     }
 
     /// Mark as an aggregate function.
-    pub const fn aggregate(mut self) -> Self {
+    const fn aggregate(mut self) -> Self {
         self.is_aggregate = true;
         self
     }
 
     /// Mark as non-deterministic.
-    pub const fn non_deterministic(mut self) -> Self {
+    const fn non_deterministic(mut self) -> Self {
         self.is_deterministic = false;
         self
     }
 
     /// Set maximum value for integer arguments (for functions that allocate memory).
-    pub const fn int_arg_max(mut self, max: i64) -> Self {
+    const fn int_arg_max(mut self, max: i64) -> Self {
         self.int_arg_max = Some(max);
         self
     }
 
     /// Get the number of arguments to generate for this function.
-    pub fn arg_count(&self, ctx: &mut Context) -> usize {
+    pub(crate) fn arg_count(&self, ctx: &mut Context) -> usize {
         if self.min_args == self.max_args {
             self.min_args
         } else {
@@ -132,7 +130,7 @@ impl FunctionDef {
 
     /// Get the expected type for argument at the given position.
     /// Returns None if any type is acceptable.
-    pub fn arg_type_at(&self, pos: usize) -> Option<DataType> {
+    pub(crate) fn arg_type_at(&self, pos: usize) -> Option<DataType> {
         if self.arg_types.is_empty() {
             None
         } else if pos < self.arg_types.len() {
@@ -344,52 +342,10 @@ pub static SCALAR_FUNCTIONS: &[FunctionDef] = &[
         .returns(DataType::Integer)
         .category(FunctionCategory::Other)
         .non_deterministic(),
-    // =========================================================================
-    // Array functions
-    // =========================================================================
-    FunctionDef::new("ARRAY_LENGTH")
-        .args(&[ANY])
-        .returns(DataType::Integer)
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_APPEND")
-        .args(&[ANY, ANY])
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_PREPEND")
-        .args(&[ANY, ANY])
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_CAT")
-        .args(&[ANY, ANY])
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_CONTAINS")
-        .args(&[ANY, ANY])
-        .returns(DataType::Integer)
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_POSITION")
-        .args(&[ANY, ANY])
-        .returns(DataType::Integer)
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_REMOVE")
-        .args(&[ANY, ANY])
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_TO_STRING")
-        .args(&[ANY, TEXT])
-        .returns(DataType::Text)
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_SLICE")
-        .args(&[ANY, INT, INT])
-        .category(FunctionCategory::Array),
-    FunctionDef::new("STRING_TO_ARRAY")
-        .args(&[TEXT, TEXT])
-        .arity(2, 3)
-        .category(FunctionCategory::Array),
-    FunctionDef::new("ARRAY_CONTAINS_ALL")
-        .args(&[ANY, ANY])
-        .returns(DataType::Integer)
-        .category(FunctionCategory::Array),
 ];
 
 /// All built-in aggregate functions.
-pub static AGGREGATE_FUNCTIONS: &[FunctionDef] = &[
+pub(crate) static AGGREGATE_FUNCTIONS: &[FunctionDef] = &[
     FunctionDef::new("COUNT")
         .args(&[ANY])
         .returns(DataType::Integer)
@@ -420,10 +376,6 @@ pub static AGGREGATE_FUNCTIONS: &[FunctionDef] = &[
         .returns(DataType::Text)
         .category(FunctionCategory::Aggregate)
         .aggregate(),
-    FunctionDef::new("ARRAY_AGG")
-        .args(&[ANY])
-        .category(FunctionCategory::Array)
-        .aggregate(),
 ];
 
 /// Get all scalar functions (non-aggregate, non-window).
@@ -450,11 +402,10 @@ pub fn aggregate_functions() -> impl Iterator<Item = &'static FunctionDef> {
     AGGREGATE_FUNCTIONS.iter()
 }
 
-pub fn aggregate_result_depends_on_input_order(name: &str) -> bool {
+pub(crate) fn aggregate_result_depends_on_input_order(name: &str) -> bool {
     [
         "GROUP_CONCAT",
         "STRING_AGG",
-        "ARRAY_AGG",
         "JSON_GROUP_ARRAY",
         "JSONB_GROUP_ARRAY",
         "JSON_GROUP_OBJECT",
@@ -483,13 +434,13 @@ pub struct PgFunctionDef {
     pub name: &'static str,
     pub params: &'static [PgParam],
     /// Whether the call can repeat the last parameter.
-    pub variadic: bool,
+    pub(crate) variadic: bool,
     /// The types the call can return. A function with a `PgParam::Result`
     /// parameter returns the type of that argument, which is one of these.
     pub returns: &'static [DataType],
     /// The known gap that a call hits, if any. The function is generated
     /// only when the policy does not avoid that gap.
-    pub gap: Option<KnownGap>,
+    pub(crate) gap: Option<KnownGap>,
 }
 
 impl PgFunctionDef {
@@ -660,7 +611,9 @@ pub static PG_SCALAR_FUNCTIONS: &[PgFunctionDef] = &[
 
 /// The PostgreSQL scalar functions that can return `data_type`, generated
 /// or not.
-pub fn pg_functions_returning(data_type: DataType) -> impl Iterator<Item = &'static PgFunctionDef> {
+pub(crate) fn pg_functions_returning(
+    data_type: DataType,
+) -> impl Iterator<Item = &'static PgFunctionDef> {
     PG_SCALAR_FUNCTIONS
         .iter()
         .filter(move |function| function.returns.contains(&data_type))
@@ -686,10 +639,10 @@ pub struct PgAggregateDef {
     pub accepts: &'static [DataType],
     pub result: PgAggregateResult,
     /// Whether the result depends on the order of the input rows.
-    pub order_dependent: bool,
+    pub(crate) order_dependent: bool,
     /// The known gap that a call hits, if any. The aggregate is generated
     /// only when the policy does not avoid that gap.
-    pub gap: Option<KnownGap>,
+    pub(crate) gap: Option<KnownGap>,
 }
 
 impl PgAggregateDef {
@@ -724,7 +677,7 @@ impl PgAggregateDef {
     }
 
     /// The type of the result for an argument of type `argument`.
-    pub fn result_type(&self, argument: DataType) -> DataType {
+    pub(crate) fn result_type(&self, argument: DataType) -> DataType {
         match self.result {
             PgAggregateResult::Fixed(data_type) => data_type,
             PgAggregateResult::Argument => argument,
@@ -736,10 +689,7 @@ impl PgAggregateDef {
                 | DataType::Boolean
                 | DataType::Blob
                 | DataType::Null
-                | DataType::Any
-                | DataType::IntegerArray
-                | DataType::RealArray
-                | DataType::TextArray => DataType::Numeric,
+                | DataType::Any => DataType::Numeric,
             },
         }
     }
@@ -852,7 +802,6 @@ mod tests {
         for name in [
             "GROUP_CONCAT",
             "STRING_AGG",
-            "ARRAY_AGG",
             "JSON_GROUP_ARRAY",
             "JSONB_GROUP_ARRAY",
             "JSON_GROUP_OBJECT",

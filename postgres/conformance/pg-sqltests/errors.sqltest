@@ -153,7 +153,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:values"
 test error-unsupported-values-in-a-set-operation {
     VALUES (1) UNION VALUES (2) ORDER BY 1;
 }
@@ -161,8 +160,6 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:create-function"
 test error-unsupported-function-cost-with-underscores {
@@ -182,15 +179,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:array-slice"
 test error-unsupported-array-slice-without-lower-bound {
     SELECT (ARRAY[1, 2, 3])[:2];
 }
 expect {
     {1,2}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:from-function"
 test error-unsupported-coalesce-in-from {
@@ -276,6 +270,35 @@ test error-on-conflict-assigns-a-column-twice {
     INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2, a = 3;
 }
 @sqlstate 42601
+expect error {}
+
+# ExecConstraints checks the CHECK constraints before ExecInsertIndexTuples
+# checks the keys. So a row that fails a CHECK and also has a duplicate key
+# gives the CHECK error, also when tursopg keeps the key as the rowid.
+test error-update-of-integer-key-checks-check-before-key {
+    CREATE TABLE t (id integer PRIMARY KEY, v double precision CHECK (v > 0.0));
+    INSERT INTO t VALUES (1, 1.0), (2, 1.0);
+    UPDATE t SET id = 2, v = -1.0 WHERE id = 1;
+}
+@sqlstate 23514
+expect error {}
+
+test error-update-of-bigint-key-checks-check-before-key {
+    CREATE TABLE t (id bigint PRIMARY KEY, v double precision CHECK (v > 0.0));
+    INSERT INTO t VALUES (1, 1.0), (2, 1.0);
+    UPDATE t SET id = 2, v = -1.0 WHERE id = 1;
+}
+@sqlstate 23514
+expect error {}
+
+test error-update-from-of-integer-key-checks-check-before-key {
+    CREATE TABLE t (id integer PRIMARY KEY, v double precision CHECK (v > 0.0));
+    CREATE TABLE src (k integer, nid integer, nv double precision);
+    INSERT INTO t VALUES (1, 1.0), (2, 1.0);
+    INSERT INTO src VALUES (1, 2, -1.0);
+    UPDATE t SET id = src.nid, v = src.nv FROM src WHERE t.id = src.k;
+}
+@sqlstate 23514
 expect error {}
 
 @compat-gap "syntax:copy"

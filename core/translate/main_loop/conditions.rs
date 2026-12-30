@@ -31,8 +31,9 @@ pub(super) struct TermPlacements<'a> {
     table_references: &'a TableReferences,
     join_order: &'a [JoinOrderMember],
     predicates: &'a [WhereTerm],
-    /// One [TermPlacement] for each term of `predicates`.
-    terms: Vec<TermPlacement>,
+    /// One [TermPlacement] for each term of `predicates`. The list keeps the
+    /// term of a query with one term, such as a lookup by key, inline.
+    terms: smallvec::SmallVec<[TermPlacement; 1]>,
     /// Whether a table has an index method that can evaluate a term (see
     /// [crate::translate::optimizer::plan_index_method_predicate]). It is
     /// found when the first term is emitted: a term that a seek uses is not

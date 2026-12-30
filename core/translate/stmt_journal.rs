@@ -13,6 +13,9 @@
 //! - **isMultiWrite**: the statement may modify more than one row (or more than
 //!   one table, e.g. FK counter + data table). A single-row write is atomic —
 //!   either all writes happen or none do — so no partial state to roll back.
+//!   Thus the code of such a statement must do everything that can fail before
+//!   its first write: the constraint checks, the key expressions and the
+//!   conditions of the indexes, and the records of the indexes and of the table.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
@@ -29,12 +32,12 @@ use crate::ast::{ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
-use crate::translate::trigger_exec::has_triggers_including_temp;
+use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
 
 /// Check whether any DDL-level constraint (IPK or index) uses REPLACE.
-pub(crate) fn any_index_or_ipk_has_replace(
+pub(super) fn any_index_or_ipk_has_replace(
     rowid_alias_conflict: Option<ResolveType>,
     mut indexes: impl Iterator<Item = Option<ResolveType>>,
 ) -> bool {
@@ -46,7 +49,7 @@ pub(crate) fn any_index_or_ipk_has_replace(
 ///
 /// When a statement-level override exists, only the statement conflict mode matters.
 /// Otherwise, both the PK's DDL mode and each index's DDL mode are checked.
-pub(crate) fn any_effective_replace(
+pub(super) fn any_effective_replace(
     has_statement_conflict: bool,
     statement_conflict: ResolveType,
     rowid_alias_conflict: Option<ResolveType>,
@@ -61,7 +64,7 @@ pub(crate) fn any_effective_replace(
 
 /// Returns true if foreign key constraints are on and the table is the child or
 /// the parent of a foreign key (what sqlite3FkRequired returns for a DELETE).
-pub(crate) fn table_has_fks(
+pub(super) fn table_has_fks(
     connection: &crate::Connection,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -108,7 +111,7 @@ fn any_index_method<'a>(mut indexes: impl Iterator<Item = &'a Arc<crate::schema:
 ///
 /// IGNORE and FAIL never trigger statement-level ABORT.
 /// Each index is represented as `(on_conflict, is_unique)`.
-pub(crate) fn constraint_may_abort(
+fn constraint_may_abort(
     has_statement_conflict: bool,
     statement_conflict: ResolveType,
     rowid_alias_conflict: Option<ResolveType>,
@@ -151,7 +154,7 @@ pub(crate) fn constraint_may_abort(
 /// from the table schema and resolver. The caller provides INSERT-specific flags
 /// that come from the emitter's own analysis.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn set_insert_stmt_journal_flags(
+pub(super) fn set_insert_stmt_journal_flags(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -241,7 +244,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
 }
 
 /// Set multi_write / may_abort for UPDATE statements.
-pub(crate) fn set_update_stmt_journal_flags(
+pub(super) fn set_update_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &UpdatePlan,
     resolver: &Resolver,
@@ -259,20 +262,15 @@ pub(crate) fn set_update_stmt_journal_flags(
         .iter()
         .map(|set_clause| set_clause.column_index)
         .try_collect()?;
-    let updated_col_names: Vec<_> = plan
-        .set_clauses
-        .iter()
-        .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-        .try_collect()?;
     let has_triggers = has_triggers_including_temp(
         resolver,
         namespace,
         TriggerEvent::Update,
-        Some(&updated_col_names),
+        Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(connection, resolver, namespace, &btree_table.name.key());
+    let has_fks = table_has_fks(connection, resolver, namespace, btree_table.name.as_str());
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
@@ -344,7 +342,7 @@ pub(crate) fn set_update_stmt_journal_flags(
 
 /// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
 /// or it may change a parent key that another table references (sqlite3FkRequired).
-pub(crate) fn update_checks_fks(
+pub(super) fn update_checks_fks(
     connection: &Connection,
     resolver: &Resolver,
     plan: &UpdatePlan,
@@ -372,11 +370,10 @@ pub(crate) fn update_checks_fks(
 }
 
 /// Set multi_write / may_abort for DELETE statements.
-pub(crate) fn set_delete_stmt_journal_flags(
+pub(super) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
     let Some(target_table) = plan.table_references.joined_tables().first() else {
         crate::bail_parse_error!("DELETE should have one target table");
@@ -385,12 +382,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         return Ok(()); // Virtual table — keep conservative defaults.
     };
     let has_triggers = plan.safety.reasons.contains(&DmlSafetyReason::Trigger);
-    let has_fks = table_has_fks(
-        connection,
-        resolver,
-        target_table.namespace,
-        &btree_table.name.key(),
-    );
+    let has_fks = plan.checks_fks;
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.

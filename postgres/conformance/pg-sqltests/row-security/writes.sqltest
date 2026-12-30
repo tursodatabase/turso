@@ -541,6 +541,28 @@ expect {
     2
 }
 
+# Both policies use the same sequence to make their order observable.
+test delete-plans-the-subquery-policy-before-the-target-policy {
+    CREATE ROLE rw_delete_reader;
+    CREATE SEQUENCE rw_delete_calls;
+    CREATE TABLE rw_delete_docs (id INT PRIMARY KEY);
+    INSERT INTO rw_delete_docs VALUES (1);
+    ALTER TABLE rw_delete_docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read_docs ON rw_delete_docs FOR SELECT
+        USING ((SELECT nextval('rw_delete_calls')) > 0);
+    CREATE POLICY delete_first ON rw_delete_docs FOR DELETE
+        USING ((SELECT nextval('rw_delete_calls')) = 1);
+    GRANT SELECT, DELETE ON rw_delete_docs TO rw_delete_reader;
+    GRANT USAGE ON SEQUENCE rw_delete_calls TO rw_delete_reader;
+    SET ROLE rw_delete_reader;
+    DELETE FROM rw_delete_docs WHERE id IN (SELECT id FROM rw_delete_docs);
+    RESET ROLE;
+    SELECT id FROM rw_delete_docs;
+}
+expect {
+    1
+}
+
 # INSERT ... ON CONFLICT DO UPDATE checks the row that conflicts against the
 # USING conditions of the UPDATE and SELECT policies, and fails instead of
 # skipping it, and checks the row the update writes like an UPDATE does.

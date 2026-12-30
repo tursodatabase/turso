@@ -46,8 +46,8 @@ impl Runner {
 /// applies to all runners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skip {
-    pub runners: Option<Vec<Runner>>,
-    pub reason: String,
+    runners: Option<Vec<Runner>>,
+    reason: String,
 }
 
 /// Returns the reason of the last skip that applies to the runner.
@@ -74,12 +74,12 @@ pub struct Test {
     /// Line of the `test` keyword (1-based).
     pub line: usize,
     /// `@skip` lines before the test.
-    pub skips: Vec<Skip>,
-    pub items: Vec<Item>,
+    pub(crate) skips: Vec<Skip>,
+    pub(crate) items: Vec<Item>,
 }
 
 #[derive(Debug, Clone)]
-pub enum Item {
+pub(crate) enum Item {
     Step(Step),
     /// `step <task> [N]`: advance a task by N yields (default 1).
     Advance {
@@ -102,29 +102,29 @@ pub enum Item {
 }
 
 #[derive(Debug, Clone)]
-pub struct Step {
+pub(crate) struct Step {
     /// Line of the step (1-based).
-    pub line: usize,
-    pub target: Target,
-    pub command: Command,
+    pub(crate) line: usize,
+    pub(crate) target: Target,
+    pub(crate) command: Command,
     /// `<step> &name`: run the step as a task with this name.
-    pub task: Option<String>,
-    pub expect: Option<Expect>,
+    pub(crate) task: Option<String>,
+    pub(crate) expect: Option<Expect>,
 }
 
 /// The actor that runs a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
+pub(crate) enum Target {
     /// The database on the sync server, reached through `/v2/pipeline`.
     Server,
     /// A connection of a sync client. `connection` is `main` when the step does not name one.
     Client { client: String, connection: String },
 }
 
-pub const DEFAULT_CONNECTION: &str = "main";
+pub(crate) const DEFAULT_CONNECTION: &str = "main";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
+pub(crate) enum Command {
     /// Open the client's local database and bootstrap it from the server. With `ungated`,
     /// the connections of the client do not check the sync busy gate of the SDK (as in the
     /// JavaScript binding), so they can run statements while a pull runs.
@@ -146,7 +146,7 @@ pub enum Command {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Expect {
+pub(crate) enum Expect {
     Rows {
         rows: Vec<String>,
         unordered: bool,
@@ -165,7 +165,7 @@ pub enum Expect {
 impl Expect {
     /// Removes the alternatives that do not apply to the runner. `None` when no alternative
     /// applies: then the step must succeed, as a step without `expect`.
-    pub fn for_runner(&self, runner: Runner) -> Option<Expect> {
+    pub(crate) fn for_runner(&self, runner: Runner) -> Option<Expect> {
         match self {
             Expect::Only { runners, expect } => {
                 if runners.contains(&runner) {
@@ -607,7 +607,7 @@ fn take_runner_tags(text: &str, line_no: usize) -> Result<(String, Option<Vec<Ru
     Ok((rest, Some(runners)))
 }
 
-pub fn command_name(command: &Command) -> &'static str {
+pub(crate) fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init { .. } => "init",
         Command::Exec(_) => "exec",

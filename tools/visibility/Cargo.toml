@@ -1,0 +1,20 @@
+# Copyright 2026 the Turso authors. All rights reserved. MIT license.
+
+# The tool links to the compiler (`rustc-dev`), so it is not a member of the
+# main workspace. `scripts/lint/visibility.sh` builds and runs it.
+[workspace]
+
+[package]
+name = "turso-visibility"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Finds the items that a branch adds or changes and that have more visibility than their uses need"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.140"
+
+[package.metadata.rust-analyzer]
+rustc_private = true

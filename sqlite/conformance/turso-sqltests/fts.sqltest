@@ -26,6 +26,27 @@ expect {
 }
 
 @backend cli
+test fts-russian-stem {
+    CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX notes_ru_stem ON notes USING fts(body) WITH (tokenizer = 'ru_stem');
+    INSERT INTO notes VALUES (1, 'Красивая машина'), (2, 'Пользуюсь машинами');
+    SELECT id FROM notes WHERE fts_match(body, 'машиной') ORDER BY id;
+    SELECT id FROM notes WHERE fts_match(body, 'МАШИНАМИ') ORDER BY id;
+    SELECT fts_score(body, 'машиной') > 0 FROM notes WHERE fts_match(body, 'машиной') AND id = 1;
+    SELECT fts_highlight(body, '<b>', '</b>', 'машина') FROM notes WHERE id = 1;
+    SELECT fts_highlight(body, '<b>', '</b>', 'машиной') FROM notes WHERE id = 1;
+}
+expect {
+    1
+    2
+    1
+    2
+    1
+    Красивая <b>машина</b>
+    Красивая машина
+}
+
+@backend cli
 test fts-delete-where-match {
     CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT);
     CREATE INDEX t_idx ON t USING fts (x);

@@ -1,7 +1,6 @@
 use crate::util::trim_ascii_whitespace;
 use crate::{turso_debug_assert, types::AsValueRef, Value, ValueRef};
 
-pub mod decimal;
 pub mod double;
 
 use double::Double;
@@ -85,78 +84,59 @@ impl Numeric {
     }
 
     #[inline]
-    pub fn to_f64(&self) -> f64 {
+    pub(crate) fn to_f64(self) -> f64 {
         match self {
-            Numeric::Integer(v) => *v as _,
-            Numeric::Float(v) => (*v).into(),
+            Numeric::Integer(v) => v as _,
+            Numeric::Float(v) => v.into(),
         }
     }
 
     #[inline]
-    pub fn to_bool(&self) -> bool {
+    pub fn to_bool(self) -> bool {
         match self {
             Numeric::Integer(0) => false,
-            Numeric::Float(real) if *real == 0.0 => false,
+            Numeric::Float(real) if real == 0.0 => false,
             _ => true,
         }
     }
 
     #[inline]
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_add(rhs) {
-                None => Numeric::Float(lhs.into()).checked_add(Numeric::Float(rhs.into())),
-                Some(i) => Some(Numeric::Integer(i)),
-            },
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs + rhs)),
-            (f @ Numeric::Float(_), Numeric::Integer(i))
-            | (Numeric::Integer(i), f @ Numeric::Float(_)) => {
-                f.checked_add(Numeric::Float(i.into()))
-            }
-        }
+        Some(self.arithmetic(rhs, i64::checked_add, |lhs, rhs| lhs + rhs))
     }
 
     #[inline]
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs - rhs)),
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_sub(rhs) {
-                None => Numeric::Float(lhs.into()).checked_sub(Numeric::Float(rhs.into())),
-                Some(i) => Some(Numeric::Integer(i)),
-            },
-            (f @ Numeric::Float(_), Numeric::Integer(i)) => f.checked_sub(Numeric::Float(i.into())),
-            (Numeric::Integer(i), f @ Numeric::Float(_)) => Numeric::Float(i.into()).checked_sub(f),
-        }
+        Some(self.arithmetic(rhs, i64::checked_sub, |lhs, rhs| lhs - rhs))
     }
 
     #[inline]
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs * rhs)),
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_mul(rhs) {
-                None => Numeric::Float(lhs.into()).checked_mul(Numeric::Float(rhs.into())),
-                Some(i) => Some(Numeric::Integer(i)),
-            },
-            (f @ Numeric::Float(_), Numeric::Integer(i))
-            | (Numeric::Integer(i), f @ Numeric::Float(_)) => {
-                f.checked_mul(Numeric::Float(i.into()))
-            }
-        }
+        Some(self.arithmetic(rhs, i64::checked_mul, |lhs, rhs| lhs * rhs))
     }
 
+    /// `None` for a zero divisor.
     #[inline]
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => {
-                (rhs != 0.0).then(|| Numeric::Float(lhs / rhs))
+        rhs.to_bool()
+            .then(|| self.arithmetic(rhs, i64::checked_div, |lhs, rhs| lhs / rhs))
+    }
+
+    /// Two integers have an integer result if it fits in an i64. All other results are REAL.
+    /// This function does not call itself, so that the compiler can inline it.
+    #[inline(always)]
+    fn arithmetic(
+        self,
+        rhs: Self,
+        integers: fn(i64, i64) -> Option<i64>,
+        reals: fn(f64, f64) -> f64,
+    ) -> Self {
+        if let (Numeric::Integer(lhs), Numeric::Integer(rhs)) = (self, rhs) {
+            if let Some(result) = integers(lhs, rhs) {
+                return Numeric::Integer(result);
             }
-            (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_div(rhs) {
-                None => Numeric::Float(lhs.into()).checked_div(Numeric::Float(rhs.into())),
-                Some(v) => Some(Numeric::Integer(v)),
-            },
-            (f @ Numeric::Float(_), Numeric::Integer(i)) => f.checked_div(Numeric::Float(i.into())),
-            (Numeric::Integer(i), f @ Numeric::Float(_)) => Numeric::Float(i.into()).checked_div(f),
         }
+        Numeric::Float(Double::new(reals(self.to_f64(), rhs.to_f64())))
     }
 }
 
@@ -431,13 +411,13 @@ const MAX_EXACT: u64 = u64::MAX << 11;
 pub struct DoubleDouble(pub f64, pub f64);
 
 impl DoubleDouble {
-    pub const E100: Self = DoubleDouble(1.0e+100, -1.590_289_110_975_991_8e83);
-    pub const E10: Self = DoubleDouble(1.0e+10, 0.0);
-    pub const E1: Self = DoubleDouble(1.0e+01, 0.0);
+    const E100: Self = DoubleDouble(1.0e+100, -1.590_289_110_975_991_8e83);
+    const E10: Self = DoubleDouble(1.0e+10, 0.0);
+    const E1: Self = DoubleDouble(1.0e+01, 0.0);
 
-    pub const NEG_E100: Self = DoubleDouble(1.0e-100, -1.999_189_980_260_288_3e-117);
-    pub const NEG_E10: Self = DoubleDouble(1.0e-10, -3.643_219_731_549_774e-27);
-    pub const NEG_E1: Self = DoubleDouble(1.0e-01, -5.551_115_123_125_783e-18);
+    const NEG_E100: Self = DoubleDouble(1.0e-100, -1.999_189_980_260_288_3e-117);
+    const NEG_E10: Self = DoubleDouble(1.0e-10, -3.643_219_731_549_774e-27);
+    const NEG_E1: Self = DoubleDouble(1.0e-01, -5.551_115_123_125_783e-18);
 }
 
 impl From<u64> for DoubleDouble {
@@ -524,14 +504,14 @@ pub fn str_to_i64(input: impl AsRef<str>) -> Option<i64> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum IntOverflow {
+enum IntOverflow {
     Positive,
     Negative,
 }
 
 /// Like [`str_to_i64`] but distinguishes overflow from a successful parse.
 /// Returns `Err(_)` when the leading numeric prefix does not fit in i64.
-pub fn str_to_i64_checked(input: impl AsRef<str>) -> Result<i64, IntOverflow> {
+fn str_to_i64_checked(input: impl AsRef<str>) -> Result<i64, IntOverflow> {
     let input = trim_ascii_whitespace(input.as_ref());
 
     let mut iter = input.chars().enumerate().peekable();
@@ -665,16 +645,16 @@ const SIGNIFICAND_DIGIT_LIMIT: u64 = (u64::MAX - 9) / 10;
 /// sqlite3AtoF reads them.
 pub(crate) struct ScannedSignificand {
     /// The leading digits, as many as sqlite3AtoF keeps.
-    pub significand: u64,
+    pub(crate) significand: u64,
     /// The power of ten to multiply `significand` by: plus one for each dropped
     /// digit before the decimal point and minus one for each kept digit after it.
-    pub exponent: i32,
+    pub(crate) exponent: i32,
     /// True when there is a digit before the decimal point.
-    pub has_integer_digits: bool,
+    pub(crate) has_integer_digits: bool,
     /// True when there is a decimal point after the integer digits.
-    pub has_decimal_point: bool,
+    pub(crate) has_decimal_point: bool,
     /// True when there is a digit after the decimal point.
-    pub has_fraction_digits: bool,
+    pub(crate) has_fraction_digits: bool,
     /// The position after the last digit or the decimal point.
     pub end: usize,
 }
@@ -804,7 +784,7 @@ pub(crate) fn significand_exponent_to_f64(
     }
 }
 
-pub fn round_half_away_from_zero_tie(f: f64, precision: usize) -> Option<f64> {
+pub(crate) fn round_half_away_from_zero_tie(f: f64, precision: usize) -> Option<f64> {
     use num_traits::Float;
 
     let (m, k, sign): (u64, i16, i8) = f.integer_decode();
@@ -1158,7 +1138,7 @@ pub(crate) const DIGIT_PAIRS: &str = "\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
 
-pub fn format_float_for_quote(v: f64) -> String {
+pub(crate) fn format_float_for_quote(v: f64) -> String {
     if v.is_nan() {
         return "NULL".to_string();
     }

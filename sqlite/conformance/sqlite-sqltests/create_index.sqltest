@@ -326,3 +326,58 @@ test create-index-expression-qualified-with-another-attached-database {
 expect error {
     no such column: main\.t2\.b
 }
+
+# The buffer of the sorter is as large as the cache, which has at least 200 pages. With pages of
+# 512 bytes, each CREATE INDEX writes sorted chunks to disk. The entries of one key come from all
+# chunks, and the index must hold them in the order of their rowids.
+@cross-check-integrity
+test create-index-orders-duplicates-of-spilled-chunks-by-rowid {
+    PRAGMA page_size = 512;
+    PRAGMA cache_size = 5;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+    INSERT INTO t
+    SELECT value,
+        CASE value % 4 WHEN 0 THEN NULL ELSE printf('%0100d', value % 4) END,
+        CASE value % 3 WHEN 0 THEN 'Abc' WHEN 1 THEN 'aBC' ELSE 'zz' END
+    FROM generate_series(1, 3000);
+    CREATE INDEX t_a ON t(a);
+    CREATE INDEX t_ba ON t(b COLLATE NOCASE DESC, a DESC);
+    CREATE INDEX t_partial ON t(a) WHERE a IS NOT NULL;
+    CREATE UNIQUE INDEX t_unique ON t(a, b, id);
+
+    SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_a WHERE a IS NULL LIMIT 4);
+    SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_ba WHERE b = 'ABC' COLLATE NOCASE AND a = printf('%0100d', 3) LIMIT 4);
+    SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_partial WHERE a = printf('%0100d', 2) LIMIT 4);
+    PRAGMA integrity_check;
+}
+expect {
+    4,8,12,16
+    3,7,15,19
+    2,6,10,14
+    ok
+}
+
+# SQLite gives the same number of pages. CREATE INDEX appends the sorted entries, and each page
+# must stay full when the next page starts.
+@skip-if mvcc "page_count not implemented for mvcc"
+test create-index-fills-its-pages {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, c TEXT);
+    INSERT INTO t
+    SELECT value, (value * 7919) % 10007, 'name ' || ((value * 31) % 5000) || ' of the row'
+    FROM generate_series(1, 5000);
+    PRAGMA page_count;
+    CREATE INDEX t_a ON t(a);
+    PRAGMA page_count;
+    CREATE INDEX t_c ON t(c, a);
+    PRAGMA page_count;
+    CREATE UNIQUE INDEX t_id ON t(id);
+    PRAGMA page_count;
+    PRAGMA integrity_check;
+}
+expect {
+    40
+    54
+    93
+    107
+    ok
+}

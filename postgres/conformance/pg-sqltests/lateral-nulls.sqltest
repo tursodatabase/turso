@@ -1,0 +1,34 @@
+@database :memory:
+
+# Window functions over or inside a LATERAL subquery, through the PostgreSQL
+# frontend (tursopg). The expected rows are PostgreSQL 18.7's. tursopg refuses
+# window function calls with 0A000 (FIXME(pg-window)), so each test is a gap
+# test. The same SQL runs through the SQLite frontend in
+# sqlite/conformance/turso-sqltests/lateral-nulls.sqltest.
+
+setup data {
+    CREATE TABLE n1(id INT, a INT, b TEXT);
+    CREATE TABLE n2(a INT, c INT);
+    INSERT INTO n1 VALUES (1, 1, 'p'), (2, NULL, 'q'), (3, 2, NULL), (4, NULL, NULL), (5, 3, 'r');
+    INSERT INTO n2 VALUES (1, 10), (NULL, 20), (2, NULL), (2, 30), (3, 40), (NULL, NULL);
+}
+
+@setup data
+@compat-gap "syntax:window-function"
+test null-outer-value-in-a-window-partition {
+    SELECT n1.id, s.c, s.r FROM n1, LATERAL (SELECT c, rank() OVER (ORDER BY c NULLS FIRST) AS r FROM n2 WHERE n2.a = n1.a OR (n2.a IS NULL AND n1.a IS NULL)) AS s ORDER BY 1, 3;
+}
+expect {
+    1|10|1
+    2||1
+    2|20|2
+    3||1
+    3|30|2
+    4||1
+    4|20|2
+    5|40|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function rank\(\) is not supported
+}

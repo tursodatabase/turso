@@ -155,10 +155,15 @@ fn test_search_path_decides_where_names_are_looked_up_and_created() {
     assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM aux.u"), 0);
 
     conn.set_search_path(Some(vec!["missing".to_string()]));
-    let Err(LimboError::ParseError(message)) = conn.execute("CREATE TABLE v(z INTEGER)") else {
-        panic!("CREATE without a namespace needs a database in the search path");
-    };
-    assert_eq!(message, "no schema has been selected to create in");
+    let error = conn.execute("CREATE TABLE v(z INTEGER)").unwrap_err();
+    assert!(
+        matches!(error, LimboError::NoSchemaToCreateIn),
+        "CREATE without a namespace needs a database in the search path: {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "no schema has been selected to create in"
+    );
     conn.execute("DROP TABLE IF EXISTS t").unwrap();
 
     conn.set_search_path(None);

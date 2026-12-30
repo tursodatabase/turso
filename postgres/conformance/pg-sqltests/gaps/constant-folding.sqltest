@@ -1,0 +1,51 @@
+# PostgreSQL simplifies each expression when it plans the statement
+# (eval_const_expressions in clauses.c): it folds each call of an immutable
+# function with constant arguments, so a constant that fails fails the
+# statement even when no row is read. tursopg folds no call
+# (FIXME(pg-const-fold) in postgres/frontend/typing). The expected answers are
+# PostgreSQL 18's.
+
+@database :memory:
+
+@compat-gap "syntax:constant-folding"
+test case-arm-that-fails-on-an-empty-table {
+    CREATE TABLE e (a int);
+    SELECT CASE WHEN a > 0 THEN 1 ELSE 1 / 0 END FROM e;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+}
+
+# PostgreSQL also folds a constant argument of COALESCE after the first one.
+@compat-gap "syntax:constant-folding"
+test later-coalesce-argument-that-fails-on-an-empty-table {
+    CREATE TABLE e (a int);
+    SELECT coalesce(a, 1 / 0) FROM e;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+}
+
+# PostgreSQL makes a call of a strict function or operator with a NULL
+# constant argument into a NULL constant, so the other argument is never
+# computed. Here a + 1 would overflow. The differential fuzzer found this
+# gap.
+@compat-gap "syntax:constant-folding"
+test strict-operator-with-a-null-constant-does-not-compute-the-other-operand {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (2147483647);
+    SELECT a + 1 + NULL FROM t;
+}
+expect {
+    
+}
+@sqlstate 22003
+expect @tursopg error {
+    integer out of range
+}

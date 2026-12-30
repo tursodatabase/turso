@@ -345,7 +345,6 @@ expect error {
     function host\(inet, integer\) does not exist
 }
 
-@compat-gap "function:host"
 test host-in-a-generated-column {
     CREATE TABLE t (a inet, h text GENERATED ALWAYS AS (host(a)) STORED);
     INSERT INTO t (a) VALUES ('10.0.0.1/24');
@@ -354,12 +353,7 @@ test host-in-a-generated-column {
 expect {
     10.0.0.1
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: host
-}
 
-@compat-gap "function:masklen"
 test masklen-in-a-check-constraint {
     CREATE TABLE t (a inet, CHECK (masklen(a) > 8));
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -368,7 +362,10 @@ test masklen-in-a-check-constraint {
 expect {
     24
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: masklen
+
+test inetpl-with-a-bigint-offset {
+    SELECT pg_catalog.inetpl('10.0.0.1'::inet, 1::bigint);
+}
+expect {
+    10.0.0.2
 }

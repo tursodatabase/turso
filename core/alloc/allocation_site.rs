@@ -152,6 +152,9 @@ impl From<ValueBlobAllocationSite> for AllocationSite {
     }
 }
 
+// The allocation site of the call that runs on this thread now. The guard
+// puts the previous site back when the call ends.
+// ast-grep-ignore: no-thread-local
 thread_local! {
     static CURRENT_ALLOCATION_SITE: Cell<Option<AllocationSite>> = const { Cell::new(None) };
 }

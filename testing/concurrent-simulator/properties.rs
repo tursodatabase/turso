@@ -71,12 +71,12 @@ pub trait Property: Send + Sync {
 pub struct SimpleKeysDoNotDisappear {
     /// map which stores moment of start for the transaction which equals to start of the successful BEGIN operation
     /// we use this moment in order to "merge" AdditionMoments from transaction keys to the global scope after COMMIT operation
-    pub txn_started_at: HashMap<u64, u64>,
+    txn_started_at: HashMap<u64, u64>,
     /// map of simple keys addition moment: TxnId -> (Table, Key) -> AdditionMoment
     /// For every transaction we put information about key addition moment which equals to end of successful INSERT operation
     /// We use None key to represent "commited" state of the database
     /// The "commited" state modified by operations in auto-commit mode (txn_id is None) or after successful COMMIT operation
-    pub simple_keys_added_at: HashMap<Option<u64>, HashMap<(String, String), u64>>,
+    simple_keys_added_at: HashMap<Option<u64>, HashMap<(String, String), u64>>,
 }
 
 impl Default for SimpleKeysDoNotDisappear {
@@ -223,7 +223,7 @@ impl Property for SimpleKeysDoNotDisappear {
 
 /// Validate a `PRAGMA integrity_check` result. Shared by the inline property and
 /// the post-run final-only check.
-pub fn validate_integrity_check_result(
+fn validate_integrity_check_result(
     step: usize,
     fiber_id: usize,
     result: &OpResult,
@@ -247,7 +247,8 @@ pub fn validate_integrity_check_result(
                     | LimboError::SchemaUpdated
                     | LimboError::SchemaConflict
                     | LimboError::OutOfMemory
-            ) {
+            ) || crate::io::is_injected_io_error(error)
+            {
                 return Ok(());
             }
             bail!("step {step}, fiber {fiber_id}: integrity_check failed with error: {error}");
@@ -327,7 +328,13 @@ impl Property for FtsResultComparisonProperty {
             Ok(rows) => rows,
             // This valid SQL must not fail with a parse or argument error.
             // Otherwise, the driver keeps retrying a broken query.
-            Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))) => {
+            Err(err)
+                if err.is_parse_error()
+                    || matches!(
+                        err,
+                        LimboError::InvalidArgument(_) | LimboError::UndefinedDatabase { .. }
+                    ) =>
+            {
                 bail!("step {step} fiber {fiber_id}: the FTS comparison query was rejected: {err}")
             }
             // The driver handles failed operations. There are no rows to compare.
@@ -381,7 +388,13 @@ impl Property for ScanConsistencyProperty {
         }
         let rows = match result {
             Ok(rows) => rows,
-            Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))) => {
+            Err(err)
+                if err.is_parse_error()
+                    || matches!(
+                        err,
+                        LimboError::InvalidArgument(_) | LimboError::UndefinedDatabase { .. }
+                    ) =>
+            {
                 bail!("step {step} fiber {fiber_id}: the scan_sim query was rejected: {err}")
             }
             // The driver handles failed operations. There are no rows to examine.
@@ -562,28 +575,18 @@ impl ElleHistoryRecorder {
             );
 
             let completion_index = self.next_index();
-            if result.is_ok() {
-                self.add_event(
-                    completion_index,
-                    ElleEventType::Ok,
-                    fiber_id,
-                    vec![completion_op],
-                    end_exec_id,
-                );
+            let event_type = completion_event_type(result);
+            let ops = if result.is_ok() {
+                vec![completion_op]
             } else {
-                self.add_event(
-                    completion_index,
-                    ElleEventType::Fail,
-                    fiber_id,
-                    vec![pending.op],
-                    end_exec_id,
-                );
-            }
+                vec![pending.op]
+            };
+            self.add_event(completion_index, event_type, fiber_id, ops, end_exec_id);
         }
     }
 
     /// Export all buffered events to the EDN file, sorted by index.
-    pub fn export(&self) -> std::io::Result<()> {
+    fn export(&self) -> std::io::Result<()> {
         use std::io::Write;
 
         let mut sorted_events: Vec<_> = self.events.iter().collect();
@@ -733,23 +736,13 @@ impl Property for ElleHistoryRecorder {
                         );
 
                         let completion_index = self.next_index();
-                        if result.is_ok() {
-                            self.add_event(
-                                completion_index,
-                                ElleEventType::Ok,
-                                fiber_id,
-                                pending.ops,
-                                end_exec_id,
-                            );
-                        } else {
-                            self.add_event(
-                                completion_index,
-                                ElleEventType::Fail,
-                                fiber_id,
-                                pending.ops,
-                                end_exec_id,
-                            );
-                        }
+                        self.add_event(
+                            completion_index,
+                            completion_event_type(result),
+                            fiber_id,
+                            pending.ops,
+                            end_exec_id,
+                        );
                     }
                 }
             }
@@ -934,6 +927,17 @@ impl Property for ElleHistoryRecorder {
 
         self.export()?;
         Ok(())
+    }
+}
+
+/// Return the Elle event type for the result of a COMMIT or of an auto-commit
+/// statement. An injected I/O error can come after the commit is durable, for
+/// example from the checkpoint after the commit, so the outcome is unknown.
+fn completion_event_type(result: &OpResult) -> ElleEventType {
+    match result {
+        Ok(_) => ElleEventType::Ok,
+        Err(err) if crate::io::is_injected_io_error(err) => ElleEventType::Info,
+        Err(_) => ElleEventType::Fail,
     }
 }
 
@@ -1300,6 +1304,7 @@ impl Property for SequenceCorrectnessProperty {
                     || err_msg.contains("Commit dependency aborted")
                     || err_msg.contains("Database schema conflict")
                     || err_msg.contains("setval requires an exclusive transaction")
+                    || crate::io::is_injected_io_error(e)
                 {
                     self.fiber_last_nextval
                         .remove(&(fiber_id, seq_name.clone()));
@@ -2401,6 +2406,67 @@ mod tests {
         assert!(matches!(recorder.events[1].event_type, ElleEventType::Info));
     }
 
+    fn injected_write_error() -> OpResult {
+        Err(LimboError::CompletionError(
+            turso_core::CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                crate::io::INJECTED_WRITE_ERROR,
+            ),
+        ))
+    }
+
+    #[test]
+    fn elle_history_commit_with_injected_io_error_is_info() {
+        let mut recorder = ElleHistoryRecorder::new(test_output_path("commit-injected-io-error"));
+        let begin = Operation::Begin {
+            mode: crate::operations::TxMode::Immediate,
+        };
+        let append = Operation::ElleAppend {
+            table_name: "elle_lists".to_string(),
+            key: "k".to_string(),
+            value: 5,
+        };
+        recorder.init_op(0, 3, Some(9), 17, &begin).unwrap();
+        recorder
+            .finish_op(0, 3, Some(9), 17, 18, &begin, &Ok(vec![]))
+            .unwrap();
+        recorder
+            .finish_op(1, 3, Some(9), 21, 22, &append, &Ok(vec![]))
+            .unwrap();
+        recorder
+            .finish_op(
+                2,
+                3,
+                Some(9),
+                23,
+                24,
+                &Operation::Commit,
+                &injected_write_error(),
+            )
+            .unwrap();
+
+        assert_eq!(recorder.events.len(), 2);
+        assert!(matches!(recorder.events[1].event_type, ElleEventType::Info));
+    }
+
+    #[test]
+    fn elle_history_autocommit_with_injected_io_error_is_info() {
+        let mut recorder =
+            ElleHistoryRecorder::new(test_output_path("autocommit-injected-io-error"));
+        let append = Operation::ElleAppend {
+            table_name: "elle_lists".to_string(),
+            key: "k".to_string(),
+            value: 5,
+        };
+        recorder.init_op(0, 4, None, 31, &append).unwrap();
+        recorder
+            .finish_op(0, 4, None, 31, 32, &append, &injected_write_error())
+            .unwrap();
+
+        assert_eq!(recorder.events.len(), 2);
+        assert!(matches!(recorder.events[1].event_type, ElleEventType::Info));
+    }
+
     #[test]
     fn sequence_values_from_rolled_back_concurrent_tx_stay_used() {
         // MAXVALUE 16 with INCREMENT 5 allows 1, 6, 11, 16 before wrapping.
@@ -3332,5 +3398,149 @@ impl RolledBackInsertsNotVisible {
                 self.rolled_back.insert(pair);
             }
         }
+    }
+}
+
+/// A committed counter increment must not be lost.
+///
+/// `CounterIncrement` adds 1 to a counter. The property counts the increments that surely
+/// committed: an autocommit increment that returned `Ok`, or an increment in a transaction whose
+/// COMMIT returned `Ok`. An autocommit `CounterRead` must show each counter at or above the count
+/// at the start of the read. A failed statement can have committed or not, so the property counts
+/// only increments that surely committed and does not check an upper limit.
+pub struct CounterIncrementsNotLost {
+    /// Per key: the number of increments that surely committed.
+    committed: HashMap<i64, u64>,
+    /// Per txn_id: the increments of the open transaction.
+    pending: HashMap<u64, HashMap<i64, u64>>,
+    /// Per exec_id of an autocommit read: `committed` at the start of the read.
+    read_floors: HashMap<u64, HashMap<i64, u64>>,
+}
+
+impl Default for CounterIncrementsNotLost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CounterIncrementsNotLost {
+    pub fn new() -> Self {
+        Self {
+            committed: HashMap::new(),
+            pending: HashMap::new(),
+            read_floors: HashMap::new(),
+        }
+    }
+}
+
+impl Property for CounterIncrementsNotLost {
+    fn init_op(
+        &mut self,
+        _step: usize,
+        _fiber_id: usize,
+        txn_id: Option<u64>,
+        exec_id: u64,
+        op: &Operation,
+    ) -> anyhow::Result<()> {
+        if matches!(op, Operation::CounterRead) && txn_id.is_none() {
+            self.read_floors.insert(exec_id, self.committed.clone());
+        }
+        Ok(())
+    }
+
+    fn finish_op(
+        &mut self,
+        step: usize,
+        fiber_id: usize,
+        txn_id: Option<u64>,
+        start_exec_id: u64,
+        _end_exec_id: u64,
+        op: &Operation,
+        result: &OpResult,
+    ) -> anyhow::Result<()> {
+        match (op, txn_id) {
+            (Operation::CounterIncrement { key }, None) => {
+                if result.is_ok() {
+                    *self.committed.entry(*key).or_default() += 1;
+                }
+            }
+            (Operation::CounterIncrement { key }, Some(txn_id)) => {
+                if result.is_ok() {
+                    *self
+                        .pending
+                        .entry(txn_id)
+                        .or_default()
+                        .entry(*key)
+                        .or_default() += 1;
+                }
+            }
+            (Operation::Commit, Some(txn_id)) => {
+                let pending = self.pending.remove(&txn_id).unwrap_or_default();
+                if result.is_ok() {
+                    for (key, count) in pending {
+                        *self.committed.entry(key).or_default() += count;
+                    }
+                }
+            }
+            (Operation::Rollback, Some(txn_id)) => {
+                self.pending.remove(&txn_id);
+            }
+            // The property does not know which increments the rollback undid. To count too few
+            // is safe, so forget all increments of the transaction.
+            (Operation::RollbackToSavepoint { .. }, Some(txn_id)) => {
+                self.pending.remove(&txn_id);
+            }
+            (Operation::CounterRead, None) => {
+                let floor = self.read_floors.remove(&start_exec_id).unwrap_or_default();
+                let Ok(rows) = result else {
+                    return Ok(());
+                };
+                if rows.len() != crate::workloads::COUNTER_SIM_ROWS as usize {
+                    bail!(
+                        "CounterIncrementsNotLost: step {step}, fiber {fiber_id}: read {} counter \
+                         rows, expected {}",
+                        rows.len(),
+                        crate::workloads::COUNTER_SIM_ROWS
+                    );
+                }
+                for row in rows {
+                    let key = row.first().and_then(Value::as_int);
+                    let value = row.get(1).and_then(Value::as_int);
+                    let (Some(key), Some(value)) = (key, value) else {
+                        bail!(
+                            "CounterIncrementsNotLost: step {step}, fiber {fiber_id}: bad counter \
+                             row {row:?}"
+                        );
+                    };
+                    let expected = floor.get(&key).copied().unwrap_or(0);
+                    if value < 0 || (value as u64) < expected {
+                        bail!(
+                            "CounterIncrementsNotLost: step {step}, fiber {fiber_id}: a committed \
+                             update is lost: counter {key} is {value}, but {expected} increments \
+                             of it committed before the read started"
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn abort_fiber(&mut self, _fiber_id: usize, txn_id: Option<u64>) -> anyhow::Result<()> {
+        if let Some(txn_id) = txn_id {
+            self.pending.remove(&txn_id);
+        }
+        Ok(())
+    }
+
+    fn on_restart(
+        &mut self,
+        _persisted_sequences: &HashMap<String, PersistedSequenceState>,
+    ) -> anyhow::Result<()> {
+        // A restart ends all open transactions without a commit.
+        self.pending.clear();
+        self.read_floors.clear();
+        Ok(())
     }
 }

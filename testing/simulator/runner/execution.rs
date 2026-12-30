@@ -17,7 +17,8 @@ use turso_core::{Connection, LimboError, Result, Value};
 ///   retries. The simulator's outer loop treats them as transient and
 ///   moves on (no progress to undo because the engine never acquired
 ///   the resource).
-/// - ParseError("sequence \"...\" does not exist"): cross-connection
+/// - UndefinedSavepoint: RELEASE or ROLLBACK TO of a savepoint that does not exist
+/// - UndefinedSequence: cross-connection
 ///   schema-lag artifact. Connection A's `CREATE SEQUENCE` commits;
 ///   connection B picks the seq from the model and runs `nextval`
 ///   before B's connection schema reparse has observed A's commit.
@@ -29,14 +30,12 @@ fn is_recoverable_tx_error(err: &LimboError) -> bool {
         err,
         LimboError::WriteWriteConflict
             | LimboError::TxError(_)
+            | LimboError::UndefinedSavepoint { .. }
             | LimboError::TransactionAlreadyActive
             | LimboError::NoActiveTransaction { .. }
             | LimboError::Busy
             | LimboError::BusySnapshot
-    ) || matches!(
-        err,
-        LimboError::ParseError(msg)
-            if msg.starts_with("sequence \"") && msg.contains("does not exist")
+            | LimboError::UndefinedSequence { .. }
     )
 }
 
@@ -69,8 +68,8 @@ use super::env::{SimConnection, SimulatorEnv};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Execution {
-    pub connection_index: usize,
-    pub interaction_index: usize,
+    pub(crate) connection_index: usize,
+    pub(crate) interaction_index: usize,
 }
 
 impl Execution {
@@ -84,7 +83,7 @@ impl Execution {
 
 #[derive(Debug, Clone)]
 pub struct ExecutionHistory {
-    pub history: Vec<Execution>,
+    pub(crate) history: Vec<Execution>,
 }
 
 impl ExecutionHistory {
@@ -97,8 +96,8 @@ impl ExecutionHistory {
 
 pub struct ExecutionResult {
     #[expect(dead_code)]
-    pub history: ExecutionHistory,
-    pub error: Option<LimboError>,
+    history: ExecutionHistory,
+    pub(crate) error: Option<LimboError>,
 }
 
 impl ExecutionResult {
@@ -181,7 +180,7 @@ pub(crate) fn execute_interactions(
     ExecutionResult::new(history, None)
 }
 
-pub fn execute_plan(
+pub(super) fn execute_plan(
     env: &mut SimulatorEnv,
     interaction: &Interaction,
     conn_state: &mut ConnectionState,
@@ -212,7 +211,7 @@ pub(crate) enum ExecutionContinuation {
     NextInteractionOutsideThisProperty,
 }
 
-pub fn execute_interaction(
+pub(crate) fn execute_interaction(
     env: &mut SimulatorEnv,
     interaction: &Interaction,
     stack: &mut Vec<ResultSet>,
@@ -228,7 +227,7 @@ pub fn execute_interaction(
 }
 
 #[instrument(skip(env, interaction, stack), fields(conn_index = interaction.connection_index, interaction = %interaction))]
-pub fn execute_interaction_turso(
+fn execute_interaction_turso(
     env: &mut SimulatorEnv,
     interaction: &Interaction,
     stack: &mut Vec<ResultSet>,

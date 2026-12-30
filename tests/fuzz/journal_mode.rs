@@ -207,7 +207,7 @@ fn journal_mode_update_then_delete_btree_resident() {
 /// It tries to insert, delete, update some data and do the same thing in SQLite
 /// and constantly checks if the data is exactly the same as in SQLite
 #[turso_macros::test(mvcc)]
-pub fn journal_mode_fuzz(db: TempDatabase) {
+fn journal_mode_fuzz(db: TempDatabase) {
     let (mut rng, seed) = helpers::init_fuzz_test_tracing("journal_mode_fuzz");
 
     let iterations = std::env::var("FUZZ_ITERATIONS")
