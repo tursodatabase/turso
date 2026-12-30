@@ -3386,8 +3386,9 @@ impl Schema {
             };
             let mut columns = Arc::make_mut(btree).columns_mut();
             for (pos, expr) in generated {
-                if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
-                    &mut columns[pos].generated_type
+                if let Some(
+                    GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. },
+                ) = columns[pos].generated_type.as_deref_mut()
                 {
                     *bound = Some(Box::new(expr));
                 }
@@ -4587,8 +4588,8 @@ fn forget_bound_expressions(btree: &mut BTreeTable, indexes: &mut [Arc<Index>]) 
         check.bound = None;
     }
     for column in &mut btree.columns {
-        if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
-            &mut column.generated_type
+        if let Some(GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. }) =
+            column.generated_type.as_deref_mut()
         {
             *bound = None;
         }
@@ -6252,8 +6253,9 @@ impl BTreeTable {
             if column.default_bound.is_none() {
                 column.bind_default(resolver)?;
             }
-            if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
-                &mut column.generated_type
+            if let Some(
+                GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound },
+            ) = column.generated_type.as_deref_mut()
             {
                 if bound.is_none() {
                     let mut expr = expr.as_ref().clone();
@@ -7756,7 +7758,9 @@ pub struct Column {
     /// statement that creates the column. None until then, and for a column
     /// with no DEFAULT.
     pub(crate) default_bound: Bound<Box<Expr>>,
-    generated_type: GeneratedType,
+    /// None for a column that is not generated. The type is in a box, because
+    /// few columns are generated. See [Column::generated_type].
+    generated_type: Option<Box<GeneratedType>>,
     generated_always: bool,
     pub identity: Option<ast::IdentityKind>,
     info: ColumnInfo,
@@ -7955,7 +7959,6 @@ impl Column {
         coldef: ColDef,
     ) -> Self {
         let ty_str = ty_str.into();
-        let generated_type = generated.unwrap_or(GeneratedType::NotGenerated);
         let mut info = ColumnInfo::new(NewColumnInfoParams {
             ty,
             coldef: &coldef,
@@ -7973,7 +7976,7 @@ impl Column {
             ty_params: Box::default(),
             default,
             default_bound: None,
-            generated_type,
+            generated_type: generated.map(Box::new),
             generated_always: false,
             identity: None,
             info,
@@ -8173,7 +8176,7 @@ impl Column {
     /// Returns an error if this column is a generated column.
     /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
     pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
-        if !matches!(self.generated_type, GeneratedType::NotGenerated) {
+        if !matches!(self.generated_type(), GeneratedType::NotGenerated) {
             bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
         }
         Ok(())
@@ -8205,28 +8208,30 @@ impl Column {
 
     #[inline]
     pub fn generated_type(&self) -> &GeneratedType {
-        &self.generated_type
+        self.generated_type
+            .as_deref()
+            .unwrap_or(&GeneratedType::NotGenerated)
     }
 
     #[inline]
     pub fn is_generated(&self) -> bool {
-        !matches!(self.generated_type, GeneratedType::NotGenerated)
+        !matches!(self.generated_type(), GeneratedType::NotGenerated)
     }
 
     #[inline]
     pub(crate) fn is_virtual_generated(&self) -> bool {
-        matches!(self.generated_type, GeneratedType::Virtual { .. })
+        matches!(self.generated_type(), GeneratedType::Virtual { .. })
     }
 
     #[inline]
     pub fn is_stored_generated(&self) -> bool {
-        matches!(self.generated_type, GeneratedType::Stored { .. })
+        matches!(self.generated_type(), GeneratedType::Stored { .. })
     }
 
     /// The generation expression as the column definition writes it.
     #[inline]
     pub(crate) fn generated_expr(&self) -> Option<&Expr> {
-        match &self.generated_type {
+        match self.generated_type() {
             GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_ref())
             }
@@ -8236,7 +8241,7 @@ impl Column {
 
     #[inline]
     pub(crate) fn generated_expr_mut(&mut self) -> Option<&mut Expr> {
-        match &mut self.generated_type {
+        match self.generated_type.as_deref_mut()? {
             GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_mut())
             }
@@ -8283,7 +8288,7 @@ impl Column {
     /// The generation expression bound by [Schema::bind_schema_expressions].
     /// Each generated column that a statement can see is bound.
     pub(crate) fn bound_generated_expr(&self) -> Option<&Expr> {
-        match &self.generated_type {
+        match self.generated_type() {
             GeneratedType::Virtual { bound: b, .. } | GeneratedType::Stored { bound: b, .. } => {
                 Some(bound(b).as_ref())
             }
