@@ -759,6 +759,27 @@ fn page_cache_is_cleared_while_a_statement_reads_the_header_page() {
     }
 }
 
+/// ROLLBACK ends the wait of a SELECT for page 1, but the read is still in
+/// progress. A statement that is prepared again reads page 1 in a blocking
+/// loop, and this loop must run the read.
+#[test]
+fn blocking_read_waits_for_the_header_page_of_another_statement() {
+    let io = Arc::new(QueuedIo::new());
+    let (db, setup) = open(&io, "blocking-header-read.db");
+    setup.execute("CREATE TABLE t(x)").unwrap();
+    setup.execute("INSERT INTO t VALUES (1)").unwrap();
+    let conn = connect(&db);
+    let mut select = conn.prepare("SELECT x FROM t").unwrap();
+    let mut stale = conn.prepare("SELECT x + 1 FROM t").unwrap();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.get_pager().clear_page_cache(false);
+    conn.execute("BEGIN").unwrap();
+    assert!(step_to_wait(&io, &mut select, 1));
+    assert_eq!(io.pending_events().len(), 1);
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(finish_rows(&io, &mut stale), [2]);
+}
+
 /// BEGIN IMMEDIATE that is busy on an attached database keeps its write
 /// transaction on the main database, so it is still the one writer.
 #[test]

@@ -94,7 +94,14 @@ impl<I: ?Sized + IO> IOExt for I {
         Ok(loop {
             match f()? {
                 IOResult::Done(v) => break v,
-                IOResult::IO(io) => io.wait(self)?,
+                IOResult::IO(io) => {
+                    // A yield is already finished, but `f` can wait for a
+                    // request of another statement. No one else runs it.
+                    if io.is_explicit_yield() {
+                        self.step()?;
+                    }
+                    io.wait(self)?
+                }
             }
         })
     }
