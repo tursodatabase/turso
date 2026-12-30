@@ -4252,20 +4252,22 @@ fn op_transaction_inner(
 
                         let current_mv_tx = conn.get_mv_tx_for_db(*db);
                         if current_mv_tx.is_none() {
-                            // Use the same tx_mode as the main DB's active
-                            // transaction when available, so BEGIN CONCURRENT
-                            // applies to all databases uniformly — including
-                            // when the main DB has not materialized its
-                            // transaction yet and only the BEGIN CONCURRENT
-                            // flag records the intent.
-                            let effective_mode =
-                                conn.get_mv_tx().map(|(_, mode)| mode).unwrap_or_else(|| {
-                                    if conn.begin_concurrent_is_pending() {
-                                        TransactionMode::Concurrent
-                                    } else {
-                                        *tx_mode
-                                    }
-                                });
+                            // BEGIN CONCURRENT applies to all databases,
+                            // also before the main DB starts its transaction.
+                            // In other transactions, use the mode that this
+                            // statement needs, and not the mode of the main
+                            // DB. That mode can be Read, and a write in a Read
+                            // transaction takes no exclusive lock, so it could
+                            // run on an old snapshot.
+                            let is_concurrent = match conn.get_mv_tx() {
+                                Some((_, mode)) => mode == TransactionMode::Concurrent,
+                                None => conn.begin_concurrent_is_pending(),
+                            };
+                            let effective_mode = if is_concurrent {
+                                TransactionMode::Concurrent
+                            } else {
+                                *tx_mode
+                            };
                             #[cfg(any(test, injected_yields))]
                             {
                                 if let Some(IOResult::IO(io)) =

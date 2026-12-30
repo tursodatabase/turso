@@ -75,6 +75,8 @@ Non-NULL `ATTACH ... KEY` values are rejected before the target is opened. Use t
 
 A transaction can write the main database and attached databases. When COMMIT fails because of a conflict with another transaction, the transaction is rolled back in all of them.
 
+In the MVCC journal mode, a write to an attached database takes the write lock of that database, as a write to the main database does. Only a `BEGIN CONCURRENT` transaction writes without this lock.
+
 Each database has its own log, and COMMIT writes the logs one after the other. So a crash or an I/O error during COMMIT can leave the transaction committed in some of the databases only, as in the WAL mode of SQLite. The same applies when the application closes the COMMIT statement before it is done.
 
 ## See Also
