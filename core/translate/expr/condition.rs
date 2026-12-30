@@ -496,7 +496,8 @@ pub(super) fn translate_condition<'e>(
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<Option<ComputedOperand<'e>>> {
-    let expr = simplified_and_or(expr);
+    // A register or an index can have the value of `expr`, but not the value of one of its operands.
+    // So look for the value of `expr` before an operand without an effect goes away.
     if resolver.resolve_cached_expr_reg(expr).is_some() {
         let reg = program.alloc_register();
         translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
@@ -516,6 +517,16 @@ pub(super) fn translate_condition<'e>(
             return Ok(None);
         }
         program.release_registers(index_value_reg, 1);
+    }
+    if let Some(operand) = operand_with_the_result(expr) {
+        return translate_condition(
+            program,
+            referenced_tables,
+            operand,
+            kind,
+            condition_metadata,
+            resolver,
+        );
     }
     if let Some(test) = truth_test(expr) {
         // SQLite also codes a truth test as jumps on its operand (TK_TRUTH).
@@ -708,43 +719,41 @@ fn null_skips_a_computed_operand(
         ) || expr_is_volatile(rhs, resolver)?))
 }
 
-/// `expr` without the operands of AND and OR that a known TRUE or FALSE
-/// operand makes useless, as SQLite's sqlite3ExprSimplifiedAndOr(). For
-/// example, `x OR 1` is `1`, and `x AND 1` is `x`.
-fn simplified_and_or(expr: &ast::Expr) -> &ast::Expr {
-    let (lhs, op, rhs) = match expr {
-        ast::Expr::Binary(lhs, op @ (ast::Operator::And | ast::Operator::Or), rhs) => {
-            (lhs, op, rhs)
-        }
-        _ => return expr,
+/// The operand of the AND or OR `expr` that has the same result as `expr`, because the truth value
+/// of one of the operands is known. For example, this is `1` for `x OR 1`, and `x` for `x AND 1`.
+/// As in SQLite's sqlite3ExprSimplifiedAndOr(), the other operand does not run.
+fn operand_with_the_result(expr: &ast::Expr) -> Option<&ast::Expr> {
+    let ast::Expr::Binary(lhs, op @ (ast::Operator::And | ast::Operator::Or), rhs) = expr else {
+        return None;
     };
-    let lhs = simplified_and_or(lhs);
-    let rhs = simplified_and_or(rhs);
-    let is_and = *op == ast::Operator::And;
-    if known_truth_value(lhs) == Some(true) || known_truth_value(rhs) == Some(false) {
-        if is_and {
-            rhs
-        } else {
-            lhs
-        }
-    } else if known_truth_value(rhs) == Some(true) || known_truth_value(lhs) == Some(false) {
-        if is_and {
-            lhs
-        } else {
-            rhs
-        }
+    let (lhs_value, rhs_value) = (known_truth_value(lhs), known_truth_value(rhs));
+    // FALSE decides an AND, and TRUE has no effect on it. For an OR, it is the opposite.
+    let deciding = *op == ast::Operator::Or;
+    if lhs_value == Some(deciding) || rhs_value == Some(!deciding) {
+        Some(lhs)
+    } else if rhs_value == Some(deciding) || lhs_value == Some(!deciding) {
+        Some(rhs)
     } else {
-        expr
+        None
     }
 }
 
 /// The truth value that SQLite gives an expression while it parses it: an
 /// integer literal that fits in 32 bits, or TRUE or FALSE. These are the
-/// expressions that SQLite marks EP_IsTrue or EP_IsFalse. Other constants
-/// are not known, so an operand next to them still runs, as in SQLite.
+/// expressions that SQLite marks EP_IsTrue or EP_IsFalse. The value of an AND
+/// or OR of them is also known. Other constants are not known, so an operand
+/// next to them still runs, as in SQLite.
 fn known_truth_value(expr: &ast::Expr) -> Option<bool> {
     match expr {
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => known_truth_value(&exprs[0]),
+        ast::Expr::Binary(lhs, op @ (ast::Operator::And | ast::Operator::Or), rhs) => {
+            let deciding = *op == ast::Operator::Or;
+            match (known_truth_value(lhs), known_truth_value(rhs)) {
+                (Some(value), _) | (_, Some(value)) if value == deciding => Some(deciding),
+                (Some(_), Some(_)) => Some(!deciding),
+                _ => None,
+            }
+        }
         ast::Expr::Literal(ast::Literal::True) => Some(true),
         ast::Expr::Literal(ast::Literal::False) => Some(false),
         ast::Expr::Literal(ast::Literal::Numeric(text)) => {
