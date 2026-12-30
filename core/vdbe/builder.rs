@@ -331,6 +331,9 @@ pub struct ProgramBuilder {
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
     emitted_abort: bool,
+    /// True once code that writes something else than the row of the statement was emitted. See
+    /// [`Self::mark_extra_write`].
+    emitted_extra_write: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -907,6 +910,7 @@ impl ProgramBuilder {
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
             emitted_abort: false,
+            emitted_extra_write: false,
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
@@ -1089,6 +1093,18 @@ impl ProgramBuilder {
     /// When false, statement journals are skipped since single-write statements are atomic.
     pub(crate) const fn set_multi_write(&mut self, is_multi_write: bool) {
         self.flags.set_is_multi_write(is_multi_write);
+    }
+
+    /// Record that code emitted into this program writes something else than the row of the
+    /// statement. `nextval()` and `setval()` write the state row of the sequence before the
+    /// statement writes its row, and a trigger body can write any row.
+    pub(crate) const fn mark_extra_write(&mut self) {
+        self.emitted_extra_write = true;
+    }
+
+    /// Whether [`Self::mark_extra_write`] recorded a write.
+    pub(crate) const fn has_extra_write(&self) -> bool {
+        self.emitted_extra_write
     }
 
     /// Mark that this statement may throw an ABORT exception (mirrors SQLite's sqlite3MayAbort).

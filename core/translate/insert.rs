@@ -4666,9 +4666,14 @@ fn emit_fk_child_insert_checks(
     layout: &ColumnLayout,
 ) -> crate::Result<()> {
     let database_id = namespace.database_id;
-    for fk_ref in resolver.with_schema(database_id, |s| {
+    let mut foreign_keys = resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
-    })? {
+    })?;
+    // A violation of an immediate key can stop the statement here. An INSERT of one row has no
+    // statement journal that restores the counters of the transaction, so the deferred keys must
+    // not count their violations before this.
+    foreign_keys.sort_by_key(|fk_ref| resolver.fk_counter(&fk_ref.fk) != FkCounterKind::Statement);
+    for fk_ref in foreign_keys {
         emit_fk_child_new_key_check(
             program,
             child_tbl,
