@@ -1,8 +1,8 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
-    UnchangedChildKeyCheck, UpdateClause,
+    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
 };
 use crate::namespace::NamespaceId;
 
@@ -260,6 +260,12 @@ pub struct SchemaFacts {
     // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
     // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
     pub binds_names_at_create: bool,
+
+    /// The name of the index of a PRIMARY KEY or UNIQUE constraint. The name is the link from
+    /// the constraint to the schema row that has the root page of its index. Example: for
+    /// `CREATE TABLE t (a text UNIQUE)`, the index is `sqlite_autoindex_t_1` in SQLite and
+    /// `t_a_key` in PostgreSQL.
+    pub constraint_index_name: ConstraintIndexName,
 }
 
 /// The answers of SQLite.
@@ -315,5 +321,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[],
         registers_engine_table_modules: true,
         binds_names_at_create: false,
+        constraint_index_name: ConstraintIndexName::TableAndNumber,
     },
 };

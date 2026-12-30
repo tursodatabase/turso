@@ -2945,15 +2945,19 @@ expect @tursopg error {
     COMMENT ON the index of a constraint is not supported
 }
 
-@compat-gap "syntax:COMMENT ON INDEX of a constraint"
 test comment-on-unique-constraint-index-is-not-supported {
     CREATE TABLE comment_unique (a int UNIQUE, b int, CONSTRAINT comment_named_unique UNIQUE (b));
     COMMENT ON INDEX comment_named_unique IS 'x';
 }
 expect {}
-@sqlstate 0A000
-expect @tursopg error {
-    COMMENT ON the index of a constraint is not supported
+
+test comment-on-unique-constraint-index-is-stored {
+    CREATE TABLE comment_unique (a int UNIQUE, b int, CONSTRAINT comment_named_unique UNIQUE (b));
+    COMMENT ON INDEX comment_named_unique IS 'x';
+    SELECT obj_description('comment_named_unique'::regclass, 'pg_class');
+}
+expect {
+    x
 }
 
 @compat-gap "syntax:COMMENT ON INDEX of a constraint"

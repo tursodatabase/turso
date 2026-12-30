@@ -3,7 +3,7 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
-use crate::dialect::{Dialect, SchemaStateRow};
+use crate::dialect::{ConstraintIndexName, Dialect, SchemaStateRow};
 use crate::schema::{StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
@@ -486,6 +486,8 @@ pub enum DependentObject {
 /// holds its root page.
 #[derive(Debug, Clone)]
 pub struct AutomaticIndex {
+    /// The name of the index in the schema of its namespace. Other catalog
+    /// commands, such as [DropTable], name the index in the same way.
     pub name: String,
     pub root_reg: usize,
 }
@@ -596,6 +598,8 @@ pub struct RenameTable<'a> {
     pub written_new_name: &'a str,
     pub is_virtual: bool,
     pub(crate) indexes: &'a [Arc<Index>],
+    /// How the table names the indexes of its constraints.
+    pub(crate) constraint_index_name: ConstraintIndexName,
     pub(crate) stored_old_name: &'a str,
     pub(crate) stored_new_name: &'a str,
     pub temp_triggers: &'a [TempTriggerOfRenamedTable],
@@ -603,9 +607,15 @@ pub struct RenameTable<'a> {
 }
 
 impl<'a> RenameTable<'a> {
-    /// The old and the new name of each automatic index of the table.
+    /// The old and the new name of each automatic index of the table. An
+    /// index with the name of its constraint keeps its name, so a table with
+    /// such indexes has none.
     pub fn renamed_automatic_indexes(&self) -> impl Iterator<Item = (&'a str, String)> + '_ {
-        self.indexes.iter().filter_map(|index| {
+        let follows_table = self.constraint_index_name == ConstraintIndexName::TableAndNumber;
+        self.indexes.iter().filter_map(move |index| {
+            if !follows_table {
+                return None;
+            }
             let new_name = renamed_automatic_index_name(
                 index.name.as_str(),
                 self.stored_old_name,

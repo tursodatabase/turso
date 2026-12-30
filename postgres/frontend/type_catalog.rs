@@ -19,6 +19,17 @@ use crate::user_types::TypeCatalog;
 
 pub(crate) const SQL_LANGUAGE_OID: Oid = 14;
 
+/// The oid of the language `plpgsql` in `pg_language`. initdb gives the language its oid, so
+/// the oid differs between installations of PostgreSQL. tursopg has the oid of its catalog
+/// snapshot.
+pub(crate) fn plpgsql_language_oid() -> Oid {
+    turso_pg_catalog::PG_LANGUAGE
+        .iter()
+        .find(|language| language.lanname == "plpgsql")
+        .expect("the catalog snapshot has the language plpgsql")
+        .oid
+}
+
 /// The catalog rows of one schema version.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PgCatalog {

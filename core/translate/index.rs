@@ -1442,9 +1442,12 @@ pub(super) fn translate_drop_index(
     // User-created UNIQUE indexes (via CREATE UNIQUE INDEX) are allowed to be dropped.
     if let Some(ref idx) = maybe_index {
         if idx.enforces_constraint() {
-            return Err(crate::error::LimboError::InvalidArgument(
-                "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
-                    .to_string(),
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::DropOfConstraintIndex {
+                    index: idx.name.as_str(),
+                    table: &idx.table_name,
+                    constraint: idx.constraint_name(),
+                },
             ));
         }
 

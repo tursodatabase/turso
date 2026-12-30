@@ -128,7 +128,9 @@ use crate::ast::{
     SortOrder,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::{ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder};
+use crate::dialect::{
+    ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder,
+};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
@@ -2454,8 +2456,12 @@ impl Schema {
                     automatic_index.0, automatic_index.1
                 ))
             })?;
-            let mut automatic_indexes = automatic_index.1;
-            automatic_indexes.reverse(); // reverse so we can pop() without shifting array elements, while still processing in left-to-right order
+            let mut automatic_indexes = AutomaticIndexRows {
+                rows: automatic_index.1,
+                supports_namespaces: self.supports_namespaces,
+            };
+            // reverse so we can pop() without shifting array elements, while still processing in left-to-right order
+            automatic_indexes.rows.reverse();
 
             // we must process unique_sets in this exact order in order to emit automatic indices schema entries in the same order
             let mut pk_index_added = false;
@@ -2490,7 +2496,7 @@ impl Schema {
                         }
                     }
 
-                    if let Some(index_entry) = automatic_indexes.pop() {
+                    if let Some(index_entry) = automatic_indexes.take(&table, unique_set) {
                         self.add_index(
                             namespace,
                             Arc::new(Index::automatic_from_primary_key(
@@ -2529,7 +2535,7 @@ impl Schema {
                             .push_within_capacity((pos_in_table, unique_column.sort_order))
                             .expect("unique columns vector was preallocated to its input length");
                     }
-                    if let Some(index_entry) = automatic_indexes.pop() {
+                    if let Some(index_entry) = automatic_indexes.take(&table, unique_set) {
                         self.add_index(
                             namespace,
                             Arc::new(Index::automatic_from_unique(
@@ -2557,10 +2563,10 @@ impl Schema {
 
             // In MVCC mode during recovery, not all automatic index schema rows might be visible yet
             // during incremental schema reparsing, so we may have extra entries
-            if !mvcc_enabled && !automatic_indexes.is_empty() {
+            if !mvcc_enabled && !automatic_indexes.rows.is_empty() {
                 return Err(LimboError::Corrupt(format!(
                     "{} automatic index(es) of sqlite_schema have no PRIMARY KEY or UNIQUE constraint to belong to",
-                    automatic_indexes.len()
+                    automatic_indexes.rows.len()
                 )));
             }
         }
@@ -2805,6 +2811,7 @@ impl Schema {
                 logical_to_physical_map,
                 schema_order: None,
                 dialect_sql: None,
+                constraint_index_name: ConstraintIndexName::TableAndNumber,
                 column_dependencies: Default::default(),
             })));
 
@@ -4665,6 +4672,7 @@ impl TryClone for BTreeTable {
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             schema_order: self.schema_order,
             dialect_sql: self.dialect_sql.clone(),
+            constraint_index_name: self.constraint_index_name,
             column_dependencies: Default::default(),
         })
     }
@@ -5449,6 +5457,12 @@ pub struct BTreeTable {
     // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
     // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
     pub dialect_sql: Option<Arc<str>>,
+    /// How the indexes of the PRIMARY KEY and UNIQUE constraints of the table
+    /// are named. The dialect whose statement made the table decides it
+    /// ([crate::dialect::SchemaFacts::constraint_index_name]). A database of
+    /// a dialect also has tables that the engine made for itself, and those
+    /// have the names of SQLite.
+    pub(crate) constraint_index_name: ConstraintIndexName,
     column_dependencies: ResetOnClone<OnceLock<Box<GeneratedColGraph>>>,
 }
 
@@ -5541,6 +5555,7 @@ impl BTreeTable {
             logical_to_physical_map,
             schema_order: None,
             dialect_sql: None,
+            constraint_index_name: ConstraintIndexName::TableAndNumber,
             column_dependencies: Default::default(),
         }
     }
@@ -5678,6 +5693,7 @@ impl BTreeTable {
                     root_page,
                     supports_namespaces,
                     dialect.ident_rules(),
+                    dialect.facts().schema.constraint_index_name,
                     // Stored text qualifies each non-builtin type with its namespace.
                     ColumnTyping {
                         typer: dialect.typer(None),
@@ -5699,12 +5715,16 @@ impl BTreeTable {
     /// Build a table definition from an already-parsed `CREATE TABLE`
     /// statement. This is the single AST-to-table lowering path shared by
     /// [`BTreeTable::from_stored_sql`] and callers that hold a translated AST.
+    /// `constraint_index_name` says how the indexes of the PRIMARY KEY and
+    /// UNIQUE constraints of the table are named: the answer of the dialect
+    /// whose statement made the table.
     pub fn from_create_table_ast(
         tbl_name: &ast::QualifiedName,
         body: &CreateTableBody,
         root_page: i64,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
+        constraint_index_name: ConstraintIndexName,
         typing: ColumnTyping<'_>,
     ) -> Result<BTreeTable> {
         // CREATE TABLE refused a stored table whose foreign key columns do
@@ -5716,6 +5736,7 @@ impl BTreeTable {
             supports_namespaces,
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
+            constraint_index_name,
             typing,
         )
     }
@@ -6352,7 +6373,9 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
-/// in length is refused.
+/// in length is refused. `constraint_index_name` says how the indexes of the
+/// PRIMARY KEY and UNIQUE constraints of the table are named.
+#[expect(clippy::too_many_arguments)]
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
@@ -6360,6 +6383,7 @@ pub fn create_table(
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
+    constraint_index_name: ConstraintIndexName,
     typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
@@ -6849,6 +6873,7 @@ pub fn create_table(
         logical_to_physical_map: vec![],
         schema_order: None,
         dialect_sql: None,
+        constraint_index_name,
         column_dependencies: Default::default(),
     };
     table.renumber_foreign_keys();
@@ -6983,6 +7008,16 @@ impl UniqueSet {
             conflict_clause: *conflict_clause,
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
         })
+    }
+
+    /// The name of the index of this constraint when the dialect names the
+    /// index after its constraint
+    /// ([crate::dialect::ConstraintIndexName::OfConstraint]). Such a dialect
+    /// names each constraint before the engine sees the statement.
+    pub(crate) fn index_name(&self) -> &str {
+        self.constraint_name
+            .as_deref()
+            .expect("the dialect names each PRIMARY KEY and UNIQUE constraint")
     }
 
     /// Whether a column before `position` has the name of the column at
@@ -8128,6 +8163,7 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
         logical_to_physical_map,
         schema_order: None,
         dialect_sql: None,
+        constraint_index_name: ConstraintIndexName::TableAndNumber,
         column_dependencies: Default::default(),
     })
 }
@@ -8306,6 +8342,39 @@ impl IndexColumn {
     }
 }
 
+/// The schema rows of the automatic indexes of one table that no constraint
+/// has taken yet: the name and the root page of each row. The rows are in
+/// the reverse of their order in the schema table.
+struct AutomaticIndexRows {
+    rows: Vec<(String, i64)>,
+    supports_namespaces: bool,
+}
+
+impl AutomaticIndexRows {
+    /// Takes the row of the index of the constraint `set` of `table`. Returns
+    /// the name of the index in the schema and its root page, or None if no
+    /// row is left for the constraint.
+    fn take(&mut self, table: &BTreeTable, set: &UniqueSet) -> Option<(String, i64)> {
+        match table.constraint_index_name {
+            // The constraints come in the order of the rows.
+            ConstraintIndexName::TableAndNumber => {
+                let (name, root_page) = self.rows.pop()?;
+                Some((written_automatic_index_name(&name, table), root_page))
+            }
+            ConstraintIndexName::OfConstraint => {
+                let constraint_name = set.constraint_name.as_deref()?;
+                let position = self.rows.iter().position(|(name, _)| {
+                    let (_, name) = demangle_name(self.supports_namespaces, name);
+                    ident::same(table.name.rules(), name, constraint_name)
+                })?;
+                let (name, root_page) = self.rows.remove(position);
+                let (_, name) = demangle_name(self.supports_namespaces, &name);
+                Some((name.to_owned(), root_page))
+            }
+        }
+    }
+}
+
 /// The name that SQLite gives automatic index `name` of `table`: the name
 /// with the table name as the CREATE TABLE statement wrote it. A row of
 /// sqlite_schema that an older Turso version wrote has the name with the
@@ -8453,9 +8522,11 @@ impl Index {
         self.index_method.is_none() || self.is_backing_btree_index()
     }
 
+    /// The index of the PRIMARY KEY of `table`. `auto_index` has the name of
+    /// the index in the schema and its root page.
     pub fn automatic_from_primary_key(
         table: &BTreeTable,
-        auto_index: (String, i64), // name, root_page
+        auto_index: (String, i64),
         column_count: usize,
         conflict_clause: Option<ResolveType>,
         constraint_columns: &[UniqueSetColumn],
@@ -8500,10 +8571,7 @@ impl Index {
         assert!(primary_keys.len() == column_count);
 
         Ok(Index {
-            name: Ident::with_rules(
-                written_automatic_index_name(index_name.as_str(), table),
-                table.name.rules(),
-            ),
+            name: Ident::with_rules(index_name, table.name.rules()),
             table_name: table.name.key(),
             root_page,
             columns: primary_keys,
@@ -8521,9 +8589,11 @@ impl Index {
         })
     }
 
+    /// The index of a UNIQUE constraint of `table`. `auto_index` has the name
+    /// of the index in the schema and its root page.
     pub fn automatic_from_unique(
         table: &BTreeTable,
-        auto_index: (String, i64), // name, root_page
+        auto_index: (String, i64),
         column_indices_and_sort_orders: Vec<(usize, SortOrder)>,
         conflict_clause: Option<ResolveType>,
         constraint_columns: &[UniqueSetColumn],
@@ -8566,10 +8636,7 @@ impl Index {
         }
 
         Ok(Index {
-            name: Ident::with_rules(
-                written_automatic_index_name(index_name.as_str(), table),
-                table.name.rules(),
-            ),
+            name: Ident::with_rules(index_name, table.name.rules()),
             table_name: table.name.key(),
             root_page,
             columns: unique_cols,
@@ -8977,6 +9044,7 @@ mod tests {
             logical_to_physical_map,
             schema_order: None,
             dialect_sql: None,
+            constraint_index_name: ConstraintIndexName::TableAndNumber,
             column_dependencies: Default::default(),
         };
 

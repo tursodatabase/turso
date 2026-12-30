@@ -687,6 +687,8 @@ impl PostgresDialect {
                 root_page,
                 true,
                 self.ident_rules(),
+                // The engine made the table for itself, with the names of SQLite.
+                turso_core::dialect::ConstraintIndexName::TableAndNumber,
                 ColumnTyping {
                     typer: None,
                     search_order: &[],
@@ -722,6 +724,7 @@ impl PostgresDialect {
                     root_page,
                     true,
                     self.ident_rules(),
+                    self.facts().schema.constraint_index_name,
                     // The stored definition has no session. It qualifies every type
                     // outside pg_catalog.
                     ColumnTyping {
@@ -2484,7 +2487,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::build_text(row.proname.into_owned()),              // proname
                 oid(row.pronamespace),                                    // pronamespace
                 Value::from_i64(role_oid(function.owner)),                // proowner
-                oid(crate::type_catalog::SQL_LANGUAGE_OID),               // prolang
+                oid(definition.language()),                               // prolang
                 Value::from_f64(definition.hints.cost),                   // procost
                 Value::from_f64(0.0),                                     // prorows
                 oid(row.provariadic),                                     // provariadic
@@ -4577,14 +4580,9 @@ mod tests {
         assert_eq!(engine_name("kept_b").as_deref(), Some("kept_b"));
         // The primary key of a rowid table has no index in the schema.
         assert_eq!(engine_name("kept_pkey"), None);
-        assert_eq!(
-            engine_name("kept_a_key").as_deref(),
-            Some("sqlite_autoindex___turso_ns2200_kept_1")
-        );
-        assert_eq!(
-            engine_name("kept_b_key").as_deref(),
-            Some("sqlite_autoindex___turso_ns2200_kept_2")
-        );
+        // The schema names the index of a constraint after the constraint.
+        assert_eq!(engine_name("kept_a_key").as_deref(), Some("kept_a_key"));
+        assert_eq!(engine_name("kept_b_key").as_deref(), Some("kept_b_key"));
         // The catalog that the connection loaded has the same names.
         let loaded = crate::classes::class_catalog(&schema).unwrap();
         for class in catalog.classes() {

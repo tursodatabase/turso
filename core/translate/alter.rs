@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd,
-    ChangeColumn, CmdContext, DropColumn, DropOfColumnReason, NewOwner, Refusal, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
+    ChangeColumn, CmdContext, ConstraintIndexName, DropColumn, DropOfColumnReason, NewOwner,
+    Refusal, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
     TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -1346,6 +1346,7 @@ pub(super) fn translate_alter_table(
                     written_new_name: new_name,
                     is_virtual: false,
                     indexes: &table_indexes,
+                    constraint_index_name: btree.constraint_index_name,
                     stored_old_name: &mangled_table_name,
                     stored_new_name: &mangled_new_name,
                     temp_triggers: &temp_triggers_to_rewrite,
@@ -2324,23 +2325,36 @@ fn emit_unique_index_of_added_set(
         );
     }
 
-    // SQLite numbers the automatic indexes of a table from 1, in the order
-    // of its UNIQUE and PRIMARY KEY constraints. The new constraint is the
-    // last one, so its index gets the next number.
     let mangled_table_name = resolver.mangle_name(namespace, &table.name.key());
-    let mut number = table_indexes
-        .iter()
-        .filter(|index| index.enforces_constraint())
-        .count()
-        + 1;
-    let row_name = |number: usize| {
-        format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+    // The name of the index in the schema, and its name for the catalog
+    // command, which writes the schema row.
+    let (index_name, automatic_index_name) = match table.constraint_index_name {
+        ConstraintIndexName::TableAndNumber => {
+            // SQLite numbers the automatic indexes of a table from 1, in the
+            // order of its UNIQUE and PRIMARY KEY constraints. The new
+            // constraint is the last one, so its index gets the next number.
+            let mut number = table_indexes
+                .iter()
+                .filter(|index| index.enforces_constraint())
+                .count()
+                + 1;
+            let row_name = |number: usize| {
+                format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+            };
+            while resolver.with_schema(namespace.database_id, |s| {
+                s.get_object_type(namespace.id, &row_name(number)).is_some()
+            }) {
+                number += 1;
+            }
+            (
+                row_name(number),
+                format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            )
+        }
+        ConstraintIndexName::OfConstraint => {
+            (set.index_name().to_owned(), set.index_name().to_owned())
+        }
     };
-    while resolver.with_schema(namespace.database_id, |s| {
-        s.get_object_type(namespace.id, &row_name(number)).is_some()
-    }) {
-        number += 1;
-    }
 
     let root_reg = program.alloc_register();
     program.emit_insn(Insn::CreateBtree {
@@ -2350,7 +2364,7 @@ fn emit_unique_index_of_added_set(
     });
     let index = Arc::new(Index::automatic_from_unique(
         table,
-        (row_name(number), 0),
+        (index_name, 0),
         columns,
         set.conflict_clause,
         &set.columns,
@@ -2371,7 +2385,7 @@ fn emit_unique_index_of_added_set(
     Ok((
         index,
         AutomaticIndex {
-            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            name: automatic_index_name,
             root_reg,
         },
     ))
@@ -3141,6 +3155,8 @@ fn translate_rename_virtual_table(
             written_new_name: new_name.as_str(),
             is_virtual: true,
             indexes: &[],
+            // A virtual table has no index of a constraint.
+            constraint_index_name: ConstraintIndexName::TableAndNumber,
             stored_old_name: &old_name_norm,
             stored_new_name: &new_name_norm,
             temp_triggers: &[],

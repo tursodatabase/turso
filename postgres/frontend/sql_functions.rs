@@ -1,17 +1,21 @@
-//! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`.
+//! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`, and
+//! trigger functions that users define in PL/pgSQL.
 //!
 //! [`crate::function_catalog`] stores them. CREATE FUNCTION and DROP
 //! FUNCTION are checked here, with what PostgreSQL checks, and then run as
 //! the engine's statements of the same name, which the frontend's catalog
 //! stores.
 //!
-//! The engine never calls such a function. The body is one SELECT of one
-//! expression. When the typer chooses such a function for a call, the engine
-//! gets the body through [`turso_core::DialectTyper::sql_function_body`] and
-//! compiles the body's expression in place of the call, with the arguments
-//! in place of the parameters. PostgreSQL does the same
-//! with simple SQL functions. It means that `user_id = auth.uid()` can use
-//! an index on `user_id`.
+//! The engine never calls such a function. The body of a function in SQL is
+//! one SELECT of one expression. When the typer chooses such a function for a
+//! call, the engine gets the body through
+//! [`turso_core::DialectTyper::sql_function_body`] and compiles the body's
+//! expression in place of the call, with the arguments in place of the
+//! parameters. PostgreSQL does the same with simple SQL functions. It means
+//! that `user_id = auth.uid()` can use an index on `user_id`.
+//!
+//! PostgreSQL runs a trigger function only as a trigger, and tursopg refuses
+//! each call of one in SQL.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -30,17 +34,20 @@ use turso_pg_parser::errcodes::{
     ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
-    parse_sql_function_definition, FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt,
-    PgDropFunctionStmt, PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+    parse_function_definition, FunctionBody, FunctionDefinition, FunctionPlannerHints,
+    FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt, PgFunctionTarget,
+    SqlFunctionParameter,
 };
 
 use crate::depends::{self, Address};
 use crate::error::{not_supported, sqlstate_error};
+use crate::functions::lsyscache::TRIGGEROID;
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::schema_state;
 use crate::typer::PgTyper;
 
-/// A function that a user defined in SQL.
+/// A function that a user defined in SQL, or a trigger function that a user
+/// defined in PL/pgSQL.
 #[derive(Debug)]
 pub(crate) struct SqlFunction {
     pub(crate) oid: i64,
@@ -68,9 +75,9 @@ pub(crate) struct Definition {
     pub(crate) volatility: FunctionVolatility,
     /// The body as written.
     pub(crate) source: String,
-    /// The body, with `$n` wherever it reads parameter n by number or name. The typer adds the
-    /// casts to the parameter and return types.
-    body: ast::Expr,
+    /// For a function in SQL, the body, with `$n` wherever it reads parameter n by number or
+    /// name. The typer adds the casts to the parameter and return types.
+    body: FunctionBody,
     pub(crate) hints: FunctionPlannerHints,
 }
 
@@ -176,10 +183,17 @@ pub(crate) fn create_statement(
             }
         }
     }
-    // PostgreSQL checks the types after the existing-function checks, then the body.
-    let has_polymorphic_argument =
-        typer.check_sql_function_types(definition.return_type, &definition.argument_types)?;
-    check_body_does_not_call_itself(&definition.body, &schema_name, &stmt.name, argument_count)?;
+    // PostgreSQL checks the types after the existing-function checks, then the body. The
+    // parser checked the body of a trigger function with the PL/pgSQL compiler of PostgreSQL.
+    let has_polymorphic_argument = match definition.sql_body() {
+        Some(body) => {
+            let has_polymorphic_argument = typer
+                .check_sql_function_types(definition.return_type, &definition.argument_types)?;
+            check_body_does_not_call_itself(body, &schema_name, &stmt.name, argument_count)?;
+            has_polymorphic_argument
+        }
+        None => false,
+    };
     if let Some(existing) = existing {
         refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
     }
@@ -191,14 +205,16 @@ pub(crate) fn create_statement(
             .collect(),
         result: ast::DialectType::plain(ast::TypeId(definition.return_type)),
     });
-    let body = Box::new(definition.body.clone());
+    // The frontend refuses each call of a trigger function, so the engine never puts one in
+    // place of a call.
+    let inlined_expression = definition.sql_body().map(|body| Box::new(body.clone()));
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
     Ok(ast::Stmt::CreateFunction {
         or_replace: stmt.or_replace,
         name: qualified_name(&schema_name, &stmt.name),
         argument_count,
-        body,
         types,
+        inlined_expression,
         sql: stmt.sql.clone(),
     })
 }
@@ -246,10 +262,15 @@ fn refuse_replace_of_function_that_an_index_uses(
             if changed.iter().any(|known| known.oid == function.oid) {
                 continue;
             }
+            // An index cannot call a trigger function, so only the bodies of functions in SQL
+            // count.
+            let Some(body) = function.definition.sql_body() else {
+                continue;
+            };
             let mut calls_changed = false;
             for known in &changed {
                 calls_changed |= body_calls(
-                    function.definition.body(),
+                    body,
                     known.schema_name(schema)?,
                     &known.name,
                     known.argument_count,
@@ -316,7 +337,7 @@ pub(crate) fn created_definition(conn: &Connection, sql: &str) -> turso_core::Re
     if let Some(definition) = crate::session::session_state(conn)?.take_created_function(sql) {
         return Ok(definition);
     }
-    let (_, parsed) = parse_sql_function_definition(sql).map_err(|error| {
+    let (_, parsed) = parse_function_definition(sql).map_err(|error| {
         // The translator already parsed this statement, so a failure is an internal error.
         LimboError::InternalError(format!(
             "the text of CREATE FUNCTION does not parse again: {error}"
@@ -742,7 +763,7 @@ impl SqlFunction {
         return_type: Oid,
         sql: &str,
     ) -> turso_core::Result<Self> {
-        let definition = parse_sql_function_definition(sql)
+        let definition = parse_function_definition(sql)
             .map_err(|error| {
                 LimboError::Corrupt(format!(
                     "the stored definition of function {name} cannot be read: {error}"
@@ -846,27 +867,45 @@ impl SqlFunction {
 }
 
 impl Definition {
-    /// The body, with `$n` wherever it reads parameter n.
-    pub(crate) fn body(&self) -> &ast::Expr {
-        &self.body
+    /// The body of a function in SQL, with `$n` wherever it reads parameter n. None for a
+    /// trigger function in PL/pgSQL, which has no expression to put in place of a call.
+    pub(crate) fn sql_body(&self) -> Option<&ast::Expr> {
+        match &self.body {
+            FunctionBody::Sql(body) => Some(body),
+            FunctionBody::Plpgsql => None,
+        }
+    }
+
+    /// `pg_proc.prolang`.
+    pub(crate) fn language(&self) -> Oid {
+        match self.body {
+            FunctionBody::Sql(_) => crate::type_catalog::SQL_LANGUAGE_OID,
+            FunctionBody::Plpgsql => crate::type_catalog::plpgsql_language_oid(),
+        }
     }
 
     /// Checks a CREATE FUNCTION definition, looks up its types with `typer`, and numbers the
     /// parameters that the body reads by name.
-    fn new(parsed: SqlFunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
+    fn new(parsed: FunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
         let argument_types = parsed
             .parameters
             .iter()
             .map(|parameter| typer.sql_function_parameter_type(&parameter.ty))
             .collect::<turso_core::Result<Vec<Oid>>>()?;
         let return_type = type_oids(typer, std::slice::from_ref(&parsed.return_type))?[0];
+        // PostgreSQL defines any function in PL/pgSQL, and tursopg only a trigger function.
+        if matches!(parsed.body, FunctionBody::Plpgsql) && return_type != TRIGGEROID {
+            return Err(not_supported(
+                "a PL/pgSQL function that does not return trigger",
+            ));
+        }
         Self::with_types(parsed, argument_types, return_type)
     }
 
     /// A stored function's definition. Types are stored as oids, so a later search path cannot
     /// change them.
     fn of_stored_types(
-        parsed: SqlFunctionDefinition,
+        parsed: FunctionDefinition,
         argument_types: Vec<Oid>,
         return_type: Oid,
     ) -> turso_core::Result<Self> {
@@ -874,16 +913,16 @@ impl Definition {
     }
 
     fn with_types(
-        parsed: SqlFunctionDefinition,
+        parsed: FunctionDefinition,
         argument_types: Vec<Oid>,
         return_type: Oid,
     ) -> turso_core::Result<Self> {
-        let SqlFunctionDefinition {
+        let FunctionDefinition {
             parameters,
             return_type: _,
             volatility,
             source,
-            mut body,
+            body,
             hints,
         } = parsed;
         assert_eq!(
@@ -891,58 +930,21 @@ impl Definition {
             parameters.len(),
             "a function has one type for each parameter"
         );
-        walk_expr_mut(&mut body, &mut |expr| {
-            match expr {
-                ast::Expr::Id(name) => {
-                    let Some(position) = parameters
-                        .iter()
-                        .position(|parameter| parameter.name.as_deref() == Some(name.as_str()))
-                    else {
-                        return Err(sqlstate_error(
-                            ERRCODE_UNDEFINED_COLUMN,
-                            format!("column \"{}\" does not exist", name.as_str()),
-                            None,
-                        ));
-                    };
-                    let index = u32::try_from(position + 1).expect("a function has few parameters");
-                    *expr = ast::Expr::Parameter(ast::Parameter {
-                        index: NonZeroU32::new(index).expect("a parameter number is not zero"),
-                        kind: ast::ParameterKind::Numbered,
-                    });
-                    return Ok(WalkControl::SkipChildren);
-                }
-                ast::Expr::Parameter(variable) => {
-                    let number = variable.index.get() as usize;
-                    if number > parameters.len() {
-                        return Err(sqlstate_error(
-                            ERRCODE_UNDEFINED_PARAMETER,
-                            format!("there is no parameter ${number}"),
-                            None,
-                        ));
-                    }
-                    return Ok(WalkControl::SkipChildren);
-                }
-                ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
-                    return Err(not_supported("a name with a qualifier in a function body"));
-                }
-                // A subquery in a function body is not supported. tursopg copies the body of the
-                // function into the statement that calls it. PostgreSQL runs a body that has a
-                // subquery as a separate query, once for each call.
-                //
-                // The two can give different results. Example: `f` is VOLATILE and its body is
-                // `SELECT ARRAY(SELECT id FROM t)`. In `INSERT INTO t SELECT cardinality(f())
-                // FROM u`, PostgreSQL runs the subquery again for each row of `u`, and each run
-                // sees the rows that the INSERT already added. A copied subquery does not do this.
-                //
-                // FIXME(pg-fmgr-sql): to support this, add an executor that runs the function
-                // body as a separate query for each call.
-                expr if expr.is_subquery() => {
-                    return Err(not_supported("a subquery in a function body"));
-                }
-                _ => {}
+        let body = match body {
+            FunctionBody::Sql(body) => FunctionBody::Sql(numbered_parameters(body, &parameters)?),
+            FunctionBody::Plpgsql if return_type == TRIGGEROID && parameters.is_empty() => {
+                FunctionBody::Plpgsql
             }
-            Ok(WalkControl::Continue)
-        })?;
+            // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
+            // of the functions table has another one.
+            FunctionBody::Plpgsql => {
+                return Err(LimboError::Corrupt(
+                    "the stored definition of a function is in PL/pgSQL, and the function is \
+                     not a trigger function"
+                        .to_string(),
+                ));
+            }
+        };
         Ok(Self {
             parameters,
             argument_types,
@@ -953,6 +955,67 @@ impl Definition {
             hints,
         })
     }
+}
+
+/// `body`, the body of a function in SQL with `parameters`, with `$n` wherever it reads
+/// parameter n by number or name.
+fn numbered_parameters(
+    mut body: ast::Expr,
+    parameters: &[SqlFunctionParameter],
+) -> turso_core::Result<ast::Expr> {
+    walk_expr_mut(&mut body, &mut |expr| {
+        match expr {
+            ast::Expr::Id(name) => {
+                let Some(position) = parameters
+                    .iter()
+                    .position(|parameter| parameter.name.as_deref() == Some(name.as_str()))
+                else {
+                    return Err(sqlstate_error(
+                        ERRCODE_UNDEFINED_COLUMN,
+                        format!("column \"{}\" does not exist", name.as_str()),
+                        None,
+                    ));
+                };
+                let index = u32::try_from(position + 1).expect("a function has few parameters");
+                *expr = ast::Expr::Parameter(ast::Parameter {
+                    index: NonZeroU32::new(index).expect("a parameter number is not zero"),
+                    kind: ast::ParameterKind::Numbered,
+                });
+                return Ok(WalkControl::SkipChildren);
+            }
+            ast::Expr::Parameter(variable) => {
+                let number = variable.index.get() as usize;
+                if number > parameters.len() {
+                    return Err(sqlstate_error(
+                        ERRCODE_UNDEFINED_PARAMETER,
+                        format!("there is no parameter ${number}"),
+                        None,
+                    ));
+                }
+                return Ok(WalkControl::SkipChildren);
+            }
+            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
+                return Err(not_supported("a name with a qualifier in a function body"));
+            }
+            // A subquery in a function body is not supported. tursopg copies the body of the
+            // function into the statement that calls it. PostgreSQL runs a body that has a
+            // subquery as a separate query, once for each call.
+            //
+            // The two can give different results. Example: `f` is VOLATILE and its body is
+            // `SELECT ARRAY(SELECT id FROM t)`. In `INSERT INTO t SELECT cardinality(f())
+            // FROM u`, PostgreSQL runs the subquery again for each row of `u`, and each run
+            // sees the rows that the INSERT already added. A copied subquery does not do this.
+            //
+            // FIXME(pg-fmgr-sql): to support this, add an executor that runs the function
+            // body as a separate query for each call.
+            expr if expr.is_subquery() => {
+                return Err(not_supported("a subquery in a function body"));
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(body)
 }
 
 /// The name of type `oid` for a message: schema-qualified when the search path does not find

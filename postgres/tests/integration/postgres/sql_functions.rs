@@ -185,15 +185,7 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
             .run_ignore_rows()
             .unwrap();
 
-        let TempDatabase { path, io, db } = db;
-        drop(db);
-        let error = turso_pg::open_database_with_io(
-            io,
-            path.to_str().unwrap(),
-            turso_core::OpenFlags::default(),
-            turso_core::DatabaseOpts::new().with_encryption(true),
-        )
-        .expect_err("the open of a database with a damaged function row fails");
+        let error = reopen_error(db);
         assert_eq!(error.sqlstate, "XX001", "{damage}: {error}");
         assert!(
             error
@@ -202,6 +194,33 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
             "{damage}: {error}"
         );
     }
+}
+
+/// CREATE FUNCTION refuses a PL/pgSQL function that is not a trigger
+/// function. Thus, only a damaged database can contain this type of
+/// function. The test makes a damaged database. First, the test creates an
+/// SQL function. Then the test replaces the statement of this function in
+/// `__turso_internal_functions` with the statement of a PL/pgSQL function
+/// that returns int. Opening the database again fails with XX001.
+#[test]
+fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement(
+            "UPDATE __turso_internal_functions SET sql = 'CREATE FUNCTION answer() \
+             RETURNS int LANGUAGE plpgsql AS ''BEGIN RETURN 42; END'''",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let error = reopen_error(db);
+    assert_eq!(error.sqlstate, "XX001", "{error}");
+    assert!(error.to_string().contains("is in PL/pgSQL"), "{error}");
 }
 
 #[test]
@@ -722,4 +741,18 @@ fn a_stored_call_keeps_the_built_in_function_after_a_reopen() {
         query(&conn, "SELECT b, num_nulls(1, 2, 3) FROM z"),
         [[Value::from_i64(0), Value::from_i64(99)]]
     );
+}
+
+/// The error of the open of the file of `db` again. A test damaged a row of
+/// the database, so the open fails.
+fn reopen_error(db: TempDatabase) -> turso_pg::Error {
+    let TempDatabase { path, io, db } = db;
+    drop(db);
+    turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_encryption(true),
+    )
+    .expect_err("the open of a database with a damaged function row fails")
 }

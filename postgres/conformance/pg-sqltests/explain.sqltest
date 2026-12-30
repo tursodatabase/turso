@@ -351,8 +351,8 @@ Limit  (cost=0.15..0.30 rows=3 width=32)
   ->  Index Only Scan using k3_code on k3  (cost=0.15..63.20 rows=1270 width=32)
 }
 expect @tursopg {
-    1|0|0|SCAN k USING COVERING INDEX sqlite_autoindex___turso_ns2200_k_1
-    1|0|0|SCAN k2 USING COVERING INDEX sqlite_autoindex___turso_ns2200_k2_1
+    1|0|0|SCAN k USING COVERING INDEX k_pkey
+    1|0|0|SCAN k2 USING COVERING INDEX k2_pkey
     1|0|0|SCAN k3 USING COVERING INDEX k3_code
 }
 

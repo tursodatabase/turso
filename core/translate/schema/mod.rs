@@ -9,8 +9,9 @@ pub(crate) use sqlite_schema_rows::{
 };
 
 use crate::dialect::{
-    AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateVirtualTable,
-    DropSchema, DropTable, DroppedRelation, ForeignKeyColumnCountCheck, TableText,
+    AutomaticIndex, CatalogCmd, CmdContext, ConstraintIndexName, CreateSchema, CreateTable,
+    CreateVirtualTable, DropSchema, DropTable, DroppedRelation, ForeignKeyColumnCountCheck,
+    TableText,
 };
 use std::collections::BTreeSet;
 
@@ -681,6 +682,7 @@ fn validate(
             resolver.dialect.facts().schema.supports_namespaces,
             resolver.schema().ident_rules(),
             resolver.dialect.facts().foreign_keys.column_count_check,
+            resolver.dialect.facts().schema.constraint_index_name,
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
@@ -1405,6 +1407,7 @@ fn emit_ctas_insert(
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
+        resolver.facts().schema.constraint_index_name,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
@@ -1706,6 +1709,7 @@ pub(super) fn translate_create_table(
         resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
         resolver.facts().foreign_keys.column_count_check,
+        resolver.facts().schema.constraint_index_name,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
@@ -1715,7 +1719,7 @@ pub(super) fn translate_create_table(
     for column in table.columns_mut().iter_mut() {
         column.bind_default(resolver)?;
     }
-    let index_regs = collect_autoindexes(&table, program)?;
+    let indexed_sets = collect_autoindexes(&table, program)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
     // checks, and that fails on a RAISE outside a trigger. The SELECT reads STORED
@@ -1737,26 +1741,26 @@ pub(super) fn translate_create_table(
         }
     }
 
-    if let Some(index_regs) = index_regs.as_ref() {
-        for index_reg in index_regs.iter() {
-            program.emit_insn(Insn::CreateBtree {
-                db: database_id,
-                root: *index_reg,
-                flags: CreateBTreeFlags::new_index(),
-            });
-        }
+    for (_, index_reg) in &indexed_sets {
+        program.emit_insn(Insn::CreateBtree {
+            db: database_id,
+            root: *index_reg,
+            flags: CreateBTreeFlags::new_index(),
+        });
     }
 
-    let automatic_indexes: Vec<AutomaticIndex> = index_regs
+    let automatic_indexes: Vec<AutomaticIndex> = indexed_sets
         .into_iter()
-        .flatten()
         .enumerate()
-        .map(|(idx, root_reg)| AutomaticIndex {
-            name: format!(
-                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{}",
-                mangled_tbl_name,
-                idx + 1
-            ),
+        .map(|(idx, (set, root_reg))| AutomaticIndex {
+            name: match table.constraint_index_name {
+                ConstraintIndexName::TableAndNumber => format!(
+                    "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{}",
+                    mangled_tbl_name,
+                    idx + 1
+                ),
+                ConstraintIndexName::OfConstraint => set.index_name().to_owned(),
+            },
             root_reg,
         })
         .collect();
@@ -2022,20 +2026,18 @@ pub(super) fn translate_drop_schema(
 
 const SQLITE_TABLEID: &str = "sqlite_schema";
 
-/// Check if an automatic PRIMARY KEY index is required for the table.
-/// If so, create a register for the index root page and return it.
+/// The PRIMARY KEY and UNIQUE constraints of `table` that need an automatic
+/// index, each with a new register for the root page of its index. The
+/// constraints of one column come first, then the others.
 ///
-/// An automatic PRIMARY KEY index is not required if:
-/// - The table has no PRIMARY KEY
-/// - The table has a single-column PRIMARY KEY whose typename is _exactly_ "INTEGER" e.g. not "INT".
-///   In this case, the PRIMARY KEY column becomes an alias for the rowid.
-///
-/// Otherwise, an automatic PRIMARY KEY index is required.
-fn collect_autoindexes(
-    table: &BTreeTable,
+/// A PRIMARY KEY needs no index if the table has no rowid, or if the key is
+/// one column whose type name is exactly "INTEGER", not "INT". Such a column
+/// is an alias of the rowid.
+fn collect_autoindexes<'a>(
+    table: &'a BTreeTable,
     program: &mut ProgramBuilder,
-) -> Result<Option<Vec<usize>>> {
-    let mut regs: Vec<usize> = Vec::new();
+) -> Result<Vec<(&'a crate::schema::UniqueSet, usize)>> {
+    let mut sets = Vec::new();
 
     // include UNIQUE singles, include PK single only if not rowid alias
     for us in table.unique_sets.iter().filter(|us| us.columns.len() == 1) {
@@ -2059,21 +2061,17 @@ fn collect_autoindexes(
         };
 
         if needs_index {
-            regs.push(program.alloc_register());
+            sets.push((us, program.alloc_register()));
         }
     }
 
-    for _us in table.unique_sets.iter().filter(|us| us.columns.len() > 1) {
-        if !table.has_rowid && _us.is_primary_key {
+    for us in table.unique_sets.iter().filter(|us| us.columns.len() > 1) {
+        if !table.has_rowid && us.is_primary_key {
             continue;
         }
-        regs.push(program.alloc_register());
+        sets.push((us, program.alloc_register()));
     }
-    if regs.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(regs))
-    }
+    Ok(sets)
 }
 
 /// Checks the key columns of the PRIMARY KEY and UNIQUE table constraints
