@@ -302,14 +302,12 @@ fn payload_without_overflow(
 ) -> Option<(&[u8], usize)> {
     let cell = u16::from_be_bytes(*page.get(cell_pointer..)?.first_chunk()?) as usize;
     let size_start = cell + child_pointer_size;
-    let (size, mut start) = match *page.get(size_start..)? {
-        [b0, ..] if b0 < 0x80 => (b0 as usize, size_start + 1),
-        [b0, b1, ..] if b1 < 0x80 => (((b0 & 0x7f) as usize) << 7 | b1 as usize, size_start + 2),
-        _ => return None,
-    };
+    let (size, varint_len) = read_short_varint(page.get(size_start..)?)?;
+    let size = size as usize;
     if size > max_local {
         return None;
     }
+    let mut start = size_start + varint_len;
     if has_rowid {
         start += read_varint_len(page.get(start..)?).ok()?;
     }
