@@ -653,15 +653,13 @@ fn translate_leaf_condition_expr(
             );
         }
         ast::Expr::Between { .. } => {
-            let between_result_reg = program.alloc_register();
-            translate_between_expr(
+            translate_between_condition(
                 program,
-                Some(referenced_tables),
+                referenced_tables,
                 expr,
-                between_result_reg,
+                condition_metadata,
                 resolver,
             )?;
-            emit_cond_jump(program, condition_metadata, between_result_reg);
         }
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
             unreachable!("AND and OR are translated by translate_condition_expr()")
