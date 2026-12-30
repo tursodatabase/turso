@@ -4128,6 +4128,46 @@ mod tests {
         }
     }
 
+    /// SQLite returns the error of the last failed step from sqlite3_reset
+    /// and sqlite3_finalize, and then forgets it.
+    #[test]
+    fn reset_and_finalize_return_the_error_of_the_failed_step() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"create table t(x); insert into t values(-9223372036854775808)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"select abs(x) from t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ERROR);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_ERROR);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
+
+            assert_eq!(sqlite3_step(stmt), SQLITE_ERROR);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_ERROR);
+
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
     #[test]
     fn test_sqlite3_stricmp_and_strnicmp() {
         unsafe {
