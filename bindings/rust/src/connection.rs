@@ -99,7 +99,7 @@ impl Connection {
     }
 
     pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
+        match self.dangling_tx_behavior()? {
             DropBehavior::Rollback => {
                 let mut stmt = self.prepare("ROLLBACK").await?;
                 stmt.execute(()).await?;
@@ -391,6 +391,11 @@ impl Connection {
     }
 
     async fn rollback_batch<T>(&self, error: Error) -> Result<T> {
+        // A conflict has already rolled the transaction back.
+        if self.is_autocommit()? {
+            return Err(error);
+        }
+
         match self.execute_without_operation_guard("ROLLBACK", ()).await {
             Ok(_) => Err(error),
             Err(rollback_error) => Err(Error::BatchRollbackFailed {
@@ -409,7 +414,7 @@ impl Connection {
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
+        match self.dangling_tx_behavior()? {
             DropBehavior::Rollback => {
                 self.execute_without_operation_guard("ROLLBACK", ()).await?;
                 self.dangling_tx
@@ -424,6 +429,21 @@ impl Connection {
             DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
         }
         Ok(())
+    }
+
+    /// What to do with a transaction that was dropped before it ended. A
+    /// conflict, in a statement or in COMMIT, has already rolled the
+    /// transaction back. Then nothing is left to do, and a ROLLBACK would fail.
+    fn dangling_tx_behavior(&self) -> Result<DropBehavior> {
+        let behavior = self.dangling_tx.load(Ordering::SeqCst);
+
+        if behavior != DropBehavior::Ignore && self.is_autocommit()? {
+            self.dangling_tx
+                .store(DropBehavior::Ignore, Ordering::SeqCst);
+            return Ok(DropBehavior::Ignore);
+        }
+
+        Ok(behavior)
     }
 
     async fn execute_without_operation_guard(
@@ -634,6 +654,9 @@ mod tests {
     async fn rollback_batch_preserves_both_errors() {
         let db = Builder::new_local(":memory:").build().await.unwrap();
         let conn = db.connect().unwrap();
+        conn.execute("BEGIN", ()).await.unwrap();
+        // The handler stops the ROLLBACK, so the transaction stays open.
+        conn.set_progress_handler(1, Some(|| true)).unwrap();
 
         let error = conn
             .rollback_batch::<()>(Error::Error("statement failed".to_string()))
@@ -647,7 +670,10 @@ mod tests {
                 assert!(
                     matches!(*error, Error::Error(ref message) if message == "statement failed")
                 );
-                assert!(rollback_error.to_string().contains("transaction"));
+                assert!(
+                    matches!(*rollback_error, Error::Interrupt(_)),
+                    "{rollback_error:?}"
+                );
             }
             other => panic!("expected BatchRollbackFailed, got {other:?}"),
         }

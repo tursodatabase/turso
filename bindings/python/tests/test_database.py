@@ -2545,6 +2545,33 @@ def test_batch_mode_rejects_transaction_control_before_begin(sql):
     conn.close()
 
 
+def test_batch_that_conflicts_at_commit_reports_no_rollback_error(tmp_path):
+    path = str(tmp_path / "batch.db")
+    conn = turso.connect(path, isolation_level=None)
+    conn.execute("PRAGMA journal_mode = 'mvcc'").fetchall()
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TABLE child (parent_id INTEGER REFERENCES parent (id))")
+    conn.execute("INSERT INTO parent VALUES (1)")
+    other = turso.connect(path, isolation_level=None)
+    execute_transaction_sql = conn._exec_ddl_only
+
+    def delete_parent_before_commit(sql):
+        if sql == "COMMIT":
+            other.execute("DELETE FROM parent")
+        execute_transaction_sql(sql)
+
+    conn._exec_ddl_only = delete_parent_before_commit
+    with pytest.raises(turso.OperationalError, match="could not serialize access") as excinfo:
+        conn.batch(["INSERT INTO child VALUES (1)"], mode="concurrent")
+
+    assert getattr(excinfo.value, "rollback_error", None) is None
+    assert not conn.in_transaction
+    assert conn.execute("SELECT count(*) FROM child").fetchone() == (0,)
+    conn.close()
+    other.close()
+
+
 def test_batch_preserves_rollback_failure_on_primary_error():
     conn = _batch_connection()
     execute_transaction_sql = conn._exec_ddl_only

@@ -242,7 +242,11 @@ impl Deref for Transaction<'_> {
 impl Drop for Transaction<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.in_progress {
+        // A conflict has already rolled the transaction back. The connection
+        // must not end the next transaction in its place.
+        let is_open = self.in_progress && !self.conn.is_autocommit().unwrap_or(false);
+
+        if is_open {
             self.conn
                 .dangling_tx
                 .store(self.drop_behavior(), Ordering::SeqCst);

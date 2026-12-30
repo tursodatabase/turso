@@ -718,10 +718,13 @@ class Connection:
             results = self._run_batch_statements(stmts)
             self._exec_ddl_only("COMMIT")
         except Exception as primary_error:
-            try:
-                self._exec_ddl_only("ROLLBACK")
-            except Exception as rollback_error:
-                primary_error.rollback_error = rollback_error
+            # A conflict has already rolled the transaction back. A ROLLBACK
+            # would then fail, and `rollback_error` would report that failure.
+            if self.in_transaction:
+                try:
+                    self._exec_ddl_only("ROLLBACK")
+                except Exception as rollback_error:
+                    primary_error.rollback_error = rollback_error
             raise
         return results
 

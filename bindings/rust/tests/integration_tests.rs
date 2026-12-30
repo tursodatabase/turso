@@ -2024,6 +2024,94 @@ async fn query_i64(conn: &turso::Connection, sql: &str) -> i64 {
     row.get::<i64>(0).unwrap()
 }
 
+/// A COMMIT that conflicts has already rolled the transaction back. The
+/// application must see the conflict and not the error of a second rollback,
+/// and it must be able to run the transaction again on the same connection.
+#[tokio::test]
+async fn test_transaction_can_run_again_after_its_commit_conflicts() {
+    use turso::transaction::{DropBehavior, TransactionBehavior};
+
+    let (db, _dir) = setup_mvcc_db_with_options(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1), (2), (3);",
+    )
+    .await;
+    let mut conn = db.connect().unwrap();
+    conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+    let other = db.connect().unwrap();
+
+    for (parent, ends_with_finish) in [(1, false), (2, true)] {
+        let mut tx = conn
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
+            .await
+            .unwrap();
+        tx.execute("INSERT INTO child VALUES (10, ?1)", (parent,))
+            .await
+            .unwrap();
+        other
+            .execute("DELETE FROM parent WHERE id = ?1", (parent,))
+            .await
+            .unwrap();
+        let result = if ends_with_finish {
+            tx.set_drop_behavior(DropBehavior::Commit);
+            tx.finish().await
+        } else {
+            tx.commit().await
+        };
+        assert!(
+            matches!(result, Err(Error::BusySnapshot(_))),
+            "finish {ends_with_finish}: {result:?}"
+        );
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Concurrent)
+        .await
+        .unwrap();
+    tx.execute("INSERT INTO child VALUES (10, 3)", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(query_i64(&conn, "SELECT parent_id FROM child").await, 3);
+}
+
+#[tokio::test]
+async fn transaction_that_conflicted_does_not_end_the_next_one() {
+    use turso::transaction::TransactionBehavior;
+
+    let (db, _dir) = setup_mvcc_db_with_options(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1), (2);",
+    )
+    .await;
+    let mut conn = db.connect().unwrap();
+    conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Concurrent)
+        .await
+        .unwrap();
+    tx.execute("INSERT INTO child VALUES (10, 1)", ())
+        .await
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM parent WHERE id = 1", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap_err();
+
+    let mut begin = conn.prepare("BEGIN CONCURRENT").await.unwrap();
+    begin.execute(()).await.unwrap();
+    conn.execute("INSERT INTO child VALUES (20, 2)", ())
+        .await
+        .unwrap();
+    assert!(!conn.is_autocommit().unwrap());
+    conn.execute("ROLLBACK", ()).await.unwrap();
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
+}
+
 #[tokio::test]
 async fn finish_returns_the_error_of_a_failed_commit() {
     use turso::transaction::DropBehavior;
