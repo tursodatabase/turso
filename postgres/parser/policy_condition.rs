@@ -34,7 +34,7 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
         Ok(read_back) if read_back == written => Ok(text),
         Err(
             error @ ParseError::Sqlstate {
-                sqlstate: turso_pg_catalog::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX,
+                sqlstate: crate::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX,
                 ..
             },
         ) => Err(error),
