@@ -88,6 +88,10 @@ fn check_select(plan: &SelectPlan) {
         if let Table::FromClauseSubquery(subquery) = &table.table {
             check_plan(&subquery.plan);
         }
+        if let Some(plan) = &table.unmatched_right_rows_plan {
+            check_exprs(&plan.conditions);
+            check_subqueries(&plan.subqueries);
+        }
     }
 }
 

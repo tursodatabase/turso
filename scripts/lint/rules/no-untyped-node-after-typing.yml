@@ -29,11 +29,20 @@ rule:
         - kind: call_expression
           has:
             field: function
-            regex: (^|::)Expr::(Binary|Unary|Collate|Literal|Parameter|MergedColumn|Parenthesized|Raise|Id|Name|Qualified|DoublyQualified|Exists|Subquery|Unresolved)$
+            regex: (^|::)Expr::[A-Z]\w*$
         - kind: struct_expression
           has:
             field: name
-            regex: (^|::)Expr::(Between|Case|Cast|FunctionCall|FunctionCallStar|InList|InTable|InSelect|Like)$
+            regex: (^|::)Expr::[A-Z]\w*$
+    # Code generation accepts these nodes in a typed statement.
+    - not:
+        any:
+          - has:
+              field: function
+              regex: &accepted ::(Typed|Column|RowId|Register|SubqueryResult|AggregateOfEnclosingQuery|IsNull|NotNull)$
+          - has:
+              field: name
+              regex: *accepted
     - not:
         kind: call_expression
         has:
