@@ -45,6 +45,18 @@ fn write_stored_rows(db: &TempDatabase, extension: &str, rows: &[(&str, &str, &s
 }
 
 #[turso_macros::test(mvcc)]
+fn a_stored_row_of_an_extension_function_runs_the_port_of_this_build(db: TempDatabase) {
+    write_stored_rows(&db, "uuid-ossp", &[("uuid_nil", "uuid_nil", "", 2950)]);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query(&conn, "SELECT uuid_nil()::text"),
+        [[Value::build_text("00000000-0000-0000-0000-000000000000")]]
+    );
+}
+
+#[turso_macros::test(mvcc)]
 fn a_stored_row_of_pgcrypto_runs_the_port_of_this_build(db: TempDatabase) {
     write_stored_rows(
         &db,
@@ -69,12 +81,19 @@ fn a_stored_row_that_matches_no_port_fails_at_the_call(db: TempDatabase) {
     write_stored_rows(
         &db,
         "uuid-ossp",
-        &[("uuid_nil", "uuid_from_a_later_build", "", 2950)],
+        &[
+            ("uuid_nil", "uuid_from_a_later_build", "", 2950),
+            ("uuid_generate_v4", "uuid_generate_v4", "", 2950),
+        ],
     );
 
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(error_of(&conn, "SELECT uuid_nil()").sqlstate, "0A000");
+    assert_eq!(
+        query(&conn, "SELECT length(uuid_generate_v4()::text)"),
+        [[Value::from_i64(36)]]
+    );
 }
 
 #[turso_macros::test(mvcc)]
@@ -125,6 +144,10 @@ fn a_function_cannot_replace_or_repeat_a_function_of_an_extension(db: TempDataba
     assert_eq!(error_of(&conn, repeat).sqlstate, "42723");
     let replace = repeat.replace("CREATE", "CREATE OR REPLACE");
     assert_eq!(error_of(&conn, &replace).sqlstate, "0A000");
+    assert_eq!(
+        query(&conn, "SELECT uuid_nil()::text"),
+        [[Value::build_text("00000000-0000-0000-0000-000000000000")]]
+    );
 }
 
 #[turso_macros::test(mvcc)]

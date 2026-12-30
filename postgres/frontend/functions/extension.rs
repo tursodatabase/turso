@@ -10,7 +10,7 @@ use turso_core::Result;
 
 use crate::functions::call::Call;
 use crate::functions::datum;
-use crate::functions::{pgcrypto, ports, Extension, Port, Rows};
+use crate::functions::{pgcrypto, ports, uuid_ossp, Extension, Port, Rows};
 
 pub(crate) const EXTENSIONS: &[Extension] = &[
     pgcrypto::EXTENSION,
@@ -20,6 +20,7 @@ pub(crate) const EXTENSIONS: &[Extension] = &[
         comment: "PL/pgSQL procedural language",
         members: &[],
     },
+    uuid_ossp::EXTENSION,
 ];
 
 // FIXME(pg-extension-members): a member with OUT parameters or defaults, such as pgcrypto's

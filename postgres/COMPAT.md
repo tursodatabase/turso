@@ -866,7 +866,7 @@ Upgrade is not supported.
 | CREATE EXTENSION .. CASCADE | ❌ Not supported | |
 | Extension installation | ❌ Not supported | CREATE EXTENSION not translated |
 | Trusted extensions | ❌ Not supported | |
-| pg_available_extensions() | ✅ Yes | Lists the extensions that this build has: plpgsql and pgcrypto |
+| pg_available_extensions() | ✅ Yes | Lists the extensions that this build has: plpgsql, pgcrypto and uuid-ossp |
 
 ## Internationalisation
 

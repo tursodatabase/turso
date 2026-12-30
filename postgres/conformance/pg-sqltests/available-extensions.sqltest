@@ -28,8 +28,9 @@ expect {
 
 test pg-available-extensions-lists-extensions-that-are-not-installed {
     SELECT name, default_version, comment FROM pg_available_extensions()
-    WHERE name = 'pgcrypto';
+    WHERE name IN ('pgcrypto', 'uuid-ossp') ORDER BY name;
 }
 expect {
     pgcrypto|1.4|cryptographic functions
+    uuid-ossp|1.1|generate universally unique identifiers (UUIDs)
 }

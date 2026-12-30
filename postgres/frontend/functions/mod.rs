@@ -80,6 +80,7 @@ mod tid;
 pub(crate) mod timestamp;
 pub(crate) use timestamp::anytimestamp_typmod_check;
 pub(crate) mod uuid;
+mod uuid_ossp;
 mod varbit;
 mod varchar;
 mod varlena;
@@ -230,6 +231,7 @@ const FAMILIES: &[&[Port]] = &[
     tid::PORTS,
     timestamp::PORTS,
     uuid::PORTS,
+    uuid_ossp::PORTS,
     varbit::PORTS,
     varchar::PORTS,
     varlena::PORTS,
