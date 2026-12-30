@@ -58,11 +58,17 @@ pub fn wrong_argument_count(name: &str, expected: usize, given: usize) -> (Strin
     )
 }
 
-/// `PREPARE name [(type, ...)] AS query`.
+/// `PREPARE name [(type, ...)] AS query`. Takes the query out of the statement.
 pub fn try_extract_prepare(
     parse_result: &mut ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
-    let Some(NodeEnum::PrepareStmt(stmt)) = crate::first_statement_mut(parse_result) else {
+    let Some(NodeEnum::PrepareStmt(stmt)) = parse_result
+        .protobuf
+        .stmts
+        .first_mut()
+        .and_then(|raw| raw.stmt.as_mut())
+        .and_then(|node| node.node.as_mut())
+    else {
         return Ok(None);
     };
     let translator = PostgreSQLTranslator::new();
@@ -76,15 +82,22 @@ pub fn try_extract_prepare(
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Move the nested query into the wrapper that libpg_query expects.
+    // NodeEnum::deparse would clone the whole nested tree first.
     let query = stmt
         .query
-        .as_deref()
+        .take()
+        .filter(|node| node.node.is_some())
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
-    let query = query
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|error| {
-            ParseError::not_supported(format!("this statement in PREPARE: {error}"))
-        })?;
+    let query = pg_query::protobuf::ParseResult {
+        version: parse_result.protobuf.version,
+        stmts: vec![pg_query::protobuf::RawStmt {
+            stmt: Some(query),
+            ..Default::default()
+        }],
+    }
+    .deparse(pg_query::DeparseOptions::default())
+    .map_err(|error| ParseError::not_supported(format!("this statement in PREPARE: {error}")))?;
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
         parameter_types,
