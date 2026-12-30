@@ -349,7 +349,7 @@ pub(super) fn translate_create_index(
         index_method: index_method.clone(),
         on_conflict: None,
         constraint: None,
-        bound: Some(bound),
+        bound: Some(Box::new(bound)),
     });
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -1208,7 +1208,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: pos,
                 collation,
-                explicit_collation: collation_name.cloned(),
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: column.default.clone(),
                 expr,
             }
@@ -1228,7 +1228,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: EXPR_INDEX_SENTINEL,
                 collation,
-                explicit_collation: collation_name.cloned(),
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: None,
                 expr: Some(expr),
             }

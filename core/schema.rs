@@ -3415,7 +3415,7 @@ impl Schema {
                 .indexes
                 .of_table_mut(&table_name)
                 .expect("index was read above");
-            Arc::make_mut(&mut indexes[pos]).bound = Some(bound);
+            Arc::make_mut(&mut indexes[pos]).bound = Some(Box::new(bound));
         }
         // A schema load and each ALTER TABLE end here, so debug builds check
         // here that no change of the indexes skipped the index name map.
@@ -5446,7 +5446,7 @@ pub struct BTreeTable {
     // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
     // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
     pub dialect_sql: Option<Arc<str>>,
-    column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
+    column_dependencies: ResetOnClone<OnceLock<Box<GeneratedColGraph>>>,
 }
 
 pub(crate) struct ColumnsMut<'a> {
@@ -6282,7 +6282,7 @@ impl BTreeTable {
         }
         let graph = GeneratedColGraph::build(self.name.rules(), &self.columns)?;
         // we ignore a concurrent initialization, because OnceLock::get_or_try_init is still nightly-only
-        let _ = self.column_dependencies.0.set(graph);
+        let _ = self.column_dependencies.0.set(Box::new(graph));
         Ok(self
             .column_dependencies
             .0
@@ -6303,7 +6303,7 @@ impl BTreeTable {
 
     #[cfg(test)]
     fn peek_column_dependencies(&self) -> Option<&GeneratedColGraph> {
-        self.column_dependencies.0.get()
+        self.column_dependencies.0.get().map(Box::as_ref)
     }
 
     pub(crate) fn columns_affected_by_update(
@@ -8578,7 +8578,8 @@ pub struct Index {
     /// for an index of CREATE INDEX.
     pub(crate) constraint: Option<IndexConstraint>,
     /// The expressions of the index. None for an index that has no expression.
-    pub(crate) bound: Bound<BoundIndexExpressions>,
+    /// Boxed, because the schema keeps each index and few have an expression.
+    pub(crate) bound: Bound<Box<BoundIndexExpressions>>,
 }
 
 /// The index expressions and the WHERE clause of an index, bound to
@@ -8608,7 +8609,7 @@ pub struct IndexColumn {
     /// The collation name in the COLLATE that the index or constraint SQL gives this column, if any.
     /// Reading the schema again keeps it even when the column's own
     /// collation has changed since, as after ALTER COLUMN.
-    pub(crate) explicit_collation: Option<ast::Name>,
+    pub(crate) explicit_collation: Option<Box<ast::Name>>,
     pub default: Option<Box<Expr>>,
     /// Expression for expression indexes, as written. None for simple column
     /// indexes. A column that is a virtual generated column also has its
@@ -8663,7 +8664,7 @@ impl IndexColumn {
 
     /// The collation name in the COLLATE that the index SQL gives this key, if any.
     pub fn explicit_collation(&self) -> Option<&ast::Name> {
-        self.explicit_collation.as_ref()
+        self.explicit_collation.as_deref()
     }
 
     /// The expression of an expression index column such as `lower(name)`.
@@ -8893,7 +8894,7 @@ impl Index {
                     pos_in_table,
                     collation,
                     explicit_collation: explicit_collation
-                        .map(|collation| ast::Name::exact(collation.name())),
+                        .map(|collation| Box::new(ast::Name::exact(collation.name()))),
                     default: column.default.clone(),
                     expr: None,
                 })
@@ -8961,7 +8962,7 @@ impl Index {
                     pos_in_table,
                     collation,
                     explicit_collation: explicit_collation
-                        .map(|collation| ast::Name::exact(collation.name())),
+                        .map(|collation| Box::new(ast::Name::exact(collation.name()))),
                     default: col.default.clone(),
                     expr: None,
                 })
