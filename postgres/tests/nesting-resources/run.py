@@ -117,7 +117,7 @@ def cases():
         yield "prepare", "into", depth, scalar + " AS x INTO c"
     for depth in (1, 4, 8, 12, 16, 18):
         yield "prepare", "case", depth, "SELECT " + "CASE WHEN true THEN " * depth + "1" + " ELSE 0 END" * depth
-    for terms in (90, 120):
+    for terms in (90, 120, 256, 512):
         yield "execute", "union", terms, "SELECT count(*) FROM (" + \
             " UNION ALL ".join(["SELECT 1"] * terms) + ") s"
 
