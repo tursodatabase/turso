@@ -146,7 +146,7 @@ impl InitLoop {
                     t_ctx.meta_right_joins[table_index] =
                         Some(right_join_metadata(program, table)?);
                 }
-                if join_info.is_semi_or_anti() && !table.op.is_hash_anti_join() {
+                if table.is_nested_semi_or_anti_join() {
                     let join_idx = join_order
                         .iter()
                         .position(|m| m.original_idx == table_index)

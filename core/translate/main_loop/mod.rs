@@ -123,10 +123,8 @@ impl LoopLabels {
     }
 }
 
-/// The table whose next row a semi-join or an anti-join continues with. The
-/// semi-joins and anti-joins before it have no rows of their own, except a hash
-/// anti-join: it gives the rows without a match to the later loops in a
-/// subroutine, and its next row comes after the return.
+/// The table whose next row a semi-join or an anti-join continues with. The nested
+/// semi-joins and anti-joins before it have no rows of their own.
 fn find_non_semi_anti_ancestor(
     join_order: &[JoinOrderMember],
     tables: &[JoinedTable],
@@ -136,12 +134,7 @@ fn find_non_semi_anti_ancestor(
     let mut idx = join_idx - 1;
     while idx > 0 {
         let prev = &tables[join_order[idx].original_idx];
-        if prev.op.is_hash_anti_join()
-            || !prev
-                .join_info
-                .as_ref()
-                .is_some_and(|ji| ji.is_semi_or_anti())
-        {
+        if !prev.is_nested_semi_or_anti_join() {
             break;
         }
         idx -= 1;

@@ -39,12 +39,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: emit Goto -> outer_next right after the body.
             // For semi-join: after body runs (one match found), skip inner's Next.
             // For anti-join: after body runs (inner exhausted), move to next outer row.
-            let uses_nested_semi_or_anti = !table.op.is_hash_anti_join()
-                && table
-                    .join_info
-                    .as_ref()
-                    .is_some_and(|ji| ji.is_semi_or_anti());
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -195,7 +190,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: after loop_end (inner loop exhausted).
             // Semi-join: no match found -> skip outer row (Goto -> next_outer).
             // Anti-join: no match found -> run body (Goto -> label_body, jumps backward).
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");

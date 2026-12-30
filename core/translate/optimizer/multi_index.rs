@@ -736,19 +736,17 @@ impl<'p> AccessMethodSearch<'_, 'p> {
     /// also reject the null-extended row the join emits when nothing matched, and
     /// that row is produced by jumping straight past the scan — so consuming such
     /// a term silently drops it.
-    ///
-    /// The ON clause of an outer join to another table never drives the scan: that
-    /// join keeps the rows of `rhs_table` that fail its ON clause.
     fn multi_index_can_consume_term(&self, term: &WhereTerm) -> bool {
         let table_id = self.rhs_table.internal_id;
-        match term.origin.join_origin() {
-            Some(origin) if origin.right_table() == table_id => true,
-            Some(origin) if origin.is_outer() => false,
-            _ => !self
+        self.rhs_table.is_filtered_by(term)
+            && (!self
                 .planning_context
                 .table_references
-                .outer_join_may_null_extend(table_id),
-        }
+                .outer_join_may_null_extend(table_id)
+                || term
+                    .origin
+                    .join_origin()
+                    .is_some_and(|origin| origin.right_table() == table_id))
     }
 
     /// Analyze top-level AND terms to determine whether they can be executed as an
