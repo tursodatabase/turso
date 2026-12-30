@@ -1401,13 +1401,20 @@ fn array_fill_internal(
 fn array_unnest(call: &Call<'_>) -> Result<Rows> {
     // The rows live longer than the call, so they own the bytes.
     let bytes = getarg_arraytype(call, 0).as_bytes().to_vec();
-    let numelems = ArrayType::from_bytes(&bytes).nitems();
-    // It takes time to find a place in an array with NULLs, so this reads
-    // many elements from each place.
-    const CHUNK: usize = 1000;
-    let elements = (0..numelems).step_by(CHUNK).flat_map(move |start| {
+    let array = ArrayType::from_bytes(&bytes);
+    let numelems = array.nitems();
+    // Each start at a place in the array takes time, so this reads several
+    // elements from each place. In an array with a null bitmap a start counts
+    // the bits of the whole bitmap, so there it reads many. In other arrays it
+    // reads few, because the allocator of Linux is slower when many texts are
+    // allocated at the same time.
+    let chunk_size = if array.hasnull() { 1000 } else { 32 };
+    let elements = (0..numelems).step_by(chunk_size).flat_map(move |start| {
         let elements = ArrayType::from_bytes(&bytes).iter().skip(start);
-        let chunk: Vec<Value> = elements.take(CHUNK).map(ArrayElement::to_value).collect();
+        let chunk: Vec<Value> = elements
+            .take(chunk_size)
+            .map(ArrayElement::to_value)
+            .collect();
         chunk
     });
     Ok(Box::new(elements.map(|element| Ok(vec![element]))))
