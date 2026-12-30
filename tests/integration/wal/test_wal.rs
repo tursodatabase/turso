@@ -563,6 +563,74 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A commit writes its dirty pages in batches of 1024 frames. Here the page
+/// cache keeps only the last pages of the transaction, so the commit reads
+/// the others from the WAL again, one batch after the other. The batches must
+/// have one checksum chain, and only the last frame of the transaction can
+/// have the commit marker. Else the recovery loses the transaction, or finds a
+/// part of it after a power loss in the middle of the commit.
+#[test]
+fn test_commit_writes_many_pages_in_batches() -> anyhow::Result<()> {
+    const ROWS: i64 = 3_000;
+    let db_path = "commit-in-batches.db";
+    let wal_path = format!("{db_path}-wal");
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file(io.clone(), db_path, Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+    create_table_for_repeated_spills(&conn, 1)?;
+    io.mark_all_durable();
+    let committed_max_frame = conn.wal_state()?.max_frame;
+
+    // Each row fills a page.
+    io.arm_crash_on_sync(&wal_path);
+    conn.execute(format!(
+        "INSERT INTO t SELECT value + 1, printf('%0400d', value) FROM generate_series(1, {ROWS})"
+    ))?;
+    let snapshot = io
+        .take_crash_snapshot()
+        .expect("the commit must fsync the WAL");
+    let (_dir, recovered) = UnreliableIo::recover_image(&snapshot.files, db_path, None)?;
+    assert_eq!(
+        execute_and_get_strings(&recovered, "PRAGMA integrity_check")?,
+        vec!["ok"]
+    );
+    let count = execute_and_get_ints(&recovered, "SELECT count(*) FROM t")?[0];
+    assert!(
+        count == 1 || count == ROWS + 1,
+        "recovery must give the state before or after the transaction, got {count} rows"
+    );
+
+    let durable = io.durable_files();
+    let frame_size = WAL_FRAME_HEADER_SIZE + SPILL_TEST_PAGE_SIZE as usize;
+    let commit_frames: Vec<u64> = durable[&wal_path][WAL_HEADER_SIZE..]
+        .chunks_exact(frame_size)
+        .zip(1..)
+        .filter(|(frame, frame_id)| *frame_id > committed_max_frame && frame[4..8] != [0; 4])
+        .map(|(_, frame_id)| frame_id)
+        .collect();
+    let max_frame = conn.wal_state()?.max_frame;
+    assert_eq!(commit_frames, vec![max_frame]);
+    assert!(
+        max_frame - committed_max_frame > 2 * 1024,
+        "the commit must write more than two batches"
+    );
+
+    let (_sqlite_dir, sqlite) = open_with_sqlite(&durable[db_path], &durable[&wal_path])?;
+    let integrity: String = sqlite.query_row("PRAGMA integrity_check", (), |r| r.get(0))?;
+    assert_eq!(integrity, "ok");
+    let rows: i64 = sqlite.query_row(
+        "SELECT count(*) FROM t WHERE id > 1 AND v = printf('%0400d', id - 1)",
+        (),
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        rows, ROWS,
+        "SQLite must recover all rows of the transaction"
+    );
+    Ok(())
+}
+
 /// Spills after a savepoint write over frames from before it, so these frames
 /// no longer hold the pages of the savepoint. `ROLLBACK TO` must still restore
 /// these pages, from the subjournal.
