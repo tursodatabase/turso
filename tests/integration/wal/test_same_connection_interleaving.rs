@@ -518,6 +518,42 @@ fn reset_while_begin_immediate_uses_the_transaction_of_a_writer() {
     }
 }
 
+/// Each I/O request of a BEGIN IMMEDIATE that uses the transaction of an INSERT
+/// fails. The INSERT keeps its rows and continues before the BEGIN is reset.
+#[test]
+fn failed_begin_immediate_keeps_the_transaction_of_a_writer() {
+    for table in ["main.t", "aux.t", "temp.t"] {
+        for wait in 1.. {
+            let io = Arc::new(QueuedIo::new());
+            let path = format!("begin-joins-failed-{table}-{wait}.db");
+            let (conn, observer) = open_with_attached(&io, &path, table);
+            let insert_sql = format!("INSERT INTO {table} VALUES (1), (2) RETURNING x");
+            let mut insert = conn.prepare(insert_sql).unwrap();
+            step_to_row(&io, &mut insert);
+            let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
+            if !step_to_wait(&io, &mut begin, wait) {
+                assert!(wait > 1, "{path}: BEGIN never waited for I/O");
+                break;
+            }
+
+            io.step_at(0, true).unwrap();
+            let result = step_past_io(&io, &mut begin);
+            assert!(
+                matches!(result, Err(LimboError::CompletionError(_))),
+                "{path}: {result:?}"
+            );
+            assert_eq!(finish_rows(&io, &mut insert), [2], "{path}");
+            // The reset reports the failed request again.
+            assert!(begin.reset().is_err(), "{path}");
+            finish(&io, &mut begin);
+            assert_databases_are_locked(&observer, &path);
+            conn.execute("ROLLBACK").unwrap();
+            let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT x FROM {table}"));
+            assert_eq!(rows, [(1,), (2,)], "{path}");
+        }
+    }
+}
+
 /// The caller resets an INSERT that has written nothing or only a part of its
 /// rows, while a BEGIN IMMEDIATE that uses its transaction waits for I/O. The
 /// INSERT rolls back, and BEGIN opens its own transaction.
@@ -839,6 +875,173 @@ fn reset_while_a_write_transaction_starts_keeps_a_reader() {
     }
 }
 
+/// A read fails while an INSERT and a SELECT of one connection take turns. The
+/// failed statement does not end the transaction of the other one: an INSERT
+/// that reports success keeps its row.
+#[test]
+fn failed_read_keeps_the_transaction_of_a_write() {
+    for explicit in [false, true] {
+        let mut select_failed_alone = false;
+        for insert_first in [false, true] {
+            for failed_read in 0.. {
+                let io = Arc::new(QueuedIo::new());
+                let path = format!("failed-read-{explicit}-{insert_first}-{failed_read}.db");
+                let (db, setup) = open(&io, &path);
+                setup.execute("CREATE TABLE t(x)").unwrap();
+                setup.execute("CREATE TABLE u(x)").unwrap();
+                setup.execute("INSERT INTO u VALUES (1), (2)").unwrap();
+
+                // The page cache of a new connection is empty.
+                let conn = connect(&db);
+                let mut insert = conn.prepare("INSERT INTO t VALUES (1)").unwrap();
+                let mut select = conn.prepare("SELECT x FROM u").unwrap();
+                conn.get_pager().clear_page_cache(false);
+                if explicit {
+                    conn.execute("BEGIN").unwrap();
+                }
+
+                let mut inserted = None;
+                let mut selected = None;
+                let mut reads = 0;
+                let mut insert_turn = insert_first;
+                while inserted.is_none() || selected.is_none() {
+                    let (stmt, ended) = if insert_turn {
+                        (&mut insert, &mut inserted)
+                    } else {
+                        (&mut select, &mut selected)
+                    };
+                    insert_turn = !insert_turn;
+                    if ended.is_none() {
+                        match stmt.step() {
+                            Ok(StepResult::Done) => *ended = Some(true),
+                            Ok(StepResult::IO | StepResult::Row) => {}
+                            Err(LimboError::StatementsInProgress(_)) => {}
+                            Err(LimboError::CompletionError(_)) => {
+                                *ended = Some(false);
+                                if explicit && inserted.is_none() {
+                                    assert!(!conn.get_auto_commit(), "{path}");
+                                }
+                            }
+                            result => panic!("{path}: unexpected result {result:?}"),
+                        }
+                    }
+                    // Both statements wait before a request ends.
+                    if insert_turn != insert_first {
+                        continue;
+                    }
+                    let is_read = io
+                        .pending_events()
+                        .first()
+                        .is_some_and(|event| event.kind == QueuedIoOpKind::Pread);
+                    io.step_at(0, is_read && reads == failed_read).unwrap();
+                    reads += usize::from(is_read);
+                }
+                drop(insert);
+                drop(select);
+
+                let inserted = inserted.unwrap();
+                // As in SQLite, a read that fails after the INSERT ended rolls
+                // back the explicit transaction.
+                let mut kept = inserted;
+                if !conn.get_auto_commit() {
+                    conn.execute("COMMIT").unwrap();
+                } else if explicit {
+                    kept = false;
+                }
+                let observer = connect(&db);
+                let rows: Vec<(i64,)> = observer.exec_rows("SELECT count(*) FROM t");
+                assert_eq!(rows, [(i64::from(kept),)], "{path}");
+                // The connection holds no lock.
+                observer.execute("INSERT INTO t VALUES (2)").unwrap();
+                conn.execute("INSERT INTO t VALUES (3)").unwrap();
+
+                select_failed_alone |= kept && selected == Some(false);
+                if reads <= failed_read {
+                    break;
+                }
+            }
+        }
+        assert!(select_failed_alone, "no read failed only the SELECT");
+    }
+}
+
+/// A SELECT that fails before it starts to read does not end the read
+/// transaction of another SELECT.
+#[test]
+fn failed_read_keeps_the_snapshot_of_a_reader() {
+    let io = Arc::new(QueuedIo::new());
+    let (db, conn) = open(&io, "failed-read-and-reader.db");
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+
+    // Between its rows, this SELECT needs no page that is in the cache.
+    let mut reader = conn
+        .prepare("SELECT value, (SELECT count(*) FROM t) FROM generate_series(1, 2)")
+        .unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    let mut failed = conn.prepare("SELECT x FROM t").unwrap();
+    conn.get_pager().clear_page_cache(false);
+    assert!(matches!(failed.step().unwrap(), StepResult::IO));
+    io.step_at(0, true).unwrap();
+    assert!(matches!(failed.step(), Err(LimboError::CompletionError(_))));
+    drop(failed);
+
+    let pager = conn.get_pager();
+    assert!(pager.holds_read_lock());
+    let observer = connect(&db);
+    observer.execute("INSERT INTO t VALUES (3)").unwrap();
+    assert_eq!(finish_rows(&io, &mut reader), [2]);
+    assert!(!pager.holds_read_lock());
+}
+
+/// A SELECT that ends in the middle of its scan does not end the read
+/// transaction of another SELECT. Another connection then cannot truncate the
+/// WAL and change the pages that the open SELECT still reads.
+#[test]
+fn reader_that_ends_in_its_scan_keeps_the_snapshot_of_a_reader() {
+    for end in ["error", "reset", "drop"] {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("reader-ends-in-scan-{end}.db");
+        let (db, setup) = open(&io, &path);
+        for table in ["t", "u"] {
+            setup.execute(format!("CREATE TABLE {table}(x)")).unwrap();
+            let rows = "SELECT randomblob(3000) FROM generate_series(1, 50)";
+            setup
+                .execute(format!("INSERT INTO {table} {rows}"))
+                .unwrap();
+        }
+
+        // The page cache of a new connection is empty.
+        let conn = connect(&db);
+        let mut reader = conn.prepare("SELECT length(x) FROM t").unwrap();
+        let mut ending = conn.prepare("SELECT length(x) FROM u").unwrap();
+        for stmt in [&mut reader, &mut ending] {
+            step_to_row(&io, stmt);
+        }
+        if end == "error" {
+            loop {
+                match ending.step() {
+                    Ok(StepResult::Row) => {}
+                    Ok(StepResult::IO) => drop(io.step_at(0, true).unwrap()),
+                    Err(LimboError::CompletionError(_)) => break,
+                    other => panic!("the read did not fail: {other:?}"),
+                }
+            }
+        } else if end == "reset" {
+            ending.reset().unwrap();
+        } else {
+            drop(ending);
+        }
+        assert!(conn.get_pager().holds_read_lock(), "{end}");
+
+        let other = connect(&db);
+        other.execute("DELETE FROM t WHERE rowid > 5").unwrap();
+        let _ = other.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(finish_rows(&io, &mut reader), [3000; 49], "{end}");
+        assert!(!conn.get_pager().holds_read_lock(), "{end}");
+    }
+}
+
 /// A write whose commit fails rolls back while a SELECT is open. With this
 /// back end the commit fails in its first call, before it waits for I/O.
 #[test]
@@ -878,6 +1081,74 @@ fn failed_commit_rolls_back_while_a_reader_is_open() {
             assert_eq!(rows, [(1,), (2,)], "{table}");
             conn.execute(format!("INSERT INTO {table} VALUES (4)"))
                 .unwrap();
+        }
+    }
+}
+
+/// A SELECT can fail because the page cache could not write a changed page to
+/// the WAL. It leaves the transaction to the active write, and the transaction
+/// must then not commit.
+#[test]
+fn failed_spill_in_a_select_prevents_the_commit() {
+    for explicit in [false, true] {
+        let io = Arc::new(QueuedIo::new());
+        let (db, conn) = open(&io, &format!("failed-spill-{explicit}.db"));
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        let rows = "SELECT randomblob(3000) FROM generate_series(1, 400)";
+        conn.execute(format!("INSERT INTO u {rows}")).unwrap();
+        conn.execute("PRAGMA cache_size = 200").unwrap();
+
+        if explicit {
+            conn.execute("BEGIN").unwrap();
+        }
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO t SELECT randomblob(3000) FROM generate_series(1, 100) RETURNING 1",
+            )
+            .unwrap();
+        step_to_row(&io, &mut insert);
+
+        let mut select = conn.prepare("SELECT count(x) FROM u").unwrap();
+        loop {
+            match select.step() {
+                Ok(StepResult::IO) => {}
+                Err(LimboError::CompletionError(_)) => break,
+                other => panic!("the SELECT did not spill: {other:?}"),
+            }
+            let is_write = io.pending_events().first().is_some_and(|event| {
+                matches!(event.kind, QueuedIoOpKind::Pwrite | QueuedIoOpKind::Pwritev)
+            });
+            io.step_at(0, is_write).unwrap();
+        }
+        drop(select);
+        assert_eq!(conn.get_auto_commit(), !explicit);
+
+        let mut result = loop {
+            match step_past_io(&io, &mut insert) {
+                Ok(StepResult::Row) => {}
+                Ok(StepResult::Done) => break Ok(()),
+                Ok(other) => panic!("unexpected result {other:?}"),
+                Err(err) => break Err(err),
+            }
+        };
+        drop(insert);
+        if explicit && result.is_ok() {
+            result = conn.execute("COMMIT");
+        }
+        assert!(
+            matches!(result, Err(LimboError::CompletionError(_))),
+            "explicit={explicit}: {result:?}"
+        );
+
+        assert!(conn.get_auto_commit());
+        let observer = connect(&db);
+        for conn in [&observer, &conn] {
+            let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+            assert_eq!(rows, [(0,)]);
+            let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+            assert_eq!(rows, [("ok".to_string(),)]);
+            conn.execute("DELETE FROM u WHERE rowid % 2").unwrap();
         }
     }
 }

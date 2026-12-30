@@ -4352,7 +4352,9 @@ impl Program {
         /// them. The listed errors can strike mid-write, leaving partial
         /// writes only a full rollback can undo; an I/O error rolls back even
         /// from a read-only statement, because it may have hit a cache spill
-        /// of pages dirtied by earlier statements in the transaction. SQLite
+        /// of pages dirtied by earlier statements in the transaction. The
+        /// caller makes an exception for a read-only statement while other
+        /// statements use the transaction. SQLite
         /// applies the same rules to its "special errors" (sqlite3VdbeHalt),
         /// with one deliberate difference: an interrupted statement that has
         /// a statement savepoint is undone by the savepoint and keeps the
@@ -4498,6 +4500,10 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            let inside_explicit_transaction = !connection.get_auto_commit();
+            let other_statements_active =
+                connection.n_active_root_statements.load(Ordering::SeqCst)
+                    > i32::from(self_counted);
             if !state.can_have_written() {
                 // The statement ended before it could write. It is no sibling
                 // writer that must keep the transaction.
@@ -4505,7 +4511,6 @@ impl Program {
             }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
-            let inside_explicit_transaction = !connection.get_auto_commit();
             let unfinished_writer = state.can_have_written();
             if inside_explicit_transaction
                 && !unfinished_writer
@@ -4553,7 +4558,21 @@ impl Program {
                 // writer had no statement savepoint, so the only safe cleanup
                 // is rolling back the whole MVCC transaction.
             }
-            let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
+            // A statement that does not write leaves the transaction to the
+            // other statements that use it: a writer would lose its changes
+            // and still report success, and a reader would lose its snapshot.
+            // In autocommit mode the last of them ends the transaction. This
+            // is safe after a failed cache spill, because the pager keeps the
+            // failed write and `commit_wal` then returns its error.
+            let others_use_transaction = !unfinished_writer
+                && matches!(state.commit_state, CommitState::Ready)
+                && if inside_explicit_transaction {
+                    connection.is_writing()
+                } else {
+                    other_statements_active
+                };
+            let ends_transaction = can_autocommit_now && !others_use_transaction;
+            let must_rollback_tx_if_needed = ends_transaction || changed_shared_mvcc_auto_txn;
             if err.is_some() && !pager.is_checkpointing() {
                 // A FAIL error keeps the changes made before it, so it keeps
                 // the statement savepoint. Every other error (and a forced
@@ -4743,8 +4762,10 @@ impl Program {
                         // journal for statements its may-abort analysis
                         // clears. A dropped unfinished writer was poisoned
                         // above and the caller must ROLLBACK explicitly.
-                        let forces_rollback = err
-                            .is_some_and(|err| error_forces_txn_rollback(err, unfinished_writer));
+                        let forces_rollback = !others_use_transaction
+                            && err.is_some_and(|err| {
+                                error_forces_txn_rollback(err, unfinished_writer)
+                            });
                         // A single-row writer must not have written
                         // anything when an ordinary error is raised. A
                         // violation means a statement shape whose
@@ -4778,7 +4799,7 @@ impl Program {
                             );
                         }
 
-                        if can_autocommit_now || forces_rollback || wrote_without_savepoint {
+                        if ends_transaction || forces_rollback || wrote_without_savepoint {
                             self.rollback_current_txn(connection, pager);
                         }
                     }
