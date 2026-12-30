@@ -30,6 +30,10 @@ stack sample changes the stack layout. Close to the depth limit, it can fail
 where the heap sample succeeds. The `state` column reports both outcomes in
 that case.
 
+The case list includes 90 and 120 terms joined by `UNION ALL`. This makes a
+deep `SelectStmt.larg` chain without a nested SQL `Node` wrapper at each term.
+It tests whether a decoder change handles more than scalar subqueries.
+
 Use medians of repeated release samples to compare byte and time values.
 Run debug samples too because debug builds can have much larger recursive
 frames. Compare only cases that succeed on both revisions when describing
