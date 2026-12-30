@@ -347,12 +347,27 @@ impl<'a, K, V> NodeRef<'a, K, V> {
             >> HEIGHT_BITS
             == 1
         {
-            fence(Ordering::Acquire);
-            let guard = &pin();
-            parent.check_guard(guard);
-            let alloc = parent.alloc.clone();
-            unsafe { guard.defer_unchecked(move || Node::finalize(&alloc, self.ptr.as_ptr())) }
+            unsafe { self.destroy_with_pin(parent, pin) }
         }
+    }
+
+    /// Destroys the node after its last reference is gone. A scan releases one
+    /// reference for each entry, and almost never the last one. Thus this code
+    /// is not in the callers of [`Self::decrement_with_pin`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn destroy_with_pin<F, C, A: SkiplistAllocator>(
+        self,
+        parent: &SkipList<K, V, C, A>,
+        pin: F,
+    ) where
+        F: FnOnce() -> Guard,
+    {
+        fence(Ordering::Acquire);
+        let guard = &pin();
+        parent.check_guard(guard);
+        let alloc = parent.alloc.clone();
+        unsafe { guard.defer_unchecked(move || Node::finalize(&alloc, self.ptr.as_ptr())) }
     }
 
     /// Marks all pointers in the tower and returns `true` if the level 0 was not marked.
