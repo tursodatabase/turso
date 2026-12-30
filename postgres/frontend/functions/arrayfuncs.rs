@@ -1657,7 +1657,10 @@ pub(crate) fn array_get_slice(
     let span = &span[..ndim];
     let nitems = array_get_n_items(span)? as usize;
 
-    // The elements of the slice have rising positions in the array.
+    // The elements of the slice have rising positions in the array. Those
+    // that differ only in the last subscript follow each other there, so only
+    // the first one of such a row needs its position.
+    let row_length = span[ndim - 1] as usize;
     let mut elements = array.iter();
     let mut next = 0;
     // The result has a null bitmap when the array has one, also when the
@@ -1668,6 +1671,10 @@ pub(crate) fn array_get_slice(
         &[1; MAXDIM][..ndim],
         array.hasnull(),
         (0..nitems).map(move |i| {
+            if i % row_length != 0 {
+                next += 1;
+                return elements.next().expect("a position in the array");
+            }
             // The subscripts of the element in the array.
             let mut indx = subscripts_of(i, span);
             for d in 0..ndim {

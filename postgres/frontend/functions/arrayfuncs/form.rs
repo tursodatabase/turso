@@ -265,6 +265,7 @@ impl<'a> ArrayType<'a> {
     }
 
     /// Whether the element at the position `i` is NULL.
+    #[inline]
     pub(in crate::functions) fn is_null(&self, i: usize) -> bool {
         assert!(i < self.nitems);
         match self.bitmap {
@@ -290,6 +291,7 @@ impl<'a> ArrayType<'a> {
     }
 
     /// The element in the slot `slot`.
+    #[inline]
     fn slot(&self, slot: usize) -> ArrayElement<'a> {
         let data = self.data;
         match self.form {
@@ -365,6 +367,7 @@ impl<'a> Iterator for ArrayIterator<'a> {
         Some(self.array.slot(self.slot - 1))
     }
 
+    #[inline]
     fn nth(&mut self, n: usize) -> Option<ArrayElement<'a>> {
         let position = self.next.saturating_add(n).min(self.array.nitems);
         self.slot += match self.array.bitmap {
@@ -404,7 +407,9 @@ where
     assert!(ndim <= MAXDIM && lbs.len() == ndim);
     let nitems = array_get_n_items(dims)? as usize;
 
-    // The first pass finds the form and the size.
+    // The first pass finds the form and the size. This and the passes for
+    // numbers use `for_each`, which is faster than a loop for an iterator
+    // that is a chain of others, such as the elements of `array || element`.
     let mut count = 0;
     let mut slots = 0;
     let mut first = ArrayElement::Null;
@@ -412,10 +417,10 @@ where
     let mut all_float4 = true;
     let mut one_length = true;
     let mut variable_bytes = 0usize;
-    for element in elems.clone() {
+    elems.clone().for_each(|element| {
         count += 1;
         if element.is_null() {
-            continue;
+            return;
         }
         slots += 1;
         if first.is_null() {
@@ -436,7 +441,7 @@ where
             }
             _ => panic!("{first:?} and {element:?} are not values of one type"),
         }
-    }
+    });
     assert!(count == nitems, "{count} elements for {nitems} positions");
     let form = match first {
         ArrayElement::Null => forms::NONE,
@@ -492,26 +497,27 @@ where
     match form {
         forms::NONE => {}
         forms::FLOAT4 => {
-            for element in elems {
+            elems.for_each(|element| {
                 bytes.extend_from_slice(&(element.float() as f32).to_le_bytes());
-            }
+            });
         }
         forms::FLOAT8 => {
-            for element in elems {
+            elems.for_each(|element| {
                 bytes.extend_from_slice(&element.float().to_le_bytes());
-            }
+            });
         }
         forms::TEXT | forms::BLOB => {
             // The end of each element, counted from the first byte after
-            // this table, and then the elements.
-            let mut end = 0;
-            for element in elems.clone() {
-                end += element.bytes().len();
-                let end = u32::try_from(end).expect("at most MaxAllocSize");
-                bytes.extend_from_slice(&end.to_le_bytes());
-            }
-            for element in elems {
+            // this table, and then the elements. One pass writes both,
+            // because each read of a text checks its UTF-8.
+            let table = bytes.len();
+            bytes.resize(table + 4 * slots, 0);
+            let payload = bytes.len();
+            for (slot, element) in elems.enumerate() {
                 bytes.extend_from_slice(element.bytes());
+                let end = u32::try_from(bytes.len() - payload).expect("at most MaxAllocSize");
+                let at = table + 4 * slot;
+                bytes[at..at + 4].copy_from_slice(&end.to_le_bytes());
             }
         }
         forms::FIXED_BLOB => {
@@ -523,9 +529,9 @@ where
         }
         _ => {
             let size = number_size(form);
-            for element in elems {
+            elems.for_each(|element| {
                 bytes.extend_from_slice(&element.integer().to_le_bytes()[..size]);
-            }
+            });
         }
     }
     Ok(datum::bytea(bytes))
