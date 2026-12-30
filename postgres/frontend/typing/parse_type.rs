@@ -4,7 +4,8 @@
 //! of literals.
 
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
-use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
+use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{

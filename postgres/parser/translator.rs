@@ -3,15 +3,7 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
-use crate::pg_query;
-use crate::policy_condition::written_condition;
-use crate::ParseError;
-use pg_query::protobuf::JoinType as PgJoinType;
-use pg_query::{NodeRef, ParseResult};
-use turso_ast as ast;
-use turso_ast::GroupBy;
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_DUPLICATE_ALIAS, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_INVALID_OBJECT_DEFINITION,
@@ -20,6 +12,14 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_PARAMETER,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
+use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
+use crate::policy_condition::written_condition;
+use crate::ParseError;
+use pg_query::protobuf::JoinType as PgJoinType;
+use pg_query::{NodeRef, ParseResult};
+use turso_ast as ast;
+use turso_ast::GroupBy;
 
 mod type_names;
 
@@ -846,7 +846,7 @@ impl PostgreSQLTranslator {
                         )));
                     }
                     explicit_default = true;
-                    default_expr = Some(self.translate_expr(raw_expr)?);
+                    default_expr = Some(self.translate_default_expr(raw_expr)?);
                 }
                 ConstrType::ConstrCheck => {
                     if let Some(ref raw_expr) = constraint.raw_expr {
@@ -1476,28 +1476,21 @@ impl PostgreSQLTranslator {
                     "ALTER TABLE ... ALTER COLUMN ... TYPE",
                 ));
             }
-            // FIXME(pg-alter-column): SET/DROP DEFAULT and SET/DROP NOT NULL change one column.
-            // Core refuses ALTER COLUMN of a table whose text the dialect stores, and the
-            // translator does not have the old column definition. Core ALTER COLUMN for such a
-            // table and the stored definition in the translator replace these refusals.
-            AlterTableType::AtColumnDefault => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET/DROP DEFAULT is not supported",
-                ));
-            }
-            AlterTableType::AtDropNotNull => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN DROP NOT NULL is not supported",
-                ));
-            }
-            AlterTableType::AtSetNotNull => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET NOT NULL is not supported",
-                ));
-            }
+            AlterTableType::AtColumnDefault
+            | AlterTableType::AtSetNotNull
+            | AlterTableType::AtDropNotNull => ast::AlterTableBody::ChangeColumn {
+                column: exact_name(&cmd.name),
+                change: match subtype {
+                    AlterTableType::AtColumnDefault => match cmd.def.as_deref() {
+                        Some(default) => ast::ColumnChange::SetDefault(Box::new(
+                            self.translate_default_expr(default)?,
+                        )),
+                        None => ast::ColumnChange::DropDefault,
+                    },
+                    AlterTableType::AtSetNotNull => ast::ColumnChange::SetNotNull,
+                    _ => ast::ColumnChange::DropNotNull,
+                },
+            },
             AlterTableType::AtAddConstraint => {
                 let Some(Node::Constraint(constraint)) =
                     cmd.def.as_ref().and_then(|def| def.node.as_ref())
@@ -1911,7 +1904,7 @@ impl PostgreSQLTranslator {
                         .as_ref()
                         .ok_or_else(|| ParseError::internal_error("DEFAULT missing expression"))?;
                     Some(ast::ColumnConstraint::Default(Box::new(
-                        self.translate_expr(raw_expr)?,
+                        self.translate_default_expr(raw_expr)?,
                     )))
                 }
                 ConstrType::ConstrGenerated => {
@@ -1952,6 +1945,19 @@ impl PostgreSQLTranslator {
             col_type: Some(col_type),
             constraints,
         })
+    }
+
+    /// Translates the expression of a DEFAULT. A column, a subquery, a parameter and a window
+    /// function fail with the errors that parse_expr.c and parse_agg.c give for
+    /// EXPR_KIND_COLUMN_DEFAULT.
+    fn translate_default_expr(
+        &self,
+        expr: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        crate::type_stmt::refuse_outside_query(&mut expr.clone(), "DEFAULT expression", |_| {
+            Some(crate::type_stmt::column_in_default())
+        })?;
+        self.translate_expr(expr)
     }
 
     fn translate_create_index(
@@ -2311,6 +2317,7 @@ impl PostgreSQLTranslator {
             .iter()
             .map(|col_node| match &col_node.node {
                 Some(Node::ResTarget(res_target)) if res_target.indirection.is_empty() => {
+                    reject_row_id_name(&res_target.name)?;
                     Ok(exact_name(&res_target.name))
                 }
                 Some(Node::ResTarget(_)) => Err(ParseError::not_supported(
@@ -2389,7 +2396,7 @@ impl PostgreSQLTranslator {
             }
             // VALUES clause — compute which columns are DEFAULT in ALL rows.
             let (rows, default_mask) =
-                self.translate_values(&select_stmt.values_lists, has_explicit_columns)?;
+                self.translate_values(&select_stmt.values_lists, columns.len())?;
             // Strip columns that use DEFAULT in every row. The INSERT still
             // needs the INSERT privilege on them, as in PostgreSQL.
             let mut filtered_columns: Vec<ast::Name> = Vec::new();
@@ -2482,15 +2489,16 @@ impl PostgreSQLTranslator {
     }
 
     /// Translate VALUES lists, returning both the translated rows and a bitmask of
-    /// which column positions contain DEFAULT in every row. When `strip_defaults` is set
-    /// these positions are left out of the rows, and should be stripped from the INSERT
-    /// column list too — omitting the column achieves the same effect.
+    /// which column positions contain DEFAULT in every row. These positions are left out of
+    /// the rows, and should be stripped from the INSERT column list too — omitting the column
+    /// achieves the same effect. When a row does not have `column_list_len` values, nothing is
+    /// left out: `INSERT INTO t (a) VALUES (1, DEFAULT)` has too many values.
     // The Box<Expr> is required by ast::OneSelect::Values(Vec<Vec<Box<Expr>>>)
     #[allow(clippy::vec_box, clippy::type_complexity)]
     fn translate_values(
         &self,
         values_lists: &[pg_query::protobuf::Node],
-        strip_defaults: bool,
+        column_list_len: usize,
     ) -> Result<(Vec<Vec<Box<ast::Expr>>>, Vec<bool>), ParseError> {
         use pg_query::protobuf::node::Node;
 
@@ -2528,7 +2536,7 @@ impl PostgreSQLTranslator {
             }
         }
 
-        if !strip_defaults {
+        if expected_len != Some(column_list_len) {
             default_mask.clear();
         }
 
@@ -2710,9 +2718,7 @@ impl PostgreSQLTranslator {
         // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
         if is_values(select) {
             let body = ast::SelectBody {
-                select: ast::OneSelect::Values(
-                    self.translate_values(&select.values_lists, false)?.0,
-                ),
+                select: ast::OneSelect::Values(self.translate_values(&select.values_lists, 0)?.0),
                 compounds: vec![],
             };
             let order_by = self.translate_select_order_by(&select.sort_clause)?;
@@ -2954,7 +2960,7 @@ impl PostgreSQLTranslator {
 
         if is_values(select) {
             return Ok(ast::OneSelect::Values(
-                self.translate_values(&select.values_lists, false)?.0,
+                self.translate_values(&select.values_lists, 0)?.0,
             ));
         }
 
@@ -3460,7 +3466,11 @@ impl PostgreSQLTranslator {
                             // Regular column reference
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                None
+                                // The row id is not a declared column, so the engine has no name
+                                // for the result column. The alias names it.
+                                last_string(&col_ref.fields)
+                                    .filter(|name| *name == ROW_ID_NAME)
+                                    .map(|name| ast::As::Elided(exact_name(name)))
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -4965,10 +4975,17 @@ impl PostgreSQLTranslator {
     ) -> Result<(), ParseError> {
         use pg_query::protobuf::node::Node;
 
+        reject_row_id_name(col_name.as_str())?;
         let Some(Node::MultiAssignRef(multi_assign)) = &val.node else {
+            let mut expr = self.translate_expr(val)?;
+            // `SET a = (SELECT ..)` takes one value, as `SET (a) = ROW((SELECT ..))` does.
+            // Without the parentheses, the subquery gives the values of a column list.
+            if matches!(expr, ast::Expr::Subquery(_)) {
+                expr = ast::Expr::Parenthesized(vec![Box::new(expr)]);
+            }
             sets.push(ast::Set {
                 col_names: vec![col_name],
-                expr: Box::new(self.translate_expr(val)?),
+                expr: Box::new(expr),
             });
             return Ok(());
         };
@@ -4985,7 +5002,12 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("MultiAssignRef missing source"))?;
         let expr = match &source.node {
-            Some(Node::RowExpr(row)) => self.translate_row(row)?,
+            Some(Node::RowExpr(row)) => match row.args.as_slice() {
+                // `SET (a) = ROW(DEFAULT)` sets the default, as `SET a = DEFAULT` does.
+                // `SET (a, b) = ROW(DEFAULT)` fails later, where the values are counted.
+                [value] if matches!(value.node, Some(Node::SetToDefault(_))) => ast::Expr::Default,
+                _ => self.translate_row(row)?,
+            },
             Some(Node::SubLink(_)) => self.translate_expr(source)?,
             _ => return Err(ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -5003,7 +5025,10 @@ impl PostgreSQLTranslator {
         let values = row
             .args
             .iter()
-            .map(|arg| self.translate_expr(arg).map(Box::new))
+            .map(|arg| {
+                refuse_star_to_expand(arg, "a row constructor")?;
+                self.translate_expr(arg).map(Box::new)
+            })
             .collect::<Result<_, _>>()?;
         Ok(ast::Expr::Parenthesized(values))
     }
@@ -6879,8 +6904,23 @@ struct ConstraintNames {
     not_null: std::collections::HashSet<String>,
 }
 
+/// The pseudo-column that returns the row id of a table. It is a Turso extension, so the name is
+/// reserved: no column can have it, and it is read-only.
+pub const ROW_ID_NAME: &str = "__turso_rowid";
+
+/// Rejects `name` when it is [ROW_ID_NAME]. `name` is a column to create or to write.
+fn reject_row_id_name(name: &str) -> Result<(), ParseError> {
+    match name == ROW_ID_NAME {
+        true => Err(ParseError::not_supported(format!(
+            "{ROW_ID_NAME} as a column to create or to write"
+        ))),
+        false => Ok(()),
+    }
+}
+
 /// Refuses `name`, the name of a new column, when it is a system column name.
 fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
+    reject_row_id_name(name)?;
     match is_system_column(name) {
         true => Err(ParseError::sqlstate(
             ERRCODE_DUPLICATE_COLUMN,
@@ -11089,30 +11129,6 @@ mod tests {
         assert_not_supported(
             "ALTER TABLE users ALTER COLUMN age TYPE bigint",
             "ALTER COLUMN ... TYPE",
-        );
-    }
-
-    #[test]
-    fn test_alter_table_set_not_null_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN name SET NOT NULL";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_alter_table_set_default_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT now()";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
         );
     }
 

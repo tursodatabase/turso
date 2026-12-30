@@ -543,6 +543,8 @@ pub(super) enum SubqueryEvalPhase {
 pub(super) enum SubqueryOrigin {
     #[default]
     SelectList,
+    /// The arguments of a function in FROM, in a typed dialect.
+    FromFunction,
     SelectWhere,
     SelectGroupBy,
     SelectHaving,
@@ -558,6 +560,7 @@ impl SubqueryOrigin {
     pub(super) fn phase_floor(self) -> SubqueryEvalPhase {
         match self {
             SubqueryOrigin::SelectList
+            | SubqueryOrigin::FromFunction
             | SubqueryOrigin::SelectWhere
             | SubqueryOrigin::SelectGroupBy
             | SubqueryOrigin::SelectHaving
@@ -1274,7 +1277,7 @@ fn distinct_keys_index(collations: &[CollationSeq]) -> Result<Arc<Index>> {
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     }))
 }
@@ -1450,6 +1453,10 @@ pub(super) enum DmlSafetyReason {
     /// removes rows of a child or parent table. SQLite then collects the rowids first and
     /// writes the rows in rowid order.
     ForeignKeyChange,
+    /// The UPDATE scans an index where SQLite scans the table, and the order of the rows can
+    /// change the result. The rowids are collected first, so that the rows are written in rowid
+    /// order.
+    ScanOrder,
 }
 
 /// Safety decisions made while planning UPDATE/DELETE.
@@ -1747,27 +1754,12 @@ pub(super) fn resolve_unqualified_column_except(
     excluded: &[TableInternalId],
     dialect: Option<&dyn crate::Dialect>,
 ) -> Result<Option<ResolvedColumn>> {
-    let lookup = |table: &JoinedTable, include_rowid_names: bool| {
-        if excluded.contains(&table.internal_id) {
-            return ColumnLookup::Missing;
-        }
-        lookup_unqualified_column(&table.table, column_name, include_rowid_names)
-    };
-    let has_declared_column = crate::translate::planner::ROWID_STRS.iter().any(|name| {
-        crate::schema::ident::same(
-            crate::translate::plan::rules_of_tables(tables),
-            name,
-            column_name,
-        )
-    }) && tables
-        .iter()
-        .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
-    let found = unqualified_column_sources(
+    let found = unqualified_name_sources(
         rules_of_tables(tables),
         tables,
         column_name,
         |table| table.join_info.as_ref(),
-        |table| lookup(table, !has_declared_column),
+        |table| (!excluded.contains(&table.internal_id)).then_some(&table.table),
     );
     if found.ambiguous {
         let refusal = crate::dialect::Refusal::AmbiguousColumn {
@@ -1791,6 +1783,33 @@ pub(super) fn resolve_unqualified_column_except(
                 }),
         )
     }))
+}
+
+/// Like [unqualified_column_sources], but also finds the row id of a table in a parenthesized
+/// join. A declared column shadows it. As in SQLite, it is ambiguous when a table outside the
+/// parentheses has a row id too. `table` gives None for a source to ignore.
+pub(super) fn unqualified_name_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
+    sources: &'a [S],
+    column_name: &str,
+    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
+    table: impl Fn(&'a S) -> Option<&'a Table>,
+) -> UnqualifiedColumnSources {
+    let find = |include_rowid: bool| {
+        unqualified_column_sources(rules, sources, column_name, &join_info, |source| {
+            table(source).map_or(ColumnLookup::Missing, |table| {
+                lookup_unqualified_column(table, column_name, include_rowid)
+            })
+        })
+    };
+    let declared = find(false);
+    if declared.ambiguous || !declared.sources.is_empty() {
+        return declared;
+    }
+    let mut row_ids = find(true);
+    row_ids.ambiguous |=
+        !row_ids.sources.is_empty() && sources.iter().filter_map(&table).any(Table::has_rowid);
+    row_ids
 }
 
 /// The FROM sources that supply an unqualified column.
@@ -2708,6 +2727,18 @@ impl TableReferences {
 /// Records in `permissions` that the statement reads the column at `column`
 /// of `table`, or its rowid when `column` is None.
 fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    // The column can be the hidden rowid column of a table in a parenthesized join.
+    if let (Table::FromClauseSubquery(join), Some(column)) = (table, column) {
+        let is_rowid = table
+            .parenthesized_join_columns()
+            .is_some_and(|columns| columns[column].source.is_rowid());
+        if let (true, Plan::Select(plan)) = (is_rowid, join.plan.as_ref()) {
+            let Expr::RowId { table, .. } = plan.result_columns[column].expr else {
+                unreachable!("a rowid column of a parenthesized join reads a rowid");
+            };
+            plan.table_references.select_rowid(table);
+        }
+    }
     let Some(permissions) = permissions else {
         return;
     };
@@ -5197,6 +5228,12 @@ impl NonFromClauseSubquery {
             }
             _ => false,
         }
+    }
+
+    /// Whether the value of the bound subquery depends on a row of the enclosing query.
+    pub(super) fn reads_outer_row(&self) -> bool {
+        matches!(&self.state, SubqueryState::Unevaluated { plan: Some(plan) }
+            if plan_has_outer_scope_dependency(plan))
     }
 
     /// Returns the loop index where the subquery should be evaluated in this join order.

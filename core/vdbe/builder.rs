@@ -2694,13 +2694,14 @@ impl ProgramBuilder {
 
         let default = 'value: {
             let default = match cursor_type {
-                CursorType::BTreeTable(btree) => &btree.columns()[column].default,
-                CursorType::BTreeIndex(index) => &index.columns[column].default,
-                CursorType::MaterializedView(btree, _) => &btree.columns()[column].default,
+                CursorType::BTreeTable(btree) | CursorType::MaterializedView(btree, _) => {
+                    btree.columns()[column].default_of_older_rows()
+                }
+                CursorType::BTreeIndex(index) => index.columns[column].default.as_deref(),
                 _ => break 'value None,
             };
 
-            let Some(ref default_expr) = default else {
+            let Some(default_expr) = default else {
                 break 'value None;
             };
 
@@ -2899,6 +2900,8 @@ const MAX_SPARE_INSNS: usize = 256;
 /// The largest spare label list that a thread keeps: 256 labels (2 KiB).
 const MAX_SPARE_LABELS: usize = 256;
 
+// A cache of empty lists. Only their memory goes to the next statement.
+// ast-grep-ignore: no-thread-local
 crate::thread::thread_local! {
     /// The instruction list of the last program of up to 128 instructions
     /// that a builder of this thread built, emptied, for the next builder.

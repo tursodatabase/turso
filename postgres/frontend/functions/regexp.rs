@@ -1351,6 +1351,9 @@ struct CachedRe {
     cre_re: Rc<RegexT>,
 }
 
+// A compiled pattern depends only on the pattern, the flags and the
+// collation, and the cache finds it by all three.
+// ast-grep-ignore: no-thread-local
 thread_local! {
     /// The cache of compiled regular expressions: PostgreSQL's `re_array`,
     /// which a backend has. The entry used last is first.

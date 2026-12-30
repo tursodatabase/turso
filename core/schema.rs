@@ -13,7 +13,6 @@ use crate::stats::AnalyzeStats;
 use crate::sync::RwLock;
 use crate::translate::expr::{bind_stored_self_reference, walk_expr, SelfReference, WalkControl};
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
-use crate::translate::planner::ROWID_STRS;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{IOResult, ImmutableRecord};
@@ -215,7 +214,7 @@ type StoredView = (NamespaceId, String, i64);
 
 /// Which rows of `sqlite_schema` a read of it builds.
 ///
-/// Workaround: a dialect with state tables ([crate::dialect::SchemaFacts::state_tables])
+/// Workaround: a dialect with state tables ([crate::dialect::Catalog::state_tables])
 /// reads `sqlite_schema` twice. The first read builds the state tables, the dialect
 /// then gets its state from their rows, and the second read builds the rest. The stored
 /// text of a table names types that only the state has, such as `mood` from
@@ -232,7 +231,7 @@ pub(crate) enum SchemaRowsPart {
 impl SchemaRowsPart {
     /// The part that the first read of `sqlite_schema` builds.
     pub(crate) fn first(dialect: &dyn crate::dialect::Dialect) -> Self {
-        if dialect.facts().schema.state_tables.is_empty() {
+        if dialect.catalog().state_tables().is_empty() {
             Self::All
         } else {
             Self::StateTables
@@ -241,8 +240,7 @@ impl SchemaRowsPart {
 
     /// Whether this part builds the row of type `ty` named `name`.
     fn has(self, dialect: &dyn crate::dialect::Dialect, ty: &str, name: &str) -> bool {
-        let is_state_table =
-            || ty == "table" && dialect.facts().schema.state_tables.contains(&name);
+        let is_state_table = || ty == "table" && dialect.catalog().state_tables().contains(&name);
         match self {
             Self::All => true,
             Self::StateTables => is_state_table(),
@@ -283,7 +281,7 @@ pub(crate) struct StoredSchemaScope {
 
 /// Who gets the error when [Schema::bind_schema_expressions] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StoredBindFailure {
+pub enum StoredBindFailure {
     /// A schema load. The schema is malformed.
     OfLoad,
     /// A schema change. The dialect picks the error
@@ -1270,17 +1268,17 @@ impl Schema {
             .flatten()
     }
 
-    /// The indexes stored for `table_name`, backing B-tree indexes included.
-    /// `table_name` is the stored name; it is not normalized.
+    /// The indexes of `table_name`, backing B-tree indexes included.
     pub fn indices_including_backing(
         &self,
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Index>> {
+        let name = self.ident_rules.key(table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
-            .get(table_name)
+            .get(&*name)
             .map(|v| v.iter())
             .unwrap_or_default()
     }
@@ -1921,6 +1919,25 @@ impl Schema {
         }
     }
 
+    /// Adds each table-valued function of `table_valued_functions` whose name no table
+    /// of the schema has. A table-valued function has no row in `sqlite_schema`, so a
+    /// schema that is built from the rows does not have it.
+    pub(crate) fn add_table_valued_functions(
+        &mut self,
+        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+    ) {
+        for vtab in table_valued_functions {
+            let normalized_name = normalize_ident(self.ident_rules, &vtab.name);
+            if !self.has_table(NamespaceId::ROOT, &normalized_name) {
+                self.insert_table(
+                    NamespaceId::ROOT,
+                    normalized_name,
+                    Arc::new(Table::Virtual(vtab.clone())),
+                );
+            }
+        }
+    }
+
     pub fn add_btree_table(
         &mut self,
         namespace: NamespaceId,
@@ -2241,12 +2258,15 @@ impl Schema {
                     // to consult. Any `CREATE TEMP TRIGGER ... ON aux.x` row
                     // maps to `Some(INVALID_DB_ID)` until a connection-scoped
                     // reparse runs with a real resolver.
-                    self.handle_schema_row(
-                        &ty,
-                        &name,
-                        &table_name,
-                        root_page,
-                        sql,
+                    dialect.catalog().add_stored_row(
+                        self,
+                        &crate::dialect::StoredSchemaRow {
+                            kind: &ty,
+                            name: &name,
+                            table_name: &table_name,
+                            root_page,
+                            definition: sql,
+                        },
                         syms,
                         unbuilt,
                         &|_| None,
@@ -2330,7 +2350,7 @@ impl Schema {
                 MakeFromBtreePhase::StateRowsRewind => {
                     state.cursor = None;
                     let Some(source) = state.state_sources.last() else {
-                        dialect.apply_schema_state_rows(
+                        dialect.catalog().apply_state_rows(
                             self,
                             &std::mem::replace(&mut state.state_rows, vec![]),
                         )?;
@@ -2389,7 +2409,8 @@ impl Schema {
                         .unbuilt
                         .take()
                         .expect("unbuilt must be initialized in Init phase");
-                    self.populate_views_then_indices(
+                    dialect.catalog().build_views_and_indexes(
+                        self,
                         dialect,
                         syms,
                         unbuilt,
@@ -3129,6 +3150,43 @@ impl Schema {
                 .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
+            // First ask the catalog of the dialect if it saved a tree for `expression`.
+            // If it did, make the expression that core runs from that tree. If it did
+            // not, the answer is None, and the caller reads the SQL text instead.
+            let catalog = dialect.catalog();
+            let from_stored_analysis = |table: &Table,
+                                        btree: &BTreeTable,
+                                        id: NamespaceId,
+                                        expression: crate::dialect::SchemaExpression<'_>,
+                                        name: &str|
+             -> Result<Option<Expr>> {
+                use crate::dialect::SchemaExpression;
+                let Some(mut expr) = catalog.stored_analysis(self, id, btree, expression) else {
+                    return Ok(None);
+                };
+                let what = match expression {
+                    SchemaExpression::Check(_) => crate::AnalyzedExpression::Check(table),
+                    SchemaExpression::Default(column) => {
+                        crate::AnalyzedExpression::Default(&btree.columns()[column])
+                    }
+                    SchemaExpression::Generated(column) => {
+                        crate::AnalyzedExpression::Generated(table, column)
+                    }
+                    SchemaExpression::IndexKey { .. } => crate::AnalyzedExpression::IndexKey(table),
+                    SchemaExpression::IndexPredicate(_) => {
+                        crate::AnalyzedExpression::IndexPredicate(table)
+                    }
+                };
+                let namespace = crate::namespace::NamespaceRef {
+                    database_id: crate::MAIN_DB_ID,
+                    id,
+                };
+                crate::translate::expr::finish_stored_analysis(
+                    &mut expr, what, namespace, &resolver,
+                )
+                .map_err(|err| malformed(name, err))?;
+                Ok(Some(expr))
+            };
             let binds_defaults = resolver.facts().schema.binds_names_at_create;
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
@@ -3148,8 +3206,24 @@ impl Schema {
                             .map(|c| match c.bound {
                                 Some(_) => Ok(None),
                                 None => {
-                                    let kind = SelfReference::Check;
-                                    bind(&c.expr, table, id, kind, btree.name.as_str()).map(Some)
+                                    let name = btree.name.as_str();
+                                    let stored = match c.name.as_deref() {
+                                        Some(check) => from_stored_analysis(
+                                            table,
+                                            &btree,
+                                            id,
+                                            crate::dialect::SchemaExpression::Check(check),
+                                            name,
+                                        )?,
+                                        None => None,
+                                    };
+                                    match stored {
+                                        Some(expr) => Ok(Some(expr)),
+                                        None => {
+                                            let kind = SelfReference::Check;
+                                            bind(&c.expr, table, id, kind, name).map(Some)
+                                        }
+                                    }
                                 }
                             })
                             .try_collect::<Result<_>>()??;
@@ -3165,7 +3239,12 @@ impl Schema {
                                 Some((pos, column, column.default.as_deref()?))
                             })
                             .map(|(pos, column, expr)| {
-                                bind_default(expr, column, btree.name.as_str()).map(|e| (pos, e))
+                                let name = btree.name.as_str();
+                                let default = crate::dialect::SchemaExpression::Default(pos);
+                                match from_stored_analysis(table, &btree, id, default, name)? {
+                                    Some(stored) => Ok((pos, stored)),
+                                    None => bind_default(expr, column, name).map(|e| (pos, e)),
+                                }
                             })
                             .try_collect::<Result<Vec<_>>>()??;
                         if !defaults.is_empty() {
@@ -3188,8 +3267,14 @@ impl Schema {
                             _ => None,
                         })
                         .map(|(pos, expr)| {
-                            bind_generated(expr, table, pos, id, btree.name.as_str())
-                                .map(|e| (pos, e))
+                            let name = btree.name.as_str();
+                            let generated = crate::dialect::SchemaExpression::Generated(pos);
+                            match from_stored_analysis(table, &btree, id, generated, name)? {
+                                Some(stored) => Ok((pos, stored)),
+                                None => {
+                                    bind_generated(expr, table, pos, id, name).map(|e| (pos, e))
+                                }
+                            }
                         })
                         .try_collect::<Result<Vec<_>>>()??;
                     if !generated.is_empty() {
@@ -3210,27 +3295,48 @@ impl Schema {
                         let name = index.name.as_str();
                         // As in SQLite's sqlite3CreateIndex, the WHERE clause
                         // is bound before the indexed terms.
+                        let btree = table
+                            .btree()
+                            .expect("an index with key expressions is on a B-tree table");
                         let where_clause = index
                             .where_clause
                             .as_deref()
                             .map(|expr| {
-                                bind(expr, table, id, SelfReference::PartialIndexWhere, name)
+                                let predicate =
+                                    crate::dialect::SchemaExpression::IndexPredicate(name);
+                                match from_stored_analysis(table, &btree, id, predicate, name)? {
+                                    Some(stored) => Ok(stored),
+                                    None => {
+                                        let kind = SelfReference::PartialIndexWhere;
+                                        bind(expr, table, id, kind, name)
+                                    }
+                                }
                             })
                             .transpose()?;
+                        // The number of keys before the key that are expressions.
+                        let mut expressions = 0;
                         let keys = index
                             .columns
                             .iter()
                             .map(|c| {
                                 c.expression()
                                     .map(|expr| {
-                                        bind(expr, table, id, SelfReference::IndexExpression, name)
+                                        let key = crate::dialect::SchemaExpression::IndexKey {
+                                            index: name,
+                                            expression: expressions,
+                                        };
+                                        expressions += 1;
+                                        match from_stored_analysis(table, &btree, id, key, name)? {
+                                            Some(stored) => Ok(stored),
+                                            None => {
+                                                let kind = SelfReference::IndexExpression;
+                                                bind(expr, table, id, kind, name)
+                                            }
+                                        }
                                     })
                                     .transpose()
                             })
                             .try_collect::<Result<Vec<_>>>()??;
-                        let btree = table
-                            .btree()
-                            .expect("an index with key expressions is on a B-tree table");
                         for (column, key) in index.columns.iter().zip(&keys) {
                             crate::translate::index::check_typed_index_key(
                                 column,
@@ -3415,9 +3521,8 @@ impl Schema {
     /// rows in the file: MVCC recovery gives its rows to the dialect.
     fn state_table_sources(&self, dialect: &dyn crate::dialect::Dialect) -> Vec<StateTableSource> {
         dialect
-            .facts()
-            .schema
-            .state_tables
+            .catalog()
+            .state_tables()
             .iter()
             .filter_map(|&table| {
                 let bt = self.get_btree_table(NamespaceId::ROOT, table)?;
@@ -4626,7 +4731,7 @@ impl TryClone for Index {
             prefilter: self.prefilter.clone(),
             index_method: self.index_method.clone(),
             on_conflict: self.on_conflict,
-            constraint_name: self.constraint_name.clone(),
+            constraint: self.constraint.clone(),
             bound: self.bound.clone(),
         })
     }
@@ -5003,6 +5108,15 @@ impl Table {
                 || self.columns()[index].name.as_str(),
                 |renamed| renamed.name_in_query.as_str(),
             )
+    }
+
+    /// Whether each row has a row id that a statement can read.
+    pub(crate) fn has_rowid(&self) -> bool {
+        match self {
+            Self::BTree(table) => table.has_rowid,
+            Self::Virtual(_) => true,
+            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => false,
+        }
     }
 
     pub(crate) fn parenthesized_join_columns(&self) -> Option<&[ParenthesizedJoinColumn]> {
@@ -5507,12 +5621,9 @@ impl BTreeTable {
 
     /// Whether `index` is the automatic index that enforces this table's
     /// PRIMARY KEY. An INTEGER PRIMARY KEY is the rowid and has no such index.
-    pub(crate) fn is_primary_key_index(&self, index: &Index) -> bool {
+    pub fn is_primary_key_index(&self, index: &Index) -> bool {
         self.get_rowid_alias_column().is_none()
-            && index
-                .name
-                .as_str()
-                .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+            && index.enforces_constraint()
             && index.columns.len() == self.primary_key_columns.len()
             && index.columns.iter().zip(&self.primary_key_columns).all(
                 |(index_col, (pk_col, _))| {
@@ -6446,6 +6557,8 @@ pub(crate) enum ParenthesizedJoinColumnSource {
     RowId {
         database_id: Option<usize>,
         table_name: String,
+        /// [crate::dialect::NameFacts::row_id_names] of the dialect.
+        names: &'static [&'static str],
     },
 }
 
@@ -6466,6 +6579,7 @@ impl ParenthesizedJoinColumnSource {
             | Self::RowId {
                 database_id: saved_database,
                 table_name: saved_table,
+                ..
             } => {
                 database_id.is_none_or(|database| *saved_database == Some(database))
                     && ident::same(rules, saved_table, table_name)
@@ -6482,9 +6596,9 @@ impl ParenthesizedJoinColumnSource {
                 column_name: saved_column,
                 ..
             } => ident::same(rules, saved_column, column_name),
-            Self::RowId { .. } => ROWID_STRS
+            Self::RowId { names, .. } => names
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(column_name)),
+                .any(|name| ident::same(rules, name, column_name)),
         }
     }
 
@@ -7867,6 +7981,18 @@ impl Column {
         self.value_type
     }
 
+    /// The DEFAULT that gives the value of this column for a row stored before ALTER TABLE
+    /// ADD COLUMN added the column.
+    ///
+    /// None for a column of a typed dialect, so such a row reads NULL. There ADD COLUMN with a
+    /// DEFAULT writes the value into each row, so only ADD COLUMN without one leaves rows
+    /// that lack the column. A later `ALTER COLUMN d SET DEFAULT 7` must not change them.
+    pub(crate) fn default_of_older_rows(&self) -> Option<&Expr> {
+        self.default
+            .as_deref()
+            .filter(|_| self.value_type.is_none())
+    }
+
     /// Sets the column's dialect type. The column then has no affinity.
     pub fn set_value_type(&mut self, value_type: ast::ValueType) {
         self.value_type = Some(value_type);
@@ -8410,6 +8536,15 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
     })
 }
 
+/// The PRIMARY KEY or UNIQUE constraint that an index enforces
+/// ([Index::constraint]).
+#[derive(Debug, Clone)]
+pub struct IndexConstraint {
+    /// The name from `CONSTRAINT name UNIQUE` or `CONSTRAINT name PRIMARY
+    /// KEY`, if the constraint has one.
+    pub name: Option<String>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Index {
@@ -8438,8 +8573,10 @@ pub struct Index {
     pub index_method: Option<Arc<dyn IndexMethodAttachment>>,
     /// ON CONFLICT clause from the constraint definition (PRIMARY KEY or UNIQUE).
     pub(crate) on_conflict: Option<ResolveType>,
-    /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if any.
-    pub constraint_name: Option<String>,
+    /// The PRIMARY KEY or UNIQUE constraint of the table that the index
+    /// enforces. The engine makes such an index with the constraint. None
+    /// for an index of CREATE INDEX.
+    pub(crate) constraint: Option<IndexConstraint>,
     /// The expressions of the index. None for an index that has no expression.
     pub(crate) bound: Bound<BoundIndexExpressions>,
 }
@@ -8637,7 +8774,7 @@ impl Index {
                         prefilter: None,
                         index_method: Some(descriptor),
                         on_conflict: None,
-                        constraint_name: None,
+                        constraint: None,
                         bound: None,
                     })
                 } else {
@@ -8656,7 +8793,7 @@ impl Index {
                         prefilter: None,
                         index_method: None,
                         on_conflict: None,
-                        constraint_name: None,
+                        constraint: None,
                         bound: None,
                     })
                 }
@@ -8780,7 +8917,9 @@ impl Index {
             prefilter: None,
             index_method: None,
             on_conflict: conflict_clause,
-            constraint_name,
+            constraint: Some(IndexConstraint {
+                name: constraint_name,
+            }),
             bound: None,
         })
     }
@@ -8844,9 +8983,23 @@ impl Index {
             prefilter: None,
             index_method: None,
             on_conflict: conflict_clause,
-            constraint_name,
+            constraint: Some(IndexConstraint {
+                name: constraint_name,
+            }),
             bound: None,
         })
+    }
+
+    /// Whether the index enforces a PRIMARY KEY or UNIQUE constraint of its
+    /// table. DROP INDEX refuses such an index.
+    pub fn enforces_constraint(&self) -> bool {
+        self.constraint.is_some()
+    }
+
+    /// The name of the constraint that the index enforces, if the constraint
+    /// has one.
+    pub fn constraint_name(&self) -> Option<&str> {
+        self.constraint.as_ref()?.name.as_deref()
     }
 
     /// Given a column position in the table, return the position in the index.

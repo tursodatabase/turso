@@ -25,7 +25,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true }
-turso_pg_catalog = { workspace = true }
 
 [build-dependencies]
 bindgen = "0.66.1"

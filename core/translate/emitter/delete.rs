@@ -19,7 +19,7 @@ use crate::{
             ReturningBufferCtx,
         },
         fkeys::{
-            build_index_affinity_string, emit_child_key_in_parent_form,
+            build_index_affinity_string, close_probe_cursor, emit_child_key_in_parent_form,
             emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
             open_read_table, ForeignKeyActions,
         },
@@ -74,7 +74,7 @@ fn emit_row_loop_delete(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     let returning_buffer = if !plan.result_columns.is_empty() {
         let table_ref = plan.table_references.joined_tables().first().unwrap();
@@ -83,6 +83,7 @@ fn emit_row_loop_delete(
             &table_ref.table.legacy_name_ref(),
             &plan.result_columns,
             &plan.table_references,
+            table_ref.op.affects_max_1_row(),
         )?)
     } else {
         None
@@ -600,12 +601,12 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
         });
 
         // Parent FOUND, no decrement
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         program.emit_insn(Insn::Goto { target_pc: done });
 
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         emit_on_missing(program, done);
         program.preassign_label_to_next_insn(done);
     } else {
@@ -642,10 +643,10 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
             num_regs: n,
         });
         program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: icur });
+        close_probe_cursor(program, fk_ref, icur);
         emit_on_missing(program, ok);
         program.preassign_label_to_next_insn(ok);
-        program.emit_insn(Insn::Close { cursor_id: icur });
+        close_probe_cursor(program, fk_ref, icur);
     }
     program.preassign_label_to_next_insn(skip_decrement);
     Ok(())

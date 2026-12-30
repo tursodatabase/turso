@@ -82,47 +82,35 @@ expect {
 
 # E-04: ALTER COLUMN SET DEFAULT
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test alter-column-set-default {
     ALTER TABLE t ALTER COLUMN s SET DEFAULT 'x';
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-05: ALTER COLUMN DROP DEFAULT
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test alter-column-drop-default {
     ALTER TABLE t ALTER COLUMN s DROP DEFAULT;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-06: ALTER COLUMN SET NOT NULL
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test alter-column-set-not-null {
     ALTER TABLE t ALTER COLUMN s SET NOT NULL;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-07: ALTER COLUMN DROP NOT NULL
-@compat-gap "syntax:alter-table"
 test alter-column-drop-not-null {
     CREATE TABLE t (id int, s text NOT NULL);
     ALTER TABLE t ALTER COLUMN s DROP NOT NULL;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-08: ALTER COLUMN TYPE
 @setup t_id_s_with_rows

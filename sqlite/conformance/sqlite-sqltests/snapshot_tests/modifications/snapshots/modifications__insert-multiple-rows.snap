@@ -41,10 +41,10 @@ addr  opcode           p1  p2  p3  p4              p5  comment
   19  Yield             2   0   0                   0
   20  EndCoroutine      2   0   0                   0
   21  OpenWrite         1   2   0                   0  root=2; iDb=0
-  22    Yield           2  44   0                   0
-  23    Copy            3   8   0                   0  r[8]=r[3]
-  24    SoftNull        3   0   0                   0
-  25    OpenWrite       0  11   0                   0  root=11; iDb=0
+  22  OpenWrite         0  11   0                   0  root=11; iDb=0
+  23    Yield           2  44   0                   0
+  24    Copy            3   8   0                   0  r[8]=r[3]
+  25    SoftNull        3   0   0                   0
   26    NotNull         8  28   0                   0  r[8]!=NULL -> goto 28
   27    Goto            0  30   0                   0
   28    MustBeInt       8   0   0                   0
@@ -62,7 +62,7 @@ addr  opcode           p1  p2  p3  p4              p5  comment
   40    IdxInsert       0  12  10                   2  key=r[12]
   41    Insert          1   9   8  products         8  intkey=r[8] data=r[9]
   42    Goto            0  43   0                   0
-  43  Goto              0  22   0                   0
+  43  Goto              0  23   0                   0
   44  Goto              0  45   0                   0
   45  Halt              0   0   0                   0
   46  Transaction       0   2  10                   0  iDb=0 tx_mode=Write

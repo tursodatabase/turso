@@ -32,7 +32,8 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId, NamespaceRef};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::cmdtag::CommandTag;
+use turso_pg_parser::errcodes::{
     ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_DUPLICATE_SCHEMA, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
     ERRCODE_INVALID_NAME, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_SCHEMA_NAME,
@@ -40,7 +41,6 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
@@ -203,6 +203,14 @@ impl PgConnection {
     /// [crate::Statement::bind_at] converts a client value.
     pub fn inner(&self) -> &Arc<Connection> {
         &self.inner.conn
+    }
+
+    /// The PostgreSQL backend process ID, as `pg_backend_pid()` returns it. The server sends it to
+    /// the client in the BackendKeyData message. In tursopg it is a session number.
+    pub fn backend_pid(&self) -> i32 {
+        session_state(&self.inner.conn)
+            .expect("connect_with gives the connection its session state")
+            .backend_pid()
     }
 
     /// Record an error the caller raised on this session's behalf before
@@ -682,27 +690,6 @@ fn translate_parsed<'a>(
                 })
         })
         .unwrap_or_default();
-    if let Some((schema, table)) = turso_pg_parser::positional_insert_table(&parse_result) {
-        let has_generated = relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
-            .into_iter()
-            .find_map(|ns| {
-                pg_conn.conn.with_schema(ns.database_id(), |s| {
-                    s.get_btree_table(ns.target.id, &table)
-                        .map(|t| t.columns().iter().any(|c| c.is_generated()))
-                })
-            })
-            .unwrap_or(false);
-        if has_generated {
-            return Err(sqlstate_error(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "positional INSERT into table \"{table}\" with generated columns \
-                     requires an explicit column list"
-                ),
-                None,
-            ));
-        }
-    }
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
     // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
@@ -882,7 +869,7 @@ fn execute_arguments_query(
             args.len(),
         );
         return Err(crate::error::sqlstate_error(
-            turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+            turso_pg_parser::errcodes::ERRCODE_SYNTAX_ERROR,
             message,
             Some(detail),
         ));
@@ -914,7 +901,7 @@ fn execute_arguments_query(
             crate::typing::CoercionContext::Assignment,
         )? {
             return Err(crate::error::sqlstate_error_with_hint(
-                turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH,
+                turso_pg_parser::errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "parameter ${} of type {} cannot be coerced to the expected type {}",
                     index + 1,
@@ -949,7 +936,7 @@ fn check_execute_argument_functions(
         }
         if procs.iter().all(|proc| proc.prokind == 'a') {
             return Err(crate::error::sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_GROUPING_ERROR,
+                turso_pg_parser::errcodes::ERRCODE_GROUPING_ERROR,
                 "aggregate functions are not allowed in EXECUTE parameters",
                 None,
             ));
@@ -4156,6 +4143,59 @@ mod tests {
             }
         };
         PgConnection::connect(&db).unwrap()
+    }
+
+    /// Fails if the session has no valid cached cast to the domain `pos`.
+    fn kept_cast(connection: &PgConnection) -> Result<(), turso_core::LimboError> {
+        let inner = connection.inner();
+        let mut oid = connection.prepare("SELECT 'pos'::regtype::oid").unwrap();
+        let oid = oid.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+        let state = super::session_state(inner).unwrap();
+        let compile = || {
+            Err(turso_core::LimboError::InternalError(
+                "compiles".to_string(),
+            ))
+        };
+        state
+            .domain_cast(inner, oid.try_into().unwrap(), compile)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn session_keeps_the_check_of_a_domain_until_the_catalog_or_a_setting_changes() {
+        let connection = connect_without_mvcc();
+        let read = || connection.execute("SELECT '{1}'::pos[]").unwrap();
+        connection
+            .execute("CREATE DOMAIN pos AS int CHECK (VALUE > 0)")
+            .unwrap();
+        connection.execute("CREATE TABLE t (a int)").unwrap();
+        assert!(kept_cast(&connection).is_err());
+        read();
+        connection.execute("INSERT INTO t VALUES (1)").unwrap();
+        kept_cast(&connection).unwrap();
+        for change in [
+            "CREATE DOMAIN other AS int",
+            "SET search_path TO public",
+            "SET ROLE postgres",
+        ] {
+            connection.execute(change).unwrap();
+            assert!(kept_cast(&connection).is_err(), "{change}");
+            read();
+            kept_cast(&connection).unwrap();
+        }
+    }
+
+    #[test]
+    fn kept_check_of_a_domain_does_not_keep_the_connection() {
+        let connection = connect_without_mvcc();
+        connection
+            .execute("CREATE DOMAIN pos AS int CHECK (VALUE > 0)")
+            .unwrap();
+        connection.execute("SELECT '{1}'::pos[]").unwrap();
+        kept_cast(&connection).unwrap();
+        let inner = Arc::downgrade(connection.inner());
+        drop(connection);
+        assert!(inner.upgrade().is_none());
     }
 
     /// The atttypid, atttypmod and attcollation of each column of `t`, before and after a reopen.

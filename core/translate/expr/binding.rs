@@ -10,7 +10,7 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
+    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_name_sources,
     ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
     ResolvedColumn, SubqueryOrigin,
 };
@@ -401,6 +401,7 @@ impl BindScope<'_> {
         }
         match self.clause {
             SubqueryOrigin::SelectGroupBy => Some("GROUP BY"),
+            SubqueryOrigin::FromFunction => Some("functions in FROM"),
             SubqueryOrigin::DmlSet => Some("UPDATE"),
             SubqueryOrigin::DmlReturning => Some("RETURNING"),
             _ => None,
@@ -619,7 +620,7 @@ pub(crate) fn bind_self_reference(
         self_reference_scope(kind, completion, false),
         resolver,
     )?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Binds a generated column's expression as [bind_self_reference] does, then casts it to the
@@ -635,7 +636,7 @@ pub(crate) fn bind_generated_column(
 ) -> Result<()> {
     let analyzed =
         analyze_generated_column(expr, table, column, internal_id, namespace, false, resolver)?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// [bind_generated_column] for a generated column of the stored schema.
@@ -649,7 +650,7 @@ pub(crate) fn bind_stored_generated_column(
     let internal_id = TableInternalId::SELF_TABLE;
     let analyzed =
         analyze_generated_column(expr, table, column, internal_id, namespace, true, resolver)?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Stage 1 of [bind_generated_column].
@@ -692,7 +693,7 @@ pub(crate) fn bind_stored_self_reference(
         self_reference_scope(kind, finish_mode_of(kind), true),
         resolver,
     )?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Binds the `value` of a `(SELECT value)` in a row security policy as a one-column query.
@@ -706,7 +707,7 @@ pub(crate) fn bind_policy_subquery_value(
 ) -> Result<Option<ast::ValueType>> {
     let (ty, analyzed) =
         analyze_policy_subquery_value(value, table, internal_id, namespace, false, resolver)?;
-    inline_calls(value, analyzed)?;
+    simplify(value, analyzed, resolver)?;
     Ok(ty)
 }
 
@@ -750,7 +751,7 @@ pub(crate) fn bind_column_default(
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     let analyzed = analyze_column_default(expr, bind, column, resolver)?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Stage 1 of [bind_column_default].
@@ -792,7 +793,7 @@ pub(crate) fn bind_domain_check(
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     let analyzed = analyze_domain_check(check, stored_schema, resolver)?;
-    inline_calls(check, analyzed)
+    simplify(check, analyzed, resolver)
 }
 
 /// Stage 1 of [bind_domain_check].
@@ -834,8 +835,9 @@ pub enum AnalyzedExpression<'a> {
 }
 
 /// Binds and types a stored expression, and keeps each SQL function call as an
-/// [ast::Typed::InlinableCall], which a printer reads. Stage 2 ([inline_calls]) replaces
-/// each call with the function's body for execution.
+/// [ast::Typed::InlinableCall], which a printer reads. A catalog reads this tree to find what
+/// the expression uses. Stage 2 ([simplify]) makes the expression that core runs.
+/// Example: pg_depend says that `true OR b = 1` uses `b`, and stage 2 removes `b = 1`.
 pub(crate) fn analyze_stored_expression(
     expr: &mut Expr,
     what: AnalyzedExpression<'_>,
@@ -928,6 +930,100 @@ pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> 
     expr
 }
 
+/// Turns a tree that a catalog saved into the expression that core runs.
+///
+/// `expr` is the saved tree of the expression `what`. The names and the types in it are
+/// already worked out, so this function does not work them out again. It does the two
+/// steps that are left:
+///
+/// 1. A call of an SQL function is saved as the call only, without the body of the
+///    function. This step puts the body back ([ast::Typed::InlinableCall]). It takes the
+///    body that the function has now.
+/// 2. It makes the expression simpler ([simplify]), as it does for a normal statement.
+///
+/// PostgreSQL does the same. It saves the tree of a CHECK in `pg_constraint.conbin`, and
+/// it finishes the tree when a statement uses the table.
+pub(crate) fn finish_stored_analysis(
+    expr: &mut Expr,
+    what: AnalyzedExpression<'_>,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let stored_scope = |kind: SelfReference| self_reference_scope(kind, finish_mode_of(kind), true);
+    let (table, scope) = match what {
+        AnalyzedExpression::Check(table) => (Some(table), stored_scope(SelfReference::Check)),
+        AnalyzedExpression::Generated(table, _) => {
+            (Some(table), stored_scope(SelfReference::GeneratedColumn))
+        }
+        AnalyzedExpression::IndexKey(table) => {
+            (Some(table), stored_scope(SelfReference::IndexExpression))
+        }
+        AnalyzedExpression::IndexPredicate(table) => {
+            (Some(table), stored_scope(SelfReference::PartialIndexWhere))
+        }
+        AnalyzedExpression::Default(_) => (
+            None,
+            BindScope {
+                stored_schema: true,
+                completion: FinishMode::ByCaller,
+                ..BindScope::default()
+            },
+        ),
+        AnalyzedExpression::DomainCheck
+        | AnalyzedExpression::Policy(_)
+        | AnalyzedExpression::PolicySubqueryValue(_) => {
+            unreachable!("no catalog stores the typed tree of an expression of this kind")
+        }
+    };
+    let mut tables = match table {
+        Some(table) => {
+            self_table_references(table, TableInternalId::SELF_TABLE, namespace, resolver)
+        }
+        None => TableReferences::new(vec![], vec![]),
+    };
+    let mut binding = NameBinding {
+        tables: Some(&mut tables),
+        subquery_context: None,
+        error: None,
+        inlinable_calls: 0,
+        inlined_functions: Vec::new(),
+        inlined_arguments: Vec::new(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: false,
+    };
+    let typing = resolver.typing.typer();
+    wrap_calls_of_stored_analysis(&mut binding, expr, &scope, resolver, typing)?;
+    let analyzed = Analyzed {
+        inlinable_calls: binding.inlinable_calls,
+    };
+    if analyzed.inlinable_calls > 0 {
+        // The saved tree already has its collations. The function bodies from step 1 are
+        // new, so they have none. This call gives the bodies their collations.
+        let place = crate::dialect::ExprClauseKind::Stored;
+        typing.finish_expr(expr, place, binding.tables.as_deref())?;
+    }
+    simplify(expr, analyzed, resolver)
+}
+
+/// Puts the body back into each call of an SQL function in `expr`
+/// ([ast::Typed::InlinableCall]). It does the inner calls first and then the calls around
+/// them. A normal bind uses the same order ([bind_and_type]).
+fn wrap_calls_of_stored_analysis(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    for_each_child_mut(expr, &mut |child| {
+        wrap_calls_of_stored_analysis(binding, child, scope, resolver, typing)
+    })?;
+    // The saved tree says exactly which function each call means. So it does not matter
+    // in which schema the call was written.
+    wrap_as_inlinable_call(binding, expr, true, scope, resolver, typing)
+}
+
 /// Stage 1 of binding an expression of `table`'s schema. Returns the table it is bound to.
 fn analyze_self_reference(
     expr: &mut ast::Expr,
@@ -940,29 +1036,7 @@ fn analyze_self_reference(
     let kind = scope
         .self_reference
         .expect("the scope of a schema expression has its kind");
-    let mut tables = TableReferences::new(
-        vec![crate::translate::plan::JoinedTable {
-            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
-                iter_dir: crate::translate::plan::IterationDirection::Forwards,
-                index: None,
-            }),
-            unmatched_right_rows_plan: None,
-            table: table.clone(),
-            identifier: resolver.schema().ident_rules().key(table.name()).into(),
-            has_alias: false,
-            internal_id,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-            permissions: None,
-        }],
-        vec![],
-    );
+    let mut tables = self_table_references(table, internal_id, namespace, resolver);
     // SQLite refuses "." in an index expression or generated column, but goes on, so that any
     // other error in the expression is the one reported.
     let place = match kind {
@@ -984,11 +1058,56 @@ fn analyze_self_reference(
             .check_qualified_name_in_schema_expression(place)?;
     }
     // PostgreSQL checks a generated column right after it binds it. CREATE INDEX checks index
-    // expressions only after it binds all of them.
+    // expressions only after it binds all of them. PostgreSQL makes the check on a planned copy
+    // of the expression (contain_mutable_functions_after_planning), and `expr` is still the
+    // expression as written.
+    // Example: `true OR random() > 0.5` is immutable, because the planner removes the call.
     if matches!(kind, SelfReference::GeneratedColumn) {
-        crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
+        let inlinable_calls = analyzed.inlinable_calls;
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_schema_expression_is_immutable(kind, &|| {
+                let mut planned = expr.clone();
+                simplify(&mut planned, Analyzed { inlinable_calls }, resolver)?;
+                expr_is_nondeterministic(&planned, resolver)
+            })?;
     }
     Ok((tables, analyzed))
+}
+
+/// The tables that an expression of `table` can read. It is only `table` itself, with
+/// the id `internal_id`.
+fn self_table_references(
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> TableReferences {
+    TableReferences::new(
+        vec![crate::translate::plan::JoinedTable {
+            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
+                iter_dir: crate::translate::plan::IterationDirection::Forwards,
+                index: None,
+            }),
+            unmatched_right_rows_plan: None,
+            table: table.clone(),
+            identifier: resolver.schema().ident_rules().key(table.name()).into(),
+            has_alias: false,
+            internal_id,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+            permissions: None,
+        }],
+        vec![],
+    )
 }
 
 /// The scope of a schema expression of `kind`.
@@ -1043,7 +1162,7 @@ fn assign_generated_column(
 }
 
 /// Binds `top_level_expr` in two stages, as PostgreSQL does: name binding and typing
-/// ([analyze_names]), then inlining of SQL functions ([inline_calls]).
+/// ([analyze_names]), then the simplification of its planner ([simplify]).
 fn bind_names(
     top_level_expr: &mut ast::Expr,
     referenced_tables: Option<&mut TableReferences>,
@@ -1058,10 +1177,10 @@ fn bind_names(
         resolver,
         subquery_context,
     )?;
-    inline_calls(top_level_expr, analyzed)
+    simplify(top_level_expr, analyzed, resolver)
 }
 
-/// The result of stage 1 ([analyze_names]) that stage 2 ([inline_calls]) reads.
+/// The result of stage 1 ([analyze_names]) that stage 2 ([simplify]) reads.
 #[must_use]
 #[derive(Default)]
 struct Analyzed {
@@ -1069,14 +1188,23 @@ struct Analyzed {
     inlinable_calls: usize,
 }
 
-/// Stage 2 of a bind: inlines the body of each [ast::Typed::InlinableCall], as PostgreSQL's
-/// planner does. Walks `expr` only when stage 1 wrote such a node.
-fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
-    if analyzed.inlinable_calls == 0 {
-        return Ok(());
+/// Stage 2 of a bind: makes the expression that core runs from the expression as written, as
+/// PostgreSQL's planner does (eval_const_expressions). The typer removes what the planner of
+/// its dialect removes, and then the body of each [ast::Typed::InlinableCall] is inlined.
+/// A catalog or a printer reads the result of stage 1, so stage 2 must not run for it.
+fn simplify(expr: &mut Expr, analyzed: Analyzed, resolver: &Resolver<'_>) -> Result<()> {
+    // The typer simplifies before the bodies are inlined, so it does not see an argument in
+    // the place of a `$n` of a body. PostgreSQL's planner computes a constant argument before
+    // it inlines the body, so `m(1 / 0 = 1)` fails also when the body of `m` is `true OR $1`.
+    // FIXME(pg-const-fold): constant folding of the arguments lets the typer simplify the
+    // inlined body too, as PostgreSQL does. `m(1 / c = 1)` is then true when `c` is 0.
+    resolver.typing.simplify(expr);
+    // Walk `expr` for the calls only when stage 1 wrote one.
+    if analyzed.inlinable_calls > 0 {
+        inline_sql_function_bodies(expr)?;
+        crate::translate::catalog::check_inlined_depth(expr)?;
     }
-    inline_sql_function_bodies(expr)?;
-    crate::translate::catalog::check_inlined_depth(expr)
+    Ok(())
 }
 
 /// Inlines the body of each [ast::Typed::InlinableCall] of `expr`: puts argument n in place of
@@ -1305,14 +1433,12 @@ fn bind_name(
             check_column_has_type(*table, *column, binding.tables.as_deref())?;
         }
         Expr::Literal(_) => {}
-        Expr::RowId {
-            database: _database,
-            table: _table,
-        } => {
+        Expr::RowId { .. } if scope.self_reference.is_some() => {
             return Err(LimboError::NotSupported(
-                "the row id of a table has no type in this dialect".to_string(),
+                "the row id of a table in a stored expression is not supported".to_string(),
             ));
         }
+        Expr::RowId { .. } => {}
         // FIXME(pg-typer-hooks): see typed_using_equality. The merged
         // column of a FULL or RIGHT JOIN needs a typed COALESCE.
         Expr::MergedColumn(_) => {
@@ -1510,8 +1636,10 @@ fn wrap_as_inlinable_call(
     binding.inlined_functions.pop();
     binding.inlined_arguments.pop();
     bound?;
+    // Run stage 2 on the body, so that the checks below see what core computes. The typer
+    // keeps an arm of AND or OR that reads a `$n`, see [simplify].
+    resolver.typing.simplify(&mut body);
     if binding.inlinable_calls > calls_before {
-        // Inline the body's own calls, so that the checks below see what core computes.
         inline_sql_function_bodies(&mut body)?;
     }
     typing.coerce_sql_body_to_result(&mut body, call_type, binding.tables.as_deref())?;
@@ -1548,7 +1676,7 @@ fn wrap_as_inlinable_call(
         return Err(not_inlined("whose body has a COLLATE clause"));
     }
     for (arg, uses) in args.iter().zip(&uses) {
-        if *uses > 1 && expr_is_volatile(arg, resolver)? {
+        if *uses > 1 && argument_is_volatile(arg, resolver)? {
             return Err(not_inlined("that reads a volatile argument more than once"));
         }
     }
@@ -1740,7 +1868,7 @@ fn check_argument_of_subquery(
     // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
     let subqueries = scope.query.map(|query| query.subqueries.borrow());
     let mut reads_aggregate = false;
-    let mut volatile = expr_is_volatile(arg, resolver)?;
+    let mut volatile = argument_is_volatile(arg, resolver)?;
     walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
         match node {
             Expr::AggregateOfEnclosingQuery {
@@ -1778,6 +1906,15 @@ fn check_argument_of_subquery(
     Err(LimboError::NotSupported(format!(
         "a call of the SQL function {name} that reads {why} in a subquery of its body is not supported"
     )))
+}
+
+/// True when the argument that core computes for a call of an SQL function is volatile.
+/// PostgreSQL's planner simplifies an argument before it inlines the body, so a call that the
+/// planner removes does not count. Example: `true OR random() > 0.5` is not volatile.
+fn argument_is_volatile(arg: &Expr, resolver: &Resolver<'_>) -> Result<bool> {
+    let mut planned = arg.clone();
+    resolver.typing.simplify(&mut planned);
+    expr_is_volatile(&planned, resolver)
 }
 
 /// Marks the columns that an argument copied into a body subquery reads as outer reads of
@@ -2083,7 +2220,7 @@ fn bind_set_returning_call(
         let analyzed = Analyzed {
             inlinable_calls: binding.inlinable_calls,
         };
-        inline_calls(argument, analyzed)?;
+        simplify(argument, analyzed, resolver)?;
     }
     let mut scan = crate::translate::expand::function_scan_table(
         std::mem::take(expr),
@@ -2227,9 +2364,17 @@ fn bind_typed_aggregate(
         collation: chosen.result.collation,
         input_collation: chosen.input_collation,
     }));
+    // add_aggregate_of_query copies the call into the query's aggregate list, and stage 2 does
+    // not reach that copy, so run it here. Example: the body of `f` in `sum(f(x))`.
+    // The typer's step leaves an aggregate call as it is, so give it each part of the call.
+    let Expr::Typed(aggregate) = &mut *expr else {
+        unreachable!("the call is the typed aggregate that this function made");
+    };
+    aggregate.for_each_child_mut(&mut |part: &mut Expr| -> Result<()> {
+        resolver.typing.simplify(part);
+        Ok(())
+    })?;
     if binding.inlinable_calls > 0 {
-        // add_aggregate_of_query copies the call into the query's aggregate list, and stage 2
-        // does not inline that copy. Example: the body of `f` in `sum(f(x))`.
         inline_sql_function_bodies(expr)?;
     }
     // The copy does not get the collations that the clause's finish sets later, so set them
@@ -2306,7 +2451,7 @@ struct NameBinding<'t, 'p, 'b> {
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
-    /// The number of [ast::Typed::InlinableCall] nodes, for stage 2 ([inline_calls]).
+    /// The number of [ast::Typed::InlinableCall] nodes, for stage 2 ([simplify]).
     inlinable_calls: usize,
     /// In a typed dialect, the SQL functions whose bodies are being bound, innermost last.
     inlined_functions: Vec<ast::FunctionId>,
@@ -3745,14 +3890,6 @@ fn add_aggregate_of_query<'s>(
     // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
     // code that reads another one reports the misuse.
     match owner_clause.clause {
-        SubqueryOrigin::SelectGroupBy => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::AggregateNotAllowed {
-                    function: name,
-                    clause: Some("GROUP BY"),
-                },
-            ))
-        }
         _ if owner_clause.computes_aggregates => {}
         // DISTINCT ON terms are bound with the ORDER BY clause.
         // FIXME(pg-sort-term-aggregate): PostgreSQL makes the query an
@@ -3768,8 +3905,17 @@ fn add_aggregate_of_query<'s>(
         {
             return Ok(owner_clause);
         }
-        _ if resolver.facts().names.binding_stops_at_first_error => {
-            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
+        // SQLite also reports an aggregate in GROUP BY at once.
+        clause
+            if clause == SubqueryOrigin::SelectGroupBy
+                || resolver.facts().names.binding_stops_at_first_error =>
+        {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::AggregateNotAllowed {
+                    function: name,
+                    clause: owner_clause.clause_name(),
+                },
+            ));
         }
         _ => {
             hold_misused_aggregate(scope, name);
@@ -4325,7 +4471,7 @@ fn clause_refused_by_parser(has_over: bool, has_order_by: bool) -> Option<Aggreg
 /// SQLite's lookupName walking the NameContext chain.
 ///
 /// Within one query the outer query's USING rules apply, as they do in that
-/// query itself (see [unqualified_column_sources]). In
+/// query itself (see [unqualified_name_sources]). In
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
 /// merged value of `t1.a` and `t2.a`, not just `t1.a`.
 ///
@@ -4338,9 +4484,6 @@ fn resolve_unqualified_outer_name(
     resolver: &Resolver<'_>,
 ) -> Result<Option<(ResolvedColumn, Option<usize>)>> {
     let outer_refs = table_references.outer_query_refs();
-    let is_rowid_name = crate::translate::planner::ROWID_STRS
-        .iter()
-        .any(|name| crate::schema::ident::same(table_references.ident_rules(), name, column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
@@ -4353,21 +4496,12 @@ fn resolve_unqualified_outer_name(
             .iter()
             .filter(|outer_ref| outer_ref.scope_depth == scope_depth)
             .collect();
-        let has_declared_column = is_rowid_name
-            && tables.iter().any(|outer_ref| {
-                !matches!(
-                    lookup_unqualified_column(&outer_ref.table, column_name, false),
-                    ColumnLookup::Missing
-                )
-            });
-        let found = unqualified_column_sources(
+        let found = unqualified_name_sources(
             table_references.ident_rules(),
             &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
-            |outer_ref| {
-                lookup_unqualified_column(&outer_ref.table, column_name, !has_declared_column)
-            },
+            |outer_ref| Some(&outer_ref.table),
         );
         if found.ambiguous {
             return Err(resolver.catalog.dialect.refusal_error(

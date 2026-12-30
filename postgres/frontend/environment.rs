@@ -83,37 +83,25 @@ impl Environment for PgEnvironment {
 
     fn input(&self, input_function: Oid, text: &str, ioparam: Oid, typmod: i32) -> Result<Datum> {
         let call = |clock_shift: i64| {
-            let session = ShiftedClock {
+            let session = ConstantSession {
                 session: &self.session,
+                clock: &self.clock,
                 clock_shift,
-                read: std::cell::Cell::new(false),
+                read_clock: std::cell::Cell::new(false),
             };
-            let value = input_function_call(&session, input_function, text, ioparam, typmod);
-            (value, session.read.get())
+            let value = input_function_call(&session, input_function, Some(text), ioparam, typmod);
+            (value, session.read_clock.get())
         };
         let (value, read_clock) = call(0);
-        if !read_clock {
-            return value.map(datum_of_value);
-        }
-        let (other, _) = call(CLOCK_SHIFT);
-        let same = match (&value, &other) {
-            (Ok(value), Ok(other)) => value == other,
-            (Err(_), Err(_)) => true,
-            _ => false,
-        };
-        if same {
-            return value.map(datum_of_value);
-        }
-        // PostgreSQL reads `'now'::timestamptz` and `'today'::date` as the start of the
-        // transaction (GetCurrentTransactionStartTimestamp in DecodeDateTime), when it analyzes
-        // the statement.
-        if let Some(times) = self.clock.times() {
-            let session = TransactionClock {
-                session: &self.session,
-                transaction: crate::runtime::timestamptz_of(times.transaction),
+        let depends_on_clock = read_clock
+            && match (&value, &call(CLOCK_SHIFT).0) {
+                (Ok(value), Ok(other)) => value != other,
+                (Err(_), Err(_)) => false,
+                _ => true,
             };
-            return input_function_call(&session, input_function, text, ioparam, typmod)
-                .map(datum_of_value);
+        // `times()` also records that the constant depends on the time.
+        if !depends_on_clock || self.clock.times().is_some() {
+            return value.map(datum_of_value);
         }
         // FIXME(pg-stored-text): PostgreSQL computes `DEFAULT 'today'` once at CREATE and stores
         // the date. tursopg stores the text and types it again at each use, which would give a
@@ -162,52 +150,32 @@ impl Environment for PgEnvironment {
 /// A value that depends on the date, the time of day or DST differs between the two reads.
 const CLOCK_SHIFT: i64 = ((200 * 24 + 7) * 3600 + 13 * 60) * 1_000_000 + 1;
 
-/// The typer's session with `clock_shift` added to each clock read. Sets `read` when an input
-/// function reads the clock.
-struct ShiftedClock<'a> {
+/// The session that the typer passes to an input function to read a constant. As in PostgreSQL,
+/// this happens during parse analysis, before the statement runs:
+/// - `'now'::timestamptz` is the start of the transaction (GetCurrentTransactionStartTimestamp in
+///   DecodeDateTime).
+/// - `SELECT '{-1}'::posint[] WHERE false` fails, although it returns no row.
+struct ConstantSession<'a> {
     session: &'a dyn Session,
+    clock: &'a StatementClock,
+    /// Added to the start time of the transaction. It is 0 in the first read of a constant and
+    /// [CLOCK_SHIFT] in the second. The constant depends on the time if the two values differ.
     clock_shift: i64,
-    read: std::cell::Cell<bool>,
+    read_clock: std::cell::Cell<bool>,
 }
 
 #[turso_macros::delegate(to = *self.session)]
-impl TypeLookup for ShiftedClock<'_> {}
+impl TypeLookup for ConstantSession<'_> {}
 
 #[turso_macros::delegate(to = *self.session)]
-impl SessionState for ShiftedClock<'_> {
+impl SessionState for ConstantSession<'_> {
     fn transaction_timestamp(&self) -> i64 {
-        self.read.set(true);
-        self.session.transaction_timestamp() + self.clock_shift
-    }
-
-    fn statement_timestamp(&self) -> i64 {
-        self.read.set(true);
-        self.session.statement_timestamp() + self.clock_shift
-    }
-
-    fn clock_timestamp(&self) -> i64 {
-        self.read.set(true);
-        self.session.clock_timestamp() + self.clock_shift
-    }
-}
-
-#[turso_macros::delegate(to = *self.session)]
-impl CatalogLookup for ShiftedClock<'_> {}
-
-/// The typer's session whose transaction starts at `transaction`.
-struct TransactionClock<'a> {
-    session: &'a dyn Session,
-    /// The start of the transaction, as a `timestamptz`.
-    transaction: i64,
-}
-
-#[turso_macros::delegate(to = *self.session)]
-impl TypeLookup for TransactionClock<'_> {}
-
-#[turso_macros::delegate(to = *self.session)]
-impl SessionState for TransactionClock<'_> {
-    fn transaction_timestamp(&self) -> i64 {
-        self.transaction
+        self.read_clock.set(true);
+        let start = match self.clock.connection() {
+            Some((_, times)) => crate::runtime::timestamptz_of(times.transaction),
+            None => self.session.transaction_timestamp(),
+        };
+        start + self.clock_shift
     }
 
     fn statement_timestamp(&self) -> i64 {
@@ -217,10 +185,24 @@ impl SessionState for TransactionClock<'_> {
     fn clock_timestamp(&self) -> i64 {
         panic!("an input function reads only the start of the transaction (GetCurrentDateTime)")
     }
+
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
+        // The second read skips the CHECK, because a CHECK can have a side effect, such as a call
+        // to `set_config`. PostgreSQL runs it once.
+        if self.clock_shift != 0 {
+            return Ok(());
+        }
+        match self.clock.connection() {
+            Some((connection, times)) => {
+                crate::runtime::check_domain_value(&connection, times, domain, value)
+            }
+            None => self.session.check_domain_value(domain, value),
+        }
+    }
 }
 
 #[turso_macros::delegate(to = *self.session)]
-impl CatalogLookup for TransactionClock<'_> {}
+impl CatalogLookup for ConstantSession<'_> {}
 
 /// Whether `function` can run: it has a port, it is an aggregate whose functions have ports,
 /// or it is a user SQL function.
@@ -228,17 +210,22 @@ pub(crate) fn has_implementation(catalog: &PgCatalog, function: Oid) -> bool {
     crate::runtime::code_of(catalog, function).is_ok()
 }
 
-/// Calls `input_function` on `text`.
+/// `InputFunctionCall`: calls `input_function` on `text`, or on NULL for None. A strict function is
+/// not called for a NULL, and the result is NULL. `domain_in` is not strict.
 pub(crate) fn input_function_call(
     session: &dyn Session,
     input_function: Oid,
-    text: &str,
+    text: Option<&str>,
     ioparam: Oid,
     typmod: i32,
 ) -> turso_core::Result<Value> {
     let row = PgProc::by_oid(input_function)
         .unwrap_or_else(|| panic!("pg_type names the input function {input_function}"));
-    let text = datum::cstring(text);
+    let text = match text {
+        Some(text) => datum::cstring(text),
+        None if row.proisstrict => return Ok(Value::Null),
+        None => Value::Null,
+    };
     // Arguments: the text, the element type (an enum: itself), the typmod. A function reads
     // only the first ones.
     match row.pronargs {
@@ -322,8 +309,8 @@ mod tests {
         let catalog = PgCatalog::default();
         // int4pl has a port.
         assert!(has_implementation(&catalog, 177));
-        // pg_backend_pid reads the server process, and has none.
-        assert!(!has_implementation(&catalog, 2026));
+        // pg_postmaster_start_time has none.
+        assert!(!has_implementation(&catalog, 2560));
         // No pg_proc row.
         assert!(!has_implementation(&catalog, 1));
     }

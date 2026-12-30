@@ -10,7 +10,7 @@ use turso_ast::typed::{
 use turso_ast::{
     CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
 };
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
@@ -59,6 +59,11 @@ impl StatementTyperState {
     /// Types one node whose children are typed.
     pub(crate) fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
         self.parse_state(context).transform_expr(node)
+    }
+
+    /// [turso_core::dialect::StatementTyper::simplify].
+    pub(crate) fn simplify(&self, expr: &mut Expr) {
+        crate::typing::expr::simplify_bool_arms(expr);
     }
 
     /// Picks the pg_proc row of a call whose arguments are typed.

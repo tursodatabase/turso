@@ -141,7 +141,9 @@ impl CmpInsFlags {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IdxInsertFlags(pub u8);
 impl IdxInsertFlags {
-    const APPEND: u8 = 0x01; // Hint: insert likely at the end
+    /// SeekEnd put the cursor after the last entry of the index, and the key
+    /// is larger than every key of the index, so the insert does not seek.
+    pub(super) const APPEND: u8 = 0x01;
     pub(super) const NCHANGE: u8 = 0x02; // Increment the change counter
     pub(super) const USE_SEEK: u8 = 0x04; // Skip seek if last one was same key
     pub(super) const NO_OP_DUPLICATE: u8 = 0x08; // Do not error on duplicate key
@@ -340,12 +342,14 @@ pub struct DropColumnData {
     pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
-/// Data for AddColumn instruction (boxed to keep Insn small).
+/// Data for SetColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
-pub struct AddColumnData {
+pub struct SetColumnData {
     pub db: usize,
     pub(crate) namespace: NamespaceId,
     pub table: String,
+    /// The position of `column`. A new column goes after the last one.
+    pub(crate) column_index: usize,
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
@@ -579,7 +583,7 @@ impl ConstraintInfo {
         };
         Self {
             kind,
-            constraint_name: index.constraint_name.clone(),
+            constraint_name: index.constraint_name().map(str::to_owned),
             index: Some(index.clone()),
             table_name: Name::exact_str(&crate::namespace::mangle_name(
                 namespace,
@@ -1354,7 +1358,7 @@ pub enum Insn {
 
     /// cursor_id is a cursor pointing to a B-Tree index that uses integer keys, this op writes the value obtained from MakeRecord into the index.
     /// P3 + P4 are for the original column values that make up that key in unpacked (pre-serialized) form.
-    /// If P5 has the OPFLAG_APPEND bit set, that is a hint to the b-tree layer that this insert is likely to be an append.
+    /// If P5 has the OPFLAG_APPEND bit set, the cursor is after the last entry (see [Insn::SeekEnd]) and the key goes there.
     /// OPFLAG_NCHANGE bit set, then the change counter is incremented by this instruction. If the OPFLAG_NCHANGE bit is clear, then the change counter is unchanged
     IdxInsert {
         cursor_id: CursorID,
@@ -2191,8 +2195,8 @@ pub enum Insn {
     DropColumn {
         data: Box<DropColumnData>,
     },
-    AddColumn {
-        data: Box<AddColumnData>,
+    SetColumn {
+        data: Box<SetColumnData>,
     },
     AlterColumn {
         data: Box<AlterColumnData>,
@@ -2683,7 +2687,7 @@ impl InsnVariants {
             InsnVariants::IntegrityCk => execute::op_integrity_check,
             InsnVariants::RenameTable => execute::op_rename_table,
             InsnVariants::DropColumn => execute::op_drop_column,
-            InsnVariants::AddColumn => execute::op_add_column,
+            InsnVariants::SetColumn => execute::op_set_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
             InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
@@ -2816,7 +2820,7 @@ impl Insn {
             | Self::SetCookie { .. }
             | Self::RenameTable { .. }
             | Self::DropColumn { .. }
-            | Self::AddColumn { .. }
+            | Self::SetColumn { .. }
             | Self::AlterColumn { .. }
             | Self::AddConstraint { .. }
             | Self::JournalMode { .. }

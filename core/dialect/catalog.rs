@@ -3,6 +3,8 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
+use crate::dialect::{Dialect, SchemaStateRow};
+use crate::schema::{StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
     schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
@@ -16,12 +18,18 @@ use crate::{
     },
     util::renamed_automatic_index_name,
     vdbe::{builder::ProgramBuilder, insn::Insn},
-    Connection, LimboError, Result, Value, MAIN_DB_ID,
+    vtab::VirtualTable,
+    Connection, LimboError, Result, SymbolTable, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
 
 /// Where a dialect stores the objects of a database. DDL translation
 /// creates and fills the B-trees; the catalog stores what describes them.
+///
+/// A catalog that does a part of its work as another catalog does it writes the
+/// methods where it differs, and forwards the others to that catalog with
+/// `#[turso_macros::delegate(to = ..)]`.
+#[turso_macros::delegatable(module = crate::dialect::catalog)]
 pub trait Catalog: Send + Sync {
     /// Emits the bytecode that stores `cmd`, in the transaction of the
     /// statement being compiled.
@@ -60,6 +68,150 @@ pub trait Catalog: Send + Sync {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         Vec::new()
     }
+
+    /// Adds the object that `row` describes to `schema`. Each read of stored schema rows
+    /// calls it for each row: the open of a database, a reload of the schema, and the
+    /// statement that just stored the row, such as `CREATE TABLE`. An object that needs
+    /// other rows first, such as an index or a view, goes to `unbuilt`, and
+    /// [`Catalog::build_views_and_indexes`] builds it later. `resolve_attached_db` gives
+    /// the id of the attached database that a name is for. `dialect` is the dialect of
+    /// the database. It must not run SQL.
+    fn add_stored_row(
+        &self,
+        schema: &mut Schema,
+        row: &StoredSchemaRow<'_>,
+        syms: &SymbolTable,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()>;
+
+    /// Builds the objects that [`Catalog::add_stored_row`] put in `unbuilt`, when all
+    /// rows are read. `mvcc_enabled` says that the rows can lack an automatic index of a
+    /// table. With `bind` it also binds the expressions that the schema stores, and
+    /// `bind` says who gets the error. It must not run SQL.
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut Schema,
+        dialect: &crate::sync::Arc<dyn Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()>;
+
+    /// Asks the catalog: "Did you save this expression of `table`, ready to use?"
+    ///
+    /// When a table is created, the dialect works out what each name and each operator
+    /// in an expression means ([`CmdContext::analyze_new_expression`]). The result is
+    /// the typed tree. PostgreSQL saves this tree in its catalog, in a column of the
+    /// type `pg_node_tree`. A catalog that saved the tree of `expression` returns it
+    /// here. Core then uses the tree, and does not read the SQL text of the expression
+    /// again.
+    ///
+    /// In the tree that is returned, a column is its position in `table`.
+    /// The answer is None when the catalog saved no tree. Core then reads the SQL text.
+    /// This method must not run SQL.
+    fn stored_analysis(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &crate::schema::BTreeTable,
+        expression: SchemaExpression<'_>,
+    ) -> Option<ast::Expr>;
+
+    /// The tables that hold the rows of this catalog that a schema needs before its other
+    /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for
+    /// `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and gives their
+    /// rows to [`Catalog::apply_state_rows`] before it builds the other tables
+    /// ([crate::schema::SchemaRowsPart]). MVCC log recovery gives it the rows of these
+    /// tables that a transaction of the log changes.
+    fn state_tables(&self) -> &'static [&'static str];
+
+    /// Applies rows of [`Catalog::state_tables`] to the dialect's state of `schema`.
+    /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
+    /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is
+    /// empty.
+    fn apply_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
+
+    /// Builds the schema that `stored` describes, for `connection`. MVCC calls it for
+    /// each passive checkpoint and for the schema after log recovery. Log recovery also
+    /// calls it with the rows of one table and its indexes, to get the order of the keys
+    /// of an index. It must not run SQL, because no caller can run a statement.
+    // FIXME: the catalog must also put `stored.schema_cookie` and
+    // `stored.table_valued_functions` into the schema. No stored row describes them,
+    // and they are not decisions of a catalog. A catalog that does not add the functions
+    // loses `generate_series` after log recovery, with no error. A catalog outside core
+    // cannot add them, because `Schema::add_table_valued_functions` is not public.
+    // Only the catalog of SQLite builds a schema now, and each other catalog forwards to
+    // it, so no database is affected. Before a catalog outside core builds a schema
+    // itself, let the caller make the schema with these two parts and give it to this
+    // method as `&mut Schema`. When each frontend adds its own table-valued functions
+    // to a new schema, the list of functions is not needed here at all.
+    fn build_schema(
+        &self,
+        connection: &crate::sync::Arc<Connection>,
+        stored: &StoredSchema<'_>,
+    ) -> Result<crate::sync::Arc<Schema>>;
+}
+
+/// The stored rows that describe a schema, and the parts of the schema that no row
+/// describes. [`Catalog::build_schema`] builds the schema from them.
+#[derive(Clone, Copy, turso_macros::KeepVisibility)]
+pub struct StoredSchema<'a> {
+    /// The rows of `sqlite_schema`, in the order of their rowids: all rows, or the rows
+    /// of one table and its indexes.
+    pub rows: &'a [StoredSchemaRow<'a>],
+    /// The rows of the state tables of the catalog ([`Catalog::state_tables`]).
+    #[keep_visibility("a catalog outside core reads it to build the schema")]
+    pub state_rows: StateRows<'a>,
+    #[keep_visibility("a catalog outside core reads it to build the schema")]
+    pub schema_cookie: u32,
+    /// The table-valued functions of the schema.
+    #[keep_visibility("a catalog outside core reads it to build the schema")]
+    pub table_valued_functions: &'a [crate::sync::Arc<VirtualTable>],
+}
+
+/// Says which expression of a table [`Catalog::stored_analysis`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaExpression<'a> {
+    /// The condition of the CHECK constraint with this name.
+    Check(&'a str),
+    /// The DEFAULT of the column at this position.
+    Default(usize),
+    /// The expression of the generated column at this position.
+    Generated(usize),
+    /// A key of the index with the name `index` that is an expression.
+    /// `expression` counts only such keys: 0 is the first of them.
+    IndexKey { index: &'a str, expression: usize },
+    /// The predicate of the partial index with this name.
+    IndexPredicate(&'a str),
+}
+
+/// A row of `sqlite_schema`. That table has the root page of each B-tree, so each table
+/// and each index has a row there in every dialect.
+#[derive(Debug, Clone, Copy, turso_macros::KeepVisibility)]
+pub struct StoredSchemaRow<'a> {
+    /// `table`, `index`, `view` or `trigger`.
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub table_name: &'a str,
+    /// The root page of the B-tree of the object, or the MVCC id of a B-tree that no
+    /// checkpoint has written. 0 for an object without a B-tree.
+    #[keep_visibility("a catalog outside core reads it to build the object")]
+    pub root_page: i64,
+    /// The text that the dialect stored for the object. None if it stored none.
+    #[keep_visibility("a catalog outside core reads it to build the object")]
+    pub definition: Option<&'a str>,
+}
+
+/// The rows of [`Catalog::state_tables`] that [`Catalog::build_schema`] gets.
+#[derive(Debug, Clone, Copy)]
+pub enum StateRows<'a> {
+    /// No rows. This is the [`Schema::dialect_schema`] that has the rows already.
+    Applied(Option<&'a crate::sync::Arc<dyn std::any::Any + Send + Sync>>),
+    /// All rows at a snapshot.
+    All(&'a [SchemaStateRow]),
 }
 
 /// The statement that a [`Catalog`] emits bytecode for. `schema` is the schema of
@@ -263,6 +415,7 @@ pub enum CatalogCmd<'a> {
     RenameTable(RenameTable<'a>),
     RenameColumn(RenameColumn<'a>),
     AlterColumn(AlterColumn<'a>),
+    ChangeColumn(ChangeColumn<'a>),
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
     AddConstraint(AddConstraint<'a>),
@@ -511,6 +664,18 @@ pub struct AlterColumn<'a> {
     pub old_name: &'a str,
     pub written_old_name: &'a str,
     pub definition: &'a ast::ColumnDefinition,
+}
+
+/// A column that gets or loses its default or its NOT NULL. `table` is the table with the
+/// change.
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeColumn<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table: &'a BTreeTable,
+    pub column_index: usize,
+    pub change: &'a ast::ColumnChange,
+    pub statement: &'a str,
 }
 
 /// A table that gets a new last column. `table` is the table with it.

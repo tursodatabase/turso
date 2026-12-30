@@ -137,6 +137,13 @@ impl TyperHandle {
         self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
     }
 
+    /// Calls [StatementTyper::simplify]. Does nothing for a statement with no typer.
+    pub(super) fn simplify(&self, expr: &mut Expr) {
+        if let Some(typing) = &self.0 {
+            typing.typer.borrow().simplify(expr);
+        }
+    }
+
     /// Calls [StatementTypingState::assign_insert_value].
     pub(super) fn assign_insert_value<'c>(
         &self,
@@ -155,9 +162,12 @@ impl TyperHandle {
         &self,
         set: &mut ast::Set,
         tables: &TableReferences,
+        dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => crate::translate::update::assign_set_values(set, tables, typing),
+            Some(typing) => {
+                crate::translate::update::assign_set_values(set, tables, typing, dialect)
+            }
             None => Ok(()),
         }
     }
@@ -1008,6 +1018,7 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
     match node {
         Expr::Typed(_)
         | Expr::Column { .. }
+        | Expr::RowId { .. }
         | Expr::IsNull(_)
         | Expr::NotNull(_)
         | Expr::SubqueryResult { .. }

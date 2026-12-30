@@ -121,7 +121,7 @@ fn sequence_type_oid(schema: &Schema, data_type: Option<&ast::Type>) -> Result<i
     let oid = i64::from(ty.ty.id.0);
     if !matches!(oid, SMALLINT_OID | INTEGER_OID | BIGINT_OID) {
         return Err(crate::functions::error::ereport(
-            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+            turso_pg_parser::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
             "sequence type must be smallint, integer, or bigint",
         ));
     }

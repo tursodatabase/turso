@@ -42,12 +42,17 @@ pub(super) fn bind_names_in_stored_expressions(
             | ast::AlterTableBody::AlterColumn { new: column, .. } => {
                 bind_names_in_column_constraints(&mut column.constraints, resolver)
             }
+            ast::AlterTableBody::ChangeColumn {
+                change: ast::ColumnChange::SetDefault(expr),
+                ..
+            } => bind_names(expr, resolver),
             ast::AlterTableBody::AddConstraint(ast::NamedTableConstraint {
                 constraint: ast::TableConstraint::Check { expr, .. },
                 ..
             }) => bind_names(expr, resolver),
             ast::AlterTableBody::RenameTo(_)
             | ast::AlterTableBody::RenameColumn { .. }
+            | ast::AlterTableBody::ChangeColumn { .. }
             | ast::AlterTableBody::DropColumn(_)
             | ast::AlterTableBody::AddConstraint(_)
             | ast::AlterTableBody::OwnerTo { .. }

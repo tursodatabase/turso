@@ -8,6 +8,7 @@ use crate::{
     vdbe::affinity::{real_to_i64, Affinity},
     LimboError, Result, Value,
 };
+use branches::mark_unlikely;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -1403,42 +1404,47 @@ impl Value {
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
 
-        // An escape character that is not in the pattern has no effect.
-        let has_escape = escape.is_some_and(|e| pattern.contains(e));
-
-        // ASCII pattern and text without an escape character, the usual
-        // case: match the bytes directly. This comes before the wildcard
-        // scans below, which cost more per row than the match itself.
-        if !has_escape
-            && crate::types::is_ascii(pattern.as_bytes())
-            && crate::types::is_ascii(text.as_bytes())
-        {
-            if text.len() >= SHORT_TEXT_BYTES {
-                if let Some(matched) =
-                    contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
-                {
-                    return Ok(matched);
+        // ASCII pattern and text, the usual case: match the bytes directly.
+        // This comes before the wildcard scans of [Self::exec_like_other],
+        // which cost more per row than the match itself.
+        if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes()) {
+            // An escape character that is not in the pattern has no effect.
+            match escape.filter(|&e| pattern.contains(e)) {
+                None => {
+                    if text.len() >= SHORT_TEXT_BYTES {
+                        if let Some(matched) =
+                            contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
+                        {
+                            return Ok(matched);
+                        }
+                    }
+                    return Ok(like_ascii(pattern.as_bytes(), text.as_bytes()));
+                }
+                // An escape character that is a wildcard is not a wildcard
+                // any more, and the general matcher handles that case.
+                Some('%' | '_') => {}
+                Some(escape) => {
+                    return Ok(like_ascii_escaped(
+                        pattern.as_bytes(),
+                        text.as_bytes(),
+                        u8::try_from(escape).expect("an ASCII pattern has the escape character"),
+                    ));
                 }
             }
-            return Ok(like_ascii(pattern.as_bytes(), text.as_bytes()));
         }
+        Self::exec_like_other(pattern, text, escape)
+    }
 
-        // The same with an escape character in the pattern. An escape
-        // character that is a wildcard is not a wildcard any more, and the
-        // general matcher handles that case.
-        if let Some(escape) = escape
-            .filter(|&e| has_escape && e.is_ascii() && e != '%' && e != '_')
-            .and_then(|e| u8::try_from(e).ok())
-        {
-            if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes())
-            {
-                return Ok(like_ascii_escaped(
-                    pattern.as_bytes(),
-                    text.as_bytes(),
-                    escape,
-                ));
-            }
-        }
+    /// LIKE with a pattern or text that is not ASCII, or with a wildcard as
+    /// the escape character. It is not inlined, so that its many values do not
+    /// take the registers of the usual case in [Self::exec_like].
+    #[inline(never)]
+    fn exec_like_other(
+        pattern: &str,
+        text: &str,
+        escape: Option<char>,
+    ) -> Result<bool, LimboError> {
+        let has_escape = escape.is_some_and(|e| pattern.contains(e));
 
         // SQLite reads U+FFFE and U+FFFF as U+FFFD. The byte comparisons of
         // the fast paths below keep them, so a fast path is taken only when
@@ -1481,7 +1487,14 @@ impl Value {
 
         // 4. Fast Path: '%a%b%...' (contains). The segments are valid UTF-8
         // and cannot match inside a character, as in `find_ascii_case_insensitive`.
-        if !has_escape && text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
+        // A segment with `_` needs the general matcher, and in a short text the search
+        // for the other segments saves less than it costs.
+        if !has_escape
+            && pattern.starts_with('%')
+            && pattern.ends_with('%')
+            && (text.len() >= SHORT_TEXT_BYTES || !pattern.contains('_'))
+            && no_noncharacter()
+        {
             if let Some(matched) =
                 contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
             {
@@ -1532,18 +1545,13 @@ impl Value {
     }
 
     pub fn exec_glob(pattern: &str, text: &str) -> Result<bool, LimboError> {
-        const GLOB_CHARS: [char; 3] = ['*', '?', '['];
-
         check_like_pattern_length(pattern.as_bytes())?;
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
 
-        // ASCII pattern and text without a set, the usual case: match the
-        // bytes directly, as LIKE does.
-        if !pattern.contains('[')
-            && crate::types::is_ascii(pattern.as_bytes())
-            && crate::types::is_ascii(text.as_bytes())
-        {
+        // ASCII pattern and text, the usual case: match the bytes directly,
+        // as LIKE does.
+        if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes()) {
             if text.len() >= SHORT_TEXT_BYTES {
                 if let Some(matched) =
                     contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
@@ -1551,8 +1559,20 @@ impl Value {
                     return Ok(matched);
                 }
             }
-            return Ok(glob_ascii(pattern.as_bytes(), text.as_bytes()));
+            return Ok(if pattern.contains('[') {
+                glob_ascii_with_sets(pattern.as_bytes(), text.as_bytes())
+            } else {
+                glob_ascii(pattern.as_bytes(), text.as_bytes())
+            });
         }
+        Self::exec_glob_other(pattern, text)
+    }
+
+    /// GLOB with a pattern or text that is not ASCII. It is not inlined for the
+    /// same reason as [Self::exec_like_other].
+    #[inline(never)]
+    fn exec_glob_other(pattern: &str, text: &str) -> Result<bool, LimboError> {
+        const GLOB_CHARS: [char; 3] = ['*', '?', '['];
 
         // The fast paths below compare bytes, so they are taken only when
         // neither operand has U+FFFE or U+FFFF (see exec_like).
@@ -1586,7 +1606,11 @@ impl Value {
         }
 
         // 4. Fast Path: '*a*b*...' (contains), as in exec_like.
-        if text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
+        if pattern.starts_with('*')
+            && pattern.ends_with('*')
+            && (text.len() >= SHORT_TEXT_BYTES || !pattern.contains(['?', '[']))
+            && no_noncharacter()
+        {
             if let Some(matched) =
                 contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
             {
@@ -2037,7 +2061,7 @@ const LIKE_INFO: PatternInfo = PatternInfo {
 /// `%` any run of bytes, letters compare without case. Same answers as
 /// `pattern_compare` with `LIKE_INFO` for every ASCII input (see the tests).
 fn like_ascii(pattern: &[u8], text: &[u8]) -> bool {
-    wildcard_ascii::<b'%', b'_', true, false>(pattern, text, 0)
+    wildcard_ascii::<b'%', b'_', true, false, false>(pattern, text, 0)
 }
 
 /// LIKE over ASCII bytes with the escape character `escape`, which is not `%`
@@ -2046,14 +2070,22 @@ fn like_ascii(pattern: &[u8], text: &[u8]) -> bool {
 /// escape character stays small.
 #[inline(never)]
 fn like_ascii_escaped(pattern: &[u8], text: &[u8], escape: u8) -> bool {
-    wildcard_ascii::<b'%', b'_', true, true>(pattern, text, escape)
+    wildcard_ascii::<b'%', b'_', true, true, false>(pattern, text, escape)
 }
 
 /// GLOB without a set over ASCII bytes: `?` matches one byte, `*` any run of
 /// bytes, letters compare with case. Same answers as `pattern_compare` with
 /// `GLOB_INFO` for every ASCII input (see the tests).
 fn glob_ascii(pattern: &[u8], text: &[u8]) -> bool {
-    wildcard_ascii::<b'*', b'?', false, false>(pattern, text, 0)
+    wildcard_ascii::<b'*', b'?', false, false, false>(pattern, text, 0)
+}
+
+/// GLOB with a set, such as `[^0-9]`, over ASCII bytes. Same answers as
+/// `pattern_compare` with `GLOB_INFO` for every ASCII input (see the tests).
+/// Out of line, so that the usual matcher without a set stays small.
+#[inline(never)]
+fn glob_ascii_with_sets(pattern: &[u8], text: &[u8]) -> bool {
+    wildcard_ascii::<b'*', b'?', false, false, true>(pattern, text, 0)
 }
 
 /// The offset of `needle` in `haystack`, with ASCII letters compared
@@ -2137,45 +2169,65 @@ fn contains_segments<const ANY: u8, const NO_CASE: bool>(
 /// and `ONE` matches one byte. With `NO_CASE`, letters compare without case.
 /// With `HAS_ESCAPE`, the byte `escape`, which is not `ANY` or `ONE`, makes
 /// the next pattern byte a literal, and a pattern that ends with it matches
-/// nothing. The last `ANY` seen is the only backtrack point, as in the classic
-/// wildcard match: when the bytes after it stop matching, the run it covers
-/// grows by one and the match resumes after it.
-fn wildcard_ascii<const ANY: u8, const ONE: u8, const NO_CASE: bool, const HAS_ESCAPE: bool>(
+/// nothing. With `HAS_SET`, `[` starts a set of GLOB. The last `ANY` seen is
+/// the only backtrack point, as in the classic wildcard match: when the bytes
+/// after it stop matching, the run it covers grows by one and the match
+/// resumes after it.
+fn wildcard_ascii<
+    const ANY: u8,
+    const ONE: u8,
+    const NO_CASE: bool,
+    const HAS_ESCAPE: bool,
+    const HAS_SET: bool,
+>(
     pattern: &[u8],
     text: &[u8],
     escape: u8,
 ) -> bool {
-    let same = |p: u8, t: u8| p == t || (NO_CASE && p.eq_ignore_ascii_case(&t));
     let (mut p, mut t) = (0, 0);
     let mut backtrack: Option<(usize, usize)> = None;
-    while t < text.len() {
-        match pattern.get(p) {
+    while let Some(&byte) = text.get(t) {
+        let same = |c: u8| c == byte || (NO_CASE && c.eq_ignore_ascii_case(&byte));
+        // The number of pattern bytes that match this byte of the text.
+        let matched_len = match pattern.get(p) {
             Some(&c) if c == ANY => {
-                backtrack = Some((p, t));
                 p += 1;
-            }
-            Some(&c) if HAS_ESCAPE && c == escape && p + 1 == pattern.len() => return false,
-            Some(&c) if HAS_ESCAPE && c == escape && same(pattern[p + 1], text[t]) => {
-                p += 2;
-                t += 1;
-            }
-            // The equal-bytes test comes first: most pattern bytes match the
-            // text exactly, and folding both sides costs four times as much.
-            Some(&c)
-                if !(HAS_ESCAPE && c == escape)
-                    && (c == text[t] || c == ONE || same(c, text[t])) =>
-            {
-                p += 1;
-                t += 1;
-            }
-            _ => match backtrack {
-                Some((star_p, star_t)) => {
-                    p = star_p + 1;
-                    t = star_t + 1;
-                    backtrack = Some((star_p, t));
+                match pattern.get(p) {
+                    None => return true,
+                    // The rest can only match where the text has this literal.
+                    Some(&literal) if HAS_SET && ![ANY, ONE, b'['].contains(&literal) => {
+                        match memchr::memchr(literal, &text[t..]) {
+                            Some(offset) => t += offset,
+                            None => return false,
+                        }
+                    }
+                    Some(_) => {}
                 }
+                backtrack = Some((p, t));
+                continue;
+            }
+            Some(b'[') if HAS_SET => {
+                let set = pattern[p + 1..].iter().map(|&c| u32::from(c));
+                pattern_after_set(set, u32::from(byte))
+                    .map_or(0, |after_set| pattern.len() - p - after_set.len())
+            }
+            Some(&c) if HAS_ESCAPE && c == escape => match pattern.get(p + 1) {
+                Some(&literal) => 2 * usize::from(same(literal)),
                 None => return false,
             },
+            // The equal-bytes test comes first: most pattern bytes match the
+            // text exactly, and folding both sides costs four times as much.
+            Some(&c) => usize::from(c == byte || c == ONE || same(c)),
+            None => 0,
+        };
+        if matched_len > 0 {
+            p += matched_len;
+            t += 1;
+        } else if let Some((after_any, start)) = backtrack {
+            (p, t) = (after_any, start + 1);
+            backtrack = Some((p, t));
+        } else {
+            return false;
         }
     }
     pattern[p..].iter().all(|&c| c == ANY)
@@ -2278,66 +2330,10 @@ where
 
                 // Handle Set (GLOB only)
                 if info.match_set == Some(p_char) {
-                    let mut seen = false;
-                    let mut invert = false;
-                    let c = t_char;
-
-                    let mut next_c_opt = p_indices.next();
-
-                    if let Some(c2) = next_c_opt {
-                        if c2 == u32::from('^') {
-                            invert = true;
-                            next_c_opt = p_indices.next();
-                        }
-                    }
-
-                    let mut c2_opt = next_c_opt;
-                    if let Some(c2) = c2_opt {
-                        if c2 == u32::from(']') {
-                            if c == u32::from(']') {
-                                seen = true;
-                            }
-                            c2_opt = p_indices.next();
-                        }
-                    }
-
-                    let mut prior_c: Option<u32> = None;
-
-                    while let Some(c2) = c2_opt {
-                        if c2 == u32::from(']') {
-                            break;
-                        }
-
-                        let mut is_range = false;
-                        if c2 == u32::from('-') && prior_c.is_some() {
-                            let lookahead = p_indices.clone().next();
-                            if let Some(c3) = lookahead {
-                                if c3 != u32::from(']') {
-                                    is_range = true;
-                                    let start = prior_c.unwrap();
-                                    let end = c3;
-                                    if c >= start && c <= end {
-                                        seen = true;
-                                    }
-                                    p_indices.next();
-                                    prior_c = None;
-                                }
-                            }
-                        }
-
-                        if !is_range {
-                            if c == c2 {
-                                seen = true;
-                            }
-                            prior_c = Some(c2);
-                        }
-
-                        c2_opt = p_indices.next();
-                    }
-
-                    if c2_opt.is_none() || !(seen ^ invert) {
-                        // Fallthrough to backtracking
-                    } else {
+                    // Without this, the code of the set slows down patterns that have no set.
+                    mark_unlikely();
+                    if let Some(after_set) = pattern_after_set(p_indices.clone(), t_char) {
+                        p_indices = after_set;
                         p_curr = p_indices.next();
                         t_curr = t_indices.next();
                         continue;
@@ -2390,6 +2386,36 @@ where
 
         return CompareResult::NoMatch;
     }
+}
+
+/// The pattern after a GLOB set if the set matches `c`, else `None`. `set` is the
+/// pattern after the `[`. As in patternCompare of SQLite, a `]` that is the first
+/// member does not end the set, a range such as `z-a` matches only its first
+/// character, and a set without an end matches nothing.
+fn pattern_after_set<P: Iterator<Item = u32> + Clone>(mut set: P, c: u32) -> Option<P> {
+    const END: u32 = ']' as u32;
+    let mut member = set.next()?;
+    let invert = member == u32::from('^');
+    if invert {
+        member = set.next()?;
+    }
+    let mut is_member = false;
+    if member == END {
+        is_member = c == END;
+        member = set.next()?;
+    }
+    while member != END {
+        is_member |= c == member;
+        let mut range = set.clone();
+        if range.next() == Some(u32::from('-')) {
+            if let Some(last) = range.next().filter(|&last| last != END) {
+                is_member |= (member..=last).contains(&c);
+                set = range;
+            }
+        }
+        member = set.next()?;
+    }
+    (is_member != invert).then_some(set)
 }
 
 /// Whether the pattern character `p` matches the text character `t`. Like
@@ -3833,6 +3859,28 @@ mod tests {
     }
 
     #[test]
+    fn glob_ascii_with_sets_agrees_with_pattern_compare() {
+        const TOKENS: [&str; 10] = ["a", "b", "*", "?", "[", "]", "^", "-", "[^", "[a-c]"];
+        for tokens in words(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 4) {
+            let pattern: String = tokens.iter().map(|&i| TOKENS[usize::from(i)]).collect();
+            for text in words(b"ab]-^", 2).into_iter().chain([b"aab-b]".to_vec()]) {
+                let text = std::str::from_utf8(&text).unwrap();
+                let expected = super::pattern_compare(
+                    pattern.chars().map(u32::from),
+                    text.chars().map(u32::from),
+                    &super::GLOB_INFO,
+                    None,
+                ) == super::CompareResult::Match;
+                assert_eq!(
+                    Value::exec_glob(&pattern, text).unwrap(),
+                    expected,
+                    "pattern {pattern:?}, text {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sqlite_char_count_agrees_with_chars_count() {
         let texts = [
             String::new(),
@@ -3930,6 +3978,41 @@ mod tests {
         ) == super::CompareResult::Match;
         assert_eq!(Value::exec_glob("*é[ab]*", &set_text).unwrap(), expected);
         assert!(Value::exec_glob("*é[ab]*", &set_text).unwrap());
+    }
+
+    #[test]
+    fn like_glob_agree_with_pattern_compare_on_short_text_with_two_byte_characters() {
+        let with_two_byte_characters = |word: Vec<u8>| {
+            let word = String::from_utf8(word).unwrap();
+            word.replace('1', "é").replace('2', "É")
+        };
+        let texts: Vec<String> = words(b"aA12", 3)
+            .into_iter()
+            .map(with_two_byte_characters)
+            .collect();
+        for pattern in words(b"a12%_", 5).into_iter().map(with_two_byte_characters) {
+            let glob_pattern = pattern.replace('%', "*").replace('_', "?");
+            for text in &texts {
+                let matches = |pattern: &str, info| {
+                    super::pattern_compare(
+                        pattern.chars().map(u32::from),
+                        text.chars().map(u32::from),
+                        info,
+                        None,
+                    ) == super::CompareResult::Match
+                };
+                assert_eq!(
+                    Value::exec_like(&pattern, text, None).unwrap(),
+                    matches(&pattern, &super::LIKE_INFO),
+                    "{text:?} LIKE {pattern:?}"
+                );
+                assert_eq!(
+                    Value::exec_glob(&glob_pattern, text).unwrap(),
+                    matches(&glob_pattern, &super::GLOB_INFO),
+                    "{text:?} GLOB {glob_pattern:?}"
+                );
+            }
+        }
     }
 
     #[test]

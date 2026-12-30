@@ -26,6 +26,8 @@ mod functions;
 mod identifiers;
 mod indexes;
 mod namespace;
+mod node_text;
+mod node_tree;
 mod oids;
 mod open;
 mod policies;

@@ -8,12 +8,13 @@ use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
 use pg_query::NodeRef;
 use turso_ast as ast;
 
-use crate::names::extract_key_columns;
-use crate::{ParseError, ParseResult};
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WINDOWING_ERROR,
 };
+use crate::names::extract_key_columns;
+use crate::{ParseError, ParseResult};
 
 /// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
 #[derive(Debug, Clone)]
@@ -298,11 +299,16 @@ pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
 /// subquery or a parameter.
 pub fn domain_default(expression: &str) -> Result<ast::Expr, ParseError> {
     domain_expression(expression, "DEFAULT expression", |_| {
-        Some(ParseError::sqlstate(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "cannot use column reference in DEFAULT expression",
-        ))
+        Some(column_in_default())
     })
+}
+
+/// PostgreSQL's error for a column in a DEFAULT, of a domain or of a column.
+pub(crate) fn column_in_default() -> ParseError {
+    ParseError::sqlstate(
+        ERRCODE_FEATURE_NOT_SUPPORTED,
+        "cannot use column reference in DEFAULT expression",
+    )
 }
 
 /// Reads the text of an expression of a domain. `place` names the expression in PostgreSQL's
@@ -329,29 +335,42 @@ fn domain_expression(
             ))
         }
     };
-    let mut refusal = None;
     for target in &mut select.target_list {
-        crate::policy_condition::for_each_node(target, &mut |node| {
-            if refusal.is_none() {
-                refusal = match node {
-                    Node::ColumnRef(column) => refusal_of_column(column),
-                    Node::SubLink(_) => Some(ParseError::sqlstate(
-                        ERRCODE_FEATURE_NOT_SUPPORTED,
-                        format!("cannot use subquery in {place}"),
-                    )),
-                    Node::ParamRef(param) => Some(ParseError::sqlstate(
-                        ERRCODE_UNDEFINED_PARAMETER,
-                        format!("there is no parameter ${}", param.number),
-                    )),
-                    _ => None,
-                };
-            }
-        })?;
-    }
-    if let Some(refusal) = refusal {
-        return Err(refusal);
+        refuse_outside_query(target, place, refusal_of_column)?;
     }
     crate::translator::PostgreSQLTranslator::new().translate_function_body(&sql)
+}
+
+/// Fails with the error of parse_expr.c or parse_agg.c for a subquery, a parameter or a window
+/// function in `expression`, and with `refusal_of_column` for a column. `place` names the
+/// expression in the errors.
+pub(crate) fn refuse_outside_query(
+    expression: &mut pg_query::protobuf::Node,
+    place: &str,
+    refusal_of_column: fn(&pg_query::protobuf::ColumnRef) -> Option<ParseError>,
+) -> Result<(), ParseError> {
+    let mut refusal = None;
+    crate::policy_condition::for_each_node(expression, &mut |node| {
+        if refusal.is_none() {
+            refusal = match node {
+                Node::ColumnRef(column) => refusal_of_column(column),
+                Node::SubLink(_) => Some(ParseError::sqlstate(
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!("cannot use subquery in {place}"),
+                )),
+                Node::ParamRef(param) => Some(ParseError::sqlstate(
+                    ERRCODE_UNDEFINED_PARAMETER,
+                    format!("there is no parameter ${}", param.number),
+                )),
+                Node::FuncCall(call) if call.over.is_some() => Some(ParseError::sqlstate(
+                    ERRCODE_WINDOWING_ERROR,
+                    format!("window functions are not allowed in {place}s"),
+                )),
+                _ => None,
+            };
+        }
+    })?;
+    refusal.map_or(Ok(()), Err)
 }
 
 /// PostgreSQL's error for `column` in a domain's CHECK constraint, which has no table.
@@ -437,7 +456,7 @@ fn type_name_of_names(names: &[pg_query::protobuf::Node]) -> Result<PgTypeName, 
             name: name.clone(),
         }),
         names => Err(ParseError::sqlstate(
-            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "cross-database references are not implemented: {}",
                 names.join(".")
@@ -523,7 +542,7 @@ mod tests {
                     expression: "'a'".into()
                 },
                 PgDomainElement::Refused {
-                    sqlstate: turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    sqlstate: crate::errcodes::ERRCODE_SYNTAX_ERROR,
                     message: "unique constraints not possible for domains",
                 },
             ]

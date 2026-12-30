@@ -235,7 +235,9 @@ jobs:
             archive_name="$(basename "$zip_path" .zip)"
             extract_dir="sign-tmp/$archive_name"
             mkdir -p "$extract_dir"
-            unzip -o "$zip_path" tursodb.exe -d "$extract_dir"
+            # The Git Bash of the Windows runners has no `unzip` and no `zip`.
+            # 7-Zip is installed on the runners and is on PATH.
+            7z x -y "$zip_path" tursodb.exe -o"$extract_dir"
 
             exe_path="$extract_dir/tursodb.exe"
             if [[ ! -f "$exe_path" ]]; then
@@ -281,9 +283,8 @@ jobs:
         run: |
           set -euo pipefail
           while IFS=$'\t' read -r zip_path extract_dir; do
-            # Windows runners' Git Bash ships `unzip` but not `zip`, so use 7-Zip
-            # (preinstalled, on PATH) to replace the exe entry. Running from inside
-            # the extract dir stores it as bare tursodb.exe at the archive root.
+            # Replace the exe entry with 7-Zip. Running from inside the extract
+            # dir stores it as bare tursodb.exe at the archive root.
             abs_zip="$(pwd)/$zip_path"
             ( cd "$extract_dir" && 7z a -tzip "$abs_zip" tursodb.exe )
             # Regenerate the sidecar to match cargo-dist's "<hash> *<name>" format.

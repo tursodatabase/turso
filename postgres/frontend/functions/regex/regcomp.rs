@@ -10,11 +10,10 @@ use super::locale::RegexLocale;
 use super::regc_lex::newline;
 use super::regc_locale::lookupcclass;
 use super::regguts::{
-    combine_flags, latype_is_ahead, messy, pref, stack_address, up, Arc, Cnfa, Color, ColorMap,
-    Guts, Nfa, NfaId, RegResult, State, StateId, Subre, SubreId, BACKR, BRUSE, CAP, CC_WORD,
-    COLMARK, COLORLESS, DUPINF, DUPMAX, LATYPE_AHEAD_NEG, LATYPE_AHEAD_POS, LATYPE_BEHIND_NEG,
-    LATYPE_BEHIND_POS, LONGER, MATCHALL, MAX_STACK_DEPTH, MIXED, NIL, NUM_CCLASSES, PSEUDO,
-    RAINBOW, SHORTER,
+    combine_flags, latype_is_ahead, messy, pref, up, Arc, Cnfa, Color, ColorMap, Guts, Nfa, NfaId,
+    RegResult, State, StateId, Subre, SubreId, BACKR, BRUSE, CAP, CC_WORD, COLMARK, COLORLESS,
+    DUPINF, DUPMAX, LATYPE_AHEAD_NEG, LATYPE_AHEAD_POS, LATYPE_BEHIND_NEG, LATYPE_BEHIND_POS,
+    LONGER, MATCHALL, MIXED, NIL, NUM_CCLASSES, PSEUDO, RAINBOW, SHORTER,
 };
 use super::{
     Chr, REG_ADVANCED, REG_ADVF, REG_ASSERT, REG_BADBR, REG_BADRPT, REG_ECOLLATE, REG_ECOLORS,
@@ -22,6 +21,7 @@ use super::{
     REG_ICASE, REG_INVARG, REG_NEWLINE, REG_NLANCH, REG_NLSTOP, REG_NOSUB, REG_QUOTE, REG_ULOCALE,
     REG_UPBOTCH, REG_USHORTEST, REG_UUNPORT, REG_UUNSPEC,
 };
+use crate::functions::stack_depth::{stack_address, STACK_DEPTH_LIMIT};
 
 // The codes of the token types. Some are also types of NFA arcs. A token
 // type can also be the ASCII code of a character of the syntax.
@@ -278,10 +278,32 @@ impl Vars<'_> {
 
     /// `STACK_TOO_DEEP`: whether the recursion must stop.
     ///
-    /// PostgreSQL compares its stack with `max_stack_depth`. Here the limit
-    /// is the stack that the compilation has used.
+    /// PostgreSQL compares its whole stack with `max_stack_depth` (2MB by
+    /// default). Here the limit is for the stack that the compilation has
+    /// used, so the depth at which a recursion fails is not that of
+    /// PostgreSQL.
+    // FIXME(pg-stack-depth): PostgreSQL compares the depth of the stack of the
+    // process with `max_stack_depth`. Here the depth is from the call that starts
+    // the compilation or the execution, and the limit is 1MB, because a thread of
+    // the engine can have a stack of only 2MB. A frame of Rust is larger than a
+    // frame of C, so fewer levels pass than in PostgreSQL. Measured with the
+    // string 'x' (the largest number of levels that passes):
+    //
+    //   pattern                 PostgreSQL 18   debug build   release build
+    //   nested "("              6531            391           1871
+    //   nested "(?:"            7683            391           1871
+    //   nested "(?=" (at exec)  6120            241           979
+    //   "(a)" repeated          10884           439           2338
+    //
+    // Past the limit the error is that of PostgreSQL (2201B, "regular expression
+    // is too complex"). Because the compilation stops sooner, a pattern that
+    // PostgreSQL compiles and then refuses when it executes ("regular expression
+    // failed: ...", for example 6200 nested "(?=") can be refused here when it
+    // compiles ("invalid regular expression: ..."). A function of the engine that
+    // gives the stack that is left, with the setting `max_stack_depth`, replaces
+    // this check.
     pub(super) fn stack_too_deep(&self) -> bool {
-        self.stack_base.abs_diff(stack_address()) > MAX_STACK_DEPTH
+        self.stack_base.abs_diff(stack_address()) > STACK_DEPTH_LIMIT
     }
 
     /// `makesearch`: turns an NFA into a search NFA, with an implicit `.*?`

@@ -109,8 +109,7 @@ pub trait DialectChecks {
     ///   the query.
     /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
     ///   column it names. It returns the error of the bind when the expression names no
-    ///   column. A dialect with [super::NameFacts::row_id_names] must not call it: it counts the
-    ///   row id as a column.
+    ///   column. It counts the row id of a table as a column of that table.
     fn check_row_count_column(
         &self,
         clauses: &[&str],
@@ -183,6 +182,16 @@ pub trait DialectChecks {
         index: &Index,
     ) -> Result<()>;
 
+    /// Checks that `ALTER COLUMN ... SET/DROP DEFAULT` or `SET/DROP NOT NULL` may make
+    /// `change` to the column `column` of `table`, which can be missing. PostgreSQL refuses,
+    /// for example, `DROP NOT NULL` of a primary key column. SQLite has no such statement.
+    fn check_column_change(
+        &self,
+        table: &BTreeTable,
+        column: &str,
+        change: &crate::ast::ColumnChange,
+    ) -> Result<()>;
+
     /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
     /// `column_index` of `table` in `namespace` when the parent key of a
     /// foreign key includes the column.
@@ -214,9 +223,23 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
+    /// Checks an INSERT without a column list that has fewer values than the table has
+    /// columns, such as `INSERT INTO t VALUES (1)` into a table of 3 columns. PostgreSQL
+    /// gives the other columns their defaults. SQLite refuses with `refusal`.
+    fn check_insert_fewer_values(&self, refusal: super::Refusal<'_>) -> Result<()>;
+
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
+
+    /// Checks `SET (a, b) = (SELECT ...)`.
+    /// - `reads_changed_rows`: whether the subquery can read rows that the same statement has
+    ///   already changed. Example: `UPDATE t SET (a, b) = (SELECT u.a, u.b FROM t u WHERE
+    ///   u.id = t.id - 1)`.
+    ///
+    /// In PostgreSQL such a subquery reads the rows as they were before the statement. Turso
+    /// cannot do that, so PostgreSQL fails with 0A000. In SQLite it reads the changed rows.
+    fn check_set_row_subquery(&self, reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()>;
 
     /// Checks a name that is no column and names a table of the query: `t` or `t.*` in
     /// `SELECT to_json(t) FROM t`. `missing_column` is the refusal of the name as a column.

@@ -41,8 +41,8 @@ use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
-    compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, SeekResult, Text,
+    compare_immutable, compare_immutable_iter, compare_record, AsValueRef, Extendable,
+    IOCompletions, IOResult, ImmutableRecord, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -303,12 +303,12 @@ pub(super) fn op_add(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Add { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_add(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_add)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_add,
+        Value::exec_add,
+    )
 }
 
 pub(super) fn op_subtract(
@@ -319,12 +319,12 @@ pub(super) fn op_subtract(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Subtract { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_sub(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_subtract)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_sub,
+        Value::exec_subtract,
+    )
 }
 
 pub(super) fn op_multiply(
@@ -335,12 +335,44 @@ pub(super) fn op_multiply(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Multiply { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_mul(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_multiply)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_mul,
+        Value::exec_multiply,
+    )
+}
+
+pub(super) fn op_divide(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(Divide { lhs, rhs, dest }, insn);
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_div,
+        Value::exec_divide,
+    )
+}
+
+/// The body of Add, Subtract, Multiply and Divide.
+#[inline(always)]
+fn op_arithmetic(
+    state: &mut ProgramState,
+    [lhs, rhs, dest]: [usize; 3],
+    numbers: fn(Numeric, Numeric) -> Option<Numeric>,
+    exec: fn(&Value, &Value) -> Value,
+) -> InsnResult {
+    let Some(result) = numeric_operands(state, lhs, rhs).and_then(|(l, r)| numbers(l, r)) else {
+        return op_arithmetic_slow(state, lhs, rhs, dest, exec);
+    };
+    state.registers.set_numeric(dest, result);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Arithmetic for every operand pair the fast path of the opcode does not
@@ -385,24 +417,6 @@ fn integer_operands(state: &ProgramState, lhs: usize, rhs: usize) -> Option<(i64
         ) => Some((*l, *r)),
         _ => None,
     }
-}
-
-pub(super) fn op_divide(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(Divide { lhs, rhs, dest }, insn);
-    // A zero divisor (NULL) and i64::MIN / -1 (a float quotient) stay on
-    // the slow path, which handles them like every other operand mix.
-    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_div(r)) {
-        state.registers.set_int(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_divide)
 }
 
 pub(super) fn op_drop_index(
@@ -885,8 +899,7 @@ pub(super) fn op_move(
     let dest_reg = *dest_reg;
     let count = *count;
     for i in 0..count {
-        state.registers.swap(source_reg + i, dest_reg + i);
-        state.registers.set_null(source_reg + i);
+        state.registers.move_register(source_reg + i, dest_reg + i);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -910,27 +923,23 @@ pub(super) fn op_if_pos(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(n)) if *n > 0 => {
-            state.pc = target_pc.as_offset_int();
-            if *decrement_by != 0 {
-                state.registers.set_int(reg, *n - *decrement_by as i64);
-            }
-        }
-        Value::Numeric(Numeric::Integer(_)) => {
-            state.pc += 1;
-        }
-        _ => {
-            mark_unlikely();
-            return Err(LimboError::InternalError(
-                "IfPos: the value in the register is not an integer".into(),
-            )
-            .into());
-        }
+    let Some(value) = state.registers.int_mut(*reg) else {
+        return Err(if_pos_without_integer());
+    };
+    if *value > 0 {
+        *value -= *decrement_by as i64;
+        state.pc = target_pc.as_offset_int();
+    } else {
+        state.pc += 1;
     }
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    #[cold]
+    #[inline(never)]
+    fn if_pos_without_integer() -> Box<LimboError> {
+        LimboError::InternalError("IfPos: the value in the register is not an integer".into())
+            .into()
+    }
 }
 
 pub(super) fn op_not_null(
@@ -944,15 +953,10 @@ pub(super) fn op_not_null(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match &state.registers[reg].get_value() {
-        Value::Null => {
-            state.pc += 1;
-        }
-        _ => {
-            state.pc = target_pc.as_offset_int();
-        }
+    if state.registers[*reg].is_null() {
+        state.pc += 1;
+    } else {
+        state.pc = target_pc.as_offset_int();
     }
     Ok(InsnFunctionStepResult::Step)
 }
@@ -2777,10 +2781,7 @@ pub(super) fn op_make_record<C, P>(
             ))
             .into());
         }
-        let registers = &mut *state.registers.write(start_reg..start_reg + count);
-        for (register, &affinity_code) in registers.iter_mut().zip(affinity_str.as_bytes()) {
-            apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-        }
+        state.registers.apply_affinities(start_reg, affinity_str);
     }
 
     if dest_reg.wrapping_sub(start_reg) < count {
@@ -3823,7 +3824,7 @@ pub(super) fn op_transaction(
         Ok(result) => Ok(result),
         Err(err) => {
             state.active_op_state.clear();
-            state.stop_counting_as_reader(connection);
+            state.end_read(connection);
             Err(err)
         }
     }
@@ -4131,11 +4132,7 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
-                let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
-                turso_assert!(
-                    active_writers <= 1,
-                    "n_active_writes must be 0 or 1, got {active_writers}"
-                );
+                let connection_is_writing = conn.is_writing();
                 // One connection may have many active readers, but only one
                 // top-level writer. A second writer on the same connection is
                 // rejected before it opens transaction or savepoint state.
@@ -4147,40 +4144,26 @@ fn op_transaction_inner(
                 // second writer would make reset/drop cleanup hard to get right.
                 if statement_writes_db
                     && !conn.is_nested_stmt()
-                    && !state.is_active_write
-                    && active_writers > 0
+                    && !state.is_writing()
+                    && connection_is_writing
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
                     );
                 }
-                // Like SQLite's OP_Destroy, refuse to free a b-tree while another
-                // statement on this connection reads a database: its cursors
-                // would read the freed pages after they are reused. SQLite checks
-                // at the Destroy itself and undoes the statement's earlier writes
+                // `begin_read` refuses a DROP while another statement reads,
+                // and a read while a DROP is in progress. SQLite checks at the
+                // Destroy itself and undoes the statement's earlier writes
                 // with a statement journal. Turso opens none for an autocommit
                 // statement that shares its transaction with a reader, so the
-                // check is made here, before the statement writes anything.
-                // SQLite never returns to the caller in the middle of a Destroy,
-                // but Turso can suspend there for I/O, so a statement must also
-                // not start reading while a DROP is in progress. A nested
-                // statement (an index method dropping its backing tables) is
-                // part of its parent's DROP, which already passed these checks.
-                // The counts are released if this instruction fails or returns
-                // busy, so a DROP waiting on a lock does not block readers.
-                if !conn.is_nested_stmt() && !state.is_active_read {
-                    let other_readers = conn.n_active_read_statements.load(Ordering::SeqCst);
-                    let other_destroyers = conn.n_active_destroy_statements.load(Ordering::SeqCst);
-                    if (program.destroys_btree && other_readers > 0) || other_destroyers > 0 {
-                        return Err(LimboError::TableLocked.into());
-                    }
-                    conn.n_active_read_statements.fetch_add(1, Ordering::SeqCst);
-                    state.is_active_read = true;
-                    if program.destroys_btree {
-                        conn.n_active_destroy_statements
-                            .fetch_add(1, Ordering::SeqCst);
-                        state.is_active_destroy = true;
-                    }
+                // check is made here, before the statement writes anything. A
+                // nested statement (an index method dropping its backing
+                // tables) is part of its parent's DROP, which already passed
+                // these checks. The read ends if this instruction fails or
+                // returns busy, so a DROP waiting on a lock does not block
+                // readers.
+                if !conn.is_nested_stmt() && state.reading.is_none() {
+                    state.reading = Some(conn.begin_read(program.destroys_btree)?);
                 }
 
                 // Fast path: if checkpoint root publication already replaced the
@@ -4674,17 +4657,12 @@ fn op_transaction_inner(
 
                 let is_top_level_statement = !connection.is_nested_stmt();
                 if statement_writes_db && is_top_level_statement {
-                    if !state.is_active_write {
-                        let previous = connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
-                        turso_assert!(
-                            previous == 0,
-                            "starting a writer while {previous} writer(s) are already active"
-                        );
+                    if !state.is_writing() {
+                        state.writing = Some(connection.begin_write());
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
                         );
-                        state.is_active_write = true;
                         state.tx_read_only_at_start = connection.is_tx_read_only();
                         if is_main_db {
                             state.write_baseline =
@@ -4786,13 +4764,7 @@ pub(super) fn op_auto_commit(
     // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
     // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
-        let res = program.commit_txn(
-            connection,
-            pager.clone(),
-            state,
-            mv_store.as_ref(),
-            *rollback,
-        );
+        let res = program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback);
         let res = state.done_or_suspend(res);
         if matches!(
             res,
@@ -4835,9 +4807,7 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4947,13 +4917,7 @@ pub(super) fn op_auto_commit(
     // an IO yield would then fail `valid_transition` with a torn-down
     // transaction.
 
-    let res = match program.commit_txn(
-        connection,
-        pager.clone(),
-        state,
-        mv_store.as_ref(),
-        *rollback,
-    )? {
+    let res = match program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback)? {
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
@@ -4983,7 +4947,7 @@ pub(super) fn op_savepoint(
     // resume on top of pages restored by ROLLBACK TO would interleave two
     // inconsistent page states. Rejecting all three keeps the rule simple:
     // finish or reset the active writer first.
-    if !conn.is_nested_stmt() && conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+    if !conn.is_nested_stmt() && conn.is_writing() {
         return Err(LimboError::StatementsInProgress(match *op {
             SavepointOp::Begin => "cannot open savepoint",
             SavepointOp::Release => "cannot release savepoint",
@@ -5523,12 +5487,11 @@ pub(super) fn op_program(
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
                 // cached statements by storing them key'd by the state.pc if we are in a loop
                 let pc_key = state.pc as usize;
-                let mut statement = if let Some(mut cached) = state
+                let mut statement = if let Some(cached) = state
                     .subprogram_stmt_cache
                     .as_deref_mut()
                     .and_then(|cache| cache.remove(&pc_key))
                 {
-                    cached.reset_for_subprogram_reuse();
                     cached
                 } else {
                     new_subprogram_statement(&subprogram, connection, pager)?
@@ -5687,6 +5650,10 @@ pub(super) fn op_program(
                 // Only cache on clean completion - aborted statements have dirty
                 // internal state and cannot be safely reused.
                 if !subprogram_aborted {
+                    // Closes the cursors now, as SQLite does when a trigger
+                    // program halts. While a cursor is open, each write to its
+                    // table by another cursor must save its position.
+                    statement.reset_for_subprogram_reuse();
                     let pc_key = state.pc as usize;
                     state
                         .subprogram_stmt_cache
@@ -5841,13 +5808,9 @@ pub(super) fn op_real_affinity(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RealAffinity { register }, insn);
-    if let Value::Numeric(Numeric::Integer(i)) = &state.registers[*register].get_value() {
-        state.registers.set_float(
-            *register,
-            Double::non_nan(*i as f64)
-                .expect("i64 passed to op_real_affinity should be a valid Double"),
-        );
-    };
+    if let Some(&mut integer) = state.registers.int_mut(*register) {
+        state.registers.set_float(*register, Double::from(integer));
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6195,11 +6158,11 @@ pub(super) enum OpSeekState {
 }
 
 pub(super) fn op_seek(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, is_index, start_reg, num_regs, target_pc) = match insn {
         Insn::SeekGE {
@@ -6284,16 +6247,7 @@ pub(super) fn op_seek(
         Insn::SeekLT { .. } => SeekOp::LT,
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
-    match seek_internal(
-        program,
-        state,
-        connection,
-        pager,
-        record_source,
-        *cursor_id,
-        is_index,
-        op,
-    ) {
+    match seek_internal(state, record_source, *cursor_id, is_index, op) {
         Ok(SeekInternalResult::Found) => {
             if op.eq_only() {
                 let cursor = state.get_cursor(*cursor_id);
@@ -6336,24 +6290,16 @@ pub(super) enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
-#[expect(clippy::too_many_arguments)]
 fn seek_internal(
-    program: &Program,
     state: &mut ProgramState,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
     record_source: RecordSource,
     cursor_id: usize,
     is_index: bool,
     op: SeekOp,
 ) -> Result<SeekInternalResult> {
-    let mv_store = connection.mv_store();
     /// wrapper so we can use the ? operator and handle errors correctly in this outer function
     fn inner(
-        _program: &Program,
         state: &mut ProgramState,
-        _pager: &Arc<Pager>,
-        _mv_store: Option<&Arc<MvStore>>,
         record_source: RecordSource,
         cursor_id: usize,
         is_index: bool,
@@ -6634,16 +6580,7 @@ fn seek_internal(
         }
     }
 
-    let result = inner(
-        program,
-        state,
-        pager,
-        mv_store.as_ref(),
-        record_source,
-        cursor_id,
-        is_index,
-        op,
-    );
+    let result = inner(state, record_source, cursor_id, is_index, op);
     if !matches!(result, Ok(SeekInternalResult::IO(..))) {
         state.seek_state = OpSeekState::Start;
     }
@@ -9620,14 +9557,9 @@ pub(super) fn op_sorter_compare(
         insn
     );
 
-    let previous_sorter_values = {
-        let Register::Record(record) = &state.registers[*sorted_record_reg] else {
-            mark_unlikely();
-            return Err(
-                LimboError::InternalError("Sorted record must be a record".to_string()).into(),
-            );
-        };
-        &record.get_values_range(0..*num_regs)?
+    let Register::Record(previous) = &state.registers[*sorted_record_reg] else {
+        mark_unlikely();
+        return Err(LimboError::InternalError("Sorted record must be a record".to_string()).into());
     };
 
     // Inlined `state.get_cursor` to prevent borrowing conflit with `state.registers`
@@ -9644,17 +9576,16 @@ pub(super) fn op_sorter_compare(
         return Err(LimboError::InternalError("Sorter must have a record".to_string()).into());
     };
 
-    let current_sorter_values = &current_sorter_record.get_values_range(0..*num_regs)?;
-    // If the current sorter record has a NULL in any of the significant fields, the comparison is not equal.
-    let is_equal = current_sorter_values
-        .iter()
-        .all(|v| !matches!(v, ValueRef::Null))
-        && compare_immutable(
-            previous_sorter_values,
-            current_sorter_values,
-            cursor.key_info(),
-        )?
-        .is_eq();
+    // The sort can have more keys than the comparison: CREATE UNIQUE INDEX
+    // also sorts by rowid.
+    let key_info = &cursor.key_info()[..*num_regs];
+    // A NULL in any of the compared fields makes the records different.
+    let is_equal =
+        compare_immutable_iter(previous.iter()?, current_sorter_record.iter()?, key_info)?.is_eq()
+            && !current_sorter_record
+                .iter()?
+                .take(*num_regs)
+                .any(|value| matches!(value, Ok(ValueRef::Null)));
     if is_equal {
         state.pc += 1;
     } else {
@@ -9835,8 +9766,189 @@ fn parse_schema_sql_for_alter(
     dialect.parse_internal(sql).map(|(cmd, _)| cmd)
 }
 
+/// Each arm is a tail call, so that this function needs no stack frame. The code of the other
+/// functions needs a large one, which costs more than a call of a short scalar function.
 pub(super) fn op_function(
     _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        Function {
+            constant_mask: _,
+            func,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let start_reg = *start_reg as usize;
+    let dest = *dest as usize;
+    match &func.func {
+        crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
+            op_turso_version(state, dest, connection, pager)
+        }
+        #[cfg(feature = "fs")]
+        #[cfg(not(target_family = "wasm"))]
+        crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
+            op_load_extension(state, start_reg, connection)
+        }
+        crate::function::Func::Scalar(ScalarFunc::Attach) => {
+            op_attach(state, start_reg, func.arg_count as usize, dest, connection)
+        }
+        crate::function::Func::Scalar(scalar_func) => {
+            op_scalar_function(state, insn, scalar_func, connection, pager)
+        }
+        _ => op_other_function(state, insn, connection, pager),
+    }
+}
+
+#[inline(never)]
+fn op_scalar_function(
+    state: &mut ProgramState,
+    insn: &Insn,
+    scalar_func: &ScalarFunc,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        Function {
+            constant_mask: _,
+            func,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let start_reg = *start_reg as usize;
+    let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
+    let context = ScalarFuncContext {
+        connection,
+        io: pager.io.as_ref(),
+        clock: &clock,
+        statement_times: Cell::from_mut(&mut state.statement_times),
+        collation: &func.collation,
+        pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
+    };
+    let args = &state.registers[start_reg..start_reg + func.arg_count as usize];
+    let value = connection
+        .dialect_ref()
+        .call_scalar(&context, scalar_func, args)?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest as usize, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn op_turso_version(
+    state: &mut ProgramState,
+    dest: usize,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    if !connection.is_db_initialized() {
+        state
+            .registers
+            .set_text(dest, Text::new(info::build::PKG_VERSION))?;
+    } else {
+        let version_integer =
+            return_if_io!(state, pager.with_header(|header| header.version_number)).get() as i64;
+        let version = execute_turso_version(version_integer);
+        state.registers.set_text(dest, Text::new(version))?;
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[cfg(feature = "fs")]
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn op_load_extension(
+    state: &mut ProgramState,
+    start_reg: usize,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    if !connection.can_load_extensions() {
+        crate::bail_parse_error!("runtime extension loading is disabled");
+    }
+    if !connection.current_role_is_superuser() {
+        return Err(
+            LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
+                Action::Execute,
+                Object::Function("load_extension".to_string()),
+            )))
+            .into(),
+        );
+    }
+    let extension = &state.registers[start_reg];
+    let ext = resolve_ext_path(&extension.get_value().to_string())?;
+    connection.load_extension(ext)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn op_attach(
+    state: &mut ProgramState,
+    start_reg: usize,
+    arg_count: usize,
+    dest: usize,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    assert_eq!(arg_count, 3);
+    let filename = state.registers[start_reg].get_value();
+    let dbname = state.registers[start_reg + 1].get_value();
+    let key = state.registers[start_reg + 2].get_value();
+    if !matches!(key, Value::Null) {
+        return Err(LimboError::InvalidArgument(
+            "ATTACH KEY is not supported; provide cipher and hexkey in the attached database URI"
+                .into(),
+        )
+        .into());
+    }
+
+    let Value::Text(filename_str) = filename else {
+        return Err(LimboError::InvalidArgument(
+            "attach: filename argument must be text".to_string(),
+        )
+        .into());
+    };
+
+    let Value::Text(dbname_str) = dbname else {
+        return Err(LimboError::InvalidArgument(
+            "attach: database name argument must be text".to_string(),
+        )
+        .into());
+    };
+
+    return_if_io!(
+        state,
+        connection.attach_database(
+            filename_str.as_str(),
+            dbname_str.as_str(),
+            state.active_op_state.attach(),
+        )
+    );
+    // Sequence descriptors for the attached database are
+    // loaded lazily by `maybe_reparse_schema` on the next
+    // statement (ATTACH bumps the schema cookie, so the
+    // very next prepare reparses). Issuing a SQL load via
+    // `prepare_internal` from inside this opcode handler
+    // would drive `pager.io.step()` synchronously and break
+    // the vdbe async contract.
+
+    state.active_op_state.clear();
+    state.registers.set_null(dest);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// The calls of functions that are not scalar functions.
+#[inline(never)]
+fn op_other_function(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -10083,101 +10195,6 @@ pub(super) fn op_function(
                 }
             }
         },
-        crate::function::Func::Scalar(ScalarFunc::Coalesce) => {}
-        crate::function::Func::Scalar(ScalarFunc::IfNull) => {}
-        crate::function::Func::Scalar(ScalarFunc::Iif) => {}
-        crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
-            if !connection.is_db_initialized() {
-                state
-                    .registers
-                    .set_text(*dest, Text::new(info::build::PKG_VERSION))?;
-            } else {
-                let version_integer =
-                    return_if_io!(state, pager.with_header(|header| header.version_number)).get()
-                        as i64;
-                let version = execute_turso_version(version_integer);
-                state.registers.set_text(*dest, Text::new(version))?;
-            }
-        }
-        #[cfg(feature = "fs")]
-        #[cfg(not(target_family = "wasm"))]
-        crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
-            if !connection.can_load_extensions() {
-                crate::bail_parse_error!("runtime extension loading is disabled");
-            }
-            if !connection.current_role_is_superuser() {
-                return Err(
-                    LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
-                        Action::Execute,
-                        Object::Function("load_extension".to_string()),
-                    )))
-                    .into(),
-                );
-            }
-            let extension = &state.registers[*start_reg];
-            let ext = resolve_ext_path(&extension.get_value().to_string())?;
-            connection.load_extension(ext)?;
-        }
-        crate::function::Func::Scalar(ScalarFunc::Attach) => {
-            assert_eq!(arg_count, 3);
-            let filename = state.registers[*start_reg].get_value();
-            let dbname = state.registers[*start_reg + 1].get_value();
-            let key = state.registers[*start_reg + 2].get_value();
-            if !matches!(key, Value::Null) {
-                return Err(LimboError::InvalidArgument(
-                    "ATTACH KEY is not supported; provide cipher and hexkey in the attached database URI".into(),
-                ).into());
-            }
-
-            let Value::Text(filename_str) = filename else {
-                return Err(LimboError::InvalidArgument(
-                    "attach: filename argument must be text".to_string(),
-                )
-                .into());
-            };
-
-            let Value::Text(dbname_str) = dbname else {
-                return Err(LimboError::InvalidArgument(
-                    "attach: database name argument must be text".to_string(),
-                )
-                .into());
-            };
-
-            return_if_io!(
-                state,
-                connection.attach_database(
-                    filename_str.as_str(),
-                    dbname_str.as_str(),
-                    state.active_op_state.attach(),
-                )
-            );
-            // Sequence descriptors for the attached database are
-            // loaded lazily by `maybe_reparse_schema` on the next
-            // statement (ATTACH bumps the schema cookie, so the
-            // very next prepare reparses). Issuing a SQL load via
-            // `prepare_internal` from inside this opcode handler
-            // would drive `pager.io.step()` synchronously and break
-            // the vdbe async contract.
-
-            state.active_op_state.clear();
-            state.registers.set_null(*dest);
-        }
-        crate::function::Func::Scalar(scalar_func) => {
-            let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
-            let context = ScalarFuncContext {
-                connection,
-                io: pager.io.as_ref(),
-                clock: &clock,
-                statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: &func.collation,
-                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
-            };
-            let args = &state.registers[*start_reg..*start_reg + arg_count];
-            let value = connection
-                .dialect_ref()
-                .call_scalar(&context, scalar_func, args)?;
-            state.registers.set_value(*dest, value);
-        }
         crate::function::Func::Vector(vector_func) => {
             let args = &state.registers[*start_reg..*start_reg + arg_count];
             match vector_func {
@@ -11142,6 +11159,9 @@ pub(super) fn op_function(
                 }
             }
         }
+        crate::function::Func::Scalar(_) => {
+            unreachable!("Scalar functions should not be handled here")
+        }
         crate::function::Func::Agg(_) => {
             unreachable!("Aggregate functions should not be handled here")
         }
@@ -11374,9 +11394,9 @@ pub(super) struct OpInsertState {
     /// list on every sub-state transition.
     pub(super) route: Option<ChangeLogRoute>,
     pub(super) old_record: Option<(i64, crate::alloc::Vec<Value>)>,
-    /// Set by the NoopCheck sub-state to indicate the row already has the exact
+    /// Set by the Write sub-state: whether the row already has the exact
     /// same payload, so the physical write can be skipped.
-    pub(super) is_noop_update: bool,
+    pub(super) is_noop_update: Option<bool>,
 }
 
 pub(super) struct ChangeLogRoute {
@@ -11453,15 +11473,8 @@ pub(super) enum OpInsertSubState {
     /// Capture the old record at the current cursor position for IVM.
     /// The cursor must already be positioned (by a prior seek or by NotExists/NewRowid).
     CaptureRecord,
-    /// Check whether the update is a no-op (existing record matches new record).
-    /// Must complete before Insert so that cursor.rowid()/record() are never
-    /// interleaved with a partially-completed cursor.insert().
-    NoopCheck,
-    /// Insert the row into the table.
-    Insert,
-    /// Updating last_insert_rowid may return IO, so we need a separate state for it so that we don't
-    /// start inserting the same row multiple times.
-    UpdateLastRowid,
+    /// Write the row, unless the existing record matches it, and count it. See [write_table_row].
+    Write,
     /// If the row being overwritten had dependent views, record its retraction.
     ApplyRetraction,
     /// Recording the retraction started a change-log spill; wait for it to
@@ -11536,7 +11549,7 @@ fn normalize_table_change_record(
     for column in table.columns().iter().skip(values.len()) {
         let mut value = if column.is_rowid_alias() {
             Value::from_i64(rowid)
-        } else if let Some(default) = column.default.as_deref() {
+        } else if let Some(default) = column.default_of_older_rows() {
             crate::translate::alter::eval_constant_default_value(default)?
         } else {
             Value::Null
@@ -11590,7 +11603,7 @@ pub(super) fn op_insert(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         Insert {
@@ -11603,10 +11616,24 @@ pub(super) fn op_insert(
         insn
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
-    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
-    // ephemeral B-tree, so the emitter does not have to set the flag for it.
-    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
-        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
+
+    // Most writes do not wait for I/O, and then they do not need the states below. Only a seek and
+    // the changes for materialized views always need them.
+    if state.active_op_state.is_idle()
+        && !flag.has(InsertFlags::REQUIRE_SEEK)
+        && !program.prepared().has_materialized_views
+    {
+        let mut is_noop_update = None;
+        let result = write_table_row(program, state, insn, connection, &mut is_noop_update)?;
+        if let IOResult::IO(io) = result {
+            let op_state = state.active_op_state.insert();
+            op_state.sub_state = OpInsertSubState::Write;
+            op_state.is_noop_update = is_noop_update;
+            return Ok(state.suspend_on_io(io));
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
 
     loop {
         match state.active_op_state.insert().sub_state {
@@ -11632,7 +11659,7 @@ pub(super) fn op_insert(
                 } else if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 }
                 continue;
             }
@@ -11642,10 +11669,7 @@ pub(super) fn op_insert(
                     !cursor.as_btree_mut().has_rowid()
                 };
                 if let SeekInternalResult::IO(io) = seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     if is_without_rowid {
                         RecordSource::Packed {
                             record_reg: *record_reg,
@@ -11673,7 +11697,7 @@ pub(super) fn op_insert(
                 if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 }
                 continue;
             }
@@ -11683,14 +11707,11 @@ pub(super) fn op_insert(
                     let cursor = cursor.as_btree_mut();
                     if !cursor.has_rowid() {
                         state.active_op_state.insert().old_record = None;
-                        state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                        state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                         continue;
                     }
                 }
-                let insert_key = match &state.registers[*key_reg].get_value() {
-                    Value::Numeric(Numeric::Integer(i)) => *i,
-                    _ => unreachable!("expected integer key in insert"),
-                };
+                let insert_key = insert_key(&state.registers, *key_reg);
 
                 let cursor = state.get_cursor(*cursor_id);
                 let cursor = cursor.as_btree_mut();
@@ -11725,166 +11746,41 @@ pub(super) fn op_insert(
                         None
                     };
                 state.active_op_state.insert().old_record = old_record;
-                state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 continue;
             }
-            // TODO: add some InsertFlags that allows us to skip this check when we know for
-            // certain that the update is not a no-op to avoid the branch.
-            OpInsertSubState::NoopCheck => {
-                // UPDATE fast path: skip the physical write if the target row already
-                // has the exact same record payload. This check is isolated in its own
-                // sub-state so that cursor.rowid()/record() IO yields never interleave
-                // with a partially-completed cursor.insert().
-                //
-                // In MVCC mode this check must be skipped: after Delete, cursor.record()
-                // cannot reliably return the pre-delete payload (btree-resident rows
-                // still appear physically intact, MVCC-store rows become invisible).
-                // The noop check is fundamentally incompatible with the MVCC
-                // Delete+Insert update pattern.
-                state.active_op_state.insert().is_noop_update = false;
-                // An INSERT never overwrites a row in place, so it skips this check. Any
-                // other write to a table, such as UPDATE, can.
-                let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
-                    && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
-                    && !is_ephemeral
-                    && {
-                        let cursor = get_cursor!(state, *cursor_id);
-                        let cursor = cursor.as_btree_mut();
-                        !cursor.is_mvcc() && cursor.has_rowid()
-                    };
-                if may_be_noop_update {
-                    let key = match &state.registers[*key_reg].get_value() {
-                        Value::Numeric(Numeric::Integer(i)) => *i,
-                        _ => unreachable!("expected integer key"),
-                    };
-                    let cursor = get_cursor!(state, *cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    let existing_key = return_if_io!(state, cursor.rowid());
-                    if existing_key == Some(key) {
-                        let record = match &state.registers[*record_reg] {
-                            Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                            Register::Value(value) => {
-                                let values = [value];
-                                let record = ImmutableRecord::from_values(values, values.len())?;
-                                std::borrow::Cow::Owned(record)
-                            }
-                            Register::Aggregate(..) => {
-                                unreachable!("Cannot insert an aggregate value.")
-                            }
-                        };
-                        let existing_payload = return_if_io!(state, cursor.record_payload());
-                        if existing_payload.is_some_and(|p| p == record.as_ref().get_payload()) {
-                            state.active_op_state.insert().is_noop_update = true;
-                        }
-                    }
-                }
-                state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
-                continue;
-            }
-            OpInsertSubState::Insert => {
-                if !state.active_op_state.insert().is_noop_update {
-                    let record = match &state.registers[*record_reg] {
-                        Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                        Register::Value(value) => {
-                            let values = [value];
-                            let record = ImmutableRecord::from_values(values, values.len())?;
-                            std::borrow::Cow::Owned(record)
-                        }
-                        Register::Aggregate(..) => {
-                            unreachable!("Cannot insert an aggregate value.")
-                        }
-                    };
-                    let cursor = get_cursor!(state, *cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    if cursor.has_rowid() {
-                        let key = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        return_if_io!(
-                            state,
-                            cursor.insert(&BTreeKey::new_table_rowid(key, Some(&record)))
-                        );
-                    } else {
-                        return_if_io!(
-                            state,
-                            cursor.insert(&BTreeKey::new_index_key(record.as_record_ref()))
-                        );
-                    }
-                    state.record_rows_written(1);
-                }
-                // Only update last_insert_rowid for regular table inserts, not schema modifications
-                let root_page = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    cursor.root_page()
-                };
-                // An MVCC cursor reports its table id as the root page, so the
-                // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
-                // instead of page 1.
-                let is_schema_root = root_page == 1
-                    || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
-                if !is_schema_root && !is_ephemeral {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::UpdateLastRowid;
-                } else {
-                    // Schema table and ephemeral writes must not produce
-                    // view deltas. The p4 table_name on these inserts
-                    // refers to the *target* table (for the update hook), not the table
-                    // actually being written to. Tracking deltas here would feed the
-                    // sqlite_master record into the DBSP circuit as if it were data
-                    // from the named table, corrupting the materialized view.
-                    state.active_op_state.insert().old_record = None;
-                    break;
-                }
-            }
-            OpInsertSubState::UpdateLastRowid => {
-                let has_rowid = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    cursor.has_rowid()
-                };
-                if has_rowid {
-                    if flag.has(InsertFlags::SET_LAST_ROWID) {
-                        let rowid = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        connection.update_last_rowid(rowid);
-                    }
-                    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                            state.record_total_change();
-                        } else {
-                            state.record_statement_change();
-                        }
-                    }
-                } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                    if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                        state.record_total_change();
-                    } else {
-                        state.record_statement_change();
-                    }
-                }
+            OpInsertSubState::Write => {
+                let mut is_noop_update = state.active_op_state.insert().is_noop_update;
+                let result = write_table_row(program, state, insn, connection, &mut is_noop_update);
+                state.active_op_state.insert().is_noop_update = is_noop_update;
+                let is_counted = return_if_io!(state, result);
                 let has_change_log_subscribers = state
                     .active_op_state
                     .insert()
                     .route
                     .as_ref()
                     .is_some_and(|route| !route.dependent_views.is_empty());
-                if has_change_log_subscribers {
-                    if !has_rowid {
-                        return Err(LimboError::ParseError(
-                            "WITHOUT ROWID tables with dependent materialized views are not supported"
-                                .to_string(),
-                        ).into());
-                    }
-                    state.active_op_state.insert().sub_state = OpInsertSubState::ApplyRetraction;
-                    continue;
+                // Schema table and ephemeral writes must not produce
+                // view deltas. The p4 table_name on these inserts
+                // refers to the *target* table (for the update hook), not the table
+                // actually being written to. Tracking deltas here would feed the
+                // sqlite_master record into the DBSP circuit as if it were data
+                // from the named table, corrupting the materialized view.
+                if !is_counted || !has_change_log_subscribers {
+                    break;
                 }
-                break;
+                if !get_cursor!(state, *cursor_id).as_btree_mut().has_rowid() {
+                    return Err(LimboError::ParseError(
+                        "WITHOUT ROWID tables with dependent materialized views are not supported"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                state.active_op_state.insert().sub_state = OpInsertSubState::ApplyRetraction;
+                continue;
             }
             OpInsertSubState::ApplyRetraction => {
-                if state.active_op_state.insert().is_noop_update {
+                if state.active_op_state.insert().is_noop_update == Some(true) {
                     state.active_op_state.insert().old_record = None;
                     break;
                 }
@@ -11942,22 +11838,8 @@ pub(super) fn op_insert(
                 assert!(!route.dependent_views.is_empty());
 
                 let (key, values) = {
-                    let key = match &state.registers[*key_reg].get_value() {
-                        Value::Numeric(Numeric::Integer(i)) => *i,
-                        _ => unreachable!("expected integer key"),
-                    };
-
-                    let record = match &state.registers[*record_reg] {
-                        Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                        Register::Value(value) => {
-                            let values = [value];
-                            let record = ImmutableRecord::from_values(values, values.len())?;
-                            std::borrow::Cow::Owned(record)
-                        }
-                        Register::Aggregate(..) => {
-                            unreachable!("Cannot insert an aggregate value.")
-                        }
-                    };
+                    let key = insert_key(&state.registers, *key_reg);
+                    let record = insert_record(&state.registers, *record_reg)?;
 
                     // Add insertion of new row to view deltas
                     let new_values = record.get_values_owned()?;
@@ -12007,6 +11889,132 @@ pub(super) fn op_insert(
     state.active_op_state.clear();
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Writes the row of an `Insert` instruction at the position of its cursor. Then it sets
+/// last_insert_rowid() and counts the row, as the flags say. Returns false if it does not count
+/// the row, because the row is in the schema table or in an ephemeral table.
+///
+/// If the write waits for I/O, the next call must get the same `is_noop_update`. It has the result
+/// of the first step, so that this step does not run again.
+#[inline(always)]
+fn write_table_row(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Connection,
+    is_noop_update: &mut Option<bool>,
+) -> IOResultOr<bool> {
+    load_insn!(
+        Insert {
+            cursor: cursor_id,
+            key_reg,
+            record_reg,
+            flag,
+            table_name: _,
+        },
+        insn
+    );
+    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
+    // ephemeral B-tree, so the emitter does not have to set the flag for it.
+    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
+        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
+    let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
+    let has_rowid = cursor.has_rowid();
+
+    // UPDATE fast path: skip the physical write if the target row already
+    // has the exact same record payload. This check is isolated in its own
+    // step so that cursor.rowid()/record() IO yields never interleave
+    // with a partially-completed cursor.insert().
+    //
+    // In MVCC mode this check must be skipped: after Delete, cursor.record()
+    // cannot reliably return the pre-delete payload (btree-resident rows
+    // still appear physically intact, MVCC-store rows become invisible).
+    // The noop check is fundamentally incompatible with the MVCC
+    // Delete+Insert update pattern.
+    //
+    // TODO: add some InsertFlags that allows us to skip this check when we know for
+    // certain that the update is not a no-op to avoid the branch.
+    if is_noop_update.is_none() {
+        // An INSERT never overwrites a row in place, so it skips this check. Any
+        // other write to a table, such as UPDATE, can.
+        let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
+            && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
+            && !is_ephemeral
+            && has_rowid
+            && !cursor.is_mvcc();
+        *is_noop_update = Some(
+            may_be_noop_update
+                && crate::return_if_io!(cursor.rowid())
+                    == Some(insert_key(&state.registers, *key_reg))
+                && {
+                    let record = insert_record(&state.registers, *record_reg)?;
+                    crate::return_if_io!(cursor.record_payload())
+                        .is_some_and(|payload| payload == record.get_payload())
+                },
+        );
+    }
+
+    if *is_noop_update != Some(true) {
+        let record = insert_record(&state.registers, *record_reg)?;
+        let key = if has_rowid {
+            BTreeKey::new_table_rowid(insert_key(&state.registers, *key_reg), Some(&record))
+        } else {
+            BTreeKey::new_index_key(record.as_record_ref())
+        };
+        crate::return_if_io!(cursor.insert(&key));
+        state.record_rows_written(1);
+    }
+
+    // Only update last_insert_rowid for regular table inserts, not schema modifications.
+    // An MVCC cursor reports its table id as the root page, so the
+    // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
+    // instead of page 1.
+    let root_page = get_cursor!(state, *cursor_id).as_btree_mut().root_page();
+    let is_schema_root = root_page == 1
+        || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
+    if is_ephemeral || is_schema_root {
+        return Ok(IOResult::Done(false));
+    }
+    if has_rowid && flag.has(InsertFlags::SET_LAST_ROWID) {
+        connection.update_last_rowid(insert_key(&state.registers, *key_reg));
+    }
+    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
+            state.record_total_change();
+        } else {
+            state.record_statement_change();
+        }
+    }
+    Ok(IOResult::Done(true))
+}
+
+/// The record in the record register of an `Insert` instruction.
+#[inline(always)]
+fn insert_record(
+    registers: &super::registers::Registers,
+    record_reg: usize,
+) -> Result<std::borrow::Cow<'_, ImmutableRecord>> {
+    match &registers[record_reg] {
+        Register::Record(r) => Ok(std::borrow::Cow::Borrowed(r)),
+        Register::Value(value) => {
+            let values = [value];
+            let record = ImmutableRecord::from_values(values, values.len())?;
+            Ok(std::borrow::Cow::Owned(record))
+        }
+        Register::Aggregate(..) => {
+            unreachable!("Cannot insert an aggregate value.")
+        }
+    }
+}
+
+/// The rowid in the key register of an `Insert` instruction.
+#[inline(always)]
+fn insert_key(registers: &super::registers::Registers, key_reg: usize) -> i64 {
+    match registers[key_reg].get_value() {
+        Value::Numeric(Numeric::Integer(rowid)) => *rowid,
+        _ => unreachable!("expected integer key in insert"),
+    }
 }
 
 pub(super) fn op_int_64(
@@ -12070,118 +12078,121 @@ pub(super) fn op_delete(
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
 
-    loop {
-        match state.active_op_state.delete().sub_state {
-            OpDeleteSubState::MaybeCaptureRecord => {
-                let route = if program.prepared().has_materialized_views {
-                    change_log_route(program, state, connection, *cursor_id)?
-                } else {
-                    None
-                };
-                let Some(route) = route else {
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                    continue;
-                };
-                if route.dependent_views.is_empty() {
+    // Without materialized views, the delete is the only step, so it needs no state.
+    if !program.prepared().has_materialized_views {
+        return_if_io!(state, state.get_cursor(*cursor_id).as_btree_mut().delete());
+        // Increment metrics for row write (DELETE is a write operation)
+        state.record_rows_written(1);
+    } else {
+        loop {
+            match state.active_op_state.delete().sub_state {
+                OpDeleteSubState::MaybeCaptureRecord => {
+                    let Some(route) = change_log_route(program, state, connection, *cursor_id)?
+                    else {
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
+                        continue;
+                    };
+                    if route.dependent_views.is_empty() {
+                        state.active_op_state.delete().route = Some(route);
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
+                        continue;
+                    }
+
+                    let deleted_record = {
+                        let cursor = state.get_cursor(*cursor_id);
+                        let cursor = cursor.as_btree_mut();
+                        // Get the current key
+                        let maybe_key = return_if_io!(state, cursor.rowid());
+                        let key = maybe_key.ok_or_else(|| {
+                            LimboError::InternalError("Cannot delete: no current row".to_string())
+                        })?;
+                        // Get the current record before deletion and extract values
+                        let maybe_record = return_if_io!(state, cursor.record());
+                        if let Some(record) = maybe_record {
+                            let values = record.get_values_owned()?;
+                            let values = if route.is_materialized_view {
+                                values
+                            } else {
+                                normalize_table_change_record(&route.table, key, values)?
+                            };
+                            Some((key, values))
+                        } else {
+                            None
+                        }
+                    };
+                    state.active_op_state.delete().deleted_record = deleted_record;
                     state.active_op_state.delete().route = Some(route);
                     state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
                     continue;
                 }
-
-                let deleted_record = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    // Get the current key
-                    let maybe_key = return_if_io!(state, cursor.rowid());
-                    let key = maybe_key.ok_or_else(|| {
-                        LimboError::InternalError("Cannot delete: no current row".to_string())
-                    })?;
-                    // Get the current record before deletion and extract values
-                    let maybe_record = return_if_io!(state, cursor.record());
-                    if let Some(record) = maybe_record {
-                        let values = record.get_values_owned()?;
-                        let values = if route.is_materialized_view {
-                            values
-                        } else {
-                            normalize_table_change_record(&route.table, key, values)?
-                        };
-                        Some((key, values))
-                    } else {
-                        None
+                OpDeleteSubState::Delete => {
+                    {
+                        let cursor = state.get_cursor(*cursor_id);
+                        let cursor = cursor.as_btree_mut();
+                        return_if_io!(state, cursor.delete());
                     }
-                };
-                state.active_op_state.delete().deleted_record = deleted_record;
-                state.active_op_state.delete().route = Some(route);
-                state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                continue;
-            }
-            OpDeleteSubState::Delete => {
-                {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.delete());
-                }
-                // Increment metrics for row write (DELETE is a write operation)
-                state.record_rows_written(1);
-                let has_change_log_subscribers = state
-                    .active_op_state
-                    .delete()
-                    .route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
-                if !has_change_log_subscribers {
-                    break;
-                }
-                state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
-                continue;
-            }
-            OpDeleteSubState::ApplyViewChange => {
-                let Some((key, values)) = state.active_op_state.delete().deleted_record.take()
-                else {
-                    // No record existed at the delete position; nothing to publish.
-                    break;
-                };
-                let delete_state = state.active_op_state.delete();
-                let route = delete_state.route.as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "changed btree for {table_name} missing from schema"
-                    ))
-                })?;
-                assert!(!route.dependent_views.is_empty());
-                let spill_started = if route.is_materialized_view {
-                    let (values, weight) =
-                        materialized_view_record_change(&route.table, values, -1)?;
-                    connection.transaction_changes.change(
-                        &route.table,
-                        &route.dependent_views,
-                        key,
-                        values,
-                        weight,
-                        connection.get_temp_store(),
-                    )?
-                } else {
-                    connection.transaction_changes.delete(
-                        &route.table,
-                        &route.dependent_views,
-                        key,
-                        values,
-                        connection.get_temp_store(),
-                    )?
-                };
-                if spill_started {
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::WaitForSpill;
+                    // Increment metrics for row write (DELETE is a write operation)
+                    state.record_rows_written(1);
+                    let has_change_log_subscribers = state
+                        .active_op_state
+                        .delete()
+                        .route
+                        .as_ref()
+                        .is_some_and(|route| !route.dependent_views.is_empty());
+                    if !has_change_log_subscribers {
+                        break;
+                    }
+                    state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
                     continue;
                 }
-                break;
-            }
-            OpDeleteSubState::WaitForSpill => {
-                return_if_io!(state, connection.transaction_changes.finish_spill());
-                break;
+                OpDeleteSubState::ApplyViewChange => {
+                    let Some((key, values)) = state.active_op_state.delete().deleted_record.take()
+                    else {
+                        // No record existed at the delete position; nothing to publish.
+                        break;
+                    };
+                    let delete_state = state.active_op_state.delete();
+                    let route = delete_state.route.as_ref().ok_or_else(|| {
+                        LimboError::InternalError(format!(
+                            "changed btree for {table_name} missing from schema"
+                        ))
+                    })?;
+                    assert!(!route.dependent_views.is_empty());
+                    let spill_started = if route.is_materialized_view {
+                        let (values, weight) =
+                            materialized_view_record_change(&route.table, values, -1)?;
+                        connection.transaction_changes.change(
+                            &route.table,
+                            &route.dependent_views,
+                            key,
+                            values,
+                            weight,
+                            connection.get_temp_store(),
+                        )?
+                    } else {
+                        connection.transaction_changes.delete(
+                            &route.table,
+                            &route.dependent_views,
+                            key,
+                            values,
+                            connection.get_temp_store(),
+                        )?
+                    };
+                    if spill_started {
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::WaitForSpill;
+                        continue;
+                    }
+                    break;
+                }
+                OpDeleteSubState::WaitForSpill => {
+                    return_if_io!(state, connection.transaction_changes.finish_spill());
+                    break;
+                }
             }
         }
+        state.active_op_state.clear();
     }
 
-    state.active_op_state.clear();
     // DELETEs do not count towards the total changes if they are part of an UPDATE statement,
     // i.e. the DELETE and subsequent INSERT of a row are the same "change". Rows removed
     // from an ephemeral table, such as a recursive CTE queue or a window frame buffer,
@@ -12193,10 +12204,9 @@ pub(super) fn op_delete(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) enum OpIdxDeleteState {
     Seeking,
-    Verifying,
     Deleting,
 }
 pub(super) fn op_idx_delete(
@@ -12204,7 +12214,7 @@ pub(super) fn op_idx_delete(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxDelete {
@@ -12227,91 +12237,67 @@ pub(super) fn op_idx_delete(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    loop {
-        #[cfg(debug_assertions)]
-        tracing::debug!(
-            "op_idx_delete(cursor_id={}, start_reg={}, num_regs={}, rootpage={}, state={:?})",
-            cursor_id,
-            start_reg,
-            num_regs,
-            state.get_cursor(*cursor_id).as_btree_mut().root_page(),
-            state.active_op_state.idx_delete()
-        );
-        match state.active_op_state.idx_delete() {
-            OpIdxDeleteState::Seeking => {
-                let found = match seek_internal(
-                    program,
-                    state,
-                    connection,
-                    pager,
-                    RecordSource::Unpacked {
-                        start_reg: *start_reg,
-                        num_regs: *num_regs,
-                    },
-                    *cursor_id,
-                    true,
-                    SeekOp::GE { eq_only: true },
-                ) {
-                    Ok(SeekInternalResult::Found) => true,
-                    Ok(SeekInternalResult::NotFound) => false,
-                    Ok(SeekInternalResult::IO(io)) => return Ok(state.suspend_on_io(io)),
-                    Err(e) => return Err(e.into()),
-                };
+    // Most deletes do not wait for I/O, and then the state is never stored.
+    let is_key_found = !state.active_op_state.is_idle()
+        && *state.active_op_state.idx_delete() == OpIdxDeleteState::Deleting;
+    #[cfg(debug_assertions)]
+    tracing::debug!(
+        "op_idx_delete(cursor_id={}, start_reg={}, num_regs={}, rootpage={}, is_key_found={})",
+        cursor_id,
+        start_reg,
+        num_regs,
+        state.get_cursor(*cursor_id).as_btree_mut().root_page(),
+        is_key_found
+    );
+    if !is_key_found {
+        let found = match seek_internal(
+            state,
+            RecordSource::Unpacked {
+                start_reg: *start_reg,
+                num_regs: *num_regs,
+            },
+            *cursor_id,
+            true,
+            SeekOp::GE { eq_only: true },
+        )? {
+            SeekInternalResult::Found => true,
+            SeekInternalResult::NotFound => false,
+            SeekInternalResult::IO(io) => return Ok(state.suspend_on_io(io)),
+        };
 
-                if !found {
-                    // If we didn't find it because a txn we depended on was aborted, then it means it isn't really corrupt, we simply
-                    // might have found some garbage data because other tx trashed all row versions we depended on (basically it sets begin: None, end: None).
-                    if connection.mvcc_tx_should_abort() {
-                        return Err(LimboError::CommitDependencyAborted.into());
-                    }
-                    // If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found
-                    // Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
+        if !found {
+            // If we didn't find it because a txn we depended on was aborted, then it means it isn't really corrupt, we simply
+            // might have found some garbage data because other tx trashed all row versions we depended on (basically it sets begin: None, end: None).
+            if connection.mvcc_tx_should_abort() {
+                return Err(LimboError::CommitDependencyAborted.into());
+            }
+            // If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found
+            // Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
 
-                    if *raise_error_if_no_matching_entry {
-                        let reg_values = (*start_reg..*start_reg + *num_regs)
-                            .map(|i| &state.registers[i])
-                            .collect::<Vec<_>>();
-                        return Err(LimboError::Corrupt(format!(
-                            "IdxDelete: no matching index entry found for key {reg_values:?} while seeking"
-                        )).into());
-                    }
-                    state.pc += 1;
-                    state.active_op_state.clear();
-                    return Ok(InsnFunctionStepResult::Step);
-                }
-                *state.active_op_state.idx_delete() = OpIdxDeleteState::Verifying;
+            if *raise_error_if_no_matching_entry {
+                let reg_values = (*start_reg..*start_reg + *num_regs)
+                    .map(|i| &state.registers[i])
+                    .collect::<Vec<_>>();
+                return Err(LimboError::Corrupt(format!(
+                    "IdxDelete: no matching index entry found for key {reg_values:?} while seeking"
+                ))
+                .into());
             }
-            OpIdxDeleteState::Verifying => {
-                let rowid = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.rowid())
-                };
-
-                if rowid.is_none() && *raise_error_if_no_matching_entry {
-                    let reg_values = (*start_reg..*start_reg + *num_regs)
-                        .map(|i| &state.registers[i])
-                        .collect::<Vec<_>>();
-                    return Err(LimboError::Corrupt(format!(
-                        "IdxDelete: no matching index entry found for key while verifying: {reg_values:?}"
-                    )).into());
-                }
-                *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
-            }
-            OpIdxDeleteState::Deleting => {
-                {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.delete());
-                }
-                // Increment metrics for index write (delete is a write operation)
-                state.record_rows_written(1);
-                state.pc += 1;
-                state.active_op_state.clear();
-                return Ok(InsnFunctionStepResult::Step);
-            }
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
         }
     }
+
+    let result = state.get_cursor(*cursor_id).as_btree_mut().delete()?;
+    if let IOResult::IO(io) = result {
+        *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
+        return Ok(state.suspend_on_io(io));
+    }
+    // Increment metrics for index write (delete is a write operation)
+    state.record_rows_written(1);
+    state.pc += 1;
+    state.active_op_state.clear();
+    Ok(InsnFunctionStepResult::Step)
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -12321,15 +12307,18 @@ pub(super) enum OpIdxInsertState {
     /// Optional unique constraint check done before an insert.
     UniqueConstraintCheck,
     /// Main insert step. This is always performed.
-    Insert,
+    Insert {
+        /// The index does not hold the key, because a seek did not find it.
+        key_is_new: bool,
+    },
 }
 
 pub(super) fn op_idx_insert(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxInsert {
@@ -12366,121 +12355,137 @@ pub(super) fn op_idx_insert(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    let record_to_insert = match &state.registers[record_reg] {
-        Register::Record(ref r) => r,
-        o => {
-            return Err(LimboError::InternalError(format!("expected record, got {o:?}")).into());
-        }
+    // Most writes do not wait for I/O, and then the state is never stored.
+    let mut op_state = if state.active_op_state.is_idle() {
+        OpIdxInsertState::MaybeSeek
+    } else {
+        *state.active_op_state.idx_insert()
     };
+    let result = insert_index_key(program, state, &mut op_state, cursor_id, record_reg, flags)?;
+    if let IOResult::IO(io) = result {
+        *state.active_op_state.idx_insert() = op_state;
+        return Ok(state.suspend_on_io(io));
+    }
+    state.active_op_state.clear();
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
 
-    match *state.active_op_state.idx_insert() {
-        OpIdxInsertState::MaybeSeek => {
-            let (_, cursor_type) = program
-                .cursor_ref
-                .get(cursor_id)
-                .expect("cursor_id should exist in cursor_ref");
-            let CursorType::BTreeIndex(index_meta) = cursor_type else {
-                panic!("IdxInsert: not a BTreeIndex cursor");
-            };
-
-            // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
-            // Skip the redundant seek and go directly to insert.
-            // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
-            //
-            // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
-            // (since NULLs can't conflict), so we must fall back to seeking here.
-            if flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()? {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
-                return Ok(InsnFunctionStepResult::Step);
-                // Fall through to do the seek since NoConflict skipped it due to NULLs
-            }
-
-            match seek_internal(
-                program,
-                state,
-                connection,
-                pager,
-                RecordSource::Packed { record_reg },
-                cursor_id,
-                true,
-                SeekOp::GE { eq_only: true },
-            )? {
-                SeekInternalResult::Found => {
-                    *state.active_op_state.idx_insert() = if index_meta.unique {
-                        OpIdxInsertState::UniqueConstraintCheck
-                    } else {
-                        OpIdxInsertState::Insert
-                    };
-                    Ok(InsnFunctionStepResult::Step)
-                }
-                SeekInternalResult::NotFound => {
-                    *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
-                    Ok(InsnFunctionStepResult::Step)
-                }
-                SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
-            }
-        }
-        OpIdxInsertState::UniqueConstraintCheck => {
-            let ignore_conflict = 'i: {
-                let (cursor, index_info) = get_cursor!(state, cursor_id).as_index_cursor_mut();
-                let has_rowid = cursor.has_rowid();
-                let record_opt = return_if_io!(state, cursor.record());
-                let Some(record) = record_opt.as_ref() else {
-                    // Cursor not pointing at a record — table is empty or past last
-                    break 'i false;
+/// Writes the key of an `IdxInsert` instruction. If the write waits for I/O, `op_state` is the
+/// step where the next call continues.
+#[inline(always)]
+fn insert_index_key(
+    program: &Program,
+    state: &mut ProgramState,
+    op_state: &mut OpIdxInsertState,
+    cursor_id: usize,
+    record_reg: usize,
+    flags: IdxInsertFlags,
+) -> IOResultOr<()> {
+    loop {
+        let Register::Record(record_to_insert) = &state.registers[record_reg] else {
+            return Err(LimboError::InternalError(format!(
+                "expected record, got {:?}",
+                state.registers[record_reg]
+            ))
+            .into());
+        };
+        match *op_state {
+            OpIdxInsertState::MaybeSeek => {
+                let (_, cursor_type) = program
+                    .cursor_ref
+                    .get(cursor_id)
+                    .expect("cursor_id should exist in cursor_ref");
+                let CursorType::BTreeIndex(index_meta) = cursor_type else {
+                    panic!("IdxInsert: not a BTreeIndex cursor");
                 };
-                // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
-                // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
-                let existing_key = if has_rowid {
-                    let count = record.column_count();
-                    &record.get_values_range(0..count.saturating_sub(1))?
-                } else {
-                    &record.get_values()?[..]
-                };
-                let inserted_key_vals = &record_to_insert.get_values()?;
-                if existing_key.len() != inserted_key_vals.len() {
-                    break 'i false;
+
+                // APPEND: SeekEnd put the cursor after the last entry, and the key
+                // is larger than every key of the index. The spec of
+                // `BTreeCursor::insert_into_page` compares it with the last entry.
+                //
+                // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
+                // Skip the redundant seek and go directly to insert.
+                // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
+                //
+                // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
+                // (since NULLs can't conflict), so we must fall back to seeking here.
+                if flags.has(IdxInsertFlags::APPEND)
+                    || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+                {
+                    *op_state = OpIdxInsertState::Insert { key_is_new: true };
+                    continue;
                 }
 
-                let conflict =
-                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)?
-                        == std::cmp::Ordering::Equal;
-                if conflict {
-                    if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
-                        break 'i true;
-                    }
-                    return Err(LimboError::Constraint(
-                        "UNIQUE constraint failed: duplicate key".into(),
-                    )
-                    .into());
-                }
-
-                false
-            };
-            if ignore_conflict {
-                state.pc += 1;
-                state.active_op_state.clear();
-                Ok(InsnFunctionStepResult::Step)
-            } else {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
-                Ok(InsnFunctionStepResult::Step)
-            }
-        }
-        OpIdxInsertState::Insert => {
-            {
-                let cursor = get_cursor!(state, cursor_id);
-                let cursor = cursor.as_btree_mut();
-                return_if_io!(
+                *op_state = match seek_internal(
                     state,
-                    cursor.insert(&BTreeKey::new_index_key(record_to_insert.as_record_ref()))
-                );
+                    RecordSource::Packed { record_reg },
+                    cursor_id,
+                    true,
+                    SeekOp::GE { eq_only: true },
+                )? {
+                    SeekInternalResult::Found if index_meta.unique => {
+                        OpIdxInsertState::UniqueConstraintCheck
+                    }
+                    SeekInternalResult::Found => OpIdxInsertState::Insert { key_is_new: false },
+                    SeekInternalResult::NotFound => OpIdxInsertState::Insert { key_is_new: true },
+                    SeekInternalResult::IO(io) => return Ok(IOResult::IO(io)),
+                };
             }
-            if flags.has(IdxInsertFlags::NCHANGE) {
-                state.record_rows_written(1);
+            OpIdxInsertState::UniqueConstraintCheck => {
+                let ignore_conflict = 'i: {
+                    let (cursor, index_info) = get_cursor!(state, cursor_id).as_index_cursor_mut();
+                    let has_rowid = cursor.has_rowid();
+                    let record_opt = crate::return_if_io!(cursor.record());
+                    let Some(record) = record_opt.as_ref() else {
+                        // Cursor not pointing at a record — table is empty or past last
+                        break 'i false;
+                    };
+                    // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
+                    // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
+                    let existing_key_len =
+                        record.column_count().saturating_sub(usize::from(has_rowid));
+                    if existing_key_len != record_to_insert.column_count() {
+                        break 'i false;
+                    }
+
+                    let conflict = compare_immutable_iter(
+                        record.iter()?,
+                        record_to_insert.iter()?,
+                        &index_info.key_info,
+                    )?
+                    .is_eq();
+                    if conflict {
+                        if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
+                            break 'i true;
+                        }
+                        return Err(LimboError::Constraint(
+                            "UNIQUE constraint failed: duplicate key".into(),
+                        )
+                        .into());
+                    }
+
+                    false
+                };
+                if ignore_conflict {
+                    return Ok(IOResult::Done(()));
+                }
+                *op_state = OpIdxInsertState::Insert { key_is_new: false };
             }
-            state.active_op_state.clear();
-            state.pc += 1;
-            Ok(InsnFunctionStepResult::Step)
+            OpIdxInsertState::Insert { key_is_new } => {
+                let record = record_to_insert.as_record_ref();
+                let key = if key_is_new {
+                    BTreeKey::NewIndexKey(record)
+                } else {
+                    BTreeKey::IndexKey(record)
+                };
+                let cursor = get_cursor!(state, cursor_id);
+                crate::return_if_io!(cursor.as_btree_mut().insert(&key));
+                if flags.has(IdxInsertFlags::NCHANGE) {
+                    state.record_rows_written(1);
+                }
+                return Ok(IOResult::Done(()));
+            }
         }
     }
 }
@@ -12552,6 +12557,13 @@ fn new_rowid_inner(
     const MAX_ROWID: i64 = i64::MAX;
     const MAX_ATTEMPTS: u32 = 100;
     let has_mv_store = state.mv_store(connection).is_some();
+    if !has_mv_store
+        && state.active_op_state.is_idle()
+        && set_rowid_after_last_row(state, *cursor, *rowid_reg, *prev_largest_reg)
+    {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     loop {
         match *state.active_op_state.new_rowid() {
             OpNewRowidState::Start => {
@@ -12614,6 +12626,11 @@ fn new_rowid_inner(
                     let cursor = state.get_cursor(*cursor);
                     let cursor = cursor.as_btree_mut();
                     return_if_io!(state, cursor.seek_to_last());
+                }
+                if set_rowid_after_last_row(state, *cursor, *rowid_reg, *prev_largest_reg) {
+                    state.active_op_state.clear();
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
                 }
                 if mvcc_already_initialized {
                     *state.active_op_state.new_rowid() = OpNewRowidState::GoNext;
@@ -12766,6 +12783,31 @@ fn new_rowid_inner(
     }
 }
 
+/// Sets the registers of a `NewRowid` instruction, if its cursor is a B-tree cursor on the last page
+/// of the table. The cursor then is after the last row. Returns whether it did this.
+#[inline(always)]
+fn set_rowid_after_last_row(
+    state: &mut ProgramState,
+    cursor: usize,
+    rowid_reg: usize,
+    prev_largest_reg: usize,
+) -> bool {
+    // In MVCC mode, an ephemeral table and an attached database without MVCC have a B-tree
+    // cursor too. Such a cursor gets its new rowid as without MVCC.
+    let cursor = state.get_cursor(cursor).as_btree_mut() as &mut dyn Any;
+    let Some(new_rowid) = cursor
+        .downcast_mut::<BTreeCursor>()
+        .and_then(BTreeCursor::rowid_after_last_row_of_current_page)
+    else {
+        return false;
+    };
+    if prev_largest_reg > 0 {
+        state.registers.set_int(prev_largest_reg, new_rowid - 1);
+    }
+    state.registers.set_int(rowid_reg, new_rowid);
+    true
+}
+
 #[inline]
 fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
     if matches!(
@@ -12870,20 +12912,14 @@ pub(super) fn op_soft_null(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum OpNoConflictState {
-    Start,
-    Seeking(RecordSource),
-}
-
 /// If a matching record is not found in the btree ("no conflict"), jump to the target PC.
 /// Otherwise, continue execution.
 pub(super) fn op_no_conflict(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         NoConflict {
@@ -12895,77 +12931,57 @@ pub(super) fn op_no_conflict(
         insn
     );
 
-    loop {
-        match *state.active_op_state.no_conflict() {
-            OpNoConflictState::Start => {
-                let record_source = if *num_regs == 0 {
-                    RecordSource::Packed {
-                        record_reg: *record_reg,
-                    }
-                } else {
-                    RecordSource::Unpacked {
-                        start_reg: *record_reg,
-                        num_regs: *num_regs,
-                    }
-                };
+    let record_source = if *num_regs == 0 {
+        RecordSource::Packed {
+            record_reg: *record_reg,
+        }
+    } else {
+        RecordSource::Unpacked {
+            start_reg: *record_reg,
+            num_regs: *num_regs,
+        }
+    };
 
-                // If there is at least one NULL in the index record, there cannot be a conflict so we can immediately jump.
-                let contains_nulls = match &record_source {
-                    RecordSource::Packed { record_reg } => {
-                        let Register::Record(record) = &state.registers[*record_reg] else {
-                            return Err(LimboError::InternalError(
-                                "NoConflict: expected a record in the register".into(),
-                            )
-                            .into());
-                        };
-                        record.iter()?.any(|val| matches!(val, Ok(ValueRef::Null)))
-                    }
-                    RecordSource::Unpacked {
-                        start_reg,
-                        num_regs,
-                    } => (0..*num_regs).any(|i| {
-                        matches!(
-                            &state.registers[start_reg + i],
-                            Register::Value(Value::Null)
-                        )
-                    }),
-                };
+    // If there is at least one NULL in the index record, there cannot be a conflict so we can immediately jump.
+    let contains_nulls = match &record_source {
+        RecordSource::Packed { record_reg } => {
+            let Register::Record(record) = &state.registers[*record_reg] else {
+                return Err(LimboError::InternalError(
+                    "NoConflict: expected a record in the register".into(),
+                )
+                .into());
+            };
+            record.iter()?.any(|val| matches!(val, Ok(ValueRef::Null)))
+        }
+        RecordSource::Unpacked {
+            start_reg,
+            num_regs,
+        } => (0..*num_regs).any(|i| {
+            matches!(
+                &state.registers[start_reg + i],
+                Register::Value(Value::Null)
+            )
+        }),
+    };
 
-                if contains_nulls {
-                    state.pc = target_pc.as_offset_int();
-                    state.active_op_state.clear();
-                    return Ok(InsnFunctionStepResult::Step);
-                } else {
-                    *state.active_op_state.no_conflict() =
-                        OpNoConflictState::Seeking(record_source);
-                }
+    if !contains_nulls {
+        match seek_internal(
+            state,
+            record_source,
+            *cursor_id,
+            true,
+            SeekOp::GE { eq_only: true },
+        )? {
+            SeekInternalResult::Found => {
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
             }
-            OpNoConflictState::Seeking(record_source) => {
-                return match seek_internal(
-                    program,
-                    state,
-                    connection,
-                    pager,
-                    record_source,
-                    *cursor_id,
-                    true,
-                    SeekOp::GE { eq_only: true },
-                )? {
-                    SeekInternalResult::Found => {
-                        state.pc += 1;
-                        state.active_op_state.clear();
-                        Ok(InsnFunctionStepResult::Step)
-                    }
-                    SeekInternalResult::NotFound => {
-                        state.pc = target_pc.as_offset_int();
-                        state.active_op_state.clear();
-                        Ok(InsnFunctionStepResult::Step)
-                    }
-                    SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
-                };
-            }
+            SeekInternalResult::NotFound => {}
+            SeekInternalResult::IO(io) => return Ok(state.suspend_on_io(io)),
         }
     }
+    state.pc = target_pc.as_offset_int();
+    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_not_exists(
@@ -13064,8 +13080,8 @@ pub(super) fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
-    // main database takes the fast paths that op_open_read also uses.
+    // A write statement runs OpenWrite for its table and for each of its indexes,
+    // so the main database takes the fast paths that op_open_read also uses.
     let pager = pager_for_db(connection, pager, *db)?;
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
@@ -13265,13 +13281,24 @@ pub(super) fn op_copy(
     if *extra_amount == 0 {
         state.registers.copy(*src_reg, *dst_reg)?;
     } else {
-        for i in 0..=*extra_amount {
-            state.registers.copy(*src_reg + i, *dst_reg + i)?;
-        }
+        copy_range(&mut state.registers, *src_reg, *dst_reg, *extra_amount)?;
     }
-
     state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    // not inlined, so that the usual copy of one register needs no stack frame for the loop
+    #[inline(never)]
+    fn copy_range(
+        registers: &mut super::registers::Registers,
+        src_reg: usize,
+        dst_reg: usize,
+        extra_amount: usize,
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        for i in 0..=extra_amount {
+            registers.copy(src_reg + i, dst_reg + i)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reopening a cursor slot invalidates any deferred seek that points to it or
@@ -14762,12 +14789,15 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     };
                     let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
-                        schema.handle_schema_row(
-                            &row.ty,
-                            &row.name,
-                            &row.tbl_name,
-                            row.root_page,
-                            row.sql.as_deref(),
+                        dialect.catalog().add_stored_row(
+                            schema,
+                            &crate::dialect::StoredSchemaRow {
+                                kind: &row.ty,
+                                name: &row.name,
+                                table_name: &row.tbl_name,
+                                root_page: row.root_page,
+                                definition: row.sql.as_deref(),
+                            },
                             &syms,
                             &mut unbuilt,
                             &attached_resolver,
@@ -14786,7 +14816,8 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     if let Some(cookie) = temp_schema_cookie {
                         schema.schema_version = cookie;
                     }
-                    schema.populate_views_then_indices(
+                    dialect.catalog().build_views_and_indexes(
+                        schema,
                         &dialect,
                         &syms,
                         unbuilt,
@@ -16019,11 +16050,11 @@ pub(super) fn op_reset_once(
 }
 
 pub(super) fn op_found(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, target_pc, record_reg, num_regs) = match insn {
         Insn::NotFound {
@@ -16054,10 +16085,7 @@ pub(super) fn op_found(
         }
     };
     let seek_result = match seek_internal(
-        program,
         state,
-        connection,
-        pager,
         record_source,
         *cursor_id,
         true,
@@ -16103,10 +16131,7 @@ pub(super) fn op_affinity(
         .into());
     }
 
-    let registers = &mut *state.registers.write(*start_reg..*start_reg + count.get());
-    for (register, &affinity_code) in registers.iter_mut().zip(affinities.as_bytes()) {
-        apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-    }
+    state.registers.apply_affinities(*start_reg, affinities);
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -17055,14 +17080,14 @@ fn select_from_view_sql(
     )
 }
 
-pub(super) fn op_add_column(
+pub(super) fn op_set_column(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(AddColumn { data }, insn);
+    load_insn!(SetColumn { data }, insn);
 
     let conn = connection.clone();
     let new_check_constraints = data.check_constraints.try_to_vec()?;
@@ -17077,7 +17102,13 @@ pub(super) fn op_add_column(
             &conn.syms.read(),
             |btree, _| {
                 btree.dialect_sql.clone_from(&data.dialect_sql);
-                btree.columns_mut().try_push(data.column.clone())?;
+                let mut columns = btree.columns_mut();
+                if data.column_index == columns.len() {
+                    columns.try_push(data.column.clone())?;
+                } else {
+                    columns[data.column_index] = data.column.clone();
+                }
+                drop(columns);
                 // Update CHECK constraints to include any constraints from the new column
                 btree.check_constraints = new_check_constraints;
                 // Update foreign keys to include any FK constraints from the new column
@@ -18816,21 +18847,19 @@ fn hash_table_mut(
 }
 
 #[inline(always)]
-fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
+pub(super) fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
     // handle the common cases that don't require a conversion inline
     if let Register::Value(value) = target {
-        let settled = match affinity {
-            Affinity::Blob | Affinity::None => true,
-            Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
-            Affinity::Integer | Affinity::Numeric => matches!(
-                value,
-                Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
-            ),
-            Affinity::Real => match value {
-                Value::Numeric(Numeric::Float(f)) => *f != 0.0,
-                Value::Null | Value::Blob(_) => true,
-                _ => false,
-            },
+        let has_no_affinity = matches!(affinity, Affinity::Blob | Affinity::None);
+        let settled = match value {
+            Value::Null | Value::Blob(_) => true,
+            Value::Text(_) => has_no_affinity || affinity == Affinity::Text,
+            Value::Numeric(Numeric::Integer(_)) => {
+                !matches!(affinity, Affinity::Text | Affinity::Real)
+            }
+            Value::Numeric(Numeric::Float(f)) => {
+                has_no_affinity || (affinity == Affinity::Real && *f != 0.0)
+            }
         };
         if settled {
             return true;

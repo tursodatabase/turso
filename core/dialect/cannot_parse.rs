@@ -151,15 +151,6 @@ impl Dialect for DialectThatCannotParse {
         Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        _schema: &mut Schema,
-        rows: &[crate::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.is_empty(), "the dialect has no state table");
-        Ok(())
-    }
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
@@ -414,6 +405,15 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_column_change(
+        &self,
+        _table: &BTreeTable,
+        _column: &str,
+        _change: &ast::ColumnChange,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_column_removal(
         &self,
         _connection: &Connection,
@@ -433,6 +433,10 @@ impl DialectChecks for DialectThatCannotParse {
         Err(missing_column.sqlite_error())
     }
 
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        Ok(())
+    }
+
     fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }
@@ -442,6 +446,10 @@ impl DialectChecks for DialectThatCannotParse {
         _terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
+        Err(refusal.sqlite_error())
     }
 
     fn check_schema_expression_is_immutable(

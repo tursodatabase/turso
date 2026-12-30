@@ -55,9 +55,7 @@ use crate::functions::error::{
     ereport, Report, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
-use crate::functions::json::jsonapi::{
-    check_stack_depth, JsonLexContext, JsonSemAction, JsonTokenType,
-};
+use crate::functions::json::jsonapi::{JsonLexContext, JsonSemAction, JsonTokenType};
 use crate::functions::json::{
     check_key_and_value_arrays, check_pairs_array, escape_json_with_len, extract_variadic_args,
     json_encode_date_time, VariadicArg,
@@ -69,12 +67,13 @@ use crate::functions::lsyscache::lookup_rowtype_tupdesc;
 use crate::functions::numeric::numeric_in_internal;
 use crate::functions::pqformat::{pq_getmsgbyte, pq_getmsgtext};
 use crate::functions::rowtypes::HeapTupleHeader;
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::varlena::enlarge_string_info;
 use crate::functions::{ports, Port};
 use jsonb_util::{
     convert_open_array, convert_open_object, jsonb_iterator_init, jsonb_iterator_next, jsonb_str,
-    jsonb_value_to_jsonb, numeric_text, push_jsonb_value, with_numeric_datum, JbvType,
-    JsonbContainer, JsonbIteratorToken, JsonbParseState, JsonbValue, JENTRY_OFFLENMASK,
+    jsonb_value_to_jsonb, numeric_datum, numeric_text, push_jsonb_value, JbvType, JsonbContainer,
+    JsonbIteratorToken, JsonbParseState, JsonbValue, JENTRY_OFFLENMASK,
 };
 
 pub(super) const PORTS: &[Port] = ports![
@@ -674,7 +673,7 @@ fn datum_to_jsonb_internal<'a>(
     outfuncoid: Oid,
     key_scalar: bool,
 ) -> Result<()> {
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let output = |function: Oid| -> Result<Value> {
         call.oid_function_call(function, INVALID_OID, &[val.to_value()])
@@ -1272,9 +1271,9 @@ fn scalar_to_cast<'a>(call: &Call<'a>, sqltype: &str) -> Result<Option<JsonbValu
 fn cast_of_numeric(call: &Call<'_>, sqltype: &str, function: Oid) -> Result<Value> {
     match scalar_to_cast(call, sqltype)? {
         None => Ok(Value::Null),
-        Some(JsonbValue::Numeric(ref bytes)) => with_numeric_datum(bytes, |datum| {
-            call.oid_function_call(function, INVALID_OID, std::slice::from_ref(datum))
-        }),
+        Some(JsonbValue::Numeric(ref bytes)) => {
+            call.oid_function_call(function, INVALID_OID, &[numeric_datum(bytes)])
+        }
         Some(ref v) => Err(cannot_cast_jsonb_value(v.type_(), sqltype)),
     }
 }

@@ -1,12 +1,15 @@
-//! Bytecode that writes rows of `sqlite_schema`.
+//! Bytecode that writes rows of `sqlite_schema`, and the schema that its rows describe.
 
 use crate::ast;
+use crate::dialect::catalog::{SchemaExpression, StateRows, StoredSchema, StoredSchemaRow};
 use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
-    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
-    DropSequence, DropTable, DropTrigger, DropView, TableText,
+    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, Dialect, DropIndex,
+    DropSequence, DropTable, DropTrigger, DropView, SchemaStateRow, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::{BTreeTable, Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
+use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
     emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
@@ -15,7 +18,7 @@ use crate::translate::emitter::{
 use crate::translate::index::canonical_create_index_sql;
 use crate::translate::schema::sqlite_schema_alter_rows::{
     emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
-    emit_rename_column_rows, emit_rename_table_rows,
+    emit_rename_column_rows, emit_rename_table_rows, emit_update_of_table_sql,
 };
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
@@ -23,7 +26,7 @@ use crate::translate::ProgramBuilder;
 use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
-use crate::{CaptureDataChangesExt, Result};
+use crate::{turso_assert, CaptureDataChangesExt, Connection, Result, SymbolTable};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
 /// with the SQL text that creates it.
@@ -54,6 +57,9 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::RenameTable(table) => emit_rename_table_rows(program, ctx, table),
             CatalogCmd::RenameColumn(column) => emit_rename_column_rows(program, ctx, column),
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
+            CatalogCmd::ChangeColumn(c) => {
+                emit_update_of_table_sql(program, ctx, c.namespace, c.name, c.table, c.statement)
+            }
             CatalogCmd::AddColumn(column) => emit_add_column_rows(program, ctx, column),
             CatalogCmd::DropColumn(column) => emit_drop_column_rows(program, ctx, column),
             CatalogCmd::AddConstraint(constraint) => {
@@ -86,6 +92,126 @@ impl Catalog for SqliteCatalog {
                 )
             }
         }
+    }
+
+    fn state_tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn apply_state_rows(&self, _schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()> {
+        assert!(rows.is_empty(), "the catalog of SQLite has no state table");
+        Ok(())
+    }
+
+    /// Builds the object from the text of `row`, which `dialect` reads.
+    fn add_stored_row(
+        &self,
+        schema: &mut Schema,
+        row: &StoredSchemaRow<'_>,
+        syms: &SymbolTable,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()> {
+        schema.handle_schema_row(
+            row.kind,
+            row.name,
+            row.table_name,
+            row.root_page,
+            row.definition,
+            syms,
+            unbuilt,
+            resolve_attached_db,
+            dialect,
+        )
+    }
+
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut Schema,
+        dialect: &Arc<dyn Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()> {
+        schema.populate_views_then_indices(dialect, syms, unbuilt, mvcc_enabled, bind)
+    }
+
+    /// SQLite saves only the SQL text of an expression, and never a tree. So the answer
+    /// is always None.
+    fn stored_analysis(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _expression: SchemaExpression<'_>,
+    ) -> Option<ast::Expr> {
+        None
+    }
+
+    /// Builds each object from the text of its row, which the dialect of `connection`
+    /// reads.
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &StoredSchema<'_>,
+    ) -> Result<Arc<Schema>> {
+        let mut fresh = connection.db.new_schema()?;
+        fresh.schema_version = stored.schema_cookie;
+        fresh.add_table_valued_functions(stored.table_valued_functions);
+        // The dialect state comes before the tables, because a table can have a column of
+        // a type that only the dialect state has.
+        let dialect = connection.dialect();
+        // The catalog of the dialect has the state. It is not `self` when another catalog
+        // calls this function to build its tables from their text.
+        let catalog = dialect.catalog();
+        match stored.state_rows {
+            StateRows::Applied(dialect_schema) => fresh.dialect_schema = dialect_schema.cloned(),
+            // A dialect without state tables has no state that rows give.
+            StateRows::All(rows) if catalog.state_tables().is_empty() => {
+                turso_assert!(
+                    rows.is_empty(),
+                    "a dialect without state tables has no state rows"
+                );
+                fresh
+                    .dialect_schema
+                    .clone_from(&connection.schema.read().dialect_schema);
+            }
+            StateRows::All(rows) => catalog.apply_state_rows(&mut fresh, rows)?,
+        }
+        let mut unbuilt = UnbuiltViewsAndIndexes::default();
+        let syms = connection.syms.read();
+        let mv_store = connection.db.get_mv_store().clone();
+        let attached_resolver = |alias: &str| -> Option<usize> {
+            connection
+                .current_qualifiers()
+                .database_id(&crate::util::normalize_ident(
+                    connection.ident_rules(),
+                    alias,
+                ))
+        };
+        for row in stored.rows {
+            catalog.add_stored_row(
+                &mut fresh,
+                row,
+                &syms,
+                &mut unbuilt,
+                &attached_resolver,
+                dialect.as_ref(),
+            )?;
+        }
+        catalog.build_views_and_indexes(
+            &mut fresh,
+            &dialect,
+            &syms,
+            unbuilt,
+            mv_store.is_some(),
+            // Recovery is part of an open, and the open's load steps run after it.
+            StoredBindFailure::of_load(dialect.as_ref()),
+        )?;
+
+        Ok(Arc::new(fresh))
     }
 }
 

@@ -123,14 +123,3 @@ pub(crate) fn close_cursors(cursors: &mut [Option<Cursor>]) {
         }
     }
 }
-
-pub(crate) fn abort_aggregates(registers: &mut [crate::Register]) {
-    for register in registers.iter_mut() {
-        if matches!(
-            register,
-            crate::Register::Aggregate(crate::types::AggContext::Native(_))
-        ) {
-            register.set_null();
-        }
-    }
-}

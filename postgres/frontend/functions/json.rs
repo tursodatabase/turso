@@ -39,6 +39,7 @@ use crate::functions::jsonfuncs::{
 use crate::functions::lsyscache::{lookup_rowtype_tupdesc, TEXTOID, UNKNOWNOID};
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::rowtypes::{getarg_heaptupleheader, HeapTupleHeader};
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::timestamp::{timestamp2tm, timestamp2tm_zone, timestamp_not_finite};
 use crate::functions::varlena::enlarge_string_info;
 use crate::functions::{ports, Port};
@@ -623,7 +624,7 @@ fn datum_to_json_internal(
     outfuncoid: Oid,
     key_scalar: bool,
 ) -> Result<()> {
-    jsonapi::check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     // A caller does not give a NULL key.
     assert!(!(key_scalar && val.is_null()));

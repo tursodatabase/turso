@@ -14,11 +14,11 @@ use turso_pg::{
     split_statements, sql_parse_error, sqlstate_error, PgConnection, StatementResultKind,
     TransactionState,
 };
-use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
-};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
+use turso_pg_parser::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
+};
 use turso_pg_parser::ParseResult;
 
 use pgwire::api::auth::{
@@ -188,13 +188,17 @@ impl PgWireServerHandlers for TursoPgFactory {
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
-        Arc::new(UtcOnlyStartupHandler)
+        Arc::new(UtcOnlyStartupHandler {
+            backend_pid: self.handler.conn.backend_pid(),
+        })
     }
 }
 
 /// Accepts a connection like `NoopHandler`, except when the startup packet
 /// asks for a session time zone that the session cannot have.
-struct UtcOnlyStartupHandler;
+struct UtcOnlyStartupHandler {
+    backend_pid: i32,
+}
 
 #[async_trait]
 impl StartupHandler for UtcOnlyStartupHandler {
@@ -244,6 +248,10 @@ impl StartupHandler for UtcOnlyStartupHandler {
             save_startup_parameters_to_metadata(client, startup);
             let mut parameters = DefaultServerParameterProvider::default();
             turso_pg::SERVER_VERSION.clone_into(&mut parameters.server_version);
+            // The secret key of BackendKeyData authenticates a CancelRequest. tursopg does not
+            // support CancelRequest, so the key stays pgwire's default, 0.
+            let (_, secret_key) = client.pid_and_secret_key();
+            client.set_pid_and_secret_key(self.backend_pid, secret_key);
             finish_authentication(client, &parameters).await?;
         }
         Ok(())
@@ -1048,7 +1056,7 @@ fn bind_portal_parameters<S: Clone>(
             Some(bytes) => {
                 let text = std::str::from_utf8(bytes).map_err(|_| {
                     wire_error(
-                        turso_pg_catalog::errcodes::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
+                        turso_pg_parser::errcodes::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
                         "invalid byte sequence for encoding \"UTF8\"".to_string(),
                     )
                 })?;
@@ -1190,7 +1198,7 @@ fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_pg_catalog::errcodes::{
+    use turso_pg_parser::errcodes::{
         ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
     };
 

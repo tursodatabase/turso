@@ -33,7 +33,7 @@ use crate::{
         BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
     },
     storage::pager::CreateBTreeFlags,
-    util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::normalize_ident,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
         insn::{IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
@@ -348,7 +348,7 @@ pub(super) fn translate_create_index(
         prefilter: None,
         index_method: index_method.clone(),
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: Some(bound),
     });
 
@@ -667,15 +667,23 @@ pub(super) fn emit_refill_index(
         });
         program.preassign_label_to_next_insn(loop_end_label);
     } else {
+        // The rowid is the last key of the sort, as in SQLite. Then the records
+        // come out of the sorter in the exact order of the index, and each one
+        // goes to the end of the index.
         let order_collations_nulls = idx
             .columns
             .iter()
             .map(|c| (c.order, c.collation.clone(), c.nulls_order))
+            .chain(std::iter::once((
+                SortOrder::Asc,
+                CollationSeq::for_internal_values(),
+                None,
+            )))
             .try_collect()?;
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
                 cursor_id: sorter_cursor_id,
-                columns: columns.len(),
+                columns: columns.len() + 1,
                 order_collations_nulls,
             }),
         });
@@ -845,7 +853,10 @@ pub(super) fn emit_refill_index(
             record_reg: content_reg,
             unpacked_start: None,
             unpacked_count: None,
-            flags: IdxInsertFlags::new().use_seek(false),
+            // The key of a backing_btree index has no rowid, so two records can
+            // have equal keys. The seek of the insert finds the first one, and
+            // the insert replaces it.
+            flags: IdxInsertFlags::new().append(!idx.is_backing_btree_index()),
         });
         program.emit_insn(Insn::SorterNext {
             cursor_id: sorter_cursor_id,
@@ -1442,11 +1453,7 @@ pub(super) fn translate_drop_index(
     // Return an error if the index is an auto-generated constraint-backing index.
     // User-created UNIQUE indexes (via CREATE UNIQUE INDEX) are allowed to be dropped.
     if let Some(ref idx) = maybe_index {
-        if idx
-            .name
-            .as_str()
-            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        {
+        if idx.enforces_constraint() {
             return Err(crate::error::LimboError::InvalidArgument(
                 "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
                     .to_string(),

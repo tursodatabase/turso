@@ -43,6 +43,111 @@ fn search_path_of_one_client_does_not_change_another() {
 }
 
 #[test]
+fn backend_pid_is_the_number_that_the_server_sent_at_connection() {
+    let server = TestServer::start();
+    let mut client1 = server.connect();
+    let mut client2 = server.connect();
+
+    for client in [&mut client1, &mut client2] {
+        let sent = client.backend_pid().to_string();
+        assert_eq!(query(client, "SELECT pg_backend_pid()"), vec![sent]);
+    }
+    assert_ne!(client1.backend_pid(), client2.backend_pid());
+}
+
+#[test]
+fn parameter_of_a_domain_type_is_checked_by_the_domain() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+    for sql in [
+        "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+        "CREATE DOMAIN need AS int NOT NULL",
+        "CREATE DOMAIN filled AS int CHECK (VALUE IS NOT NULL)",
+        "CREATE DOMAIN past AS timestamptz CHECK (VALUE <= now())",
+        "CREATE TABLE t (id int, p pos, ps pos[], n need DEFAULT 0, f filled DEFAULT 0, w past)",
+    ] {
+        query(&mut client, sql);
+    }
+    let text = |value: &'static str| Some((0, value.as_bytes().to_vec()));
+    let binary = |value: i32| Some((1, value.to_be_bytes().to_vec()));
+    // A one-element array of the domain in binary format. The element type oid in it is not a
+    // built-in one, so array_recv uses the expected element type.
+    let binary_array = |value: i32| {
+        let words = [1, 0, 16384, 1, 1, 4, value];
+        Some((
+            1,
+            words.iter().flat_map(|word| word.to_be_bytes()).collect(),
+        ))
+    };
+    let not_positive = r#"23514 value for domain pos violates check constraint "pos_check""#;
+    let not_filled = r#"23514 value for domain filled violates check constraint "filled_check""#;
+    let no_null = "23502 domain need does not allow null values";
+    // (column, parameter, expected RETURNING value or error)
+    let cases: [(&str, Option<Parameter>, &str); 16] = [
+        ("p", text("5"), "5"),
+        ("p", text("0"), not_positive),
+        (
+            "p",
+            text("x"),
+            r#"22P02 invalid input syntax for type integer: "x""#,
+        ),
+        ("p", binary(6), "6"),
+        ("p", binary(-6), not_positive),
+        ("p", None, "NULL"),
+        ("ps", text("{1,2}"), "{1,2}"),
+        ("ps", text("{1,-2}"), not_positive),
+        ("ps", binary_array(7), "{7}"),
+        ("ps", binary_array(-7), not_positive),
+        ("n", text("-1"), "-1"),
+        ("n", None, no_null),
+        ("f", None, not_filled),
+        ("f", binary(0), "0"),
+        // 'now' and `now()` are the same timestamp.
+        ("w = now()", text("now"), "t"),
+        (
+            "w = now()",
+            text("tomorrow"),
+            r#"23514 value for domain past violates check constraint "past_check""#,
+        ),
+    ];
+    for (returning, parameter, expected) in cases {
+        let column = returning.split(' ').next().unwrap();
+        let sql = format!("INSERT INTO t ({column}) VALUES ($1) RETURNING {returning}");
+        let answer = answer_with_parameter(&mut client, &sql, parameter.clone());
+        assert_eq!(answer, expected, "{sql} with {parameter:?}");
+    }
+}
+
+#[test]
+fn check_of_a_domain_follows_a_change_by_another_client() {
+    let server = TestServer::start();
+    let mut client1 = server.connect();
+    let mut client2 = server.connect();
+    let function = |limit: i32| {
+        format!("CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS int LANGUAGE sql AS 'SELECT {limit}'")
+    };
+    query(&mut client1, &function(0));
+    query(
+        &mut client1,
+        "CREATE DOMAIN above AS int CHECK (VALUE > public.lower_limit())",
+    );
+    query(&mut client1, "CREATE TABLE t (a above)");
+    let mut insert_5 = || {
+        let sql = "INSERT INTO t VALUES ($1) RETURNING a";
+        answer_with_parameter(&mut client1, sql, Some((0, b"5".to_vec())))
+    };
+
+    assert_eq!(insert_5(), "5");
+    query(&mut client2, &function(10));
+    assert_eq!(
+        insert_5(),
+        r#"23514 value for domain above violates check constraint "above_check""#
+    );
+    query(&mut client2, &function(1));
+    assert_eq!(insert_5(), "5");
+}
+
+#[test]
 fn schema_created_by_one_client_is_visible_to_another() {
     let server = TestServer::start();
     let mut client1 = server.connect();
@@ -385,6 +490,94 @@ fn current_thread_runtime_serves_queries() {
     assert_eq!(query(&mut client, "SELECT 1"), vec!["1"]);
 }
 
+/// A client writes rows, gets their row ids from RETURNING, and binds these row ids as the text of
+/// one array to read and to delete the same rows.
+#[test]
+fn returned_row_ids_find_the_same_rows_when_they_are_bound() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+    check_row_id_round_trip(&mut client, "id bigint PRIMARY KEY");
+    check_row_id_round_trip(&mut client, "id bigint");
+}
+
+/// - `id`: the definition of the column id of the table.
+fn check_row_id_round_trip(client: &mut PgConn, id: &str) {
+    let read_back = "SELECT json_build_object('id', p.id, 'name', p.name) FROM projects AS p, \
+                     unnest($1::bigint[]) WITH ORDINALITY AS ids(value, key) \
+                     WHERE ids.value = p.__turso_rowid ORDER BY ids.key";
+    query(client, "BEGIN");
+    query(
+        client,
+        &format!("CREATE TABLE projects ({id}, name text, client_id int)"),
+    );
+    query(
+        client,
+        "INSERT INTO projects VALUES (1, 'Windows', 1), (2, 'Office', 1), (3, 'macOS', 2)",
+    );
+
+    let mut ids = query(
+        client,
+        "INSERT INTO projects VALUES (4, 'iOS', 2), (5, 'Azure', 1) RETURNING __turso_rowid",
+    );
+    let inserted = [
+        r#"{"id" : 4, "name" : "iOS"}"#,
+        r#"{"id" : 5, "name" : "Azure"}"#,
+    ];
+    assert_eq!(query_with_row_ids(client, read_back, &ids), inserted);
+    ids.reverse();
+    assert_eq!(
+        query_with_row_ids(client, read_back, &ids),
+        [inserted[1], inserted[0]]
+    );
+
+    let ids = query(
+        client,
+        "UPDATE projects SET name = 'x' WHERE id < 3 RETURNING __turso_rowid",
+    );
+    assert_eq!(
+        query_with_row_ids(client, read_back, &ids),
+        [r#"{"id" : 1, "name" : "x"}"#, r#"{"id" : 2, "name" : "x"}"#]
+    );
+
+    let ids = query(
+        client,
+        "UPDATE projects SET id = 9 WHERE id = 3 RETURNING __turso_rowid",
+    );
+    assert_eq!(
+        query_with_row_ids(client, read_back, &ids),
+        [r#"{"id" : 9, "name" : "macOS"}"#]
+    );
+
+    let ids = query(
+        client,
+        "SELECT __turso_rowid FROM projects WHERE client_id = 1",
+    );
+    assert_eq!(ids.len(), 3);
+    let delete = "DELETE FROM projects WHERE __turso_rowid IN (SELECT ids.value \
+                  FROM unnest($1::bigint[]) WITH ORDINALITY AS ids(value, key))";
+    query_with_row_ids(client, delete, &ids);
+    assert_eq!(
+        query(client, "SELECT id FROM projects ORDER BY id"),
+        ["4", "9"]
+    );
+    query(client, "ROLLBACK");
+}
+
+/// Runs `sql` with `row_ids` as the text of the array `$1`, and returns the first column of each row.
+fn query_with_row_ids(client: &mut PgConn, sql: &str, row_ids: &[String]) -> Vec<String> {
+    // The server infers the parameter type from its cast.
+    const UNSPECIFIED_OID: u32 = 0;
+    let array = format!("{{{}}}", row_ids.join(","));
+    query_with_parameter(client, sql, UNSPECIFIED_OID, &array)
+        .into_iter()
+        .filter_map(|event| match event {
+            BackendEvent::DataRow(columns) => Some(columns[0].clone().unwrap()),
+            BackendEvent::ErrorResponse(fields) => panic!("{sql}: {}", error_message(&fields)),
+            _ => None,
+        })
+        .collect()
+}
+
 struct TestServer {
     port: u16,
     _dir: TempDir,
@@ -501,6 +694,46 @@ fn query_with_parameter(
         events.push(event);
         if done {
             return events;
+        }
+    }
+}
+
+/// The format code of a parameter, 0 for text and 1 for binary, and its bytes.
+type Parameter = (u16, Vec<u8>);
+
+/// Runs `sql` with one parameter, or NULL for None. Returns the
+/// value of the first row, or the SQLSTATE and the message of the error.
+fn answer_with_parameter(client: &mut PgConn, sql: &str, parameter: Option<Parameter>) -> String {
+    let parse = [b"\0", sql.as_bytes(), b"\0\0\0"].concat();
+    let (format, value) = parameter.unzip();
+    let mut bind = vec![0, 0];
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&format.unwrap_or(0).to_be_bytes());
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    let length = value.as_ref().map_or(-1, |value| value.len() as i32);
+    bind.extend_from_slice(&length.to_be_bytes());
+    bind.extend_from_slice(&value.unwrap_or_default());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    let messages = [
+        (b'P', parse),
+        (b'B', bind),
+        (b'E', vec![0; 5]),
+        (b'S', vec![]),
+    ];
+    for (tag, body) in messages {
+        client.write_message(tag, &body).unwrap();
+    }
+    let mut answer = None;
+    loop {
+        match client.read_event().unwrap() {
+            BackendEvent::DataRow(columns) => {
+                answer = Some(columns[0].clone().unwrap_or_else(|| "NULL".to_string()));
+            }
+            BackendEvent::ErrorResponse(fields) => {
+                answer = Some(format!("{} {}", fields[&b'C'], error_message(&fields)));
+            }
+            BackendEvent::ReadyForQuery(_) => return answer.unwrap(),
+            _ => {}
         }
     }
 }

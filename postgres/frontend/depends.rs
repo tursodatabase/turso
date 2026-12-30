@@ -48,7 +48,6 @@
 use turso_core::schema::{Column, Schema};
 use turso_core::{
     ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
-    WalkControl,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
@@ -61,9 +60,9 @@ use turso_core::CatalogApply;
 
 use turso_core::schema::RelationKind;
 use turso_core::Connection;
-use turso_pg_catalog::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
+use turso_pg_parser::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
-use crate::attributes::{AttrNumber, ColumnNumbers};
+use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_int_new_reg, emit_skip_row_unless_equal, CatalogWriter};
 use crate::classes::RelationClass;
@@ -71,6 +70,7 @@ use crate::error::dialect_error;
 use crate::functions::lsyscache::TypeLookup as _;
 use crate::functions::lsyscache::{REGCLASSOID, REGPROCEDUREOID, REGPROCOID, REGTYPEOID};
 use crate::functions::CatalogLookup as _;
+use crate::node_tree::{Node, NodeTree};
 use crate::schema_state::SchemaState;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 use turso_core::dialect::DroppedRelation;
@@ -204,23 +204,16 @@ pub(crate) struct ExpressionUses {
 }
 
 impl ExpressionUses {
-    /// The uses of `analyzed`, a stored expression that
-    /// `analyze_new_expression` typed. A call of an SQL function is a use
-    /// of the function and not of what its body uses.
-    /// `columns` has the numbers of the columns of the table that the
-    /// expression reads.
-    pub(crate) fn of(mut analyzed: ast::Expr, columns: &ColumnNumbers) -> Result<Self> {
-        crate::ruleutils::keep_calls(&mut analyzed)?;
+    /// The uses of `expression`. A call of an SQL function is a use of the
+    /// function and not of what its body uses, because the stored form has
+    /// the call.
+    pub(crate) fn of(expression: &NodeTree) -> Self {
         let mut uses = Self::default();
-        turso_core::walk_expr(&analyzed, &mut |node: &ast::Expr| {
-            match node {
-                ast::Expr::Column { column, .. } => uses.add_column(columns.number(*column)),
-                ast::Expr::Typed(typed) => uses.add_typed(typed),
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        })?;
-        Ok(uses)
+        expression.for_each_node(&mut |node| match node {
+            Node::Column(number) => uses.add_column(number),
+            Node::Typed(typed) => uses.add_typed(typed),
+        });
+        uses
     }
 
     fn add_typed(&mut self, typed: &ast::Typed) {

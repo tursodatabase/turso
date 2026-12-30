@@ -1,13 +1,13 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
-use turso_core::dialect::{Refusal, SelfReference};
+use turso_core::dialect::{DropOfColumnReason, Refusal, SelfReference};
 use turso_core::LimboError;
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
-    ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION,
-    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
-    ERRCODE_WINDOWING_ERROR,
+    ERRCODE_GENERATED_ALWAYS, ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_INVALID_RECURSION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -55,7 +55,7 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         ),
         Refusal::AggregateNotAllowed { clause, .. } => {
             let message = match clause {
-                Some("JOIN/USING") => {
+                Some("JOIN/ON" | "JOIN/USING") => {
                     "aggregate functions are not allowed in JOIN conditions".to_string()
                 }
                 Some(clause) => format!("aggregate functions are not allowed in {clause}"),
@@ -149,6 +149,12 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "subquery must return only one column",
             None,
         ),
+        // PostgreSQL: `UPDATE t SET (a, b) = (SELECT 1)` fails with 42601.
+        Refusal::SetValueCount { .. } => sqlstate_error(
+            ERRCODE_SYNTAX_ERROR,
+            "number of columns does not match number of values",
+            None,
+        ),
         // FIXME(pg-storage-names): core reserves the prefixes sqlite_ and __turso_.
         // PostgreSQL accepts `CREATE TABLE sqlite_x (a int)`.
         Refusal::ReservedObjectName { name } => sqlstate_error(
@@ -159,5 +165,60 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             ),
             None,
         ),
+        Refusal::InsertValueCount {
+            columns, values, ..
+        } => sqlstate_error(
+            ERRCODE_SYNTAX_ERROR,
+            if values > columns {
+                "INSERT has more expressions than target columns"
+            } else {
+                "INSERT has more target columns than expressions"
+            },
+            None,
+        ),
+        Refusal::InsertIntoGeneratedColumn { column } => sqlstate_error(
+            ERRCODE_GENERATED_ALWAYS,
+            format!("cannot insert a non-DEFAULT value into column \"{column}\""),
+            Some(format!("Column \"{column}\" is a generated column.")),
+        ),
+        // FIXME(pg-drop-column-constraints): PostgreSQL drops each constraint and index of
+        // the table that uses the column (ATExecDropColumn in tablecmds.c deletes the column
+        // and what depends on it with DEPENDENCY_AUTO), and it accepts a table with no
+        // columns or with only generated columns. Core keeps the constraint or index, and
+        // needs one column that is not generated, so it refuses the drop.
+        Refusal::DropOfColumn {
+            table,
+            column,
+            reason,
+        } => {
+            let reason = match reason {
+                DropOfColumnReason::OnlyColumn => "the table has no other column".to_string(),
+                DropOfColumnReason::OnlyGeneratedColumnsLeft => {
+                    "each other column of the table is a generated column".to_string()
+                }
+                DropOfColumnReason::PrimaryKey => {
+                    "the primary key of the table uses the column".to_string()
+                }
+                DropOfColumnReason::Unique => {
+                    "a UNIQUE constraint of the table uses the column".to_string()
+                }
+                DropOfColumnReason::IndexKey { index, .. }
+                | DropOfColumnReason::IndexExpression { index }
+                | DropOfColumnReason::PartialIndexWhere { index } => {
+                    format!("the index \"{index}\" uses the column")
+                }
+                DropOfColumnReason::Check => {
+                    "a CHECK constraint of the table uses the column".to_string()
+                }
+            };
+            sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "DROP COLUMN of column \"{column}\" of table \"{table}\" is not supported: \
+                     {reason}"
+                ),
+                None,
+            )
+        }
     }
 }

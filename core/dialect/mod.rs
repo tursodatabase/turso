@@ -20,6 +20,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
+mod expression;
 mod facts;
 pub mod funcs;
 mod refusal;
@@ -34,14 +35,16 @@ pub use crate::translate::schema::SqliteCatalog;
 pub use crate::translate::stored_names::StoredNames;
 pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, BoundExpressions,
-    Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex,
-    CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn, DropFunction,
-    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    Catalog, CatalogApply, CatalogCmd, ChangeColumn, CmdContext, CmdOrigin, CreateFunction,
+    CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger,
+    CreateView, CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn,
+    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, SchemaExpression, StateRows, StoredSchema, StoredSchemaRow,
+    TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
     SQLITE_FACTS,
@@ -52,7 +55,7 @@ pub use funcs::{
     DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
     TableFuncRows,
 };
-pub use refusal::Refusal;
+pub use refusal::{DropOfColumnReason, Refusal};
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
@@ -140,7 +143,7 @@ pub struct StatementTimes {
 impl StatementTimes {
     /// Times for a statement that starts at `now`. In autocommit mode the
     /// statement is its own transaction, unless a command set the times.
-    pub(crate) fn new(now: WallClockInstant, connection: &Connection) -> Self {
+    pub fn new(now: WallClockInstant, connection: &Connection) -> Self {
         let command = connection.command_times();
         let statement = command.map_or(now, |times| times.statement);
         let transaction = if connection.get_auto_commit() {
@@ -168,6 +171,8 @@ struct ClockState {
     connection: Option<Arc<Connection>>,
     /// The times of the first read. Each later read in the statement gets the same times.
     times: Option<StatementTimes>,
+    /// Whether a folded constant depends on `times`, as `'now'::timestamptz` does.
+    constant_reads_times: bool,
 }
 
 impl StatementClock {
@@ -176,22 +181,36 @@ impl StatementClock {
         Self(Arc::new(crate::sync::Mutex::new(ClockState {
             connection: None,
             times: None,
+            constant_reads_times: false,
         })))
     }
 
     /// The start times of the statement and its transaction, or None when the clock has no
     /// connection. The first call reads them, and each later call returns the same times.
     pub fn times(&self) -> Option<StatementTimes> {
+        let (_, times) = self.connection()?;
+        self.0.lock().constant_reads_times = true;
+        Some(times)
+    }
+
+    /// The connection and the times of [StatementClock::times], without marking the constant as
+    /// time-dependent. For an input function that evaluates an expression
+    /// ([Connection::prepare_expression]).
+    /// Example: folding the constant `'{1,2}'::posint[]` evaluates the CHECK of the domain
+    /// `posint`.
+    pub fn connection(&self) -> Option<(Arc<Connection>, StatementTimes)> {
         let mut state = self.0.lock();
         let connection = state.connection.clone()?;
-        Some(*state.times.get_or_insert_with(|| {
+        let times = *state.times.get_or_insert_with(|| {
             StatementTimes::new(connection.current_time_wall_clock(), &connection)
-        }))
+        });
+        Some((connection, times))
     }
 
     /// The times that [StatementClock::times] returned, or None when no one read them.
     pub(crate) fn times_read(&self) -> Option<StatementTimes> {
-        self.0.lock().times
+        let state = self.0.lock();
+        state.times.filter(|_| state.constant_reads_times)
     }
 
     /// Sets the connection that the clock reads, and returns the previous one.
@@ -354,12 +373,6 @@ pub trait Dialect: Send + Sync + 'static {
         sql: &str,
         change: &TableChange<'_>,
     ) -> Result<StoredRewrite>;
-
-    /// Applies rows of [`SchemaFacts::state_tables`] to the dialect's state of `schema`.
-    /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
-    /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is
-    /// empty.
-    fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
 
@@ -777,7 +790,7 @@ pub struct WrittenCall {
     pub target: CallTarget,
 }
 
-/// A changed row of a [`SchemaFacts::state_tables`] table.
+/// A changed row of a [`Catalog::state_tables`] table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaStateRow {
     pub table: &'static str,
@@ -877,20 +890,6 @@ pub fn parse_table_sql_ast(dialect: &(impl Dialect + ?Sized), sql: &str) -> Resu
             "persisted table SQL is not CREATE TABLE: {other:?}"
         ))),
     }
-}
-
-/// Returns true if `sql` parses as a `CREATE VIRTUAL TABLE` statement.
-///
-/// Like SQLite (whose `sqlite3InitCallback` feeds schema SQL to the real
-/// parser, so a row is a virtual table purely as a byproduct of the
-/// `create_vtab` grammar rule), classification is done by parsing rather than
-/// by substring or token matching, which would misclassify regular tables
-/// whose SQL merely contains the text (e.g. in a DEFAULT literal).
-pub fn sql_is_create_virtual_table(dialect: &dyn Dialect, sql: &str) -> bool {
-    matches!(
-        parse_statement(dialect, sql),
-        Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateVirtualTable(_))))
-    )
 }
 
 /// Parse the first statement in SQL that core keeps, which is SQLite syntax.

@@ -44,7 +44,7 @@ pub use binding::AnalyzedExpression;
 pub use binding::SelfReference;
 pub(crate) use binding::{
     analyze_stored_expression, bind_column_default, bind_self_reference,
-    bind_stored_self_reference, bound_to_table, QueryBindContext,
+    bind_stored_self_reference, bound_to_table, finish_stored_analysis, QueryBindContext,
 };
 pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;
@@ -105,12 +105,10 @@ pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
-pub use emission::{
-    emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
-};
+pub use emission::{emit_function_call, emit_literal, process_returning_clause};
 pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
-    seed_returning_row_image_in_cache,
+    seed_returning_row_image_in_cache, ReturningBufferCtx,
 };
 pub(super) use metadata::build_between_terms;
 pub use metadata::ConditionMetadata;

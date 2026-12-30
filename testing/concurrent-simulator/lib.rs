@@ -68,7 +68,7 @@ pub fn multiprocess_platform_io() -> anyhow::Result<Arc<dyn IO>> {
         Ok(Arc::new(turso_core::PlatformIO::new()?))
     }
 }
-pub use io::{IOFaultConfig, SimulatorIO};
+pub use io::{IOErrorConfig, IOFaultConfig, SimulatorIO};
 pub use operations::{FiberState, OpContext, OpResult, Operation, TxMode};
 use turso_core::SessionRole;
 use yield_injection::{SimulatorYieldInjector, fiber_yield_seed};
@@ -278,6 +278,8 @@ pub struct WhopperOpts {
     pub max_drain_steps: usize,
     /// Probability of cosmic ray bit flip on each step (0.0-1.0).
     pub cosmic_ray_probability: f64,
+    /// Injected read and write errors.
+    pub io_errors: IOErrorConfig,
     /// Keep mmap I/O files on disk after run.
     pub keep_files: bool,
     /// Enable MVCC (Multi-Version Concurrency Control).
@@ -354,6 +356,7 @@ impl Default for WhopperOpts {
             max_steps: 100_000,
             max_drain_steps: 1_000_000,
             cosmic_ray_probability: 0.0,
+            io_errors: IOErrorConfig::default(),
             keep_files: false,
             enable_mvcc: false,
             experimental_mvcc_passive_checkpoint: false,
@@ -416,6 +419,18 @@ impl WhopperOpts {
         }
     }
 
+    /// Create options for "io-errors" mode: file reads and writes fail at random.
+    pub fn io_errors() -> Self {
+        Self {
+            io_errors: IOErrorConfig {
+                read_error_probability: 0.05,
+                write_error_probability: 0.005,
+                ..IOErrorConfig::default()
+            },
+            ..Self::fast()
+        }
+    }
+
     pub fn schema_clone_faults() -> Self {
         Self {
             max_steps: 200_000,
@@ -467,6 +482,11 @@ impl WhopperOpts {
 
     pub fn with_cosmic_ray_probability(mut self, probability: f64) -> Self {
         self.cosmic_ray_probability = probability;
+        self
+    }
+
+    pub fn with_io_errors(mut self, io_errors: IOErrorConfig) -> Self {
+        self.io_errors = io_errors;
         self
     }
 
@@ -734,6 +754,7 @@ impl Whopper {
 
         let fault_config = IOFaultConfig {
             cosmic_ray_probability: opts.cosmic_ray_probability,
+            io_errors: opts.io_errors.clone(),
         };
 
         let io = Arc::new(SimulatorIO::new(opts.keep_files, io_rng, fault_config));
@@ -886,6 +907,8 @@ impl Whopper {
         };
 
         whopper.open_connections()?;
+        // Inject I/O errors only into the workload: the setup above must not fail.
+        whopper.io.set_io_errors_enabled(true);
 
         Ok(whopper)
     }
@@ -893,6 +916,11 @@ impl Whopper {
     /// Check if the simulation is complete (reached max steps or WAL limit).
     pub fn is_done(&self) -> bool {
         self.current_step >= self.max_steps
+    }
+
+    /// The number of I/O errors injected so far.
+    pub fn injected_io_error_count(&self) -> u64 {
+        self.io.injected_io_errors()
     }
 
     pub fn allocation_fault_count(&self) -> u64 {
@@ -1446,13 +1474,14 @@ impl Whopper {
         let exec_id = fiber.execution_id.take();
         let txn_id = fiber.txn_id;
 
-        // Drop the statement after taking its result.
-        fiber
-            .statement
-            .replace(None)
-            .unwrap()
-            .reset()
-            .expect("statement reset failed before restart");
+        // Drop the statement after taking its result. The reset drains the
+        // pending I/O of the statement, so an injected I/O error can come here.
+        if let Err(err) = fiber.statement.replace(None).unwrap().reset() {
+            assert!(
+                crate::io::is_injected_io_error(&err),
+                "statement reset failed before restart: {err:?}"
+            );
+        }
         let row_count = fiber.rows.len();
         fiber.rows.clear();
 
@@ -1548,6 +1577,9 @@ impl Whopper {
             self.context.fibers.len()
         );
 
+        // A restart must not fail, so it runs without injected I/O errors. The drained
+        // statements also run without them.
+        self.io.set_io_errors_enabled(false);
         self.drain_active_statements("reopen")?;
         // Close and drop all fiber connections to release database Arc references
         {
@@ -1592,6 +1624,7 @@ impl Whopper {
             self.context.fibers.len()
         );
         self.check_fts_after_reopen()?;
+        self.io.set_io_errors_enabled(true);
         Ok(())
     }
 

@@ -1,7 +1,6 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
 use crate::namespace::PUBLIC_NAMESPACE;
-use crate::schema_state::RECOVERED_TABLES;
 use turso_core::dialect::{
     CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
     ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
@@ -15,9 +14,10 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         returning_uses_table_name: false,
         cte_body_sees_queries_around_its_use: false,
         plain_with_query_sees_itself_and_later_queries: false,
-        // `oid` is not a rowid name either. User tables have no `oid` column since PostgreSQL
-        // 12, so `SELECT oid FROM t` fails with 42703.
-        row_id_names: &[],
+        // `rowid` and `oid` are ordinary names in PostgreSQL. User tables have no `oid` column
+        // since PostgreSQL 12, so `SELECT oid FROM t` fails with 42703.
+        row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
+        parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
     },
     queries: QueryFacts {
@@ -77,6 +77,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         upsert_rejects_row_written_by_same_statement: true,
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
+        insert_counts_generated_columns: true,
         converts_values_before_not_null: true,
         constraint_errors_show_values: true,
         // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
@@ -90,7 +91,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         supports_namespaces: true,
         catalog_namespace_name: Some("pg_catalog"),
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
-        state_tables: RECOVERED_TABLES,
         registers_engine_table_modules: false,
         binds_names_at_create: true,
     },

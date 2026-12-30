@@ -54,9 +54,8 @@ use crate::{
         execute::{
             OpAttachState, OpClearBtreeState, OpColumnState, OpDeleteState, OpDeleteSubState,
             OpDestroyState, OpIdxInsertState, OpInitCdcVersionState, OpInsertState,
-            OpInsertSubState, OpJournalModeState, OpNewRowidState, OpNoConflictState,
-            OpParseSchemaState, OpProgramState, OpSeekState, OpTransactionState,
-            VacuumIntoOpContext,
+            OpInsertSubState, OpJournalModeState, OpNewRowidState, OpParseSchemaState,
+            OpProgramState, OpSeekState, OpTransactionState, VacuumIntoOpContext,
         },
         hash_table::HashTable,
         metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, StatementMetrics},
@@ -637,12 +636,7 @@ impl Register {
             Register::Value(Value::Numeric(integer)) => {
                 *integer = Numeric::Float(val);
             }
-            Register::Value(other_value_kind) => {
-                *other_value_kind = Value::Numeric(Numeric::Float(val));
-            }
-            _ => {
-                *self = Register::Value(Value::Numeric(Numeric::Float(val)));
-            }
+            _ => self.set_value(Value::Numeric(Numeric::Float(val))),
         }
     }
 
@@ -703,15 +697,20 @@ impl Register {
         }
     }
 
-    /// Set the register to a generic Value, attempting to reuse backing allocation if compatible.
+    /// Set the register to a generic Value.
+    #[inline]
     pub(crate) fn set_value(&mut self, val: Value) {
         match self {
-            Register::Value(v) => {
-                *v = val;
+            Register::Value(plain @ (Value::Null | Value::Numeric(_))) => {
+                std::mem::forget(std::mem::replace(plain, val));
             }
-            _ => {
-                *self = Register::Value(val);
-            }
+            _ => set_value_over_other(self, val),
+        }
+
+        // less frequent cases kept out of line to keep stack frames small
+        #[inline(never)]
+        fn set_value_over_other(register: &mut Register, val: Value) {
+            *register = Register::Value(val);
         }
     }
 }
@@ -814,7 +813,6 @@ enum ActiveOpState {
     NewRowid(OpNewRowidState),
     IdxInsert(OpIdxInsertState),
     Insert(OpInsertState),
-    NoConflict(OpNoConflictState),
     Column(OpColumnState),
     Transaction(OpTransactionState),
     Attach(OpAttachState),
@@ -840,7 +838,6 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::NewRowid(_) => "NewRowid",
             ActiveOpState::IdxInsert(_) => "IdxInsert",
             ActiveOpState::Insert(_) => "Insert",
-            ActiveOpState::NoConflict(_) => "NoConflict",
             ActiveOpState::Column(_) => "Column",
             ActiveOpState::Transaction(_) => "Transaction",
             ActiveOpState::Attach(_) => "Attach",
@@ -970,14 +967,8 @@ impl ActiveOpStateSlot {
             sub_state: OpInsertSubState::MaybeCaptureRecord,
             route: None,
             old_record: None,
-            is_noop_update: false,
+            is_noop_update: None,
         }
-    );
-    active_state_accessor!(
-        no_conflict,
-        NoConflict,
-        OpNoConflictState,
-        OpNoConflictState::Start
     );
     active_state_accessor!(column, Column, OpColumnState, OpColumnState::Start);
     active_state_accessor!(
@@ -1208,7 +1199,7 @@ pub struct ProgramState {
     check_interval: u64,
     pub(crate) io_completions: Option<IOCompletions>,
     extension_state: crate::native_ext::ExtensionState,
-    pub pc: InsnReference,
+    pc: InsnReference,
     cursors: Vec<Option<Cursor>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
     /// cursors have no database id. Most statements have one cursor, which
@@ -1243,7 +1234,7 @@ pub struct ProgramState {
     pub(crate) query_deadline: Option<crate::MonotonicInstant>,
     /// Excludes new root statements while an explicit checkpoint is suspended.
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
-    pub parameters: Vec<Value>,
+    pub(crate) parameters: Vec<Value>,
     commit_state: CommitState,
     /// In-flight commit-state-machine for an autonomous sequence
     /// inner-tx. `Insn::SequenceCommitInnerTx` constructs this on first
@@ -1367,14 +1358,11 @@ pub struct ProgramState {
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
     uses_subjournal: bool,
-    /// Whether this statement is an active write inside an explicit transaction.
-    pub(crate) is_active_write: bool,
-    /// Whether this statement has passed a `Transaction` instruction and is
-    /// counted in `Connection::n_active_read_statements`.
-    is_active_read: bool,
-    /// Whether this statement is a DROP that has passed a `Transaction`
-    /// instruction and is counted in `Connection::n_active_destroy_statements`.
-    is_active_destroy: bool,
+    /// Present while this statement is the writer of its connection.
+    writing: Option<crate::connection::Writing>,
+    /// Present after this statement has passed a `Transaction` instruction,
+    /// while the connection counts it as a reader.
+    reading: Option<crate::connection::Reading>,
     /// Write activity on the main database when this statement became an
     /// active write; abort() compares against it to tell whether the
     /// statement wrote anything before failing.
@@ -1498,9 +1486,8 @@ impl ProgramState {
             hash_tables: None,
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
-            is_active_write: false,
-            is_active_read: false,
-            is_active_destroy: false,
+            writing: None,
+            reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
             has_stmt_transaction: false,
@@ -1518,11 +1505,13 @@ impl ProgramState {
         }
     }
 
-    pub fn set_register(&mut self, idx: usize, value: Register) {
+    #[cfg(test)]
+    fn set_register(&mut self, idx: usize, value: Register) {
         *self.registers.write(idx) = value;
     }
 
-    pub fn get_register(&self, idx: usize) -> &Register {
+    #[cfg(test)]
+    fn get_register(&self, idx: usize) -> &Register {
         &self.registers[idx]
     }
 
@@ -1642,9 +1631,14 @@ impl ProgramState {
             )
     }
 
-    pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
+    pub fn reset(
+        &mut self,
+        connection: &Connection,
+        max_registers: Option<usize>,
+        max_cursors: Option<usize>,
+    ) {
         turso_assert!(
-            !self.is_active_read && !self.is_active_destroy,
+            self.reading.is_none(),
             "resetting a statement still counted as an active reader"
         );
         turso_assert!(
@@ -1751,7 +1745,7 @@ impl ProgramState {
             self.ephemeral_temp_files.clear();
         }
         self.uses_subjournal = false;
-        self.is_active_write = false;
+        self.end_write(connection);
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;
@@ -1853,21 +1847,24 @@ impl ProgramState {
         self.index_methods.get_or_insert_with(Box::default)
     }
 
-    /// Removes this statement from the connection's counts of reading and
-    /// dropping statements. The next `Transaction` instruction counts it again.
-    pub(crate) fn stop_counting_as_reader(&mut self, connection: &Connection) {
-        if self.is_active_read {
-            connection
-                .n_active_read_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            self.is_active_read = false;
+    /// The connection no longer counts this statement as a reader. The next
+    /// `Transaction` instruction counts it again.
+    pub(crate) fn end_read(&mut self, connection: &Connection) {
+        if let Some(reading) = self.reading.take() {
+            reading.end(connection);
         }
-        if self.is_active_destroy {
-            connection
-                .n_active_destroy_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            self.is_active_destroy = false;
+    }
+
+    /// The connection no longer counts this statement as its writer.
+    pub(crate) fn end_write(&mut self, connection: &Connection) {
+        if let Some(writing) = self.writing.take() {
+            writing.end(connection);
         }
+    }
+
+    /// Returns true while this statement is the writer of its connection.
+    pub(crate) fn is_writing(&self) -> bool {
+        self.writing.is_some()
     }
 
     fn record_statement_change(&self) {
@@ -1899,14 +1896,10 @@ impl ProgramState {
         if is_already_committing {
             return true;
         }
-        let active_writers = connection.n_active_writes.load(Ordering::SeqCst);
-        turso_assert!(
-            active_writers <= 1,
-            "n_active_writes must be 0 or 1, got {active_writers}"
-        );
-        if self.is_active_write {
+        let connection_is_writing = connection.is_writing();
+        if self.is_writing() {
             turso_assert!(
-                active_writers == 1,
+                connection_is_writing,
                 "active writer state without an active writer count"
             );
         }
@@ -1924,9 +1917,9 @@ impl ProgramState {
             return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
-                && (self.is_active_write || active_writers == 0);
+                && (self.is_writing() || !connection_is_writing);
         }
-        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_active_write {
+        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_writing() {
             // Pager/WAL writers can finish while sibling readers remain
             // active, like SQLite commits when the halting statement is the
             // only writer (the nVdbeWrite check in sqlite3VdbeHalt). The
@@ -1949,14 +1942,14 @@ impl ProgramState {
             // active statement, like SQLite's btreeEndTransaction keeps the
             // transaction open while db->nVdbeRead > 1.
             return self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-                && active_writers == 0
+                && !connection_is_writing
                 && !attached_txn_open();
         }
         // This is the last active statement: finish its own transaction, or
         // an attached transaction a deferring sibling left behind — SQLite's
         // vdbeCommit visits every database on halt, so leftovers are closed
         // even by a statement that never started a transaction itself.
-        if active_writers != 0 {
+        if connection_is_writing {
             return false;
         }
         self.auto_txn_cleanup == TxnCleanup::RollbackTxn
@@ -2200,15 +2193,8 @@ impl ProgramState {
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
-        let ends_write_statement = self.is_active_write;
-        if self.is_active_write {
-            let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "ending a writer with {previous} active writer(s)"
-            );
-            self.is_active_write = false;
-        }
+        let ends_write_statement = self.is_writing();
+        self.end_write(connection);
         // A write statement that keeps its changes must have applied them to
         // the materialized views first (see
         // `Program::maintain_views_for_kept_changes`). Everything left in the
@@ -2693,7 +2679,7 @@ pub struct PreparedProgram {
     readonly: bool,
     /// Whether the program reads or writes a database file, like SQLite's
     /// `Vdbe.bIsReader`.
-    reads_database_file: bool,
+    pub(crate) reads_database_file: bool,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
     /// None when no types were worked out for the statement.
@@ -3572,7 +3558,7 @@ impl Program {
         // a sequence flush — keeping the commit within the vdbe async
         // contract.
         let mv_store = state.mv_store(connection).cloned();
-        return_if_io!(self.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false));
+        return_if_io!(self.commit_txn(connection, pager, state, mv_store.as_ref(), false));
         execute::index_method_on_transaction_committed_all(state, connection);
         // Apply deferred CDC state and reset CDC txn ID after successful commit
         if let Some(cdc_info) = state.pending_cdc_info.take() {
@@ -3756,6 +3742,12 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
+        // Most statements have no changes for views, and the runner makes a tracing span.
+        if matches!(state.view_delta_state, ViewDeltaApplyState::NotStarted)
+            && connection.transaction_changes.is_empty()
+        {
+            return Ok(IOResult::Done(()));
+        }
         match step_view_delta_batch(connection, &mut state.view_delta_state, rollback, pager)? {
             IOResult::IO(io) => Ok(IOResult::IO(io)),
             IOResult::Done(()) => {
@@ -3782,7 +3774,7 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
-        if !state.is_active_write || connection.transaction_changes.is_empty() {
+        if !state.is_writing() || connection.transaction_changes.is_empty() {
             return Ok(IOResult::Done(()));
         }
         self.apply_pending_view_deltas(state, false, connection, pager)
@@ -3791,7 +3783,7 @@ impl Program {
     fn commit_txn(
         &self,
         connection: &Arc<Connection>,
-        pager: Arc<Pager>,
+        pager: &Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: Option<&Arc<MvStore>>,
         rollback: bool,
@@ -3807,7 +3799,7 @@ impl Program {
         }
 
         // Apply any view deltas not already consumed at statement completion.
-        match self.apply_pending_view_deltas(program_state, rollback, connection, &pager)? {
+        match self.apply_pending_view_deltas(program_state, rollback, connection, pager)? {
             IOResult::IO(io) => return Ok(IOResult::IO(io)),
             IOResult::Done(_) => {}
         }
@@ -3882,11 +3874,10 @@ impl Program {
     fn commit_txn_wal(
         &self,
         connection: &Arc<Connection>,
-        pager: Arc<Pager>,
+        pager: &Arc<Pager>,
         program_state: &mut ProgramState,
         rollback: bool,
     ) -> IOResultOr<()> {
-        let connection = connection.clone();
         let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
         let tx_state = connection.get_tx_state();
         tracing::debug!(
@@ -3908,16 +3899,16 @@ impl Program {
                 ),
                 "invalid state for write commit step: {tx_state:?}"
             );
-            self.step_end_write_txn(&pager, &connection, program_state, rollback)
+            self.step_end_write_txn(pager, connection, program_state, rollback)
         } else if matches!(program_state.commit_state, CommitState::CommittingAttached) {
             // Re-entry after IO yield from attached pager commit.
-            match self.end_attached_write_txns(&connection, rollback)? {
+            match self.end_attached_write_txns(connection, rollback)? {
                 IOResult::Done(_) => {
                     program_state.commit_state = CommitState::Ready;
                     if pager.holds_read_lock() {
                         pager.end_read_tx();
                     }
-                    self.end_attached_read_txns(&connection);
+                    self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 IOResult::IO(io) => Ok(IOResult::IO(io)),
@@ -3925,7 +3916,7 @@ impl Program {
         } else if auto_commit {
             match tx_state {
                 TransactionState::Write { .. } => {
-                    self.step_end_write_txn(&pager, &connection, program_state, rollback)
+                    self.step_end_write_txn(pager, connection, program_state, rollback)
                 }
                 TransactionState::Read => {
                     connection.set_tx_state(TransactionState::None);
@@ -3933,7 +3924,7 @@ impl Program {
                     // independently of the main connection's transaction state.
                     // (e.g., UPDATE aux0.t SET ... only needs Read on main DB
                     // but holds a write lock on the attached pager.)
-                    match self.end_attached_write_txns(&connection, rollback)? {
+                    match self.end_attached_write_txns(connection, rollback)? {
                         IOResult::Done(_) => {}
                         IOResult::IO(io) => {
                             program_state.commit_state = CommitState::CommittingAttached;
@@ -3941,19 +3932,19 @@ impl Program {
                         }
                     }
                     pager.end_read_tx();
-                    self.end_attached_read_txns(&connection);
+                    self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::None | TransactionState::Pending { .. } => {
                     connection.set_tx_state(TransactionState::None);
-                    match self.end_attached_write_txns(&connection, rollback)? {
+                    match self.end_attached_write_txns(connection, rollback)? {
                         IOResult::Done(_) => {}
                         IOResult::IO(io) => {
                             program_state.commit_state = CommitState::CommittingAttached;
                             return Ok(IOResult::IO(io));
                         }
                     }
-                    self.end_attached_read_txns(&connection);
+                    self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::PendingUpgrade { .. } => {
@@ -3980,7 +3971,7 @@ impl Program {
     fn commit_txn_mvcc(
         &self,
         connection: &Arc<Connection>,
-        pager: Arc<Pager>,
+        pager: &Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: &Arc<MvStore>,
         rollback: bool,
@@ -4012,7 +4003,7 @@ impl Program {
             match self.step_end_mvcc_txn(state_machine, mv_store)? {
                 IOResult::Done(_) => {
                     assert!(state_machine.is_finalized());
-                    conn.end_committed_main_mvcc_tx(&pager);
+                    conn.end_committed_main_mvcc_tx(pager);
                     program_state.commit_state = CommitState::Ready;
                     // Fall through to attached phase
                 }
@@ -4337,7 +4328,7 @@ impl Program {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
-        crate::native_ext::abort_aggregates(&mut state.registers.write(..));
+        state.registers.clear_native_aggregates();
         state.explicit_checkpoint_guard = None;
         // PRAGMA journal_mode owns its MVCC checkpoint in active_op_state rather
         // than commit_state. Clean it before transaction abort logic inspects
@@ -4461,7 +4452,7 @@ impl Program {
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
-            let unfinished_writer = state.is_active_write;
+            let unfinished_writer = state.is_writing();
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 
@@ -5440,7 +5431,7 @@ mod tests {
             sub_state: OpInsertSubState::Seek,
             route: None,
             old_record: None,
-            is_noop_update: false,
+            is_noop_update: None,
         };
         state.seek_state = OpSeekState::MoveLast;
 
