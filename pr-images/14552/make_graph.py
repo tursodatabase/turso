@@ -34,7 +34,7 @@ x = L
 for key, name, width in (("main", "main", 50), ("new", "This pull request", 122), ("sqlite", "SQLite 3.50.2", 104)):
     o.append(f'<line x1="{x}" x2="{x+22}" y1="69" y2="69" stroke="{C[key]}" stroke-width="2" stroke-linecap="round"/><circle cx="{x+11}" cy="69" r="4" fill="{C[key]}"/>')
     text(x + 29, 73, name, 12.5, "ink"); x += 29 + width
-text(x, 73, "The labels compare this pull request with main.", 12.5)
+text(x, 73, "Labels: this pull request against main, for 1 row and for 100K rows", 12.5)
 for ri, (kind, noun, values) in enumerate(KINDS):
     top = TOP + ri * (PH + ROWGAP)
     ys = lambda us: top + PH - (math.log10(us) - Y0) / (Y1 - Y0) * PH
@@ -46,7 +46,7 @@ for ri, (kind, noun, values) in enumerate(KINDS):
             line(left, left + PW, ys(t), "grid")
             if ci == 0: text(L - 8, ys(t) + 4, f"{t:g} us" if t < 1000 else f"{t/1000:g} ms" if t < 1000000 else "1 s", anchor="end", extra=TAB)
         line(left, left + PW, top + PH, "axis")
-        for r, s in ((1, "1"), (100, "100"), (10000, "10K")): text(xs(r), top + PH + 17, s, anchor="middle", extra=TAB)
+        for r, s in ((1, "1"), (1000, "1K"), (100000, "100K")): text(xs(r), top + PH + 17, s, anchor="middle", extra=TAB)
         text(left + PW / 2, top + PH + 35, "Rows of t", 11.5, anchor="middle")
         for key in ("sqlite", "main", "new"):
             pts = [(xs(r), ys(D[(kind, r, n)][key])) for r in ROWS]
