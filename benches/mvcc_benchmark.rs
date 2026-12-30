@@ -6,12 +6,14 @@ use turso_sqlite::SqliteDialect;
 
 #[cfg(not(feature = "codspeed"))]
 use criterion::{
-    async_executor::FuturesExecutor, criterion_group, criterion_main, Criterion, Throughput,
+    async_executor::FuturesExecutor, criterion_group, criterion_main, Bencher, Criterion,
+    Throughput,
 };
 
 #[cfg(feature = "codspeed")]
 use codspeed_criterion_compat::{
-    async_executor::FuturesExecutor, criterion_group, criterion_main, Criterion, Throughput,
+    async_executor::FuturesExecutor, criterion_group, criterion_main, Bencher, Criterion,
+    Throughput,
 };
 
 use turso_core::mvcc::clock::MvccClock;
@@ -369,8 +371,8 @@ fn run_to_completion(db: &Arc<Database>, stmt: &mut Statement) {
             // Drain the RETURNING rows.
             StepResult::Row => {}
             StepResult::Done => break,
-            StepResult::Busy => panic!("huge multi-write batch insert returned Busy"),
-            StepResult::Interrupt => panic!("huge multi-write batch insert was interrupted"),
+            StepResult::Busy => panic!("the benchmark statement returned Busy"),
+            StepResult::Interrupt => panic!("the benchmark statement was interrupted"),
         }
     }
 }
@@ -453,10 +455,372 @@ fn bench_huge_multi_write_rowid(c: &mut Criterion) {
     run_huge_multi_write(c, "mvcc-huge-multi-write-rowid", GhostPlacement::RowidProbe);
 }
 
+/// Rows that one transaction of [`bench_foreign_key_child_insert`] writes.
+const FK_ROWS_PER_TXN: i64 = 100;
+/// Parent rows of [`bench_foreign_key_child_insert`]. The child rows of one
+/// transaction have different parent rows.
+const FK_PARENTS: i64 = 1_000;
+/// Transactions that [`bench_foreign_key_child_insert`] runs on one database.
+/// Then it makes a new database, so that the committed rows stay bounded.
+const FK_TXNS_PER_DB: u64 = 200;
+
+/// Child inserts with a foreign key check: one transaction inserts 100 child
+/// rows with one statement each, and commits. Each insert probes its parent
+/// key and records the key that it read, so a change of the cost to record
+/// shows in the cases with foreign keys on. With foreign keys off, the inserts
+/// run no foreign key check and record nothing. These cases are the control:
+/// their difference from the cases with foreign keys on is the check and its
+/// record together. No other transaction writes the parent table, so COMMIT
+/// does not look at the keys again.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_foreign_key_child_insert(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc-foreign-key-child-insert");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(FK_ROWS_PER_TXN as u64));
+
+    for (key, insert) in [
+        ("rowid", "INSERT INTO child VALUES (?1, ?2, NULL)"),
+        ("unique", "INSERT INTO child VALUES (?1, NULL, 'k' || ?2)"),
+    ] {
+        for (foreign_keys, setting) in [(true, "on"), (false, "off")] {
+            group.bench_function(format!("key={key}/foreign_keys={setting}"), |b| {
+                measure_on_fresh_state(
+                    b,
+                    FK_TXNS_PER_DB,
+                    || ChildWriter::new(insert, foreign_keys),
+                    ChildWriter::insert_children,
+                );
+            });
+        }
+    }
+
+    group.finish();
+}
+
+/// The cost of the COMMIT check of a probed parent key: a transaction that
+/// inserted one child row commits, after the parent row got new versions that
+/// its snapshot does not have. COMMIT reads each version of the parent row to
+/// see that the row is still there. With no new version, COMMIT does not look
+/// at the key.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_foreign_key_commit_after_parent_updates(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc-foreign-key-commit-after-parent-updates");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(1));
+
+    for newer_versions in [0, 1_000] {
+        group.bench_function(format!("newer_parent_versions={newer_versions}"), |b| {
+            measure_on_fresh_state(
+                b,
+                OldSnapshotWriters::COUNT,
+                || {
+                    OldSnapshotWriters::new(
+                        ChildIndexes::No,
+                        "INSERT INTO child VALUES (?1, 1, NULL)",
+                        |db| {
+                            let mut update = db
+                                .conn
+                                .prepare("UPDATE parent SET n = n + 1 WHERE id = 1")
+                                .unwrap();
+
+                            for _ in 0..newer_versions {
+                                run(db, &mut update, &[]);
+                            }
+                        },
+                    )
+                },
+                OldSnapshotWriters::commit,
+            );
+        });
+    }
+
+    group.finish();
+}
+
+/// The cost of the COMMIT check of the child rows of a parent key: a
+/// transaction that deleted one parent row commits, after another transaction
+/// added child rows of other parent rows. With indexes on the child keys,
+/// COMMIT looks up the keys of the deleted row in the indexes. Without them,
+/// COMMIT compares each new row of the child table with the keys, so its time
+/// grows with the number of new child rows. With no new child row, COMMIT does
+/// not look at the child table.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_foreign_key_commit_after_parent_delete(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc-foreign-key-commit-after-parent-delete");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(1));
+
+    for (child_indexes, setting) in [(ChildIndexes::Yes, "yes"), (ChildIndexes::No, "no")] {
+        for new_child_rows in [0, OldSnapshotWriters::PARENTS_WITH_CHILDREN] {
+            group.bench_function(
+                format!("child_indexes={setting}/new_child_rows={new_child_rows}"),
+                |b| {
+                    measure_on_fresh_state(
+                        b,
+                        OldSnapshotWriters::COUNT,
+                        || {
+                            OldSnapshotWriters::new(
+                                child_indexes,
+                                "DELETE FROM parent WHERE id = ?1",
+                                |db| {
+                                    // The first COUNT parent rows get no child
+                                    // row.
+                                    db.connect(false)
+                                        .execute(format!(
+                                            "INSERT INTO child SELECT id, id, 'k' || id FROM parent \
+                                             WHERE id > {} LIMIT {new_child_rows}",
+                                            OldSnapshotWriters::COUNT
+                                        ))
+                                        .unwrap();
+                                },
+                            )
+                        },
+                        OldSnapshotWriters::commit,
+                    );
+                },
+            );
+        }
+    }
+
+    group.finish();
+}
+
+/// Runs `run` once for each iteration on a state that `setup` makes, and
+/// measures only `run`. `run` gets the number of the iteration on this state.
+/// After `runs_per_state` iterations, `setup` makes a new state.
+///
+/// codspeed-criterion-compat does not run the closure of `iter_custom`, so a
+/// CodSpeed build makes one state before `iter`, which calls its closure only
+/// a few times.
+fn measure_on_fresh_state<S>(
+    b: &mut Bencher<'_>,
+    runs_per_state: u64,
+    setup: impl Fn() -> S,
+    mut run: impl FnMut(&mut S, u64),
+) {
+    #[cfg(feature = "codspeed")]
+    {
+        let mut state = setup();
+        let mut iteration = 0;
+        b.iter(|| {
+            assert!(iteration < runs_per_state, "the state is used up");
+            run(&mut state, iteration);
+            iteration += 1;
+        });
+    }
+    #[cfg(not(feature = "codspeed"))]
+    b.iter_custom(|iters| {
+        let mut total = Duration::ZERO;
+        let mut state = None;
+
+        for iteration in 0..iters {
+            let run_on_state = iteration % runs_per_state;
+
+            if run_on_state == 0 {
+                // Drop the old state first, so that one database is in memory.
+                drop(state.take());
+                state = Some(setup());
+            }
+
+            let state = state.as_mut().expect("the first iteration makes a state");
+            let start = Instant::now();
+            run(state, run_on_state);
+            total += start.elapsed();
+        }
+
+        total
+    });
+}
+
+/// A connection that inserts child rows.
+struct ChildWriter {
+    db: ForeignKeyDb,
+    _conn: Arc<Connection>,
+    begin: Statement,
+    insert: Statement,
+    commit: Statement,
+}
+
+impl ChildWriter {
+    /// `insert` takes the id of the child row and the id of its parent row.
+    fn new(insert: &str, foreign_keys: bool) -> Self {
+        let db = ForeignKeyDb::new(FK_PARENTS, ChildIndexes::No);
+        let conn = db.connect(foreign_keys);
+
+        Self {
+            begin: conn.prepare("BEGIN CONCURRENT").unwrap(),
+            insert: conn.prepare(insert).unwrap(),
+            commit: conn.prepare("COMMIT").unwrap(),
+            _conn: conn,
+            db,
+        }
+    }
+
+    /// Transaction number `txn` on this database: it inserts
+    /// [`FK_ROWS_PER_TXN`] child rows, each of another parent row.
+    fn insert_children(&mut self, txn: u64) {
+        run(&self.db, &mut self.begin, &[]);
+        let first_id = txn as i64 * FK_ROWS_PER_TXN;
+
+        for id in first_id..first_id + FK_ROWS_PER_TXN {
+            run(&self.db, &mut self.insert, &[id, id % FK_PARENTS + 1]);
+        }
+
+        run(&self.db, &mut self.commit, &[]);
+    }
+}
+
+/// Open transactions that took their snapshot before another connection wrote,
+/// and that wrote after it. Only the COMMIT of each one is measured.
+struct OldSnapshotWriters {
+    db: ForeignKeyDb,
+    commits: Vec<OldSnapshotCommit>,
+}
+
+struct OldSnapshotCommit {
+    _conn: Arc<Connection>,
+    commit: Statement,
+}
+
+impl OldSnapshotWriters {
+    /// The number of open transactions. Each one is measured once.
+    const COUNT: u64 = 64;
+    /// The parent rows that can get a child row from the other connection.
+    const PARENTS_WITH_CHILDREN: i64 = 1_000;
+
+    /// Each transaction runs `write` with its number, from 1, after
+    /// `others_write` wrote on another connection.
+    fn new(
+        child_indexes: ChildIndexes,
+        write: &str,
+        others_write: impl FnOnce(&ForeignKeyDb),
+    ) -> Self {
+        let db = ForeignKeyDb::new(
+            Self::COUNT as i64 + Self::PARENTS_WITH_CHILDREN,
+            child_indexes,
+        );
+        let conns: Vec<_> = (0..Self::COUNT)
+            .map(|_| {
+                let conn = db.connect(true);
+                db.begin_with_snapshot(&conn);
+                conn
+            })
+            .collect();
+        others_write(&db);
+        let commits = conns
+            .into_iter()
+            .zip(1..)
+            .map(|(conn, txn)| {
+                let mut write = conn.prepare(write).unwrap();
+                run(&db, &mut write, &[txn]);
+
+                OldSnapshotCommit {
+                    commit: conn.prepare("COMMIT").unwrap(),
+                    _conn: conn,
+                }
+            })
+            .collect();
+
+        Self { db, commits }
+    }
+
+    /// Commits transaction number `txn`, from 0.
+    fn commit(&mut self, txn: u64) {
+        run(&self.db, &mut self.commits[txn as usize].commit, &[]);
+    }
+}
+
+/// Whether the child table has an index on each of its foreign keys.
+#[derive(Clone, Copy)]
+enum ChildIndexes {
+    Yes,
+    No,
+}
+
+/// A fresh MVCC database with `parents` rows in `parent`. A row of `child`
+/// references a parent row by its rowid (`parent_id`) or by its UNIQUE key
+/// (`parent_code`).
+struct ForeignKeyDb {
+    db: Arc<Database>,
+    conn: Arc<Connection>,
+}
+
+impl ForeignKeyDb {
+    fn new(parents: i64, child_indexes: ChildIndexes) -> Self {
+        let io = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        // Keep every row version in the MvStore, so that the benchmarks measure
+        // the versions and not checkpoint I/O.
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.wal_auto_actions_disable();
+        conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, n INTEGER)")
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+             parent_id INTEGER REFERENCES parent(id), parent_code TEXT REFERENCES parent(code))",
+        )
+        .unwrap();
+
+        match child_indexes {
+            ChildIndexes::Yes => {
+                conn.execute("CREATE INDEX child_parent_id ON child(parent_id)")
+                    .unwrap();
+                conn.execute("CREATE INDEX child_parent_code ON child(parent_code)")
+                    .unwrap();
+            }
+            ChildIndexes::No => {}
+        }
+
+        conn.execute(format!(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < {parents}) \
+             INSERT INTO parent SELECT i, 'k' || i, 0 FROM seq"
+        ))
+        .unwrap();
+
+        Self { db, conn }
+    }
+
+    /// A new connection with foreign keys on or off.
+    fn connect(&self, foreign_keys: bool) -> Arc<Connection> {
+        let conn = self
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.set_foreign_keys_enabled(foreign_keys);
+        conn
+    }
+
+    /// Starts a concurrent transaction on `conn`, with its snapshot. A
+    /// transaction takes its snapshot at its first statement.
+    fn begin_with_snapshot(&self, conn: &Arc<Connection>) {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        let mut read = conn.prepare("SELECT count(*) FROM parent").unwrap();
+        run(self, &mut read, &[]);
+    }
+}
+
+/// Runs `stmt` with the parameters `params`, and resets it.
+fn run(db: &ForeignKeyDb, stmt: &mut Statement, params: &[i64]) {
+    for (position, param) in (1..).zip(params) {
+        let position = NonZeroUsize::new(position).expect("positions start at 1");
+        stmt.bind_at(position, Value::from_i64(*param)).unwrap();
+    }
+
+    run_to_completion(&db.db, stmt);
+    stmt.reset().unwrap();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench, bench_huge_multi_write, bench_huge_multi_write_rowid
+    targets = bench, bench_huge_multi_write, bench_huge_multi_write_rowid,
+        bench_foreign_key_child_insert, bench_foreign_key_commit_after_parent_updates,
+        bench_foreign_key_commit_after_parent_delete
 }
 
 criterion_main!(benches);
