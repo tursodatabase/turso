@@ -286,7 +286,7 @@ pub(super) fn emit_sequence_function(
     let mangled_seq_name = resolver.mangle_name(namespace, normalized_name);
 
     program.begin_write_on_database(database_id, resolver)?;
-    program.mark_multi_write();
+    program.mark_extra_write();
 
     if is_nextval {
         // nextval() can fail at runtime with SequenceExhausted. It emits

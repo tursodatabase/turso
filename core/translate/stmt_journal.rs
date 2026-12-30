@@ -230,11 +230,13 @@ pub(super) fn set_insert_stmt_journal_flags(
         );
 
     // A DO UPDATE arm writes its row only after all constraint checks, like an
-    // UPDATE of one row. Its foreign key actions can write more rows. Change
-    // data capture writes a record after the row, and this record can be too
-    // large.
+    // UPDATE of one row. But its triggers and foreign key actions can write
+    // more rows, and nextval() writes the state of the sequence before the row.
+    // Change data capture writes a record after the row, and this record can be
+    // too large.
     let captures_changes = program.capture_data_changes_info().is_some();
-    let upsert_is_multi_write = has_upsert && captures_changes || has_upsert_do_update && has_fks;
+    let upsert_is_multi_write = has_upsert && (captures_changes || program.has_extra_write())
+        || has_upsert_do_update && has_fks;
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers

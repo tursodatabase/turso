@@ -1089,37 +1089,43 @@ fn failed_upsert_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Res
     Ok(())
 }
 
-/// The rollback of a statement journal ends the open SELECTs of the connection. A failed upsert of
-/// one row has no journal and nothing to undo, so an open SELECT returns all of its rows.
+/// The rollback of a statement journal ends the open SELECTs of the connection. These statements
+/// write one row, so they have no journal and nothing to undo. An open SELECT returns all of its
+/// rows after them.
 #[turso_macros::test(mvcc)]
-fn open_select_continues_after_a_failed_upsert_of_one_row(
+fn open_select_continues_after_a_failed_statement_without_a_journal(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE SEQUENCE q")?;
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)")?;
     conn.execute("CREATE TABLE s(id INTEGER PRIMARY KEY)")?;
     conn.execute("INSERT INTO t VALUES(1, 1), (2, 2), (3, 3)")?;
     conn.execute("INSERT INTO s VALUES(1), (2), (3)")?;
-    for sql in ["SELECT id FROM t", "SELECT id FROM s"] {
-        conn.execute("BEGIN")?;
-        conn.execute("UPDATE t SET a = 30 WHERE id = 3")?;
-        let mut select = conn.prepare(sql)?;
-        let mut ids = Vec::new();
-        select.run_with_row_callback(|row| {
-            if ids.is_empty() {
-                let err = conn
-                    .execute("INSERT INTO t VALUES(1, 9) ON CONFLICT(id) DO UPDATE SET a = 2")
-                    .expect_err("the DO UPDATE has a UNIQUE conflict");
-                assert!(
-                    format!("{err}").contains("UNIQUE constraint failed: t.a"),
-                    "{err}"
-                );
-            }
-            ids.push(row.get::<i64>(0)?);
-            Ok(())
-        })?;
-        assert_eq!(ids, vec![1, 2, 3], "{sql}");
-        conn.execute("ROLLBACK")?;
+    for failing in [
+        "INSERT INTO t VALUES(1, 9) ON CONFLICT(id) DO UPDATE SET a = 2",
+        "INSERT INTO t VALUES(nextval('q') + 9, 2)",
+        "UPDATE t SET a = nextval('q') * 0 + 2 WHERE id = 1",
+    ] {
+        for sql in ["SELECT id FROM t", "SELECT id FROM s"] {
+            conn.execute("BEGIN")?;
+            conn.execute("UPDATE t SET a = 30 WHERE id = 3")?;
+            let mut select = conn.prepare(sql)?;
+            let mut ids = Vec::new();
+            select.run_with_row_callback(|row| {
+                if ids.is_empty() {
+                    let err = conn.execute(failing).expect_err("a = 2 has a conflict");
+                    assert!(
+                        format!("{err}").contains("UNIQUE constraint failed: t.a"),
+                        "{failing}: {err}"
+                    );
+                }
+                ids.push(row.get::<i64>(0)?);
+                Ok(())
+            })?;
+            assert_eq!(ids, vec![1, 2, 3], "{failing}: {sql}");
+            conn.execute("ROLLBACK")?;
+        }
     }
     Ok(())
 }
@@ -1189,13 +1195,13 @@ fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
 // ──────────────────────────────────────────────────────────
 
 /// `nextval()` compiles to custom bytecode (`SequenceComputeNext`) instead of
-/// `Insn::Function`, so it must taint `may_abort` explicitly. It also writes the
-/// state of the sequence before the statement writes its row, so it must mark
-/// the statement as multi-write. Every statement that calls `nextval()` —
-/// directly, through a column DEFAULT, or inside a trigger — must require a
-/// statement journal, also a statement that writes one row.
+/// `Insn::Function`, so it must taint `may_abort` explicitly. Every multi-write
+/// statement that calls `nextval()` — directly, through a column DEFAULT, or
+/// inside a trigger — must require a statement journal, while a single-row
+/// INSERT without triggers and without ON CONFLICT still skips it (matching
+/// `Insn::Function`).
 #[turso_macros::test(mvcc)]
-fn nextval_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
+fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.execute("CREATE SEQUENCE s MAXVALUE 2")?;
     conn.execute("CREATE TABLE t(a)")?;
@@ -1230,11 +1236,23 @@ fn nextval_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<
         "DELETE FROM t WHERE nextval('s') > 0"
     ));
     assert!(needs_stmt_journal(&conn, "INSERT INTO t_trig VALUES (1)"));
-    assert!(needs_stmt_journal(
+    assert!(!needs_stmt_journal(
         &conn,
         "INSERT INTO t VALUES (nextval('s'))"
     ));
-    assert!(needs_stmt_journal(&conn, "INSERT INTO t_def(b) VALUES (1)"));
+    // The write of the sequence comes before the write of the row.
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (nextval('s')) ON CONFLICT DO NOTHING"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t_def(b) VALUES (1) ON CONFLICT DO NOTHING"
+    ));
+    assert!(!needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING"
+    ));
     Ok(())
 }
 
@@ -1268,11 +1286,10 @@ fn failed_immediate_foreign_key_leaves_no_deferred_violation(
     Ok(())
 }
 
-/// `nextval()` and `setval()` write the state of the sequence before the statement writes its row.
-/// If the statement fails after this write, only the changes of this statement are undone. The
-/// transaction keeps the changes of its earlier statements.
+/// `nextval()` and `setval()` write the state of the sequence before an upsert writes its row. If
+/// the upsert fails after this write, the transaction keeps the changes of its earlier statements.
 #[turso_macros::test(mvcc)]
-fn error_after_a_sequence_write_undoes_only_the_statement(
+fn upsert_error_after_a_sequence_write_undoes_only_the_upsert(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -1280,23 +1297,23 @@ fn error_after_a_sequence_write_undoes_only_the_statement(
     conn.execute("CREATE TABLE t(x UNIQUE, y, z)")?;
     conn.execute("INSERT INTO t VALUES (1, 0, 0)")?;
 
-    for statement in [
-        "INSERT INTO t VALUES (2, nextval('s'), abs(-9223372036854775807 - 1))",
-        "INSERT INTO t VALUES (2, setval('s', 5), abs(-9223372036854775807 - 1))",
-        "INSERT INTO t VALUES (1, nextval('s'), 0)",
-        "INSERT INTO t VALUES (1, 0, 0) ON CONFLICT(x) DO UPDATE \
-         SET z = nextval('s'), y = abs(-9223372036854775807 - 1)",
-        "UPDATE t SET z = nextval('s'), y = abs(-9223372036854775807 - 1) WHERE rowid = 1",
-        "DELETE FROM t WHERE rowid = 1 AND nextval('s') > 0 AND abs(-9223372036854775807 - 1)",
+    let failing = "abs(-9223372036854775807 - 1)";
+    for upsert in [
+        format!("INSERT INTO t VALUES (2, nextval('s'), {failing}) ON CONFLICT DO NOTHING"),
+        format!("INSERT INTO t VALUES (2, setval('s', 5), {failing}) ON CONFLICT DO NOTHING"),
+        format!(
+            "INSERT INTO t VALUES (1, 0, 0) ON CONFLICT(x) DO UPDATE \
+             SET z = nextval('s'), y = {failing}"
+        ),
     ] {
         conn.execute("BEGIN")?;
         conn.execute("INSERT INTO t VALUES (10, 0, 0)")?;
-        assert!(conn.execute(statement).is_err(), "{statement}");
+        assert!(conn.execute(&upsert).is_err(), "{upsert}");
         conn.execute("COMMIT")?;
         assert_eq!(
             query_rows(&conn, "SELECT x, y, z FROM t ORDER BY x"),
             vec!["1|0|0", "10|0|0"],
-            "{statement}"
+            "{upsert}"
         );
         conn.execute("DELETE FROM t WHERE x = 10")?;
     }
