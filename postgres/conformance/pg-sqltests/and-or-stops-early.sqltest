@@ -94,3 +94,15 @@ expect {
     2|0|1|1|0
     3|0|1|0|1
 }
+
+test condition-of-do-update-stops-early {
+    CREATE TABLE u (id int PRIMARY KEY, a int);
+    INSERT INTO u VALUES (1, 0), (2, 1), (3, NULL);
+    INSERT INTO u VALUES (1, 9), (2, 9), (3, 9) ON CONFLICT (id) DO UPDATE SET a = excluded.a WHERE u.a > 0 AND 1 / u.a > 0;
+    SELECT * FROM u ORDER BY id;
+}
+expect {
+    1|0
+    2|9
+    3|
+}
