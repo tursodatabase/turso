@@ -290,6 +290,18 @@ impl From<&LimboError> for ErrorReport {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
         }
+
+        if let LimboError::ReadWriteConflict { table } = error {
+            report.message =
+                "could not serialize access due to read/write dependencies among transactions"
+                    .into();
+            report.detail = table.as_ref().map(|table| {
+                format!(
+                    "Another transaction changed table \"{table}\", which this transaction read."
+                )
+            });
+        }
+
         if let LimboError::Interrupt = error {
             // A cancel request. A timeout gets `Error::statement_timeout` instead.
             report.message = "canceling statement due to user request".into();
@@ -571,6 +583,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
             ERRCODE_INVALID_TRANSACTION_STATE
         }
         LimboError::WriteWriteConflict
+        | LimboError::ReadWriteConflict { .. }
         | LimboError::BusySnapshot
         | LimboError::CommitDependencyAborted
         | LimboError::SchemaConflict
@@ -754,6 +767,10 @@ mod tests {
             (LimboError::Interrupt, ERRCODE_QUERY_CANCELED),
             (
                 LimboError::WriteWriteConflict,
+                ERRCODE_T_R_SERIALIZATION_FAILURE,
+            ),
+            (
+                LimboError::ReadWriteConflict { table: None },
                 ERRCODE_T_R_SERIALIZATION_FAILURE,
             ),
             (LimboError::BusySnapshot, ERRCODE_T_R_SERIALIZATION_FAILURE),
