@@ -16922,7 +16922,7 @@ pub(super) fn op_drop_column(
         namespace,
         table,
         column_index,
-        dialect_sql,
+        stored_definition,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -16963,7 +16963,7 @@ pub(super) fn op_drop_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
-                btree.dialect_sql.clone_from(dialect_sql);
+                btree.stored_definition.clone_from(stored_definition);
                 btree.columns_mut().remove(*column_index);
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
@@ -17117,7 +17117,7 @@ pub(super) fn op_set_column(
             &dialect,
             &conn.syms.read(),
             |btree, _| {
-                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.stored_definition.clone_from(&data.stored_definition);
                 let mut columns = btree.columns_mut();
                 if data.column_index == columns.len() {
                     columns.try_push(data.column.clone())?;
@@ -17307,7 +17307,7 @@ pub(super) fn op_alter_column(
                     }
                     Some(new_column) => {
                         turso_assert!(
-                            btree.dialect_sql.is_none(),
+                            !btree.stored_definition.is_dialect_text(),
                             "ALTER COLUMN is refused for a table whose text the dialect wrote"
                         );
                         btree.columns_mut()[*column_index] = new_column.clone();
@@ -17621,7 +17621,7 @@ pub(super) fn op_add_constraint(
             &dialect,
             &connection.syms.read(),
             |btree, _| {
-                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.stored_definition.clone_from(&data.stored_definition);
                 btree.unique_sets = unique_sets;
                 btree.foreign_keys = foreign_keys;
                 btree.check_constraints = check_constraints;

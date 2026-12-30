@@ -10,6 +10,7 @@ use turso_core::io::PlatformIO;
 use turso_core::native_ext::VirtualTable;
 use turso_core::native_ext::VirtualTableCursor;
 use turso_core::native_ext::VirtualTableModule;
+use turso_core::schema::stored_text::StoredDefinition;
 use turso_core::schema::BTreeTable;
 use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
@@ -976,7 +977,7 @@ impl Dialect for OwnTextDialect {
         let own = sql.strip_prefix(Self::PREFIX);
         let mut table = BTreeTable::from_stored_sql(self, own.unwrap_or(sql), root_page, false)?;
         if own.is_some() {
-            table.dialect_sql = Some(sql.into());
+            table.stored_definition = StoredDefinition::dialect_text(sql);
         }
         Ok(table)
     }

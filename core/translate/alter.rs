@@ -954,7 +954,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     table: btree.name.key(),
                     column_index: dropped_index,
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1247,7 +1247,7 @@ pub(super) fn translate_alter_table(
                     column,
                     check_constraints: btree.check_constraints.to_vec(),
                     foreign_keys: btree.foreign_keys.to_vec(),
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1388,7 +1388,7 @@ pub(super) fn translate_alter_table(
 
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
-                    if btree.dialect_sql.is_some() {
+                    if btree.stored_definition.is_dialect_text() {
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -1947,13 +1947,9 @@ fn rewrite_stored_sql(
 ) -> Result<Option<BTreeTable>> {
     let dialect = resolver.catalog.dialect.as_ref();
     btree.rewrite_dialect_sql(dialect, change)?;
-    let Some(sql) = &btree.dialect_sql else {
-        return Ok(None);
-    };
-    let read = resolver.with_schema(database_id, |schema| {
-        dialect.parse_table_sql(schema, sql, btree.root_page)
-    })?;
-    Ok(Some(read))
+    resolver.with_schema(database_id, |schema| {
+        btree.read_dialect_sql(dialect, schema)
+    })
 }
 
 /// Translates `ALTER COLUMN ... SET/DROP DEFAULT` and `SET/DROP NOT NULL`. SET NOT NULL
@@ -2046,7 +2042,7 @@ fn translate_change_column(
             column,
             check_constraints: btree.check_constraints.to_vec(),
             foreign_keys: btree.foreign_keys.to_vec(),
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2258,7 +2254,7 @@ fn translate_add_constraint(
             foreign_keys: loaded.foreign_keys,
             check_constraints: loaded.check_constraints,
             automatic_index: automatic_index_data,
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
