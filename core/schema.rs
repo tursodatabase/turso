@@ -253,8 +253,8 @@ impl SchemaRowsPart {
     }
 }
 
-/// The indexes and views that [`Schema::handle_schema_row`] met in the schema
-/// rows. They are built after all rows are read, by
+/// The indexes and views that the catalog met in the schema rows. They are built
+/// after all rows are read, by
 /// [`Schema::populate_views_then_indices`].
 #[derive(Clone)]
 pub struct UnbuiltViewsAndIndexes {
@@ -271,6 +271,66 @@ impl Default for UnbuiltViewsAndIndexes {
             from_sql_indexes: crate::alloc::vec![],
             automatic_indices: HashMap::default(),
             views: UnbuiltViews::default(),
+        }
+    }
+}
+
+impl UnbuiltViewsAndIndexes {
+    /// Notes the index of the `sqlite_schema` row with the name `name`, on the table
+    /// `table_name`, with the root page `root_page`. `sql` is the `CREATE INDEX`
+    /// statement of the row. It is None for an automatic index, which a PRIMARY KEY or
+    /// a UNIQUE constraint of the table describes.
+    pub(crate) fn add_stored_index(
+        &mut self,
+        name: &str,
+        table_name: &str,
+        root_page: i64,
+        sql: Option<&str>,
+    ) {
+        match sql {
+            Some(sql) => {
+                self.from_sql_indexes.push(UnparsedFromSqlIndex {
+                    table_name: table_name.to_string(),
+                    root_page,
+                    sql: sql.to_string(),
+                });
+            }
+            None => {
+                // Automatic index on primary key and/or unique constraint, e.g.
+                // table|foo|foo|2|CREATE TABLE foo (a text PRIMARY KEY, b)
+                // index|sqlite_autoindex_foo_1|foo|3|
+                let index_name = name.to_string();
+                let table_name = table_name.to_string();
+
+                // Check if this is an index for a DBSP state table
+                if table_name.starts_with(DBSP_TABLE_PREFIX) {
+                    // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
+                    let suffix = table_name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
+
+                    // Parse version and view name (format: "<version>_<viewname>")
+                    if let Some(underscore_pos) = suffix.find('_') {
+                        let version_str = &suffix[..underscore_pos];
+                        let view_name = &suffix[underscore_pos + 1..];
+
+                        // Record the root regardless of version, for the same reason
+                        // as [Schema::add_stored_table] does for the state table's root.
+                        if version_str.parse::<u32>().is_ok() {
+                            self.views
+                                .dbsp_state_index_roots
+                                .insert(view_name.to_string(), root_page);
+                        }
+                    }
+                } else {
+                    match self.automatic_indices.entry(table_name) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(vec![(index_name, root_page)]);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            e.get_mut().push((index_name, root_page));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -3607,7 +3667,6 @@ impl Schema {
         &mut self,
         ty: &str,
         name: &str,
-        table_name: &str,
         root_page: i64,
         maybe_sql: Option<&str>,
         unbuilt: &mut UnbuiltViewsAndIndexes,
@@ -3623,57 +3682,10 @@ impl Schema {
     ) -> Result<()> {
         let rules = self.ident_rules;
         match ty {
-            // The catalog builds a table from what it stores for the row.
-            "table" => unreachable!(
-                "the catalog adds the table {name} with Schema::add_stored_table or Schema::add_stored_virtual_table"
-            ),
-            "index" => {
-                match maybe_sql {
-                    Some(sql) => {
-                        unbuilt.from_sql_indexes.push(UnparsedFromSqlIndex {
-                            table_name: table_name.to_string(),
-                            root_page,
-                            sql: sql.to_string(),
-                        });
-                    }
-                    None => {
-                        // Automatic index on primary key and/or unique constraint, e.g.
-                        // table|foo|foo|2|CREATE TABLE foo (a text PRIMARY KEY, b)
-                        // index|sqlite_autoindex_foo_1|foo|3|
-                        let index_name = name.to_string();
-                        let table_name = table_name.to_string();
-
-                        // Check if this is an index for a DBSP state table
-                        if table_name.starts_with(DBSP_TABLE_PREFIX) {
-                            // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
-                            let suffix = table_name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
-
-                            // Parse version and view name (format: "<version>_<viewname>")
-                            if let Some(underscore_pos) = suffix.find('_') {
-                                let version_str = &suffix[..underscore_pos];
-                                let view_name = &suffix[underscore_pos + 1..];
-
-                                // Record the root regardless of version, for the
-                                // same reason as the state table's own root above.
-                                if version_str.parse::<u32>().is_ok() {
-                                    unbuilt
-                                        .views
-                                        .dbsp_state_index_roots
-                                        .insert(view_name.to_string(), root_page);
-                                }
-                            }
-                        } else {
-                            match unbuilt.automatic_indices.entry(table_name) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    e.insert(vec![(index_name, root_page)]);
-                                }
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    e.get_mut().push((index_name, root_page));
-                                }
-                            }
-                        }
-                    }
-                }
+            // The catalog adds a table and an index itself: [Schema::add_stored_table],
+            // [Schema::add_stored_virtual_table], [UnbuiltViewsAndIndexes::add_stored_index].
+            "table" | "index" => {
+                unreachable!("the catalog adds the {ty} {name} with a method of its own")
             }
             "view" => {
                 use crate::ast::{Cmd, Stmt};
