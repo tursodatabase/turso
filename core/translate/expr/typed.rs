@@ -361,6 +361,7 @@ pub(super) fn translate_typed_node(
                         program,
                         referenced_tables,
                         condition,
+                        ConditionKind::Operand,
                         next,
                         resolver,
                     )?;

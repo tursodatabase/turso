@@ -53,7 +53,8 @@ use crate::{
         },
         expr::{
             bind_names_and_subqueries, emit_table_column, emit_typed_constraint_values_output,
-            translate_expr_no_constant_opt, translate_jump_if_not_true, NoConstantOptReason,
+            translate_expr_no_constant_opt, translate_jump_if_not_true, ConditionKind,
+            NoConstantOptReason,
         },
         insert::Insertion,
         plan::{
@@ -699,6 +700,7 @@ pub(super) fn emit_upsert(
                     program,
                     Some(&do_update.tables),
                     pred,
+                    ConditionKind::Clause,
                     ctx.loop_labels.row_done,
                     resolver,
                 )

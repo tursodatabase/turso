@@ -5,7 +5,8 @@ use crate::translate::expr_context::ExprContext;
 use super::{
     emitter::TranslateCtx,
     expr::{
-        translate_condition_expr, translate_expr, translate_jump_if_not_true, ConditionMetadata,
+        translate_condition_expr, translate_expr, translate_jump_if_not_true, ConditionKind,
+        ConditionMetadata,
     },
     plan::{Distinctness, GroupBy, SelectPlan, SubqueryEvalPhase, SubqueryOrigin},
     result_row::emit_select_result,
@@ -853,6 +854,7 @@ fn group_by_process_single_group(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
+                        ConditionKind::Operand,
                         label,
                         &t_ctx.resolver,
                     )?;
@@ -903,6 +905,7 @@ fn group_by_process_single_group(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
+                        ConditionKind::Operand,
                         label,
                         &t_ctx.resolver,
                     )?;

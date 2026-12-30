@@ -651,6 +651,21 @@ fn translate_binary_expr(
         );
     }
 
+    if matches!(op, ast::Operator::And | ast::Operator::Or)
+        && resolver.facts().values.and_or_stop_only_at_deciding_operand
+        && !contains_failing_constant(e2, &ExprContext::new(referenced_tables, resolver))
+    {
+        return translate_and_or_in_order(
+            program,
+            referenced_tables,
+            e1,
+            op,
+            e2,
+            target_register,
+            resolver,
+        );
+    }
+
     binary_expr_shared(
         program,
         referenced_tables,
@@ -661,6 +676,55 @@ fn translate_binary_expr(
         resolver,
         BinaryEmitMode::Value,
     )?;
+    Ok(target_register)
+}
+
+/// Computes `e1 AND e2` or `e1 OR e2`, and skips `e2` if `e1` decides the result. See
+/// [crate::dialect::ValueFacts::and_or_stop_only_at_deciding_operand].
+fn translate_and_or_in_order(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    e1: &ast::Expr,
+    op: &ast::Operator,
+    e2: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let e1_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
+    let e1_decides = program.allocate_label();
+    let done = program.allocate_label();
+    let is_and = *op == ast::Operator::And;
+    program.emit_insn(if is_and {
+        Insn::IfNot {
+            reg: e1_reg,
+            target_pc: e1_decides,
+            jump_if_null: false,
+        }
+    } else {
+        Insn::If {
+            reg: e1_reg,
+            target_pc: e1_decides,
+            jump_if_null: false,
+        }
+    });
+    let e2_reg = resolve_expr(program, referenced_tables, e2, resolver)?;
+    program.emit_insn(if is_and {
+        Insn::And {
+            lhs: e1_reg,
+            rhs: e2_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::Or {
+            lhs: e1_reg,
+            rhs: e2_reg,
+            dest: target_register,
+        }
+    });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(e1_decides);
+    program.emit_bool(!is_and, target_register);
+    program.preassign_label_to_next_insn(done);
     Ok(target_register)
 }
 
@@ -747,6 +811,7 @@ fn translate_case_expr(
                 program,
                 referenced_tables,
                 when_expr,
+                ConditionKind::Operand,
                 next_case_label,
                 resolver,
             )?,
@@ -1105,6 +1170,7 @@ fn translate_function_call_expr(
                             program,
                             referenced_tables,
                             condition_expr,
+                            ConditionKind::Operand,
                             next_check_label,
                             resolver,
                         )?;

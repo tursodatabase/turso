@@ -279,6 +279,7 @@ pub(crate) fn emit_schema_condition_flag(
         program,
         referenced_tables,
         expr,
+        ConditionKind::Clause,
         ConditionMetadata {
             jump_if_condition_is_true: false,
             jump_target_when_true: is_true,
@@ -309,6 +310,7 @@ pub(crate) fn translate_check_constraint_jumps(
         program,
         referenced_tables,
         expr,
+        ConditionKind::Operand,
         ConditionMetadata {
             jump_if_condition_is_true: true,
             jump_target_when_true: passed_label,
@@ -322,7 +324,7 @@ pub(crate) fn translate_check_constraint_jumps(
 }
 
 /// Translates a CHECK constraint or the WHERE clause of a partial index as a
-/// condition, as [translate_condition_expr()] does, but keeps all of its code
+/// condition, as [translate_condition()] does, but keeps all of its code
 /// in place. No constant part moves to the init section, because there it runs
 /// even when the AND or OR around it skips it. A date() call that reads the
 /// clock fails when it runs in a schema expression.
@@ -330,14 +332,16 @@ fn translate_schema_condition_expr(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     expr: &ast::Expr,
+    kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
     let next_span_idx = program.constants_in_place_start();
-    translate_condition_expr(
+    translate_condition(
         program,
         referenced_tables,
         expr,
+        kind,
         condition_metadata,
         resolver,
     )?;
@@ -345,8 +349,19 @@ fn translate_schema_condition_expr(
     Ok(())
 }
 
+/// Where a condition is in the statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConditionKind {
+    /// A complete WHERE, ON or HAVING clause, the WHEN of a trigger, or a term of the top-level
+    /// AND of such a clause. In every dialect, the first term that is not true ends the clause.
+    Clause,
+    /// The condition of CASE, iif() or FILTER, or an operand in another condition. See
+    /// [crate::dialect::ValueFacts::and_or_stop_only_at_deciding_operand].
+    Operand,
+}
+
 /// Jumps to `not_true` when `condition` is false or NULL, and continues with the next instruction
-/// when it is true. This is the jump of a WHEN term, an iif() condition and a FILTER clause.
+/// when it is true.
 ///
 /// As in SQLite's sqlite3ExprIfFalse(), comparisons jump directly, and an AND or OR does not run an
 /// operand that cannot change the result.
@@ -354,14 +369,16 @@ pub(crate) fn translate_jump_if_not_true(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     condition: &ast::Expr,
+    kind: ConditionKind,
     not_true: BranchOffset,
     resolver: &Resolver,
 ) -> Result<()> {
     let is_true = program.allocate_label();
-    translate_condition_expr(
+    translate_condition(
         program,
         referenced_tables.unwrap_or(&TableReferences::new_empty()),
         condition,
+        kind,
         ConditionMetadata {
             jump_if_condition_is_true: false,
             jump_target_when_true: is_true,
@@ -374,11 +391,30 @@ pub(crate) fn translate_jump_if_not_true(
     Ok(())
 }
 
-#[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
+/// Translates a clause, or a term of it, as jumps. See [ConditionKind::Clause].
 pub fn translate_condition_expr(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     expr: &ast::Expr,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    translate_condition(
+        program,
+        referenced_tables,
+        expr,
+        ConditionKind::Clause,
+        condition_metadata,
+        resolver,
+    )
+}
+
+#[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
+fn translate_condition(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    expr: &ast::Expr,
+    kind: ConditionKind,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -429,13 +465,20 @@ pub fn translate_condition_expr(
                 jump_target_when_null,
             }
         };
-        return translate_condition_expr(
+        return translate_condition(
             program,
             referenced_tables,
             test.operand,
+            ConditionKind::Operand,
             operand_metadata,
             resolver,
         );
+    }
+    if jumps_skip_a_computed_operand(expr, referenced_tables, kind, condition_metadata, resolver)? {
+        let reg = program.alloc_register();
+        translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
+        emit_cond_jump(program, condition_metadata, reg);
+        return Ok(());
     }
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
@@ -448,10 +491,11 @@ pub fn translate_condition_expr(
             let jump_target_when_true = program.allocate_label();
             let null_is_false = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_false;
-            translate_condition_expr(
+            translate_condition(
                 program,
                 referenced_tables,
                 lhs,
+                kind,
                 ConditionMetadata {
                     jump_if_condition_is_true: false,
                     jump_target_when_true,
@@ -465,10 +509,11 @@ pub fn translate_condition_expr(
                 resolver,
             )?;
             program.preassign_label_to_next_insn(jump_target_when_true);
-            translate_condition_expr(
+            translate_condition(
                 program,
                 referenced_tables,
                 rhs,
+                kind,
                 condition_metadata,
                 resolver,
             )
@@ -485,10 +530,11 @@ pub fn translate_condition_expr(
             let jump_target_when_false = program.allocate_label();
             let null_is_true = condition_metadata.jump_target_when_null
                 == condition_metadata.jump_target_when_true;
-            translate_condition_expr(
+            translate_condition(
                 program,
                 referenced_tables,
                 lhs,
+                ConditionKind::Operand,
                 ConditionMetadata {
                     jump_if_condition_is_true: true,
                     jump_target_when_false,
@@ -502,18 +548,20 @@ pub fn translate_condition_expr(
                 resolver,
             )?;
             program.preassign_label_to_next_insn(jump_target_when_false);
-            translate_condition_expr(
+            translate_condition(
                 program,
                 referenced_tables,
                 rhs,
+                ConditionKind::Operand,
                 condition_metadata,
                 resolver,
             )
         }
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => translate_condition_expr(
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => translate_condition(
             program,
             referenced_tables,
             &exprs[0],
+            kind,
             condition_metadata,
             resolver,
         ),
@@ -521,10 +569,11 @@ pub fn translate_condition_expr(
         // coded as jumps on its operand with the true and false targets
         // swapped. Then an AND or OR under NOT does not run an operand that
         // cannot change the result. NOT NULL is NULL, so the NULL target stays.
-        ast::Expr::Unary(ast::UnaryOperator::Not, inner) => translate_condition_expr(
+        ast::Expr::Unary(ast::UnaryOperator::Not, inner) => translate_condition(
             program,
             referenced_tables,
             inner,
+            ConditionKind::Operand,
             ConditionMetadata {
                 jump_if_condition_is_true: !condition_metadata.jump_if_condition_is_true,
                 jump_target_when_true: condition_metadata.jump_target_when_false,
@@ -541,6 +590,37 @@ pub fn translate_condition_expr(
             resolver,
         ),
     }
+}
+
+/// Whether the jumps of the AND or OR `expr` can skip its second operand, although the dialect
+/// computes this operand and that can be observed.
+fn jumps_skip_a_computed_operand(
+    expr: &ast::Expr,
+    referenced_tables: &TableReferences,
+    kind: ConditionKind,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<bool> {
+    if !resolver.facts().values.and_or_stop_only_at_deciding_operand {
+        return Ok(false);
+    }
+    let (deciding_target, rhs) = match expr {
+        ast::Expr::Binary(_, ast::Operator::And, rhs) => {
+            (condition_metadata.jump_target_when_false, rhs)
+        }
+        ast::Expr::Binary(_, ast::Operator::Or, rhs) => {
+            (condition_metadata.jump_target_when_true, rhs)
+        }
+        _ => return Ok(false),
+    };
+    let ctx = ExprContext::new(Some(referenced_tables), resolver);
+    if contains_failing_constant(rhs, &ctx) {
+        return Ok(true);
+    }
+    let stops_at_null = kind == ConditionKind::Operand
+        && condition_metadata.jump_target_when_null == deciding_target;
+    Ok(stops_at_null
+        && (expression_can_fail_on_input(rhs, &ctx) || expr_is_volatile(rhs, resolver)?))
 }
 
 /// `expr` without the operands of AND and OR that a known TRUE or FALSE
@@ -604,7 +684,7 @@ fn known_truth_value(expr: &ast::Expr) -> Option<bool> {
 
 /// Translates a condition that is not an AND, an OR, a NOT, or a parenthesized
 /// condition. It is never inlined, so that the recursion over AND and OR in
-/// [translate_condition_expr()] does not pay for its stack frame at every level.
+/// [translate_condition()] does not pay for its stack frame at every level.
 #[inline(never)]
 fn translate_leaf_condition_expr(
     program: &mut ProgramBuilder,
@@ -656,7 +736,7 @@ fn translate_leaf_condition_expr(
             )?;
         }
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
-            unreachable!("AND and OR are translated by translate_condition_expr()")
+            unreachable!("AND and OR are translated by translate_condition()")
         }
         // Handle IS NULL/IS NOT NULL in conditions using IsNull/NotNull opcodes.
         // "a IS NULL" is parsed as Binary(a, Is, Null), but we need to use the IsNull opcode
@@ -842,7 +922,7 @@ fn translate_leaf_condition_expr(
                 });
             }
         }
-        // NOT is coded as jumps by translate_condition_expr(). The other unary
+        // NOT is coded as jumps by translate_condition(). The other unary
         // operators give a value, so the jump tests that value.
         ast::Expr::Unary(_, _) => {
             let expr_reg = program.alloc_register();

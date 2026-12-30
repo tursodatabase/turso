@@ -103,6 +103,7 @@ pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{
     emit_schema_condition_flag, translate_check_constraint_jumps, translate_jump_if_not_true,
+    ConditionKind,
 };
 pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
 pub use emission::{
