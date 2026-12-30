@@ -1511,6 +1511,9 @@ struct CommitInfo {
     next_page_id: u32,
     /// The prepared batches. A batch keeps its frames until they are written.
     prepared_frames: Vec<PreparedFrames>,
+    /// [Pager::pages_dirtied_count] at the start of the commit; see
+    /// [Pager::assert_no_page_changed_since].
+    pages_dirtied_count: u64,
 }
 
 /// A WAL fsync of a commit, with the `data_sync_retry` setting of that commit.
@@ -2193,6 +2196,7 @@ impl Pager {
                 prepared_frames: Vec::new(),
                 page_sources: Vec::new(),
                 next_page_id: 0,
+                pages_dirtied_count: 0,
             }),
             syncing: Arc::new(AtomicBool::new(false)),
             checkpoint_state: RwLock::new(CheckpointState::default()),
@@ -4180,7 +4184,9 @@ impl Pager {
             "page must be loaded in add_dirty() so its contents can be subjournaled",
             { "page_id": page.get().id() }
         );
-        turso_assert!(
+        // A release build does not take the lock of the commit state for each
+        // changed row. The commit finds the change later.
+        turso_debug_assert!(
             !self.is_committing(),
             "a page must not change while a commit writes its pages",
             { "page_id": page.get().id() }
@@ -4889,6 +4895,7 @@ impl Pager {
                 CommitState::PrepareWal => {
                     let page_sz = self.get_page_size_unchecked();
                     let c = wal.prepare_wal_start(page_sz)?;
+                    self.commit_info.write().pages_dirtied_count = self.pages_dirtied_count();
                     let Some(c) = c else {
                         self.commit_info.write().state = CommitState::GetDbSize;
                         continue;
@@ -4989,6 +4996,7 @@ impl Pager {
                 }
                 CommitState::PrepareFrames { db_size } => {
                     let mut commit_info = self.commit_info.write();
+                    self.assert_no_page_changed_since(commit_info.pages_dirtied_count);
                     let mut pages = Vec::with_capacity(commit_info.page_sources.len());
                     for source in &commit_info.page_sources {
                         let (PageSource::Cached(page) | PageSource::Evicted(page)) = source;
@@ -5144,6 +5152,7 @@ impl Pager {
                 CommitState::WalCommitDone => {
                     // all I/O complete, NOW it's safe to advance WAL state
                     let mut commit_info = self.commit_info.write();
+                    self.assert_no_page_changed_since(commit_info.pages_dirtied_count);
                     wal.commit_prepared_frames(&commit_info.prepared_frames);
                     wal.finalize_committed_pages(&commit_info.prepared_frames);
                     wal.finish_append_frames_commit()?;
@@ -5160,6 +5169,17 @@ impl Pager {
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }
         }
+    }
+
+    /// A commit calls this before it prepares each batch and before it publishes
+    /// its frames. If another statement changes a page after the start of the
+    /// commit, the commit could write only a part of the change, or mark a page as
+    /// written that is not.
+    fn assert_no_page_changed_since(&self, pages_dirtied_count: u64) {
+        turso_assert!(
+            self.pages_dirtied_count() == pages_dirtied_count,
+            "a page must not change while a commit writes its pages"
+        );
     }
 
     /// True from the first step of a commit until it publishes its frames or fails.
@@ -6968,11 +6988,14 @@ pub(crate) fn assert_sync_error_may_retry(data_sync_retry: bool, err: &LimboErro
 
 #[cfg(test)]
 mod tests {
+    use crate::sync::atomic::Ordering;
     use crate::sync::Arc;
 
     use crate::sync::RwLock;
 
-    use crate::io::{MemoryIO, OpenFlags, IO};
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::io::{MemoryIO, MemoryYieldIO, OpenFlags, IO};
+    use crate::security::roles::SessionRole;
     use crate::storage::buffer_pool::BufferPool;
     use crate::storage::database::DatabaseFile;
     use crate::storage::page_cache::{PageCache, PageCacheKey};
@@ -6983,7 +7006,7 @@ mod tests {
         default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min,
         CacheFlushState, Page, PageInner, PageRef, PageType, Pager, SharedPagerState,
     };
-    use crate::{Buffer, Completion, CompletionError, LimboError};
+    use crate::{Buffer, Completion, CompletionError, ConnectOpts, Database, LimboError, SyncMode};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -7222,6 +7245,34 @@ mod tests {
             pager.page_cache.read().len() > CAP,
             "page must have been admitted over capacity"
         );
+    }
+
+    /// In a release build, `add_dirty` does not know that a commit is active. Thus the
+    /// commit must find a change of a page after its start.
+    #[test]
+    #[should_panic(expected = "a page must not change while a commit writes its pages")]
+    fn commit_finds_a_change_of_a_page_after_its_start() {
+        let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+        let db = Database::open_file(io, "change.db", Arc::new(DialectThatCannotParse)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let pager = conn.pager.load();
+        pager.begin_read_tx().unwrap();
+        pager
+            .io
+            .block(|| pager.begin_write_tx(conn.wal_auto_actions()))
+            .unwrap();
+        pager.io.block(|| pager.allocate_page()).unwrap();
+        pager
+            .io
+            .block(|| {
+                if pager.is_committing() {
+                    pager.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
+                }
+                pager.commit_tx(&conn, SyncMode::Full, true)
+            })
+            .unwrap();
     }
 
     /// Verifies that cacheflush returns a codec error when rereading an evicted page fails,
