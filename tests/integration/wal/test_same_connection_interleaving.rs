@@ -721,6 +721,47 @@ fn busy_begin_immediate_is_the_one_writer() {
     }
 }
 
+/// A SELECT that runs while the first write to a new database waits for
+/// page 1 reads an empty database, and does not end the transaction that the
+/// write opens. The SELECT starts at each I/O point of the other statement.
+#[test]
+fn select_while_a_write_transaction_starts() {
+    let starts: [(&[&str], &str); 3] = [
+        (&[], "CREATE TABLE t(x)"),
+        (&["BEGIN"], "CREATE TABLE t(x)"),
+        (&[], "BEGIN IMMEDIATE"),
+    ];
+    for (case, (setup, start)) in starts.into_iter().enumerate() {
+        for wait in 1.. {
+            let io = Arc::new(QueuedIo::new());
+            let (_db, conn) = open(&io, &format!("select-and-start-{case}-{wait}.db"));
+            for sql in setup {
+                conn.execute(sql).unwrap();
+            }
+            let mut start_stmt = conn.prepare(start).unwrap();
+            let mut select = conn.prepare("SELECT * FROM sqlite_schema").unwrap();
+            if !step_to_wait(&io, &mut start_stmt, wait) {
+                assert!(wait > 2, "{start} never waited for I/O");
+                break;
+            }
+            match step_past_io(&io, &mut select) {
+                Ok(StepResult::Done) => {}
+                // The write is in its commit already.
+                Err(LimboError::StatementsInProgress(_)) => {}
+                result => panic!("SELECT in {start} at I/O point {wait}: {result:?}"),
+            }
+            drop(select);
+            finish(&io, &mut start_stmt);
+            drop(start_stmt);
+            if !conn.get_auto_commit() {
+                conn.execute("COMMIT").unwrap();
+            }
+            conn.execute("CREATE TABLE IF NOT EXISTS t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        }
+    }
+}
+
 /// COMMIT and ROLLBACK are rejected while a statement of the transaction
 /// waits for its write transaction. BEGIN IMMEDIATE fails in the end, because
 /// a transaction is open, but it opens the write transaction first.
