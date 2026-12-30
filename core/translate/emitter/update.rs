@@ -46,7 +46,7 @@ use crate::{
             Operation, OuterQueryReference, QueryDestination, ResultSetColumn, Scan, Search,
             SubqueryEvalPhase, TableReferences, UpdatePlan, UpdateSetClause,
         },
-        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
+        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_subquery_between_writes},
         trigger_exec::{
             fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
             FiringTriggers, UpdatedColumns,
@@ -1194,7 +1194,7 @@ fn emit_update_insns<'a>(
         .filter(|s| !s.has_been_evaluated() && !s.is_post_write_returning())
     {
         let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-        emit_non_from_clause_subquery(
+        emit_subquery_between_writes(
             program,
             &t_ctx.resolver,
             *subquery_plan,
@@ -2030,7 +2030,7 @@ fn emit_update_insns<'a>(
                         let rerun_for_target_scan =
                             subquery.reads_table(target_table.namespace, target_table.table.name());
                         let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-                        emit_non_from_clause_subquery(
+                        emit_subquery_between_writes(
                             program,
                             &t_ctx.resolver,
                             *subquery_plan,

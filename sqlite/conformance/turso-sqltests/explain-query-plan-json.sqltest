@@ -103,6 +103,15 @@ expect {
     {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id)\n    FROM users u\n    WHERE u.age IN (SELECT age FROM users WHERE city_id = 3);","result_columns":["name","(SELECT count(*) FROM orders o WHERE o.user_id = u.id)"],"nodes":[{"id":1,"parent":null,"detail":"LIST SUBQUERY 1","op":{"type":"list_subquery","subquery_id":1,"correlated":false}},{"id":4,"parent":1,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":13,"parent":null,"detail":"SEARCH u USING INDEX idx_users_age (age=?)","op":{"type":"search","table":"users","alias":"u","search_kind":"in_seek","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"constraints":["age=?"],"estimate":{"input_rows":1,"rows_per_input":1000,"output_rows":1000,"access_cost":3139.4238618387276,"total_cost":3139.4238618387276}}},{"id":23,"parent":null,"detail":"CORRELATED SCALAR SUBQUERY 2","op":{"type":"scalar_subquery","subquery_id":2,"correlated":true}},{"id":26,"parent":23,"detail":"SEARCH o USING COVERING INDEX idx_orders_user (user_id=?)","op":{"type":"search","table":"orders","alias":"o","search_kind":"seek","index":{"name":"idx_orders_user","covering":true,"ephemeral":false},"constraints":["user_id=?"],"estimate":{"input_rows":1000,"rows_per_input":1000,"output_rows":1000000,"access_cost":7888.633333333333,"total_cost":7888.633333333333}}}]}
 }
 
+@setup schema
+test an-in-that-searches-the-table-of-its-subquery-names-the-table-and-the-index {
+    EXPLAIN QUERY PLAN FORMAT=JSON
+    SELECT name FROM users WHERE id > 1 AND city_id NOT IN (SELECT age FROM users u) AND city_id NOT IN (SELECT id FROM orders);
+}
+expect {
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT name FROM users WHERE id > 1 AND city_id NOT IN (SELECT age FROM users u) AND city_id NOT IN (SELECT id FROM orders);","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"USING INDEX idx_users_age FOR IN-OPERATOR","op":{"type":"in_search","table":"users","alias":"u","index":{"name":"idx_users_age","covering":true,"ephemeral":false}}},{"id":4,"parent":null,"detail":"USING ROWID SEARCH ON TABLE orders FOR IN-OPERATOR","op":{"type":"in_search","table":"orders","integer_primary_key":true}},{"id":7,"parent":null,"detail":"SEARCH users USING INTEGER PRIMARY KEY (rowid>?)","op":{"type":"search","table":"users","search_kind":"seek","integer_primary_key":true,"constraints":["rowid>?"],"estimate":{"input_rows":1,"rows_per_input":40,"output_rows":40,"access_cost":9203.51,"total_cost":9203.51}}}]}
+}
+
 setup in_key_probe {
     CREATE TABLE o (id INTEGER PRIMARY KEY, x INTEGER);
     CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER);

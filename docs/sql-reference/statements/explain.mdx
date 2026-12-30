@@ -135,9 +135,19 @@ WHERE c.name = 'Alice';
 EXPLAIN QUERY PLAN
 SELECT * FROM orders
 WHERE customer_id IN (SELECT id FROM customers WHERE active = 1);
--- SCAN orders
--- LIST SUBQUERY
+-- LIST SUBQUERY 1
 --   SCAN customers
+-- SCAN orders
+```
+
+`LIST SUBQUERY` copies the rows of the subquery into a temporary index. If the subquery returns a column of each row of a table, the query can search an index that starts with this column. Then it copies nothing. In MVCC mode, it does this only if it does not scan a table. For the rowid or the `INTEGER PRIMARY KEY`, the query searches the table:
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT * FROM orders
+WHERE customer_id NOT IN (SELECT id FROM customers);
+-- USING ROWID SEARCH ON TABLE customers FOR IN-OPERATOR
+-- SCAN orders
 ```
 
 ## See Also

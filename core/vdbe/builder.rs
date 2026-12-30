@@ -411,6 +411,7 @@ impl ProgramBuilderFlags {
     const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
+    const RUNS_AGAIN_AFTER_WRITE: u16 = 1 << 5;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
@@ -537,6 +538,17 @@ impl ProgramBuilderFlags {
     #[inline]
     const fn set_is_subprogram(&mut self, v: bool) {
         self.set(Self::IS_SUBPROGRAM, v)
+    }
+
+    #[inline]
+    /// Whether the builder is emitting code that runs again after a write of its statement, such as a
+    /// correlated subquery of SET. The write can change the tables that this code reads.
+    pub(crate) const fn runs_again_after_write(self) -> bool {
+        self.get(Self::RUNS_AGAIN_AFTER_WRITE)
+    }
+    #[inline]
+    const fn set_runs_again_after_write(&mut self, v: bool) {
+        self.set(Self::RUNS_AGAIN_AFTER_WRITE, v)
     }
 
     #[inline]
@@ -2416,6 +2428,21 @@ impl ProgramBuilder {
         res
     }
 
+    /// Runs `body` with [ProgramBuilderFlags::runs_again_after_write] set to `runs_again`. Restores
+    /// the previous value afterward.
+    #[inline(always)]
+    pub(crate) fn with_runs_again_after_write<T>(
+        &mut self,
+        runs_again: bool,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = self.flags.runs_again_after_write();
+        self.flags.set_runs_again_after_write(runs_again);
+        let res = body(self);
+        self.flags.set_runs_again_after_write(previous);
+        res
+    }
+
     /// Runs `body` with [ProgramBuilderFlags::deletes_rows_of_dropped_table]
     /// set, and with [ProgramBuilderFlags::skips_indexes_of_dropped_table]
     /// set when `indexes` is [DroppedTableIndexes::Unread]. Restores the
@@ -2647,7 +2674,8 @@ impl ProgramBuilder {
 
     /// Whether each test of the `IN` subquery with this cursor searches the same rows. This is false
     /// for a subquery that runs again for each row, such as a correlated one or one in the WHEN
-    /// clause of a trigger.
+    /// clause of a trigger. It is also false if the rows of the subquery drive a loop. Such a loop
+    /// must read each value one time, and an index of a table can have a value more than one time.
     pub(crate) fn in_rows_are_constant(&self, cursor_id: CursorID) -> bool {
         self.maps
             .as_ref()
@@ -2657,6 +2685,11 @@ impl ProgramBuilder {
     /// Checks whether `table` or any of its indices has been opened in the program
     pub(crate) fn is_table_open(&self, table: &Table) -> bool {
         self.table_references.contains_table(table)
+    }
+
+    /// Makes a cursor that is not open yet a cursor for another B-tree.
+    pub(crate) fn set_cursor_type(&mut self, cursor_id: CursorID, cursor_type: CursorType) {
+        self.cursor_ref[cursor_id].1 = cursor_type;
     }
 
     /// Returns true if the cursor is backed by a table or index B-tree.

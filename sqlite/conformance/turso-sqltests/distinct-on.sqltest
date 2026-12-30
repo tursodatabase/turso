@@ -791,3 +791,34 @@ expect {
     5|35
     1|36
 }
+
+# DISTINCT ON returns only some of the rows. The index on `salary` and the rowids have all rows, so
+# the IN must not search them.
+setup employees {
+    CREATE TABLE emp(id INTEGER PRIMARY KEY, dept TEXT, salary INTEGER);
+    CREATE INDEX emp_salary ON emp(salary);
+    INSERT INTO emp VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5);
+}
+
+@setup employees
+test distinct-on-in-an-in-subquery {
+    SELECT id,
+        id IN (SELECT DISTINCT ON (dept) id FROM emp ORDER BY dept, salary DESC),
+        salary NOT IN (SELECT DISTINCT ON (dept) salary FROM emp ORDER BY dept, salary DESC)
+    FROM emp ORDER BY id;
+}
+expect {
+    1|0|1
+    2|1|0
+    3|1|0
+}
+
+@setup employees
+test distinct-on-in-the-in-subquery-of-a-delete {
+    DELETE FROM emp WHERE id NOT IN (SELECT DISTINCT ON (dept) id FROM emp ORDER BY dept, salary DESC);
+    SELECT * FROM emp;
+}
+expect {
+    2|a|20
+    3|b|5
+}

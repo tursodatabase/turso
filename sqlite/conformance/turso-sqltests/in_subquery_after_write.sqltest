@@ -1,0 +1,67 @@
+@database :memory:
+
+# These subqueries run again after a write of their statement, and the write changes the rows of the
+# IN. As without an index, the IN uses the rows of its first run. SQLite has other results: it
+# searches the index, which has the new rows.
+
+setup tables {
+    CREATE TABLE s(id INTEGER PRIMARY KEY, a INTEGER);
+    INSERT INTO s VALUES (1, 3), (2, 1), (3, 1), (7, 9);
+    CREATE INDEX s_a ON s(a);
+}
+
+@setup tables
+test in-subquery-of-set-after-write {
+    UPDATE s SET a = 10 + (SELECT s.id > 0 AND 1 IN (SELECT a FROM s));
+    SELECT * FROM s ORDER BY id;
+}
+expect {
+    1|11
+    2|11
+    3|11
+    7|11
+}
+
+@setup tables
+test in-subquery-of-do-update-after-write {
+    INSERT INTO s VALUES (1, 0), (2, 0), (7, 0) ON CONFLICT (id) DO UPDATE SET a = 21 - (SELECT s.id > 0 AND 21 IN (SELECT a FROM s));
+    SELECT * FROM s ORDER BY id;
+}
+expect {
+    1|21
+    2|21
+    3|1
+    7|21
+}
+
+# The REPLACE of a row of `p` deletes a row of `c`.
+test in-subquery-of-an-insert-with-replace-after-write {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, v);
+    INSERT INTO p VALUES (1, 'old'), (2, 'old'), (3, 'old');
+    CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id) ON DELETE CASCADE);
+    INSERT INTO c(p) VALUES (1), (2), (3);
+    CREATE INDEX c_p ON c(p);
+    INSERT OR REPLACE INTO p SELECT value, 'new' FROM generate_series(1, 3) WHERE 4 - value IN (SELECT p FROM c);
+    SELECT * FROM p;
+}
+expect {
+    1|new
+    2|new
+    3|new
+}
+
+# Change data capture adds a row to turso_cdc for each row that the INSERT writes.
+test in-subquery-of-turso-cdc-after-write {
+    CREATE TABLE src(x);
+    INSERT INTO src VALUES (5), (1), (2);
+    CREATE TABLE t(x);
+    PRAGMA capture_data_changes_conn('full');
+    INSERT INTO t SELECT x FROM src WHERE x NOT IN (SELECT change_id FROM turso_cdc);
+    SELECT x FROM t;
+}
+expect {
+    5
+    1
+    2
+}

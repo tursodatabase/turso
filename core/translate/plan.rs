@@ -2357,6 +2357,14 @@ impl TableReferences {
         &self.joined_tables
     }
 
+    /// Whether the query scans one of its tables. Then it usually reads more rows than a query that
+    /// only searches.
+    pub(super) fn scans_a_table(&self) -> bool {
+        self.joined_tables
+            .iter()
+            .any(|table| matches!(table.op, Operation::Scan(_) | Operation::HashJoin(_)))
+    }
+
     /// Returns a mutable reference to the [JoinedTable]s in the query plan.
     pub(crate) const fn joined_tables_mut(&mut self) -> &mut Vec<JoinedTable> {
         &mut self.joined_tables

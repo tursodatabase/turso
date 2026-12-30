@@ -91,6 +91,7 @@ pub(crate) mod access_method;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
+pub(super) mod in_subquery;
 pub(crate) mod join;
 mod lift_common_subexpressions;
 pub(crate) mod multi_index;

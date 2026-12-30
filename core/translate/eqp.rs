@@ -307,6 +307,12 @@ pub enum EqpDetail {
         id: usize,
         correlated: bool,
     },
+    /// An IN (SELECT ...) that searches the table of the subquery. The subquery does not run.
+    InSearch {
+        table: EqpTable,
+        /// None means the search uses the rowid.
+        index: Option<EqpIndex>,
+    },
     /// A subquery producing a single value (or row).
     ScalarSubquery {
         id: usize,
@@ -407,6 +413,14 @@ impl Display for EqpDetail {
                 let prefix = if *correlated { "CORRELATED " } else { "" };
                 write!(f, "{prefix}LIST SUBQUERY {id}")
             }
+            Self::InSearch { table, index } => match index {
+                Some(index) => write!(f, "USING INDEX {} FOR IN-OPERATOR", index.name),
+                None => write!(
+                    f,
+                    "USING ROWID SEARCH ON TABLE {} FOR IN-OPERATOR",
+                    table.name
+                ),
+            },
             Self::ScalarSubquery { id, correlated } => {
                 let prefix = if *correlated { "CORRELATED " } else { "" };
                 write!(f, "{prefix}SCALAR SUBQUERY {id}")
@@ -613,6 +627,14 @@ pub(super) fn eqp_detail_for_rowid_search(
         join,
         subquery,
         estimate: table.plan_estimate,
+    }
+}
+
+/// An `IN (SELECT ...)` that searches `index`, or the rowids of `table` if it is None.
+pub(super) fn eqp_detail_for_in_search(table: &JoinedTable, index: Option<&Index>) -> EqpDetail {
+    EqpDetail::InSearch {
+        table: EqpTable::from_joined(table),
+        index: index.map(|index| eqp_index(index, true)),
     }
 }
 
@@ -882,6 +904,14 @@ impl EqpDetail {
                 obj.str("type", "list_subquery");
                 obj.num("subquery_id", *id);
                 obj.bool("correlated", *correlated);
+            }
+            Self::InSearch { table, index } => {
+                obj.str("type", "in_search");
+                Self::write_table_fields(&mut obj, table, None, None);
+                Self::write_index_field(&mut obj, index.as_ref());
+                if index.is_none() {
+                    obj.bool("integer_primary_key", true);
+                }
             }
             Self::ScalarSubquery { id, correlated } => {
                 obj.str("type", "scalar_subquery");

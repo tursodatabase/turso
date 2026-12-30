@@ -265,18 +265,20 @@ pub(super) fn translate_in_list(
     Ok(())
 }
 
-/// The values on the right side of an IN, in a temporary index that the test searches.
+/// The values on the right side of an IN, in a B-tree that the test searches.
 struct InRows<'e> {
-    /// The cursor of the temporary index with the values.
+    /// The cursor of an index that starts with the values, or of a table that has them as its rowid.
     cursor_id: CursorID,
     /// The affinity of the comparison with each column.
     affinities: &'e str,
     /// The comparison of the typer with each column. Empty without a typer.
     tests: &'e [ast::InSubqueryColumnTest],
+    /// Whether one of the values can be NULL.
+    can_have_null: bool,
 }
 
 /// Translates `lhs IN (SELECT ...)` or `lhs NOT IN (SELECT ...)` as jumps. The rows of the subquery
-/// are in a temporary index.
+/// are in an index, or they are the rowids of a table.
 #[inline(never)]
 pub(super) fn translate_in_subquery(
     program: &mut ProgramBuilder,
@@ -304,6 +306,7 @@ pub(super) fn translate_in_subquery(
         cursor_id: *cursor_id,
         affinities: affinity_str,
         tests,
+        can_have_null: program.btree_table_from_cursor(*cursor_id).is_none(),
     };
     emit_in_test(
         program,
@@ -359,7 +362,7 @@ fn emit_in_test(
     }
 
     // Where the program continues if no row is equal to the left side.
-    let is_missing = if is_null != not_found {
+    let is_missing = if is_null != not_found && (rows.can_have_null || num_regs > 1) {
         program.allocate_label()
     } else {
         not_found
@@ -389,56 +392,74 @@ fn emit_in_test(
     }
 
     // After the search, a test that is true continues with the next instruction.
-    let converts_lhs = !rows
-        .affinities
-        .chars()
-        .zip(&lhs_columns)
-        .all(|(affinity, column)| {
-            Affinity::from_char(affinity).expr_needs_no_affinity_change(column)
-        });
-    if converts_lhs {
-        program.emit_insn(Insn::Affinity {
-            start_reg: lhs_reg,
-            count: std::num::NonZeroUsize::new(num_regs)
-                .expect("the left side of an IN has a column"),
-            affinities: CompactString::from(rows.affinities),
-        });
-    }
-    if not_in || is_missing != not_found {
-        program.emit_insn(Insn::Found {
-            cursor_id,
-            target_pc: found,
-            record_reg: lhs_reg,
-            num_regs,
-        });
-    } else {
-        program.emit_insn(Insn::NotFound {
-            cursor_id,
-            target_pc: not_found,
-            record_reg: lhs_reg,
-            num_regs,
-        });
-    }
-    if is_missing != not_found {
-        program.preassign_label_to_next_insn(is_missing);
-        if num_regs == 1 {
-            emit_jump_if_in_row_is_null(program, cursor_id, is_null);
+    if program.btree_table_from_cursor(cursor_id).is_some() {
+        // SeekRowid also converts the left side for the comparison.
+        let no_rowid = if not_in {
+            program.allocate_label()
         } else {
-            emit_jump_if_in_row_can_be_equal(
-                program,
-                referenced_tables,
-                &lhs_columns,
-                lhs_reg,
-                rows,
-                is_null,
-                resolver,
-            )?;
+            not_found
+        };
+        program.emit_insn(Insn::SeekRowid {
+            cursor_id,
+            src_reg: lhs_reg,
+            target_pc: no_rowid,
+        });
+        if not_in {
+            program.emit_insn(Insn::Goto { target_pc: found });
+            program.preassign_label_to_next_insn(no_rowid);
         }
-        if !not_in {
-            program.emit_insn(Insn::Goto {
-                target_pc: not_found,
+    } else {
+        let converts_lhs = !rows
+            .affinities
+            .chars()
+            .zip(&lhs_columns)
+            .all(|(affinity, column)| {
+                Affinity::from_char(affinity).expr_needs_no_affinity_change(column)
             });
-            return Ok(());
+        if converts_lhs {
+            program.emit_insn(Insn::Affinity {
+                start_reg: lhs_reg,
+                count: std::num::NonZeroUsize::new(num_regs)
+                    .expect("the left side of an IN has a column"),
+                affinities: CompactString::from(rows.affinities),
+            });
+        }
+        if not_in || is_missing != not_found {
+            program.emit_insn(Insn::Found {
+                cursor_id,
+                target_pc: found,
+                record_reg: lhs_reg,
+                num_regs,
+            });
+        } else {
+            program.emit_insn(Insn::NotFound {
+                cursor_id,
+                target_pc: not_found,
+                record_reg: lhs_reg,
+                num_regs,
+            });
+        }
+        if is_missing != not_found {
+            program.preassign_label_to_next_insn(is_missing);
+            if num_regs == 1 {
+                emit_jump_if_in_row_is_null(program, cursor_id, is_null);
+            } else {
+                emit_jump_if_in_row_can_be_equal(
+                    program,
+                    referenced_tables,
+                    &lhs_columns,
+                    lhs_reg,
+                    rows,
+                    is_null,
+                    resolver,
+                )?;
+            }
+            if !not_in {
+                program.emit_insn(Insn::Goto {
+                    target_pc: not_found,
+                });
+                return Ok(());
+            }
         }
     }
     if jump_if_condition_is_true {

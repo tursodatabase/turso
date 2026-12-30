@@ -1,0 +1,64 @@
+@database :memory:
+
+# In MVCC mode, a search in an index of a table takes more time than a search in a temporary index.
+# The copy of the rows into the temporary index takes more time for a few tests. So `x IN (SELECT a
+# FROM s)` searches the index of `s` only if the query does not scan a table.
+
+setup tables {
+    PRAGMA journal_mode = 'mvcc';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (4, 30);
+    CREATE TABLE s(id INTEGER PRIMARY KEY, a INTEGER);
+    INSERT INTO s VALUES (1, 30), (2, 10), (20, 10);
+    CREATE INDEX s_a ON s(a);
+}
+
+@setup tables
+test mvcc-in-subquery-of-a-scan-copies-the-rows {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE x IN (SELECT a FROM s);
+}
+expect pattern {
+    ^(?s:.*)LIST SUBQUERY(?s:.*)$
+}
+
+@setup tables
+test mvcc-in-subquery-of-a-search-uses-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE id > 1 AND x IN (SELECT a FROM s);
+}
+expect pattern {
+    ^(?s:.*)USING INDEX s_a FOR IN-OPERATOR(?s:.*)$
+}
+
+# A search by the rowid is fast in MVCC mode too.
+@setup tables
+test mvcc-in-subquery-of-a-scan-uses-the-rowid {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE x IN (SELECT id FROM s);
+}
+expect pattern {
+    ^(?s:.*)USING ROWID SEARCH ON TABLE s FOR IN-OPERATOR(?s:.*)$
+}
+
+@setup tables
+test mvcc-in-subquery-values {
+    SELECT id, x IN (SELECT a FROM s), x NOT IN (SELECT a FROM s), x IN (SELECT id FROM s) FROM t ORDER BY id;
+    SELECT id, x IN (SELECT a FROM s), x NOT IN (SELECT a FROM s), x IN (SELECT id FROM s) FROM t WHERE id > 1 ORDER BY id;
+    BEGIN CONCURRENT;
+    DELETE FROM s WHERE a = 30;
+    INSERT INTO s VALUES (30, 20);
+    SELECT 'in', id FROM t WHERE id > 0 AND x IN (SELECT a FROM s) ORDER BY id;
+    ROLLBACK;
+    SELECT 'after rollback', id FROM t WHERE id > 0 AND x IN (SELECT a FROM s) ORDER BY id;
+}
+expect {
+    1|1|0|0
+    2|0|1|1
+    3|||
+    4|1|0|0
+    2|0|1|1
+    3|||
+    4|1|0|0
+    in|1
+    in|2
+    after rollback|1
+    after rollback|4
+}

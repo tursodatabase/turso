@@ -33,14 +33,16 @@ use crate::{
             emit_materialized_build_inputs, emit_program_for_select_with_resolver, emit_query,
         },
         eqp::{
-            eqp_detail_for_rowid_search, eqp_detail_for_table_op, eqp_details_for_right_join,
-            EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
+            eqp_detail_for_in_search, eqp_detail_for_rowid_search, eqp_detail_for_table_op,
+            eqp_details_for_right_join, EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
         },
         expr::{
             bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
             walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
-        optimizer::{debug_assert_no_untyped_nodes, optimize_select_plan},
+        optimizer::{
+            debug_assert_no_untyped_nodes, in_subquery::find_existing_btree, optimize_select_plan,
+        },
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
             JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
@@ -2347,6 +2349,24 @@ fn fork_resolver_boxed<'a>(resolver: &Resolver<'a>) -> Box<Resolver<'a>> {
     Box::new(resolver.fork_with_expr_cache())
 }
 
+/// Emits a subquery of SET, RETURNING or DO UPDATE with [emit_non_from_clause_subquery].
+///
+/// Between two runs of such a subquery, the statement writes a row, which can change the tables that
+/// the subquery reads. So if the subquery runs for each row, each `IN` in it copies its rows in the
+/// first run and does not search a table.
+pub(super) fn emit_subquery_between_writes(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    plan: Plan,
+    query_type: &SubqueryType,
+    is_correlated: bool,
+) -> Result<()> {
+    program.with_runs_again_after_write(is_correlated, |program| {
+        emit_non_from_clause_subquery(program, resolver, plan, query_type, is_correlated)
+    })?;
+    Ok(())
+}
+
 /// Translate a subquery that is not part of the FROM clause.
 /// If a subquery is uncorrelated (i.e. does not reference columns from the outer query),
 /// it will be executed only once.
@@ -2661,6 +2681,22 @@ pub(super) fn emit_non_from_clause_subqueries_for_phase(
             }
         }
         let subquery_plan = subquery.consume_plan(evaluated_at);
+        if let Some(btree) = find_existing_btree(
+            program,
+            resolver,
+            subquery,
+            &subquery_plan,
+            table_references,
+        )? {
+            open_existing_btree(
+                program,
+                resolver,
+                *subquery_plan,
+                &subquery.query_type,
+                btree,
+            )?;
+            continue;
+        }
         let subroutine = emit_non_from_clause_subquery(
             program,
             resolver,
@@ -2671,6 +2707,42 @@ pub(super) fn emit_non_from_clause_subqueries_for_phase(
         subquery.set_subroutine(subroutine);
     }
 
+    Ok(())
+}
+
+/// Opens `btree`, which has all rows of the `IN` subquery `plan`, for the tests of the `IN`.
+fn open_existing_btree(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    plan: Plan,
+    query_type: &SubqueryType,
+    btree: CursorType,
+) -> Result<()> {
+    let (Plan::Select(plan), SubqueryType::In { cursor_id, .. }) = (plan, query_type) else {
+        unreachable!("only an IN over the rows of one table searches an existing B-tree");
+    };
+    let table = &plan.table_references.joined_tables()[0];
+    let db = table.namespace.database_id;
+    let (root_page, index) = match &btree {
+        CursorType::BTreeTable(table) => (table.root_page, None),
+        CursorType::BTreeIndex(index) => (index.root_page, Some(index.as_ref())),
+        _ => unreachable!("an IN searches a table or an index"),
+    };
+    emit_explain!(program, false, eqp_detail_for_in_search(table, index));
+    program.begin_read_on_database(db, resolver)?;
+    program.set_cursor_type(*cursor_id, btree);
+    let is_open = program.allocate_label();
+    program.emit_insn(Insn::Once {
+        target_pc_when_reentered: is_open,
+    });
+    program.emit_insn(Insn::OpenRead {
+        cursor_id: *cursor_id,
+        root_page,
+        db,
+    });
+    program.preassign_label_to_next_insn(is_open);
+    // An INSERT that writes to this table must read all its rows before it writes the first one.
+    program.table_references.extend(plan.table_references);
     Ok(())
 }
 

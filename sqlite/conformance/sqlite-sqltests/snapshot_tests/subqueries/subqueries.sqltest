@@ -222,6 +222,17 @@ snapshot not-in-subquery-looks-for-null-one-time {
     SELECT count(*) FROM products WHERE stock NOT IN (SELECT parent_id FROM categories);
 }
 
+# An index of the table has all rows of the subquery, so the program does not copy them.
+@setup schema
+snapshot in-subquery-searches-an-existing-index {
+    SELECT count(*) FROM order_items WHERE quantity IN (SELECT category_id FROM products);
+}
+
+@setup schema
+snapshot not-in-subquery-searches-the-rowid {
+    SELECT count(*) FROM order_items WHERE quantity NOT IN (SELECT id FROM products);
+}
+
 # =============================================================================
 # CORRELATED SUBQUERIES
 # =============================================================================
