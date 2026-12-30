@@ -518,6 +518,48 @@ fn reset_while_begin_immediate_uses_the_transaction_of_a_writer() {
     }
 }
 
+/// The caller interrupts a BEGIN IMMEDIATE that uses the transaction of an
+/// INSERT, at each I/O point of the BEGIN. The other statements can run before
+/// the caller resets the BEGIN.
+#[test]
+fn interrupt_of_begin_immediate_that_uses_the_transaction_of_a_writer() {
+    for table in ["main.t", "aux.t", "temp.t"] {
+        for step_again in [false, true] {
+            for wait in 1.. {
+                let io = Arc::new(QueuedIo::new());
+                let path = format!("begin-joins-interrupt-{table}-{step_again}-{wait}.db");
+                let (conn, observer) = open_with_attached(&io, &path, table);
+                let insert_sql = format!("INSERT INTO {table} VALUES (1), (2) RETURNING x");
+                let mut insert = conn.prepare(insert_sql).unwrap();
+                step_to_row(&io, &mut insert);
+                let mut begin = conn.prepare("BEGIN IMMEDIATE").unwrap();
+                if !step_to_wait(&io, &mut begin, wait) {
+                    assert!(wait > 1, "{path}: BEGIN never waited for I/O");
+                    break;
+                }
+
+                begin.interrupt();
+                let result = step_past_io(&io, &mut begin).unwrap();
+                assert!(matches!(result, StepResult::Interrupt), "{path}");
+                assert!(conn.get_auto_commit());
+                let mut select = conn.prepare(format!("SELECT x FROM {table}")).unwrap();
+                assert_eq!(finish_rows(&io, &mut select), [1, 2], "{path}");
+                assert_eq!(finish_rows(&io, &mut insert), [2], "{path}");
+
+                if step_again {
+                    finish(&io, &mut begin);
+                    assert!(!conn.get_auto_commit());
+                    assert_databases_are_locked(&observer, &path);
+                    conn.execute("ROLLBACK").unwrap();
+                }
+                let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT x FROM {table}"));
+                assert_eq!(rows, [(1,), (2,)], "{path}");
+                assert_databases_are_unlocked(&observer);
+            }
+        }
+    }
+}
+
 /// Each I/O request of a BEGIN IMMEDIATE that uses the transaction of an INSERT
 /// fails. The INSERT keeps its rows and continues before the BEGIN is reset.
 #[test]
@@ -1039,6 +1081,44 @@ fn reader_that_ends_in_its_scan_keeps_the_snapshot_of_a_reader() {
         let _ = other.execute("PRAGMA wal_checkpoint(TRUNCATE)");
         assert_eq!(finish_rows(&io, &mut reader), [3000; 49], "{end}");
         assert!(!conn.get_pager().holds_read_lock(), "{end}");
+    }
+}
+
+/// A write that ends after it locked the database, and before it wrote,
+/// releases the lock and leaves the read transaction to an open SELECT.
+#[test]
+fn write_that_ends_before_it_writes_keeps_the_snapshot_of_a_reader() {
+    for fail in [true, false] {
+        let io = Arc::new(QueuedIo::new());
+        let (db, conn) = open(&io, &format!("ended-start-and-reader-{fail}.db"));
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+
+        // Between its rows, this SELECT needs no page that is in the cache.
+        let mut reader = conn
+            .prepare("SELECT value, (SELECT count(*) FROM t) FROM generate_series(1, 2)")
+            .unwrap();
+        step_to_row(&io, &mut reader);
+        let mut insert = conn.prepare("INSERT INTO t VALUES (3)").unwrap();
+        let pager = conn.get_pager();
+        pager.clear_page_cache(false);
+        assert!(matches!(insert.step().unwrap(), StepResult::IO));
+        assert!(pager.holds_write_lock());
+        if fail {
+            io.step_at(0, true).unwrap();
+            assert!(matches!(insert.step(), Err(LimboError::CompletionError(_))));
+        } else {
+            insert.reset().unwrap();
+        }
+        assert!(pager.holds_read_lock());
+        assert!(!pager.holds_write_lock());
+
+        let other = connect(&db);
+        other.execute("INSERT INTO t VALUES (4)").unwrap();
+        assert_eq!(finish_rows(&io, &mut reader), [2]);
+        assert!(!pager.holds_read_lock());
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t");
+        assert_eq!(rows, [(1,), (2,), (4,)]);
     }
 }
 
