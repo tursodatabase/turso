@@ -4479,11 +4479,7 @@ impl Pager {
         state: &mut CollectingState,
     ) -> Result<()> {
         let pages = std::mem::take(&mut state.collected_pages);
-        // Mark pages as write-pending to detect concurrent modifications
-        for page in &pages {
-            page.set_write_pending();
-        }
-        match wal.write_frames_before_commit(pages, page_sz) {
+        match self.write_frames_before_commit(wal, pages, page_sz) {
             Ok(completion) => {
                 state.completions.push(completion);
                 Ok(())
@@ -4685,13 +4681,10 @@ impl Pager {
             .iter()
             .map(|p| -> Result<PageRef> {
                 self.subjournal_page_if_required(p)?;
-                // Set write_pending on all pages before WAL write so callback can
-                // detect mid-write modifications.
-                p.set_write_pending();
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
-        let c = wal.write_frames_before_commit(wal_pages, page_sz)?;
+        let c = self.write_frames_before_commit(wal, wal_pages, page_sz)?;
 
         if c.succeeded() {
             // Synchronous completion, WAL tags already set by callback.
@@ -4713,6 +4706,25 @@ impl Pager {
             completions: vec![c.clone()],
         }));
         io_yield_one!(c);
+    }
+
+    /// Writes the frames of a spill or a cache flush.
+    fn write_frames_before_commit(
+        &self,
+        wal: &Arc<dyn Wal>,
+        pages: Vec<PageRef>,
+        page_sz: PageSize,
+    ) -> Result<Completion> {
+        turso_assert!(
+            !self.is_committing(),
+            "a spill or a cache flush must not write to the frames of a commit"
+        );
+        // Set write_pending on all pages before the WAL write so that its callback
+        // can detect modifications during the write.
+        for page in &pages {
+            page.set_write_pending();
+        }
+        wal.write_frames_before_commit(pages, page_sz)
     }
 
     /// Wait for any in-flight spill writes to finish.
