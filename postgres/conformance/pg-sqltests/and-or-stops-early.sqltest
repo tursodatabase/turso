@@ -50,3 +50,22 @@ expect {
 expect @tursopg error {
     division by zero
 }
+
+# The conditions of CASE and FILTER stop early.
+@setup zero
+test condition-of-case-stops-early {
+    SELECT CASE WHEN a > 0 AND 1 / a > 0 THEN 1 ELSE 0 END,
+           CASE WHEN a = 0 OR 1 / a > 0 THEN 1 ELSE 0 END,
+           CASE WHEN 5 BETWEEN 10 AND 1 / a THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    0|1|0
+}
+
+@setup zero
+test condition-of-filter-stops-early {
+    SELECT count(*) FILTER (WHERE a > 0 AND 1 / a > 0) FROM t;
+}
+expect {
+    0
+}
