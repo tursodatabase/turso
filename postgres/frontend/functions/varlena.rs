@@ -28,6 +28,7 @@ use std::cmp::Ordering;
 
 use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::Oid;
+use turso_pg_parser::translator::clip_to_identifier_length;
 
 use crate::functions::arrayfuncs::{
     accum_array_result, construct_empty_array, getarg_arraytype, make_array_result,
@@ -433,9 +434,7 @@ fn bttext_pattern_cmp(call: &Call<'_>) -> Result<Value> {
 /// The cast of a `text` to a `name`: the text without the bytes after the
 /// first 63, and without a part of a character.
 fn text_name(call: &Call<'_>) -> Result<Value> {
-    let s = call.text(0);
-    let len = pg_mbcliplen(s, NAMEDATALEN - 1);
-    Ok(datum::text(&s[..len]))
+    Ok(datum::text(clip_to_identifier_length(call.text(0))))
 }
 
 /// The cast of a `name` to a `text`.
@@ -1456,9 +1455,7 @@ pub(super) fn split_identifier_string(rawstring: &str, separator: u8) -> Option<
             return None;
         };
         // truncate_identifier
-        if curname.len() >= NAMEDATALEN {
-            curname.truncate(pg_mbcliplen(&curname, NAMEDATALEN - 1));
-        }
+        curname.truncate(clip_to_identifier_length(&curname).len());
         namelist.push(curname);
         if done {
             return Some(namelist);

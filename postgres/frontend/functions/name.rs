@@ -20,6 +20,7 @@ use std::cmp::Ordering;
 
 use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
+use turso_pg_parser::translator::clip_to_identifier_length;
 
 use crate::functions::call::Call;
 use crate::functions::datum;
@@ -47,9 +48,7 @@ pub(super) const PORTS: &[Port] = ports![
 /// `namein(cstring)`: the text without the bytes after the first 63, and
 /// without a part of a character.
 fn namein(call: &Call<'_>) -> Result<Value> {
-    let s = call.cstring(0);
-    let len = pg_mbcliplen(s, NAMEDATALEN - 1);
-    Ok(datum::text(&s[..len]))
+    Ok(datum::text(clip_to_identifier_length(call.cstring(0))))
 }
 
 /// `nameout(name)`.

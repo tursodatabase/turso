@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 
 use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::Oid;
+use turso_pg_parser::translator::clip_to_identifier_length;
 
 use crate::functions::arrayfuncs::{getarg_arraytype, ArrayType};
 use crate::functions::arrayutils::array_get_integer_typmods;
@@ -29,9 +30,7 @@ use crate::functions::error::{
 use crate::functions::hashfn::{hash_bytes, hash_bytes_extended};
 use crate::functions::pg_locale::{pg_newlocale_from_collation, pg_strnxfrm};
 use crate::functions::pqformat::pq_getmsgtext;
-use crate::functions::varlena::{
-    palloc, pg_mbcharcliplen, pg_mbcliplen, text_length, varstr_cmp, varstr_eq, NAMEDATALEN,
-};
+use crate::functions::varlena::{palloc, pg_mbcharcliplen, text_length, varstr_cmp, varstr_eq};
 use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
@@ -152,9 +151,9 @@ fn char_bpchar(call: &Call<'_>) -> Result<Value> {
 /// The cast of a `bpchar` to a `name`: the first 63 bytes without the
 /// spaces at the end.
 fn bpchar_name(call: &Call<'_>) -> Result<Value> {
-    let s = call.text(0);
-    let len = pg_mbcliplen(s, NAMEDATALEN - 1);
-    Ok(datum::text(s[..len].trim_end_matches(' ')))
+    Ok(datum::text(
+        clip_to_identifier_length(call.text(0)).trim_end_matches(' '),
+    ))
 }
 
 /// The cast of a `name` to a `bpchar`.
