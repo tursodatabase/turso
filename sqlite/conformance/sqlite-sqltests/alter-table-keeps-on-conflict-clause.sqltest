@@ -130,3 +130,39 @@ test alter-add-column-keeps-without-rowid-table-primary-key-on-conflict-fail {
 expect {
     1
 }
+
+test alter-add-column-keeps-each-table-check-clause {
+    CREATE TABLE t(c INTEGER, j TEXT, CHECK (c > 0) ON CONFLICT IGNORE, CONSTRAINT n CHECK (c < 9) ON CONFLICT REPLACE);
+    ALTER TABLE t ADD COLUMN note TEXT;
+    SELECT sql LIKE '%(c > 0) ON CONFLICT IGNORE%(c < 9) ON CONFLICT REPLACE%' FROM sqlite_master WHERE name='t';
+}
+expect {
+    1
+}
+
+test alter-drop-column-keeps-table-check-on-conflict-abort {
+    CREATE TABLE t(c INTEGER, j TEXT, CHECK (c > 0) ON CONFLICT ABORT);
+    ALTER TABLE t DROP COLUMN j;
+    SELECT sql LIKE '%(c > 0) ON CONFLICT ABORT%' FROM sqlite_master WHERE name='t';
+}
+expect {
+    1
+}
+
+test alter-rename-column-keeps-table-check-on-conflict-fail {
+    CREATE TABLE t(c INTEGER, j TEXT, CHECK (c > 0) ON CONFLICT FAIL);
+    ALTER TABLE t RENAME COLUMN c TO d;
+    SELECT sql LIKE '%(d > 0) ON CONFLICT FAIL%' FROM sqlite_master WHERE name='t';
+}
+expect {
+    1
+}
+
+test alter-rename-table-keeps-table-check-on-conflict-rollback {
+    CREATE TABLE t(c INTEGER, j TEXT, CHECK (c > 0) ON CONFLICT ROLLBACK);
+    ALTER TABLE t RENAME TO u;
+    SELECT sql LIKE '%(c > 0) ON CONFLICT ROLLBACK%' FROM sqlite_master WHERE name='u';
+}
+expect {
+    1
+}

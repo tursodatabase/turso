@@ -16531,6 +16531,7 @@ pub(super) fn op_alter_column(
                                     expr,
                                     source.as_deref(),
                                     Some(&new_name),
+                                    None,
                                 ));
                         }
                     }

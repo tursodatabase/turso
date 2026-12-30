@@ -601,6 +601,7 @@ impl PostgreSQLTranslator {
                                     constraint: ast::TableConstraint::Check {
                                         expr: Box::new(expr),
                                         source: None,
+                                        conflict_clause: None,
                                     },
                                 });
                             }
@@ -1586,6 +1587,7 @@ impl PostgreSQLTranslator {
                 let check = ast::TableConstraint::Check {
                     expr: Box::new(self.translate_expr(raw_expr)?),
                     source: None,
+                    conflict_clause: None,
                 };
                 (check, check_constraint_column(constraint), "check")
             }

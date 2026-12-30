@@ -444,7 +444,7 @@ fn push_foreign_key_clause(sql: &mut String, fk: &ForeignKey) {
     }
 }
 
-fn push_on_conflict_clause(sql: &mut String, conflict_clause: Option<ResolveType>) {
+pub(super) fn push_on_conflict_clause(sql: &mut String, conflict_clause: Option<ResolveType>) {
     let Some(conflict_clause) = conflict_clause else {
         return;
     };

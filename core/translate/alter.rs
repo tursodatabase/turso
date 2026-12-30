@@ -1064,6 +1064,7 @@ pub(super) fn translate_alter_table(
                         expr,
                         source.as_deref(),
                         Some(&new_column_name),
+                        None,
                     ));
                 }
             }
@@ -2153,7 +2154,11 @@ fn translate_add_constraint(
             )?;
             btree.foreign_keys.push(fk);
         }
-        ast::TableConstraint::Check { expr, source } => {
+        ast::TableConstraint::Check {
+            expr,
+            source,
+            conflict_clause,
+        } => {
             let mut resolved_table = btree.clone();
             resolved_table.prepare_generated_columns()?;
             let resolved_table = Arc::new(resolved_table);
@@ -2177,8 +2182,13 @@ fn translate_add_constraint(
                 !btree.is_strict,
                 "ADD CHECK does not compare the types in a CHECK of a STRICT table"
             );
-            let mut check =
-                CheckConstraint::new(constraint.name.as_ref(), expr, source.as_deref(), None);
+            let mut check = CheckConstraint::new(
+                constraint.name.as_ref(),
+                expr,
+                source.as_deref(),
+                None,
+                *conflict_clause,
+            );
             // The constraint is not in the schema yet, so the check of the
             // rows uses the expression that this statement bound.
             check.bound = Some(bound_expr);
@@ -2401,6 +2411,7 @@ fn column_checks(
                     expr,
                     source.as_deref(),
                     Some(column.name.as_str()),
+                    None,
                 ))
             } else {
                 None
