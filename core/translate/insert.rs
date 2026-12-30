@@ -1106,6 +1106,8 @@ pub(super) fn compile_insert(
         });
     }
 
+    let index_records = emit_index_records(program, resolver, &insertion, &ctx, &probed_keys)?;
+
     // The AFTER INSERT triggers fire after the row is written, but the foreign
     // key checks below need to know whether there are any.
     let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
@@ -1155,14 +1157,7 @@ pub(super) fn compile_insert(
     }
 
     let probes_hold = !on_replace && !has_upsert;
-    emit_commit_phase(
-        program,
-        resolver,
-        &insertion,
-        &ctx,
-        &probed_keys,
-        probes_hold,
-    )?;
+    emit_commit_phase(program, &ctx, &index_records, probes_hold);
 
     // The rest of the INSERT uses an empty map. The AFTER triggers and the
     // UPSERT fill maps of their own, and they take this map as the spare map.
@@ -1608,15 +1603,15 @@ fn emit_write_sqlite_sequence(
 }
 
 /// Evaluates a partial index WHERE clause and emits code to skip if the predicate is false.
-/// Returns Some(label) if there was a WHERE clause (label should be resolved after the guarded code),
-/// or None if there was no WHERE clause.
+/// Returns the register of the predicate and the label (to be resolved after the guarded code) if
+/// there was a WHERE clause, or None if there was no WHERE clause.
 fn emit_partial_index_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     index: &Index,
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
-) -> Result<Option<BranchOffset>> {
+) -> Result<Option<(usize, BranchOffset)>> {
     let Some(expr) = index.bound_where_clause() else {
         return Ok(None);
     };
@@ -1636,15 +1631,70 @@ fn emit_partial_index_check(
         target_pc: skip_label,
         jump_if_null: true,
     });
-    Ok(Some(skip_label))
+    Ok(Some((reg, skip_label)))
+}
+
+/// Makes the record of each index for the new row.
+///
+/// A statement that writes one row has no savepoint. An expression of an index can give an error,
+/// so all records must be ready before the statement counts a foreign key violation or writes the
+/// first entry. SQLite also makes them in sqlite3GenerateConstraintChecks().
+///
+/// `probed_keys` are the keys that the preflight built for its probes.
+fn emit_index_records(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    insertion: &Insertion,
+    ctx: &InsertEmitCtx,
+    probed_keys: &[ProbedKey],
+) -> Result<smallvec::SmallVec<[IndexRecord; 4]>> {
+    let mut records = smallvec::SmallVec::new();
+    for (index, idx_cursor_id) in &ctx.idx_cursors {
+        // Re-evaluate partial predicate on the would-be inserted image
+        let partial_index =
+            emit_partial_index_check(program, resolver, index, insertion, ctx.table)?;
+
+        let probed_key = probed_keys
+            .iter()
+            .find(|key| key.idx_cursor_id == *idx_cursor_id);
+        let start_reg = match probed_key {
+            Some(key) => key.start_reg,
+            None => emit_index_key_for_insert(program, resolver, insertion, ctx.table, index)?,
+        };
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(start_reg),
+            count: to_u32(index.columns.len() + 1),
+            dest_reg: to_u32(record_reg),
+            index_name: Some(index.name.as_str().into()),
+            affinity_str: None,
+        });
+        if let Some((_, not_in_index)) = partial_index {
+            program.preassign_label_to_next_insn(not_in_index);
+        }
+        records.push(IndexRecord {
+            partial_predicate_reg: partial_index.map(|(predicate_reg, _)| predicate_reg),
+            start_reg,
+            record_reg,
+            is_probed: probed_key.is_some(),
+        });
+    }
+    Ok(records)
+}
+
+/// The entry of an index for the new row.
+struct IndexRecord {
+    /// The predicate of a partial index. If it is not true, the row has no entry.
+    partial_predicate_reg: Option<usize>,
+    start_reg: usize,
+    record_reg: usize,
+    /// The preflight built the key for its probe of the index.
+    is_probed: bool,
 }
 
 // COMMIT PHASE: no preflight jumps happened; emit the actual index writes now
-// We re-check partial-index predicates against the NEW image, produce packed records,
-// and insert into all applicable indexes, we do not re-probe uniqueness here, as preflight
-// already guaranteed non-conflict.
-//
-// `probed_keys` are the keys that the preflight built for its probes.
+// We insert `records` into all applicable indexes, we do not re-probe uniqueness here, as
+// preflight already guaranteed non-conflict.
 //
 // `probes_hold` says that no code between the preflight and this point writes to an index.
 // A REPLACE deletes the conflicting rows from the indexes, and an UPSERT can jump out of the
@@ -1652,49 +1702,33 @@ fn emit_partial_index_check(
 // the new entry, and the insert does not seek again, as with OPFLAG_USESEEKRESULT of SQLite.
 fn emit_commit_phase(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    insertion: &Insertion,
     ctx: &InsertEmitCtx,
-    probed_keys: &[ProbedKey],
+    records: &[IndexRecord],
     probes_hold: bool,
-) -> Result<()> {
-    for (index, idx_cursor_id) in &ctx.idx_cursors {
-        // Re-evaluate partial predicate on the would-be inserted image
-        let commit_skip_label =
-            emit_partial_index_check(program, resolver, index, insertion, ctx.table)?;
-
-        let num_cols = index.columns.len();
-        let probed_key = probed_keys
-            .iter()
-            .find(|key| key.idx_cursor_id == *idx_cursor_id);
-        let idx_start_reg = match probed_key {
-            Some(key) => key.start_reg,
-            None => emit_index_key_for_insert(program, resolver, insertion, ctx.table, index)?,
-        };
-
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(idx_start_reg),
-            count: to_u32(num_cols + 1),
-            dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().into()),
-            affinity_str: None,
+) {
+    for ((index, idx_cursor_id), record) in ctx.idx_cursors.iter().zip(records) {
+        let not_in_index = record.partial_predicate_reg.map(|reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg,
+                target_pc: label,
+                jump_if_null: true,
+            });
+            label
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *idx_cursor_id,
-            record_reg,
-            unpacked_start: Some(idx_start_reg),
-            unpacked_count: Some((num_cols + 1) as u32),
+            record_reg: record.record_reg,
+            unpacked_start: Some(record.start_reg),
+            unpacked_count: Some((index.columns.len() + 1) as u32),
             flags: IdxInsertFlags::new()
                 .nchange(true)
-                .use_seek(probes_hold && probed_key.is_some()),
+                .use_seek(probes_hold && record.is_probed),
         });
-
-        if let Some(lbl) = commit_skip_label {
-            program.preassign_label_to_next_insn(lbl);
+        if let Some(label) = not_in_index {
+            program.preassign_label_to_next_insn(label);
         }
     }
-    Ok(())
 }
 
 /// `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
@@ -3616,7 +3650,7 @@ fn emit_index_uniqueness_check(
     )?;
 
     // Close the partial-index skip (preflight)
-    if let Some(lbl) = maybe_skip_probe_label {
+    if let Some((_, lbl)) = maybe_skip_probe_label {
         program.preassign_label_to_next_insn(lbl);
         return Ok(None);
     }
