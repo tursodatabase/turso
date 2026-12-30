@@ -350,27 +350,23 @@ pub(super) fn translate_typed_node(
                 }
                 None => None,
             };
-            let condition_reg = program.alloc_register();
             let done = program.allocate_label();
             for (condition, result) in whens {
                 let next = program.allocate_label();
                 // A condition runs only when the ones before it are not true,
                 // so its constants are not hoisted to run once before the loop.
                 with_case_test(program, arg_reg, |program| {
-                    translate_expr_no_constant_opt(
+                    let next_span_idx = program.constants_in_place_start();
+                    translate_jump_if_not_true(
                         program,
                         referenced_tables,
                         condition,
-                        condition_reg,
+                        next,
                         resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )
+                    )?;
+                    program.constant_spans_invalidate_after(next_span_idx);
+                    Ok(())
                 })?;
-                program.emit_insn(Insn::IfNot {
-                    reg: condition_reg,
-                    target_pc: next,
-                    jump_if_null: true,
-                });
                 translate_expr_no_constant_opt(
                     program,
                     referenced_tables,
