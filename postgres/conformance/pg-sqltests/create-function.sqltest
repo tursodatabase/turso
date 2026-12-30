@@ -1386,6 +1386,34 @@ expect @tursopg error {
     a subquery in a function body is not supported
 }
 
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-array-subquery {
+    CREATE FUNCTION one() RETURNS int[] LANGUAGE sql AS $$ SELECT ARRAY(SELECT 1) $$;
+    SELECT one();
+}
+expect {
+    {1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-array-subquery-in-any {
+    CREATE TABLE members (id int PRIMARY KEY);
+    INSERT INTO members VALUES (1);
+    CREATE FUNCTION is_member(x int) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x = ANY (ARRAY(SELECT id FROM members)) $$;
+    SELECT is_member(1), is_member(2);
+}
+expect {
+    t|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
 @compat-gap "syntax:create-view"
 test function-in-where-default-and-view {
     CREATE FUNCTION current_tenant() RETURNS int LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('app.tenant', true), '')::int $$;
