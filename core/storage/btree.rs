@@ -3752,10 +3752,11 @@ impl BTreeCursor {
                     let mut pgno: u32 =
                         unsafe { right_pointer.cast::<u32>().read_unaligned().swap_bytes() };
                     let current_sibling = sibling_pointer;
-                    let group =
-                        sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
                     for i in (0..=current_sibling).rev() {
-                        match self.pager.read_page_into(pgno as i64, Some(group)) {
+                        match self
+                            .pager
+                            .read_page_into(pgno as i64, Some(sibling_load_group))
+                        {
                             Err(e) => {
                                 mark_unlikely();
                                 tracing::error!("error reading page {}: {}", pgno, e);
@@ -3763,7 +3764,9 @@ impl BTreeCursor {
                                 // across previous iterations / yields so the
                                 // IO scheduler can finalize them before we
                                 // bail out.
-                                self.pager.io.drain_completions(group.completions())?;
+                                if let Some(group) = sibling_load_group {
+                                    self.pager.io.drain_completions(group.completions())?;
+                                }
                                 *sibling_load_group = None;
                                 return Err(e);
                             }
@@ -3851,12 +3854,11 @@ impl BTreeCursor {
                     // Wait for the sibling reads issued across (possibly
                     // multiple) entries into this state. Take the group so
                     // the next balance starts fresh.
-                    let completion = sibling_load_group
-                        .take()
-                        .expect("the sibling loop above created the group")
-                        .build();
-                    if !completion.finished() {
-                        io_yield_one!(completion);
+                    if let Some(group) = sibling_load_group.take() {
+                        let completion = group.build();
+                        if !completion.finished() {
+                            io_yield_one!(completion);
+                        }
                     }
                 }
                 BalanceSubState::NonRootDoBalancing => {

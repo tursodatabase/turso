@@ -3914,11 +3914,12 @@ impl Pager {
     }
 
     /// Like `read_page`, but the disk read, if one is needed, is added to
-    /// `group` before it is submitted.
+    /// `group` before it is submitted. The first disk read makes the group, so
+    /// it stays `None` when all the pages are in the page cache.
     pub(super) fn read_page_into(
         &self,
         page_idx: i64,
-        group: Option<&mut CompletionGroup>,
+        group: Option<&mut Option<CompletionGroup>>,
     ) -> IOResultOr<(PageRef, Option<Completion>)> {
         turso_assert_greater_than_or_equal!(page_idx, 0, "pages in pager should be positive, negative might indicate unallocated pages from mvcc or any other nasty bug");
         tracing::debug!("read_page_nonblock(page_idx = {})", page_idx);
@@ -3971,6 +3972,8 @@ impl Pager {
             }
 
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
+            let group =
+                group.map(|group| group.get_or_insert_with(|| CompletionGroup::new(|_| {})));
             let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
             (page, Some(c))
         };
