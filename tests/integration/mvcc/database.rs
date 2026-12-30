@@ -6977,12 +6977,6 @@ fn test_open_select_reads_its_row_again() {
             "ROLLBACK",
             "new|1,|2",
         ),
-        (
-            "INSERT INTO t VALUES (1, 'old')",
-            "UPDATE t SET v = 'new'",
-            "COMMIT",
-            "new|1,new|2",
-        ),
     ] {
         let db = MvccTestDb::new();
         let conn = &db.conn;
@@ -7001,6 +6995,25 @@ fn test_open_select_reads_its_row_again() {
             "{write}; {write_while_open}"
         );
     }
+}
+
+/// A join that stays open after the `COMMIT` of its transaction must not compare a value that it
+/// read before the `COMMIT` with a value that it reads after it. Then it would lose pairs.
+#[test]
+fn test_open_join_keeps_its_pairs_after_commit() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'old'), (2, 'old')")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("UPDATE t SET v = 'new'").unwrap();
+    let join_sql = "SELECT a.id, b.id FROM t a CROSS JOIN t b WHERE a.v || '' = b.v || ''";
+    assert_eq!(
+        scan_with_write_after_rows(conn, join_sql, 1, conn, "COMMIT"),
+        "1|1,1|2,2|1,2|2"
+    );
 }
 
 /// A statement that stays open after `ROLLBACK` returns the other rows of its snapshot, also

@@ -1321,8 +1321,12 @@ pub(crate) struct TxSharedState {
     pub(super) writes: AtomicU64,
     /// Flag: a depended-on transaction aborted; this transaction must abort too.
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
-    /// It is also set when this transaction is rolled back. It only goes from false to true.
+    /// It only goes from false to true.
     pub(super) abort_now: AtomicBool,
+    /// Flag: this transaction committed or rolled back its writes. A statement of the
+    /// transaction can stay open after this. It then sees the rows from before these writes,
+    /// so its cursors must not use their copy of the current row.
+    pub(super) ended: AtomicBool,
 }
 
 impl TxSharedState {
@@ -1330,6 +1334,7 @@ impl TxSharedState {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
         }
     }
 }
@@ -3352,6 +3357,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 matches!(tx.state.load(), TransactionState::Committed(ts) if ts == end_ts),
                 "RewriteLiveVersions requires a committed transaction state"
             );
+            tx.shared.ended.store(true, Ordering::Release);
         }
         let mut iterations = 0;
         while ctx.cursor < write_set_len && iterations < MVCC_COMMIT_BATCH_SIZE {
@@ -7420,9 +7426,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
         }
         self.dec_live_version_count_approx(removed_versions);
-        // The cursors of a statement that stays open must not use their copy of a row that
-        // the loop above changed.
-        tx.shared.abort_now.store(true, Ordering::Release);
+        tx.shared.ended.store(true, Ordering::Release);
 
         // The loop above emptied the chains but left their slots. A table or index this
         // transaction created never existed for anyone else, and its id is never reused,
@@ -7608,6 +7612,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             matches!(tx_entry.value().state.load(), TransactionState::Committed(ts) if ts == end_ts),
             "rewrite_live_versions_for_committed_tx requires a committed transaction state"
         );
+        tx_entry.value().shared.ended.store(true, Ordering::Release);
         let write_set = tx_entry.value().write_set.lock();
         for (_id, row_versions) in write_set.iter() {
             let mut row_versions = row_versions.write();
