@@ -124,6 +124,12 @@ pub trait Catalog: Send + Sync {
     /// `table` in the place of the engine's table
     /// ([`crate::schema::BTreeTable::stored_definition`]). Nothing changes when the
     /// catalog keeps none. `dialect` is the dialect of the database. It must not run SQL.
+    ///
+    /// The other parts of `table` have the change already: the table has its new name,
+    /// its new column or its new constraint. There is one exception. For
+    /// `ALTER COLUMN ... SET` or `DROP` of a `DEFAULT` or of `NOT NULL`, the caller reads
+    /// the changed column from the new definition
+    /// ([`Catalog::own_definition_as_loaded`]), so `table` still has the old column.
     fn change_table_definition(
         &self,
         dialect: &dyn Dialect,
