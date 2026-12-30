@@ -4196,6 +4196,13 @@ impl Program {
                     // WAL commit succeeded — publish the connection-local schema
                     // changes to the shared Database so other connections can see them.
                     connection.publish_database_schema(db_id);
+
+                    // The temp database is committed, also when the COMMIT
+                    // stops at a later database or in a checkpoint.
+                    if db_id == crate::TEMP_DB_ID {
+                        connection.commit_temp_schema();
+                    }
+
                     attached_pager.end_write_tx();
                     attached_pager.end_read_tx();
                     attached_pager.commit_wal_end();
