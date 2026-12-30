@@ -376,6 +376,7 @@ fn insn_to_row(
                 target_pc,
                 affinity: _affinity,
                 collation,
+                tests_before_sort_reg,
             } => (
                 "NotIn",
                 *reg as i64,
@@ -384,9 +385,11 @@ fn insn_to_row(
                 Value::build_text(collation.to_string()),
                 *count as i64,
                 format!(
-                    "if r[{reg}] not in r[{start_reg}..{}] goto {}",
+                    "if r[{reg}] not in r[{start_reg}..{}] goto {}{}",
                     start_reg + count - 1,
-                    target_pc.as_debug_int()
+                    target_pc.as_debug_int(),
+                    tests_before_sort_reg
+                        .map_or(String::new(), |reg| format!("; sort after r[{reg}] tests"))
                 ),
             ),
             Insn::Ne {

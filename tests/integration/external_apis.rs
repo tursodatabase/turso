@@ -1123,6 +1123,14 @@ fn custom_collations_cover_dotnet_create_collation_cases(
     );
     assert_eq!(min_max, vec![("ALPHA".to_string(), "Gamma".to_string())]);
 
+    // After the first rows, a statement sorts a long IN list in the order of the collation.
+    let other_items = (0..40).map(|i| format!("'X{i}', ")).collect::<String>();
+    let in_long_list: Vec<(i64,)> = conn.exec_rows(&format!(
+        "SELECT count(*) FROM names JOIN generate_series(1, 50)
+         WHERE names.value COLLATE dotnet_nocase IN ({other_items}'aLPHA', 'GAMMA')"
+    ));
+    assert_eq!(in_long_list, vec![(150,)]);
+
     let err = conn
         .execute("CREATE TABLE bad(value TEXT COLLATE dotnet_nocase)")
         .unwrap_err();

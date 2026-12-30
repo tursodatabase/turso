@@ -792,6 +792,10 @@ pub enum Insn {
         target_pc: BranchOffset,
         affinity: Affinity,
         collation: CollationSeq,
+        /// The register with the number of tests before the instruction sorts the `count`
+        /// registers, to find the value with a binary search from then on. `None` if it never
+        /// sorts them.
+        tests_before_sort_reg: Option<u32>,
     },
     /// Compare two registers and jump to the given PC if they are not equal.
     Ne {

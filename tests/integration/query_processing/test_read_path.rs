@@ -480,6 +480,43 @@ fn test_insert_parameter_multiple_row(tmp_db: TempDatabase) -> anyhow::Result<()
     Ok(())
 }
 
+/// After the first rows, a statement sorts the registers of a long IN list. The next execution must
+/// use its own parameters, also to find out if one of them is NULL.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (v INTEGER);")]
+fn test_bind_a_long_in_list_again(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("INSERT INTO t SELECT value FROM generate_series(1, 1000)")?;
+    let list = (1..=100)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(format!(
+        "SELECT sum(v) FILTER (WHERE v IN ({list})), count(v NOT IN ({list})) FROM t"
+    ))?;
+    for (first, null_position) in [(1, None), (901, Some(7)), (500, None)] {
+        let values = (0..100).map(|i| (Some(i) != null_position).then_some(first + i));
+        for (i, value) in values.clone().enumerate() {
+            // The statement converts each text to a number, because the column is INTEGER.
+            let value = match value {
+                Some(value) if value % 2 == 0 => Value::build_text(value.to_string()),
+                value => value.map_or(Value::Null, Value::from_i64),
+            };
+            stmt.bind_at((i + 1).try_into()?, value)?;
+        }
+        let mut result = (0, 0);
+        stmt.run_with_row_callback(|row| {
+            result = (row.get::<i64>(0)?, row.get::<i64>(1)?);
+            Ok(())
+        })?;
+        // Without a match, the result of NOT IN is NULL if the list has a NULL.
+        let not_null_results = null_position.map_or(1000, |_| 99);
+        let sum = values.flatten().sum::<i64>();
+        assert_eq!(result, (sum, not_null_results), "values from {first}");
+        stmt.reset()?;
+    }
+    Ok(())
+}
+
 #[turso_macros::test(mvcc, init_sql = "create table test (a integer, b text);")]
 fn test_bind_parameters_update_query(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();

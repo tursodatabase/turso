@@ -1088,7 +1088,8 @@ fn texts_keep_their_values(
             && apply_numeric_affinity(rhs.as_value_ref(), false).is_none())
 }
 
-/// Finds the value of a register in a range of registers.
+/// Finds the value of a register in a range of registers. A long list needs a loop only for each of
+/// the first rows, and then a binary search.
 pub(super) fn op_not_in(
     _program: &Program,
     state: &mut ProgramState,
@@ -1104,13 +1105,26 @@ pub(super) fn op_not_in(
             target_pc,
             affinity,
             collation,
+            tests_before_sort_reg,
         },
         insn
     );
     let crate::vdbe::BranchOffset::Offset(target_pc) = *target_pc else {
         return Err(unresolved_branch_target(*target_pc));
     };
-    let items = &state.registers[*start_reg as usize..(*start_reg + *count) as usize];
+    let items = *start_reg as usize..(*start_reg + *count) as usize;
+    let tests_before_sort = tests_before_sort_reg.map_or(0, |reg| {
+        let tests_before_sort = state
+            .registers
+            .int_mut(reg as usize)
+            .expect("the program sets the number of tests before the first test");
+        *tests_before_sort -= 1;
+        *tests_before_sort
+    });
+    if tests_before_sort == -1 {
+        sort_registers(&mut state.registers.write(items.clone()), collation);
+    }
+    let items = &state.registers[items];
     turso_debug_assert!(
         items
             .iter()
@@ -1125,7 +1139,11 @@ pub(super) fn op_not_in(
             value = &converted;
         }
     }
-    let is_found = is_in_registers(value, items, collation);
+    let is_found = if tests_before_sort < 0 {
+        is_in_sorted_registers(value, items, collation)
+    } else {
+        is_in_registers(value, items, collation)
+    };
     state.pc = if is_found { state.pc + 1 } else { target_pc };
     Ok(InsnFunctionStepResult::Step)
 }
@@ -1163,6 +1181,25 @@ fn is_in_registers(value: &Value, registers: &[Register], collation: &CollationS
         Value::Text(_) => items.any(|item| value_order(item, value, collation).is_eq()),
         Value::Blob(value) => items.any(|item| matches!(item, Value::Blob(item) if item == value)),
     }
+}
+
+/// Finds the value with a binary search, and gives the same result as [is_in_registers].
+#[inline(always)]
+fn is_in_sorted_registers(value: &Value, registers: &[Register], collation: &CollationSeq) -> bool {
+    turso_debug_assert!(
+        registers.is_sorted_by(|a, b| value_order(a.get_value(), b.get_value(), collation).is_le()),
+        "another instruction changed the registers of the list"
+    );
+    !matches!(value, Value::Null)
+        && registers
+            .binary_search_by(|item| value_order(item.get_value(), value, collation))
+            .is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn sort_registers(registers: &mut [Register], collation: &CollationSeq) {
+    registers.sort_unstable_by(|a, b| value_order(a.get_value(), b.get_value(), collation));
 }
 
 #[inline(always)]
