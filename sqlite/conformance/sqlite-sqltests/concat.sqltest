@@ -137,6 +137,23 @@ expect {
     '€x'
 }
 
+# The result of `||` is TEXT also when both operands are BLOBs. The last
+# expression has the bytes of one character in two operands.
+test concat-two-blobs-is-text {
+    SELECT typeof(x'61' || x'62'), quote(x'61' || x'62'), typeof(x'' || x'');
+    SELECT 'j' <= (x'61' || x'61'), (x'61' || x'61') = 'aa';
+    SELECT typeof(x'61' || NULL), typeof(NULL || x'61');
+    SELECT hex(zeroblob(2) || x'61');
+    SELECT quote(x'e2' || x'82ac'), hex(x'e2' || x'82ac');
+}
+expect {
+    text|'ab'|text
+    0|1
+    null|null
+    000061
+    '€'|E282AC
+}
+
 test concat-multibyte-text {
     SELECT quote('héllo' || '—');
     SELECT length('héllo' || '—');

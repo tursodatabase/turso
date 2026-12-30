@@ -76,3 +76,17 @@ expect {
     2|C3A9C3BC
     7|6C617374726F77
 }
+
+# Two BLOBs between rows whose results go into the buffer of the register.
+test concat-of-two-blobs-between-text-rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
+    INSERT INTO t VALUES (1, 'long text abcdefghij', 'z'), (2, x'4142', x'43'), (3, 'x', 'y'), (4, x'c3', x'a9'), (5, x'44', NULL);
+    SELECT typeof(a || b), quote(a || b) FROM t ORDER BY id;
+}
+expect {
+    text|'long text abcdefghijz'
+    text|'ABC'
+    text|'xy'
+    text|'é'
+    null|NULL
+}

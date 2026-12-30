@@ -1695,3 +1695,16 @@ test update-set-columns-with-one-value {
 expect error {
     2 columns assigned 1 values
 }
+
+# Minimized from differential fuzzer seed 1135150640390354039. A BLOB sorts
+# after all TEXT, so a BLOB result of `b || b` made the UPDATE change both rows.
+test update-where-compares-concat-of-two-blobs {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t VALUES (1, x'353F39', NULL), (2, x'357927', -162024);
+    UPDATE t SET c = 'changed' WHERE CASE WHEN b THEN CAST('jhYT' <= (b || b) AS TEXT) END;
+    SELECT id, quote(c) FROM t ORDER BY id;
+}
+expect {
+    1|NULL
+    2|-162024
+}

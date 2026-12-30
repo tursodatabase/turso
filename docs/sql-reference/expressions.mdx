@@ -122,6 +122,8 @@ Comparison operators, `IN` and `BETWEEN` also accept row values, which compare e
 |----------|-------------|---------|--------|
 | `\|\|` | Concatenation | `'hello' \|\| ' ' \|\| 'world'` | `'hello world'` |
 
+The result is TEXT, also when both operands are BLOBs. If an operand is NULL, the result is NULL.
+
 ## CAST Expression
 
 The CAST expression converts a value to a specified type.
