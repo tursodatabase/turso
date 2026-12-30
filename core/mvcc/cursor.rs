@@ -7,7 +7,7 @@ use turso_macros::spec;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    RowKey, RowVersions, SortableIndexKey, TransactionState, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -603,7 +603,7 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// type, read before the MVCC peek was taken.
     /// See [`Self::mvcc_head_is_stale`].
     mvcc_peek_epoch: u64,
-    /// The write counter and the abort flag of the cursor's transaction. See
+    /// The state, the write counter and the abort flag of the cursor's transaction. See
     /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
     tx_shared: Arc<TxSharedState>,
     /// The value of the write counter before the MVCC peek was taken.
@@ -806,7 +806,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     .is_some_and(|record| !record.is_invalidated())
                     && self.tx_shared.writes.load(AtomicOrdering::SeqCst)
                         == self.mvcc_peek_tx_writes
-                    && !self.tx_shared.ended.load(AtomicOrdering::Acquire);
+                    && self.tx_shared.state == TransactionState::Active;
                 if has_current_record {
                     return Ok(IOResult::Done(self.reusable_immutable_record.as_ref()));
                 }
