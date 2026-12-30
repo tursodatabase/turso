@@ -3305,7 +3305,7 @@ pub(crate) fn compare_first_text_binary(
 /// `buf`, as [read_varint] reads it. `None` for a longer varint, and for a
 /// `buf` that is too short.
 #[inline(always)]
-fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
     match *buf {
         [b0, ..] if b0 < 0x80 => Some((b0 as u64, 1)),
         [b0, b1, ..] if b1 < 0x80 => Some(((((b0 & 0x7f) as u64) << 7) | b1 as u64, 2)),
