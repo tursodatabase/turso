@@ -25,6 +25,14 @@ import sys
 import tomllib
 from pathlib import Path
 
+# Each directory in packages/turso-cli/npm is a platform package of the CLI.
+# Read the directories from the tree: a platform that a list here did not
+# name kept its old version, and the workflow that publishes the CLI to npm
+# stopped at that package.
+CLI_PLATFORM_PACKAGES = sorted(
+    str(path.parent) for path in Path("packages/turso-cli/npm").glob("*/package.json")
+)
+
 # Define all npm package paths in one place
 NPM_PACKAGES = [
     "bindings/javascript",
@@ -37,22 +45,17 @@ NPM_PACKAGES = [
     "bindings/javascript/sync/packages/wasm",
     "bindings/react-native",
     "packages/turso-cli",
-    "packages/turso-cli/npm/darwin-arm64",
-    "packages/turso-cli/npm/darwin-x64",
-    "packages/turso-cli/npm/linux-arm64-gnu",
-    "packages/turso-cli/npm/linux-x64-gnu",
-    "packages/turso-cli/npm/win32-x64-msvc",
+    *CLI_PLATFORM_PACKAGES,
 ]
 
 NPM_WORKSPACE_PACKAGES = [
     "@tursodatabase/database-common",
     "@tursodatabase/database-wasm-common",
     "@tursodatabase/sync-common",
-    "@tursodatabase/cli-darwin-arm64",
-    "@tursodatabase/cli-darwin-x64",
-    "@tursodatabase/cli-linux-arm64-gnu",
-    "@tursodatabase/cli-linux-x64-gnu",
-    "@tursodatabase/cli-win32-x64-msvc",
+    *(
+        json.loads(Path(package, "package.json").read_text())["name"]
+        for package in CLI_PLATFORM_PACKAGES
+    ),
 ]
 
 NPM_WORKSPACES = [
