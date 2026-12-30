@@ -2557,7 +2557,7 @@ fn replace_column_number_with_copy_of_column_expr(
         _ => {}
     }
 
-    let Some(position) = column_position(order_by_or_group_by_expr, dialect.facts())? else {
+    let Some(position) = column_position(order_by_or_group_by_expr, dialect.facts()) else {
         return Ok(false);
     };
     let index = position_index(position, columns.len(), term, dialect)?;
@@ -2618,7 +2618,7 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Literal(_)
         | ast::Expr::Unary(..)
         | ast::Expr::Binary(_, ast::Operator::And, _) => {
-            if let Some(position) = column_position(expr, resolver.facts())? {
+            if let Some(position) = column_position(expr, resolver.facts()) {
                 let term = ClauseTerm {
                     clause: "ORDER BY",
                     number: term_number,
@@ -2941,7 +2941,7 @@ fn as_sqlite_parse_tree(
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         if let Expr::Binary(lhs, ast::Operator::And, rhs) = node {
-            if and_is_zero_for_parser(lhs, rhs, resolver.facts())? {
+            if and_is_zero_for_parser(lhs, rhs, resolver.facts()) {
                 *node = Expr::Literal(ast::Literal::Numeric("0".to_string()));
                 return Ok(WalkControl::SkipChildren);
             }
@@ -3018,7 +3018,7 @@ fn in_list_rules(expr: &ast::Expr, resolver: &Resolver) -> Result<Vec<bool>> {
     let mut rules = Vec::new();
     walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
         if let Expr::Binary(lhs, ast::Operator::And, rhs) = node {
-            if and_is_zero_for_parser(lhs, rhs, resolver.facts())? {
+            if and_is_zero_for_parser(lhs, rhs, resolver.facts()) {
                 return Ok(WalkControl::SkipChildren);
             }
         }
@@ -3058,7 +3058,7 @@ fn is_constant_for_sqlite_parser(expr: &ast::Expr, resolver: &Resolver) -> Resul
     let mut constant = true;
     walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
         if let Expr::Binary(lhs, ast::Operator::And, rhs) = node {
-            if and_is_zero_for_parser(lhs, rhs, resolver.facts())? {
+            if and_is_zero_for_parser(lhs, rhs, resolver.facts()) {
                 return Ok(WalkControl::SkipChildren);
             }
         }
@@ -3131,38 +3131,38 @@ fn take_unary_plus_operand(expr: &mut ast::Expr) -> Option<Box<ast::Expr>> {
 /// SQLite keeps no node for parentheses, so they do not change the result.
 /// An AND that the parser of the dialect with the facts `facts` builds as the
 /// integer 0 is the position 0, see [and_is_zero_for_parser].
-fn column_position(term: &ast::Expr, facts: &DialectFacts) -> Result<Option<i64>> {
-    Ok(match term {
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => column_position(&exprs[0], facts)?,
-        ast::Expr::Unary(ast::UnaryOperator::Positive, operand) => column_position(operand, facts)?,
+fn column_position(term: &ast::Expr, facts: &DialectFacts) -> Option<i64> {
+    match term {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => column_position(&exprs[0], facts),
+        ast::Expr::Unary(ast::UnaryOperator::Positive, operand) => column_position(operand, facts),
         ast::Expr::Unary(ast::UnaryOperator::Negative, operand) => {
-            column_position(operand, facts)?.map(|position| -position)
+            column_position(operand, facts).map(|position| -position)
         }
         ast::Expr::Literal(ast::Literal::Numeric(text)) => int32_literal(text).map(i64::from),
         ast::Expr::Binary(lhs, ast::Operator::And, rhs)
-            if and_is_zero_for_parser(lhs, rhs, facts)? =>
+            if and_is_zero_for_parser(lhs, rhs, facts) =>
         {
             Some(0)
         }
         _ => None,
-    })
+    }
 }
 
 /// Whether the parser of the dialect with the facts `facts` builds
 /// `lhs AND rhs` as the integer 0. SQLite's parser does so when
 /// [and_is_zero_for_sqlite_parser] says so, and PostgreSQL's parser keeps
 /// the AND (see [crate::dialect::QueryFacts::and_with_false_operand_is_zero]).
-fn and_is_zero_for_parser(lhs: &ast::Expr, rhs: &ast::Expr, facts: &DialectFacts) -> Result<bool> {
-    Ok(facts.queries.and_with_false_operand_is_zero && and_is_zero_for_sqlite_parser(lhs, rhs)?)
+fn and_is_zero_for_parser(lhs: &ast::Expr, rhs: &ast::Expr, facts: &DialectFacts) -> bool {
+    facts.queries.and_with_false_operand_is_zero && and_is_zero_for_sqlite_parser(lhs, rhs)
 }
 
 /// Whether SQLite's parser builds `lhs AND rhs` as the integer 0, as
 /// sqlite3ExprAnd does: an operand is false for the parser (EP_IsFalse), and
 /// no operand calls a function (EP_HasFunc), see [sqlite_parser_flags]. So
-/// `a AND 0` and `a AND (b IN ())` are 0, but `abs(a) AND 0` and
-/// `a AND false` are not.
-fn and_is_zero_for_sqlite_parser(lhs: &ast::Expr, rhs: &ast::Expr) -> Result<bool> {
-    Ok(and_flags(sqlite_parser_flags(lhs)?, sqlite_parser_flags(rhs)?).is_false)
+/// `a AND 0` and `a AND (b IN ())` are 0, but `abs(a) AND 0`, `a AND
+/// (abs(b) IN ())` and `a AND false` are not.
+fn and_is_zero_for_sqlite_parser(lhs: &ast::Expr, rhs: &ast::Expr) -> bool {
+    and_flags(sqlite_parser_flags(lhs), sqlite_parser_flags(rhs)).is_false
 }
 
 /// Two flags that SQLite's parser gives an expression, see
@@ -3184,67 +3184,36 @@ struct SqliteParserFlags {
 /// that the parser builds as the integer 0 (sqlite3ExprAnd). A literal with a
 /// digit separator, such as `0_0`, does not get the flag
 /// (sqlite3DequoteNumber), nor does a sign, as in `-0`, nor the word
-/// `false`, which is a name until the binder reads it.
+/// `false`, which is a name until the binder reads it. When SQLite keeps the
+/// `x` of `x IN ()`, it builds `false AND x`, which does not get the flag.
 ///
-/// EP_HasFunc marks a call of a function, also through an operator that the
-/// parser builds as a call, which LIKE, GLOB, MATCH, REGEXP, `->`, `->>` and
-/// CURRENT_TIME are. A node takes the flag of its operands, but only where
-/// the parser copies it: a COLLATE takes none of its operand
-/// (sqlite3ExprAddCollateToken), BETWEEN and the table of `x IN f(...)` take
-/// only the flag of their left operand, a row value only that of its first
-/// value, and a subquery none. SQLite keeps no node for parentheses.
-fn sqlite_parser_flags(expr: &ast::Expr) -> Result<SqliteParserFlags> {
-    let calls = |calls_function| SqliteParserFlags {
-        is_false: false,
-        calls_function,
-    };
-    Ok(match expr {
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => sqlite_parser_flags(&exprs[0])?,
-        ast::Expr::Parenthesized(exprs) => match exprs.first() {
-            Some(first) => calls(sqlite_parser_flags(first)?.calls_function),
-            None => calls(false),
-        },
+/// EP_HasFunc marks an expression that calls a function, see
+/// [ast::Expr::calls_function_for_sqlite_parser]. An AND, also in
+/// parentheses, gets both flags from the flags of its operands here, as
+/// sqlite3ExprAnd gives them.
+fn sqlite_parser_flags(expr: &ast::Expr) -> SqliteParserFlags {
+    match expr {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => sqlite_parser_flags(&exprs[0]),
         ast::Expr::Literal(ast::Literal::Numeric(text)) => SqliteParserFlags {
             is_false: text.starts_with(|c: char| c.is_ascii_digit())
                 && !text.contains('_')
                 && int32_literal(text) == Some(0),
             calls_function: false,
         },
-        ast::Expr::Literal(ast::Literal::False(spelling)) => SqliteParserFlags {
-            is_false: spelling.is_of_empty_in_list(),
-            calls_function: false,
-        },
+        ast::Expr::Literal(ast::Literal::False(spelling)) if !spelling.sqlite_keeps_operand() => {
+            SqliteParserFlags {
+                is_false: spelling.is_of_empty_in_list(),
+                calls_function: false,
+            }
+        }
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
-            and_flags(sqlite_parser_flags(lhs)?, sqlite_parser_flags(rhs)?)
+            and_flags(sqlite_parser_flags(lhs), sqlite_parser_flags(rhs))
         }
-        Expr::FunctionCall { .. }
-        | Expr::FunctionCallStar { .. }
-        | Expr::Like { .. }
-        | Expr::Literal(
-            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
-        )
-        | Expr::Binary(_, ast::Operator::ArrowRight | ast::Operator::ArrowRightShift, _) => {
-            calls(true)
-        }
-        Expr::Collate(_expr, _collation) => calls(false),
-        Expr::Between { lhs, .. } | Expr::InTable { lhs, .. } => {
-            calls(sqlite_parser_flags(lhs)?.calls_function)
-        }
-        _ => {
-            // Another node takes the flags of its operands: the walk gives
-            // each operand, and takes the flags of the nodes under it from
-            // the call for that operand.
-            let mut operand_calls = false;
-            walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-                if std::ptr::eq(node, expr) {
-                    return Ok(WalkControl::Continue);
-                }
-                operand_calls |= sqlite_parser_flags(node)?.calls_function;
-                Ok(WalkControl::SkipChildren)
-            })?;
-            calls(operand_calls)
-        }
-    })
+        _ => SqliteParserFlags {
+            is_false: false,
+            calls_function: expr.calls_function_for_sqlite_parser(),
+        },
+    }
 }
 
 /// The flags that SQLite's parser gives `lhs AND rhs`, from the flags of its

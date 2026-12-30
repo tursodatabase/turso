@@ -242,11 +242,20 @@ pub(super) fn truth_test(expr: &ast::Expr) -> Option<TruthTest<'_>> {
 /// `sqlite3ExprSkipCollateAndLikely`). A unary `+` blocks the keyword there
 /// too, so `x IS +TRUE` stays an ordinary comparison with 1.
 ///
+/// The FALSE or TRUE of `f(a) IN ()` is no keyword for SQLite: its parser
+/// keeps an operand that calls a function and builds `false AND f(a)`, so
+/// `x IS (f(a) IN ())` compares x with 0.
+///
 /// Every place that decides "is this a truth test?" — the expression
 /// evaluator, the condition emitter, and the index-seek guard in the
 /// optimizer — must call this one function, so they cannot drift apart.
 pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
     match skip_parens_and_collate(expr) {
+        ast::Expr::Literal(ast::Literal::True(spelling) | ast::Literal::False(spelling))
+            if spelling.sqlite_keeps_operand() =>
+        {
+            None
+        }
         ast::Expr::Literal(ast::Literal::True(_)) => Some(true),
         ast::Expr::Literal(ast::Literal::False(_)) => Some(false),
         _ => None,

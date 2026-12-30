@@ -2295,19 +2295,22 @@ impl<'a> Parser<'a> {
                         //
                         // FIXME: SQLite keeps an lhs that calls a function,
                         // because the call can be an aggregate: `count(*) IN
-                        // ()` is `FALSE AND count(*)`, and the query gives one
-                        // row. This parser drops the lhs, as main did. A
-                        // database file from main can have a CHECK constraint
-                        // whose dropped lhs names no column, so the schema of
-                        // such a file must still load when this changes.
+                        // ()` is `false AND count(*)`, and the query gives one
+                        // row. This parser drops the lhs, as main did, and
+                        // only marks the literal (see
+                        // BoolSpelling::sqlite_keeps_operand). A database file
+                        // from main can have a CHECK constraint whose dropped
+                        // lhs names no column, so the schema of such a file
+                        // must still load when this changes.
                         if exprs.is_empty() {
                             // SQLite's parser spells them in lowercase, so
                             // they are not the same expression as `TRUE` and
                             // `FALSE` in uppercase.
+                            let keeps_lhs = lhs.calls_function_for_sqlite_parser();
                             let literal = Box::new(Expr::Literal(if not {
-                                Literal::True(BoolSpelling::of_empty_in_list(b"true"))
+                                Literal::True(BoolSpelling::of_empty_in_list(b"true", keeps_lhs))
                             } else {
-                                Literal::False(BoolSpelling::of_empty_in_list(b"false"))
+                                Literal::False(BoolSpelling::of_empty_in_list(b"false", keeps_lhs))
                             }));
                             // Simplified to a constant leaf.
                             Ok((literal, true))

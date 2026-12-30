@@ -1043,6 +1043,97 @@ impl Expr {
             _ => true,
         }
     }
+
+    /// Whether SQLite's parser gives the expression the flag EP_HasFunc: the
+    /// expression calls a function, also through an operator that the parser
+    /// builds as a call, which LIKE, GLOB, MATCH, REGEXP, `->`, `->>` and
+    /// CURRENT_TIME are. A node takes the flag of its operands, but only where
+    /// the parser copies it: a COLLATE takes none of its operand
+    /// (sqlite3ExprAddCollateToken), BETWEEN and the table of `x IN f(...)`
+    /// take only the flag of their left operand, a row value only that of its
+    /// first value, and a subquery none. SQLite keeps no node for parentheses.
+    /// The FALSE of `x IN ()` and the TRUE of `x NOT IN ()` have the flag when
+    /// SQLite keeps `x` (see [BoolSpelling::sqlite_keeps_operand]).
+    pub fn calls_function_for_sqlite_parser(&self) -> bool {
+        match self {
+            Expr::FunctionCall { .. }
+            | Expr::FunctionCallStar { .. }
+            | Expr::Like { .. }
+            | Expr::Literal(
+                Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp,
+            )
+            | Expr::Binary(_, Operator::ArrowRight | Operator::ArrowRightShift, _)
+            | Expr::AggregateOfEnclosingQuery { .. } => true,
+            Expr::Literal(Literal::True(spelling) | Literal::False(spelling)) => {
+                spelling.sqlite_keeps_operand()
+            }
+            Expr::Literal(
+                Literal::Numeric(_)
+                | Literal::String(_)
+                | Literal::Blob(_)
+                | Literal::Keyword(_)
+                | Literal::Null,
+            )
+            | Expr::Collate(..)
+            | Expr::Exists(_)
+            | Expr::Subquery(_)
+            | Expr::Id(_)
+            | Expr::Name(_)
+            | Expr::Qualified(..)
+            | Expr::DoublyQualified(..)
+            | Expr::Parameter(_)
+            | Expr::Column { .. }
+            | Expr::RowId { .. }
+            | Expr::Register { .. }
+            | Expr::Default => false,
+            Expr::Parenthesized(exprs) => exprs
+                .first()
+                .is_some_and(|first| first.calls_function_for_sqlite_parser()),
+            Expr::Between { lhs, .. } | Expr::InTable { lhs, .. } | Expr::InSelect { lhs, .. } => {
+                lhs.calls_function_for_sqlite_parser()
+            }
+            Expr::Binary(lhs, _, rhs) => {
+                lhs.calls_function_for_sqlite_parser() || rhs.calls_function_for_sqlite_parser()
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Unary(_, expr)
+            | Expr::IsNull(expr)
+            | Expr::NotNull(expr) => expr.calls_function_for_sqlite_parser(),
+            Expr::Case {
+                base,
+                when_then_pairs,
+                else_expr,
+            } => base
+                .iter()
+                .chain(when_then_pairs.iter().flat_map(|(when, then)| [when, then]))
+                .chain(else_expr)
+                .any(|expr| expr.calls_function_for_sqlite_parser()),
+            Expr::InList { lhs, rhs, .. } => {
+                lhs.calls_function_for_sqlite_parser()
+                    || rhs
+                        .iter()
+                        .any(|expr| expr.calls_function_for_sqlite_parser())
+            }
+            Expr::MergedColumn(exprs) => exprs
+                .iter()
+                .any(|expr| expr.calls_function_for_sqlite_parser()),
+            Expr::Raise(_, expr) | Expr::SubqueryResult { lhs: expr, .. } => expr
+                .as_ref()
+                .is_some_and(|expr| expr.calls_function_for_sqlite_parser()),
+            Expr::Unresolved(unresolved) => {
+                let mut calls = false;
+                unresolved
+                    .for_each_child(&mut |child| calls |= child.calls_function_for_sqlite_parser());
+                calls
+            }
+            Expr::Typed(typed) => {
+                let mut calls = false;
+                typed
+                    .for_each_child(&mut |child| calls |= child.calls_function_for_sqlite_parser());
+                calls
+            }
+        }
+    }
 }
 
 /// SQL literal
@@ -1103,33 +1194,48 @@ impl Literal {
 /// compound ORDER BY term finds its result column (see [Self::same_spelling]).
 ///
 /// It also marks a literal that the parser built for `x IN ()` or `x NOT IN
-/// ()` (see [Self::is_of_empty_in_list]).
+/// ()` (see [Self::is_of_empty_in_list]), and such a literal whose `x`
+/// SQLite keeps (see [Self::sqlite_keeps_operand]).
 ///
-/// Equality and the hash ignore the spelling and the mark. So `==` of two
-/// expressions takes `TRUE` and `true` as the same literal, as on main, also
-/// where a query looks up an aggregate or a GROUP BY term.
+/// Equality and the hash ignore the spelling and the mark of `x IN ()`. So `==`
+/// of two expressions takes `TRUE` and `true` as the same literal, as on main,
+/// also where a query looks up an aggregate, a GROUP BY term or a window. They
+/// compare the mark of an `x` that SQLite keeps: such a literal is SQLite's
+/// `false AND x` or `true OR x`, which an IS compares as a value and not as the
+/// keyword (see [Self::sqlite_keeps_operand]). So `b IS (FALSE)` and `b IS
+/// (abs(a) IN ())` are not the same expression, and two windows that differ
+/// only in them stay apart.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoolSpelling(u8);
 
 impl PartialEq for BoolSpelling {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        self.sqlite_keeps_operand() == other.sqlite_keeps_operand()
     }
 }
 
 impl Eq for BoolSpelling {}
 
 impl std::hash::Hash for BoolSpelling {
-    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.sqlite_keeps_operand().hash(state);
+    }
 }
 
 impl BoolSpelling {
     /// Each letter in uppercase, as in `TRUE` and `FALSE`.
     pub const UPPERCASE: Self = Self(0);
 
-    /// The bit that marks a literal of `x IN ()` or `x NOT IN ()`. The bits
-    /// below it are the letters.
+    /// The number of the bits of the letters, which are the bits below the
+    /// marks: `false` has five letters.
+    const LETTERS: usize = 5;
+
+    /// The bit that marks a literal of `x IN ()` or `x NOT IN ()` whose `x`
+    /// SQLite keeps, see [Self::sqlite_keeps_operand].
+    const KEPT_OPERAND: u8 = 1 << 6;
+
+    /// The bit that marks a literal of `x IN ()` or `x NOT IN ()`.
     const EMPTY_IN_LIST: u8 = 1 << 7;
 
     /// The spelling of `word`, which is `true` or `false` in any case. Bit `i`
@@ -1137,7 +1243,7 @@ impl BoolSpelling {
     pub fn of(word: &[u8]) -> Self {
         Self(
             word.iter()
-                .take(7)
+                .take(Self::LETTERS)
                 .enumerate()
                 .fold(0, |lowercase, (index, &byte)| {
                     if byte.is_ascii_lowercase() {
@@ -1151,9 +1257,11 @@ impl BoolSpelling {
 
     /// The spelling that SQLite's parser gives to the FALSE of `x IN ()` and
     /// the TRUE of `x NOT IN ()`, which is `word` in lowercase, with the mark
-    /// of such a literal.
-    pub fn of_empty_in_list(word: &[u8]) -> Self {
-        Self(Self::of(word).0 | Self::EMPTY_IN_LIST)
+    /// of such a literal. `keeps_operand` says whether SQLite keeps `x`, see
+    /// [Self::sqlite_keeps_operand].
+    pub fn of_empty_in_list(word: &[u8], keeps_operand: bool) -> Self {
+        let kept = if keeps_operand { Self::KEPT_OPERAND } else { 0 };
+        Self(Self::of(word).0 | Self::EMPTY_IN_LIST | kept)
     }
 
     /// Whether the parser built the literal for `x IN ()` or `x NOT IN ()`.
@@ -1165,13 +1273,26 @@ impl BoolSpelling {
         self.0 & Self::EMPTY_IN_LIST != 0
     }
 
-    /// Whether the two literals have the same letters in lowercase, as SQLite
-    /// compares their texts. The mark of `x IN ()` is no part of the spelling.
-    pub fn same_spelling(self, other: Self) -> bool {
-        self.letters() == other.letters()
+    /// Whether SQLite's parser keeps the operand `x` of the `x IN ()` or `x
+    /// NOT IN ()` of this literal: it keeps an `x` that calls a function
+    /// (EP_HasFunc, see [Expr::calls_function_for_sqlite_parser]), because
+    /// the call can be an aggregate, and builds `false AND x` or `true OR x`.
+    /// Turso's parser drops `x`, as main did, but keeps this mark, so that
+    /// the literal calls a function for the rules of SQLite's parser.
+    pub fn sqlite_keeps_operand(self) -> bool {
+        self.0 & Self::KEPT_OPERAND != 0
     }
 
-    fn letters(self) -> u8 {
+    /// Whether SQLite compares the two literals as the same expression: they
+    /// have the same letters in lowercase, as SQLite compares their texts,
+    /// and SQLite keeps the operand of the `x IN ()` of both or of neither,
+    /// because `false AND x` is not `false`. The mark of `x IN ()` alone is
+    /// no part of the text.
+    pub fn same_spelling(self, other: Self) -> bool {
+        self.text() == other.text()
+    }
+
+    fn text(self) -> u8 {
         self.0 & !Self::EMPTY_IN_LIST
     }
 
@@ -1180,7 +1301,7 @@ impl BoolSpelling {
         word.bytes()
             .enumerate()
             .map(|(index, byte)| {
-                if index < 7 && self.0 & 1 << index != 0 {
+                if index < Self::LETTERS && self.0 & 1 << index != 0 {
                     byte.to_ascii_lowercase() as char
                 } else {
                     byte.to_ascii_uppercase() as char

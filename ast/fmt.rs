@@ -1139,11 +1139,18 @@ impl WriteSql for Literal {
             // SQLite reads the text `false` or `true` as a column when the
             // table has a column of that name. Its parser drops the left
             // operand of `x IN ()`, so `0 IN ()` is the same FALSE in SQLite
-            // and in Turso. The parentheses keep an operator around it from
-            // taking the `0` as its operand.
+            // and in Turso. It keeps an operand that calls a function, and so
+            // does the text: with `abs(0)`, the parser of Turso marks the
+            // literal again, and SQLite builds `false AND abs(0)`, which has
+            // the same value. The parentheses keep an operator around it from
+            // taking the operand as its own.
             Self::True(spelling) | Self::False(spelling) if spelling.is_of_empty_in_list() => {
                 s.punct("(")?;
-                s.text("0")?;
+                s.text(if spelling.sqlite_keeps_operand() {
+                    "abs(0)"
+                } else {
+                    "0"
+                })?;
                 if matches!(self, Self::True(_)) {
                     s.keyword("NOT")?;
                 }

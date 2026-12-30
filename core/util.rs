@@ -356,16 +356,24 @@ fn check_literal_equivalency(lhs: &Literal, rhs: &Literal, literals: LiteralMatc
 /// text. As in SQLite, it then matches only the same spelling, which is
 /// lowercase: `ON CONFLICT(a) WHERE true` matches an index on `a` with
 /// `WHERE b NOT IN ()`, and `WHERE TRUE` does not.
+///
+/// Two literals match only when SQLite keeps the operand of the `x IN ()` of
+/// both or of neither ([ast::BoolSpelling::sqlite_keeps_operand]): SQLite's
+/// `false AND abs(a)` is no FALSE keyword, so `b IS (abs(a) IN ())` compares
+/// b with 0, and `b IS (FALSE)` tests whether b is false.
 fn bool_spellings_match(
     lhs: ast::BoolSpelling,
     rhs: ast::BoolSpelling,
     literals: LiteralMatch,
 ) -> bool {
-    match literals {
-        LiteralMatch::Spelling => lhs.same_spelling(rhs),
-        LiteralMatch::Value => true,
-        LiteralMatch::ValueOrNumberOfMain => !rhs.is_of_empty_in_list() || lhs.same_spelling(rhs),
-    }
+    lhs.sqlite_keeps_operand() == rhs.sqlite_keeps_operand()
+        && match literals {
+            LiteralMatch::Spelling => lhs.same_spelling(rhs),
+            LiteralMatch::Value => true,
+            LiteralMatch::ValueOrNumberOfMain => {
+                !rhs.is_of_empty_in_list() || lhs.same_spelling(rhs)
+            }
+        }
 }
 
 pub(crate) fn try_substitute_parameters(
@@ -696,7 +704,8 @@ enum LiteralMatch {
     /// matches the schema of a file from main, which wrote `true` as `TRUE`.
     /// A FALSE or TRUE is no number, as in SQLite: `sum(a IN ())` is not
     /// `sum(0)`, and `ON CONFLICT(a + true)` does not match an index on
-    /// `a + 1`.
+    /// `a + 1`. The FALSE of `abs(a) IN ()` is not FALSE, see
+    /// [bool_spellings_match].
     Value,
     /// By their values, and the FALSE and TRUE that the parser builds for
     /// `x IN ()` and `x NOT IN ()` in the first expression also match the
