@@ -8257,48 +8257,42 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 );
             }
         }
-        match self.exclusive_tx.compare_exchange(
-            NO_EXCLUSIVE_TX,
-            *tx_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                if self.has_committing_tx_other_than(*tx_id) {
-                    self.release_exclusive_tx(tx_id);
-                    return Err(LimboError::Busy);
-                }
-                // we will check again, if some other txn committed in the meantime.
-                // we did this check previously too, but we will have to do this again.
-                // consider this timeline of events:
-                //
-                // t0 - no txn is preparing, and last_committed_ts is smaller than begin_ts
-                //      we proceed to do CAS
-                // t1 - we are yet to do CAS, but another txn comes in, goes into
-                //      preparing state, and commits with commit_ts greater than our begin_ts
-                // t3 - we proceed with CAS and get exclusive txn status
-                //
-                // at this point, we have got exclusive txn but last_committed_tx_ts is greater than
-                // our begin_ts, violating the isolation guarantee.
-                //
-                // we want to prevent this. so we acquire the exclusive txn and then check again.
-                // we can also be sure that once we get the exclusive txn status, no other txn can sneak in and commit,
-                // because to commit, we make sure that there is no other exclusive txn. Check
-                // `CommitState::Initial`.
-                if let Some(tx) = self.txs.get(tx_id) {
-                    let tx = tx.value();
-                    if tx.begin_ts < self.last_committed_tx_ts.load(Ordering::Acquire) {
-                        self.release_exclusive_tx(tx_id);
-                        return Err(LimboError::Busy);
-                    }
-                }
-                Ok(())
-            }
-            Err(_) => {
-                // Another transaction already holds the exclusive lock
-                Err(LimboError::Busy)
+
+        // COMMIT looks for an exclusive transaction and becomes Preparing while
+        // it holds the clock lock. With the exclusive lock taken under the
+        // clock lock too, one of the two always sees the other: a COMMIT that
+        // did not see this transaction is already Preparing, and the check
+        // below finds it.
+        let mut is_acquired = false;
+        self.clock.get_timestamp(|_| {
+            is_acquired = self
+                .exclusive_tx
+                .compare_exchange(NO_EXCLUSIVE_TX, *tx_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        });
+
+        if !is_acquired {
+            // Another transaction already holds the exclusive lock
+            return Err(LimboError::Busy);
+        }
+
+        if self.has_committing_tx_other_than(*tx_id) {
+            self.release_exclusive_tx(tx_id);
+            return Err(LimboError::Busy);
+        }
+
+        // A transaction can have committed after the early check above and
+        // before this one took the lock. No other one can commit from here on.
+        if let Some(tx) = self.txs.get(tx_id) {
+            let tx = tx.value();
+
+            if tx.begin_ts < self.last_committed_tx_ts.load(Ordering::Acquire) {
+                self.release_exclusive_tx(tx_id);
+                return Err(LimboError::Busy);
             }
         }
+
+        Ok(())
     }
 
     /// Release the exclusive transaction lock if held by the this transaction.
