@@ -1631,6 +1631,46 @@ fn test_mvcc_stale_statement_reprepares_against_the_schema_of_its_transaction() 
     env.conn.execute("INSERT INTO t2 VALUES (1)").unwrap();
 }
 
+/// BEGIN takes over the transaction of a SELECT that is still open. The SELECT
+/// must not end it.
+#[test]
+fn test_begin_keeps_its_transaction_when_an_earlier_select_ends() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        let committed_ids = || ids_from_query(observer, "SELECT id FROM rows ORDER BY id");
+        conn.execute("INSERT INTO rows VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        let mut committed = vec![1, 2];
+        for (id, begin, drop_select) in [
+            (3, "BEGIN", true),
+            (4, "BEGIN", false),
+            (5, "BEGIN IMMEDIATE", true),
+            (6, "BEGIN IMMEDIATE", false),
+            (7, "SAVEPOINT s", true),
+            (8, "SAVEPOINT s", false),
+        ] {
+            let mut select = conn.prepare("SELECT id FROM rows ORDER BY id").unwrap();
+            assert_eq!(step_returning_id(&mut select), 1);
+            conn.execute(begin).unwrap();
+            conn.execute(format!("INSERT INTO rows VALUES ({id}, 'c')"))
+                .unwrap();
+            if drop_select {
+                drop(select);
+            } else {
+                select.reset().unwrap();
+            }
+            assert!(!conn.get_auto_commit(), "{begin}, drop: {drop_select}");
+            assert_eq!(committed_ids(), committed);
+            conn.execute("COMMIT").unwrap();
+            committed.push(id);
+            assert_eq!(committed_ids(), committed);
+            // The connection holds no lock.
+            observer
+                .execute("UPDATE rows SET v = 'd' WHERE id = 1")
+                .unwrap();
+        }
+    });
+}
+
 /// A statement that is prepared again must not end the transaction in which
 /// another statement of its connection writes.
 #[test]
