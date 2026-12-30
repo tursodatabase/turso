@@ -3523,6 +3523,11 @@ impl Operation {
         }
     }
 
+    /// Whether this is the hash join of a NOT EXISTS.
+    pub(super) fn is_hash_anti_join(&self) -> bool {
+        matches!(self, Operation::HashJoin(join) if join.join_type == HashJoinType::LeftAnti)
+    }
+
     pub fn index(&self) -> Option<&Arc<Index>> {
         match self {
             Operation::Scan(Scan::BTreeTable { index, .. }) => index.as_ref(),
