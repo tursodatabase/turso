@@ -572,23 +572,7 @@ fn logical_txn_to_tape_operations_with_table_map(
 
 #[derive(Debug, Default)]
 pub struct LogicalReplayApplyStats {
-    pub(crate) touched_rows: std::collections::BTreeSet<(String, i64)>,
-}
-
-fn logical_operations_touched_rows(
-    operations: &[DatabaseTapeOperation],
-) -> std::collections::BTreeSet<(String, i64)> {
-    operations
-        .iter()
-        .filter_map(|operation| match operation {
-            DatabaseTapeOperation::RowChange(change)
-                if is_logically_replayable_table(&change.table_name) =>
-            {
-                Some((change.table_name.clone(), change.id))
-            }
-            _ => None,
-        })
-        .collect()
+    pub(crate) row_changes: usize,
 }
 
 fn logical_txn_acknowledges_client(txn: &LogicalTxnData, client_id: &str) -> Result<bool> {
@@ -712,8 +696,8 @@ async fn replay_logical_transaction<Ctx>(
     }
     *table_map = decoded_table_map;
     for operation in operations {
-        for row in logical_operations_touched_rows(std::slice::from_ref(&operation)) {
-            stats.touched_rows.insert(row);
+        if matches!(operation, DatabaseTapeOperation::RowChange(_)) {
+            stats.row_changes += 1;
         }
         replay.replay(coro, operation).await?;
     }
@@ -6177,10 +6161,10 @@ mod tests {
                 while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
                     rows.push(row.get_values().cloned().collect::<Vec<_>>());
                 }
-                (stats.touched_rows, table_names_by_stable_id, rows)
+                (stats.row_changes, table_names_by_stable_id, rows)
             }
         });
-        let (touched_rows, table_names_by_stable_id, rows) = loop {
+        let (row_changes, table_names_by_stable_id, rows) = loop {
             match gen.resume_with(Ok(())) {
                 genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
                 genawaiter::GeneratorState::Complete(result) => break result,
@@ -6189,8 +6173,7 @@ mod tests {
 
         assert_eq!(table_names_by_stable_id.get(&7).unwrap(), "items");
         assert!(!table_names_by_stable_id.contains_key(&99));
-        assert!(touched_rows.contains(&("items".to_string(), 2)));
-        assert!(!touched_rows.contains(&("items".to_string(), 1)));
+        assert_eq!(row_changes, 1);
         assert_eq!(
             rows,
             vec![vec![

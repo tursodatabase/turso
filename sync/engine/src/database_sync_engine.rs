@@ -2510,9 +2510,9 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                 )
                 .await?;
 	            tracing::info!(
-	                "apply_logical_mvcc_changes(path={}): applied remote logical transactions; touched_rows={}",
+	                "apply_logical_mvcc_changes(path={}): applied remote logical transactions; row_changes={}",
 	                self.main_db_path,
-	                remote_apply_stats.touched_rows.len()
+	                remote_apply_stats.row_changes
 	            );
 
             // Raise the replay floor to the pushed change-id hint so already-pushed
