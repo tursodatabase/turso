@@ -268,8 +268,11 @@ write keeps. `schema_tables[200]` opens a database that has 200 tables with ten
 columns and three indexes each, so its peak shows the memory of the schema.
 `value_lists[1000]` prepares an `INSERT` of 1,000 rows and a `SELECT` with an
 `IN` list of 1,000 values, so its peak shows the memory of one value while the
-engine compiles a statement. The
-workloads are in `src/footprint.rs`.
+engine compiles a statement. `pushed_rows[10000]` and `pushed_blob[1000000]`
+push 10,000 new rows, and one new row with a BLOB of 1 MB, from a synced
+database to a remote that is a stub. Their peaks show how many copies of the
+changed rows the sync engine keeps. The workloads are in `src/footprint.rs` and
+`src/sync_push.rs`.
 
 ```bash
 cargo test -p memory-benchmark-codspeed --bench footprint -- --test

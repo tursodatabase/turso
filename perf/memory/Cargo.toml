@@ -24,12 +24,13 @@ required-features = ["fts"]
 
 [features]
 stacker = ["turso/stacker"]
-fts = ["turso/fts", "dep:tempfile", "dep:turso_core", "dep:turso_sqlite"]
+fts = ["turso/fts", "turso_core/fts", "turso_core/test_helper", "dep:tempfile", "dep:turso_sqlite"]
 
 [dependencies]
 turso_sqlite = { path = "../../sqlite/frontend", optional = true }
 turso = { path = "../../bindings/rust", default-features = false }
-turso_core = { path = "../../core", optional = true, default-features = false, features = ["fs", "fts", "test_helper"] }
+turso_core = { path = "../../core", default-features = false, features = ["fs"] }
+turso_sync_engine = { path = "../../sync/engine", default-features = false }
 turso_parser = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, default-features = true, features = ["full"] }
@@ -41,5 +42,6 @@ dhat = "0.3"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+genawaiter = { version = "0.99.1", default-features = false }
 rand = { workspace = true }
 tempfile = { workspace = true, optional = true }

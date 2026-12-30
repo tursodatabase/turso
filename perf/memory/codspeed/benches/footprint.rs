@@ -5,11 +5,13 @@
 //! memory of one of them. `schema_tables` opens one database that has `count`
 //! tables. `value_lists` prepares statements that have a list of `count`
 //! values. `written_pages` and `large_row_writes` show how many copies of the
-//! pages of a transaction and of a large row a write keeps. The database files
-//! are made before the measurement.
+//! pages of a transaction and of a large row a write keeps. `pushed_rows` and
+//! `pushed_blob` show the same for the rows that a sync push sends. The
+//! database files are made before the measurement.
 
 use divan::{Bencher, black_box};
 use memory_benchmark::footprint::{DatabaseFiles, FootprintFixture};
+use memory_benchmark::sync_push::SyncPushFixture;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(not(feature = "codspeed"))]
@@ -42,6 +44,12 @@ const WRITTEN_PAGES: &[usize] = &[1_500, 6_000];
 
 /// BLOB size of the row that `large_row_writes` writes.
 const LARGE_ROW_BYTES: &[usize] = &[1_000_000];
+
+/// Count of the new rows that `pushed_rows` pushes.
+const PUSHED_ROWS: &[usize] = &[10_000];
+
+/// BLOB size of the new row that `pushed_blob` pushes.
+const PUSHED_BLOB_BYTES: &[usize] = &[1_000_000];
 
 fn main() {
     divan::main();
@@ -196,6 +204,20 @@ fn large_row_writes(bencher: Bencher, size: &usize) {
         .bench_local_refs(|fixture| {
             black_box(rt.block_on(fixture.write_large_row(size)).unwrap());
         });
+}
+
+#[turso_macros::divan_bench_single_call(args = PUSHED_ROWS, sample_size = 1)]
+fn pushed_rows(bencher: Bencher, count: &usize) {
+    bencher
+        .with_inputs(|| SyncPushFixture::with_rows(*count).unwrap())
+        .bench_local_refs(|fixture| fixture.push().unwrap());
+}
+
+#[turso_macros::divan_bench_single_call(args = PUSHED_BLOB_BYTES, sample_size = 1)]
+fn pushed_blob(bencher: Bencher, size: &usize) {
+    bencher
+        .with_inputs(|| SyncPushFixture::with_blob(*size).unwrap())
+        .bench_local_refs(|fixture| fixture.push().unwrap());
 }
 
 fn benchmark(

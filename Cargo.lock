@@ -3816,6 +3816,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dhat",
+ "genawaiter",
  "memory-stats",
  "rand 0.9.4",
  "serde",
@@ -3829,6 +3830,7 @@ dependencies = [
  "turso_core",
  "turso_parser",
  "turso_sqlite",
+ "turso_sync_engine",
 ]
 
 [[package]]
