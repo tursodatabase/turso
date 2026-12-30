@@ -163,18 +163,24 @@ pub struct HashEntry {
 
 impl HashEntry {
     /// An entry with the join key values of its hash table, then the payload
-    /// values.
-    fn new<V: AsValueRef>(hash: u64, keys: &[V], payload: &[V], rowid: i64) -> Result<Self> {
-        let mut size = 0;
-        for value in keys.iter().chain(payload) {
-            size += encoded_size(value.as_value_ref());
-        }
-        let mut bytes = Vec::try_with_capacity_ext(size)?;
-        for value in keys.iter().chain(payload) {
-            append_value(value.as_value_ref(), &mut bytes);
+    /// values. `encoded_size` is the first size that [entry_sizes] returns for
+    /// these values.
+    #[inline(always)]
+    fn new<V: AsValueRef>(
+        hash: u64,
+        keys: &[V],
+        payload: &[V],
+        rowid: i64,
+        encoded_size: usize,
+    ) -> Result<Self> {
+        let mut bytes = Vec::try_with_capacity_ext(encoded_size)?;
+        for values in [keys, payload] {
+            for value in values {
+                append_value(value.as_value_ref(), &mut bytes);
+            }
         }
         turso_debug_assert!(
-            bytes.len() == size,
+            bytes.len() == encoded_size,
             "the size of an entry must count all the bytes of its values"
         );
         Ok(Self {
@@ -199,9 +205,9 @@ impl HashEntry {
         values
     }
 
-    /// The size of this entry for the memory budget; see [entry_budget_size].
+    /// The size of this entry for the memory budget, as [entry_sizes] returns it.
     fn size_bytes(&self) -> usize {
-        entry_budget_size(self.values())
+        ENTRY_HEADER_SIZE + self.values().map(value_budget_size).sum::<usize>()
     }
 
     /// The bytes of the join key values, the number of payload values, and the
@@ -346,23 +352,41 @@ impl<'a> Iterator for EntryValues<'a> {
     }
 }
 
-/// The size of an entry with `values` for the memory budget of a hash table.
-/// This is a lightweight estimate, not a precise measurement.
-fn entry_budget_size<'a>(values: impl Iterator<Item = ValueRef<'a>>) -> usize {
-    let mut size = 8 + 8; // The hash and the rowid
-    for value in values {
-        size += match value {
-            ValueRef::Null => 1,
-            ValueRef::Numeric(_) => 8,
-            ValueRef::Text(t) => t.as_str().len(),
-            ValueRef::Blob(b) => b.len(),
-        };
+/// The size of the hash and the rowid of an entry.
+const ENTRY_HEADER_SIZE: usize = 8 + 8;
+
+/// The number of bytes that [append_value] writes for the values of an entry, and
+/// the size of the entry for the memory budget of a hash table. The size for the
+/// budget is a lightweight estimate, not a precise measurement.
+///
+/// The hash table needs both sizes of each row, thus one pass over the values
+/// gives them.
+#[inline(always)]
+fn entry_sizes<V: AsValueRef>(keys: &[V], payload: &[V]) -> (usize, usize) {
+    let mut encoded_size = 0;
+    let mut budget_size = ENTRY_HEADER_SIZE;
+    for values in [keys, payload] {
+        for value in values {
+            let value = value.as_value_ref();
+            encoded_size += value_encoded_size(value);
+            budget_size += value_budget_size(value);
+        }
     }
-    size
+    (encoded_size, budget_size)
 }
 
-/// The number of bytes that [append_value] writes for `value`.
-fn encoded_size(value: ValueRef) -> usize {
+#[inline(always)]
+fn value_budget_size(value: ValueRef) -> usize {
+    match value {
+        ValueRef::Null => 1,
+        ValueRef::Numeric(_) => 8,
+        ValueRef::Text(t) => t.as_str().len(),
+        ValueRef::Blob(b) => b.len(),
+    }
+}
+
+#[inline(always)]
+fn value_encoded_size(value: ValueRef) -> usize {
     1 + match value {
         ValueRef::Null => 0,
         ValueRef::Numeric(_) => 8,
@@ -1293,8 +1317,7 @@ impl HashTable {
 
         // Compute hash of the join keys using collations
         let hash = hash_join_key(keys, &self.collations);
-        let values = keys.iter().chain(payload);
-        let entry_size = entry_budget_size(values.map(|value| value.as_value_ref()));
+        let (encoded_size, entry_size) = entry_sizes(keys, payload);
 
         // Check if we would exceed memory budget
         if self.mem_used + entry_size > self.mem_budget {
@@ -1322,7 +1345,7 @@ impl HashTable {
             }
         }
 
-        let entry = HashEntry::new(hash, keys, payload, rowid)?;
+        let entry = HashEntry::new(hash, keys, payload, rowid, encoded_size)?;
 
         if self.spill_state.is_some() {
             let partition_idx = {
@@ -1441,7 +1464,7 @@ impl HashTable {
                 return Ok(IOResult::Done(false));
             }
 
-            let entry_size = entry_budget_size(key_refs.iter().copied());
+            let (encoded_size, entry_size) = entry_sizes(key_refs, &[]);
             if let Some(c) = self.spill_partitions_for_entry(entry_size, metrics.as_deref_mut())? {
                 if !c.succeeded() {
                     return Ok(IOResult::IO(IOCompletions(c)));
@@ -1451,7 +1474,10 @@ impl HashTable {
             {
                 let spill_state = self.spill_state.as_mut().expect("spill state exists");
                 let buffer = &mut spill_state.partition_buffers[partition_idx];
-                buffer.insert(HashEntry::new(hash, key_refs, &[], 0)?, entry_size)?;
+                buffer.insert(
+                    HashEntry::new(hash, key_refs, &[], 0, encoded_size)?,
+                    entry_size,
+                )?;
                 let new_place = match place {
                     None => DistinctKeyPlace::InBuffer {
                         index: Some(buffer.entries.len() - 1),
@@ -1476,7 +1502,7 @@ impl HashTable {
             }
         }
 
-        let entry_size = entry_budget_size(key_refs.iter().copied());
+        let (encoded_size, entry_size) = entry_sizes(key_refs, &[]);
         if self.mem_used + entry_size > self.mem_budget {
             if self.spill_state.is_none() {
                 let partition_count = self.choose_partition_count(entry_size);
@@ -1492,7 +1518,7 @@ impl HashTable {
         if self.buckets[bucket_idx].entries.is_empty() {
             self.non_empty_buckets.try_push(bucket_idx)?;
         }
-        self.buckets[bucket_idx].insert(HashEntry::new(hash, key_refs, &[], 0)?)?;
+        self.buckets[bucket_idx].insert(HashEntry::new(hash, key_refs, &[], 0, encoded_size)?)?;
         self.num_entries += 1;
         self.mem_used += entry_size;
         Ok(IOResult::Done(true))
@@ -2749,8 +2775,8 @@ impl HashTable {
         let hash = hash_join_key(key_values, &self.collations);
         let partition_idx = partitioning.index(hash);
 
-        let entry = HashEntry::new(hash, key_values, &[], probe_rowid)?;
-        let entry_size = entry_budget_size(key_values.iter().map(Value::as_ref));
+        let (encoded_size, entry_size) = entry_sizes(key_values, &[]);
+        let entry = HashEntry::new(hash, key_values, &[], probe_rowid, encoded_size)?;
 
         let probe_state = self
             .probe_spill_state
@@ -3238,7 +3264,8 @@ mod hashtests {
         rowid: i64,
         payload_values: Vec<Value>,
     ) -> HashEntry {
-        HashEntry::new(hash, &key_values, &payload_values, rowid).unwrap()
+        let (encoded_size, _) = entry_sizes(&key_values, &payload_values);
+        HashEntry::new(hash, &key_values, &payload_values, rowid, encoded_size).unwrap()
     }
 
     impl HashEntry {
@@ -3257,7 +3284,7 @@ mod hashtests {
 
     /// An entry with the join key values `key_values` and no payload.
     fn key_entry(key_values: &[Value]) -> HashEntry {
-        HashEntry::new(0, key_values, &[], 0).unwrap()
+        entry_with_payload(0, key_values.to_vec(), 0, vec![])
     }
 
     #[test]
@@ -3621,18 +3648,17 @@ mod hashtests {
     #[test]
     fn test_hash_entry_serialization() {
         // Test that entries serialize and deserialize correctly
-        let entry = HashEntry::new(
+        let entry = entry_with_payload(
             12345,
-            &[
+            vec![
                 Value::from_i64(42),
                 Value::Text("hello".to_string().into()),
                 Value::Null,
                 Value::from_f64(std::f64::consts::PI),
             ],
-            &[],
             100,
-        )
-        .unwrap();
+            vec![],
+        );
 
         let mut buf = std::vec::Vec::new();
         entry.append_to(4, &mut buf);
@@ -3912,7 +3938,7 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io.clone()).unwrap();
 
-        let entry = HashEntry::new(1, &[Value::from_i64(1)], &[], 7).unwrap();
+        let entry = entry_with_payload(1, vec![Value::from_i64(1)], 7, vec![]);
         let mut buf = std::vec::Vec::new();
         entry.append_to(1, &mut buf);
         let truncated = &buf[..buf.len() - 1];
@@ -4072,13 +4098,12 @@ mod hashtests {
 
     #[test]
     fn test_hash_entry_deserialization_truncated() {
-        let entry = HashEntry::new(
+        let entry = entry_with_payload(
             123,
-            &[Value::from_i64(1), Value::Text("abc".into())],
-            &[],
+            vec![Value::from_i64(1), Value::Text("abc".into())],
             42,
-        )
-        .unwrap();
+            vec![],
+        );
 
         let mut buf = std::vec::Vec::new();
         entry.append_to(2, &mut buf);
@@ -4095,7 +4120,7 @@ mod hashtests {
 
     #[test]
     fn test_hash_entry_deserialization_garbage_type_tag() {
-        let entry = HashEntry::new(1, &[Value::from_i64(10)], &[], 7).unwrap();
+        let entry = entry_with_payload(1, vec![Value::from_i64(10)], 7, vec![]);
         let mut buf = std::vec::Vec::new();
         entry.append_to(1, &mut buf);
 
@@ -4921,7 +4946,7 @@ mod hashtests {
     #[test]
     fn test_hash_entry_empty_payload() {
         // Test that entries without payload work correctly
-        let entry = HashEntry::new(12345, &[Value::from_i64(1)], &[], 100).unwrap();
+        let entry = entry_with_payload(12345, vec![Value::from_i64(1)], 100, vec![]);
 
         assert!(entry.payload_values(1).is_empty());
         assert!(entry.payload_values(1).is_empty());
@@ -4938,7 +4963,7 @@ mod hashtests {
 
     #[test]
     fn test_hash_entry_size_includes_payload() {
-        let entry_no_payload = HashEntry::new(12345, &[Value::from_i64(1)], &[], 100).unwrap();
+        let entry_no_payload = entry_with_payload(12345, vec![Value::from_i64(1)], 100, vec![]);
 
         let entry_with_payload = entry_with_payload(
             12345,
