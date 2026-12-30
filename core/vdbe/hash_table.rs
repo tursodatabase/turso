@@ -3296,7 +3296,8 @@ mod hashtests {
 
     /// An entry with the join key values `key_values` and no payload.
     fn key_entry(key_values: &[Value]) -> HashEntry {
-        entry_with_payload(0, key_values.to_vec(), 0, vec![])
+        let (encoded_size, _) = entry_sizes(key_values, &[]);
+        HashEntry::new(0, key_values, &[], 0, encoded_size).unwrap()
     }
 
     #[test]
