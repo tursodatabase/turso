@@ -535,15 +535,15 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     }
     conn.execute("COMMIT")?;
 
-    // The spills write each page once, and the commit writes the dirty pages
-    // again, so the DELETE writes about 2 frames per page. Without the
-    // overwrite, each spill of a page appends a frame: about 9 frames per page
-    // here. The bound leaves room for changes in B-tree balancing. It counts
-    // only the frames of the DELETE: the UPDATE is setup, and its number of
-    // frames changes with the build features.
+    // The spills write each page once, and the commit writes only the pages
+    // that changed after their last spill, so the DELETE writes about 1 frame
+    // per page. Without the overwrite, each spill of a page appends a frame:
+    // about 9 frames per page here. The bound leaves room for changes in
+    // B-tree balancing. It counts only the frames of the DELETE: the UPDATE is
+    // setup, and its number of frames changes with the build features.
     let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE)? - committed_frames;
     assert!(
-        frames <= 3 * page_count,
+        frames <= 2 * page_count,
         "the DELETE wrote {frames} frames for a database of {page_count} pages: \
          a spill must write over the frame of a page that spilled before"
     );
@@ -591,6 +591,179 @@ fn test_savepoint_rollback_restores_pages_with_overwritten_frames() -> anyhow::R
     assert_eq!(quick_check, "ok");
     let count: i64 = sqlite.query_row(check, (), |r| r.get(0))?;
     assert_eq!(count, 10_000);
+    Ok(())
+}
+
+/// A spill writes a page to the WAL, so the commit must not write that page
+/// again. A transaction that changes each page once must write one frame for
+/// each page, as in SQLite, also when the cache is too small for the pages
+/// (tursodatabase/turso#13817).
+#[test]
+fn test_commit_does_not_write_spilled_pages_again() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    let rows = 1_000;
+    create_table_of_one_row_pages(&conn, rows)?;
+    let page_size = execute_and_get_ints(&conn, "PRAGMA page_size")?[0] as u64;
+
+    conn.execute("BEGIN IMMEDIATE")?;
+    conn.execute("UPDATE t SET i = 3 WHERE i = 2")?;
+    conn.execute("COMMIT")?;
+
+    let pages = wal_frame_pages(&tmp_db, page_size)?;
+    let distinct: HashSet<u32> = pages.iter().copied().collect();
+    assert!(
+        distinct.len() as i64 >= rows,
+        "the UPDATE must change the page of each row, but the WAL has {} pages",
+        distinct.len()
+    );
+    assert_eq!(
+        pages.len(),
+        distinct.len(),
+        "the WAL must have one frame for each changed page"
+    );
+
+    let check = "SELECT count(*) FROM t WHERE i = 3";
+    assert_eq!(execute_and_get_ints(&conn, check)?, vec![rows]);
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
+    let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+    assert_eq!(quick_check, "ok");
+    let count: i64 = sqlite.query_row(check, (), |r| r.get(0))?;
+    assert_eq!(count, rows, "WAL recovery must accept the transaction");
+    Ok(())
+}
+
+/// When spills wrote every changed page, the commit has no page left to write.
+/// The transaction still needs a commit frame, so the commit must write one,
+/// and the frames of the spills must then be visible to other connections and
+/// to WAL recovery.
+#[test]
+fn test_commit_after_spills_wrote_every_changed_page() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    create_table_of_one_row_pages(&conn, 1_000)?;
+    let page_size = execute_and_get_ints(&conn, "PRAGMA page_size")?[0] as u64;
+    let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as usize;
+    // The cache has room for 200 pages, so it has room for fewer than 10 other
+    // pages when the pages of 190 rows are dirty.
+    let changed = 190;
+
+    // Read the pages that the UPDATE changes. A page that is in the cache
+    // becomes dirty without a check for a spill, so the UPDATE leaves all its
+    // pages dirty.
+    let read_changed = format!("SELECT sum(i) FROM t WHERE id <= {changed}");
+    assert_eq!(
+        execute_and_get_ints(&conn, &read_changed)?,
+        vec![2 * changed]
+    );
+    conn.execute("BEGIN IMMEDIATE")?;
+    conn.execute(format!("UPDATE t SET i = 3 WHERE id <= {changed}"))?;
+    assert_eq!(
+        wal_frame_pages(&tmp_db, page_size)?,
+        Vec::<u32>::new(),
+        "the UPDATE must not spill"
+    );
+    // A read spills when the cache has no page to evict. Each statement holds
+    // the page of its row, which is clean, so one of the reads finds only
+    // dirty pages and pages in use, and it spills all dirty pages.
+    let mut readers = Vec::new();
+    for id in 501..=520 {
+        let mut reader = conn.prepare(format!("SELECT i FROM t WHERE id = {id}"))?;
+        assert!(reader
+            .run_one_step_blocking(|| Ok(()), || Ok(()))?
+            .is_some());
+        readers.push(reader);
+    }
+    drop(readers);
+    let pager = conn.get_pager();
+    for page_idx in 1..=page_count {
+        if let Some(page) = pager.cache_get(page_idx)? {
+            assert!(
+                !page.is_dirty(),
+                "page {page_idx} must be clean before the commit"
+            );
+        }
+    }
+    conn.execute("COMMIT")?;
+
+    let pages = wal_frame_pages(&tmp_db, page_size)?;
+    assert_eq!(
+        pages.len() as i64,
+        changed + 1,
+        "the WAL must have one frame for each changed page and a commit frame"
+    );
+    assert_eq!(
+        pages.last(),
+        Some(&1),
+        "the commit frame must be a frame of page 1"
+    );
+
+    let check = "SELECT count(*) FROM t WHERE i = 3";
+    assert_eq!(execute_and_get_ints(&conn, check)?, vec![changed]);
+    let other = tmp_db.connect_limbo();
+    assert_eq!(execute_and_get_ints(&other, check)?, vec![changed]);
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
+    let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+    assert_eq!(quick_check, "ok");
+    let count: i64 = sqlite.query_row(check, (), |r| r.get(0))?;
+    assert_eq!(count, changed, "WAL recovery must accept the transaction");
+    Ok(())
+}
+
+/// A spill makes a page clean. `ROLLBACK TO` removes the frames that spills
+/// wrote after the savepoint, so it must restore the pages of these frames
+/// from the subjournal, and it must drop the clean pages that the savepoint
+/// added to the database. Later changes to the restored pages, and new pages
+/// that take the page numbers of the dropped pages, must be in the commit.
+#[test]
+fn test_savepoint_rollback_after_spills_made_pages_clean() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA cache_size=200")?;
+    conn.execute("PRAGMA wal_autocheckpoint=0")?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB NOT NULL)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let reader = tmp_db.connect_limbo();
+    reader.execute("BEGIN")?;
+    let count = "SELECT count(*) FROM t";
+    assert_eq!(execute_and_get_ints(&reader, count)?, vec![0]);
+
+    conn.execute("BEGIN IMMEDIATE")?;
+    conn.execute("INSERT INTO t SELECT value, zeroblob(3000) FROM generate_series(1, 1000)")?;
+    conn.execute("SAVEPOINT discarded")?;
+    conn.execute("UPDATE t SET b = zeroblob(2999) WHERE id % 3 = 0")?;
+    conn.execute("INSERT INTO t SELECT value, zeroblob(2999) FROM generate_series(1001, 1500)")?;
+    conn.execute("ROLLBACK TO discarded")?;
+    conn.execute("RELEASE discarded")?;
+    conn.execute("UPDATE t SET b = zeroblob(2998) WHERE id % 7 = 0")?;
+    conn.execute("INSERT INTO t SELECT value, zeroblob(2997) FROM generate_series(1001, 1100)")?;
+    conn.execute("COMMIT")?;
+
+    // 142 of the first 1000 rows have an id that 7 divides.
+    let lengths = "SELECT length(b), count(*) FROM t GROUP BY length(b) ORDER BY length(b)";
+    let expected = vec![2997, 100, 2998, 142, 3000, 858];
+    assert_eq!(
+        execute_and_get_ints(&reader, count)?,
+        vec![0],
+        "the snapshot of the reader must not change"
+    );
+    reader.execute("COMMIT")?;
+    for conn in [&conn, &reader] {
+        assert_eq!(execute_and_get_ints(conn, lengths)?, expected);
+        assert_eq!(
+            execute_and_get_strings(conn, "PRAGMA integrity_check")?,
+            vec!["ok"]
+        );
+    }
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
+    let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+    assert_eq!(quick_check, "ok");
+    let mut stmt = sqlite.prepare(lengths)?;
+    let recovered: Vec<i64> = stmt
+        .query_map((), |r| Ok([r.get(0)?, r.get(1)?]))?
+        .collect::<rusqlite::Result<Vec<[i64; 2]>>>()?
+        .concat();
+    assert_eq!(recovered, expected, "WAL recovery must give the same rows");
     Ok(())
 }
 
@@ -1034,6 +1207,21 @@ fn create_table_for_repeated_spills(conn: &Arc<Connection>, rows: u64) -> Result
     Ok(())
 }
 
+/// Fills `t` with `rows` rows that each take one page, so that an in-place
+/// change to all rows changes each of these pages once. The cache has its
+/// minimum size, so that such a change spills. Automatic checkpoints are off,
+/// so that the frames of the change stay in the WAL.
+fn create_table_of_one_row_pages(conn: &Arc<Connection>, rows: i64) -> Result<()> {
+    conn.execute("PRAGMA cache_size=200")?;
+    conn.execute("PRAGMA wal_autocheckpoint=0")?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER NOT NULL, b BLOB NOT NULL)")?;
+    conn.execute(format!(
+        "INSERT INTO t SELECT value, 2, zeroblob(3000) FROM generate_series(1, {rows})"
+    ))?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
 /// Opens a copy of the database file and the WAL of `tmp_db` with SQLite, as
 /// [open_with_sqlite] does.
 fn open_copy_with_sqlite(
@@ -1049,6 +1237,17 @@ fn open_copy_with_sqlite(
 fn wal_frame_count(tmp_db: &TempDatabase, page_size: u64) -> anyhow::Result<u64> {
     let wal_len = std::fs::metadata(format!("{}-wal", tmp_db.path.display()))?.len();
     Ok(wal_len.saturating_sub(WAL_HEADER_SIZE as u64) / (page_size + WAL_FRAME_HEADER_SIZE as u64))
+}
+
+/// The page number of each frame in the WAL file of `tmp_db`, in the order of
+/// the frames.
+fn wal_frame_pages(tmp_db: &TempDatabase, page_size: u64) -> anyhow::Result<Vec<u32>> {
+    let wal = std::fs::read(format!("{}-wal", tmp_db.path.display()))?;
+    let frames = wal.get(WAL_HEADER_SIZE..).unwrap_or_default();
+    Ok(frames
+        .chunks_exact(WAL_FRAME_HEADER_SIZE + page_size as usize)
+        .map(|frame| u32::from_be_bytes(frame[0..4].try_into().unwrap()))
+        .collect())
 }
 
 /// Writes `db` and its WAL `wal` into a new directory and opens them with
