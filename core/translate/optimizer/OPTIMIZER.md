@@ -47,6 +47,7 @@ The original terms still verify each result during execution.
 The join search has the design of the Cascades optimizer.
 Section 2.3 of "Extensible Query Optimizers in Practice" (Ding, Narasayya and
 Chaudhuri, 2024) describes this design.
+This document calls that text the monograph.
 
 ### Memo
 
@@ -120,6 +121,116 @@ For an outer join, the model estimates both matched and unmatched rows.
 It uses a Poisson model when only the average match count is known.
 This estimate handles common `LEFT JOIN ... WHERE right.key IS NULL` anti-joins.
 
+### Rows of a join
+
+The number of rows of the join of a set of tables does not depend on the table order.
+It also does not depend on the access method of each table.
+Thus the estimate is a logical property of the memo group that holds the joins of these tables.
+The search makes the estimate one time for each group, and each plan of the group uses it.
+Sections 2.1 and 5.4 of the monograph describe this design.
+
+The estimate has three assumptions:
+
+- Uniformity: each value of a column has the same number of rows.
+- Independence: the selectivity of two conditions is the product of their selectivities.
+- Containment: when a condition makes two columns equal, each value of the column with fewer values is also in the other column.
+
+Columns that conditions make equal are a class.
+The estimate multiplies by one selectivity for each column of a class, except for one column.
+Thus a condition that the other conditions of a class imply changes no estimate.
+The equalities that the optimizer infers from an equality class also make columns equal.
+Thus two tables of a class join on the class when the table that links them is not in the join.
+
+A column has at most one value for each row of its table.
+Thus the selectivity of `=` on a column is at least the inverse of the number of rows of its table.
+
+Each value of an `IN` list keeps the rows that `=` with one value keeps.
+The values are different, so the selectivities of the values add up.
+Thus `x IN (1)` and `x = 1` have the same estimate, and the estimates of `IN` and `NOT IN` add up to 1.
+If the sum is more than 1, the estimate supposes that the values are independent.
+PostgreSQL has the same rule for `= ANY` and `<> ALL` (`scalararraysel` in `selfuncs.c`).
+The `IN` search of an index keeps its own estimate, which is one row for each value.
+
+The values of an `IN` with a subquery are values of the result column of the subquery.
+Such an `IN` is a join of two columns, so containment applies.
+One value of the subquery thus keeps the rows of `=` on the column with more values.
+The number of values of the result column is its number in its table, before the conditions of the subquery.
+Section 5.5.3 of the monograph calls this base containment.
+The estimate knows this number for a key, and for the first column of an index with statistics.
+
+An OR term keeps the rows that one of its parts keeps.
+With independent parts, a row fails `p1 OR p2` when it fails the two parts.
+Thus the selectivity is `1 - (1 - Sel(p1)) * (1 - Sel(p2))`.
+PostgreSQL has the same rule (`clauselist_selectivity_or` in `clausesel.c`).
+If a part of an OR term has no estimate, the OR term removes no rows.
+The optimizer adds the `IN` terms that an OR term implies, so that a plan can search each table.
+A join that has the tables of the OR term has the estimate of the OR term, and the `IN` terms remove no more rows.
+
+The table of a semi-join or an anti-join changes no estimate.
+
+### Estimates that do not come from constraints
+
+Some access methods have a row estimate that no constraint has.
+The rows of a join must not depend on the access methods of a plan.
+Thus the estimate of a join has these numbers for each plan:
+
+- The recursive step of a recursive CTE reads one row of the CTE at a time.
+  The CTE thus has one row in the join of the recursive step.
+- A function scan of a typed dialect has 1000 rows.
+- A virtual table can estimate its own rows from the constraints that it gets (`best_index`).
+  The constraints that it can get depend on the other tables of the join.
+  The estimate asks the table one time for each set of these tables, and does not count again the terms that the table counted.
+- The query of an index method estimates the rows that the term that it covers keeps, for example the match term of a full-text index.
+  That number gives the selectivity of the term.
+  If two patterns cover one term, the higher estimate counts, because a `LIMIT` of a pattern is not a property of the term.
+
+### One source of row counts
+
+Each row count that the optimizer uses for a plan comes from this estimate.
+Thus two forms of one statement, for example a correlated subquery and its join form, count the same rows.
+The estimate gives these numbers:
+
+- The rows of each join, and the rows of a statement with one table.
+- The rows of the build table of a hash join.
+- The rows of a table that a plan joins without a join condition.
+- The number of calls of a correlated subquery.
+  This is the estimate of the join of the tables that the plan reads before the subquery runs, without the WHERE terms that run after the subquery.
+
+An access method keeps its own estimate of the rows that it reads, because that number is a part of its cost.
+
+### Keys
+
+The columns of a table are independent only when nothing is known about them together.
+A key gives the number of rows that have one value of its first columns:
+
+- One value of all columns of a unique index has one row.
+- `sqlite_stat1` has the number of rows for one value of each prefix of the columns of an index.
+- Without statistics, one value of the first column of a unique index on two or more columns has 10 rows.
+  This is the default of SQLite.
+- One value of the group key of a grouped subquery has one row.
+
+Section 5.5.2 of the monograph describes the same numbers as the density of each prefix of the columns of a statistics object.
+The estimate uses a key where conditions give a value to two or more of its first columns:
+
+- The values are constants.
+  The table then has the rows that the key gives for one value.
+- The values come from one other table.
+  The two tables then join on a set of columns, and the containment rule counts the values of the set.
+
+The monograph does not say how to count the values of a set of columns for a join.
+The rules that follow are a decision of this optimizer:
+
+- If no table has a key for its columns of the set, the columns are independent.
+  A table then has the product of the numbers of values of its columns, and at most its number of rows.
+- If a table has a key for its columns of the set, the estimate supposes that the other table has values of the key.
+  The seek of an index makes the same assumption: one value of each column of a unique index finds one row.
+- Tables that join on one set of columns give one correction less than the number of tables, as the columns of a class do.
+
+The key gives no information in these cases, and its columns stay independent:
+
+- The values of its columns come from two or more other tables.
+- Constants give a value to a part of its columns, and another table gives a value to the other part.
+
 ## Observability
 
 Use `EXPLAIN QUERY PLAN FORMAT=JSON` to inspect the selected plan.
@@ -139,6 +250,7 @@ This keeps large query output out of benchmark logs.
 - `constraints.rs` builds equality classes and index constraints.
 - `access_method.rs` compares scans, seeks, custom indexes, and hash joins.
 - `cost.rs` estimates rows and execution work.
+- `cardinality.rs` estimates the rows of the join of a set of tables.
 - `cascades/` searches table orders: `memo.rs` has the memo, `rules.rs` has the
   transformation rules, and `search.rs` has the tasks.
 - `join.rs` estimates join prefixes and has the greedy search.

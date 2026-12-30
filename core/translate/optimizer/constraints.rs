@@ -142,10 +142,17 @@ pub(crate) enum ConstraintOperator {
     /// `value_selectivity` is the selectivity of `=` with one value on the
     /// column, as for an `=` constraint. A seek with the IN column in its key
     /// reads the rows of one key for each IN value.
+    ///
+    /// `values_of_subquery_column` is for an IN with a subquery: the number
+    /// of values that the result column of the subquery has in its table.
+    /// It is `None` for an IN with a list, and when the schema and the
+    /// statistics do not give the number. The estimate of the rows of a join
+    /// uses it.
     In {
         not: bool,
         estimated_values: f64,
         value_selectivity: f64,
+        values_of_subquery_column: Option<f64>,
     },
 }
 
@@ -478,54 +485,22 @@ fn estimate_selectivity(
 
     match op {
         ConstraintOperator::AstNativeOperator(ast::Operator::Equals) => {
-            // One column of a primary key with several columns is not unique
-            // on its own, so it takes the indexed-column estimate below.
-            let is_single_column_primary_key = column.is_some_and(|c| c.primary_key())
-                && matches!(
-                    &table_reference.table,
-                    Table::BTree(table) if table.primary_key_columns.len() == 1
-                );
-            let is_pk_or_rowid_alias = is_rowid
-                || column.is_some_and(|c| c.is_rowid_alias())
-                || is_single_column_primary_key;
-
-            let selectivity_when_unique = if row_count > 0 {
-                1.0 / row_count as f64
-            } else {
-                // Fallback: use hardcoded estimate based on expected table size
-                1.0 / params.rows_per_table_fallback
-            };
-
-            if is_pk_or_rowid_alias {
-                selectivity_when_unique
-            } else if let Some(index) = index {
-                // Only use unique selectivity for single-column unique indexes.
-                // For composite unique indexes like tpc-h (l_orderkey, l_linenumber),
-                // the first column alone is NOT unique.
-                if index.unique && index.columns.len() == 1 {
-                    return selectivity_when_unique;
-                }
-                if let Some(stats) = table_stats {
-                    if let Some(idx_stat) = stats.index_stat(&index.name) {
-                        if let (Some(total), Some(&avg_rows)) = (
-                            idx_stat.total_rows,
-                            idx_stat.avg_rows_per_distinct_prefix.first(),
-                        ) {
-                            if total > 0 && avg_rows > 0 {
-                                // selectivity = avg_rows_per_key / total_rows
-                                return avg_rows as f64 / total as f64;
-                            }
-                        }
-                    }
+            known_equality_selectivity(
+                table_reference,
+                column,
+                index,
+                table_stats,
+                params,
+                is_rowid,
+            )
+            .unwrap_or_else(|| {
+                if index.is_some() && table_stats.is_none() {
+                    params.sel_eq_indexed
                 } else {
-                    return params.sel_eq_indexed;
+                    // Don't scale by row_count - keep it distinct from PK selectivity
+                    params.sel_eq_unindexed
                 }
-                // Fallback: use hardcoded selectivity for non-indexed columns
-                // Don't scale by row_count - keep it distinct from PK selectivity
-                params.sel_eq_unindexed
-            } else {
-                params.sel_eq_unindexed
-            }
+            })
         }
         ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
         | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
@@ -1144,6 +1119,7 @@ pub(super) fn table_constraints_from_where_clause(
                             not,
                             estimated_values,
                             value_selectivity,
+                            values_of_subquery_column: None,
                         },
                         table_col_pos,
                         expr: None,
@@ -1194,19 +1170,20 @@ pub(super) fn table_constraints_from_where_clause(
                     .and_then(|s| s.row_count)
                     .unwrap_or(params.rows_per_table_fallback as u64)
                     as f64;
-                // Use the inner plan's row count instead of always using 25.
-                // FIXME: The plan does not estimate distinct result values.
-                // Until it does, cap this estimate at the square root of the
-                // table row count.
-                let planned_rows = match &subquery.state {
+                let inner_select = match &subquery.state {
                     SubqueryState::Unevaluated {
                         plan: Some(inner_plan),
                     } => match inner_plan.as_ref() {
-                        Plan::Select(plan) => plan.estimated_output_rows,
+                        Plan::Select(plan) => Some(plan),
                         _ => None,
                     },
                     _ => None,
                 };
+                // Use the inner plan's row count instead of always using 25.
+                // FIXME: The plan does not estimate distinct result values.
+                // Until it does, cap this estimate at the square root of the
+                // table row count.
+                let planned_rows = inner_select.and_then(|plan| plan.estimated_output_rows);
                 let estimated_values = planned_rows
                     .map(|rows| rows.clamp(0.0, row_count.sqrt().max(1.0)))
                     .unwrap_or_else(|| params.in_subquery_rows.min(row_count));
@@ -1244,6 +1221,9 @@ pub(super) fn table_constraints_from_where_clause(
                             not: *not_in,
                             estimated_values,
                             value_selectivity,
+                            values_of_subquery_column: inner_select.and_then(|plan| {
+                                values_of_first_result_column(plan, schema, resolver, params)
+                            }),
                         },
                         table_col_pos,
                         expr: None,
@@ -1394,6 +1374,112 @@ pub(super) fn table_constraints_from_where_clause(
     cs.temporary_index_terms =
         automatic_index_terms(table_reference, &cs, resolver.catalog.typer_if_any())?;
     Ok(cs)
+}
+
+/// The number of values that the first result column of `plan` has in its
+/// table. `None` if the result column is not a column of a b-tree table of
+/// `plan`, or if the schema and the statistics do not give the number.
+fn values_of_first_result_column(
+    plan: &crate::translate::plan::SelectPlan,
+    schema: &Schema,
+    resolver: &Resolver,
+    params: &CostModelParams,
+) -> Option<f64> {
+    let (table_id, column_pos, is_rowid) =
+        match unwrap_parens(&plan.result_columns.first()?.expr).ok()? {
+            ast::Expr::Column {
+                database: _database,
+                table,
+                column,
+                is_rowid_alias,
+            } => (*table, Some(*column), *is_rowid_alias),
+            ast::Expr::RowId {
+                database: _database,
+                table,
+            } => (*table, None, true),
+            _ => return None,
+        };
+    let table_reference = plan
+        .table_references
+        .joined_tables()
+        .iter()
+        .find(|table| table.internal_id == table_id)?;
+    // A value that an index method computes, such as a score, is not a
+    // column of the table.
+    let is_table_column = column_pos.is_none_or(|column_pos| {
+        !plan
+            .table_references
+            .provided_by_index_method(table_id, column_pos)
+    });
+    if !matches!(table_reference.table, Table::BTree(_)) || !is_table_column {
+        return None;
+    }
+    let available_indexes =
+        AvailableIndexes::for_table_references(resolver, &plan.table_references);
+    let index = column_pos.and_then(|column_pos| {
+        selectivity_index_for_column(schema, table_reference, &available_indexes, column_pos)
+    });
+    let selectivity = known_equality_selectivity(
+        table_reference,
+        column_pos.map(|column_pos| &table_reference.table.columns()[column_pos]),
+        index,
+        schema
+            .analyze_stats
+            .table_stats(table_reference.namespace.id, table_reference.table.name()),
+        params,
+        is_rowid,
+    )?;
+    Some(1.0 / selectivity)
+}
+
+/// The selectivity of `=` with one value on a column of `table_reference`,
+/// or on its rowid when `is_rowid` is true. `None` if the schema and the
+/// statistics of the table do not give it, and only a default is available.
+///
+/// - A rowid, a primary key of one column and a unique index on one column
+///   have one row for each value.
+/// - `sqlite_stat1` stores `total_rows avg_rows_per_key_col1 ..` for an
+///   index, so the selectivity of its first column is
+///   `avg_rows_per_key_col1 / total_rows`.
+fn known_equality_selectivity(
+    table_reference: &JoinedTable,
+    column: Option<&Column>,
+    index: Option<&Index>,
+    table_stats: Option<&crate::stats::TableStat>,
+    params: &CostModelParams,
+    is_rowid: bool,
+) -> Option<f64> {
+    // One column of a primary key with several columns is not unique on its
+    // own. The same is true for the first column of a unique index on several
+    // columns, like the TPC-H index on (l_orderkey, l_linenumber).
+    let is_single_column_primary_key = column.is_some_and(|c| c.primary_key())
+        && matches!(
+            &table_reference.table,
+            Table::BTree(table) if table.primary_key_columns.len() == 1
+        );
+    let is_unique = is_rowid
+        || column.is_some_and(|c| c.is_rowid_alias())
+        || is_single_column_primary_key
+        || index.is_some_and(|index| index.unique && index.columns.len() == 1);
+    if is_unique {
+        let row_count = table_stats.and_then(|s| s.row_count).unwrap_or(0);
+        return Some(if row_count > 0 {
+            1.0 / row_count as f64
+        } else {
+            // Fallback: use hardcoded estimate based on expected table size
+            1.0 / params.rows_per_table_fallback
+        });
+    }
+    let index_stat = table_stats?.index_stat(&index?.name)?;
+    match (
+        index_stat.total_rows,
+        index_stat.avg_rows_per_distinct_prefix.first(),
+    ) {
+        (Some(total), Some(&avg_rows)) if total > 0 && avg_rows > 0 => {
+            Some(avg_rows as f64 / total as f64)
+        }
+        _ => None,
+    }
 }
 
 /// Returns the position of the index key that is a relabel node or a COLLATE over a value that
@@ -2273,6 +2359,7 @@ fn estimate_bound_expr_selectivity(
                         is_rowid,
                         params,
                     ),
+                    values_of_subquery_column: None,
                 },
                 false,
                 index,

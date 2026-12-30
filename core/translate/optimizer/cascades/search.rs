@@ -337,10 +337,11 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
     /// Cost the read of `table` as the first table of a plan.
     fn read_first_table(&mut self, expr: ExprId, table: usize, limit: Cost) -> Result<()> {
         let table_reference = &self.join.joined_tables[table];
-        let tables = &self.memo.group(self.memo.expr(expr).group).tables;
+        let group = self.memo.expr(expr).group;
+        let output_rows = self.output_rows(group)?;
         let ready_where = ready_where_work(
             self.join.where_terms,
-            tables,
+            &self.memo.group(group).tables,
             table,
             table_reference.internal_id,
         );
@@ -356,6 +357,7 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
             JoinStep {
                 lhs_mask: &TableMask::default(),
                 ready_where: &ready_where,
+                output_rows,
             },
             &self.join_order,
             self.access_methods,
@@ -386,6 +388,7 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
     ) -> Result<()> {
         let rhs_table = self.memo.group(right).first_table();
         let group = self.memo.expr(expr).group;
+        let output_rows = self.output_rows(group)?;
         // The terms that become ready are the same for each plan of the
         // left input.
         let ready_where = ready_where_work(
@@ -439,6 +442,7 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
                 JoinStep {
                     lhs_mask: &self.memo.group(left).tables,
                     ready_where: &ready_where,
+                    output_rows,
                 },
                 &self.join_order,
                 self.access_methods,
@@ -463,6 +467,16 @@ impl<'s, 'a, 'p> Search<'s, 'a, 'p> {
         self.memo.set_searched(expr, limit);
         Ok(())
     }
+
+    /// The [JoinStep::output_rows] of each plan of `group`.
+    fn output_rows(&mut self, group: GroupId) -> Result<f64> {
+        let cardinality = self.join.cardinality;
+        let group = self.memo.group_mut(group);
+        Ok(match group.rows {
+            Some(rows) => rows,
+            None => *group.rows.insert(cardinality.rows(&group.tables)?),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -475,6 +489,7 @@ mod tests {
     use crate::stats::AnalyzeStats;
     use crate::translate::emitter::Resolver;
     use crate::translate::optimizer::{
+        cardinality::JoinCardinality,
         cascades::join_order_members,
         constraints::constraints_from_where_clause,
         cost::{RowCountEstimate, TableRows},
@@ -594,28 +609,38 @@ mod tests {
             &resolver,
             joined_tables.len(),
         )?;
+        let planning_context = JoinPlanningContext {
+            maybe_order_target: None,
+            cost_limit: None,
+            allow_automatic_index: resolver.automatic_index,
+            resolver: &resolver,
+            schema: &schema,
+            analyze_stats: &analyze_stats,
+            available_indexes: &available_indexes,
+            table_references: &table_references,
+            subqueries: &[],
+            where_clause: &where_clause,
+            params: &DEFAULT_PARAMS,
+        };
+        let cardinality = JoinCardinality::new(
+            planning_context,
+            joined_tables,
+            &constraints,
+            &base_table_rows,
+            &[],
+            1.0,
+        )?;
         let join = JoinSearch {
             joined_tables,
             initial_input_cardinality: 1.0,
-            planning_context: JoinPlanningContext {
-                maybe_order_target: None,
-                cost_limit: None,
-                allow_automatic_index: resolver.automatic_index,
-                resolver: &resolver,
-                schema: &schema,
-                analyze_stats: &analyze_stats,
-                available_indexes: &available_indexes,
-                table_references: &table_references,
-                subqueries: &[],
-                where_clause: &where_clause,
-                params: &DEFAULT_PARAMS,
-            },
+            planning_context,
             constraints: &constraints,
             base_table_rows: &base_table_rows,
             table_rows: &table_rows,
             multi_index_work: &multi_index_work,
             where_terms: &where_terms,
             index_method_candidates: &[],
+            cardinality: &cardinality,
         };
         let members = join_order_members(joined_tables);
         let order_rules = TableOrderRules::new(joined_tables)?;

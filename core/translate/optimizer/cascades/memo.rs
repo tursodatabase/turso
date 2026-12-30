@@ -103,6 +103,11 @@ pub(super) struct Group {
     /// Whether the search started the transformation rules for the
     /// expressions of the group.
     pub(super) explored: bool,
+    /// The estimate of the number of rows that each expression of the group
+    /// gives. This is a logical property of the group (section 2.1 of the
+    /// monograph). The search estimates it when the first plan of the group
+    /// needs it.
+    pub(super) rows: Option<f64>,
 }
 
 impl Group {
@@ -269,6 +274,7 @@ impl Memo {
             tables,
             exprs: SmallVec::new(),
             explored: false,
+            rows: None,
         });
         Ok(group)
     }

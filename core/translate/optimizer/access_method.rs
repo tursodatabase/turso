@@ -858,12 +858,12 @@ impl AccessMethodSearch<'_, '_> {
                     &[],
                     &[],
                     self.input_cardinality,
-                    RowCountEstimate::HardcodedFallback(1.0),
+                    self.table_rows.rows,
                     false,
                     self.planning_context.params,
                     None,
                 ),
-                estimated_rows_per_outer_row: 1.0,
+                estimated_rows_per_outer_row: *self.table_rows.rows,
                 consumed_where_terms: Default::default(),
                 params: AccessMethodParams::RecursiveCteInput,
             })),
@@ -894,9 +894,7 @@ impl AccessMethodSearch<'_, '_> {
                 return Ok(None);
             }
         }
-        // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
-        // most set-returning functions). The dialect does not return the estimate yet.
-        let rows = RowCountEstimate::HardcodedFallback(1000.0);
+        let rows = self.table_rows.rows;
         Ok(Some(AccessMethod {
             cost: estimate_cost_for_scan_or_seek(
                 None,
@@ -908,7 +906,7 @@ impl AccessMethodSearch<'_, '_> {
                 self.planning_context.params,
                 None,
             ),
-            estimated_rows_per_outer_row: 1000.0,
+            estimated_rows_per_outer_row: *rows,
             consumed_where_terms: Default::default(),
             params: AccessMethodParams::FunctionScan,
         }))
@@ -1218,67 +1216,91 @@ impl AccessMethodSearch<'_, '_> {
         ) {
             return Ok(None);
         }
-        let vtab_constraints = convert_to_vtab_constraint(constraints, join_order)?;
-
-        // TODO: get proper order_by information to pass to the vtab.
-        // maybe encode more info on t_ctx? we need: [col_idx , is_descending]
-        let best_index_result = vtab.best_index(&vtab_constraints, &[]);
-
-        match best_index_result {
-            Ok(index_info) => {
-                if index_info.constraint_usages.len() != vtab_constraints.len() {
-                    return Err(LimboError::ExtensionError(format!(
-                        "Constraint usage count mismatch (expected {}, got {})",
-                        vtab_constraints.len(),
-                        index_info.constraint_usages.len()
-                    )));
-                }
-                let has_row_estimate = index_info.estimated_rows != u32::MAX;
-                let estimated_rows_per_outer_row = if has_row_estimate {
-                    f64::from(index_info.estimated_rows)
-                } else {
-                    *base_row_count
-                };
-                // A row estimate includes each condition passed to the virtual table.
-                // Do not apply the same row cut again in the join planner.
-                let consumed_where_terms = if has_row_estimate {
-                    vtab_constraints
-                        .iter()
-                        .zip(&index_info.constraint_usages)
-                        .filter(|(_, usage)| usage.argv_index.is_some())
-                        .map(|(vtab_constraint, _)| {
-                            constraints[vtab_constraint.index].where_clause_pos.0
-                        })
-                        .try_collect()?
-                } else {
-                    BitSet::default()
-                };
-                Ok(Some(AccessMethod {
-                    // TODO: Base cost on `IndexInfo::estimated_cost`.
-                    cost: estimate_cost_for_scan_or_seek(
-                        None,
-                        &[],
-                        &[],
-                        input_cardinality,
-                        base_row_count,
-                        false,
-                        params,
-                        None,
-                    ),
-                    estimated_rows_per_outer_row,
-                    consumed_where_terms,
-                    params: AccessMethodParams::VirtualTable(Box::new(VirtualTableAccess {
-                        idx_num: index_info.idx_num,
-                        idx_str: index_info.idx_str,
-                        constraints: vtab_constraints,
-                        constraint_usages: index_info.constraint_usages,
-                    })),
-                }))
-            }
-            Err(ResultCode::ConstraintViolation) => Ok(None),
-            Err(e) => Err(LimboError::from(e)),
-        }
+        let Some((vtab_constraints, index_info)) =
+            best_index_of_virtual_table(vtab, constraints, join_order)?
+        else {
+            return Ok(None);
+        };
+        let (estimated_rows_per_outer_row, consumed_where_terms) =
+            own_rows_of_virtual_table(&index_info, &vtab_constraints, constraints)?
+                .unwrap_or_else(|| (*base_row_count, BitSet::default()));
+        Ok(Some(AccessMethod {
+            // TODO: Base cost on `IndexInfo::estimated_cost`.
+            cost: estimate_cost_for_scan_or_seek(
+                None,
+                &[],
+                &[],
+                input_cardinality,
+                base_row_count,
+                false,
+                params,
+                None,
+            ),
+            estimated_rows_per_outer_row,
+            consumed_where_terms,
+            params: AccessMethodParams::VirtualTable(Box::new(VirtualTableAccess {
+                idx_num: index_info.idx_num,
+                idx_str: index_info.idx_str,
+                constraints: vtab_constraints,
+                constraint_usages: index_info.constraint_usages,
+            })),
+        }))
     }
+}
+
+/// The answer of a virtual table to `best_index`, for the constraints that
+/// the table can get when the tables before it in `join_order` are joined
+/// before it. The answer comes with the constraints that the table saw.
+/// `None` if the table refuses these constraints.
+pub(super) fn best_index_of_virtual_table(
+    vtab: &VirtualTable,
+    constraints: &[Constraint],
+    join_order: &[JoinOrderMember],
+) -> Result<Option<(Vec<ConstraintInfo>, turso_ext::IndexInfo)>> {
+    let vtab_constraints = convert_to_vtab_constraint(constraints, join_order)?;
+
+    // TODO: get proper order_by information to pass to the vtab.
+    // maybe encode more info on t_ctx? we need: [col_idx , is_descending]
+    match vtab.best_index(&vtab_constraints, &[]) {
+        Ok(index_info) => {
+            if index_info.constraint_usages.len() != vtab_constraints.len() {
+                return Err(LimboError::ExtensionError(format!(
+                    "Constraint usage count mismatch (expected {}, got {})",
+                    vtab_constraints.len(),
+                    index_info.constraint_usages.len()
+                )));
+            }
+            Ok(Some((vtab_constraints, index_info)))
+        }
+        Err(ResultCode::ConstraintViolation) => Ok(None),
+        Err(e) => Err(LimboError::from(e)),
+    }
+}
+
+/// The number of rows that a virtual table estimates for the constraints
+/// that it got, and the WHERE terms of these constraints. `None` if the
+/// table gave no estimate.
+///
+/// The estimate includes each condition that the table got. Thus the
+/// estimate of a join must not count these WHERE terms again.
+pub(super) fn own_rows_of_virtual_table(
+    index_info: &turso_ext::IndexInfo,
+    vtab_constraints: &[ConstraintInfo],
+    constraints: &[Constraint],
+) -> Result<Option<(f64, BitSet)>> {
+    if index_info.estimated_rows == u32::MAX {
+        return Ok(None);
+    }
+    let counted_where_terms = vtab_constraints
+        .iter()
+        .zip(&index_info.constraint_usages)
+        .filter(|(_, usage)| usage.argv_index.is_some())
+        .map(|(vtab_constraint, _)| constraints[vtab_constraint.index].where_clause_pos.0)
+        .try_collect()?;
+    Ok(Some((
+        f64::from(index_info.estimated_rows),
+        counted_where_terms,
+    )))
 }
 
 /// Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
@@ -1496,7 +1518,7 @@ fn has_two_local_constraint_terms(
 }
 
 /// Whether an argument of this table function reads a table that is not joined before it.
-fn table_function_argument_reads_a_later_table(
+pub(super) fn table_function_argument_reads_a_later_table(
     table_function: &JoinedTable,
     constraints: &[Constraint],
     where_clause: &[WhereTerm],
@@ -2415,31 +2437,43 @@ impl AccessMethodSearch<'_, '_> {
     }
 }
 
-/// A grouped query has at most one row for one full group key.
+/// Whether `constraint_refs` have `=` on each column of the group key of
+/// `subquery`.
 fn grouped_subquery_lookup_is_unique(
     subquery: &FromClauseSubquery,
     constraint_refs: &[RangeConstraintRef],
 ) -> bool {
-    let Plan::Select(plan) = subquery.plan.as_ref() else {
-        return false;
-    };
-    let Some(group_by) = &plan.group_by else {
-        return false;
-    };
-    if group_by.exprs.is_empty() {
-        return false;
-    }
-
-    group_by.exprs.iter().all(|group_expr| {
-        plan.result_columns
-            .iter()
-            .position(|column| exprs_are_equivalent(&column.expr, group_expr))
-            .is_some_and(|column_pos| {
-                constraint_refs.iter().any(|constraint| {
-                    constraint.table_col_pos == Some(column_pos) && constraint.eq.is_some()
-                })
+    grouped_subquery_key_columns(subquery).is_some_and(|key_columns| {
+        key_columns.iter().all(|column_pos| {
+            constraint_refs.iter().any(|constraint| {
+                constraint.table_col_pos == Some(*column_pos) && constraint.eq.is_some()
             })
+        })
     })
+}
+
+/// The positions of the result columns of `subquery` that are its group key,
+/// if it is a grouped query and each expression of its GROUP BY is a result
+/// column. A grouped query has at most one row for one value of this key.
+pub(super) fn grouped_subquery_key_columns(
+    subquery: &FromClauseSubquery,
+) -> Option<SmallVec<[usize; 4]>> {
+    let Plan::Select(plan) = subquery.plan.as_ref() else {
+        return None;
+    };
+    let group_by = plan.group_by.as_ref()?;
+    if group_by.exprs.is_empty() {
+        return None;
+    }
+    group_by
+        .exprs
+        .iter()
+        .map(|group_expr| {
+            plan.result_columns
+                .iter()
+                .position(|column| exprs_are_equivalent(&column.expr, group_expr))
+        })
+        .collect()
 }
 
 /// Describe the temporary index layout we would build on top of a materialized

@@ -37,6 +37,7 @@ use smallvec::SmallVec;
 
 use super::{
     access_method::AccessMethod,
+    cardinality::JoinCardinality,
     constraints::TableConstraints,
     cost::{Cost, RowCountEstimate, TableRows},
     join::{
@@ -58,6 +59,7 @@ use search::Search;
 /// planning.
 ///
 /// Return `None` if there are no tables.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn find_best_join_plan<'a>(
     joined_tables: &[JoinedTable],
     initial_input_cardinality: f64,
@@ -66,6 +68,7 @@ pub(super) fn find_best_join_plan<'a>(
     base_table_rows: &[RowCountEstimate],
     access_methods_arena: &'a mut Vec<AccessMethod>,
     index_method_candidates: &[IndexMethodCandidate],
+    cardinality: &JoinCardinality,
 ) -> Result<Option<JoinN>> {
     if joined_tables.is_empty() {
         return Ok(None);
@@ -110,6 +113,7 @@ pub(super) fn find_best_join_plan<'a>(
         multi_index_work: &multi_index_work,
         where_terms: &where_terms,
         index_method_candidates,
+        cardinality,
     };
     if num_tables > GREEDY_JOIN_THRESHOLD {
         return greedy_join_plan(&join, access_methods_arena).map(Some);

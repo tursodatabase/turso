@@ -100,7 +100,7 @@ test list-and-scalar-subqueries-report-whether-they-are-correlated {
     WHERE u.age IN (SELECT age FROM users WHERE city_id = 3);
 }
 expect {
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id)\n    FROM users u\n    WHERE u.age IN (SELECT age FROM users WHERE city_id = 3);","result_columns":["name","(SELECT count(*) FROM orders o WHERE o.user_id = u.id)"],"nodes":[{"id":1,"parent":null,"detail":"LIST SUBQUERY 1","op":{"type":"list_subquery","subquery_id":1,"correlated":false}},{"id":4,"parent":1,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":13,"parent":null,"detail":"SEARCH u USING INDEX idx_users_age (age=?)","op":{"type":"search","table":"users","alias":"u","search_kind":"in_seek","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"constraints":["age=?"],"estimate":{"input_rows":1,"rows_per_input":1000,"output_rows":1000,"access_cost":3139.4238618387276,"total_cost":3139.4238618387276}}},{"id":23,"parent":null,"detail":"CORRELATED SCALAR SUBQUERY 2","op":{"type":"scalar_subquery","subquery_id":2,"correlated":true}},{"id":26,"parent":23,"detail":"SEARCH o USING COVERING INDEX idx_orders_user (user_id=?)","op":{"type":"search","table":"orders","alias":"o","search_kind":"seek","index":{"name":"idx_orders_user","covering":true,"ephemeral":false},"constraints":["user_id=?"],"estimate":{"input_rows":1000,"rows_per_input":1000,"output_rows":1000000,"access_cost":7888.633333333333,"total_cost":7888.633333333333}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id)\n    FROM users u\n    WHERE u.age IN (SELECT age FROM users WHERE city_id = 3);","result_columns":["name","(SELECT count(*) FROM orders o WHERE o.user_id = u.id)"],"nodes":[{"id":1,"parent":null,"detail":"LIST SUBQUERY 1","op":{"type":"list_subquery","subquery_id":1,"correlated":false}},{"id":4,"parent":1,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":13,"parent":null,"detail":"SEARCH u USING INDEX idx_users_age (age=?)","op":{"type":"search","table":"users","alias":"u","search_kind":"in_seek","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"constraints":["age=?"],"estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":3139.4238618387276,"total_cost":3139.4238618387276}}},{"id":23,"parent":null,"detail":"CORRELATED SCALAR SUBQUERY 2","op":{"type":"scalar_subquery","subquery_id":2,"correlated":true}},{"id":26,"parent":23,"detail":"SEARCH o USING COVERING INDEX idx_orders_user (user_id=?)","op":{"type":"search","table":"orders","alias":"o","search_kind":"seek","index":{"name":"idx_orders_user","covering":true,"ephemeral":false},"constraints":["user_id=?"],"estimate":{"input_rows":1000000,"rows_per_input":1000,"output_rows":1000000000,"access_cost":7876678.633333334,"total_cost":7876678.633333334}}}]}
 }
 
 setup in_key_probe {
@@ -111,14 +111,14 @@ setup in_key_probe {
 
 # The probe of t seeks once for each IN value. Each seek reads the rows of
 # one key, as `t.b = 1` does, so the estimate is 3 times the estimate of
-# `t.b = 1` (10 rows for each row of o).
+# `t.b = 1` (100 rows for each row of o).
 @setup in_key_probe
 test an-in-key-in-a-join-probe-reads-one-key-for-each-value {
     EXPLAIN QUERY PLAN FORMAT=JSON
     SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);
 }
 expect {
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);","result_columns":["c"],"nodes":[{"id":1,"parent":null,"detail":"SCAN o","op":{"type":"scan","table":"o","source":"table","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":2,"parent":null,"detail":"SEARCH t USING INDEX t_ab (a=? AND b=?)","op":{"type":"search","table":"t","join":"cross","search_kind":"seek","index":{"name":"t_ab","covering":false,"ephemeral":false},"constraints":["a=?","b=?"],"estimate":{"input_rows":1000000,"rows_per_input":30,"output_rows":30000000,"access_cost":3764713.5951242857,"total_cost":3787713.5951242857}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);","result_columns":["c"],"nodes":[{"id":1,"parent":null,"detail":"SCAN o","op":{"type":"scan","table":"o","source":"table","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":2,"parent":null,"detail":"SEARCH t USING INDEX t_ab (a=? AND b=?)","op":{"type":"search","table":"t","join":"cross","search_kind":"seek","index":{"name":"t_ab","covering":false,"ephemeral":false},"constraints":["a=?","b=?"],"estimate":{"input_rows":1000000,"rows_per_input":300.00000000000006,"output_rows":300000000.00000006,"access_cost":3764713.5951242857,"total_cost":3787713.5951242857}}}]}
 }
 
 # The candidate search ranks a scan with the cost of its IN filter. The cost
@@ -129,7 +129,7 @@ test an-in-filter-is-in-the-cost-once {
     SELECT name FROM users WHERE city_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
 }
 expect {
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT name FROM users WHERE city_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":10,"output_rows":10,"access_cost":50000,"total_cost":50000}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT name FROM users WHERE city_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":50000,"total_cost":50000}}}]}
 }
 
 @setup schema
@@ -154,7 +154,7 @@ test a-recursive-cte-reports-its-setup-and-step-phases {
     SELECT x FROM cnt;
 }
 expect {
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    WITH RECURSIVE cnt(x) AS (\n        SELECT 1\n        UNION ALL\n        SELECT x+1 FROM cnt WHERE x < 10\n    )\n    SELECT x FROM cnt;","result_columns":["x"],"nodes":[{"id":1,"parent":null,"detail":"SCAN cnt","op":{"type":"scan","table":"cnt","subquery":{"execution":"coroutine","cte_id":0,"recursive":true},"source":"subquery","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":5,"parent":1,"detail":"SETUP","op":{"type":"recursive_setup"}},{"id":6,"parent":5,"detail":"SCAN CONSTANT ROW","op":{"type":"constant_row"}},{"id":16,"parent":1,"detail":"RECURSIVE STEP","op":{"type":"recursive_step"}},{"id":17,"parent":16,"detail":"SCAN cnt","op":{"type":"scan","table":"cnt","source":"recursive_cte_input","estimate":{"input_rows":1,"rows_per_input":0.4,"output_rows":0.4,"access_cost":1.003,"total_cost":1.003}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    WITH RECURSIVE cnt(x) AS (\n        SELECT 1\n        UNION ALL\n        SELECT x+1 FROM cnt WHERE x < 10\n    )\n    SELECT x FROM cnt;","result_columns":["x"],"nodes":[{"id":1,"parent":null,"detail":"SCAN cnt","op":{"type":"scan","table":"cnt","subquery":{"execution":"coroutine","cte_id":0,"recursive":true},"source":"subquery","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":5,"parent":1,"detail":"SETUP","op":{"type":"recursive_setup"}},{"id":6,"parent":5,"detail":"SCAN CONSTANT ROW","op":{"type":"constant_row"}},{"id":16,"parent":1,"detail":"RECURSIVE STEP","op":{"type":"recursive_step"}},{"id":17,"parent":16,"detail":"SCAN cnt","op":{"type":"scan","table":"cnt","source":"recursive_cte_input","estimate":{"input_rows":1,"rows_per_input":1,"output_rows":1,"access_cost":1.003,"total_cost":1.003}}}]}
 }
 
 @setup schema
@@ -176,7 +176,7 @@ expect {
     4|1|0|SCAN users
     13|0|0|SEARCH u USING INDEX idx_users_age (age=?)
     29|0|0|USE SORTER FOR ORDER BY
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name\n    FROM users u\n    WHERE u.age IN (SELECT age FROM users WHERE city_id = 3)\n    ORDER BY u.name;","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"LIST SUBQUERY 1","op":{"type":"list_subquery","subquery_id":1,"correlated":false}},{"id":4,"parent":1,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":13,"parent":null,"detail":"SEARCH u USING INDEX idx_users_age (age=?)","op":{"type":"search","table":"users","alias":"u","search_kind":"in_seek","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"constraints":["age=?"],"estimate":{"input_rows":1,"rows_per_input":1000,"output_rows":1000,"access_cost":3139.4238618387276,"total_cost":3139.4238618387276}}},{"id":29,"parent":null,"detail":"USE SORTER FOR ORDER BY","op":{"type":"order_by","method":"sorter"}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name\n    FROM users u\n    WHERE u.age IN (SELECT age FROM users WHERE city_id = 3)\n    ORDER BY u.name;","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"LIST SUBQUERY 1","op":{"type":"list_subquery","subquery_id":1,"correlated":false}},{"id":4,"parent":1,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":13,"parent":null,"detail":"SEARCH u USING INDEX idx_users_age (age=?)","op":{"type":"search","table":"users","alias":"u","search_kind":"in_seek","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"constraints":["age=?"],"estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":3139.4238618387276,"total_cost":3139.4238618387276}}},{"id":29,"parent":null,"detail":"USE SORTER FOR ORDER BY","op":{"type":"order_by","method":"sorter"}}]}
 }
 
 @setup schema
@@ -334,7 +334,7 @@ test descending-index-json-ranges-show-column-value-order {
 }
 expect {
     {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON SELECT * FROM t WHERE a > 5;","result_columns":["a"],"nodes":[{"id":1,"parent":null,"detail":"SEARCH t USING COVERING INDEX i (a>?)","op":{"type":"search","table":"t","search_kind":"seek","index":{"name":"i","covering":true,"ephemeral":false},"constraints":["a>?"],"estimate":{"input_rows":1,"rows_per_input":400000,"output_rows":400000,"access_cost":9203.51,"total_cost":9203.51}}}]}
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON SELECT * FROM t WHERE a > 2 AND a < 8;","result_columns":["a"],"nodes":[{"id":1,"parent":null,"detail":"SEARCH t USING COVERING INDEX i (a>? AND a<?)","op":{"type":"search","table":"t","search_kind":"seek","index":{"name":"i","covering":true,"ephemeral":false},"constraints":["a>?","a<?"],"estimate":{"input_rows":1,"rows_per_input":160000.00000000003,"output_rows":160000.00000000003,"access_cost":3683.5100000000007,"total_cost":3683.5100000000007}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON SELECT * FROM t WHERE a > 2 AND a < 8;","result_columns":["a"],"nodes":[{"id":1,"parent":null,"detail":"SEARCH t USING COVERING INDEX i (a>? AND a<?)","op":{"type":"search","table":"t","search_kind":"seek","index":{"name":"i","covering":true,"ephemeral":false},"constraints":["a>?","a<?"],"estimate":{"input_rows":1,"rows_per_input":32000.000000000007,"output_rows":32000.000000000007,"access_cost":3683.5100000000007,"total_cost":3683.5100000000007}}}]}
 }
 
 test table-name-casing-is-not-an-alias {
