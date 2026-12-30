@@ -9,13 +9,21 @@ use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest}
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
 pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
+    if is_untyped_node(expr) {
+        panic_sqlite_rule_on_typed_node("code generation rules", expr.into())
+    }
+}
+
+/// Whether `expr` is a node that a typed statement must not have. Does not look at the children
+/// of `expr`.
+pub(crate) fn is_untyped_node(expr: &ast::Expr) -> bool {
     match expr {
         // AND, OR and NOT have three-valued logic in every dialect.
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _)
-        | ast::Expr::Unary(UnaryOperator::Not, _) => {}
+        | ast::Expr::Unary(UnaryOperator::Not, _) => false,
         // A NULL fills a missing value, such as for a column with no DEFAULT. NULL is stored the
         // same way in every type.
-        ast::Expr::Literal(ast::Literal::Null) => {}
+        ast::Expr::Literal(ast::Literal::Null) => false,
         ast::Expr::Binary(..)
         | ast::Expr::Unary(..)
         | ast::Expr::Between { .. }
@@ -41,9 +49,7 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::Exists(_)
         | ast::Expr::InSelect { .. }
         | ast::Expr::Subquery(_)
-        | ast::Expr::Unresolved(_) => {
-            panic_sqlite_rule_on_typed_node("code generation rules", expr.into())
-        }
+        | ast::Expr::Unresolved(_) => true,
         ast::Expr::Typed(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
@@ -51,7 +57,7 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::IsNull(_)
-        | ast::Expr::NotNull(_) => {}
+        | ast::Expr::NotNull(_) => false,
     }
 }
 

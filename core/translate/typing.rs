@@ -82,6 +82,13 @@ impl TyperHandle {
         }
     }
 
+    /// Calls `check` in a typed statement.
+    pub(super) fn when_typed(&self, check: impl FnOnce()) {
+        if self.0.is_some() {
+            check();
+        }
+    }
+
     /// Calls [StatementTypingState::keep_written_calls].
     pub(super) fn keep_written_calls(&self) {
         if let Some(typing) = &self.0 {

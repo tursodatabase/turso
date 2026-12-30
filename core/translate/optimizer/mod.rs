@@ -97,6 +97,9 @@ mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
+mod untyped_nodes;
+
+pub(super) use untyped_nodes::debug_assert_no_untyped_nodes;
 
 #[derive(Debug, Default)]
 pub(super) struct AvailableIndexes {
@@ -717,6 +720,7 @@ pub(crate) fn optimize_plan(
     {
         program.release_registers(*start, *count);
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
     // When debug tracing is enabled, print the optimized plan as a SQL string for debugging
     tracing::debug!(plan_sql = plan.to_string());
     Ok(())
