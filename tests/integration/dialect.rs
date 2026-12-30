@@ -1705,27 +1705,23 @@ impl turso_core::Catalog for NotesCommands {
                     .push(format!("drop schema {}", schema.name));
                 return Ok(());
             }
-            // SQLite's catalog stores no functions, so this one stores
-            // nothing either.
-            turso_core::CatalogCmd::CreateFunction(function) => {
-                self.commands.lock().unwrap().push(format!(
-                    "create function {} with {} parameters: {}",
-                    function.name, function.argument_count, function.sql
-                ));
-                return Ok(());
-            }
-            turso_core::CatalogCmd::DropFunction(drop) => {
-                for function in drop.functions {
-                    self.commands
-                        .lock()
-                        .unwrap()
-                        .push(format!("drop function {}", function.name));
-                }
-                return Ok(());
-            }
             _ => {}
         }
         turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        _program: &mut turso_core::ProgramBuilder,
+        _ctx: &turso_core::CmdContext<'_>,
+        statement: &turso_core::ast::DialectStatement,
+    ) -> Result<CatalogEffect> {
+        let parsed = statement.parsed::<&str>().expect("the test made it");
+        self.commands
+            .lock()
+            .unwrap()
+            .push(format!("{}: {parsed}", statement.sql()));
+        Ok(CatalogEffect::ChangesCatalog)
     }
 }
 
@@ -1757,33 +1753,8 @@ fn the_catalog_gets_a_new_trigger_and_a_dropped_trigger() {
     );
 }
 
-/// A CREATE FUNCTION and a DROP FUNCTION as a frontend translates them.
-fn function_statements() -> [turso_core::ast::Stmt; 2] {
-    use turso_core::ast::{FunctionSignature, Name, QualifiedName, Stmt};
-    let name = QualifiedName::single(Name::exact("answer".to_string()));
-    [
-        Stmt::CreateFunction {
-            or_replace: false,
-            name: name.clone(),
-            argument_count: 0,
-            types: None,
-            inlined_expression: Some(Box::new(turso_core::ast::Expr::Literal(
-                turso_core::ast::Literal::Numeric("42".to_string()),
-            ))),
-            sql: "CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'".to_string(),
-        },
-        Stmt::DropFunction {
-            if_exists: false,
-            functions: vec![FunctionSignature {
-                name,
-                argument_types: Some(Vec::new()),
-            }],
-        },
-    ]
-}
-
 #[test]
-fn the_catalog_gets_a_new_function_and_a_dropped_function() {
+fn the_catalog_gets_the_parsed_statement_of_the_frontend() {
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let dialect = Arc::new(DialectWithCatalog {
         catalog: NotesCommands {
@@ -1796,84 +1767,14 @@ fn the_catalog_gets_a_new_function_and_a_dropped_function() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    for stmt in function_statements() {
-        conn.prepare_ast_stmt(stmt)
-            .unwrap()
-            .run_ignore_rows()
-            .unwrap();
-    }
-
-    assert_eq!(
-        *commands.lock().unwrap(),
-        [
-            "create function answer with 0 parameters: \
-             CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'",
-            "drop function answer"
-        ]
-    );
-}
-
-#[test]
-fn a_printed_create_function_has_the_parameters_and_the_inlined_expression() {
-    use turso_core::ast::{Expr, Name, Operator, Parameter, QualifiedName, Stmt};
-    let parameter = |position| {
-        Box::new(Expr::Parameter(Parameter::indexed(
-            std::num::NonZeroU32::new(position).unwrap(),
-        )))
-    };
-    let [answer, _] = function_statements();
-    let plus = Stmt::CreateFunction {
-        or_replace: true,
-        name: QualifiedName::single(Name::exact("plus".to_string())),
-        argument_count: 2,
-        types: None,
-        inlined_expression: Some(Box::new(Expr::Binary(
-            parameter(1),
-            Operator::Add,
-            parameter(2),
-        ))),
-        sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
-            .to_string(),
-    };
-    let keep_row = Stmt::CreateFunction {
-        or_replace: false,
-        name: QualifiedName::single(Name::exact("keep_row".to_string())),
-        argument_count: 0,
-        inlined_expression: None,
-        types: None,
-        sql: "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql \
-              AS 'BEGIN RETURN NEW; END'"
-            .to_string(),
-    };
-
-    assert_eq!(answer.to_string(), "CREATE FUNCTION answer () RETURN 42");
-    assert_eq!(
-        plus.to_string(),
-        "CREATE OR REPLACE FUNCTION plus (?1, ?2) RETURN ?1 + ?2"
-    );
-    assert_eq!(keep_row.to_string(), "CREATE FUNCTION keep_row ()");
-}
-
-#[test]
-fn sqlite_catalog_refuses_functions() {
-    let db = Database::open_file(
-        Arc::new(MemoryIO::new()),
-        ":memory:",
-        Arc::new(SqliteDialect),
-    )
-    .unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
+    let statement =
+        turso_core::ast::DialectStatement::new("CREATE TYPE mood".to_string(), "parsed mood");
+    conn.prepare_ast_stmt(turso_core::ast::Stmt::DialectCatalog(statement))
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
 
-    let [create, drop] = function_statements();
-    for (stmt, message) in [
-        (create, "CREATE FUNCTION is not supported"),
-        (drop, "DROP FUNCTION is not supported"),
-    ] {
-        let error = conn.prepare_ast_stmt(stmt).expect_err("refused");
-        assert!(error.to_string().contains(message), "{error}");
-    }
+    assert_eq!(*commands.lock().unwrap(), ["CREATE TYPE mood: parsed mood"]);
 }
 
 #[test]

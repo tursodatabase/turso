@@ -1099,9 +1099,9 @@ impl Catalog for PostgresCatalog {
     ) -> turso_core::Result<()> {
         // FIXME: These commands return before the catalog of SQLite sees
         // them. A schema has no row in `sqlite_schema`, and the catalog of
-        // SQLite stores no namespaces and no functions, so it refuses these
-        // commands with an error. Every other command goes to it first, for
-        // its `sqlite_schema` rows, and gets its class rows below. A catalog
+        // SQLite stores no namespaces, so it refuses these commands with an
+        // error. Every other command goes to it first, for its
+        // `sqlite_schema` rows, and gets its class rows below. A catalog
         // that says for each command whether the catalog of SQLite has a
         // part in it would replace this early return.
         match cmd {
@@ -1113,11 +1113,6 @@ impl Catalog for PostgresCatalog {
                 // statements of their own before this one.
                 function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
                 return crate::namespace::emit_drop_schema(program, ctx, schema);
-            }
-            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
-                unreachable!(
-                    "the frontend gives a statement about a function as a CatalogStatement"
-                )
             }
             // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {
@@ -1545,9 +1540,6 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
-            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
-                unreachable!("functions are stored above")
-            }
         }
         Ok(())
     }

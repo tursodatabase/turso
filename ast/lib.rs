@@ -233,39 +233,6 @@ pub enum Stmt {
     /// `GRANT`: privileges on relations for roles. Not SQLite syntax; a
     /// frontend with roles translates its own GRANT into this.
     Grant(Grant),
-    /// `CREATE [OR REPLACE] FUNCTION`: a function that a user defines. Not
-    /// SQLite syntax; a frontend with such functions translates its own
-    /// statement into this. The dialect's catalog stores the function.
-    CreateFunction {
-        /// `OR REPLACE`
-        or_replace: bool,
-        /// The function's name, with the schema that the statement names.
-        name: QualifiedName,
-        /// The number of parameters. A schema has one function of a name
-        /// for each number of parameters.
-        argument_count: usize,
-        /// The expression that the engine compiles in place of a call of
-        /// the function, with the parameters of the function as numbered
-        /// parameters. The engine checks that it can compile the expression
-        /// in place of a call. None when the frontend refuses each call of
-        /// the function, such as a call of a trigger function in PostgreSQL:
-        /// then the engine compiles no call of it.
-        inlined_expression: Option<Box<Expr>>,
-        /// The declared parameter and result types. None in SQLite, and when the types are
-        /// known only at a call, as for a parameter of type `anyelement`.
-        types: Option<FunctionTypes>,
-        /// The text of the statement in the frontend's syntax. The engine
-        /// does not read it; the dialect stores it.
-        sql: String,
-    },
-    /// `DROP FUNCTION`. Not SQLite syntax; a frontend with functions that
-    /// users define translates its own DROP FUNCTION into this.
-    DropFunction {
-        /// `IF EXISTS`
-        if_exists: bool,
-        /// The functions to drop, as the statement names them.
-        functions: Vec<FunctionSignature>,
-    },
     /// A statement that only the dialect's catalog knows, such as PostgreSQL's
     /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it the catalog's instructions and,
     /// if it changes the catalog, a write transaction and a new schema cookie.
@@ -1772,17 +1739,6 @@ pub struct FunctionTypes {
     pub parameters: Vec<DialectType>,
     /// The type of the result.
     pub result: DialectType,
-}
-
-/// A function that `DROP FUNCTION` names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct FunctionSignature {
-    /// The function's name, with the schema that the statement names.
-    pub name: QualifiedName,
-    /// The types of the parameters, as the statement names them, or None
-    /// when the statement lists none, as in `DROP FUNCTION f`.
-    pub argument_types: Option<Vec<String>>,
 }
 
 /// Qualified name

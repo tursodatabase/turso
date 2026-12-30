@@ -83,8 +83,6 @@ impl StmtClass {
             | Stmt::CreateVirtualTable(_)
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
-            | Stmt::CreateFunction { .. }
-            | Stmt::DropFunction { .. }
             | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
             | Stmt::CreateSchema { .. }

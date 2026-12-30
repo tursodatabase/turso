@@ -144,11 +144,11 @@ pub(crate) use database::{DatabaseCatalog, InitState};
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CatalogEffect, ChangeColumn, CmdContext, CmdOrigin, CreateFunction, CreateIndex,
+    CatalogCmd, CatalogEffect, ChangeColumn, CmdContext, CmdOrigin, CreateIndex,
     CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView,
     CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyper,
-    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropView, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
     RewrittenTrigger, RewrittenView, SchemaExpression, SqliteCatalog, StateRows, StatementTimes,
     StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };

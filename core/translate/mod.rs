@@ -625,8 +625,6 @@ fn analyze_statement(
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
-            | ast::Stmt::CreateFunction { .. }
-            | ast::Stmt::DropFunction { .. }
             | ast::Stmt::DialectCatalog(_)
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
@@ -1023,30 +1021,6 @@ fn translate_other_statement(
             roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
-        ast::Stmt::CreateFunction {
-            or_replace,
-            name,
-            argument_count,
-            inlined_expression,
-            types,
-            sql,
-        } => user_function::translate_create_function(
-            or_replace,
-            &name,
-            argument_count,
-            inlined_expression.as_deref(),
-            types.as_ref(),
-            &sql,
-            resolver,
-            program,
-            connection,
-        )?,
-        ast::Stmt::DropFunction {
-            if_exists,
-            functions,
-        } => user_function::translate_drop_function(
-            if_exists, &functions, resolver, program, connection,
-        )?,
         ast::Stmt::DialectCatalog(statement) => {
             user_function::translate_dialect_catalog(&statement, resolver, program, connection)?
         }
@@ -1158,8 +1132,6 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
-        ast::Stmt::CreateFunction { .. } => "create_function",
-        ast::Stmt::DropFunction { .. } => "drop_function",
         ast::Stmt::DialectCatalog(_) => "dialect_catalog",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
