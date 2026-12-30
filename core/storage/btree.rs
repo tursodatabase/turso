@@ -4605,6 +4605,9 @@ impl BTreeCursor {
                             let previous_pointer_divider = read_u32(divider_cell, 0);
                             page.get_contents()
                                 .write_rightmost_ptr(previous_pointer_divider);
+                            balance_info
+                                .reusable_divider_cell
+                                .try_reserve(divider_cell.len())?;
                             // divider cell now points to this page
                             balance_info
                                 .reusable_divider_cell
@@ -4650,6 +4653,9 @@ impl BTreeCursor {
                             } else {
                                 &divider_cell[..]
                             };
+                            balance_info
+                                .reusable_divider_cell
+                                .try_reserve(LEFT_CHILD_PTR_SIZE_BYTES + divider_cell.len())?;
                             balance_info
                                 .reusable_divider_cell
                                 .extend_from_slice(&(page.get().id() as u32).to_be_bytes());
@@ -10907,10 +10913,9 @@ fn _insert_into_cell(
             index: cell_idx,
             payload: Pin::new(payload),
         };
-        crate::with_btree_allocation_site!(
-            OverflowCell,
-            page.overflow_cells.try_push(overflow_cell)
-        )?;
+        // Almost every page that overflows has only one overflow cell.
+        crate::with_btree_allocation_site!(OverflowCell, page.overflow_cells.try_reserve_exact(1))?;
+        page.overflow_cells.push(overflow_cell);
         return Ok(());
     };
     new_cell.copy_from_slice(payload);
