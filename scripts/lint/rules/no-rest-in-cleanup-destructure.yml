@@ -1,0 +1,31 @@
+# Refuses `..` in a struct pattern inside a function that resets, clears,
+# cleans up, aborts, rolls back, undoes or discards state, and inside `drop`.
+# Such a function must handle each field of the state. With `..`, a new field
+# is skipped silently: the reset keeps a resource or the rollback keeps a
+# change (#12547: `OpenDbAsyncState::clear_open_resources` kept the
+# encryption key). With each field named, a new field does not compile until
+# its author decides what the function does with it. Write `field: _` with a
+# comment for a field that the function keeps.
+# Only struct patterns are checked: a type name with no path (`Self`,
+# `Savepoint`). A path such as `Enum::Variant { .. }` is an enum variant that a
+# match selects, not the state that the function resets.
+id: no-rest-in-cleanup-destructure
+language: rust
+severity: error
+message: "Name every field in place of `..`, so that a new field does not compile until this cleanup handles it."
+files:
+  - "**/*.rs"
+rule:
+  all:
+    - kind: struct_pattern
+    - has:
+        kind: remaining_field_pattern
+    - has:
+        field: type
+        regex: "^(Self|[A-Z][A-Za-z0-9_]*)$"
+    - inside:
+        kind: function_item
+        stopBy: end
+        has:
+          field: name
+          regex: "^drop$|(^|_)(reset|clear|cleanup|abort|rollback|undo|discard)(_|$)"

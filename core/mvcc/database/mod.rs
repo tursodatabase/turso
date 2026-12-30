@@ -7760,6 +7760,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
         let Savepoint {
+            // The rollback undoes changes; the kind only selects the savepoint.
+            kind: _,
+            // The caller restores the deferred FK violations of the target
+            // savepoint (see `rollback_to_named_savepoint`).
+            deferred_fk_violations: _,
             header,
             header_dirty,
             created_table_versions,
@@ -7767,7 +7772,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             deleted_table_versions,
             deleted_index_versions,
             write_set_len_at_begin,
-            ..
         } = savepoint;
 
         tracing::debug!(
@@ -9619,6 +9623,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// resolves to a positive page means the object's btree is durable; pointing the schema at
     /// it keeps consumers that ignore negative roots (e.g. `integrity_check`, which skips them)
     /// from treating the live page as orphaned. Objects not yet materialized stay negative.
+    #[turso_macros::spec(maintains: schema.root_page_map_ok())]
     pub(crate) fn resolve_schema_negative_roots(&self, schema: &mut crate::schema::Schema) {
         let resolve = |root_page: i64| -> Option<i64> {
             if root_page >= 0 {
@@ -9630,21 +9635,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .and_then(|e| e.value().root_page)
                 .map(|r| r as i64)
         };
-        for (_, _, table) in schema.all_tables_mut() {
-            let needs = table
-                .btree()
-                .is_some_and(|b| resolve(b.root_page).is_some());
-            if !needs {
-                continue;
-            }
-            let table = Arc::make_mut(table);
-            if let Some(btree_table) = table.btree_mut() {
-                let btree_table = Arc::make_mut(btree_table);
-                if let Some(rp) = resolve(btree_table.root_page) {
-                    btree_table.root_page = rp;
-                }
-            }
-        }
+        schema.move_table_root_pages(resolve);
         for index in schema.all_indexes_mut() {
             if let Some(rp) = resolve(index.root_page) {
                 Arc::make_mut(index).root_page = rp;

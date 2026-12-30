@@ -233,7 +233,7 @@ fn test_named_unique_constraint_propagates_through_schema() {
             "table",
             "t_u",
             "t_u",
-            1,
+            2,
             Some(table_sql),
             &SymbolTable::default(),
             &mut UnbuiltViewsAndIndexes::default(),
@@ -246,8 +246,8 @@ fn test_named_unique_constraint_propagates_through_schema() {
     automatic_indices.insert(
         "t_u".to_string(),
         vec![
-            ("sqlite_autoindex_t_u_1".to_string(), 2i64),
-            ("sqlite_autoindex_t_u_2".to_string(), 3i64),
+            ("sqlite_autoindex_t_u_1".to_string(), 3i64),
+            ("sqlite_autoindex_t_u_2".to_string(), 4i64),
         ],
     );
 
@@ -1450,4 +1450,37 @@ fn schema_expression_double_quoted_string_with_dqs_dml_off() {
         let err = conn.execute("SELECT \"nope\"").unwrap_err();
         assert!(err.to_string().contains("no such column: nope"), "{err}");
     }
+}
+
+/// A drop of a table with AUTOINCREMENT drops the backing table of its
+/// sequence. The root-page map of the schema must not keep the root page of
+/// that backing table, as the changes that sync reads name a table by its
+/// root page.
+#[test]
+fn test_drop_autoincrement_table_updates_root_page_map() {
+    use std::sync::Arc;
+    use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole};
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(turso_sqlite::SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+        .unwrap();
+    let backing_root_page = conn.with_schema(0, |schema| {
+        schema
+            .all_tables()
+            .filter_map(|table| table.btree())
+            .find(|table| table.name.as_str().contains("autoincrement_t"))
+            .expect("the backing table is in the schema")
+            .root_page
+    });
+    conn.execute("DROP TABLE t").unwrap();
+    conn.with_schema(0, |schema| {
+        assert_eq!(schema.table_name_for_root_page(backing_root_page), None);
+    });
 }

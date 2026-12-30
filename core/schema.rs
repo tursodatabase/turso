@@ -1938,6 +1938,7 @@ impl Schema {
         }
     }
 
+    #[turso_macros::spec(maintains: self.root_page_map_ok())]
     pub fn add_btree_table(
         &mut self,
         namespace: NamespaceId,
@@ -1979,6 +1980,7 @@ impl Schema {
             .map(String::as_str)
     }
 
+    #[turso_macros::spec(maintains: self.root_page_map_ok())]
     pub fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let name = normalize_ident(self.ident_rules, table_name);
         let objects = self.namespace_mut(namespace);
@@ -1998,6 +2000,47 @@ impl Schema {
         self.analyze_stats.remove_table(namespace, &name);
     }
 
+    /// Gives each B-tree table the root page that `new_root_page` returns for its
+    /// current root page, and moves its entry in the root page map with it. A table
+    /// for which `new_root_page` returns `None` keeps its root page.
+    #[turso_macros::spec(maintains: self.root_page_map_ok())]
+    pub(crate) fn move_table_root_pages(
+        &mut self,
+        mut new_root_page: impl FnMut(i64) -> Option<i64>,
+    ) {
+        #[cfg(feature = "conn_raw_api")]
+        let mut moved = Vec::new();
+        for objects in self.namespaces.values_mut() {
+            for (name, table) in objects.tables.iter_mut() {
+                #[cfg(not(feature = "conn_raw_api"))]
+                let _ = name;
+                let Some(root_page) = table.btree().and_then(|b| new_root_page(b.root_page)) else {
+                    continue;
+                };
+                // Copy only the tables that change, because other schemas share them.
+                let btree_table = Arc::make_mut(
+                    Arc::make_mut(table)
+                        .btree_mut()
+                        .expect("the table was a B-tree table above"),
+                );
+                #[cfg(feature = "conn_raw_api")]
+                moved.push((btree_table.root_page, root_page, name.to_string()));
+                btree_table.root_page = root_page;
+            }
+        }
+        // Remove all old entries first, so that a new root page that is also the old
+        // root page of a different table keeps its new entry.
+        #[cfg(feature = "conn_raw_api")]
+        {
+            for (old_root_page, _, _) in &moved {
+                self.table_names_by_root_page.remove(old_root_page);
+            }
+            for (_, new_root_page, name) in moved {
+                self.table_names_by_root_page.insert(new_root_page, name);
+            }
+        }
+    }
+
     #[cfg(feature = "conn_raw_api")]
     pub(crate) fn register_table_root_page(&mut self, name: &str, table: &Table) {
         if let Table::BTree(table) = table {
@@ -2011,6 +2054,35 @@ impl Schema {
         if let Table::BTree(table) = table {
             self.table_names_by_root_page.remove(&table.root_page);
         }
+    }
+
+    /// Returns true if `table_names_by_root_page` maps the root page of each
+    /// B-tree table to its lookup name, and holds no other entry.
+    #[cfg(anodized_panic)]
+    pub(crate) fn root_page_map_ok(&self) -> bool {
+        #[cfg(feature = "conn_raw_api")]
+        {
+            let mut btree_tables = 0;
+            for objects in self.namespaces.values() {
+                for (name, table) in &objects.tables {
+                    let Table::BTree(table) = table.as_ref() else {
+                        continue;
+                    };
+                    btree_tables += 1;
+                    if self
+                        .table_names_by_root_page
+                        .get(&table.root_page)
+                        .map(String::as_str)
+                        != Some(&**name)
+                    {
+                        return false;
+                    }
+                }
+            }
+            btree_tables == self.table_names_by_root_page.len()
+        }
+        #[cfg(not(feature = "conn_raw_api"))]
+        true
     }
 
     pub fn get_btree_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<BTreeTable>> {
@@ -4459,9 +4531,7 @@ impl Schema {
             namespace,
             &normalized,
         ));
-        self.namespace_mut(NamespaceId::ROOT)
-            .tables
-            .remove(backing_table.as_str());
+        self.remove_table(NamespaceId::ROOT, &backing_table);
     }
 
     /// Returns the type of schema object with the given name, if one exists.
