@@ -218,6 +218,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::TransactionState;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::security::roles::SessionRole;
     use crate::{ConnectOpts, Database};
@@ -234,6 +235,29 @@ mod tests {
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.reparse_schema().unwrap();
+    }
+
+    /// A reload runs several SELECT statements. They must all read the
+    /// version of the database that the caller's read transaction sees.
+    #[test]
+    fn reparse_keeps_the_read_transaction_of_its_caller() {
+        let db = Database::open_file(
+            Arc::new(crate::MemoryIO::new()),
+            ":memory:",
+            Arc::new(DialectThatCannotParse),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+
+        let pager = conn.pager.load().clone();
+        pager.begin_read_tx().unwrap();
+        conn.set_tx_state(TransactionState::Read);
+        conn.reparse_schema().unwrap();
+
+        assert_eq!(conn.get_tx_state(), TransactionState::Read);
+        assert!(pager.holds_read_lock());
     }
 
     /// The reparse of the schema installs a fresh schema before the

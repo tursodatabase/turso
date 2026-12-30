@@ -47,6 +47,12 @@ BEGIN IMMEDIATE;
 BEGIN IMMEDIATE TRANSACTION;
 ```
 
+<Info>
+While `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE` waits for I/O or for a lock, a write statement on the same connection returns `SQLITE_BUSY`.
+
+When a write statement on the same connection is still in progress, for example an `INSERT ... RETURNING` that has more rows to return, `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` use the transaction of that statement and lock the databases that it has not locked. The changes of that statement then become part of the new transaction. While `BEGIN` waits for I/O to do this, every other statement on the same connection returns `SQLITE_BUSY`. `BEGIN` itself returns `SQLITE_BUSY` if that statement has not opened its transaction yet.
+</Info>
+
 ## COMMIT / END
 
 The COMMIT statement (or its alias END) finalizes the transaction and writes all changes to the database. Once committed, changes are durable and visible to other connections.
@@ -67,7 +73,7 @@ END;
 ```
 
 <Info>
-In MVCC mode a commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected.
+A commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected.
 </Info>
 
 ## ROLLBACK
@@ -80,6 +86,16 @@ DELETE FROM accounts WHERE balance < 0;
 -- Changed our mind, undo everything
 ROLLBACK;
 ```
+
+<Info>
+A `SELECT` on the same connection that is between two rows continues after a `ROLLBACK`, a `ROLLBACK TO` or a failed statement, if it can find its row again. Otherwise its next step returns `SQLITE_ABORT`. This happens in these cases:
+
+- The transaction that is rolled back, fully or to a savepoint, changed the schema of the database that the `SELECT` reads.
+- An index key of the `SELECT` is too large for one page.
+- The `SELECT` waits for a page read. A write to the table that the `SELECT` reads also has this effect then.
+
+A `SELECT` between two rows also returns `SQLITE_ABORT` without a rollback, if a different connection commits and another statement of this connection then starts to read the new data.
+</Info>
 
 ## Errors Inside a Transaction
 

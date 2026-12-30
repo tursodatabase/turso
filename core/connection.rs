@@ -356,11 +356,17 @@ impl Drop for Reading {
     }
 }
 
-/// A top-level statement holds this value while it writes a database. The
-/// connection has one writer at most, and it counts the statement as that
-/// writer until the value is dropped.
+/// A top-level statement holds this value while it writes a database: from the
+/// start of its first write `Transaction` instruction, which can wait for I/O
+/// before the write transaction is open. The connection has one writer at most,
+/// and it counts the statement as that writer until the value is dropped.
 pub(crate) struct Writing {
     connection: Arc<Connection>,
+    /// Whether the statement has passed a write `Transaction` instruction, so
+    /// it can have written something. Stays false for BEGIN IMMEDIATE, which
+    /// changes no rows, and for COMMIT, which adds a record of captured data
+    /// changes only to an explicit transaction.
+    pub(crate) can_have_written: bool,
 }
 
 impl Writing {
@@ -384,6 +390,27 @@ impl Drop for Writing {
             previous == 1,
             "ending a writer with {previous} active writer(s)"
         );
+        self.connection
+            .active_writer_is_open
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+/// One commit in progress on a connection, counted in
+/// [`Connection::n_active_commits`] until it is dropped.
+pub(crate) struct ActiveCommit(Arc<Connection>);
+
+impl ActiveCommit {
+    pub(crate) fn new(connection: Arc<Connection>) -> Self {
+        connection.n_active_commits.fetch_add(1, Ordering::SeqCst);
+        Self(connection)
+    }
+}
+
+impl Drop for ActiveCommit {
+    fn drop(&mut self) {
+        let previous = self.0.n_active_commits.fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(previous > 0, "n_active_commits went below 0");
     }
 }
 
@@ -818,11 +845,20 @@ pub struct Connection {
     /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
-    /// Number of active top-level write statements on this connection.
+    /// Number of active top-level write statements on this connection,
+    /// including BEGIN IMMEDIATE, which opens a write transaction.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
     /// second same-connection writer to start. Each [`Writing`] counts as one.
     n_active_writes: AtomicI32,
+    /// Whether the statement counted in `n_active_writes` has passed all its
+    /// `Transaction` instructions. BEGIN IMMEDIATE reads this: it can use the
+    /// transaction of that statement only after the statement has opened it.
+    pub(crate) active_writer_is_open: AtomicBool,
+    /// Whether a BEGIN IMMEDIATE that uses the transaction of the active write
+    /// statement waits for I/O. While it is true, only that BEGIN may step
+    /// (see `Statement::_step`).
+    pub(crate) joining_begin_waits: AtomicBool,
     /// Number of active root statements currently executing on this connection.
     /// This is Turso's equivalent of SQLite's top-level active-VDBE count
     /// (`db->nVdbeActive`) for user statements, excluding internal helpers and
@@ -843,10 +879,10 @@ pub struct Connection {
     /// How many of `n_active_read_statements` free a b-tree
     /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
     n_active_destroy_statements: AtomicI32,
-    /// How many MVCC commit state machines of this connection exist, from
-    /// `CommitStateMachine::new` until they are dropped. While it is above 0,
-    /// only the statement stepping the commit may step (see `Statement::_step`).
-    pub(crate) n_active_mvcc_commits: AtomicI32,
+    /// How many [`ActiveCommit`]s of this connection exist. While it is above
+    /// 0, only the statement stepping the commit may step (see
+    /// `Statement::_step`).
+    pub(crate) n_active_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -1061,11 +1097,13 @@ impl Connection {
             triggers_enabled: CompiledFlag::new(true),
             writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
+            active_writer_is_open: AtomicBool::new(false),
+            joining_begin_waits: AtomicBool::new(false),
             n_active_root_statements: AtomicI32::new(0),
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
-            n_active_mvcc_commits: AtomicI32::new(0),
+            n_active_commits: AtomicI32::new(0),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
@@ -2298,6 +2336,13 @@ impl Connection {
         }
         let current_schema = self.schema.read().clone();
         let schema = self.db.schema.lock().clone();
+        // The same rule for an MVCC transaction: another connection can have
+        // published a newer schema after the transaction took its snapshot.
+        if self.get_mv_tx().is_some()
+            && self.read_current_schema_cookie()? == current_schema.schema_version
+        {
+            return Ok(());
+        }
         if current_schema.schema_version < schema.schema_version
             || (self.has_no_open_transaction_state()
                 && self
@@ -2643,14 +2688,15 @@ impl Connection {
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
-    /// while an MVCC commit of this connection is in progress.
+    /// while a commit of this connection is in progress.
     pub fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
         }
-        // Rolling back a transaction whose commit has built its log record
-        // would remove its rows in memory while recovery still replays them.
-        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+        // Rolling back a transaction whose commit has written its log record
+        // or its WAL frames would remove its rows in memory while recovery
+        // still replays them.
+        if self.n_active_commits.load(Ordering::SeqCst) > 0 {
             return Err(LimboError::StatementsInProgress(
                 "cannot close a connection while a commit is in progress",
             ));
@@ -5256,6 +5302,7 @@ impl Connection {
         );
         Writing {
             connection: self.clone(),
+            can_have_written: false,
         }
     }
 
@@ -5476,6 +5523,28 @@ impl Connection {
             self.bump_prepare_context_generation();
             for &i in &wal_indices {
                 pagers[i].1.rollback_attached();
+            }
+        });
+    }
+
+    /// Ends the write transactions that a statement opened and did not use,
+    /// and keeps the read transactions, which other statements read in. The
+    /// locks would otherwise stay until the last of those statements ends.
+    ///
+    /// Call this only in autocommit mode and while no write statement is
+    /// active. An MVCC transaction ends with its last statement instead.
+    pub(crate) fn end_unused_wal_write_txns(&self) {
+        if self.mv_store().is_none()
+            && matches!(self.get_tx_state(), TransactionState::Write { .. })
+        {
+            self.pager.load().end_write_tx();
+            self.set_tx_state(TransactionState::Read);
+        }
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (db_id, pager) in pagers {
+                if self.mv_store_for_db(*db_id).is_none() && pager.holds_write_lock() {
+                    pager.end_write_tx();
+                }
             }
         });
     }

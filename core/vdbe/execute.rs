@@ -3814,17 +3814,51 @@ pub(super) fn op_transaction(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
+    if state.joins_active_writer {
+        connection
+            .joining_begin_waits
+            .store(false, Ordering::SeqCst);
+        if !connection.is_writing() {
+            // The caller reset the write statement while this BEGIN waited for
+            // I/O, which ended the transaction that BEGIN uses. Start again and
+            // lock every database.
+            state.joins_active_writer = false;
+            state.active_op_state.clear();
+            state.pc = 0;
+            return Ok(InsnFunctionStepResult::Step);
+        }
+    }
     let result = op_transaction_inner(program, state, insn, connection, pager);
     tracing::debug!(
         "op_transaction: end: state={:?}, tx_state={:?}",
         state.active_op_state,
         connection.get_tx_state()
     );
+    if state.joins_active_writer && matches!(result, Ok(InsnFunctionStepResult::IO)) {
+        connection.joining_begin_waits.store(true, Ordering::SeqCst);
+    }
     match result {
         Ok(result) => Ok(result),
         Err(err) => {
             state.active_op_state.clear();
+            if state.joins_active_writer {
+                // The write statement can end the transaction before the
+                // caller steps a busy BEGIN again, so BEGIN starts again.
+                state.joins_active_writer = false;
+                state.pc = 0;
+            }
             state.end_read(connection);
+            // Once an earlier Transaction instruction has opened a write
+            // transaction, the statement keeps it while it is busy here,
+            // so no other statement may write. In autocommit mode an open
+            // write transaction belongs to the one writer. BEGIN IMMEDIATE
+            // has no other sign that it opened one.
+            let keeps_write_tx = state.can_have_written()
+                || (connection.get_auto_commit()
+                    && matches!(connection.get_tx_state(), TransactionState::Write { .. }));
+            if !keeps_write_tx {
+                state.end_write(connection);
+            }
             Err(err)
         }
     }
@@ -4093,9 +4127,9 @@ fn op_transaction_inner(
         TransactionMode::Write | TransactionMode::Concurrent
     );
     // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT need write-capable transaction
-    // access, but they are not themselves write statements. Only statements in
-    // `write_databases` count for same-connection writer blocking and
-    // active-writer cleanup.
+    // access, but they are not themselves write statements. They count for
+    // same-connection writer blocking until they end, but only statements in
+    // `write_databases` need active-writer cleanup.
     let statement_writes_db = program.write_databases.get(*db);
     if *db == crate::TEMP_DB_ID {
         // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT emit a write Transaction for
@@ -4132,7 +4166,6 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
-                let connection_is_writing = conn.is_writing();
                 // One connection may have many active readers, but only one
                 // top-level writer. A second writer on the same connection is
                 // rejected before it opens transaction or savepoint state.
@@ -4142,14 +4175,49 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
-                if statement_writes_db
+                //
+                // The statement counts from here, because opening the write
+                // transaction can already suspend: the first write to a new
+                // database creates page 1. The write ends if this
+                // instruction fails or returns busy.
+                //
+                // BEGIN IMMEDIATE does not count when it uses the transaction
+                // of the active writer, for example between two rows of its
+                // RETURNING clause. It locks the databases that the writer
+                // has not locked. While it waits for I/O, no other statement
+                // steps, so the writer cannot end the transaction.
+                if write
                     && !conn.is_nested_stmt()
                     && !state.is_writing()
-                    && connection_is_writing
+                    && !state.joins_active_writer
                 {
-                    return Err(
-                        LimboError::StatementsInProgress("cannot start a write statement").into(),
-                    );
+                    if !conn.is_writing() {
+                        state.writing = Some(conn.begin_write());
+                    } else {
+                        // COMMIT can run a write `Transaction` too, but it
+                        // then writes a record.
+                        let is_begin = program.insns.iter().any(|insn| {
+                            matches!(
+                                insn,
+                                Insn::AutoCommit {
+                                    auto_commit: false,
+                                    ..
+                                }
+                            )
+                        });
+                        if !is_begin || !conn.active_writer_is_open.load(Ordering::SeqCst) {
+                            // The transaction can end before the caller steps
+                            // the statement again. It must start again then: a
+                            // COMMIT that records captured data changes checks
+                            // earlier that its transaction is open.
+                            state.pc = 0;
+                            return Err(LimboError::StatementsInProgress(
+                                "cannot start a write statement",
+                            )
+                            .into());
+                        }
+                        state.joins_active_writer = true;
+                    }
                 }
                 // `begin_read` refuses a DROP while another statement reads,
                 // and a read while a DROP is in progress. SQLite checks at the
@@ -4204,18 +4272,15 @@ fn op_transaction_inner(
                     match (current_state, write) {
                         // pending state means that we tried beginning a tx and the method returned IO.
                         // instead of ending the read tx, just update the state to pending.
-                        (TransactionState::PendingUpgrade { .. }, write) => {
-                            turso_assert!(
-                                write,
-                                "pending upgrade should only be set for write transactions"
-                            );
-                            (
-                                TransactionState::Write {
-                                    schema_did_change: false,
-                                },
-                                true,
-                            )
-                        }
+                        (TransactionState::PendingUpgrade { .. }, true) => (
+                            TransactionState::Write {
+                                schema_did_change: false,
+                            },
+                            true,
+                        ),
+                        // Another statement waits for its write transaction.
+                        // It has opened the read transaction already.
+                        (TransactionState::PendingUpgrade { .. }, false) => (current_state, false),
                         (TransactionState::Write { schema_did_change }, true) => {
                             (TransactionState::Write { schema_did_change }, false)
                         }
@@ -4656,9 +4721,9 @@ fn op_transaction_inner(
                 }
 
                 let is_top_level_statement = !connection.is_nested_stmt();
-                if statement_writes_db && is_top_level_statement {
-                    if !state.is_writing() {
-                        state.writing = Some(connection.begin_write());
+                if let Some(writing) = state.writing.as_mut().filter(|_| statement_writes_db) {
+                    if !writing.can_have_written {
+                        writing.can_have_written = true;
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
@@ -4682,18 +4747,27 @@ fn op_transaction_inner(
                     && is_main_db
                     && auto_commit
                     && state.auto_txn_cleanup == TxnCleanup::None
+                    && !connection.schema_reparse_in_progress()
                 {
-                    let active_root_statements =
-                        connection.n_active_root_statements.load(Ordering::SeqCst);
-                    if active_root_statements > 1 {
-                        // A sibling statement opened the implicit transaction
-                        // before this statement joined it. Mark this statement
-                        // so the last remaining sibling can close the
-                        // transaction.
-                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
-                    }
+                    // A sibling statement opened the implicit transaction
+                    // before this statement joined it. Mark this statement so
+                    // the last remaining sibling can close the transaction.
+                    // The sibling can have ended already, while this
+                    // instruction waited for I/O.
+                    //
+                    // A SELECT of a schema reload does not end a transaction
+                    // that it joined: the next SELECT of the reload must read
+                    // the same version of the database.
+                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 }
                 state.pc += 1;
+                if state.is_writing()
+                    && !matches!(program.insns[state.pc as usize], Insn::Transaction { .. })
+                {
+                    connection
+                        .active_writer_is_open
+                        .store(true, Ordering::SeqCst);
+                }
                 state.active_op_state.clear();
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -4807,7 +4881,12 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
+        // A COMMIT that records captured data changes is itself the writer.
+        let another_statement_writes = conn.is_writing() && !state.is_writing();
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && another_statement_writes {
+            // Start again at the next step, so that a COMMIT also records the
+            // changes that the transaction captures after this refusal.
+            state.pc = 0;
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4815,6 +4894,9 @@ pub(super) fn op_auto_commit(
             })
             .into());
         }
+        // A finished BEGIN IMMEDIATE must not block the writes of its
+        // transaction until the caller resets it.
+        state.end_write(&conn);
 
         match tx_op {
             TxOp::Rollback => {
@@ -4943,7 +5025,7 @@ pub(super) fn op_savepoint(
     // (vdbe.c, OP_Savepoint: "cannot open/release savepoint - SQL statements
     // in progress"). SQLite does allow ROLLBACK TO there because it trips all
     // open cursors so the affected statements abort instead of resuming;
-    // Turso has no cursor-tripping mechanism, and letting a suspended writer
+    // Turso trips only the cursors of readers, and letting a suspended writer
     // resume on top of pages restored by ROLLBACK TO would interleave two
     // inconsistent page states. Rejecting all three keeps the rule simple:
     // finish or reset the active writer first.

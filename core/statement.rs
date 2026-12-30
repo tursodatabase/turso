@@ -567,18 +567,33 @@ impl Statement {
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         // An MVCC commit that yielded has taken its transaction out of the
-        // `Active` state and may have built its log record. Another statement
-        // of this connection that read, wrote, rolled back or ended that
-        // transaction now would change rows the commit is publishing, so it
-        // must wait until the commit has removed the transaction. Checked on
-        // every step, since a statement started before the commit can be
-        // stepped again too.
-        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
+        // `Active` state and may have built its log record. A WAL commit that
+        // yielded has written some of its frames, and its transaction is
+        // still open on the connection. Another statement of this connection
+        // that read, wrote, rolled back or ended that transaction now would
+        // change rows the commit is publishing or commit it a second time,
+        // and a BEGIN would make the statement stop before its commit is
+        // done. So the other statement must wait until the commit has
+        // finished. Checked on every step, since a statement started before
+        // the commit can be stepped again too.
+        if self.connection.n_active_commits.load(Ordering::SeqCst) > 0
             && self.origin.is_top_level()
-            && !self.state.has_active_mvcc_commit()
+            && !self.state.has_active_commit()
         {
             return Err(LimboError::StatementsInProgress(
                 "cannot run a statement while a commit is in progress",
+            ));
+        }
+        // BEGIN IMMEDIATE can use the transaction of an active write statement
+        // and wait for I/O while it locks one more database. The write
+        // statement must not commit that transaction, and no other statement
+        // must use its half-open part, until BEGIN has ended the wait.
+        if self.connection.joining_begin_waits.load(Ordering::SeqCst)
+            && self.origin.is_top_level()
+            && !self.state.joins_active_writer
+        {
+            return Err(LimboError::StatementsInProgress(
+                "cannot run a statement while BEGIN waits for I/O",
             ));
         }
         self.stepped = true;
@@ -1132,6 +1147,19 @@ impl Statement {
 
     fn rollback_autocommit_txn(&mut self) -> Result<()> {
         let conn = self.connection.clone();
+        // The statements of a connection share its implicit transaction, so a
+        // rollback would lose the changes and the read snapshot of the
+        // others. Prepare this statement again inside the transaction, as in
+        // an explicit one.
+        if conn.get_auto_commit()
+            && conn.n_active_root_statements.load(Ordering::SeqCst)
+                > i32::from(self.counted_as_active_root)
+        {
+            if !conn.is_nested_stmt() && !conn.is_writing() {
+                conn.end_unused_wal_write_txns();
+            }
+            return Ok(());
+        }
         let main_pager = conn.pager.load().clone();
 
         // SchemaUpdated bypasses the normal abort rollback path, so in
@@ -1784,11 +1812,12 @@ impl Statement {
                             break;
                         }
                         Ok(vdbe::execute::InsnFunctionStepResult::IO) => {
-                            // halt() is re-entered until it finishes; the
-                            // IO loop runs once per attempt, as before the
-                            // completion was parked in the state.
-                            drop(self.state.take_suspended_io());
-                            if let Err(e) = self.pager.io.step() {
+                            // The I/O back end can complete a request of
+                            // another statement first. halt() expects that its
+                            // own request is complete when it continues.
+                            let io = self.state.take_suspended_io();
+                            let pager_io = self.pager.io.as_ref();
+                            if let Err(e) = pager_io.step().and_then(|()| io.wait(pager_io)) {
                                 capture_reset_error(
                                     &mut reset_error,
                                     e,
@@ -1841,7 +1870,7 @@ impl Statement {
                 // yielded a Row (DML still in progress or hit Busy/error), or a
                 // write statement without RETURNING. Rollback to avoid committing
                 // partial DML or silently retrying after transient errors (Busy).
-                statement_failed = self.state.is_writing();
+                statement_failed = self.state.can_have_written();
                 if let Err(abort_err) = self.program.abort(
                     &self.connection,
                     &self.pager,

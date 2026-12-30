@@ -1542,6 +1542,447 @@ fn test_busy_second_returning_writer_does_not_block_first_reset_commit() {
     assert_eq!(env.observer_ids(), vec![1]);
 }
 
+/// BEGIN IMMEDIATE uses the write transaction of the INSERT, as in SQLite.
+#[test]
+fn test_begin_immediate_joins_returning_writer() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        let committed_ids = || ids_from_query(observer, "SELECT id FROM rows ORDER BY id");
+        for (id, begin, reset) in [
+            (1, "BEGIN IMMEDIATE", false),
+            (3, "BEGIN IMMEDIATE", true),
+            (5, "BEGIN EXCLUSIVE", false),
+        ] {
+            if id == 5 {
+                conn.execute("CREATE TEMP TABLE scratch(x)").unwrap();
+            }
+            let visible = committed_ids();
+            let mut returning = conn
+                .prepare(format!(
+                    "INSERT INTO rows VALUES ({id}, 'a'), ({id} + 1, 'b') RETURNING id"
+                ))
+                .unwrap();
+            assert_eq!(step_returning_id(&mut returning), id);
+            conn.execute(begin).unwrap();
+            assert!(!conn.get_auto_commit());
+            assert!(matches!(
+                conn.execute(begin),
+                Err(LimboError::TransactionAlreadyActive)
+            ));
+            expect_busy(conn.execute("COMMIT"), "COMMIT while RETURNING is active");
+            if reset {
+                returning.reset().unwrap();
+            } else {
+                assert_eq!(step_returning_id(&mut returning), id + 1);
+                finish_without_rows(&mut returning);
+            }
+            assert_eq!(
+                committed_ids(),
+                visible,
+                "the INSERT must not commit the transaction of {begin}"
+            );
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(committed_ids(), (1..=id + 1).collect::<Vec<_>>());
+        }
+    });
+}
+
+/// BEGIN IMMEDIATE locks the main database for an INSERT that writes only to
+/// the temp database.
+#[test]
+fn test_begin_immediate_joins_temp_writer() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        conn.execute("CREATE TEMP TABLE scratch(x)").unwrap();
+        let mut returning = conn
+            .prepare("INSERT INTO scratch VALUES (1), (2) RETURNING x")
+            .unwrap();
+        assert_eq!(step_returning_id(&mut returning), 1);
+        conn.execute("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(step_returning_id(&mut returning), 2);
+        finish_without_rows(&mut returning);
+        conn.execute("INSERT INTO rows VALUES (1, 'a')").unwrap();
+        assert!(ids_from_query(observer, "SELECT id FROM rows").is_empty());
+        let result = observer.execute("INSERT INTO rows VALUES (2, 'b')");
+        assert!(matches!(result, Err(LimboError::Busy)), "got {result:?}");
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(ids_from_query(observer, "SELECT id FROM rows"), [1]);
+        assert_eq!(ids_from_query(conn, "SELECT x FROM scratch"), [1, 2]);
+    });
+}
+
+/// With change data capture, COMMIT adds its own record to the CDC table. A
+/// COMMIT that a write statement refused must not add the record when it steps
+/// again after its transaction has ended.
+#[test]
+fn test_refused_cdc_commit_steps_again() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        // Each transaction here inserts one row.
+        let assert_one_record_per_commit = || {
+            assert_eq!(
+                scalar_i64(
+                    observer,
+                    "SELECT count(*) FROM turso_cdc WHERE change_type = 2"
+                ),
+                scalar_i64(observer, "SELECT count(*) FROM rows")
+            );
+        };
+        let expect_no_transaction = |commit: &mut turso_core::Statement| {
+            let result = commit.step();
+            assert!(
+                matches!(result, Err(LimboError::NoActiveTransaction { .. })),
+                "got {result:?}"
+            );
+        };
+        conn.execute("PRAGMA capture_data_changes_conn('full')")
+            .unwrap();
+        let start_insert = |id: i64| {
+            let mut insert = conn
+                .prepare(format!("INSERT INTO rows VALUES ({id}, 'a') RETURNING id"))
+                .unwrap();
+            assert_eq!(step_returning_id(&mut insert), id);
+            insert
+        };
+        let start_select = || {
+            let mut select = conn
+                .prepare("SELECT value FROM generate_series(1, 2)")
+                .unwrap();
+            assert_eq!(step_returning_id(&mut select), 1);
+            select
+        };
+        let finish_select = |mut select: turso_core::Statement| {
+            assert_eq!(step_returning_id(&mut select), 2);
+            finish_without_rows(&mut select);
+        };
+
+        // No explicit transaction is open.
+        for (id, drop_insert) in [(1, false), (2, true)] {
+            let mut insert = start_insert(id);
+            let select = start_select();
+            let mut commit = conn.prepare("COMMIT").unwrap();
+            expect_no_transaction(&mut commit);
+            if !drop_insert {
+                finish_without_rows(&mut insert);
+            }
+            drop(insert);
+            expect_no_transaction(&mut commit);
+            finish_select(select);
+            assert_one_record_per_commit();
+        }
+
+        // The transaction ends before the refused COMMIT steps again.
+        for (id, end) in [(3, "COMMIT"), (4, "ROLLBACK")] {
+            conn.execute("BEGIN").unwrap();
+            let mut insert = start_insert(id);
+            let mut commit = conn.prepare("COMMIT").unwrap();
+            expect_busy(commit.step().map(drop), "COMMIT while RETURNING is active");
+            finish_without_rows(&mut insert);
+            conn.execute(end).unwrap();
+            let select = start_select();
+            expect_no_transaction(&mut commit);
+            finish_select(select);
+            assert_one_record_per_commit();
+        }
+
+        // The transaction is still open, so the refused COMMIT ends it.
+        conn.execute("BEGIN").unwrap();
+        let mut insert = start_insert(5);
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        expect_busy(commit.step().map(drop), "COMMIT while RETURNING is active");
+        finish_without_rows(&mut insert);
+        finish_without_rows(&mut commit);
+        assert!(conn.get_auto_commit());
+        assert_one_record_per_commit();
+
+        // The first change of the transaction is captured after the refusal: a
+        // write to a temp table is not captured.
+        conn.execute("CREATE TEMP TABLE scratch(x)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn
+            .prepare("INSERT INTO scratch VALUES (1) RETURNING x")
+            .unwrap();
+        assert_eq!(step_returning_id(&mut insert), 1);
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        expect_busy(commit.step().map(drop), "COMMIT while RETURNING is active");
+        finish_without_rows(&mut insert);
+        conn.execute("INSERT INTO rows VALUES (6, 'a')").unwrap();
+        finish_without_rows(&mut commit);
+        assert_one_record_per_commit();
+        assert_eq!(
+            scalar_i64(
+                observer,
+                "SELECT count(*) FROM rows WHERE id IN (1, 3, 5, 6)"
+            ),
+            4
+        );
+    });
+}
+
+/// A stale statement in a transaction must still run when another connection
+/// published a newer schema after the transaction took its snapshot.
+#[test]
+fn test_mvcc_stale_statement_reprepares_against_the_schema_of_its_transaction() {
+    let env = SameConnectionMvcc::new(":memory:mvcc-reprepare-older-snapshot");
+    env.setup_rows_table();
+    let mut stale = env.conn.prepare("SELECT count(*) FROM rows").unwrap();
+    env.conn.execute("CREATE TABLE t1(x)").unwrap();
+    env.conn.execute("BEGIN").unwrap();
+    assert_eq!(scalar_i64(&env.conn, "SELECT count(*) FROM rows"), 0);
+    env.observer.execute("CREATE TABLE t2(x)").unwrap();
+    env.observer
+        .execute("INSERT INTO rows VALUES (1, 'a')")
+        .unwrap();
+
+    assert_eq!(step_returning_id(&mut stale), 0);
+    finish_without_rows(&mut stale);
+    env.conn.execute("COMMIT").unwrap();
+    assert_eq!(scalar_i64(&env.conn, "SELECT count(*) FROM rows"), 1);
+    env.conn.execute("INSERT INTO t2 VALUES (1)").unwrap();
+}
+
+/// BEGIN takes over the transaction of a SELECT that is still open. The SELECT
+/// must not end it.
+#[test]
+fn test_begin_keeps_its_transaction_when_an_earlier_select_ends() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        let committed_ids = || ids_from_query(observer, "SELECT id FROM rows ORDER BY id");
+        conn.execute("INSERT INTO rows VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        let mut committed = vec![1, 2];
+        for (id, begin, drop_select) in [
+            (3, "BEGIN", true),
+            (4, "BEGIN", false),
+            (5, "BEGIN IMMEDIATE", true),
+            (6, "BEGIN IMMEDIATE", false),
+            (7, "SAVEPOINT s", true),
+            (8, "SAVEPOINT s", false),
+        ] {
+            let mut select = conn.prepare("SELECT id FROM rows ORDER BY id").unwrap();
+            assert_eq!(step_returning_id(&mut select), 1);
+            conn.execute(begin).unwrap();
+            conn.execute(format!("INSERT INTO rows VALUES ({id}, 'c')"))
+                .unwrap();
+            if drop_select {
+                drop(select);
+            } else {
+                select.reset().unwrap();
+            }
+            assert!(!conn.get_auto_commit(), "{begin}, drop: {drop_select}");
+            assert_eq!(committed_ids(), committed);
+            conn.execute("COMMIT").unwrap();
+            committed.push(id);
+            assert_eq!(committed_ids(), committed);
+            // The connection holds no lock.
+            observer
+                .execute("UPDATE rows SET v = 'd' WHERE id = 1")
+                .unwrap();
+        }
+    });
+}
+
+/// A statement that is prepared again must not end the transaction in which
+/// another statement of its connection writes.
+#[test]
+fn test_stale_statement_keeps_rows_of_active_writer() {
+    run_in_wal_and_mvcc(|conn, observer| {
+        let committed_ids = || ids_from_query(observer, "SELECT id FROM rows ORDER BY id");
+        let mut committed = Vec::new();
+        for (id, stale_sql, end) in [
+            (1, "BEGIN IMMEDIATE", "COMMIT"),
+            (3, "BEGIN IMMEDIATE", "ROLLBACK"),
+            (5, "SELECT count(*) FROM rows", ""),
+        ] {
+            let mut stale = conn.prepare(stale_sql).unwrap();
+            conn.execute(format!("CREATE TABLE changes_schema_{id}(x)"))
+                .unwrap();
+            let mut returning = conn
+                .prepare(format!(
+                    "INSERT INTO rows VALUES ({id}, 'a'), ({id} + 1, 'b') RETURNING id"
+                ))
+                .unwrap();
+            assert_eq!(step_returning_id(&mut returning), id);
+            if end.is_empty() {
+                assert_eq!(step_returning_id(&mut stale), committed.len() as i64 + 2);
+            }
+            finish_without_rows(&mut stale);
+            assert_eq!(
+                committed_ids(),
+                committed,
+                "{stale_sql} must not commit the rows of the INSERT"
+            );
+            assert_eq!(step_returning_id(&mut returning), id + 1);
+            finish_without_rows(&mut returning);
+            if !end.is_empty() {
+                conn.execute(end).unwrap();
+            }
+            if end != "ROLLBACK" {
+                committed.extend([id, id + 1]);
+            }
+            assert_eq!(committed_ids(), committed, "after {stale_sql} {end}");
+        }
+    });
+}
+
+/// Runs the test body in WAL mode and in MVCC mode, each time on a new database
+/// with an empty `rows` table.
+fn run_in_wal_and_mvcc(body: fn(&Arc<Connection>, &Arc<Connection>)) {
+    let wal = SameConnectionWal::new(":memory:wal");
+    wal.setup_rows_table();
+    body(&wal.conn, &wal.observer);
+    let mvcc = SameConnectionMvcc::new(":memory:mvcc");
+    mvcc.setup_rows_table();
+    body(&mvcc.conn, &mvcc.observer);
+}
+
+/// The transaction of a finished MVCC writer stays open while a sibling reads.
+#[test]
+fn test_mvcc_stale_statement_keeps_rows_of_finished_writer() {
+    let env = SameConnectionMvcc::new(":memory:mvcc-stale-statement-finished-writer");
+    env.setup_rows_table();
+    env.conn
+        .execute("INSERT INTO rows VALUES (1, 'a'), (2, 'b')")
+        .unwrap();
+    let mut stale = env.conn.prepare("SELECT count(*) FROM rows").unwrap();
+    env.conn.execute("CREATE TABLE changes_schema(x)").unwrap();
+    let mut reader = env.conn.prepare("SELECT id FROM rows ORDER BY id").unwrap();
+    assert_eq!(step_returning_id(&mut reader), 1);
+    env.conn
+        .execute("INSERT INTO rows VALUES (3, 'c')")
+        .unwrap();
+
+    assert_eq!(step_returning_id(&mut stale), 3);
+    finish_without_rows(&mut stale);
+    drain_returning_ids(&mut reader);
+    assert_eq!(env.observer_ids(), vec![1, 2, 3]);
+}
+
+/// The stale statement must run in the snapshot that the reader uses, also
+/// when the shared schema is newer than that snapshot.
+#[test]
+fn test_mvcc_stale_statement_runs_in_the_snapshot_of_a_sibling_reader() {
+    let env = SameConnectionMvcc::new(":memory:mvcc-stale-statement-sibling-reader");
+    env.setup_rows_table();
+    env.conn
+        .execute("INSERT INTO rows VALUES (1, 'a'), (2, 'b')")
+        .unwrap();
+    let mut stale = env.conn.prepare("SELECT count(*) FROM rows").unwrap();
+    env.conn.execute("CREATE TABLE t1(x)").unwrap();
+    let mut reader = env.conn.prepare("SELECT id FROM rows ORDER BY id").unwrap();
+    assert_eq!(step_returning_id(&mut reader), 1);
+    env.observer.execute("CREATE TABLE t2(x)").unwrap();
+    env.observer
+        .execute("INSERT INTO rows VALUES (3, 'c')")
+        .unwrap();
+
+    assert_eq!(step_returning_id(&mut stale), 2);
+    finish_without_rows(&mut stale);
+    assert_eq!(drain_returning_ids(&mut reader), vec![2]);
+    assert_eq!(scalar_i64(&env.conn, "SELECT count(*) FROM rows"), 3);
+}
+
+/// Another connection changes the schema of an attached database, and the
+/// stale statement reads or writes that database.
+#[test]
+fn test_wal_stale_attached_statement_keeps_transaction_of_sibling() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = Database::open_file_with_flags(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        dir.path().join("main.db").to_str().unwrap(),
+        OpenFlags::default(),
+        DatabaseOpts::new().with_attach(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let aux = dir.path().join("aux.db");
+    let [conn, observer] = [(); 2].map(|()| {
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        drive_attach(&conn, aux.to_str().unwrap(), "aux");
+        conn
+    });
+    conn.execute("CREATE TABLE rows(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE aux.a(x)").unwrap();
+
+    let mut stale = conn.prepare("SELECT count(*) FROM aux.a").unwrap();
+    observer.execute("CREATE TABLE aux.b(x)").unwrap();
+    let mut returning = conn
+        .prepare("INSERT INTO rows VALUES (1), (2) RETURNING id")
+        .unwrap();
+    assert_eq!(step_returning_id(&mut returning), 1);
+    assert_eq!(step_returning_id(&mut stale), 0);
+    finish_without_rows(&mut stale);
+    assert_eq!(drain_returning_ids(&mut returning), vec![2]);
+    assert_eq!(ids_from_query(&observer, "SELECT id FROM rows"), vec![1, 2]);
+
+    // A write that cannot be prepared again releases its locks at once.
+    let mut stale = conn.prepare("INSERT INTO aux.b VALUES (1)").unwrap();
+    observer.execute("DROP TABLE aux.b").unwrap();
+    let mut reader = conn.prepare("SELECT id FROM rows ORDER BY id").unwrap();
+    assert_eq!(step_returning_id(&mut reader), 1);
+    assert!(stale.step().is_err());
+    observer.execute("INSERT INTO aux.a VALUES (1)").unwrap();
+    observer.execute("INSERT INTO rows VALUES (3)").unwrap();
+    assert_eq!(drain_returning_ids(&mut reader), vec![2]);
+}
+
+/// A stale write that cannot be prepared again releases the write lock, and
+/// the reader that shares its transaction keeps its snapshot.
+#[test]
+fn test_wal_failed_stale_writer_releases_the_write_lock() {
+    let env = SameConnectionWal::new(":memory:wal-failed-stale-writer");
+    env.setup_rows_table();
+    env.conn
+        .execute("INSERT INTO rows VALUES (1, 'a'), (2, 'b')")
+        .unwrap();
+    env.conn.execute("CREATE TABLE gone(x)").unwrap();
+    let mut stale = env.conn.prepare("INSERT INTO gone VALUES (1)").unwrap();
+    env.conn.execute("DROP TABLE gone").unwrap();
+    let mut reader = env.conn.prepare("SELECT id FROM rows ORDER BY id").unwrap();
+    assert_eq!(step_returning_id(&mut reader), 1);
+
+    assert!(matches!(stale.step(), Err(LimboError::UndefinedTable(_))));
+    env.observer
+        .execute("INSERT INTO rows VALUES (3, 'c')")
+        .unwrap();
+    assert_eq!(drain_returning_ids(&mut reader), vec![2]);
+    env.conn
+        .execute("INSERT INTO rows VALUES (4, 'd')")
+        .unwrap();
+    let ids = ids_from_query(&env.observer, "SELECT id FROM rows ORDER BY id");
+    assert_eq!(ids, vec![1, 2, 3, 4]);
+}
+
+/// The COMMIT is refused before it writes its record of the captured changes.
+#[test]
+fn test_cdc_commit_writes_nothing_while_returning_writer_is_active() {
+    let env = SameConnectionWal::new(":memory:cdc-commit-returning-writer");
+    env.setup_rows_table();
+    env.conn
+        .execute("PRAGMA capture_data_changes_conn('full')")
+        .unwrap();
+    env.conn.execute("BEGIN").unwrap();
+    let mut returning = env
+        .conn
+        .prepare("INSERT INTO rows VALUES (1, 'a'), (2, 'b') RETURNING id")
+        .unwrap();
+    assert_eq!(step_returning_id(&mut returning), 1);
+    expect_busy(
+        env.conn.execute("COMMIT"),
+        "COMMIT while RETURNING is active",
+    );
+    assert_eq!(step_returning_id(&mut returning), 2);
+    finish_without_rows(&mut returning);
+    env.conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        scalar_i64(
+            &env.conn,
+            "SELECT count(*) FROM turso_cdc WHERE change_type = 2"
+        ),
+        1
+    );
+}
+
 #[test]
 fn test_plain_insert_done_does_not_commit_while_returning_writer_active() {
     let env = SameConnectionMvcc::new(":memory:plain-insert-waits-for-returning");

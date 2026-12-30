@@ -20,6 +20,7 @@
 pub(crate) mod registers;
 
 use crate::alloc::{TryReserveError, TursoFromIterator};
+use crate::connection::ActiveCommit;
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
@@ -1236,6 +1237,8 @@ pub struct ProgramState {
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
     pub(crate) parameters: Vec<Value>,
     commit_state: CommitState,
+    /// Held while the commit of this statement waits for I/O.
+    active_commit: Option<ActiveCommit>,
     /// In-flight commit-state-machine for an autonomous sequence
     /// inner-tx. `Insn::SequenceCommitInnerTx` constructs this on first
     /// entry and drives it one step per opcode call, yielding
@@ -1360,6 +1363,9 @@ pub struct ProgramState {
     uses_subjournal: bool,
     /// Present while this statement is the writer of its connection.
     writing: Option<crate::connection::Writing>,
+    /// Whether this statement is a BEGIN IMMEDIATE that uses the transaction
+    /// of the active write statement, and so is not counted as a writer.
+    pub(crate) joins_active_writer: bool,
     /// Present after this statement has passed a `Transaction` instruction,
     /// while the connection counts it as a reader.
     reading: Option<crate::connection::Reading>,
@@ -1461,6 +1467,7 @@ impl ProgramState {
             explicit_checkpoint_guard: None,
             parameters: Vec::new(),
             commit_state: CommitState::Ready,
+            active_commit: None,
             sequence_inner_commit: None,
             sequence_inner_tx_pending: None,
             sequence_inner_retry_count: 0,
@@ -1487,6 +1494,7 @@ impl ProgramState {
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             writing: None,
+            joins_active_writer: false,
             reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
@@ -1621,14 +1629,13 @@ impl ProgramState {
         }
     }
 
-    /// Whether this statement is stepping an MVCC commit state machine: its
-    /// own commit, or the commit of the transaction `nextval()` opens.
-    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+    /// Whether a commit in progress can belong to this statement: its own
+    /// commit, the commit of the transaction `nextval()` opens, or the commit
+    /// of a statement that `PRAGMA journal_mode` runs to set up MVCC.
+    pub(crate) fn has_active_commit(&self) -> bool {
         self.sequence_inner_commit.is_some()
-            || matches!(
-                self.commit_state,
-                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
-            )
+            || !matches!(self.commit_state, CommitState::Ready)
+            || matches!(self.active_op_state.state, ActiveOpState::JournalMode(_))
     }
 
     pub fn reset(
@@ -1717,6 +1724,7 @@ impl ProgramState {
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
+        self.active_commit = None;
         // Drop any in-flight sequence inner-tx commit-state-machine. If
         // it was mid-step the inner mv_tx has already been swapped back
         // (we handle that on every code path inside
@@ -1855,16 +1863,31 @@ impl ProgramState {
         }
     }
 
-    /// The connection no longer counts this statement as its writer.
+    /// The connection no longer counts this statement as its writer, or this
+    /// statement no longer uses the transaction of the writer.
     pub(crate) fn end_write(&mut self, connection: &Connection) {
         if let Some(writing) = self.writing.take() {
             writing.end(connection);
         }
+        if self.joins_active_writer {
+            connection
+                .joining_begin_waits
+                .store(false, Ordering::SeqCst);
+            self.joins_active_writer = false;
+        }
     }
 
     /// Returns true while this statement is the writer of its connection.
-    pub(crate) fn is_writing(&self) -> bool {
+    fn is_writing(&self) -> bool {
         self.writing.is_some()
+    }
+
+    /// Returns true if this statement is the writer of its connection and has
+    /// passed a `Transaction` instruction of a database that it writes.
+    pub(crate) fn can_have_written(&self) -> bool {
+        self.writing
+            .as_ref()
+            .is_some_and(|writing| writing.can_have_written)
     }
 
     fn record_statement_change(&self) {
@@ -1896,8 +1919,14 @@ impl ProgramState {
         if is_already_committing {
             return true;
         }
+        if connection.n_active_commits.load(Ordering::SeqCst) > 0 {
+            // Another statement is committing the transaction. It is not
+            // counted in `n_active_writes` any more. This statement cannot
+            // step now, but the caller can reset or drop it.
+            return false;
+        }
         let connection_is_writing = connection.is_writing();
-        if self.is_writing() {
+        if self.can_have_written() {
             turso_assert!(
                 connection_is_writing,
                 "active writer state without an active writer count"
@@ -1917,9 +1946,9 @@ impl ProgramState {
             return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
-                && (self.is_writing() || !connection_is_writing);
+                && (self.can_have_written() || !connection_is_writing);
         }
-        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_writing() {
+        if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.can_have_written() {
             // Pager/WAL writers can finish while sibling readers remain
             // active, like SQLite commits when the halting statement is the
             // only writer (the nVdbeWrite check in sqlite3VdbeHalt). The
@@ -1946,14 +1975,19 @@ impl ProgramState {
                 && !attached_txn_open();
         }
         // This is the last active statement: finish its own transaction, or
-        // an attached transaction a deferring sibling left behind — SQLite's
+        // a transaction a deferring sibling left behind — SQLite's
         // vdbeCommit visits every database on halt, so leftovers are closed
-        // even by a statement that never started a transaction itself.
+        // even by a statement that never started a transaction itself. While
+        // the schema is reloaded, an open main transaction is not a leftover:
+        // the reload keeps it open for its next statement.
         if connection_is_writing {
             return false;
         }
         self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-            || (connection.get_auto_commit() && attached_txn_open())
+            || (connection.get_auto_commit()
+                && ((!connection.get_tx_state().no_btree_tx_open()
+                    && !connection.schema_reparse_in_progress())
+                    || attached_txn_open()))
     }
 
     /// The MvStore this statement runs against: the same answer as
@@ -2193,7 +2227,7 @@ impl ProgramState {
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
-        let ends_write_statement = self.is_writing();
+        let ends_write_statement = self.can_have_written();
         self.end_write(connection);
         // A write statement that keeps its changes must have applied them to
         // the materialized views first (see
@@ -3774,7 +3808,7 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
-        if !state.is_writing() || connection.transaction_changes.is_empty() {
+        if !state.can_have_written() || connection.transaction_changes.is_empty() {
             return Ok(IOResult::Done(()));
         }
         self.apply_pending_view_deltas(state, false, connection, pager)
@@ -3832,7 +3866,10 @@ impl Program {
             self.commit_txn_mvcc(connection, pager, program_state, mv_store, rollback)
         } else {
             self.commit_txn_wal(connection, pager, program_state, rollback)
-        }?;
+        };
+        program_state.active_commit =
+            matches!(res, Ok(IOResult::IO(_))).then(|| ActiveCommit::new(connection.clone()));
+        let res = res?;
         if !res.is_io() {
             if self.change_cnt_on {
                 connection.set_changes(program_state.n_change.load(Ordering::SeqCst));
@@ -3918,37 +3955,29 @@ impl Program {
                 TransactionState::Write { .. } => {
                     self.step_end_write_txn(pager, connection, program_state, rollback)
                 }
-                TransactionState::Read => {
+                // `PendingUpgrade`: the caller resets a write statement while
+                // a BEGIN IMMEDIATE that uses its transaction waits to lock
+                // the main database. Only the read transaction is open there.
+                TransactionState::Read | TransactionState::PendingUpgrade { .. } => {
                     connection.set_tx_state(TransactionState::None);
                     // Commit any attached write transactions that were opened
                     // independently of the main connection's transaction state.
                     // (e.g., UPDATE aux0.t SET ... only needs Read on main DB
                     // but holds a write lock on the attached pager.)
-                    match self.end_attached_write_txns(connection, rollback)? {
-                        IOResult::Done(_) => {}
-                        IOResult::IO(io) => {
-                            program_state.commit_state = CommitState::CommittingAttached;
-                            return Ok(IOResult::IO(io));
-                        }
-                    }
+                    program_state.commit_state = CommitState::CommittingAttached;
+                    return_if_io!(self.end_attached_write_txns(connection, rollback));
+                    program_state.commit_state = CommitState::Ready;
                     pager.end_read_tx();
                     self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
                 }
                 TransactionState::None | TransactionState::Pending { .. } => {
                     connection.set_tx_state(TransactionState::None);
-                    match self.end_attached_write_txns(connection, rollback)? {
-                        IOResult::Done(_) => {}
-                        IOResult::IO(io) => {
-                            program_state.commit_state = CommitState::CommittingAttached;
-                            return Ok(IOResult::IO(io));
-                        }
-                    }
+                    program_state.commit_state = CommitState::CommittingAttached;
+                    return_if_io!(self.end_attached_write_txns(connection, rollback));
+                    program_state.commit_state = CommitState::Ready;
                     self.end_attached_read_txns(connection);
                     Ok(IOResult::Done(()))
-                }
-                TransactionState::PendingUpgrade { .. } => {
-                    panic!("Unexpected transaction state: {tx_state:?} during auto-commit",)
                 }
             }
         } else {
@@ -4138,6 +4167,9 @@ impl Program {
             self.end_attached_read_txns(connection);
             return Ok(IOResult::Done(()));
         }
+        // Set before the first call: a commit that fails at once must roll back
+        // like one that fails after it waited for I/O (see `can_autocommit_now`).
+        *commit_state = CommitState::Committing;
         let txn_finish_result = if !rollback {
             pager.commit_tx(connection, connection.get_sync_mode(), true)
         } else {
@@ -4160,7 +4192,6 @@ impl Program {
             }
             IOResult::IO(io) => {
                 tracing::trace!("Cacheflush IO");
-                *commit_state = CommitState::Committing;
                 return Ok(IOResult::IO(io));
             }
         }
@@ -4303,7 +4334,9 @@ impl Program {
         /// them. The listed errors can strike mid-write, leaving partial
         /// writes only a full rollback can undo; an I/O error rolls back even
         /// from a read-only statement, because it may have hit a cache spill
-        /// of pages dirtied by earlier statements in the transaction. SQLite
+        /// of pages dirtied by earlier statements in the transaction. The
+        /// caller makes an exception for a read-only statement while other
+        /// statements use the transaction. SQLite
         /// applies the same rules to its "special errors" (sqlite3VdbeHalt),
         /// with one deliberate difference: an interrupted statement that has
         /// a statement savepoint is undone by the savepoint and keeps the
@@ -4449,10 +4482,30 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            let inside_explicit_transaction = !connection.get_auto_commit();
+            let other_statements_active =
+                connection.n_active_root_statements.load(Ordering::SeqCst)
+                    > i32::from(self_counted);
+            if state.is_writing() && !state.can_have_written() {
+                // The statement ended before it could write. It is no sibling
+                // writer that must keep the transaction.
+                state.end_write(connection);
+                if !inside_explicit_transaction && other_statements_active {
+                    connection.end_unused_wal_write_txns();
+                }
+            }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
-            let inside_explicit_transaction = !connection.get_auto_commit();
-            let unfinished_writer = state.is_writing();
+            let unfinished_writer = state.can_have_written();
+            if inside_explicit_transaction
+                && !unfinished_writer
+                && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
+            {
+                // A SELECT opened the transaction in autocommit mode, and then
+                // a BEGIN or a SAVEPOINT took it over. Only its COMMIT or
+                // ROLLBACK, or an error that rolls it back, can end it now.
+                state.auto_txn_cleanup = TxnCleanup::None;
+            }
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 
@@ -4490,7 +4543,21 @@ impl Program {
                 // writer had no statement savepoint, so the only safe cleanup
                 // is rolling back the whole MVCC transaction.
             }
-            let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
+            // A statement that does not write leaves the transaction to the
+            // other statements that use it: a writer would lose its changes
+            // and still report success, and a reader would lose its snapshot.
+            // In autocommit mode the last of them ends the transaction. This
+            // is safe after a failed cache spill, because the pager keeps the
+            // failed write and `commit_wal` then returns its error.
+            let others_use_transaction = !unfinished_writer
+                && matches!(state.commit_state, CommitState::Ready)
+                && if inside_explicit_transaction {
+                    connection.is_writing()
+                } else {
+                    other_statements_active
+                };
+            let ends_transaction = can_autocommit_now && !others_use_transaction;
+            let must_rollback_tx_if_needed = ends_transaction || changed_shared_mvcc_auto_txn;
             if err.is_some() && !pager.is_checkpointing() {
                 // A FAIL error keeps the changes made before it, so it keeps
                 // the statement savepoint. Every other error (and a forced
@@ -4680,8 +4747,10 @@ impl Program {
                         // journal for statements its may-abort analysis
                         // clears. A dropped unfinished writer was poisoned
                         // above and the caller must ROLLBACK explicitly.
-                        let forces_rollback = err
-                            .is_some_and(|err| error_forces_txn_rollback(err, unfinished_writer));
+                        let forces_rollback = !others_use_transaction
+                            && err.is_some_and(|err| {
+                                error_forces_txn_rollback(err, unfinished_writer)
+                            });
                         // A single-row writer must not have written
                         // anything when an ordinary error is raised. A
                         // violation means a statement shape whose
@@ -4715,11 +4784,24 @@ impl Program {
                             );
                         }
 
-                        if can_autocommit_now || forces_rollback || wrote_without_savepoint {
+                        if ends_transaction || forces_rollback || wrote_without_savepoint {
                             self.rollback_current_txn(connection, pager);
                         }
                     }
                 },
+            }
+            // The statement ended while it waited for its write transaction
+            // (see `op_transaction_inner`), and its transaction stays open.
+            // Nothing else changes the state back, and no COMMIT can run in
+            // it. Only the read transaction is open.
+            if matches!(
+                state.active_op_state.state,
+                ActiveOpState::Transaction(OpTransactionState::Start)
+            ) && matches!(
+                connection.get_tx_state(),
+                TransactionState::PendingUpgrade { .. }
+            ) {
+                connection.set_tx_state(TransactionState::Read);
             }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes
@@ -4739,6 +4821,10 @@ impl Program {
             state.uses_subjournal = false;
         }
         state.auto_txn_cleanup = TxnCleanup::None;
+        // A statement that failed in its commit is not reset yet, and the
+        // other statements of the connection must not wait for its reset.
+        state.commit_state = CommitState::Ready;
+        state.active_commit = None;
         if let Some(err) = abort_error {
             return Err(err);
         }

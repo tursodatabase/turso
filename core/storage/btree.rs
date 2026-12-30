@@ -628,6 +628,10 @@ pub(crate) enum CursorValidState {
     RequireSeek,
     /// Cursor requires an advance after a seek
     RequireAdvance(IterationDirection),
+    /// The cursor lost its position and could not save it. A move from this
+    /// position or a read of its row fails, as with SQLite's CURSOR_FAULT. A
+    /// rewind or a seek gives the cursor a new position.
+    Lost,
 }
 
 /// A binary search on an index page. It is complete when `min_cell_idx` is more than
@@ -960,6 +964,8 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Invalidate cached navigation state. Must be called on cursors that
     /// share a btree (e.g. OpenDup cursors) when the btree structure is
     /// modified by another cursor (e.g. clear_btree via ResetSorter).
+    /// The cursor first saves its position if that needs no page read. If it
+    /// has a position that it cannot save, its next use fails.
     fn invalidate_btree_cache(&mut self) {}
     /// Opt into the cursor registry of the pager. Default no-op so non-BTreeCursor
     /// impls (MvccLazyCursor) stay out. Opt-in impls must unregister in Drop.
@@ -973,8 +979,8 @@ pub trait CursorTrait: Any + Send + Sync {
     fn set_has_peers_for_external_writes(&self, _has_peers: bool) {}
     /// Save position so the cursor can re-seek after a peer write. Returns
     /// [`SavePositionResult::MustInvalidate`] when the position can't be
-    /// represented (MVCC cursors, stale page stack); the caller falls back to
-    /// invalidate_btree_cache.
+    /// represented (MVCC cursors, stale page stack, a move that waits for
+    /// I/O); the caller falls back to invalidate_btree_cache.
     fn try_save_position_for_external_balance(&mut self) -> IOResultOr<SavePositionResult> {
         Ok(IOResult::Done(SavePositionResult::MustInvalidate))
     }
@@ -1028,6 +1034,12 @@ pub struct BTreeCursor {
     count: usize,
     /// Stores the cursor context before rebalancing so that a seek can be done later
     context: Option<CursorContext>,
+    /// The [`CursorRegistry::root_epoch`] at which `context` was saved. In a
+    /// later epoch, the root page can belong to a different b-tree, so the
+    /// cursor must not seek to the saved position.
+    ///
+    /// [`CursorRegistry::root_epoch`]: crate::storage::cursor_registry::CursorRegistry::root_epoch
+    context_root_epoch: u64,
     /// Store whether the Cursor is in a valid state. Meaning if it is pointing to a valid cell index or not
     pub(crate) valid_state: CursorValidState,
     seek_state: CursorSeekState,
@@ -1438,6 +1450,7 @@ impl BTreeCursor {
             index_info,
             count: 0,
             context: None,
+            context_root_epoch: 0,
             valid_state,
             seek_state: CursorSeekState::Start,
             read_overflow_state: None,
@@ -6638,6 +6651,7 @@ impl BTreeCursor {
     fn save_context(&mut self, cursor_context: CursorContext) {
         self.valid_state = CursorValidState::RequireSeek;
         self.context = Some(cursor_context);
+        self.context_root_epoch = self.pager.cursors().root_epoch();
         self.noted_payload = NotedPayload::NONE;
         // The tree is about to change under this cursor (that is the only reason a
         // position ever gets saved), so cached payload offsets and overflow page
@@ -6667,7 +6681,8 @@ impl BTreeCursor {
 
     #[inline]
     fn needs_restore(&self) -> bool {
-        self.context.is_some() && !matches!(self.valid_state, CursorValidState::Valid)
+        !matches!(self.valid_state, CursorValidState::Valid)
+            && (self.context.is_some() || matches!(self.valid_state, CursorValidState::Lost))
     }
 
     /// If context is defined, restore it and set it None on success. Parallels
@@ -6693,6 +6708,11 @@ impl BTreeCursor {
     /// the registers that only this code uses.
     #[inline(never)]
     fn restore_saved_context(&mut self) -> IOResultOr<()> {
+        if self.valid_state == CursorValidState::Lost
+            || self.context_root_epoch != self.pager.cursors().root_epoch()
+        {
+            return Err(LimboError::CursorPositionLost.into());
+        }
         if let CursorValidState::RequireAdvance(direction) = self.valid_state {
             return_if_io!(match direction {
                 // Avoid calling next()/prev() directly because they immediately call restore_context()
@@ -6754,6 +6774,80 @@ impl BTreeCursor {
             self.set_has_record(false);
             self.skip_advance = true;
         }
+    }
+
+    /// Returns true if a rewind, a seek, a move to the last row or a count
+    /// waits for I/O. Such an operation can start again from the root.
+    fn moves_from_root(&self) -> bool {
+        !matches!(self.rewind_state, RewindState::Start)
+            || !matches!(self.move_to_state, MoveToState::Start)
+            || !matches!(self.move_to_right_state.0, MoveToRightState::Start)
+            || !matches!(self.seek_to_last_state, SeekToLastState::Start)
+            || !matches!(self.count_state, CountState::Start)
+            // An insert leaves FoundLeaf behind. A seek never waits there.
+            || !matches!(
+                self.seek_state,
+                CursorSeekState::Start | CursorSeekState::FoundLeaf { .. }
+            )
+    }
+
+    /// Returns true if the statement can still use the position of the cursor
+    /// and the position is not saved.
+    fn has_unsaved_position(&self) -> bool {
+        if self.null_flag || self.needs_restore() || !matches!(self.state, CursorState::None) {
+            return false;
+        }
+        // next() or prev() has left the last row and has not found the next one.
+        !matches!(self.advance_state, AdvanceState::Start)
+            || (!self.moves_from_root()
+                && (self.has_record
+                    // The cursor is in a gap. An empty tree has no other row.
+                    || self.skip_advance
+                        && self.stack.current_page >= 0
+                        && self.stack.top_ref().get_contents().cell_count() > 0))
+    }
+
+    /// Returns true if the key of the current row is in one page.
+    fn current_row_is_in_one_page(&self) -> Result<bool> {
+        let contents = self.stack.top_ref().get_contents();
+        let cell_idx = self.stack.current_cell_index();
+        if cell_idx < 0 || cell_idx as usize >= contents.cell_count() {
+            return Ok(false);
+        }
+        let (_, _, first_overflow_page) =
+            contents.cell_read_payload_ptr(cell_idx as usize, self.payload_limits)?;
+        Ok(first_overflow_page.is_none())
+    }
+
+    /// Drop the page stack and auxiliary caches so the cursor will re-navigate
+    /// from the root on its next access. This does not save the position: a
+    /// cursor without a saved position can only rewind or seek next, and
+    /// next/prev land on `current_page == -1` and return Done(false).
+    /// A rewind, a seek or a move to the last row that waits for I/O starts
+    /// again from the root.
+    fn drop_page_stack(&mut self) {
+        self.stack.clear();
+        if matches!(self.valid_state, CursorValidState::RequireAdvance(_)) {
+            self.valid_state = CursorValidState::RequireSeek;
+        }
+        self.advance_state = AdvanceState::Start;
+        self.rewind_state = RewindState::Start;
+        self.seek_state = CursorSeekState::Start;
+        self.move_to_state = MoveToState::Start;
+        self.move_to_right_state = (MoveToRightState::Start, None);
+        self.seek_to_last_state = SeekToLastState::Start;
+        self.iteration_pending_descent = None;
+        // A seek reads the overflow pages of the keys that it compares. When
+        // it starts again, it can compare a different key first.
+        self.read_overflow_state = None;
+        if let Some(balance_state) = self.balance_state.as_deref_mut() {
+            balance_state.sub_state = BalanceSubState::Start;
+            balance_state.balance_info = None;
+        }
+        self.has_record = false;
+        self.noted_payload = NotedPayload::NONE;
+        self.invalidate_count_cache();
+        self.reset_blob_cache();
     }
 
     pub fn read_page_blocking(&self, page_idx: i64) -> Result<(PageRef, Option<Completion>)> {
@@ -7604,11 +7698,12 @@ impl CursorTrait for BTreeCursor {
     fn clear_btree(&mut self) -> IOResultOr<u64> {
         // First entry only — destroy_btree_contents yields IO and resumes
         // through this method, so guard with the same state==None gate it
-        // uses for its own state machine. Every page in this btree is about
-        // to be freed; peers must drop their page stacks rather than save
-        // positions that wouldn't outlive the clear (cf. sqlite3BtreeClearTable,
-        // btree.c:10194).
+        // uses for its own state machine. Peers save their positions, as in
+        // sqlite3BtreeClearTable (btree.c:10194), so that a scan finds no more
+        // rows. Every page in this btree is about to be freed, so peers must
+        // also drop their page stacks.
         if matches!(self.state, CursorState::None) {
+            return_if_io!(self.drive_pending_peer_save(None));
             self.pager.cursors().invalidate_peers(self);
             self.invalidate_count_cache();
             // Every page in this btree is about to be freed, so our own cached
@@ -7855,23 +7950,23 @@ impl CursorTrait for BTreeCursor {
         self.skip_advance
     }
 
-    /// Drop the page stack and auxiliary caches so the cursor will re-navigate
-    /// from the root on its next access. Used when saving the position via
-    /// try_save_position_for_external_balance isn't applicable (the peer
-    /// btree was cleared/destroyed, or the position can't be expressed).
-    /// valid_state stays Valid — only rewind/seek-style entry points are safe
-    /// next; next/prev land on `current_page == -1` and return Done(false).
     fn invalidate_btree_cache(&mut self) {
-        self.stack.clear();
-        if let Some(balance_state) = self.balance_state.as_deref_mut() {
-            balance_state.sub_state = BalanceSubState::Start;
-            balance_state.balance_info = None;
+        // A table cursor saves its rowid. An index cursor copies the key. The
+        // caller can hold locks of the pager, so this must not read a page.
+        let can_save = self.has_unsaved_position()
+            && matches!(self.advance_state, AdvanceState::Start)
+            && self.stack.current_page >= 0
+            && (self.index_info.is_none() || matches!(self.current_row_is_in_one_page(), Ok(true)));
+        if can_save {
+            if let Err(error) = self.try_save_position_for_external_balance() {
+                tracing::debug!(%error, "cannot save the position of a cursor");
+            }
         }
-        self.has_record = false;
-        self.noted_payload = NotedPayload::NONE;
-        self.move_to_right_state.1 = None;
-        self.invalidate_count_cache();
-        self.reset_blob_cache();
+        let is_lost = self.has_unsaved_position();
+        self.drop_page_stack();
+        if is_lost {
+            self.valid_state = CursorValidState::Lost;
+        }
     }
 
     fn note_external_row_write(&mut self, rowid: Option<i64>) {
@@ -7925,6 +8020,10 @@ impl CursorTrait for BTreeCursor {
         // (move_to_rightmost's skip-a-seek optimization) and the memoized
         // count. Positional state is preserved separately via save_context.
         // Idempotent, so safe across IO re-entry into this function.
+        if self.moves_from_root() || !matches!(self.advance_state, AdvanceState::Start) {
+            // The cursor waits in the middle of a move.
+            return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
+        }
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
         if self.valid_state != CursorValidState::Valid || !(self.has_record() || self.skip_advance)
@@ -8033,7 +8132,7 @@ impl CursorTrait for BTreeCursor {
         // A new cursor has no page stack. Without the pages of the old
         // position, no operation can use that position before the next seek.
         // This also drops the row and a finished count.
-        self.invalidate_btree_cache();
+        self.drop_page_stack();
         self.set_null_flag(false);
         self.invalidate_record();
     }
