@@ -3966,11 +3966,9 @@ fn apply_table_access_plan(
                         "a temporary index must have a search key"
                     );
                     *index = Some(Arc::new(ephemeral_index_build(
-                        &table_references.joined_tables()[table_idx],
                         table_idx,
                         table_references,
-                        &constraints_per_table[table_idx].constraints,
-                        &constraints_per_table[table_idx].candidates,
+                        &constraints_per_table[table_idx],
                         constraint_refs,
                         where_clause,
                         resolver,
@@ -4953,17 +4951,15 @@ impl Optimizable for ast::Expr {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn ephemeral_index_build(
-    table_reference: &JoinedTable,
     table_idx: usize,
     table_references: &TableReferences,
-    constraints: &[Constraint],
-    candidates: &[ConstraintUseCandidate],
+    table_constraints: &TableConstraints,
     constraint_refs: &[RangeConstraintRef],
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
 ) -> Result<Index> {
+    let table_reference = &table_references.joined_tables()[table_idx];
     let make_index_column = |i: usize, c: &Column| -> Result<IndexColumn> {
         let expr = match c.generated_type() {
             GeneratedType::Virtual { .. } => c.generated_expr().cloned(),
@@ -5026,12 +5022,11 @@ fn ephemeral_index_build(
             }
         }
     }
+
     let prefilter = autoindex_prefilter(
-        table_reference,
         table_idx,
         table_references,
-        constraints,
-        candidates,
+        table_constraints,
         constraint_refs,
         &ephemeral_columns,
         where_clause,
@@ -5082,18 +5077,17 @@ fn ephemeral_index_build(
 /// When such a condition bounds a column with a value that is the same for
 /// each row, as `e.id > 10` does, the build also seeks to the rows in that
 /// range, in the table B-tree or in an index, instead of reading all rows.
-#[expect(clippy::too_many_arguments)]
 fn autoindex_prefilter(
-    table_reference: &JoinedTable,
     table_idx: usize,
     table_references: &TableReferences,
-    constraints: &[Constraint],
-    candidates: &[ConstraintUseCandidate],
+    table_constraints: &TableConstraints,
     constraint_refs: &[RangeConstraintRef],
     ephemeral_columns: &[IndexColumn],
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
 ) -> Result<Option<AutoIndexPrefilter>> {
+    let table_reference = &table_references.joined_tables()[table_idx];
+    let constraints = &table_constraints.constraints;
     let is_outer_join = table_reference
         .join_info
         .as_ref()
@@ -5174,28 +5168,17 @@ fn autoindex_prefilter(
     else {
         return Ok(None);
     };
-    // The build seeks in the table cursor or in an index of the table, so
-    // the rowid of the cursor must be the rowid of the table. In a
-    // materialized subquery it is not.
-    let table_has_rowid = table_reference
-        .table
-        .btree()
-        .is_some_and(|btree| btree.has_rowid);
-    let build_seek = if table_has_rowid {
-        autoindex_build_seek(
-            table_reference,
-            table_idx,
-            table_references,
-            constraints,
-            candidates,
-            &seekable_constraints,
-            ephemeral_columns,
-            where_clause,
-            resolver,
-        )?
-    } else {
-        None
-    };
+
+    let build_seek = autoindex_build_seek(
+        table_idx,
+        table_references,
+        table_constraints,
+        &seekable_constraints,
+        ephemeral_columns,
+        where_clause,
+        resolver,
+    )?;
+
     Ok(Some(AutoIndexPrefilter { filter, build_seek }))
 }
 
@@ -5209,33 +5192,39 @@ fn autoindex_prefilter(
 /// Then the build reads the columns from the index and does not seek each row
 /// in the table. With a wide range, those seeks cost more than a read of the
 /// whole table.
-#[expect(clippy::too_many_arguments)]
 fn autoindex_build_seek(
-    table_reference: &JoinedTable,
     table_idx: usize,
     table_references: &TableReferences,
-    constraints: &[Constraint],
-    candidates: &[ConstraintUseCandidate],
+    table_constraints: &TableConstraints,
     seekable_constraints: &[usize],
     ephemeral_columns: &[IndexColumn],
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
 ) -> Result<Option<AutoIndexBuildSeek>> {
+    // The build seeks in the table cursor or in an index of the table, so
+    // the rowid of the cursor must be the rowid of the table. In a
+    // materialized subquery it is not.
+    let Table::BTree(btree) = &table_references.joined_tables()[table_idx].table else {
+        return Ok(None);
+    };
+
+    if !btree.has_rowid {
+        return Ok(None);
+    }
+
+    let constraints = &table_constraints.constraints;
     let no_earlier_tables = TableMask::default();
     let index_has_each_column = |index: &Index| {
         ephemeral_columns.iter().all(|column| {
-            let table_column = &table_reference.columns()[column.pos_in_table];
-            table_column.is_rowid_alias()
-                || (!table_column.is_virtual_generated()
-                    && index
-                        .column_table_pos_to_index_pos(column.pos_in_table)
-                        .is_some())
+            btree.columns()[column.pos_in_table].is_rowid_alias()
+                || JoinedTable::index_provides_column(index, btree, column.pos_in_table)
         })
     };
     let mut best_index: Option<&Arc<Index>> = None;
     let mut best_key: SmallVec<[RangeConstraintRef; 2]> = SmallVec::new();
     let mut best_rank = (0, 0, false);
-    for candidate in candidates {
+
+    for candidate in &table_constraints.candidates {
         // A partial index does not have the rows outside its WHERE clause.
         if candidate.index.as_ref().is_some_and(|index| {
             index.where_clause.is_some()

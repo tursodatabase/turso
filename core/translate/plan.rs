@@ -4400,7 +4400,9 @@ impl JoinedTable {
         })
     }
 
-    fn index_provides_column(index: &Index, btree: &BTreeTable, column: usize) -> bool {
+    /// Whether `index` stores `column` of `btree`. A virtual generated column
+    /// is computed from other columns, so no index stores it.
+    pub(super) fn index_provides_column(index: &Index, btree: &BTreeTable, column: usize) -> bool {
         index.column_table_pos_to_index_pos(column).is_some()
             && !btree.columns()[column].is_virtual_generated()
     }
