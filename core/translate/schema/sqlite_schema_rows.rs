@@ -133,13 +133,21 @@ impl Catalog for SqliteCatalog {
                 unbuilt.add_stored_index(row.name, row.table_name, row.root_page, row.definition);
                 Ok(())
             }
+            "trigger" => {
+                let sql = row.definition.expect("sql should be present for trigger");
+                // The schema refuses a row whose text gives no CREATE TRIGGER statement.
+                let statement = match crate::dialect::parse_statement(dialect, sql) {
+                    Ok(Some(ast::Cmd::Stmt(statement))) => Some(statement),
+                    _ => None,
+                };
+                schema.add_stored_trigger(row.name, sql, statement, resolve_attached_db)
+            }
             _ => schema.handle_schema_row(
                 row.kind,
                 row.name,
                 row.root_page,
                 row.definition,
                 unbuilt,
-                resolve_attached_db,
                 dialect,
             ),
         }

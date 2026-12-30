@@ -3662,7 +3662,6 @@ impl Schema {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn handle_schema_row(
         &mut self,
         ty: &str,
@@ -3670,21 +3669,14 @@ impl Schema {
         root_page: i64,
         maybe_sql: Option<&str>,
         unbuilt: &mut UnbuiltViewsAndIndexes,
-        // Resolves an attached database name (case-insensitive) to its
-        // connection-local database id. Used when reparsing temp trigger
-        // SQL that qualifies its target with an attached db name like
-        // `CREATE TEMP TRIGGER tr ON aux.x ...`. Callers without a
-        // connection (tests, offline schema loading) can pass
-        // `&|_| None`; unresolvable names become `Some(INVALID_DB_ID)`
-        // so the trigger never fires against a real db.
-        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
         dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         let rules = self.ident_rules;
         match ty {
-            // The catalog adds a table and an index itself: [Schema::add_stored_table],
-            // [Schema::add_stored_virtual_table], [UnbuiltViewsAndIndexes::add_stored_index].
-            "table" | "index" => {
+            // The catalog adds a table, an index and a trigger itself:
+            // [Schema::add_stored_table], [Schema::add_stored_virtual_table],
+            // [UnbuiltViewsAndIndexes::add_stored_index], [Schema::add_stored_trigger].
+            "table" | "index" | "trigger" => {
                 unreachable!("the catalog adds the {ty} {name} with a method of its own")
             }
             "view" => {
@@ -3752,80 +3744,93 @@ impl Schema {
                     }
                 }
             }
-            "trigger" => {
-                use crate::ast::{Cmd, Stmt};
-
-                let sql = maybe_sql.expect("sql should be present for trigger");
-                let (namespace, trigger_name) = self.demangle_name(name);
-                // The schema row keeps the case that CREATE TRIGGER gave the
-                // name. The schema looks up triggers by normalized name.
-                let trigger_name = normalize_ident(rules, trigger_name);
-                if !namespace.is_root() {
-                    self.add_namespace_of_object(namespace);
-                }
-
-                let Ok(Some(Cmd::Stmt(Stmt::CreateTrigger {
-                    temporary,
-                    if_not_exists: _,
-                    trigger_name: _,
-                    time,
-                    event,
-                    tbl_name,
-                    for_each_row,
-                    when_clause,
-                    commands,
-                }))) = crate::dialect::parse_statement(dialect, sql)
-                else {
-                    return Err(crate::LimboError::ParseError(format!(
-                        "invalid trigger sql: {sql}"
-                    )));
-                };
-                // Resolve the target database from the SQL qualifier:
-                // CREATE TEMP TRIGGER ... ON main.tbl → target is MAIN_DB_ID
-                // CREATE TEMP TRIGGER ... ON tbl     → target is None (unqualified)
-                // CREATE TEMP TRIGGER ... ON aux.tbl → resolve `aux` via the
-                //     attached catalog; if the name is unknown to this
-                //     connection use `INVALID_DB_ID` so the trigger never
-                //     fires on a mismatched db. Using `None` (the old
-                //     behaviour) would treat an unresolved attached name
-                //     the same as an unqualified reference, causing the
-                //     trigger to fire on every table with a matching name.
-                let target_database_id = tbl_name.namespace.as_ref().map(|db_name| {
-                    let db = db_name.as_str();
-                    if db.eq_ignore_ascii_case("main") {
-                        crate::MAIN_DB_ID
-                    } else if db.eq_ignore_ascii_case("temp") {
-                        crate::TEMP_DB_ID
-                    } else {
-                        resolve_attached_db(db).unwrap_or(crate::INVALID_DB_ID)
-                    }
-                });
-                let (_, table_name) = self.demangle_name(tbl_name.name.as_str());
-                self.add_trigger(
-                    namespace,
-                    Trigger::new(
-                        trigger_name,
-                        sql.to_string(),
-                        // Store the bare (unquoted) table name. `Name::to_string()`
-                        // renders the quoted form (`"t1"`), which then fails every
-                        // schema lookup since `normalize_ident` does not strip quotes.
-                        // This must match the bucket key used in `add_trigger` below.
-                        table_name.to_string(),
-                        time,
-                        event,
-                        for_each_row,
-                        when_clause.map(|e| *e),
-                        commands,
-                        temporary,
-                        target_database_id,
-                    ),
-                    table_name,
-                )?;
-            }
             _ => {}
         };
 
         Ok(())
+    }
+
+    /// Adds the trigger of the `sqlite_schema` row with the name `name`. `sql` is the
+    /// text of the row, which the trigger keeps. `statement` is the statement that the
+    /// catalog read from it, or None if the text gives no statement. A row without a
+    /// `CREATE TRIGGER` statement is an error. `resolve_attached_db` gives the id of the attached database that a
+    /// name is for (case-insensitive). The target of a temp trigger can name one, as
+    /// in `CREATE TEMP TRIGGER tr ON aux.x ...`. A caller without a connection passes
+    /// `&|_| None`: an unknown name becomes `Some(INVALID_DB_ID)`, so the trigger
+    /// never fires against a real database.
+    pub(crate) fn add_stored_trigger(
+        &mut self,
+        name: &str,
+        sql: &str,
+        statement: Option<Stmt>,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+    ) -> Result<()> {
+        let rules = self.ident_rules;
+        let (namespace, trigger_name) = self.demangle_name(name);
+        // The schema row keeps the case that CREATE TRIGGER gave the
+        // name. The schema looks up triggers by normalized name.
+        let trigger_name = normalize_ident(rules, trigger_name);
+        if !namespace.is_root() {
+            self.add_namespace_of_object(namespace);
+        }
+
+        let Some(Stmt::CreateTrigger {
+            temporary,
+            if_not_exists: _,
+            trigger_name: _,
+            time,
+            event,
+            tbl_name,
+            for_each_row,
+            when_clause,
+            commands,
+        }) = statement
+        else {
+            return Err(crate::LimboError::ParseError(format!(
+                "invalid trigger sql: {sql}"
+            )));
+        };
+        // Resolve the target database from the SQL qualifier:
+        // CREATE TEMP TRIGGER ... ON main.tbl → target is MAIN_DB_ID
+        // CREATE TEMP TRIGGER ... ON tbl     → target is None (unqualified)
+        // CREATE TEMP TRIGGER ... ON aux.tbl → resolve `aux` via the
+        //     attached catalog; if the name is unknown to this
+        //     connection use `INVALID_DB_ID` so the trigger never
+        //     fires on a mismatched db. Using `None` (the old
+        //     behaviour) would treat an unresolved attached name
+        //     the same as an unqualified reference, causing the
+        //     trigger to fire on every table with a matching name.
+        let target_database_id = tbl_name.namespace.as_ref().map(|db_name| {
+            let db = db_name.as_str();
+            if db.eq_ignore_ascii_case("main") {
+                crate::MAIN_DB_ID
+            } else if db.eq_ignore_ascii_case("temp") {
+                crate::TEMP_DB_ID
+            } else {
+                resolve_attached_db(db).unwrap_or(crate::INVALID_DB_ID)
+            }
+        });
+        let (_, table_name) = self.demangle_name(tbl_name.name.as_str());
+        self.add_trigger(
+            namespace,
+            Trigger::new(
+                trigger_name,
+                sql.to_string(),
+                // Store the bare (unquoted) table name. `Name::to_string()`
+                // renders the quoted form (`"t1"`), which then fails every
+                // schema lookup since `normalize_ident` does not strip quotes.
+                // This must match the bucket key used in `add_trigger` below.
+                table_name.to_string(),
+                time,
+                event,
+                for_each_row,
+                when_clause.map(|e| *e),
+                commands,
+                temporary,
+                target_database_id,
+            ),
+            table_name,
+        )
     }
 
     /// Adds the virtual table of the `sqlite_schema` row with the name `name`. `sql` is
