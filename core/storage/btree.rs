@@ -8816,7 +8816,8 @@ pub fn integrity_check(
         }
 
         let usable_space = pager.usable_space();
-        let mut coverage_checker = CoverageChecker::new(page.get().id() as i64);
+        let mut coverage_checker =
+            CoverageChecker::new(page.get().id() as i64, contents.cell_count());
 
         // Now we check every cell for few things:
         // 1. Check cell is in correct range. Not exceeds page and not starts before we have marked
@@ -9129,9 +9130,10 @@ pub struct CoverageChecker {
 }
 
 impl CoverageChecker {
-    pub fn new(page_idx: i64) -> Self {
+    /// A checker for a page that has `cell_count` cells.
+    pub fn new(page_idx: i64, cell_count: usize) -> Self {
         Self {
-            heap: BinaryHeap::new(),
+            heap: BinaryHeap::with_capacity(cell_count),
             page_idx,
         }
     }
@@ -11522,7 +11524,7 @@ fn page_layout_consistent(
     if content_area < page.unallocated_region_start() || content_area > usable_space {
         return false;
     }
-    let mut checker = CoverageChecker::new(page.id() as i64);
+    let mut checker = CoverageChecker::new(page.id() as i64, page.cell_count());
     for i in 0..page.cell_count() {
         let Ok((start, len)) = page.cell_get_raw_region(i, usable_space) else {
             return false;
