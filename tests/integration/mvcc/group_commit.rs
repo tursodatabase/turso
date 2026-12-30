@@ -571,7 +571,7 @@ fn dropped_waiter_after_log_tx_still_commits() {
     // Begins after conn_a's commit timestamp and before conn_b's.
     let ddl = db.connect();
     ddl.execute("BEGIN DEFERRED").unwrap();
-    get_rows(&ddl, "SELECT COUNT(*) FROM t");
+    get_rows(&ddl, "SELECT COUNT(*) FROM sqlite_schema");
     assert!(matches!(
         step_until_yield_or_done(&mut commit_b),
         StepResult::Yield
@@ -927,13 +927,14 @@ fn dropped_waiter_after_log_tx_releases_its_commit_dependents() {
     ));
     // Both writers are Preparing. This reader begins after both commit
     // timestamps, so it reads both rows speculatively and takes a commit
-    // dependency on each (Hekaton 2.7).
+    // dependency on each (Hekaton 2.7). COUNT(*) reads both rows before it
+    // gives its result, and it holds the result until both writers end.
     let dependent = db.connect();
     dependent.execute("BEGIN CONCURRENT").unwrap();
-    assert_eq!(
-        get_rows(&dependent, "SELECT pk FROM t ORDER BY pk"),
-        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
-        "the reader sees both Preparing rows speculatively"
+    let mut count = dependent.prepare("SELECT COUNT(*) FROM t").unwrap();
+    assert!(
+        matches!(step_until_yield_or_done(&mut count), StepResult::Yield),
+        "the reader holds its count while both writers are Preparing"
     );
 
     assert!(matches!(commit_a.step().unwrap(), StepResult::IO));
@@ -952,6 +953,22 @@ fn dropped_waiter_after_log_tx_releases_its_commit_dependents() {
     drop(commit_b);
     conn_a.set_yield_injector(None);
     step_until_done(&mut commit_a);
+
+    let mut counts = vec![];
+    for _ in 0..10_000 {
+        match count.step().unwrap() {
+            StepResult::Row => counts.push(count.row().unwrap().get_value(0).as_int().unwrap()),
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield => continue,
+            other => panic!("the reader's SELECT ended with {other:?}"),
+        }
+    }
+    assert_eq!(
+        counts,
+        vec![2],
+        "the reader gives the count of both rows after both writers committed"
+    );
+    drop(count);
 
     // Both writers are committed now, so the dependent reader must commit.
     let mut commit_dep = dependent.prepare("COMMIT").unwrap();
