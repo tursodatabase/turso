@@ -751,7 +751,17 @@ pub(super) fn emit_constants_that_can_fail(
     let ctx = ExprContext::new(referenced_tables, resolver);
     walk_expr(operand, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         if !expr.is_constant(resolver) || !expression_can_fail_on_input(expr, &ctx) {
-            return Ok(WalkControl::Continue);
+            // CASE and COALESCE do not compute each part, so a constant in them can stay unused.
+            let computes_each_part = !matches!(
+                expr,
+                ast::Expr::Typed(typed)
+                    if matches!(typed.as_ref(), ast::Typed::Case { .. } | ast::Typed::Coalesce { .. })
+            );
+            return Ok(if computes_each_part {
+                WalkControl::Continue
+            } else {
+                WalkControl::SkipChildren
+            });
         }
         let done = program.allocate_label();
         program.emit_insn(Insn::Once {

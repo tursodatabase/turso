@@ -129,6 +129,15 @@ expect error {
     division by zero
 }
 
+# PostgreSQL does not compute a constant in a WHEN that is never true.
+@setup zero
+test constant-that-fails-in-a-when-that-is-never-true {
+    SELECT CASE WHEN a = 0 THEN a = 0 OR CASE WHEN false THEN a < 1 / 0 ELSE a > 5 END END FROM t;
+}
+expect {
+    t
+}
+
 # The other parts of the second operand do not run if the first operand decides the result.
 @setup zero
 test constant-that-does-not-fail-in-the-second-operand {
