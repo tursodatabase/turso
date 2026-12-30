@@ -473,6 +473,59 @@ fn release_that_waits_for_io_removes_main_pager_savepoint() {
     );
 }
 
+/// The build of a hash join waits for IO when its hash table writes rows to a
+/// file. Another statement of the connection can delete the row that waits.
+/// The table must still get the rowid and the values of the same row.
+#[test]
+fn hash_join_row_that_waits_for_io_keeps_its_rowid() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        "hash_join_row_keeps_its_rowid.db",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    // The rows of `a` need more memory than the hash table can use in a debug build.
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE a(k, v)");
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE b(k)");
+    run_to_end(
+        &conn,
+        io.as_ref(),
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000)
+         INSERT INTO a SELECT n, format('%0200d', n) FROM c",
+    );
+    run_to_end(&conn, io.as_ref(), "INSERT INTO b SELECT k FROM a");
+
+    let mut join = conn
+        .prepare("SELECT a.rowid, CAST(a.v AS INTEGER) FROM a JOIN b ON a.k = b.k")
+        .unwrap();
+    let mut deleted = false;
+    loop {
+        match join.step().unwrap() {
+            StepResult::IO => {
+                if !deleted {
+                    run_to_end(&conn, io.as_ref(), "DELETE FROM a WHERE rowid <= 500");
+                    deleted = true;
+                }
+                io.step().unwrap();
+            }
+            StepResult::Row => {
+                let row = join.row().unwrap();
+                let (rowid, v) = (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap());
+                assert_eq!(rowid, v, "a row must keep its own rowid");
+            }
+            StepResult::Done => break,
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    assert!(deleted, "the hash table must write rows to a file");
+}
+
 /// Steps `sql` to the end. Returns the first column of each row and the
 /// number of times that the statement waited for IO.
 fn run_to_end(

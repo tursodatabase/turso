@@ -804,6 +804,8 @@ enum ActiveOpState {
     // Boxed for the reason of `IntegrityCheck`.
     JournalMode(Box<OpJournalModeState>),
     ParseSchema(OpParseSchemaState),
+    /// The rowid of the row that waits until the hash table writes to its file.
+    HashBuild(Option<i64>),
     HashProbe(Option<OpHashProbeState>),
     InitCdcVersion(OpInitCdcVersionState),
 }
@@ -827,6 +829,7 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::Attach(_) => "Attach",
             ActiveOpState::JournalMode(_) => "JournalMode",
             ActiveOpState::ParseSchema(_) => "ParseSchema",
+            ActiveOpState::HashBuild(_) => "HashBuild",
             ActiveOpState::HashProbe(_) => "HashProbe",
             ActiveOpState::InitCdcVersion(_) => "InitCdcVersion",
         };
@@ -968,6 +971,7 @@ impl ActiveOpStateSlot {
         OpJournalModeState::default()
     );
     active_state_accessor!(parse_schema, ParseSchema, OpParseSchemaState, None);
+    active_state_accessor!(hash_build, HashBuild, Option<i64>, None);
     active_state_accessor!(hash_probe, HashProbe, Option<OpHashProbeState>, None);
     active_state_accessor!(
         init_cdc_version,

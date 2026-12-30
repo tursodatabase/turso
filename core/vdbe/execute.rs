@@ -18053,24 +18053,33 @@ pub(super) fn op_hash_build(
         e.insert(HashTable::new(config, pager.io.clone())?);
     }
 
-    // Get the rowid from the cursor
-    let cursor = state.get_cursor(data.cursor_id);
-    let rowid = match cursor {
-        Cursor::BTree(..) | Cursor::Dyn(..) => return_if_io!(state, cursor.as_btree_mut().rowid())
-            .ok_or_else(|| {
-                LimboError::InternalError("HashBuild: cursor has no rowid".to_string())
-            })?,
-        _ => {
-            return Err(LimboError::InternalError(
-                "HashBuild: unsupported cursor type".to_string(),
-            )
-            .into());
-        }
+    // If the insert waits for I/O, this instruction runs again. Another statement
+    // of the connection can delete the row during the wait, and the cursor then
+    // moves to a different row. Thus the instruction keeps the rowid.
+    let kept_rowid = if state.active_op_state.is_idle() {
+        None
+    } else {
+        state.active_op_state.hash_build().take()
+    };
+    let rowid = match kept_rowid {
+        Some(rowid) => rowid,
+        None => match state.get_cursor(data.cursor_id) {
+            cursor @ (Cursor::BTree(..) | Cursor::Dyn(..)) => {
+                return_if_io!(state, cursor.as_btree_mut().rowid()).ok_or_else(|| {
+                    LimboError::InternalError("HashBuild: cursor has no rowid".to_string())
+                })?
+            }
+            _ => {
+                return Err(LimboError::InternalError(
+                    "HashBuild: unsupported cursor type".to_string(),
+                )
+                .into());
+            }
+        },
     };
 
     // The row is the pre-computed key values, then the payload values if
-    // provided. If the insert waits for I/O, this instruction runs again and
-    // reads the same row from the registers.
+    // provided. The registers do not change while the insert waits.
     let mut row: SmallVec<[ValueRef; 8]> =
         SmallVec::with_capacity(data.num_keys + data.num_payload);
     let mut read_registers = |start: usize, count: usize| {
@@ -18083,10 +18092,14 @@ pub(super) fn op_hash_build(
     }
     let hash_table =
         hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
-    let inserted = hash_table.insert_row(&row, rowid, Some(state.metrics.hash_join_mut()?));
+    let inserted = hash_table.insert_row(&row, rowid, Some(state.metrics.hash_join_mut()?))?;
     drop(row);
-    return_if_io!(state, inserted);
+    if let IOResult::IO(io) = inserted {
+        *state.active_op_state.hash_build() = Some(rowid);
+        return Ok(state.suspend_on_io(io));
+    }
 
+    state.active_op_state.clear();
     state.record_rows_read(1);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
