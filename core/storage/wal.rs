@@ -464,14 +464,25 @@ pub struct PreparedFrames {
     pub offset: u64,
     /// Serialized frame buffers
     pub bufs: Vec<Arc<Buffer>>,
-    /// Per-frame metadata: (page_ref, frame_id, cumulative_checksum)
-    pub metadata: Vec<(PageRef, u64, (u32, u32))>,
+    /// The page of each frame: its number, and the page object that
+    /// [Wal::finalize_committed_pages] marks clean. A commit keeps these entries
+    /// for all of its pages, so it removes the object of a page that is not in
+    /// the page cache.
+    pub(super) pages: Vec<(u32, Option<PageRef>)>,
     /// Checksum after all frames in this batch
     final_checksum: (u32, u32),
     /// Max frame ID after this batch
     pub final_max_frame: u64,
     /// Epoch at preparation time
     epoch: u32,
+}
+
+impl PreparedFrames {
+    /// The number of each frame, and the entry of its page.
+    fn frames(&self) -> impl Iterator<Item = (u64, &(u32, Option<PageRef>))> {
+        let first_frame = self.final_max_frame + 1 - self.pages.len() as u64;
+        (first_frame..).zip(&self.pages)
+    }
 }
 
 /// Metadata published by the coordination backend once a WAL commit becomes visible.
@@ -3067,9 +3078,9 @@ pub struct WalFile {
 
     /// The WAL file is dirty: frames were appended that no successful fsync
     /// has covered yet. Set whenever a frame is recorded via
-    /// `complete_append_frame`, cleared when a WAL fsync completes
-    /// successfully. A dirty WAL owes an fsync before a commit may be
-    /// reported durable under synchronous=FULL.
+    /// `complete_append_frame` or `commit_prepared_frames`, cleared when a
+    /// WAL fsync completes successfully. A dirty WAL owes an fsync before a
+    /// commit may be reported durable under synchronous=FULL.
     /// Shared with the fsync completion callback, hence the Arc.
     dirty: Arc<AtomicBool>,
 
@@ -4939,7 +4950,7 @@ impl Wal for WalFile {
         let first_frame_id = next_frame_id;
 
         let mut bufs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
-        let mut metadata = Vec::with_capacity(pages.len());
+        let mut prepared_pages = Vec::with_capacity(pages.len());
         let page_transform = self.io_ctx.read().page_transform().clone();
 
         for (idx, page) in pages.iter().enumerate() {
@@ -4964,7 +4975,7 @@ impl Wal for WalFile {
                 &page_transform,
             )?;
             bufs.push(frame_buf);
-            metadata.push((page.clone(), next_frame_id, checksum));
+            prepared_pages.push((page_number, Some(page.clone())));
             rolling_checksum = checksum;
             next_frame_id += 1;
         }
@@ -4972,7 +4983,7 @@ impl Wal for WalFile {
         Ok(PreparedFrames {
             offset,
             bufs,
-            metadata,
+            pages: prepared_pages,
             final_checksum: rolling_checksum,
             final_max_frame: next_frame_id - 1,
             epoch,
@@ -4989,10 +5000,11 @@ impl Wal for WalFile {
     )]
     fn commit_prepared_frames(&self, batches: &[PreparedFrames]) {
         for batch in batches {
-            for (page, frame_id, checksum) in &batch.metadata {
+            for (frame_id, (page_id, _)) in batch.frames() {
                 // Update WAL index mapping page -> frame
-                self.complete_append_frame(page.get().id() as u64, *frame_id, *checksum);
+                self.coordination.cache_frame(u64::from(*page_id), frame_id);
             }
+            self.dirty.store(true, Ordering::Release);
             // Update rolling checksum
             self.set_last_checksum(batch.final_checksum);
             // Advance max_frame and make frames visible to readers
@@ -5004,9 +5016,11 @@ impl Wal for WalFile {
     /// Mark pages clean and set WAL tags after durable commit.
     fn finalize_committed_pages(&self, prepared: &[PreparedFrames]) {
         for batch in prepared {
-            for (page, frame_id, _) in &batch.metadata {
-                page.clear_dirty();
-                page.set_wal_tag(*frame_id, batch.epoch);
+            for (frame_id, (_, page)) in batch.frames() {
+                if let Some(page) = page {
+                    page.clear_dirty();
+                    page.set_wal_tag(frame_id, batch.epoch);
+                }
             }
         }
     }
@@ -6850,19 +6864,11 @@ fn page_frames_end_at(shared: &WalFileShared, page_id: u64, frame_id: u64) -> bo
 /// without gaps, and each batch ends at its last frame.
 #[cfg(anodized_panic)]
 fn prepared_frames_follow(max_frame: u64, batches: &[PreparedFrames]) -> bool {
-    let mut next = max_frame + 1;
-    for batch in batches {
-        for (_, frame_id, _) in &batch.metadata {
-            if *frame_id != next {
-                return false;
-            }
-            next += 1;
-        }
-        if batch.final_max_frame != next - 1 {
-            return false;
-        }
-    }
-    true
+    let mut max_frame = max_frame;
+    batches.iter().all(|batch| {
+        max_frame += batch.pages.len() as u64;
+        batch.final_max_frame == max_frame
+    })
 }
 
 #[cfg(test)]
@@ -7472,10 +7478,9 @@ pub mod test {
             .unwrap();
 
         assert_eq!(
-            prepared.metadata[0].1, 2,
+            prepared.final_max_frame, 2,
             "prepare_frames must chain after unpublished spill frames"
         );
-        assert_eq!(prepared.final_max_frame, 2);
     }
 
     /// Writes `pages` with `write_frames_before_commit`, as a spill does.

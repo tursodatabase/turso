@@ -4998,16 +4998,17 @@ impl Pager {
                     // Chain from previous batch if any
                     let prev = commit_info.prepared_frames.last();
                     let page_sz = self.get_page_size_unchecked();
-                    let prepared = wal.prepare_frames(&pages, page_sz, db_size_on_commit, prev)?;
+                    let mut prepared =
+                        wal.prepare_frames(&pages, page_sz, db_size_on_commit, prev)?;
                     drop(pages);
                     tracing::debug!("commit batch: offset={}", prepared.offset);
 
                     // The frames have a copy of each page. An evicted page is not
                     // in the cache, so the commit needs only its number now.
-                    for source in commit_info.page_sources.drain(..) {
-                        if let PageSource::Evicted(page) = source {
-                            page.clear_loaded();
-                            page.get().take_buffer();
+                    let sources = commit_info.page_sources.drain(..);
+                    for (source, (_, page)) in sources.zip(&mut prepared.pages) {
+                        if matches!(source, PageSource::Evicted(_)) {
+                            *page = None;
                         }
                     }
 
