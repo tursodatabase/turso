@@ -20,6 +20,7 @@
 pub(crate) mod registers;
 
 use crate::alloc::{TryReserveError, TursoFromIterator};
+use crate::connection::ActiveCommit;
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
@@ -1245,6 +1246,8 @@ pub struct ProgramState {
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
     pub(crate) parameters: Vec<Value>,
     commit_state: CommitState,
+    /// Held while the commit of this statement waits for I/O.
+    active_commit: Option<ActiveCommit>,
     /// In-flight commit-state-machine for an autonomous sequence
     /// inner-tx. `Insn::SequenceCommitInnerTx` constructs this on first
     /// entry and drives it one step per opcode call, yielding
@@ -1470,6 +1473,7 @@ impl ProgramState {
             explicit_checkpoint_guard: None,
             parameters: Vec::new(),
             commit_state: CommitState::Ready,
+            active_commit: None,
             sequence_inner_commit: None,
             sequence_inner_tx_pending: None,
             sequence_inner_retry_count: 0,
@@ -1630,14 +1634,13 @@ impl ProgramState {
         }
     }
 
-    /// Whether this statement is stepping an MVCC commit state machine: its
-    /// own commit, or the commit of the transaction `nextval()` opens.
+    /// Whether a commit in progress can belong to this statement: its own
+    /// commit, the commit of the transaction `nextval()` opens, or the commit
+    /// of a statement that `PRAGMA journal_mode` runs to set up MVCC.
     pub(crate) fn has_active_commit(&self) -> bool {
         self.sequence_inner_commit.is_some()
-            || matches!(
-                self.commit_state,
-                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
-            )
+            || !matches!(self.commit_state, CommitState::Ready)
+            || matches!(self.active_op_state.state, ActiveOpState::JournalMode(_))
     }
 
     pub fn reset(
@@ -1726,6 +1729,7 @@ impl ProgramState {
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
+        self.active_commit = None;
         // Drop any in-flight sequence inner-tx commit-state-machine. If
         // it was mid-step the inner mv_tx has already been swapped back
         // (we handle that on every code path inside
@@ -1904,6 +1908,12 @@ impl ProgramState {
         let is_already_committing = !matches!(self.commit_state, CommitState::Ready);
         if is_already_committing {
             return true;
+        }
+        if connection.n_active_commits.load(Ordering::SeqCst) > 0 {
+            // Another statement is committing the transaction. It is not
+            // counted in `n_active_writes` any more. This statement cannot
+            // step now, but the caller can reset or drop it.
+            return false;
         }
         let connection_is_writing = connection.is_writing();
         if self.is_writing() {
@@ -3841,7 +3851,10 @@ impl Program {
             self.commit_txn_mvcc(connection, pager, program_state, mv_store, rollback)
         } else {
             self.commit_txn_wal(connection, pager, program_state, rollback)
-        }?;
+        };
+        program_state.active_commit =
+            matches!(res, Ok(IOResult::IO(_))).then(|| ActiveCommit::new(connection.clone()));
+        let res = res?;
         if !res.is_io() {
             if self.change_cnt_on {
                 connection.set_changes(program_state.n_change.load(Ordering::SeqCst));
@@ -4748,6 +4761,10 @@ impl Program {
             state.uses_subjournal = false;
         }
         state.auto_txn_cleanup = TxnCleanup::None;
+        // A statement that failed in its commit is not reset yet, and the
+        // other statements of the connection must not wait for its reset.
+        state.commit_state = CommitState::Ready;
+        state.active_commit = None;
         if let Some(err) = abort_error {
             return Err(err);
         }
