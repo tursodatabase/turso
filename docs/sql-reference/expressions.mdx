@@ -334,7 +334,7 @@ END
 
 If no WHEN clause matches and there is no ELSE clause, the CASE expression returns NULL.
 
-A condition does not run an operand of `AND`, `OR` or `BETWEEN` that cannot change its result. For example, `CASE WHEN a > 0 AND abs(b) = 5 THEN 1 END` does not run `abs(b)` if `a` is 0, so an error in `abs(b)` does not occur. This is also true for the conditions of `iif()` and `FILTER`, the `WHEN` clause of a trigger, and the `WHERE` clause of a `DO UPDATE`.
+A condition does not run an operand of `AND`, `OR` or `BETWEEN` that cannot change its result. For example, `CASE WHEN a > 0 AND abs(b) = 5 THEN 1 END` does not run `abs(b)` if `a` is 0, so an error in `abs(b)` does not occur. This is also true for the condition of `iif()`, the `FILTER` of an aggregate function without `OVER`, the `WHEN` clause of a trigger, and the `WHERE` clause of a `DO UPDATE`.
 
 ```sql
 -- Simple CASE
