@@ -649,8 +649,9 @@ pub(crate) fn shared_operand<'e>(
 /// conditions does not search each part many times.
 fn first_compared_operand(condition: &ast::Expr) -> Result<Option<&ast::Expr>> {
     use ast::Operator::*;
-    let first = match unwrap_parens(condition)? {
-        ast::Expr::Binary(first, And | Or, _) => unwrap_parens(first)?,
+    // An operand that a known TRUE or FALSE makes useless does not run.
+    let first = match simplified_and_or(unwrap_parens(condition)?) {
+        ast::Expr::Binary(first, And | Or, _) => simplified_and_or(unwrap_parens(first)?),
         first => first,
     };
     Ok(match first {

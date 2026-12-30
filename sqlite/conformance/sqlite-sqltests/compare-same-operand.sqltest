@@ -161,3 +161,19 @@ expect {
     1|3
     5|3
 }
+
+# As in SQLite, an operand next to a constant TRUE or FALSE does not run if the constant decides the
+# result. Here abs(b) gives an error for the first row.
+setup rows-with-an-error {
+    CREATE TABLE e(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    INSERT INTO e VALUES (1, 0, -9223372036854775808), (2, 3, 5);
+}
+
+@setup rows-with-an-error
+test same-operand-that-a-constant-makes-useless {
+    SELECT id, CASE WHEN (abs(b) > 1 AND 0) AND abs(b) < 3 THEN 1 ELSE 0 END, CASE WHEN ((abs(b) > 1 AND 0) AND a = 3) AND abs(b) < 3 THEN 1 ELSE 0 END, CASE WHEN (abs(b) > 1 OR 1) OR abs(b) < 3 THEN 1 ELSE 0 END FROM e;
+}
+expect {
+    1|0|0|1
+    2|0|0|1
+}
