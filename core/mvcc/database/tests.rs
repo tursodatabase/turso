@@ -1,5 +1,5 @@
 use crate::dialect::cannot_parse::DialectThatCannotParse;
-use crate::schema::ident::Ident;
+use crate::schema::{ident::Ident, Index};
 use rustc_hash::FxHashSet as HashSet;
 
 use super::*;
@@ -20,7 +20,7 @@ use crate::sync::RwLock;
 use crate::{ConnectOpts, DatabaseOpts, LimboError, OpenFlags};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::sync::Arc;
 
@@ -1374,6 +1374,405 @@ fn test_read_range_follows_walk_against_seek_to_current_row() {
     assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], true));
 }
 
+/// When COMMIT accepts a transaction, a change that another transaction
+/// committed after the snapshot changes no answer that a cursor gave. The cases
+/// are random: the key that changes, the moves and writes of the cursor, and
+/// which rows are in the B-tree, in the MvStore, or deleted. The case number is
+/// the seed of the case.
+#[test]
+fn test_accepted_commit_has_answers_that_still_hold() {
+    let (mut accepted, mut refused) = (0, 0);
+
+    for seed in 0..1500 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let kind = if rng.random_bool(0.5) {
+            WalkedTree::Table
+        } else {
+            WalkedTree::Index
+        };
+        let mut some_keys =
+            |odds| -> Vec<i64> { WALKED_KEYS.filter(|_| rng.random_bool(odds)).collect() };
+        let stored = some_keys(0.4);
+        let mut changes = some_keys(0.3);
+        let moves: Vec<_> = (0..rng.random_range(1..8))
+            .map(|_| CursorMove::random(&mut rng))
+            .collect();
+        let changed_key = rng.random_range(WALKED_KEYS);
+        let case = format!("seed {seed}: {kind:?}, B-tree {stored:?}, changes {changes:?}, {moves:?}, then change {changed_key}");
+
+        let db = WalkedDb::new(kind, &stored, &changes);
+        let (conn, tx_id) = db.begin();
+        let answers = db.walk(&conn, tx_id, &moves);
+
+        match db.change_key(changed_key) {
+            Ok(()) => {}
+            // Both transactions wrote the same key.
+            Err(LimboError::WriteWriteConflict) => continue,
+            Err(error) => panic!("{case}: {error}"),
+        }
+
+        // COMMIT checks the reads only of a transaction that wrote.
+        let row = generate_simple_string_row(db.other_table_id, 1, "written");
+        db.db.mvcc_store.insert(tx_id, row).unwrap();
+
+        match commit_tx(db.db.mvcc_store.clone(), &conn, tx_id) {
+            Ok(()) => accepted += 1,
+            Err(LimboError::ReadWriteConflict { .. }) => {
+                refused += 1;
+                continue;
+            }
+            // Both transactions wrote the same key.
+            Err(LimboError::WriteWriteConflict) => continue,
+            Err(error) => panic!("{case}: {error}"),
+        }
+
+        changes.push(changed_key);
+        let changed_db = WalkedDb::new(kind, &stored, &changes);
+        let (conn, tx_id) = changed_db.begin();
+        assert_eq!(changed_db.walk(&conn, tx_id, &moves), answers, "{case}");
+    }
+
+    assert!(
+        accepted > 300 && refused > 300,
+        "the cases must reach both outcomes: {accepted} accepted, {refused} refused"
+    );
+}
+
+/// The keys that the rows, the moves and the changes of a case use.
+const WALKED_KEYS: std::ops::RangeInclusive<i64> = 0..=10;
+
+#[derive(Debug, Clone, Copy)]
+enum WalkedTree {
+    Table,
+    /// An index on (rowid / 3), so that a prefix of a key matches many rows.
+    Index,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CursorMove {
+    Seek {
+        key: i64,
+        op: SeekOp,
+        /// Seek an index with the first column only.
+        prefix: bool,
+        /// Keep the bound of an equality seek, as the VDBE does.
+        keep_bound: bool,
+    },
+    Exists(i64),
+    Next,
+    Prev,
+    Rewind,
+    Last,
+    Insert(i64),
+    /// Delete the current row, if there is one.
+    Delete,
+}
+
+impl CursorMove {
+    fn random(rng: &mut ChaCha8Rng) -> Self {
+        let key = rng.random_range(WALKED_KEYS);
+
+        match rng.random_range(0..16) {
+            0..=5 => Self::Seek {
+                key,
+                op: [
+                    SeekOp::GE { eq_only: true },
+                    SeekOp::LE { eq_only: true },
+                    SeekOp::GE { eq_only: false },
+                    SeekOp::LE { eq_only: false },
+                    SeekOp::GT,
+                    SeekOp::LT,
+                ][rng.random_range(0..6)],
+                prefix: rng.random_bool(0.5),
+                keep_bound: rng.random_bool(0.5),
+            },
+            6 => Self::Exists(key),
+            7..=9 => Self::Next,
+            10..=11 => Self::Prev,
+            12 => Self::Rewind,
+            13 => Self::Last,
+            14 => Self::Insert(key),
+            _ => Self::Delete,
+        }
+    }
+}
+
+/// A database with one table or index that has rows in its B-tree.
+struct WalkedDb {
+    db: MvccTestDb,
+    kind: WalkedTree,
+    index: Index,
+    root_page: i64,
+    /// A table that no cursor reads.
+    other_table_id: MVTableId,
+}
+
+impl WalkedDb {
+    /// Writes a row to the B-tree for each key in `stored`. Then changes each
+    /// key in `changes` in its own transaction, as [`Self::change_key`] does.
+    fn new(kind: WalkedTree, stored: &[i64], changes: &[i64]) -> Self {
+        let db = MvccTestDb::new();
+        let index = Index {
+            name: Ident::internal("walked".to_string()),
+            table_name: "t".to_string(),
+            root_page: 0,
+            columns: IndexColumn::new_many(vec!["third"]),
+            unique: false,
+            ephemeral: false,
+            has_rowid: true,
+            where_clause: None,
+            prefilter: None,
+            index_method: None,
+            on_conflict: None,
+            constraint: None,
+            bound: None,
+        };
+        let pager = db.conn.pager.load().clone();
+        let io = pager.io.clone();
+        pager.begin_read_tx().unwrap();
+        io.block(|| pager.begin_write_tx(crate::storage::wal::WalAutoActions::all_enabled()))
+            .unwrap();
+        let flags = match kind {
+            WalkedTree::Table => crate::storage::pager::CreateBTreeFlags::new_table(),
+            WalkedTree::Index => crate::storage::pager::CreateBTreeFlags::new_index(),
+        };
+        let root_page = i64::from(io.block(|| pager.btree_create(&flags)).unwrap());
+        let table_id = new_uncheckpointed_table_id(&db);
+        let other_table_id = new_uncheckpointed_table_id(&db);
+        let walked = Self {
+            db,
+            kind,
+            index,
+            root_page,
+            other_table_id,
+        };
+        let mut btree = walked.btree_cursor(&walked.db.conn);
+
+        for key in stored {
+            // A B-tree cursor inserts at its position.
+            let op = SeekOp::GE { eq_only: true };
+            walked.seek(&mut *btree, &io, *key, op, false);
+            walked.insert(&mut *btree, &io, *key).unwrap();
+        }
+
+        io.block(|| pager.commit_tx(&walked.db.conn, walked.db.conn.get_sync_mode(), true))
+            .unwrap();
+        walked
+            .db
+            .mvcc_store
+            .insert_table_id_to_rootpage(table_id, Some(root_page as u64));
+
+        for key in changes {
+            walked.change_key(*key).unwrap();
+        }
+
+        walked
+    }
+
+    /// Begins a transaction that records its reads, on its own connection.
+    fn begin(&self) -> (Arc<Connection>, TxID) {
+        let conn = self
+            .db
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let tx_id = self
+            .db
+            .mvcc_store
+            .begin_tx_with_schema_generation_and_checkpoint_read_guard(
+                conn.pager.load().clone(),
+                None,
+                CheckpointReadLockState::NotHeld,
+                false,
+                ReadTracking::MarkedOnly,
+            )
+            .unwrap();
+
+        (conn, tx_id)
+    }
+
+    /// Makes `moves` with a new cursor. Returns the result and the current row
+    /// after each move.
+    fn walk(
+        &self,
+        conn: &Arc<Connection>,
+        tx_id: TxID,
+        moves: &[CursorMove],
+    ) -> Vec<(Option<SeekResult>, Option<i64>)> {
+        let io = conn.pager.load().io.clone();
+        let mut cursor = self.cursor(conn, tx_id);
+
+        moves
+            .iter()
+            .map(|cursor_move| {
+                let result = match *cursor_move {
+                    CursorMove::Seek {
+                        key,
+                        op,
+                        prefix,
+                        keep_bound,
+                    } => {
+                        let result = self.seek(&mut cursor, &io, key, op, prefix);
+
+                        if op.eq_only() && keep_bound {
+                            cursor.keep_eq_bound();
+                        }
+
+                        Some(result)
+                    }
+                    CursorMove::Exists(key) => Some(match self.kind {
+                        WalkedTree::Table => {
+                            if io.block(|| cursor.exists(&Value::from_i64(key))).unwrap() {
+                                SeekResult::Found
+                            } else {
+                                SeekResult::NotFound
+                            }
+                        }
+                        // Only a table cursor has an existence probe.
+                        WalkedTree::Index => {
+                            let op = SeekOp::GE { eq_only: true };
+                            self.seek(&mut cursor, &io, key, op, false)
+                        }
+                    }),
+                    CursorMove::Next => {
+                        io.block(|| cursor.next()).unwrap();
+                        None
+                    }
+                    CursorMove::Prev => {
+                        io.block(|| cursor.prev()).unwrap();
+                        None
+                    }
+                    CursorMove::Rewind => {
+                        io.block(|| cursor.rewind()).unwrap();
+                        None
+                    }
+                    CursorMove::Last => {
+                        io.block(|| cursor.last()).unwrap();
+                        None
+                    }
+                    CursorMove::Insert(key) => {
+                        self.insert(&mut cursor, &io, key).unwrap();
+                        None
+                    }
+                    CursorMove::Delete => {
+                        if cursor.has_record() {
+                            io.block(|| cursor.delete()).unwrap();
+                        }
+
+                        None
+                    }
+                };
+                let current_row = if cursor.has_record() {
+                    io.block(|| cursor.rowid()).unwrap()
+                } else {
+                    None
+                };
+
+                (result, current_row)
+            })
+            .collect()
+    }
+
+    /// Commits a transaction that deletes the row `key`, or inserts it if it
+    /// does not exist.
+    fn change_key(&self, key: i64) -> Result<()> {
+        let (conn, tx_id) = self.begin();
+        let io = conn.pager.load().io.clone();
+        let mut cursor = self.cursor(&conn, tx_id);
+        let op = SeekOp::GE { eq_only: true };
+
+        match self.seek(&mut cursor, &io, key, op, false) {
+            SeekResult::Found => io.block(|| cursor.delete())?,
+            _ => self.insert(&mut cursor, &io, key)?,
+        }
+
+        drop(cursor);
+        commit_tx(self.db.mvcc_store.clone(), &conn, tx_id)
+    }
+
+    fn cursor(
+        &self,
+        conn: &Arc<Connection>,
+        tx_id: TxID,
+    ) -> MvccLazyCursor<MvccClock, crate::alloc::DynAllocator> {
+        let mvcc_store = self.db.mvcc_store.clone();
+        let btree = self.btree_cursor(conn);
+        let mark = CursorMark::Check(read_set::CommitCheck::AnyChange);
+
+        match self.kind {
+            WalkedTree::Table => MvccLazyCursor::new(
+                mvcc_store,
+                conn,
+                tx_id,
+                self.root_page,
+                MvccCursorType::Table,
+                btree,
+                mark,
+            ),
+            WalkedTree::Index => MvccLazyCursor::new_on_index(
+                mvcc_store,
+                conn,
+                tx_id,
+                self.root_page,
+                &self.index,
+                btree,
+                mark,
+            ),
+        }
+        .unwrap()
+    }
+
+    fn btree_cursor(&self, conn: &Arc<Connection>) -> Box<BTreeCursor> {
+        let pager = conn.pager.load().clone();
+
+        Box::new(match self.kind {
+            WalkedTree::Table => BTreeCursor::new_table(pager, self.root_page, 1),
+            WalkedTree::Index => {
+                BTreeCursor::new_index(pager, self.root_page, &self.index, 2).unwrap()
+            }
+        })
+    }
+
+    fn seek(
+        &self,
+        cursor: &mut impl CursorTrait,
+        io: &Arc<dyn IO>,
+        key: i64,
+        op: SeekOp,
+        prefix: bool,
+    ) -> SeekResult {
+        let index_key = self.record(key, if prefix { 1 } else { 2 });
+
+        io.block(|| {
+            let seek_key = match self.kind {
+                WalkedTree::Table => SeekKey::TableRowId(key),
+                WalkedTree::Index => SeekKey::IndexKey(index_key.as_record_ref()),
+            };
+
+            cursor.seek(seek_key, op)
+        })
+        .unwrap()
+    }
+
+    fn insert(&self, cursor: &mut impl CursorTrait, io: &Arc<dyn IO>, key: i64) -> Result<()> {
+        let record = self.record(key, 2);
+
+        io.block(|| {
+            cursor.insert(&match self.kind {
+                WalkedTree::Table => BTreeKey::new_table_rowid(key, Some(&record)),
+                WalkedTree::Index => BTreeKey::new_index_key(record.as_record_ref()),
+            })
+        })
+    }
+
+    /// The first `columns` values of the index entry of the row `key`.
+    fn record(&self, key: i64, columns: usize) -> ImmutableRecord {
+        let values = [Value::from_i64(key / 3), Value::from_i64(key)];
+
+        ImmutableRecord::from_values(&values[..columns], columns).unwrap()
+    }
+}
+
 /// The read set of a transaction that ended has no range, although its shared
 /// state is still in use, and a cursor that closes after the end adds none.
 #[test]
@@ -2022,6 +2421,350 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
         lookup_finalized_tx_state(&mvcc_store.finalized_tx_states, tx_id).is_some(),
         "GC removed the finalized state of a writer that is still in txs"
     );
+}
+
+/// A writer raises the commit stamp of each table that it writes to its end_ts
+/// when it reaches Preparing, before it commits. The COMMIT check of read
+/// ranges counts a Preparing writer with a lower end_ts as committed, so the
+/// stamp must already show that writer.
+#[test]
+fn test_commit_stamp_is_bumped_at_preparing() {
+    let db = MvccTestDbNoConn::new();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    let written: MVTableId = (-2).into();
+    let untouched: MVTableId = (-3).into();
+
+    let tx_id = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx_id, generate_simple_string_row(written, 1, "1"))
+        .unwrap();
+    conn.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut commit = mvcc_store
+        .commit_tx(tx_id, &conn, crate::MAIN_DB_ID)
+        .unwrap();
+
+    loop {
+        match commit.step(&mvcc_store).unwrap() {
+            IOResult::IO(io) if io.is_explicit_yield() => break,
+            IOResult::IO(io) => io.wait(conn.db.io.as_ref()).unwrap(),
+            IOResult::Done(_) => panic!("commit finished without the injected yield"),
+        }
+    }
+
+    let TransactionState::Preparing(end_ts) = mvcc_store
+        .txs
+        .get(&tx_id)
+        .unwrap()
+        .value()
+        .shared
+        .state
+        .load()
+    else {
+        panic!("the writer should be Preparing");
+    };
+
+    let stamp = |table_id| mvcc_store.table_commit_stamps.last_writer_ts(table_id);
+    assert_eq!(stamp(written), end_ts);
+    assert_eq!(stamp(untouched), 0);
+
+    while let IOResult::IO(io) = commit.step(&mvcc_store).unwrap() {
+        io.wait(conn.db.io.as_ref()).unwrap();
+    }
+
+    assert_eq!(stamp(written), end_ts);
+}
+
+/// The commit stamp of a dropped table goes away with its root page, once no
+/// transaction can still read the table. So an application that creates and
+/// drops tables does not make the map of stamps grow.
+#[test]
+fn test_gc_removes_the_commit_stamp_of_a_dropped_table() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    let dropped: MVTableId = (-50).into();
+    let kept: MVTableId = (-51).into();
+
+    for (table_id, root_page) in [(dropped, 50), (kept, 51)] {
+        mvcc_store.insert_table_id_to_rootpage(table_id, Some(root_page));
+        mvcc_store.table_commit_stamps.get_or_create(table_id);
+    }
+
+    let has_stamp = |table_id| {
+        let stamps = mvcc_store.table_commit_stamps.0.read();
+        stamps.contains_key(&table_id)
+    };
+
+    mvcc_store.retire_rootpage(dropped, 7);
+    mvcc_store.gc_rootpage_entries(6);
+    assert!(has_stamp(dropped), "a transaction can still read the table");
+    mvcc_store.gc_rootpage_entries(7);
+    assert!(!has_stamp(dropped));
+    assert!(has_stamp(kept));
+}
+
+/// The COMMIT check of read ranges sees a change of a key in the window of the
+/// checking transaction (begin_ts 10, end_ts 20): a commit or a Preparing
+/// writer with a timestamp in the window, or a writer with an unknown state.
+/// `AnyChange` sees each change. `KeyExistence` sees only a change of the
+/// existence of the key, so a non-key update is no change. A Preparing writer
+/// can still abort, so `KeyExistence` sees a change if the key changes in one
+/// of the two outcomes.
+#[test]
+fn test_read_check_key_changed() {
+    use super::read_set::CommitCheck::{AnyChange, KeyExistence};
+    use TxTimestampOrID::{Timestamp, TxID};
+    const OWN: u64 = 1;
+    const PREPARING_IN_WINDOW: u64 = 2;
+    const PREPARING_AFTER: u64 = 3;
+    const ACTIVE: u64 = 4;
+    const ABORTED: u64 = 5;
+    const MISSING: u64 = 6;
+    const OTHER_PREPARING_IN_WINDOW: u64 = 7;
+    let db = MvccTestDbNoConn::new();
+    let store = db.get_mvcc_store();
+
+    for (tx_id, state) in [
+        (OWN, TransactionState::Preparing(20)),
+        (PREPARING_IN_WINDOW, TransactionState::Preparing(17)),
+        (OTHER_PREPARING_IN_WINDOW, TransactionState::Preparing(18)),
+        (PREPARING_AFTER, TransactionState::Preparing(22)),
+        (ACTIVE, TransactionState::Active),
+        (ABORTED, TransactionState::Aborted),
+    ] {
+        store.txs.insert(tx_id, new_tx_in(tx_id, 10, state));
+    }
+
+    let checker = store.txs.get(&OWN).unwrap();
+    let checker = checker.value();
+    let version = |begin: Option<TxTimestampOrID>, end: Option<TxTimestampOrID>| RowVersion {
+        id: 1,
+        begin: crate::mvcc::database::PackedTs::pack(begin),
+        end: crate::mvcc::database::PackedTs::pack(end),
+        data: generate_simple_string_row((-2).into(), 1, "x").data,
+        btree_resident: begin.is_none(),
+        materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+    };
+    /// The begin and the end of each version of a chain.
+    type Chain = [(Option<TxTimestampOrID>, Option<TxTimestampOrID>)];
+    let versions_of = |chain: &Chain| -> Vec<RowVersion> {
+        chain
+            .iter()
+            .map(|(begin, end)| version(*begin, *end))
+            .collect()
+    };
+    let changed = |check, chain: &[RowVersion]| store.key_changed(checker, 20, check, chain);
+
+    // A version with a begin that replaced the row of the B-tree, as the DO
+    // UPDATE of an UPSERT writes it. No version has the end of the row of the
+    // B-tree.
+    let existence_changed_by_upsert = |others: &Chain, begin, end| {
+        let mut chain = versions_of(others);
+        chain.push(RowVersion {
+            btree_resident: true,
+            ..version(Some(begin), end)
+        });
+
+        changed(KeyExistence, &chain)
+    };
+    assert!(!existence_changed_by_upsert(&[], Timestamp(15), None));
+    assert!(existence_changed_by_upsert(
+        &[],
+        Timestamp(15),
+        Some(Timestamp(17))
+    ));
+    assert!(existence_changed_by_upsert(
+        &[],
+        Timestamp(15),
+        Some(TxID(PREPARING_IN_WINDOW))
+    ));
+    assert!(!existence_changed_by_upsert(
+        &[],
+        TxID(PREPARING_IN_WINDOW),
+        None
+    ));
+    assert!(!existence_changed_by_upsert(&[], TxID(ACTIVE), None));
+    // The active writer wrote on an old snapshot, after another writer deleted
+    // the row.
+    assert!(existence_changed_by_upsert(
+        &[(None, Some(Timestamp(15)))],
+        TxID(ACTIVE),
+        None
+    ));
+
+    let cases: &[(&str, &Chain, bool, bool)] = &[
+        // (what, chain, AnyChange sees a change, KeyExistence sees a change)
+        (
+            "committed before",
+            &[(Some(Timestamp(5)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted in the window",
+            &[(Some(Timestamp(15)), None)],
+            true,
+            true,
+        ),
+        (
+            "committed after",
+            &[(Some(Timestamp(25)), None)],
+            false,
+            false,
+        ),
+        (
+            "deleted in the window",
+            &[(Some(Timestamp(5)), Some(Timestamp(15)))],
+            true,
+            true,
+        ),
+        (
+            "updated in the window",
+            &[
+                (Some(Timestamp(5)), Some(Timestamp(15))),
+                (Some(Timestamp(15)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "B-tree row deleted in the window",
+            &[(None, Some(Timestamp(15)))],
+            true,
+            true,
+        ),
+        (
+            "B-tree row deleted before",
+            &[(None, Some(Timestamp(5)))],
+            false,
+            false,
+        ),
+        (
+            "inserted by a Preparing writer in the window",
+            &[(Some(TxID(PREPARING_IN_WINDOW)), None)],
+            true,
+            true,
+        ),
+        (
+            "inserted by a Preparing writer after",
+            &[(Some(TxID(PREPARING_AFTER)), None)],
+            false,
+            false,
+        ),
+        (
+            "deleted by a Preparing writer in the window",
+            &[(Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW)))],
+            true,
+            true,
+        ),
+        (
+            "updated by a Preparing writer in the window",
+            &[
+                (Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW))),
+                (Some(TxID(PREPARING_IN_WINDOW)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "updated by a Preparing writer in the window and by a later Preparing writer",
+            &[
+                (Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW))),
+                (Some(TxID(PREPARING_IN_WINDOW)), Some(TxID(PREPARING_AFTER))),
+                (Some(TxID(PREPARING_AFTER)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "deleted in the window, inserted again by a Preparing writer",
+            &[
+                (Some(Timestamp(5)), Some(Timestamp(15))),
+                (Some(TxID(PREPARING_IN_WINDOW)), None),
+            ],
+            true,
+            true,
+        ),
+        (
+            "inserted by an active writer",
+            &[(Some(TxID(ACTIVE)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted by an aborted writer",
+            &[(Some(TxID(ABORTED)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted by an unknown writer",
+            &[(Some(TxID(MISSING)), None)],
+            true,
+            true,
+        ),
+        (
+            "inserted by the checker",
+            &[(Some(TxID(OWN)), None)],
+            false,
+            false,
+        ),
+        (
+            "B-tree row deleted by the checker",
+            &[(None, Some(TxID(OWN)))],
+            false,
+            false,
+        ),
+        (
+            "deleted by one Preparing writer, inserted again by another one",
+            &[
+                (Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW))),
+                (Some(TxID(OTHER_PREPARING_IN_WINDOW)), None),
+            ],
+            true,
+            true,
+        ),
+        (
+            "B-tree row deleted and inserted again before, deleted in the window",
+            &[
+                (None, Some(Timestamp(5))),
+                (Some(Timestamp(6)), Some(Timestamp(7))),
+                (Some(Timestamp(7)), Some(Timestamp(15))),
+            ],
+            true,
+            true,
+        ),
+        (
+            "B-tree row deleted and inserted again before, updated in the window",
+            &[
+                (None, Some(Timestamp(5))),
+                (Some(Timestamp(6)), Some(Timestamp(7))),
+                (Some(Timestamp(7)), Some(Timestamp(15))),
+                (Some(Timestamp(15)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "B-tree row deleted before, inserted in the window",
+            &[(None, Some(Timestamp(5))), (Some(Timestamp(15)), None)],
+            true,
+            true,
+        ),
+        ("rollback garbage", &[(None, None)], false, false),
+    ];
+
+    for (what, chain, versions, existence) in cases {
+        let chain = versions_of(chain);
+        assert_eq!(changed(AnyChange, &chain), *versions, "AnyChange: {what}");
+        assert_eq!(
+            changed(KeyExistence, &chain),
+            *existence,
+            "KeyExistence: {what}"
+        );
+    }
 }
 
 /// Test Hekaton register-and-report: speculative read increments CommitDepCounter
@@ -4172,6 +4915,103 @@ impl Arbitrary for ArbitraryVersionChain {
             ckpt_max,
         }
     }
+}
+
+/// The COMMIT check of an open transaction reads only the versions in memory.
+/// So GC must not change what the check finds, for each LWM at or below the
+/// snapshot of the transaction.
+#[test]
+fn gc_keeps_what_the_commit_check_of_an_open_transaction_finds() {
+    let store = empty_mv_store();
+    let mut removed = 0;
+
+    for seed in 0..20_000 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let ckpt_max = rng.random_range(0..25);
+        let (mut versions, last_ts) = random_history_of_a_key(&mut rng, ckpt_max);
+        let begin_ts = rng.random_range(0..=last_ts);
+        let end_ts = last_ts + 1;
+        let lwm = begin_ts.saturating_sub(rng.random_range(0..4));
+        let passive = rng.random_bool(0.5);
+        let tx = new_tx_in::<crate::alloc::DynAllocator>(
+            1,
+            begin_ts,
+            TransactionState::Preparing(end_ts),
+        );
+        let changes = |versions: &[RowVersion]| {
+            [
+                read_set::CommitCheck::AnyChange,
+                read_set::CommitCheck::KeyExistence,
+            ]
+            .map(|check| store.key_changed(&tx, end_ts, check, versions))
+        };
+        let changes_before = changes(&versions);
+        removed += MvStore::<MvccClock>::gc_version_chain(
+            &mut versions,
+            lwm,
+            ckpt_max,
+            passive,
+            WalPos::STAGED,
+        );
+        assert_eq!(
+            changes(&versions),
+            changes_before,
+            "seed {seed}: begin_ts {begin_ts}, lwm {lwm}, ckpt_max {ckpt_max}, passive {passive}, left {versions:?}"
+        );
+    }
+
+    assert!(removed > 5_000, "GC removed only {removed} versions");
+}
+
+/// The versions of a key that committed transactions inserted, updated and
+/// deleted, and the timestamp of the last of them. The key can have a B-tree
+/// row from before the first of them. A checkpoint wrote each change up to
+/// `ckpt_max`.
+fn random_history_of_a_key(
+    rng: &mut ChaCha8Rng,
+    ckpt_max: u64,
+) -> (RowVersionChain<TursoAllocator>, u64) {
+    let mut versions = Vec::new();
+    let mut push = |begin: Option<u64>, end: Option<u64>| {
+        let pack = |ts: Option<u64>| {
+            crate::mvcc::database::PackedTs::pack(ts.map(TxTimestampOrID::Timestamp))
+        };
+        let last_change = end.or(begin).expect("a version began or ended");
+        versions.push(RowVersion {
+            id: versions.len() as u64,
+            begin: pack(begin),
+            end: pack(end),
+            data: generate_simple_string_row((-2).into(), 1, "history").data,
+            btree_resident: begin.is_none(),
+            materialized_at: if last_change <= ckpt_max {
+                WalPos::from_pair((1, 1))
+            } else {
+                WalPos::ORIGIN
+            },
+        });
+    };
+    // The row that exists now, as the begin of its version. A B-tree row has no
+    // begin.
+    let mut current = rng.random_bool(0.5).then_some(None);
+    let mut ts = 0;
+
+    for _ in 0..rng.random_range(1..7) {
+        ts += rng.random_range(1..4);
+        let row_exists = match current {
+            Some(begin) => {
+                push(begin, Some(ts));
+                rng.random_bool(0.6)
+            }
+            None => true,
+        };
+        current = row_exists.then_some(Some(ts));
+    }
+
+    if let Some(Some(begin)) = current {
+        push(Some(begin), None);
+    }
+
+    (versions.into_iter().try_collect().unwrap(), ts)
 }
 
 /// GC only removes versions — it never synthesizes new ones. For any input chain,

@@ -83,9 +83,29 @@ fn is_conflict(error: &LimboError) -> bool {
     matches!(
         error,
         LimboError::WriteWriteConflict
+            | LimboError::ReadWriteConflict { .. }
             | LimboError::SchemaConflict
             | LimboError::CommitDependencyAborted
     )
+}
+
+#[test]
+fn conflict_in_an_attached_database_names_the_table_of_that_database() {
+    let (main, attached) = main_and_attached();
+    let conn = connect(&main, &attached);
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO m VALUES (1)").unwrap();
+    conn.execute("INSERT INTO x.c VALUES (2)").unwrap();
+    connect(&main, &attached)
+        .execute("DELETE FROM x.p WHERE id = 2")
+        .unwrap();
+
+    let error = conn.execute("COMMIT").unwrap_err();
+
+    assert!(
+        matches!(&error, LimboError::ReadWriteConflict { table: Some(table) } if table == "p"),
+        "{error:?}"
+    );
 }
 
 /// What this test checks: A COMMIT that fails because another transaction
@@ -96,6 +116,11 @@ fn is_conflict(error: &LimboError) -> bool {
 #[test]
 fn commit_that_conflicts_in_the_attached_database_changes_no_database() {
     for (conflict, write, other) in [
+        (
+            "foreign key",
+            "REPLACE INTO x.p VALUES (2)",
+            "INSERT INTO x.c VALUES (2)",
+        ),
         (
             "same row",
             "INSERT INTO x.p VALUES (5)",
