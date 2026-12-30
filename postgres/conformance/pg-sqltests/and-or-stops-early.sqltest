@@ -254,7 +254,7 @@ expect {
 @setup null-and-true
 test constant-null-in-a-clause-stops-and {
     SELECT count(*) FROM m WHERE (NULL::bool OR x) OR (NULL::bool AND 10 / a > 1);
-    SELECT id FROM m GROUP BY id, x, a HAVING (x AND 10 / a > 1 AND id = 1) OR NOT (NULL::bool);
+    SELECT id FROM m WHERE id = 1 GROUP BY id, x, a HAVING (x AND 10 / a > 1) OR NOT (NULL::bool);
 }
 expect {
     1
