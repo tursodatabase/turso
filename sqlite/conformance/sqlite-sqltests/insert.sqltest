@@ -2526,3 +2526,91 @@ expect {
     1200|18018094|8896|1200
     ok
 }
+
+# SQLite ignores the WITH clause of a source with one row, so the row reads the table `c`.
+test insert-one-row-reads-the-table-not-the-cte {
+    CREATE TABLE w(y);
+    CREATE TABLE c(a);
+    INSERT INTO w WITH c AS (SELECT 5) VALUES (5 IN c);
+    INSERT INTO w WITH c AS (SELECT 5) VALUES (EXISTS (SELECT 1 FROM c));
+    INSERT INTO w WITH c AS (SELECT 5) VALUES ((5 IN c) + (SELECT 1));
+    SELECT y FROM w;
+}
+expect {
+    0
+    0
+    1
+}
+
+test insert-one-row-cannot-read-the-cte-of-its-source {
+    CREATE TABLE w(y);
+    INSERT INTO w WITH c AS (SELECT 5) VALUES ((SELECT * FROM c));
+}
+expect error {
+    no such table: c
+}
+
+test insert-two-rows-read-the-cte-of-their-source {
+    CREATE TABLE w(y);
+    INSERT INTO w WITH c AS (SELECT 5) VALUES ((SELECT * FROM c)), (1);
+    SELECT y FROM w;
+}
+expect {
+    5
+    1
+}
+
+test insert-one-row-in-table-function-in-trigger {
+    CREATE TABLE u(a);
+    CREATE TABLE w(y);
+    CREATE TRIGGER tr AFTER INSERT ON u BEGIN
+        INSERT INTO w VALUES (1 IN generate_series(1, 3));
+    END;
+    INSERT INTO u VALUES (7);
+    SELECT y FROM w;
+}
+expect {
+    1
+}
+
+test insert-one-row-aggregate-and-scalar-subquery {
+    CREATE TABLE t(y);
+    INSERT INTO t VALUES (max(1) + (SELECT 1));
+}
+expect error {
+    misuse of aggregate function max()
+}
+
+test insert-one-row-aggregate-in-table {
+    CREATE TABLE u(a);
+    CREATE TABLE t(y);
+    INSERT INTO t VALUES (max(1) IN u);
+}
+expect error {
+    misuse of aggregate function max()
+}
+
+test insert-one-row-reads-its-own-table {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n);
+    INSERT INTO t VALUES ((SELECT count(*) + 10 FROM t), (SELECT max(id) FROM t));
+    INSERT INTO t VALUES ((SELECT max(id) + 1 FROM t), (SELECT max(id) FROM t));
+    SELECT id, n FROM t;
+}
+expect {
+    10|
+    11|10
+}
+
+test insert-one-row-with-limit {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1) LIMIT 0;
+}
+expect error {
+}
+
+test insert-one-row-with-a-subquery-and-order-by {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES ((SELECT 1)) ORDER BY 1;
+}
+expect error {
+}

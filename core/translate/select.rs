@@ -1884,12 +1884,7 @@ fn bind_values(
     connection: &Arc<crate::Connection>,
     is_insert_source: bool,
 ) -> Result<Box<SelectPlan>> {
-    if !order_by.is_empty() {
-        crate::bail_parse_error!("ORDER BY clause is not allowed with VALUES clause");
-    }
-    if limit.is_some() {
-        crate::bail_parse_error!("LIMIT clause is not allowed with VALUES clause");
-    }
+    check_values_has_no_order_or_limit(&order_by, limit.as_ref())?;
     let len = values[0].len();
     if len > crate::types::MAX_COLUMN {
         crate::bail_parse_error!("too many columns in result set");
@@ -1959,6 +1954,20 @@ fn bind_values(
     validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;
 
     Ok(Box::new(plan))
+}
+
+/// Refuses ORDER BY and LIMIT after VALUES, which the parser accepts and SQLite does not.
+pub(super) fn check_values_has_no_order_or_limit(
+    order_by: &[ast::SortedColumn],
+    limit: Option<&ast::Limit>,
+) -> Result<()> {
+    if !order_by.is_empty() {
+        crate::bail_parse_error!("ORDER BY clause is not allowed with VALUES clause");
+    }
+    if limit.is_some() {
+        crate::bail_parse_error!("LIMIT clause is not allowed with VALUES clause");
+    }
+    Ok(())
 }
 
 pub(super) fn first_aggregate_without_over_clause<'a>(
