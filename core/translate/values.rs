@@ -5,10 +5,9 @@ use crate::translate::result_row::{
     emit_columns_to_destination, emit_offset, emit_result_row_and_limit,
 };
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{to_u32, IdxInsertFlags, InsertFlags, Insn};
+use crate::vdbe::insn::{to_u32, InsertFlags, Insn};
 use crate::vdbe::BranchOffset;
 use crate::Result;
-use compact_str::CompactString;
 
 pub(super) fn emit_values(
     program: &mut ProgramBuilder,
@@ -207,13 +206,11 @@ fn emit_values_to_destination(
                 subtype_clear_count: row_len,
             });
         }
-        QueryDestination::EphemeralIndex { .. } => {
-            emit_values_to_index(program, plan, start_reg, row_len)?;
-        }
         QueryDestination::EphemeralTable { .. } => {
             emit_values_to_table(program, plan, start_reg, row_len);
         }
-        destination @ QueryDestination::RecursiveCteQueue { .. } => {
+        destination @ (QueryDestination::EphemeralIndex { .. }
+        | QueryDestination::RecursiveCteQueue { .. }) => {
             emit_columns_to_destination(program, destination, start_reg, row_len)?;
         }
         QueryDestination::ExistsSubqueryResult { result_reg } => {
@@ -230,104 +227,6 @@ fn emit_values_to_destination(
             unreachable!("RowSet query destination should not be used in values emission")
         }
         QueryDestination::Unset => unreachable!("Unset query destination should not be reached"),
-    }
-    Ok(())
-}
-
-fn emit_values_to_index(
-    program: &mut ProgramBuilder,
-    plan: &SelectPlan,
-    start_reg: usize,
-    row_len: usize,
-) -> Result<()> {
-    let (cursor_id, index, affinity_str, is_delete) = match &plan.query_destination {
-        QueryDestination::EphemeralIndex {
-            cursor_id,
-            index,
-            affinity_str,
-            is_delete,
-        } => (cursor_id, index, affinity_str, is_delete),
-        _ => unreachable!(),
-    };
-
-    if row_len != index.columns.len() {
-        crate::bail_corrupt_error!(
-            "VALUES column count {} does not match index column count {}",
-            row_len,
-            index.columns.len()
-        );
-    }
-
-    if *is_delete {
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs: row_len,
-            cursor_id: *cursor_id,
-            raise_error_if_no_matching_entry: false,
-        });
-    } else {
-        let record_reg = program.alloc_register();
-
-        // Seek indexes may reorder key columns relative to the subquery result
-        // column layout, so materialized VALUES rows must be reordered to match
-        // the index key definition before insertion.
-        let needs_reorder = index
-            .columns
-            .iter()
-            .enumerate()
-            .any(|(idx_pos, col)| col.pos_in_table != idx_pos);
-        let extra_for_rowid = usize::from(index.ephemeral && index.has_rowid);
-
-        let (record_start, record_count) = if needs_reorder || extra_for_rowid != 0 {
-            let record_count = row_len + extra_for_rowid;
-            let record_start = program.alloc_registers(record_count);
-
-            if needs_reorder {
-                for (idx_pos, idx_col) in index.columns.iter().enumerate() {
-                    program.emit_insn(Insn::Copy {
-                        src_reg: start_reg + idx_col.pos_in_table,
-                        dst_reg: record_start + idx_pos,
-                        extra_amount: 0,
-                    });
-                }
-            } else {
-                for i in 0..row_len {
-                    program.emit_insn(Insn::Copy {
-                        src_reg: start_reg + i,
-                        dst_reg: record_start + i,
-                        extra_amount: 0,
-                    });
-                }
-            }
-
-            if extra_for_rowid != 0 {
-                program.emit_insn(Insn::Sequence {
-                    cursor_id: *cursor_id,
-                    target_reg: record_start + row_len,
-                });
-            }
-
-            (record_start, record_count)
-        } else {
-            (start_reg, row_len)
-        };
-
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(record_start),
-            count: to_u32(record_count),
-            dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().into()),
-            affinity_str: affinity_str
-                .as_ref()
-                .map(|s| CompactString::from(s.as_str())),
-        });
-        program.emit_insn(Insn::IdxInsert {
-            cursor_id: *cursor_id,
-            record_reg,
-            unpacked_start: None,
-            unpacked_count: None,
-            flags: IdxInsertFlags::new().no_op_duplicate(),
-        });
     }
     Ok(())
 }
