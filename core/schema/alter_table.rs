@@ -313,22 +313,38 @@ mod rename_column_view {
                     return Ok(None);
                 }
 
-                let new_sql = if sql_changed {
-                    let new_stmt = ast::Stmt::CreateView {
-                        temporary,
-                        if_not_exists,
-                        view_name,
-                        columns: view_columns,
-                        select: select.clone(),
-                    };
-                    new_stmt.to_string()
-                } else {
-                    view_sql.to_string()
+                if !sql_changed {
+                    return Ok(Some(RewrittenView {
+                        sql: view_sql.to_string(),
+                        select_stmt: select,
+                        columns: final_columns,
+                    }));
+                }
+                let new_sql = ast::Stmt::CreateView {
+                    temporary,
+                    if_not_exists,
+                    view_name,
+                    columns: view_columns,
+                    select,
+                }
+                .to_string();
+                // The parser names a result column without an alias by its
+                // text (ast::As::ImplicitColumnName), and the rename does not
+                // change that name, as `c + 1` in `SELECT c + 1 FROM t`. So
+                // the view in memory takes the SELECT of the new text, as a
+                // load of the schema reads it.
+                let Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
+                    select: select_stmt,
+                    ..
+                })) = crate::dialect::parse_statement(self.dialect, &new_sql).map_err(|e| {
+                    LimboError::ParseError(format!("failed to parse view SQL: {e}"))
+                })?
+                else {
+                    panic!("the text of a CREATE VIEW statement is no CREATE VIEW: {new_sql}");
                 };
-
                 Ok(Some(RewrittenView {
                     sql: new_sql,
-                    select_stmt: select,
+                    select_stmt,
                     columns: final_columns,
                 }))
             })();

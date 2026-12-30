@@ -2652,6 +2652,23 @@ expect {
     b
 }
 
+# A column of a view without an alias takes its name from its text. So the
+# rename changes the name of such a column when it changes its text, and a
+# query of the view finds the column by its new name, as in SQLite.
+test rename-column-gives-a-view-column-without-an-alias-its-new-text {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT a + 1, b FROM t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT "q + 1" FROM v;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    2
+    q + 1
+    b
+}
+
 # A side of the join that reads the column from a subquery stops the rename
 # too, as in SQLite.
 test rename-column-refuses-a-column-that-a-using-clause-of-a-view-names {
