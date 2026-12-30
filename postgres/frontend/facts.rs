@@ -78,7 +78,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
-        converts_new_row_before_checks: true,
+        converts_new_row_before_constraints: true,
         update_evaluates_every_check: true,
         constraint_errors_show_values: true,
         // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the

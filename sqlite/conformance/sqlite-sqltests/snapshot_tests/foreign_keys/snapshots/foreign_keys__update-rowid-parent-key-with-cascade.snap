@@ -30,7 +30,7 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   13        Column          1   1   6                      0  r[6]=p_rowid.v
   14        RowId           1   8   0                      0  r[8]=p_rowid.rowid
   15        Column          1   1   9                      0  r[9]=p_rowid.v
-  16        Eq              7   4  19  Binary              0  if r[7]==r[4] goto 19
+  16        Eq              7   4  20  Binary              0  if r[7]==r[4] goto 20
   17        NotExists       1  19   7                      0
   18        Halt         1555   0   0  p_rowid.id          0  ABORT
   19        NotExists       1  74   4                      0

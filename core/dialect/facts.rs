@@ -199,7 +199,7 @@ pub struct WriteFacts {
     /// the row, and a value that its conversion turns into NULL fails the NOT NULL check. SQLite
     /// converts the row at a later point, which depends on the table and on the statement (see
     /// `row_conversion`).
-    pub converts_new_row_before_checks: bool,
+    pub converts_new_row_before_constraints: bool,
 
     /// Whether an UPDATE, also the DO UPDATE of an upsert, evaluates every CHECK constraint of
     /// the new row. PostgreSQL does (ExecConstraints). SQLite evaluates only the CHECK
@@ -298,7 +298,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
-        converts_new_row_before_checks: false,
+        converts_new_row_before_constraints: false,
         update_evaluates_every_check: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,

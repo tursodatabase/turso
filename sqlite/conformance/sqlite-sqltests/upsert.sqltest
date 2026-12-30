@@ -2169,3 +2169,33 @@ expect {
     1|x|text|1|integer|text,integer
     2|4|text|5|integer|
 }
+
+# A CHECK that DO UPDATE evaluates reads the converted row, so the types of the
+# new row are checked before the conflict of its new rowid.
+test upsert-do-update-check-constraint-type-check-before-rowid-conflict {
+    CREATE TABLE uk (id INTEGER PRIMARY KEY, a INT CHECK (a > 0), b INT) STRICT;
+    INSERT INTO uk VALUES (1, 1, 1), (2, 2, 2);
+    INSERT INTO uk VALUES (2, 5, 5) ON CONFLICT (id) DO UPDATE SET id = 1, b = 'x', a = 7;
+}
+expect error {
+    cannot store TEXT value in INT column uk.b
+}
+
+test upsert-do-update-unchanged-column-check-keeps-rowid-conflict-first {
+    CREATE TABLE uu (id INTEGER PRIMARY KEY, a INT CHECK (a > 0), b INT) STRICT;
+    INSERT INTO uu VALUES (1, 1, 1), (2, 2, 2);
+    INSERT INTO uu VALUES (2, 5, 5) ON CONFLICT (id) DO UPDATE SET id = 1, b = 'x';
+}
+expect error {
+    UNIQUE constraint failed: uu.id
+}
+
+test upsert-do-update-check-reads-converted-value {
+    CREATE TABLE ut (id INTEGER PRIMARY KEY, a INT CHECK (typeof(a) = 'integer'));
+    INSERT INTO ut VALUES (1, 1);
+    INSERT INTO ut VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = '7';
+    SELECT * FROM ut;
+}
+expect {
+    1|7
+}

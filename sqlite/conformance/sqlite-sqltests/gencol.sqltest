@@ -7163,3 +7163,69 @@ expect {
     7.0|7.0|7.0
     ok
 }
+
+# A VIRTUAL generated column alone is also checked before the rowid conflict,
+# so a conflict does not skip its wrong type.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_only_virtual_type_check_before_insert_rowid_conflict {
+    CREATE TABLE t7(id INTEGER PRIMARY KEY, a TEXT, h INT AS (a)) STRICT;
+    INSERT INTO t7(id, a) VALUES (1, '1');
+    INSERT OR IGNORE INTO t7(id, a) VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INT column t7.h
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_only_virtual_type_check_before_update_rowid_conflict {
+    CREATE TABLE t8(id INTEGER PRIMARY KEY, a TEXT, h INT AS (a)) STRICT;
+    INSERT INTO t8(id, a) VALUES (1, '1'), (2, '2');
+    UPDATE OR IGNORE t8 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t8.h
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_only_virtual_type_check_before_do_update_rowid_conflict {
+    CREATE TABLE t9(id INTEGER PRIMARY KEY, a TEXT, h INT AS (a)) STRICT;
+    INSERT INTO t9(id, a) VALUES (1, '1'), (2, '2');
+    INSERT INTO t9(id, a) VALUES (2, '2') ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t9.h
+}
+
+# The types of the VIRTUAL generated columns are checked before the NOT NULL
+# constraints of the generated columns.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_generated_not_null {
+    CREATE TABLE t10(a ANY, b ANY, v INT AS (a), n INT AS (b) NOT NULL) STRICT;
+    INSERT OR IGNORE INTO t10(a, b) VALUES ('x', NULL);
+}
+expect error {
+    cannot store TEXT value in INT column t10.v
+}
+
+# BEFORE triggers do not change the order of the type checks: the VIRTUAL
+# generated columns come before the STORED ones.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_stored_with_before_insert_trigger {
+    CREATE TABLE t11(id INTEGER PRIMARY KEY, a ANY, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    CREATE TRIGGER t11_before BEFORE INSERT ON t11 BEGIN SELECT 1; END;
+    INSERT INTO t11(a) VALUES ('x');
+}
+expect error {
+    cannot store TEXT value in INT column t11.h
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_stored_with_before_update_trigger {
+    CREATE TABLE t12(id INTEGER PRIMARY KEY, a ANY, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    CREATE TRIGGER t12_before BEFORE UPDATE ON t12 BEGIN SELECT 1; END;
+    INSERT INTO t12(a) VALUES (1);
+    UPDATE t12 SET a = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t12.h
+}

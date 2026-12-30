@@ -2590,7 +2590,7 @@ fn emit_check_constraint_bytecode(
 #[expect(clippy::too_many_arguments)]
 pub(super) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
-    check_constraints: &[CheckConstraint],
+    check_constraints: impl IntoIterator<Item = &'a CheckConstraint>,
     resolver: &mut Resolver,
     table: &BTreeTable,
     rowid_reg: usize,
@@ -2600,14 +2600,22 @@ pub(super) fn emit_check_constraints<'a>(
     skip_row_label: BranchOffset,
     referenced_tables: &TableReferences,
 ) -> Result<()> {
-    if connection.check_constraints_ignored() || check_constraints.is_empty() {
+    if connection.check_constraints_ignored() {
         return Ok(());
     }
     let target = &referenced_tables.joined_tables()[0];
-    let mut bound_checks = Vec::with_capacity(check_constraints.len());
-    for check in check_constraints {
-        let expr = bound_to_table(check.bound_expr(), target.internal_id);
-        bound_checks.push((check, expr));
+    let bound_checks: Vec<_> = check_constraints
+        .into_iter()
+        .map(|check| {
+            (
+                check,
+                bound_to_table(check.bound_expr(), target.internal_id),
+            )
+        })
+        .collect();
+
+    if bound_checks.is_empty() {
+        return Ok(());
     }
     with_columns_in_registers(
         program,

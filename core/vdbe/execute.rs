@@ -2636,7 +2636,7 @@ pub(super) fn op_type_check(
         TypeCheck {
             start_reg,
             count,
-            check_generated,
+            columns,
             table_reference,
         },
         insn
@@ -2644,7 +2644,7 @@ pub(super) fn op_type_check(
     assert!(table_reference.is_strict);
     table_reference.columns().iter().enumerate().try_for_each(
         |(column_idx, col)| -> Result<(), LimboError> {
-            if col.is_generated() && !check_generated {
+            if !columns.contains(col) {
                 return Ok(());
             }
             let offset = table_reference.logical_to_physical_column(column_idx);

@@ -3083,15 +3083,8 @@ fn emit_strict_column_conversion(
         &rewritten_table,
         start_reg,
         layout,
-        crate::translate::emitter::new_values::StatementValues::Part,
-    )?;
-    program.emit_insn(Insn::TypeCheck {
-        start_reg,
-        count: layout.num_non_virtual_cols(),
-        check_generated: false,
-        table_reference: rewritten_table,
-    });
-    Ok(())
+        crate::translate::emitter::new_values::StatementValues::Given,
+    )
 }
 
 #[expect(clippy::too_many_arguments)]

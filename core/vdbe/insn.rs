@@ -27,6 +27,28 @@ use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
 
+/// The columns of a row whose types an `Insn::TypeCheck` checks. EXPLAIN
+/// prints the number of the variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeCheckColumns {
+    /// The columns that are not generated.
+    Given = 0,
+    All = 1,
+    VirtualGenerated = 2,
+    ExceptVirtualGenerated = 3,
+}
+
+impl TypeCheckColumns {
+    pub(crate) fn contains(self, column: &Column) -> bool {
+        match self {
+            Self::Given => !column.is_generated(),
+            Self::All => true,
+            Self::VirtualGenerated => column.is_virtual_generated(),
+            Self::ExceptVirtualGenerated => !column.is_virtual_generated(),
+        }
+    }
+}
+
 /// What `Insn::Halt` does when it stops a statement with an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HaltAction {
@@ -1107,10 +1129,9 @@ pub enum Insn {
     },
 
     TypeCheck {
-        start_reg: usize, // P1
-        count: usize,     // P2
-        /// Check generated columns after their values have been computed.
-        check_generated: bool, // P3
+        start_reg: usize,                 // P1
+        count: usize,                     // P2
+        columns: TypeCheckColumns,        // P3
         table_reference: Arc<BTreeTable>, // P4
     },
 
