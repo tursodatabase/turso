@@ -87,6 +87,16 @@ DELETE FROM accounts WHERE balance < 0;
 ROLLBACK;
 ```
 
+<Info>
+A `SELECT` on the same connection that is between two rows continues after a `ROLLBACK`, a `ROLLBACK TO` or a failed statement, if it can find its row again. Otherwise its next step returns `SQLITE_ABORT`. This happens in these cases:
+
+- The transaction that is rolled back, fully or to a savepoint, changed the schema of the database that the `SELECT` reads.
+- An index key of the `SELECT` is too large for one page.
+- The `SELECT` waits for a page read. A write to the table that the `SELECT` reads also has this effect then.
+
+A `SELECT` between two rows also returns `SQLITE_ABORT` without a rollback, if a checkpoint runs or a different connection commits, and another statement of this connection then starts a new transaction.
+</Info>
+
 ## Errors Inside a Transaction
 
 When a statement inside an explicit transaction fails, only that statement is undone: the transaction stays open with all earlier changes intact, and you choose whether to COMMIT the rest or ROLLBACK everything. This matches SQLite.
