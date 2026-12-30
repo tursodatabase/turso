@@ -3125,7 +3125,8 @@ impl BTreeCursor {
                     // Reuse the cell payload buffer to avoid allocations
                     let mut payload = take_vec(&mut self.reusable_cell_payload);
                     payload.clear();
-                    let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
+                    let needed_capacity =
+                        cell_buffer_capacity(record.get_payload().len(), usable_space);
                     if payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
                             CellPayload,
@@ -6359,7 +6360,8 @@ impl BTreeCursor {
                     // that the fill does not grow the buffer again.
                     let mut new_payload = take_vec(&mut self.reusable_cell_payload);
                     new_payload.clear();
-                    let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
+                    let needed_capacity =
+                        cell_buffer_capacity(record.get_payload().len(), self.usable_space());
                     if new_payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
                             CellPayload,
@@ -11151,6 +11153,13 @@ enum CopyDataState {
     Copy,
     /// Allocate a new overflow page if we couldn't fit all data to the current page.
     AllocateOverflowPage,
+}
+
+/// The room that the buffer of a new cell needs for a record of `record_len` bytes. The cell
+/// keeps at most one page of the record: [fill_cell_payload] copies the rest directly to
+/// overflow pages.
+fn cell_buffer_capacity(record_len: usize, usable_space: usize) -> usize {
+    record_len.min(usable_space) + MAX_CELL_HEADER
 }
 
 /// Fill in the cell payload with the record.
