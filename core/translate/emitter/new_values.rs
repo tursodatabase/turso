@@ -1,5 +1,6 @@
 use std::num::NonZeroUsize;
 
+use crate::ast::{Expr, ResolveType};
 use crate::schema::{BTreeTable, Column, ColumnLayout};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::{Insn, TypeCheckColumns};
@@ -23,6 +24,47 @@ impl StatementValues {
             Self::Stored
         } else {
             Self::Given
+        }
+    }
+}
+
+/// The two passes of the NOT NULL checks of a new row, as in
+/// sqlite3GenerateConstraintChecks. Between them, the statement converts each
+/// DEFAULT that the first pass put in the row, and computes the generated
+/// columns again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::translate) enum NotNullPass {
+    /// Checks the columns that are not generated. A check that REPLACEs puts
+    /// the DEFAULT of the column in place of a NULL.
+    First,
+    /// Checks the generated columns, and the columns that can hold a DEFAULT of
+    /// the first pass: a DEFAULT can be NULL, which aborts the statement.
+    Second,
+}
+
+impl NotNullPass {
+    /// Whether this pass checks `column`, whose NOT NULL constraint has the
+    /// conflict resolution `on_conflict`.
+    pub(in crate::translate) fn checks(self, column: &Column, on_conflict: ResolveType) -> bool {
+        match self {
+            Self::First => !column.is_generated(),
+            Self::Second => {
+                column.is_generated() || null_replacement(column, on_conflict).is_some()
+            }
+        }
+    }
+}
+
+/// The DEFAULT that the NOT NULL check of `column` puts in place of a NULL, if
+/// it does so.
+pub(in crate::translate) fn null_replacement(
+    column: &Column,
+    on_conflict: ResolveType,
+) -> Option<&Expr> {
+    match on_conflict {
+        ResolveType::Replace => column.bound_default(),
+        ResolveType::Rollback | ResolveType::Abort | ResolveType::Fail | ResolveType::Ignore => {
+            None
         }
     }
 }

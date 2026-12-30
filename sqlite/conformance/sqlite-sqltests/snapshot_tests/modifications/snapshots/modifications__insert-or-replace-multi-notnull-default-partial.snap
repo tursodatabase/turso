@@ -24,9 +24,9 @@ addr  opcode         p1  p2  p3  p4               p5  comment
    9  NewRowid        0   2   0                    0  r[2]=rowid
   10  NotNull         4  12   0                    0  r[4]!=NULL -> goto 12
   11  Integer        42   4   0                    0  r[4]=42
-  12  HaltIfNull   1299   0   4  t_defaults.val    0  ABORT
-  13  NotNull         5  15   0                    0  r[5]!=NULL -> goto 15
-  14  String8         0   5   0  unnamed           0  r[5]='unnamed'
+  12  NotNull         5  14   0                    0  r[5]!=NULL -> goto 14
+  13  String8         0   5   0  unnamed           0  r[5]='unnamed'
+  14  HaltIfNull   1299   0   4  t_defaults.val    0  ABORT
   15  HaltIfNull   1299   0   5  t_defaults.name   0  ABORT
   16  Affinity        3   3   0                    0  r[3..6] = D, D, B
   17  NotExists       0  21   2                    0

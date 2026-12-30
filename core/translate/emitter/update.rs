@@ -1,8 +1,8 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::new_values::{
     emit_final_conversion, emit_generated_column_type_checks, emit_input_conversion,
-    emit_virtual_column_type_check, plan_conversion, ConversionFacts, FinalConversion,
-    StatementValues,
+    emit_virtual_column_type_check, null_replacement, plan_conversion, ConversionFacts,
+    FinalConversion, NotNullPass, StatementValues,
 };
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -638,71 +638,37 @@ struct CdcUpdateRegisters {
     new_value: usize,
 }
 
-/// Emit the VDBE instructions that enforce a `NOT NULL` constraint on the
-/// value currently in `target_reg`, honoring the UPDATE's OR conflict clause:
-///
-/// - `OR IGNORE`: branch to `skip_row_label` when the value is NULL, leaving
-///   the existing row untouched.
-/// - `OR REPLACE`: if the column has a DEFAULT, evaluate it into `target_reg`;
-///   otherwise halt with `SQLITE_CONSTRAINT_NOTNULL`.
-/// - everything else (ABORT/ROLLBACK/FAIL, or the default): halt with
-///   `SQLITE_CONSTRAINT_NOTNULL`.
-#[expect(clippy::too_many_arguments)]
+/// Emits the check of a NOT NULL constraint on the value in `target_reg`.
+/// IGNORE jumps to `skip_row_label` when the value is NULL, which leaves the
+/// row as it is. The other resolutions halt, also REPLACE: the value is then
+/// NULL although the check already put the DEFAULT in its place, or the column
+/// has no DEFAULT.
 fn emit_notnull_constraint_check(
     program: &mut ProgramBuilder,
-    table_references: &TableReferences,
     target_reg: usize,
     table_column: &Column,
     table_name: &str,
     or_conflict: ResolveType,
     skip_row_label: BranchOffset,
-    resolver: &Resolver,
-) -> crate::Result<()> {
-    let description = || compact_str::format_compact!("{}.{}", table_name, table_column.name);
-    match or_conflict {
-        ResolveType::Ignore => {
-            program.emit_insn(Insn::IsNull {
-                reg: target_reg,
-                target_pc: skip_row_label,
-            });
-        }
-        ResolveType::Replace => {
-            if let Some(default_expr) = table_column.bound_default() {
-                let continue_label = program.allocate_label();
-                program.emit_insn(Insn::NotNull {
-                    reg: target_reg,
-                    target_pc: continue_label,
-                });
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(table_references),
-                    default_expr,
-                    target_reg,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-                program.preassign_label_to_next_insn(continue_label);
-            }
-        }
-        _ => {}
-    }
-    if !matches!(or_conflict, ResolveType::Ignore) {
-        // The value must still satisfy NOT NULL, whether it is the original
-        // (non-null) value or the substituted default: a column may declare
-        // DEFAULT (NULL), so substituting the default does not resolve the
-        // violation and SQLite aborts.
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(
-                table_name,
-                &table_column.name,
-            ))),
-            target_reg,
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: description(),
-            on_error: crate::error::ErrorAction::from_resolve_type(or_conflict),
+) {
+    if or_conflict == ResolveType::Ignore {
+        program.emit_insn(Insn::IsNull {
+            reg: target_reg,
+            target_pc: skip_row_label,
         });
+        return;
     }
-    Ok(())
+
+    program.emit_insn(Insn::HaltIfNull {
+        constraint_info: Some(Box::new(ConstraintInfo::not_null(
+            table_name,
+            &table_column.name,
+        ))),
+        target_reg,
+        err_code: SQLITE_CONSTRAINT_NOTNULL,
+        description: compact_str::format_compact!("{}.{}", table_name, table_column.name),
+        on_error: crate::error::ErrorAction::from_resolve_type(or_conflict),
+    });
 }
 
 /// This UPDATE as the statement that fires the triggers of `btree_table`,
@@ -746,7 +712,6 @@ fn emit_update_column_values<'a>(
     t_ctx: &mut TranslateCtx<'a>,
     skip_set_clauses: bool,
     skip_row_label: BranchOffset,
-    skip_notnull_checks: bool,
     columns_modified_by_triggers: &ColumnMask,
 ) -> crate::Result<bool> {
     let mut table_column_was_read = false;
@@ -812,7 +777,6 @@ fn emit_update_column_values<'a>(
                     if table_column.is_rowid_alias() && !key_may_be_generated {
                         emit_notnull_constraint_check(
                             program,
-                            table_references,
                             rowid_set_clause_reg,
                             table_column,
                             column_ctx.table_name,
@@ -821,8 +785,7 @@ fn emit_update_column_values<'a>(
                                 table_column,
                             ),
                             skip_row_label,
-                            &t_ctx.resolver,
-                        )?;
+                        );
                     }
                     program.emit_insn(Insn::MustBeInt {
                         reg: rowid_set_clause_reg,
@@ -837,10 +800,16 @@ fn emit_update_column_values<'a>(
                     // compute the value again.
                     let overwritten = if columns_modified_by_triggers.get(idx) {
                         Some(NoConstantOptReason::TriggerAssignment)
-                    } else if notnull_check_can_replace_null(
-                        column_ctx.statement_or_conflict,
-                        table_column,
-                    ) {
+                    } else if table_column.notnull()
+                        && null_replacement(
+                            table_column,
+                            notnull_conflict_resolution(
+                                column_ctx.statement_or_conflict,
+                                table_column,
+                            ),
+                        )
+                        .is_some()
+                    {
                         Some(NoConstantOptReason::RegisterReuse)
                     } else {
                         None
@@ -863,44 +832,6 @@ fn emit_update_column_values<'a>(
                             target_reg,
                             &t_ctx.resolver,
                         )?;
-                    }
-                    if table_column.notnull() && !skip_notnull_checks {
-                        emit_notnull_constraint_check(
-                            program,
-                            table_references,
-                            target_reg,
-                            table_column,
-                            column_ctx.table_name,
-                            notnull_conflict_resolution(
-                                column_ctx.statement_or_conflict,
-                                table_column,
-                            ),
-                            skip_row_label,
-                            &t_ctx.resolver,
-                        )?;
-                    }
-                }
-
-                if let Some(CdcUpdateRegisters {
-                    change_flag,
-                    new_value,
-                }) = column_ctx.cdc_update_registers(idx, table_column)
-                {
-                    program.emit_bool(true, change_flag);
-                    program.mark_last_insn_constant();
-                    let mut updated = false;
-                    if let Some(ddl_query_for_cdc_update) = column_ctx.cdc_update_alter_statement {
-                        if table_column.name == "sql" {
-                            program.emit_string8(ddl_query_for_cdc_update.to_string(), new_value);
-                            updated = true;
-                        }
-                    }
-                    if !updated {
-                        program.emit_insn(Insn::Copy {
-                            src_reg: target_reg,
-                            dst_reg: new_value,
-                            extra_amount: 0,
-                        });
                     }
                 }
             }
@@ -952,21 +883,6 @@ fn emit_update_column_values<'a>(
                     // no-op
                 }
             }
-
-            // emit_cdc_updates_of_computed_columns records a column that a
-            // trigger sets.
-            if let Some(CdcUpdateRegisters {
-                change_flag,
-                new_value,
-            }) = column_ctx
-                .cdc_update_registers(idx, table_column)
-                .filter(|_| !columns_modified_by_triggers.get(idx))
-            {
-                program.emit_bool(false, change_flag);
-                program.mark_last_insn_constant();
-                program.emit_null(new_value, None);
-                program.mark_last_insn_constant();
-            }
         }
     }
     Ok(table_column_was_read)
@@ -982,66 +898,71 @@ fn notnull_conflict_resolution(
         .unwrap_or(ResolveType::Abort)
 }
 
-/// Whether the NOT NULL check of a column can put its DEFAULT in place of a
-/// NULL.
-fn notnull_check_can_replace_null(
-    statement_or_conflict: Option<ResolveType>,
-    table_column: &Column,
-) -> bool {
-    table_column.notnull()
-        && table_column.bound_default().is_some()
-        && matches!(
-            notnull_conflict_resolution(statement_or_conflict, table_column),
-            ResolveType::Replace
-        )
-}
-
-/// Emit NOT NULL constraint checks for the columns the UPDATE changes, for the cases
-/// where they must run later than the first `emit_update_column_values` call:
-/// after BEFORE triggers have fired, or after the STRICT type check.
-///
-/// The checks run in passes, as in INSERT: first the columns the SET clauses
-/// change, because OR REPLACE puts a column's DEFAULT in place of a NULL there,
-/// then the generated columns, once they are computed again from those values.
-/// `include_column` picks the columns of the pass.
-///
-/// Returns whether a check of the pass can put a DEFAULT in place of a NULL.
-/// The row was converted to the types of its columns before these checks, so
-/// the caller must then convert it again before a later step reads the DEFAULT.
-fn emit_deferred_notnull_checks<'a>(
+/// Emits one pass of the NOT NULL checks of the columns that the UPDATE
+/// changes. Returns whether a check of the pass can put a DEFAULT in place of a
+/// NULL. The caller converts the DEFAULT to the type of its column.
+fn emit_notnull_checks(
     program: &mut ProgramBuilder,
-    table_references: &mut TableReferences,
-    target_table: &Arc<JoinedTable>,
+    table_references: &TableReferences,
     column_ctx: &UpdateColumnCtx<'_>,
     skip_row_label: BranchOffset,
-    t_ctx: &mut TranslateCtx<'a>,
-    include_column: impl Fn(&Column) -> bool,
+    resolver: &Resolver,
+    pass: NotNullPass,
 ) -> crate::Result<bool> {
-    let mut can_replace_null = false;
+    let mut replaces_null = false;
 
-    for (idx, table_column) in target_table.table.columns().iter().enumerate() {
-        if !table_column.notnull() || table_column.is_rowid_alias() {
+    for (idx, table_column) in column_ctx.target_table.table.columns().iter().enumerate() {
+        if !table_column.notnull()
+            || table_column.is_rowid_alias()
+            || !column_ctx.affected_columns.get(idx)
+        {
             continue;
         }
-        if !column_ctx.affected_columns.get(idx) || !include_column(table_column) {
+
+        let or_conflict =
+            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column);
+
+        if !pass.checks(table_column, or_conflict) {
             continue;
         }
+
         let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
-        can_replace_null |=
-            notnull_check_can_replace_null(column_ctx.statement_or_conflict, table_column);
+
+        let replacement = match pass {
+            NotNullPass::First => null_replacement(table_column, or_conflict),
+            NotNullPass::Second => None,
+        };
+
+        if let Some(default_expr) = replacement {
+            let not_null = program.allocate_label();
+            program.emit_insn(Insn::NotNull {
+                reg: target_reg,
+                target_pc: not_null,
+            });
+            translate_expr_no_constant_opt(
+                program,
+                Some(table_references),
+                default_expr,
+                target_reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            program.preassign_label_to_next_insn(not_null);
+            replaces_null = true;
+            continue;
+        }
+
         emit_notnull_constraint_check(
             program,
-            table_references,
             target_reg,
             table_column,
             column_ctx.table_name,
-            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column),
+            or_conflict,
             skip_row_label,
-            &t_ctx.resolver,
-        )?;
+        );
     }
 
-    Ok(can_replace_null)
+    Ok(replaces_null)
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
@@ -1308,13 +1229,6 @@ fn emit_update_insns<'a>(
             statement_or_conflict,
         )
     });
-    // A BEFORE UPDATE trigger can change the row before constraint checks run,
-    // so NOT NULL checks on SET-clause columns are deferred until after those
-    // triggers fire (see emit_deferred_notnull_checks below). AFTER triggers
-    // run once the row is already written and do not affect this ordering, so
-    // they must not defer the checks. Skipping the inline check for any update
-    // trigger, but only re-emitting it when a BEFORE trigger exists, would drop
-    // the NOT NULL check entirely for a table that has only AFTER triggers.
     let before_update_triggers = match &firing {
         Some(firing) => t_ctx.resolver.triggers().of(firing, TriggerTime::Before)?,
         None => FiringTriggers::default(),
@@ -1352,13 +1266,6 @@ fn emit_update_insns<'a>(
     let converts_before_not_null =
         conversion_plan.is_some_and(|plan| plan.converts_before_not_null);
 
-    let has_generated_columns = target_btree
-        .as_deref()
-        .is_some_and(BTreeTable::has_generated_columns);
-    // The NOT NULL checks of the SET values wait for the steps that come before
-    // them.
-    let defers_notnull_checks = has_before_triggers || has_generated_columns;
-
     let table_column_was_read = emit_update_column_values(
         program,
         table_references,
@@ -1367,7 +1274,6 @@ fn emit_update_insns<'a>(
         t_ctx,
         skip_set_clauses,
         skip_row_label,
-        defers_notnull_checks,
         columns_modified_by_triggers,
     )?;
 
@@ -1513,7 +1419,6 @@ fn emit_update_insns<'a>(
     if target_table.table.btree().is_some() && has_before_triggers {
         let skip_set_clauses = true;
         // Re-read non-SET columns (triggers may have changed them).
-        // NOT NULL checks are NOT skipped here — they cover non-SET columns.
         emit_update_column_values(
             program,
             table_references,
@@ -1522,7 +1427,6 @@ fn emit_update_insns<'a>(
             t_ctx,
             skip_set_clauses,
             skip_row_label,
-            false,
             columns_modified_by_triggers,
         )?;
     }
@@ -1631,22 +1535,20 @@ fn emit_update_insns<'a>(
         // NOT NULL violation.
         compute_generated(program, &t_ctx.resolver)?;
 
-        let can_replace_null = defers_notnull_checks
-            && emit_deferred_notnull_checks(
-                program,
-                table_references,
-                &target_table,
-                &column_ctx,
-                skip_row_label,
-                t_ctx,
-                |column| !column.is_generated(),
-            )?;
+        let replaces_null = emit_notnull_checks(
+            program,
+            table_references,
+            &column_ctx,
+            skip_row_label,
+            &t_ctx.resolver,
+            NotNullPass::First,
+        )?;
 
         // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), the row is
         // converted again after all the NOT NULL checks, so a NOT NULL error
         // comes before the type error of a DEFAULT. Then the generated columns
         // are computed again, because they can read the DEFAULT.
-        if converts_before_not_null && can_replace_null {
+        if converts_before_not_null && replaces_null {
             emit_input_conversion(
                 program,
                 &t_ctx.resolver,
@@ -1657,28 +1559,28 @@ fn emit_update_insns<'a>(
             )?;
         }
 
-        if can_replace_null {
+        if replaces_null {
             compute_generated(program, &t_ctx.resolver)?;
         }
+    } else {
+        emit_notnull_checks(
+            program,
+            table_references,
+            &column_ctx,
+            skip_row_label,
+            &t_ctx.resolver,
+            NotNullPass::First,
+        )?;
     }
 
-    // The generated columns were computed again above, from the values the
-    // deferred checks may have replaced with a DEFAULT.
-    emit_deferred_notnull_checks(
+    emit_notnull_checks(
         program,
         table_references,
-        &target_table,
         &column_ctx,
         skip_row_label,
-        t_ctx,
-        Column::is_generated,
+        &t_ctx.resolver,
+        NotNullPass::Second,
     )?;
-    emit_cdc_updates_of_computed_columns(
-        program,
-        &target_table,
-        &column_ctx,
-        columns_modified_by_triggers,
-    );
 
     // The check of the conflict of a new rowid that does not REPLACE. As in
     // sqlite3GenerateConstraintChecks, it comes after the CHECK constraints and before the
@@ -1758,6 +1660,8 @@ fn emit_update_insns<'a>(
     if !checks_rowid_before_conversion {
         emit_new_rowid_check(program);
     }
+
+    emit_cdc_updates(program, &column_ctx);
 
     match &target_table.table {
         Table::BTree(ref table) => {
@@ -2915,33 +2819,38 @@ fn emit_unique_conflict_halt(
     Ok(())
 }
 
-/// Record in CDC the new values of the columns that the UPDATE computes after
-/// the SET values: the stored generated columns that it changes, and the
-/// columns that BEFORE triggers set.
-fn emit_cdc_updates_of_computed_columns(
-    program: &mut ProgramBuilder,
-    target_table: &JoinedTable,
-    column_ctx: &UpdateColumnCtx<'_>,
-    columns_modified_by_triggers: &ColumnMask,
-) {
-    for (idx, table_column) in target_table.table.columns().iter().enumerate() {
-        let is_affected_generated_column =
-            table_column.is_generated() && column_ctx.affected_columns.get(idx);
-        if !is_affected_generated_column && !columns_modified_by_triggers.get(idx) {
-            continue;
-        }
-        if let Some(CdcUpdateRegisters {
+/// Fills the registers of the CDC `updates` record: for each stored column,
+/// whether the UPDATE changes it, and its new value. The row has its final
+/// values here, after the triggers, the DEFAULTs and the conversion.
+fn emit_cdc_updates(program: &mut ProgramBuilder, column_ctx: &UpdateColumnCtx<'_>) {
+    for (idx, table_column) in column_ctx.target_table.table.columns().iter().enumerate() {
+        let Some(CdcUpdateRegisters {
             change_flag,
             new_value,
         }) = column_ctx.cdc_update_registers(idx, table_column)
-        {
-            program.emit_bool(true, change_flag);
+        else {
+            continue;
+        };
+
+        let is_changed = column_ctx.affected_columns.get(idx);
+        program.emit_bool(is_changed, change_flag);
+        program.mark_last_insn_constant();
+
+        if !is_changed {
+            program.emit_null(new_value, None);
             program.mark_last_insn_constant();
-            program.emit_insn(Insn::Copy {
+            continue;
+        }
+
+        match column_ctx.cdc_update_alter_statement {
+            Some(statement) if table_column.name == "sql" => {
+                program.emit_string8(statement.to_string(), new_value);
+            }
+            _ => program.emit_insn(Insn::Copy {
                 src_reg: column_ctx.layout.to_register(column_ctx.start, idx),
                 dst_reg: new_value,
                 extra_amount: 0,
-            });
+            }),
         }
     }
 }

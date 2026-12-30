@@ -11,8 +11,8 @@ use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
     emit_final_conversion, emit_generated_column_type_checks, emit_input_conversion,
-    emit_virtual_column_type_check, plan_conversion, ConversionFacts, FinalConversion,
-    StatementValues,
+    emit_virtual_column_type_check, null_replacement, plan_conversion, ConversionFacts,
+    FinalConversion, NotNullPass, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
@@ -971,7 +971,7 @@ pub(super) fn compile_insert(
     //    1. compute `b`
     //    2. replace `a` with 5 (the NOT NULL REPLACE action)
     //    3. compute `b` again
-    //    4. check that `b` isn't null (the NOT NULL constraint)
+    //    4. check that `a` and `b` aren't null (the NOT NULL constraints)
     let first_col_reg = insertion.first_col_register();
     let compute_generated = |program: &mut ProgramBuilder, resolver: &Resolver| -> Result<()> {
         compute_generated_columns(
@@ -997,20 +997,20 @@ pub(super) fn compile_insert(
         compute_generated(program, resolver)?;
     }
 
-    let can_replace_null = emit_notnulls(
+    let replaces_null = emit_notnulls(
         program,
         &ctx,
         &insertion,
         resolver,
         conversion_plan.converts_before_not_null,
-        |column| !column.is_generated(),
+        NotNullPass::First,
     )?;
 
     // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), a DEFAULT is
     // converted after all the NOT NULL checks, so that another NOT NULL
     // constraint skips the row or fails before the type error of a DEFAULT.
     // Without an early conversion, the final one converts the DEFAULT.
-    if conversion_plan.converts_before_not_null && can_replace_null {
+    if conversion_plan.converts_before_not_null && replaces_null {
         emit_input_conversion(
             program,
             resolver,
@@ -1021,20 +1021,18 @@ pub(super) fn compile_insert(
         )?;
     }
 
-    if insertion.has_generated_columns() {
-        if can_replace_null {
-            compute_generated(program, resolver)?;
-        }
-
-        emit_notnulls(
-            program,
-            &ctx,
-            &insertion,
-            resolver,
-            true,
-            Column::is_generated,
-        )?;
+    if insertion.has_generated_columns() && replaces_null {
+        compute_generated(program, resolver)?;
     }
+
+    emit_notnulls(
+        program,
+        &ctx,
+        &insertion,
+        resolver,
+        conversion_plan.converts_before_not_null,
+        NotNullPass::Second,
+    )?;
 
     if conversion_plan.final_conversion == FinalConversion::BeforeCheckConstraints {
         emit_final_conversion(
@@ -2151,24 +2149,20 @@ fn reload_autoincrement_state(program: &mut ProgramBuilder, meta: AutoincMeta) {
     );
 }
 
-/// Emits the NOT NULL checks of the columns that `include_column` picks.
-/// Returns whether a check can put a DEFAULT in place of a NULL. The caller
-/// converts the DEFAULT to the type of its column.
+/// Emits one pass of the NOT NULL checks. Returns whether a check of the pass
+/// can put a DEFAULT in place of a NULL. The caller converts the DEFAULT to the
+/// type of its column.
 fn emit_notnulls(
     program: &mut ProgramBuilder,
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
     resolver: &Resolver,
     row_is_encoded: bool,
-    include_column: impl Fn(&Column) -> bool,
+    pass: NotNullPass,
 ) -> Result<bool> {
-    let mut can_replace_null = false;
+    let mut replaces_null = false;
 
-    for column_mapping in insertion
-        .col_mappings
-        .iter()
-        .filter(|m| m.column.notnull() && include_column(m.column))
-    {
+    for column_mapping in insertion.col_mappings.iter().filter(|m| m.column.notnull()) {
         let is_key = column_mapping.column.is_rowid_alias();
         if is_key && insertion.generate_rowid_on_null {
             continue;
@@ -2184,32 +2178,33 @@ fn emit_notnulls(
                 .notnull_conflict_clause
                 .unwrap_or(ResolveType::Abort)
         };
-        let on_replace = matches!(effective, ResolveType::Replace);
-        let on_ignore = matches!(effective, ResolveType::Ignore);
 
-        // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
-        // or if the column has no default value, then the ABORT algorithm is used
-        if on_replace {
-            if let Some(default_expr) = column_mapping.column.bound_default() {
-                let skip_label = program.allocate_label();
+        if !pass.checks(column_mapping.column, effective) {
+            continue;
+        }
 
-                program.emit_insn(Insn::NotNull {
-                    reg: column_mapping.register,
-                    target_pc: skip_label,
-                });
+        let replacement = match pass {
+            NotNullPass::First => null_replacement(column_mapping.column, effective),
+            NotNullPass::Second => None,
+        };
 
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    default_expr,
-                    column_mapping.register,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-                can_replace_null = true;
-                program.preassign_label_to_next_insn(skip_label);
-            }
-            // OR REPLACE but no DEFAULT, fall through to ABORT behavior
+        if let Some(default_expr) = replacement {
+            let skip_label = program.allocate_label();
+            program.emit_insn(Insn::NotNull {
+                reg: column_mapping.register,
+                target_pc: skip_label,
+            });
+            translate_expr_no_constant_opt(
+                program,
+                None,
+                default_expr,
+                column_mapping.register,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            program.preassign_label_to_next_insn(skip_label);
+            replaces_null = true;
+            continue;
         }
 
         let check_reg = if is_key {
@@ -2219,7 +2214,7 @@ fn emit_notnulls(
         };
 
         // For IGNORE, skip to the next row if NULL
-        if on_ignore {
+        if effective == ResolveType::Ignore {
             program.emit_insn(Insn::IsNull {
                 reg: check_reg,
                 target_pc: ctx.loop_labels.row_done,
@@ -2284,7 +2279,7 @@ fn emit_notnulls(
         }
     }
 
-    Ok(can_replace_null)
+    Ok(replaces_null)
 }
 
 /// The columns of `table` that an INSERT gives a value to, as PostgreSQL

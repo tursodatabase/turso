@@ -78,3 +78,43 @@ expect {
     2|5
     3|5
 }
+
+# A DEFAULT that is NULL aborts only after the NOT NULL checks of the other
+# columns, so one of them can still skip the row.
+test insert-default-null-aborts-after-other-not-null-checks {
+    CREATE TABLE t(a NOT NULL ON CONFLICT REPLACE DEFAULT NULL, c NOT NULL ON CONFLICT IGNORE);
+    INSERT INTO t VALUES (NULL, NULL);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test update-default-null-aborts-after-other-not-null-checks {
+    CREATE TABLE t(a NOT NULL ON CONFLICT REPLACE DEFAULT NULL, c NOT NULL ON CONFLICT IGNORE);
+    INSERT INTO t VALUES (1, 1);
+    UPDATE t SET a = NULL, c = NULL;
+    SELECT * FROM t;
+}
+expect {
+    1|1
+}
+
+test insert-default-null-is-checked-in-column-order-with-generated-columns {
+    CREATE TABLE t(g NOT NULL AS (a), a NOT NULL ON CONFLICT REPLACE DEFAULT NULL);
+    INSERT INTO t(a) VALUES (NULL);
+}
+expect error {
+    NOT NULL constraint failed: t\.g
+}
+
+# UPDATE computes all the SET values before it checks NOT NULL, so OR IGNORE
+# does not hide the error of a later value.
+test update-computes-all-values-before-not-null-checks {
+    CREATE TABLE t(a NOT NULL, b);
+    INSERT INTO t VALUES (1, 1);
+    UPDATE OR IGNORE t SET a = NULL, b = abs(-9223372036854775808);
+}
+expect error {
+    integer overflow
+}

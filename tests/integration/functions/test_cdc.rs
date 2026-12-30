@@ -709,6 +709,48 @@ fn test_cdc_update_cdc_table_in_full_mode(db: TempDatabase) {
     );
 }
 
+/// The `updates` record holds the values that the row stores: a DEFAULT that OR
+/// REPLACE puts in place of a NULL, and values converted to the types of their
+/// columns.
+#[turso_macros::test(mvcc)]
+fn test_cdc_updates_hold_the_stored_values(db: TempDatabase) {
+    let conn = db.connect_limbo();
+
+    for sql in [
+        "CREATE TABLE plain (a INT NOT NULL DEFAULT '5', b REAL)",
+        "CREATE TABLE generated (a INT NOT NULL DEFAULT '5', b REAL, v AS (a + 1))",
+        "CREATE TABLE with_trigger (a INT NOT NULL DEFAULT '5', b REAL)",
+        "CREATE TRIGGER tr BEFORE UPDATE ON with_trigger BEGIN SELECT 1; END",
+        "CREATE TABLE typed (a INT NOT NULL DEFAULT '5', b REAL) STRICT",
+        "INSERT INTO plain VALUES (1, 1)",
+        "INSERT INTO generated (a, b) VALUES (1, 1)",
+        "INSERT INTO with_trigger VALUES (1, 1)",
+        "INSERT INTO typed VALUES (1, 1)",
+        "PRAGMA capture_data_changes_conn('full')",
+        "UPDATE OR REPLACE plain SET a = NULL, b = '7'",
+        "UPDATE OR REPLACE generated SET a = NULL, b = '7'",
+        "UPDATE OR REPLACE with_trigger SET a = NULL, b = '7'",
+        "UPDATE OR REPLACE typed SET a = NULL, b = '7'",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    let updates = Value::Blob(record([
+        Value::Integer(1),
+        Value::Integer(1),
+        Value::Integer(5),
+        Value::Real(7.0),
+    ]));
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT table_name, updates FROM turso_cdc WHERE change_type = 0 ORDER BY change_id",
+        ),
+        ["plain", "generated", "with_trigger", "typed"]
+            .map(|table| vec![Value::Text(table.to_string()), updates.clone()])
+    );
+}
+
 #[turso_macros::test()]
 fn test_cdc_ignore_changes_in_temp_tables(db: TempDatabase) {
     let conn = db.connect_limbo();
