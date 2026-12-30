@@ -162,7 +162,7 @@ run-identifier-fuzzer:
 # in the table pages of a real PostgreSQL server. Rerun a failure with
 # SEED=<n>, and set GEN_CASES=<n> for more random values of each type.
 run-storage-fuzzer:
-	./with-postgres.sh cargo test -p turso_pg --lib stored_bytes -- --nocapture
+	./with-postgres.sh cargo test -p turso_pg --lib stored_bytes -- --include-ignored --nocapture
 
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer

@@ -54,10 +54,11 @@
 //! A composite value also has a layout of its own (`rowtypes.rs`), but no
 //! table can store one.
 //!
-//! `tests/type_differential/stored_bytes.rs` has this table as code, and
-//! compares the stored values with a PostgreSQL server. Another difference
-//! fails that test. To add one, add its row here, specify its bytes in the
-//! module of the type, and add it to `as_tursopg_stores` in the test.
+//! `tests/type_differential/stored_bytes.rs` compares the stored values with
+//! a PostgreSQL server. Its module `layouts` has this table as code, and
+//! another difference fails the test. To add one, add its row here, specify
+//! its bytes in the module of the type, and add it to `as_tursopg_stores` in
+//! `layouts`.
 //!
 //! A family of ports that adds a type adds the row of the type here and the
 //! functions that read and write its form.

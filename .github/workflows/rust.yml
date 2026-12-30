@@ -250,7 +250,7 @@ jobs:
           postgres/conformance/with-postgres.sh cargo nextest run --workspace \
             --exclude memory-benchmark --exclude turso_core --exclude core_tester \
             --all-features --locked -E 'package(turso_pg) and test(stored_bytes_agree_with_postgres)' \
-            --no-tests=fail --failure-output=final
+            --run-ignored only --no-tests=fail --failure-output=final
         timeout-minutes: 10
       # On main, report-flaky-tests reads these reports. cargo llvm-cov builds
       # in its own target directory, hence the glob. job-name.txt lets the
