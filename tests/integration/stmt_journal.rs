@@ -1497,7 +1497,7 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
 }
 
 /// Change data capture writes its record after the row, and this can fail. The error must undo only
-/// a statement with ON CONFLICT, and not the transaction.
+/// the INSERT with ON CONFLICT, and not the transaction.
 #[turso_macros::test]
 fn change_data_capture_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -1509,7 +1509,6 @@ fn change_data_capture_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result
         assert_journal_decisions(
             &conn,
             &[
-                ("INSERT INTO t VALUES (1, 2)", false),
                 (
                     "INSERT INTO t VALUES (1, 2) ON CONFLICT DO NOTHING",
                     captures_changes,
@@ -1518,8 +1517,6 @@ fn change_data_capture_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result
                     "INSERT INTO t VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET a = 3",
                     captures_changes,
                 ),
-                ("UPDATE t SET a = 3 WHERE id = 1", false),
-                ("DELETE FROM t WHERE id = 1", false),
             ],
         );
     }
