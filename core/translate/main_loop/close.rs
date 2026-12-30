@@ -1122,6 +1122,7 @@ pub(super) fn emit_autoindex(
                         root_page: seek_index.root_page,
                         db: database_id,
                     });
+
                     cursor_id
                 }
                 None => table_cursor_id,
@@ -1143,9 +1144,11 @@ pub(super) fn emit_autoindex(
                 build_seek.index.as_ref(),
             )
             .emit(label_ephemeral_build_loop_start, false)?;
+
             if build_seek.index.is_some() {
                 program.emit_deferred_seek(seek_cursor_id, table_cursor_id);
             }
+
             (seek_cursor_id, build_seek.index.as_ref())
         }
         None => {
@@ -1158,8 +1161,9 @@ pub(super) fn emit_autoindex(
         }
     };
     let label_ephemeral_build_loop_next = program.allocate_label();
-    // Emit all columns from source table that are needed in the ephemeral index.
-    // Also reserve a register for the rowid if the source table has rowids.
+    // Emit all columns from source table that are needed in the ephemeral
+    // index. Also reserve a register for the rowid if the source table has
+    // rowids.
     let num_regs_to_reserve = index.columns.len() + table_has_rowid as usize;
     let ephemeral_cols_start_reg = match covering_index {
         // The index has each column. The filter reads them from registers,
@@ -1169,8 +1173,10 @@ pub(super) fn emit_autoindex(
             let rowid_reg = ephemeral_cols_start_reg + index.columns.len();
             let table_columns =
                 table_columns.expect("an index to seek in belongs to a B-tree table");
+
             for (i, col) in index.columns.iter().enumerate() {
                 let reg = ephemeral_cols_start_reg + i;
+
                 if table_columns[col.pos_in_table].is_rowid_alias() {
                     program.emit_insn(Insn::IdxRowId {
                         cursor_id: read_cursor_id,
@@ -1183,16 +1189,19 @@ pub(super) fn emit_autoindex(
                     emit_stored_column(program, read_cursor_id, index_column, reg);
                 }
             }
+
             if table_has_rowid {
                 program.emit_insn(Insn::IdxRowId {
                     cursor_id: read_cursor_id,
                     dest: rowid_reg,
                 });
             }
+
             let resolver = &mut t_ctx.resolver;
             let cache_len = resolver.expr_to_reg_cache.len();
             let cache_enabled = resolver.expr_to_reg_cache_enabled;
             resolver.enable_expr_to_reg_cache();
+
             for (i, col) in index.columns.iter().enumerate() {
                 resolver.cache_expr_reg(
                     std::borrow::Cow::Owned(crate::ast::Expr::Column {
@@ -1204,6 +1213,7 @@ pub(super) fn emit_autoindex(
                     ephemeral_cols_start_reg + i,
                 );
             }
+
             if table_has_rowid {
                 resolver.cache_expr_reg(
                     std::borrow::Cow::Owned(crate::ast::Expr::RowId {
@@ -1213,6 +1223,7 @@ pub(super) fn emit_autoindex(
                     rowid_reg,
                 );
             }
+
             let result = emit_autoindex_prefilter(
                 program,
                 index,
@@ -1239,13 +1250,16 @@ pub(super) fn emit_autoindex(
             )?;
             let ephemeral_cols_start_reg = program.alloc_registers(num_regs_to_reserve);
             let rowid_reg = ephemeral_cols_start_reg + index.columns.len();
+
             for (i, col) in index.columns.iter().enumerate() {
                 let reg = ephemeral_cols_start_reg + i;
+
                 if let Some(columns) = table_columns {
                     if let Some(column_def) = columns.get(col.pos_in_table) {
                         if column_def.is_virtual_generated() {
-                            // Override the table cursor to the base table, because generated
-                            // columns may need to read from it to compute their expression.
+                            // Override the table cursor to the base table,
+                            // because generated columns may need to read from
+                            // it to compute their expression.
                             program.set_table_cursor_override(table_ref_id, table_cursor_id);
                             let result = crate::translate::expr::emit_table_column(
                                 program,
@@ -1263,14 +1277,17 @@ pub(super) fn emit_autoindex(
                         }
                     }
                 }
+
                 emit_stored_column(program, table_cursor_id, col.pos_in_table, reg);
             }
+
             if table_has_rowid {
                 program.emit_insn(Insn::RowId {
                     cursor_id: table_cursor_id,
                     dest: rowid_reg,
                 });
             }
+
             ephemeral_cols_start_reg
         }
     };
@@ -1334,6 +1351,7 @@ fn emit_autoindex_prefilter(
     let Some(prefilter) = &index.prefilter else {
         return Ok(());
     };
+
     // The table's planned operation reads from the new index. While that
     // index is being built, expressions must read the source cursor.
     program.set_table_cursor_override(table_ref_id, table_cursor_id);
