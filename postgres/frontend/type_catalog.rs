@@ -101,18 +101,15 @@ pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {
 /// typer reads. `pg_proc` shows the same values.
 pub(crate) fn user_proc_row(function: &SqlFunction) -> ProcRow {
     let definition = &function.definition;
-    let parameters = &definition.parameters;
+    let parameter_names = &definition.parameter_names;
     // PostgreSQL stores no names when no parameter has one, and an empty name for a
     // parameter without one when another parameter has a name.
-    let proargnames = parameters
-        .iter()
-        .any(|parameter| parameter.name.is_some())
-        .then(|| {
-            parameters
-                .iter()
-                .map(|parameter| Cow::Owned(parameter.name.clone().unwrap_or_default()))
-                .collect()
-        });
+    let proargnames = parameter_names.iter().any(Option::is_some).then(|| {
+        parameter_names
+            .iter()
+            .map(|name| Cow::Owned(name.clone().unwrap_or_default()))
+            .collect()
+    });
     ProcRow {
         oid: Oid::try_from(function.oid).expect("the oid of a function is an oid"),
         proname: Cow::Owned(function.name.clone()),

@@ -36,7 +36,6 @@ use turso_pg_parser::errcodes::{
 use turso_pg_parser::translator::{
     parse_function_definition, FunctionBody, FunctionDefinition, FunctionPlannerHints,
     FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt, PgFunctionTarget,
-    SqlFunctionParameter,
 };
 
 use crate::depends::{self, Address};
@@ -67,7 +66,8 @@ pub(crate) struct SqlFunction {
 /// text.
 #[derive(Debug, Clone)]
 pub(crate) struct Definition {
-    pub(crate) parameters: Vec<SqlFunctionParameter>,
+    /// `pg_proc.proargnames`: the name of each parameter that has one.
+    pub(crate) parameter_names: Vec<Option<String>>,
     /// `pg_proc.proargtypes`.
     pub(crate) argument_types: Vec<Oid>,
     /// `pg_proc.prorettype`.
@@ -117,7 +117,7 @@ pub(crate) fn create_statement(
     let definition = Definition::new(stmt.definition.clone(), &typer)?;
     typer.check_procedure_signature(definition.return_type, &definition.argument_types)?;
 
-    let argument_count = definition.parameters.len();
+    let argument_count = definition.parameter_names.len();
     let schema = conn.current_schema();
     let existing = schema_state::schema_state(&schema)
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
@@ -163,14 +163,14 @@ pub(crate) fn create_statement(
         }
         // PostgreSQL's ProcedureCreate refuses to rename a parameter that
         // has a name, because a call can name the parameter.
-        for (position, old) in existing_definition.parameters.iter().enumerate() {
-            let Some(old_name) = &old.name else {
+        for (position, old_name) in existing_definition.parameter_names.iter().enumerate() {
+            let Some(old_name) = old_name else {
                 continue;
             };
             let new_name = definition
-                .parameters
+                .parameter_names
                 .get(position)
-                .and_then(|parameter| parameter.name.as_ref());
+                .and_then(Option::as_ref);
             if new_name != Some(old_name) {
                 return Err(crate::error::sqlstate_error_with_hint(
                     ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -832,7 +832,7 @@ impl SqlFunction {
             name,
             namespace,
             owner,
-            argument_count: definition.parameters.len(),
+            argument_count: definition.parameter_names.len(),
             definition,
         }
     }
@@ -942,14 +942,20 @@ impl Definition {
             body,
             hints,
         } = parsed;
+        let parameter_names: Vec<Option<String>> = parameters
+            .into_iter()
+            .map(|parameter| parameter.name)
+            .collect();
         assert_eq!(
             argument_types.len(),
-            parameters.len(),
+            parameter_names.len(),
             "a function has one type for each parameter"
         );
         let body = match body {
-            FunctionBody::Sql(body) => FunctionBody::Sql(numbered_parameters(body, &parameters)?),
-            FunctionBody::Plpgsql if return_type == TRIGGEROID && parameters.is_empty() => {
+            FunctionBody::Sql(body) => {
+                FunctionBody::Sql(numbered_parameters(body, &parameter_names)?)
+            }
+            FunctionBody::Plpgsql if return_type == TRIGGEROID && parameter_names.is_empty() => {
                 FunctionBody::Plpgsql
             }
             // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
@@ -963,7 +969,7 @@ impl Definition {
             }
         };
         Ok(Self {
-            parameters,
+            parameter_names,
             argument_types,
             return_type,
             volatility,
@@ -974,18 +980,18 @@ impl Definition {
     }
 }
 
-/// `body`, the body of a function in SQL with `parameters`, with `$n` wherever it reads
-/// parameter n by number or name.
+/// `body`, the body of a function in SQL with the parameter names `parameter_names`, with `$n`
+/// wherever it reads parameter n by number or name.
 fn numbered_parameters(
     mut body: ast::Expr,
-    parameters: &[SqlFunctionParameter],
+    parameter_names: &[Option<String>],
 ) -> turso_core::Result<ast::Expr> {
     walk_expr_mut(&mut body, &mut |expr| {
         match expr {
             ast::Expr::Id(name) => {
-                let Some(position) = parameters
+                let Some(position) = parameter_names
                     .iter()
-                    .position(|parameter| parameter.name.as_deref() == Some(name.as_str()))
+                    .position(|parameter| parameter.as_deref() == Some(name.as_str()))
                 else {
                     return Err(sqlstate_error(
                         ERRCODE_UNDEFINED_COLUMN,
@@ -1002,7 +1008,7 @@ fn numbered_parameters(
             }
             ast::Expr::Parameter(variable) => {
                 let number = variable.index.get() as usize;
-                if number > parameters.len() {
+                if number > parameter_names.len() {
                     return Err(sqlstate_error(
                         ERRCODE_UNDEFINED_PARAMETER,
                         format!("there is no parameter ${number}"),

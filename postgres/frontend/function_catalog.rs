@@ -210,7 +210,7 @@ pub(crate) fn emit_create_function(
     let writer = open_functions_writer(program, ctx.schema)?;
     let definition = created_definition(ctx.connection, create.sql)?;
     assert_eq!(
-        definition.parameters.len(),
+        definition.parameter_names.len(),
         create.argument_count,
         "the statement of function {name} defines another number of parameters"
     );
