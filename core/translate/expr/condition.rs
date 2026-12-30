@@ -647,19 +647,23 @@ pub(crate) fn shared_operand<'e>(
 /// The left operand of the comparison that `condition` always runs first. The
 /// search looks only at an AND or OR of comparisons, so that a long chain of
 /// conditions does not search each part many times.
+///
+/// `x IS TRUE` is not a comparison here. Its translation jumps on the parts of
+/// x and does not compute x.
 fn first_compared_operand(condition: &ast::Expr) -> Result<Option<&ast::Expr>> {
-    use ast::Operator::*;
     // An operand that a known TRUE or FALSE makes useless does not run.
     let first = match simplified_and_or(unwrap_parens(condition)?) {
-        ast::Expr::Binary(first, And | Or, _) => simplified_and_or(unwrap_parens(first)?),
+        ast::Expr::Binary(first, ast::Operator::And | ast::Operator::Or, _) => {
+            simplified_and_or(unwrap_parens(first)?)
+        }
         first => first,
     };
     Ok(match first {
-        ast::Expr::Binary(
-            operand,
-            Less | LessEquals | Greater | GreaterEquals | Equals | NotEquals,
-            _,
-        ) => Some(operand),
+        ast::Expr::Binary(operand, op, other)
+            if op.is_comparison() && truth_test_rhs(other).is_none() =>
+        {
+            Some(operand)
+        }
         ast::Expr::Between {
             lhs,
             not: _not,
@@ -791,8 +795,7 @@ fn translate_leaf_condition_expr(
         ast::Expr::Binary(e1, ast::Operator::Is, e2)
             if matches!(e2.as_ref(), ast::Expr::Literal(ast::Literal::Null)) =>
         {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
+            let cur_reg = resolve_expr(program, Some(referenced_tables), e1, resolver)?;
             if condition_metadata.jump_if_condition_is_true {
                 program.emit_insn(Insn::IsNull {
                     reg: cur_reg,
@@ -808,8 +811,7 @@ fn translate_leaf_condition_expr(
         ast::Expr::Binary(e1, ast::Operator::IsNot, e2)
             if matches!(e2.as_ref(), ast::Expr::Literal(ast::Literal::Null)) =>
         {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
+            let cur_reg = resolve_expr(program, Some(referenced_tables), e1, resolver)?;
             if condition_metadata.jump_if_condition_is_true {
                 program.emit_insn(Insn::NotNull {
                     reg: cur_reg,

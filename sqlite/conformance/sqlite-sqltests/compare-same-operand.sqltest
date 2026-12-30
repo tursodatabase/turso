@@ -177,3 +177,32 @@ expect {
     1|0|0|1
     2|0|0|1
 }
+
+# A truth test jumps on the parts of its operand, so it does not compute the operand.
+@setup rows-with-an-error
+test same-operand-of-truth-tests {
+    SELECT id, CASE WHEN (a > 0 AND abs(b) > 1) IS TRUE OR (a > 0 AND abs(b) > 1) IS NOT FALSE THEN 1 ELSE 0 END FROM e;
+}
+expect {
+    1|0
+    2|1
+}
+
+test same-operand-is-and-is-not {
+    CREATE TABLE n(id INTEGER PRIMARY KEY, a, b TEXT);
+    INSERT INTO n VALUES (1, NULL, NULL), (2, 3, 'x'), (3, 7, 'abc'), (4, 9, 'abcdef');
+    SELECT id FROM n WHERE a IS NULL OR a > 5;
+    SELECT id FROM n WHERE a IS NOT NULL AND a < 9;
+    SELECT id FROM n WHERE length(b) IS NOT 1 AND length(b) < 5;
+    SELECT id FROM n WHERE length(b) IS NULL OR length(b) IS 6;
+}
+expect {
+    1
+    3
+    4
+    2
+    3
+    3
+    1
+    4
+}
