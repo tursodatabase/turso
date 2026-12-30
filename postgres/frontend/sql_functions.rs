@@ -925,12 +925,18 @@ impl Definition {
                 ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
                     return Err(not_supported("a name with a qualifier in a function body"));
                 }
-                // PostgreSQL does not put a body with a subquery in place of
-                // the call. It runs the body as a query of its own for each
-                // call, so the subquery sees or does not see the changes of
-                // the calling statement as the volatility of the function
-                // says. An inlined body cannot do that.
-                ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
+                // A subquery in a function body is not supported. tursopg copies the body of the
+                // function into the statement that calls it. PostgreSQL runs a body that has a
+                // subquery as a separate query, once for each call.
+                //
+                // The two can give different results. Example: `f` is VOLATILE and its body is
+                // `SELECT ARRAY(SELECT id FROM t)`. In `INSERT INTO t SELECT cardinality(f())
+                // FROM u`, PostgreSQL runs the subquery again for each row of `u`, and each run
+                // sees the rows that the INSERT already added. A copied subquery does not do this.
+                //
+                // FIXME(pg-fmgr-sql): to support this, add an executor that runs the function
+                // body as a separate query for each call.
+                expr if expr.is_subquery() => {
                     return Err(not_supported("a subquery in a function body"));
                 }
                 _ => {}
