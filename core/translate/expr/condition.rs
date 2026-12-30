@@ -393,6 +393,55 @@ pub(crate) fn translate_jump_if_not_true<'e>(
     Ok(operand)
 }
 
+/// Jumps to `not_true` at the first of `terms` that is false or NULL, and continues with the next
+/// instruction when all terms are true. `terms` are terms of the top-level AND of a clause.
+pub(in crate::translate) fn translate_jump_if_not_all_true<'e>(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    terms: impl IntoIterator<Item = &'e ast::Expr>,
+    not_true: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    translate_terms(
+        terms,
+        |term| term,
+        resolver,
+        |term, resolver| {
+            translate_jump_if_not_true(
+                program,
+                Some(referenced_tables),
+                term,
+                ConditionKind::Clause,
+                not_true,
+                resolver,
+            )
+        },
+    )
+}
+
+/// Calls `translate` for each of `terms`, which are the terms of a clause in the order in which
+/// they run. `translate` returns the operand that the term always computes. If the next term
+/// contains this operand, the resolver for it has the register of the operand.
+pub(in crate::translate) fn translate_terms<'e, T: Copy>(
+    terms: impl IntoIterator<Item = T>,
+    expr_of: impl Fn(T) -> &'e ast::Expr,
+    resolver: &Resolver,
+    mut translate: impl FnMut(T, &Resolver) -> Result<Option<ComputedOperand<'e>>>,
+) -> Result<()> {
+    let mut terms = terms.into_iter().peekable();
+    // Has the registers of the operands that the terms before the current one computed.
+    let mut resolver_with_operands: Option<Box<Resolver>> = None;
+    while let Some(term) = terms.next() {
+        let term_resolver = resolver_with_operands.as_deref().unwrap_or(resolver);
+        let operand = translate(term, term_resolver)?;
+        if let Some(&next) = terms.peek() {
+            let next_resolver = resolver_with_operand(operand, expr_of(next), term_resolver)?;
+            resolver_with_operands = next_resolver.or(resolver_with_operands);
+        }
+    }
+    Ok(())
+}
+
 /// The left operand of the comparison, or other binary operator, that a condition runs first, and
 /// the register of its value. The condition computes this operand before its first jump, so a
 /// condition that runs later for the same row can read the register.
@@ -405,7 +454,7 @@ pub(crate) struct ComputedOperand<'e> {
 /// The resolver for `next`, a condition that runs only after another condition computed `operand`.
 /// It has the register of the operand. Returns `None` if `next` does not contain this expression,
 /// or must compute it again.
-pub(crate) fn resolver_with_operand<'a>(
+fn resolver_with_operand<'a>(
     operand: Option<ComputedOperand>,
     next: &ast::Expr,
     resolver: &Resolver<'a>,

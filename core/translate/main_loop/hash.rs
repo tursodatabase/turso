@@ -294,23 +294,23 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             });
         }
 
-        for cond_idx in build_prefilter_where_terms(
+        let prefilter_terms = build_prefilter_where_terms(
             planner.predicates,
             planner.table_references,
             planner.non_from_clause_subqueries,
             planner.hash_join_op,
             config.uses_materialized_keys_and_payload,
-        )? {
-            let cond = &planner.predicates[cond_idx];
-            super::conditions::emit_where_term(
-                planner.program,
-                planner.table_references,
-                cond,
-                skip_to_next,
-                true,
-                &planner.t_ctx.resolver,
-            )?;
-        }
+        )?;
+        super::conditions::emit_where_terms(
+            planner.program,
+            planner.table_references,
+            prefilter_terms
+                .into_iter()
+                .map(|cond_idx| &planner.predicates[cond_idx]),
+            skip_to_next,
+            || true,
+            &planner.t_ctx.resolver,
+        )?;
 
         if config.uses_materialized_keys_and_payload {
             for idx in 0..num_keys {
@@ -849,24 +849,21 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         // The build row's keys equal the probe row's. When equal keys do not prove the term
         // ([HashUse::exact]), test the term here, before the other join conditions and before the
         // rows count as matched.
-        for (join_key, _) in self
+        let terms = self
             .hash_join_op
             .join_keys
             .iter()
             .zip(key_uses)
             .filter(|(_, key_use)| !key_use.exact)
-        {
-            super::conditions::emit_where_term(
-                self.program,
-                self.table_references,
-                &self.predicates[join_key.where_clause_idx],
-                hash_next_label,
-                true,
-                &self.t_ctx.resolver,
-            )?;
-        }
-
-        Ok(())
+            .map(|(join_key, _)| &self.predicates[join_key.where_clause_idx]);
+        super::conditions::emit_where_terms(
+            self.program,
+            self.table_references,
+            terms,
+            hash_next_label,
+            || true,
+            &self.t_ctx.resolver,
+        )
     }
 
     pub(super) fn emit(mut self) -> Result<()> {

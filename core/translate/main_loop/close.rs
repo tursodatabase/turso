@@ -508,17 +508,13 @@ fn emit_unmatched_right_rows(
     // SQLite checks its copied WHERE clause before it looks for the row in the
     // matched-row set. The shared body checks these conditions again.
     program.with_cursor_overrides(&cursor_overrides, |program| {
-        for condition in &unmatched_rows_conditions {
-            translate_jump_if_not_true(
-                program,
-                Some(tables),
-                condition,
-                ConditionKind::Clause,
-                next_row,
-                &t_ctx.resolver,
-            )?;
-        }
-        Ok(())
+        translate_jump_if_not_all_true(
+            program,
+            tables,
+            &unmatched_rows_conditions,
+            next_row,
+            &t_ctx.resolver,
+        )
     })?;
 
     emit_right_join_key(program, right_join, table_cursor_id, index_cursor_id);

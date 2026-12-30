@@ -1,6 +1,6 @@
 use super::*;
 use crate::translate::{
-    expr::{resolver_with_operand, ComputedOperand},
+    expr::{translate_terms, ComputedOperand},
     plan::IndexMethodQuery,
     planner::determine_where_to_eval_term,
     subquery::emit_non_from_clause_subquery,
@@ -102,11 +102,38 @@ enum SubqueryRefFilter {
     WithSubqueryRefs,
 }
 
-/// Emit `term`. `any_index_method` is false when no table has an index method
-/// that can evaluate the term, and then the term is emitted as an expression.
-/// Returns the operand that the expression always computes, as
+/// Emit `terms` in order. The first term that is not true jumps to `next`.
+/// `any_index_method` is false when no table has an index method that can
+/// evaluate a term, and then the terms are emitted as expressions.
+pub(super) fn emit_where_terms<'t>(
+    program: &mut ProgramBuilder,
+    table_references: &TableReferences,
+    terms: impl Iterator<Item = &'t WhereTerm>,
+    next: BranchOffset,
+    any_index_method: impl Fn() -> bool,
+    resolver: &Resolver,
+) -> Result<()> {
+    translate_terms(
+        terms,
+        |term| &term.expr,
+        resolver,
+        |term, resolver| {
+            let any_index_method = any_index_method();
+            emit_where_term(
+                program,
+                table_references,
+                term,
+                next,
+                any_index_method,
+                resolver,
+            )
+        },
+    )
+}
+
+/// Emit `term`. Returns the operand that the expression always computes, as
 /// [translate_jump_if_not_true()] does.
-pub(super) fn emit_where_term<'t>(
+fn emit_where_term<'t>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     term: &'t WhereTerm,
@@ -384,7 +411,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
             self.subqueries,
             self.join_index,
         )?;
-        let mut conditions = placements
+        let conditions = placements
             .predicates
             .iter()
             .zip(&placements.terms)
@@ -411,32 +438,21 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                     placement.eval_at == Some(EvalAt::Loop(self.join_index))
                 }
             })
-            .map(|(cond, _)| cond)
-            .peekable();
-        // Has the registers of the operands that the conditions before the current one computed.
-        let mut resolver_with_operands: Option<Box<Resolver>> = None;
-        while let Some(cond) = conditions.next() {
-            let any_index_method = *placements.any_index_method.get_or_init(|| {
-                crate::translate::optimizer::any_table_has_index_method(
-                    placements.table_references,
-                    resolver,
-                )
-            });
-            let cond_resolver = resolver_with_operands.as_deref().unwrap_or(resolver);
-            let operand = emit_where_term(
-                self.program,
-                placements.table_references,
-                cond,
-                self.condition_fail_target,
-                any_index_method,
-                cond_resolver,
-            )?;
-            if let Some(next) = conditions.peek() {
-                let next_resolver = resolver_with_operand(operand, &next.expr, cond_resolver)?;
-                resolver_with_operands = next_resolver.or(resolver_with_operands);
-            }
-        }
-
-        Ok(())
+            .map(|(cond, _)| cond);
+        emit_where_terms(
+            self.program,
+            placements.table_references,
+            conditions,
+            self.condition_fail_target,
+            || {
+                *placements.any_index_method.get_or_init(|| {
+                    crate::translate::optimizer::any_table_has_index_method(
+                        placements.table_references,
+                        resolver,
+                    )
+                })
+            },
+            resolver,
+        )
     }
 }

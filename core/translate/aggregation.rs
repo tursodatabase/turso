@@ -19,8 +19,8 @@ use crate::{
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
     expr::{
-        resolve_expr, translate_expr, translate_expr_no_constant_opt, translate_jump_if_not_true,
-        walk_expr, ConditionKind, NoConstantOptReason, WalkControl,
+        resolve_expr, translate_expr, translate_expr_no_constant_opt,
+        translate_jump_if_not_all_true, walk_expr, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
     main_loop::emit_null_rows,
@@ -91,16 +91,13 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
     if let Some(group_by) = &plan.group_by {
         if group_by.exprs.is_empty() {
             if let Some(having) = &group_by.having {
-                for expr in having.iter() {
-                    translate_jump_if_not_true(
-                        program,
-                        Some(&plan.table_references),
-                        expr,
-                        ConditionKind::Clause,
-                        end_label,
-                        &t_ctx.resolver,
-                    )?;
-                }
+                translate_jump_if_not_all_true(
+                    program,
+                    &plan.table_references,
+                    having,
+                    end_label,
+                    &t_ctx.resolver,
+                )?;
             }
         }
     }

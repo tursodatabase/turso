@@ -8,8 +8,8 @@ use super::{
     },
     expr::{
         emit_stored_column, expr_references_subquery_id, translate_expr,
-        translate_expr_no_constant_opt, translate_jump_if_not_true, walk_expr, walk_expr_mut,
-        ConditionKind, NoConstantOptReason, WalkControl,
+        translate_expr_no_constant_opt, translate_jump_if_not_all_true, translate_jump_if_not_true,
+        walk_expr, walk_expr_mut, ConditionKind, NoConstantOptReason, WalkControl,
     },
     group_by::{group_by_agg_phase, GroupByMetadata, GroupByRowSource},
     optimizer::Optimizable,

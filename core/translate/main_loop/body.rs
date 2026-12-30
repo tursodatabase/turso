@@ -621,16 +621,14 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         }
         conditions.push(condition);
     }
-    for cond in conditions {
-        super::conditions::emit_where_term(
-            program,
-            &plan.table_references,
-            cond,
-            skip_label,
-            true,
-            &t_ctx.resolver,
-        )?;
-    }
+    super::conditions::emit_where_terms(
+        program,
+        &plan.table_references,
+        conditions.into_iter(),
+        skip_label,
+        || true,
+        &t_ctx.resolver,
+    )?;
 
     if let Some((reg, label)) = gosub {
         program.emit_insn(Insn::Gosub {

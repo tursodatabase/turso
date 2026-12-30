@@ -252,3 +252,51 @@ expect {
     4
     5
 }
+
+# After ANALYZE, this is a hash join. The filter of one table runs before its rows go into the hash
+# table.
+test same-operand-in-the-filters-of-a-hash-join {
+    CREATE TABLE a(x, y);
+    CREATE TABLE b(x, y);
+    INSERT INTO a SELECT value, value * 7 % 1000 FROM generate_series(1, 1000);
+    INSERT INTO b SELECT value * 3 % 1000, value FROM generate_series(1, 1000);
+    ANALYZE;
+    SELECT count(*), sum(a.y), sum(b.y) FROM a JOIN b ON a.x = b.x WHERE a.y >= 100 AND a.y < 900 AND b.y > 50 AND b.y <= 700;
+}
+expect {
+    525|259488|196928
+}
+
+@setup rows
+test same-operand-in-having {
+    SELECT i, count(*) FROM t JOIN u ON u.k > 0 GROUP BY i HAVING length(max(x)) >= 1 AND length(max(x)) < 3 ORDER BY i;
+    SELECT max(r) FROM t HAVING max(r) + 1 > 1 AND max(r) + 1 < 100;
+}
+expect {
+    1|3
+    5|3
+    20|3
+    30.0
+}
+
+@setup rows
+test same-operand-in-a-right-join {
+    SELECT t.id, u.v FROM u RIGHT JOIN t ON u.k = t.i WHERE t.r + 0 > -5 AND t.r + 0 < 3 ORDER BY 1;
+}
+expect {
+    1|10
+    2|
+    5|
+}
+
+# Each index search of an OR has its own remaining terms.
+@setup rows
+test same-operand-in-an-or-of-index-searches {
+    CREATE INDEX t_i ON t(i);
+    CREATE INDEX t_n ON t(n);
+    SELECT id FROM t WHERE (i = 1 AND r > 0 AND r < 5) OR (n = 'b' AND r > 1 AND r < 2) OR (n = 'c' AND r > 1 AND r < 50) ORDER BY id;
+}
+expect {
+    1
+    4
+}
