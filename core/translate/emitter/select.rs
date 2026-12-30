@@ -390,7 +390,7 @@ fn emit_query_loops<'a>(
 
     let has_order_by = !plan.order_by.is_empty();
     let order_by_necessary = has_order_by && !plan.contains_constant_false_condition;
-    let mut grouped_output_subqueries = plan.non_from_clause_subqueries.clone();
+    let mut output_subqueries = plan.non_from_clause_subqueries.clone();
 
     // Handle GROUP BY and aggregation processing
     if has_group_by_exprs {
@@ -402,12 +402,12 @@ fn emit_query_loops<'a>(
         if matches!(row_source, GroupByRowSource::Sorter { .. }) {
             group_by_agg_phase(program, t_ctx, plan)?;
         }
-        group_by_emit_row_phase(program, t_ctx, plan, &mut grouped_output_subqueries)?;
+        group_by_emit_row_phase(program, t_ctx, plan, &mut output_subqueries)?;
     } else if !plan.aggregates.is_empty() {
         // Handle aggregation without GROUP BY (or HAVING without GROUP BY)
-        emit_ungrouped_aggregation(program, t_ctx, plan, &mut grouped_output_subqueries)?;
+        emit_ungrouped_aggregation(program, t_ctx, plan, &mut output_subqueries)?;
     } else if plan.window.is_some() {
-        emit_window_flush(program, t_ctx, plan)?;
+        emit_window_flush(program, t_ctx, plan, &mut output_subqueries)?;
     }
 
     // Process ORDER BY results if needed

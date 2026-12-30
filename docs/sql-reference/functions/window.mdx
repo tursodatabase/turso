@@ -34,6 +34,8 @@ function(expression [, ...]) OVER (
 | `ORDER BY` | Defines the order of rows within each partition. This determines which rows are included in the frame for each calculation |
 | Frame specification | `ROWS`, `RANGE`, or `GROUPS` with explicit bounds, overriding the default frame |
 
+In the result list or `ORDER BY`, you can use a window function on the left of `IN` or `NOT IN` with a subquery. For example, `SELECT row_number() OVER () IN (SELECT 1);` returns `1`.
+
 ### Default Frame
 
 When ORDER BY is specified, the default frame is:

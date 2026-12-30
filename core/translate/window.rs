@@ -10,17 +10,19 @@ use crate::translate::aggregation::{translate_aggregation_step, AggArgumentSourc
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::{
-    expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt, walk_expr,
-    walk_expr_mut, NoConstantOptReason, WalkControl,
+    contains_over_clause, expr_is_nondeterministic, for_each_outer_read, translate_expr,
+    translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
-    Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, QueryDestination,
-    ResultSetColumn, RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
+    Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, NonFromClauseSubquery,
+    QueryDestination, ResultSetColumn, RewrittenWindowCall, SelectPlan, SubqueryEvalPhase,
+    SubqueryState, TableReferences, Window, WindowFunction,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::select::first_aggregate_without_over_clause;
+use crate::translate::subquery::emit_non_from_clause_subqueries_for_phase;
 use crate::types::KeyInfo;
 use crate::util::exprs_are_equivalent;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -38,6 +40,7 @@ const SUBQUERY_NAMESPACE: NamespaceRef = NamespaceRef::root_of(SUBQUERY_DATABASE
 
 struct WindowSubqueryContext<'a> {
     resolver: &'a Resolver<'a>,
+    source_tables: &'a mut TableReferences,
     subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     subquery_result_columns: &'a mut Vec<ResultSetColumn>,
     subquery_id: &'a TableInternalId,
@@ -212,6 +215,7 @@ fn split_window_layer(
 
     let mut ctx = WindowSubqueryContext {
         resolver,
+        source_tables: &mut outer_plan.table_references,
         subquery_order_by: &mut subquery_order_by,
         subquery_result_columns: &mut subquery_result_columns,
         subquery_id: &subquery_id,
@@ -409,7 +413,7 @@ fn append_order_by(
 
 fn rewrite_terminal_expr(
     aggregates: &[Aggregate],
-    subqueries: &[crate::translate::plan::NonFromClauseSubquery],
+    subqueries: &[NonFromClauseSubquery],
     top_level_expr: &mut Expr,
     current_window: &mut Window,
     ctx: &mut WindowSubqueryContext,
@@ -473,7 +477,7 @@ fn rewrite_terminal_expr(
                     // where the code would find the aggregate.
                     if let Expr::SubqueryResult {
                         subquery_id,
-                        lhs: _lhs,
+                        lhs,
                         not_in: _not_in,
                         query_type: _query_type,
                     } = expr
@@ -481,6 +485,35 @@ fn rewrite_terminal_expr(
                         let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
                         if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
                             crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
+                        }
+                        // The left side of IN needs the window result. Keep the
+                        // comparison in this query and rewrite its left side.
+                        if lhs.as_deref().is_some_and(contains_over_clause) {
+                            if let Some(SubqueryState::Unevaluated { plan: Some(plan) }) =
+                                subquery.map(|s| &s.state)
+                            {
+                                for_each_outer_read(plan, &mut |read| {
+                                    let Some(table) = ctx
+                                        .source_tables
+                                        .find_joined_table_by_internal_id_mut(read.internal_id)
+                                    else {
+                                        return Ok(());
+                                    };
+                                    for column in read.col_used_mask.iter() {
+                                        table.mark_column_used(column);
+                                    }
+                                    for mut expr in read.read_columns() {
+                                        let column =
+                                            rewrite_expr_as_subquery_column(&mut expr, ctx, false);
+                                        let original = &ctx.subquery_result_columns[column].expr;
+                                        current_window
+                                            .subquery_columns
+                                            .push((original.clone(), column));
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            return Ok(WalkControl::Continue);
                         }
                     }
                     // The whole expression moves into the source subquery. If an
@@ -668,7 +701,7 @@ fn rewrite_expr_as_subquery_column(
     expr: &mut Expr,
     ctx: &mut WindowSubqueryContext,
     contains_aggregates: bool,
-) {
+) -> usize {
     if let Some(pos) = ctx
         .subquery_result_columns
         .iter()
@@ -680,8 +713,11 @@ fn rewrite_expr_as_subquery_column(
             column: pos,
             is_rowid_alias: false,
         };
+        pos
     } else {
+        let pos = ctx.subquery_result_columns.len();
         push_new_subquery_column(expr, ctx, contains_aggregates);
+        pos
     }
 }
 
@@ -1399,11 +1435,17 @@ impl EmitWindow {
         // Instead of reading directly from the subquery, we redirect them to the corresponding
         // result registers. This is necessary because rows are buffered in an ephemeral table and
         // returned according to the rules of the window definition.
-        let expressions_referencing_subquery = collect_expressions_referencing_subquery(
+        let mut expressions_referencing_subquery = collect_expressions_referencing_subquery(
             result_columns,
             order_by,
             &src_table.internal_id,
         )?;
+        expressions_referencing_subquery.extend(
+            window
+                .subquery_columns
+                .iter()
+                .map(|(expr, column)| (expr, *column)),
+        );
         let reg_col_start = program.alloc_registers(expressions_referencing_subquery.len());
         for (i, (expr, _)) in expressions_referencing_subquery.iter().enumerate() {
             t_ctx
@@ -3950,6 +3992,7 @@ fn emit_row_output_subroutine(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
+    output_subqueries: &mut [NonFromClauseSubquery],
 ) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let labels = meta.labels;
@@ -3959,6 +4002,15 @@ fn emit_row_output_subroutine(
 
     let label_skip_returning_row = program.allocate_label();
     t_ctx.resolver.enable_expr_to_reg_cache();
+    emit_non_from_clause_subqueries_for_phase(
+        program,
+        &t_ctx.resolver,
+        output_subqueries,
+        &plan.join_order,
+        Some(&plan.table_references),
+        SubqueryEvalPhase::WindowOutput,
+        |_| true,
+    )?;
 
     if plan.order_by.is_empty() {
         emit_select_result(
@@ -4024,6 +4076,7 @@ pub(super) fn emit_window_flush(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
+    output_subqueries: &mut [NonFromClauseSubquery],
 ) -> crate::Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let labels = meta.labels;
@@ -4254,7 +4307,7 @@ pub(super) fn emit_window_flush(
         target_pc: labels.window_processing_end,
     });
 
-    emit_row_output_subroutine(program, t_ctx, plan)?;
+    emit_row_output_subroutine(program, t_ctx, plan, output_subqueries)?;
 
     program.preassign_label_to_next_insn(labels.window_processing_end);
 
