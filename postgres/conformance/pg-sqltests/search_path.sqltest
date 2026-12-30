@@ -1599,3 +1599,273 @@ test truncate-of-an-index-in-a-read-only-transaction-fails {
 expect error {
     cannot execute TRUNCATE TABLE in a read-only transaction
 }
+
+test alter-table-drop-column-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_drop_a;
+    CREATE SCHEMA sp_alt_drop_b;
+    CREATE TABLE sp_alt_drop_a.sp_alt_drop_t (i int);
+    CREATE INDEX sp_alt_drop_x ON sp_alt_drop_a.sp_alt_drop_t (i);
+    CREATE TABLE sp_alt_drop_b.sp_alt_drop_x (id int, i int);
+    SET search_path TO sp_alt_drop_a, sp_alt_drop_b;
+    ALTER TABLE sp_alt_drop_x DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "sp_alt_drop_x"
+}
+
+test alter-table-add-column-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_add_a;
+    CREATE SCHEMA sp_alt_add_b;
+    CREATE TABLE sp_alt_add_a.sp_alt_add_t (i int);
+    CREATE INDEX sp_alt_add_x ON sp_alt_add_a.sp_alt_add_t (i);
+    CREATE TABLE sp_alt_add_b.sp_alt_add_x (i int);
+    SET search_path TO sp_alt_add_a, sp_alt_add_b;
+    ALTER TABLE sp_alt_add_x ADD COLUMN j int;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ADD COLUMN cannot be performed on relation "sp_alt_add_x"
+}
+
+test alter-table-add-constraint-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_con_a;
+    CREATE SCHEMA sp_alt_con_b;
+    CREATE TABLE sp_alt_con_a.sp_alt_con_t (i int);
+    CREATE INDEX sp_alt_con_x ON sp_alt_con_a.sp_alt_con_t (i);
+    CREATE TABLE sp_alt_con_b.sp_alt_con_x (i int);
+    SET search_path TO sp_alt_con_a, sp_alt_con_b;
+    ALTER TABLE sp_alt_con_x ADD CONSTRAINT sp_alt_con_check CHECK (i > 0);
+}
+@sqlstate 42809
+expect error {
+    ALTER action ADD CONSTRAINT cannot be performed on relation "sp_alt_con_x"
+}
+
+test alter-table-enable-row-security-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_rls_a;
+    CREATE SCHEMA sp_alt_rls_b;
+    CREATE TABLE sp_alt_rls_a.sp_alt_rls_t (i int);
+    CREATE INDEX sp_alt_rls_x ON sp_alt_rls_a.sp_alt_rls_t (i);
+    CREATE TABLE sp_alt_rls_b.sp_alt_rls_x (i int);
+    SET search_path TO sp_alt_rls_a, sp_alt_rls_b;
+    ALTER TABLE sp_alt_rls_x ENABLE ROW LEVEL SECURITY;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ENABLE ROW SECURITY cannot be performed on relation "sp_alt_rls_x"
+}
+
+test alter-table-disable-row-security-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_norls_a;
+    CREATE SCHEMA sp_alt_norls_b;
+    CREATE TABLE sp_alt_norls_a.sp_alt_norls_t (i int);
+    CREATE INDEX sp_alt_norls_x ON sp_alt_norls_a.sp_alt_norls_t (i);
+    CREATE TABLE sp_alt_norls_b.sp_alt_norls_x (i int);
+    SET search_path TO sp_alt_norls_a, sp_alt_norls_b;
+    ALTER TABLE sp_alt_norls_x DISABLE ROW LEVEL SECURITY;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DISABLE ROW SECURITY cannot be performed on relation "sp_alt_norls_x"
+}
+
+test alter-table-takes-the-index-of-a-primary-key-first {
+    CREATE SCHEMA sp_alt_pk_a;
+    CREATE SCHEMA sp_alt_pk_b;
+    CREATE TABLE sp_alt_pk_a.sp_alt_pk_t (id int PRIMARY KEY);
+    CREATE TABLE sp_alt_pk_b.sp_alt_pk_t_pkey (id int, i int);
+    SET search_path TO sp_alt_pk_a, sp_alt_pk_b;
+    ALTER TABLE sp_alt_pk_t_pkey DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "sp_alt_pk_t_pkey"
+}
+
+test alter-table-takes-a-sequence-before-a-table-in-a-later-schema {
+    CREATE SCHEMA sp_alt_seq_a;
+    CREATE SCHEMA sp_alt_seq_b;
+    CREATE SEQUENCE sp_alt_seq_a.sp_alt_seq_x;
+    CREATE TABLE sp_alt_seq_b.sp_alt_seq_x (id int, i int);
+    SET search_path TO sp_alt_seq_a, sp_alt_seq_b;
+    ALTER TABLE sp_alt_seq_x DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "sp_alt_seq_x"
+}
+
+test alter-table-of-an-index-in-a-named-schema-is-rejected {
+    CREATE SCHEMA sp_alt_named;
+    CREATE TABLE sp_alt_named.t (i int);
+    CREATE INDEX x ON sp_alt_named.t (i);
+    ALTER TABLE sp_alt_named.x DROP COLUMN i;
+}
+@sqlstate 42809
+expect error {
+    ALTER action DROP COLUMN cannot be performed on relation "x"
+}
+
+test alter-table-checks-the-owner-of-the-index-that-comes-first {
+    CREATE SCHEMA sp_alt_chk_a;
+    CREATE SCHEMA sp_alt_chk_b;
+    CREATE TABLE sp_alt_chk_a.sp_alt_chk_t (i int);
+    CREATE INDEX sp_alt_chk_x ON sp_alt_chk_a.sp_alt_chk_t (i);
+    CREATE TABLE sp_alt_chk_b.sp_alt_chk_x (id int, i int);
+    CREATE ROLE sp_alt_chk_role;
+    GRANT USAGE ON SCHEMA sp_alt_chk_a, sp_alt_chk_b TO sp_alt_chk_role;
+    ALTER TABLE sp_alt_chk_b.sp_alt_chk_x OWNER TO sp_alt_chk_role;
+    SET search_path TO sp_alt_chk_a, sp_alt_chk_b;
+    SET ROLE sp_alt_chk_role;
+    ALTER TABLE sp_alt_chk_x DROP COLUMN i;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index sp_alt_chk_x
+}
+
+test alter-table-finds-a-table-behind-a-schema-without-the-name {
+    CREATE SCHEMA sp_alt_behind_a;
+    CREATE SCHEMA sp_alt_behind_b;
+    CREATE TABLE sp_alt_behind_a.sp_alt_behind_other (i int);
+    CREATE TABLE sp_alt_behind_b.sp_alt_behind_x (id int, i int);
+    SET search_path TO sp_alt_behind_a, sp_alt_behind_b;
+    ALTER TABLE sp_alt_behind_x DROP COLUMN i;
+    SELECT count(*) FROM pg_attribute
+    WHERE attrelid = 'sp_alt_behind_b.sp_alt_behind_x'::regclass AND attnum > 0 AND NOT attisdropped;
+}
+expect {
+    1
+}
+
+test alter-table-of-an-index-in-a-read-only-transaction-fails {
+    CREATE TABLE sp_alt_ro_t (i int);
+    CREATE INDEX sp_alt_ro_ix ON sp_alt_ro_t (i);
+    BEGIN READ ONLY;
+    ALTER TABLE sp_alt_ro_ix DROP COLUMN i;
+}
+@sqlstate 25006
+expect error {
+    cannot execute ALTER TABLE in a read-only transaction
+}
+
+# PostgreSQL renames the index. This frontend cannot rename an index, so it refuses the
+# statement.
+@skip-if postgres "PostgreSQL renames the index"
+test alter-table-rename-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_ren_a;
+    CREATE SCHEMA sp_alt_ren_b;
+    CREATE TABLE sp_alt_ren_a.sp_alt_ren_t (i int);
+    CREATE INDEX sp_alt_ren_x ON sp_alt_ren_a.sp_alt_ren_t (i);
+    CREATE TABLE sp_alt_ren_b.sp_alt_ren_x (i int);
+    SET search_path TO sp_alt_ren_a, sp_alt_ren_b;
+    ALTER TABLE sp_alt_ren_x RENAME TO sp_alt_ren_y;
+}
+@sqlstate 0A000
+expect error {
+    ALTER TABLE ... RENAME of an index is not supported
+}
+
+# PostgreSQL renames the sequence. This frontend cannot rename a sequence, so it refuses
+# the statement.
+@skip-if postgres "PostgreSQL renames the sequence"
+test alter-table-rename-takes-a-sequence-before-a-table-in-a-later-schema {
+    CREATE SCHEMA sp_alt_renseq_a;
+    CREATE SCHEMA sp_alt_renseq_b;
+    CREATE SEQUENCE sp_alt_renseq_a.sp_alt_renseq_x;
+    CREATE TABLE sp_alt_renseq_b.sp_alt_renseq_x (i int);
+    SET search_path TO sp_alt_renseq_a, sp_alt_renseq_b;
+    ALTER TABLE sp_alt_renseq_x RENAME TO sp_alt_renseq_y;
+}
+@sqlstate 0A000
+expect error {
+    ALTER TABLE ... RENAME of a sequence is not supported
+}
+
+# PostgreSQL renames the column of the index. This frontend cannot, so it refuses the
+# statement.
+@skip-if postgres "PostgreSQL renames the column of the index"
+test alter-table-rename-column-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_rencol_a;
+    CREATE SCHEMA sp_alt_rencol_b;
+    CREATE TABLE sp_alt_rencol_a.sp_alt_rencol_t (i int);
+    CREATE INDEX sp_alt_rencol_x ON sp_alt_rencol_a.sp_alt_rencol_t (i);
+    CREATE TABLE sp_alt_rencol_b.sp_alt_rencol_x (i int);
+    SET search_path TO sp_alt_rencol_a, sp_alt_rencol_b;
+    ALTER TABLE sp_alt_rencol_x RENAME COLUMN i TO j;
+}
+@sqlstate 0A000
+expect error {
+    ALTER TABLE ... RENAME COLUMN of an index is not supported
+}
+
+test alter-table-rename-column-of-a-sequence-is-rejected {
+    CREATE SCHEMA sp_alt_rencolseq_a;
+    CREATE SCHEMA sp_alt_rencolseq_b;
+    CREATE SEQUENCE sp_alt_rencolseq_a.sp_alt_rencolseq_x;
+    CREATE TABLE sp_alt_rencolseq_b.sp_alt_rencolseq_x (i int);
+    SET search_path TO sp_alt_rencolseq_a, sp_alt_rencolseq_b;
+    ALTER TABLE sp_alt_rencolseq_x RENAME COLUMN i TO j;
+}
+@sqlstate 42809
+expect error {
+    cannot rename columns of relation "sp_alt_rencolseq_x"
+}
+
+test alter-table-set-default-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_def_a;
+    CREATE SCHEMA sp_alt_def_b;
+    CREATE TABLE sp_alt_def_a.sp_alt_def_t (i int);
+    CREATE INDEX sp_alt_def_x ON sp_alt_def_a.sp_alt_def_t (i);
+    CREATE TABLE sp_alt_def_b.sp_alt_def_x (i int);
+    SET search_path TO sp_alt_def_a, sp_alt_def_b;
+    ALTER TABLE sp_alt_def_x ALTER COLUMN i SET DEFAULT 1;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... SET DEFAULT cannot be performed on relation "sp_alt_def_x"
+}
+
+# PostgreSQL names SET DEFAULT in the error of DROP DEFAULT too.
+test alter-table-drop-default-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_nodef_a;
+    CREATE SCHEMA sp_alt_nodef_b;
+    CREATE TABLE sp_alt_nodef_a.sp_alt_nodef_t (i int);
+    CREATE INDEX sp_alt_nodef_x ON sp_alt_nodef_a.sp_alt_nodef_t (i);
+    CREATE TABLE sp_alt_nodef_b.sp_alt_nodef_x (i int DEFAULT 1);
+    SET search_path TO sp_alt_nodef_a, sp_alt_nodef_b;
+    ALTER TABLE sp_alt_nodef_x ALTER COLUMN i DROP DEFAULT;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... SET DEFAULT cannot be performed on relation "sp_alt_nodef_x"
+}
+
+test alter-table-set-not-null-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_nn_a;
+    CREATE SCHEMA sp_alt_nn_b;
+    CREATE TABLE sp_alt_nn_a.sp_alt_nn_t (i int);
+    CREATE INDEX sp_alt_nn_x ON sp_alt_nn_a.sp_alt_nn_t (i);
+    CREATE TABLE sp_alt_nn_b.sp_alt_nn_x (i int);
+    SET search_path TO sp_alt_nn_a, sp_alt_nn_b;
+    ALTER TABLE sp_alt_nn_x ALTER COLUMN i SET NOT NULL;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... SET NOT NULL cannot be performed on relation "sp_alt_nn_x"
+}
+
+test alter-table-drop-not-null-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA sp_alt_null_a;
+    CREATE SCHEMA sp_alt_null_b;
+    CREATE TABLE sp_alt_null_a.sp_alt_null_t (i int);
+    CREATE INDEX sp_alt_null_x ON sp_alt_null_a.sp_alt_null_t (i);
+    CREATE TABLE sp_alt_null_b.sp_alt_null_x (i int NOT NULL);
+    SET search_path TO sp_alt_null_a, sp_alt_null_b;
+    ALTER TABLE sp_alt_null_x ALTER COLUMN i DROP NOT NULL;
+}
+@sqlstate 42809
+expect error {
+    ALTER action ALTER COLUMN ... DROP NOT NULL cannot be performed on relation "sp_alt_null_x"
+}

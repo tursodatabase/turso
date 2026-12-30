@@ -22,6 +22,8 @@ ALTER TABLE [schema-name.]table-name ALTER COLUMN column-name TO column-def;
 
 `ALTER TABLE` modifies the structure of an existing table without requiring you to recreate the table and copy its data. Turso supports five forms of ALTER TABLE: renaming the table, renaming a column, adding a new column, dropping an existing column, and replacing a column's definition. `ALTER COLUMN` is a Turso extension that SQLite does not have.
 
+In the PostgreSQL frontend, `ALTER TABLE` takes the first relation with that name on the search path, as PostgreSQL does. When that relation is an index or a sequence, `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN`, `ADD CONSTRAINT` and `ENABLE` or `DISABLE ROW LEVEL SECURITY` fail with `42809` (`ALTER action DROP COLUMN cannot be performed on relation "name"`). `RENAME TO` and `RENAME COLUMN` fail with `0A000` (feature not supported), because PostgreSQL renames the index or the sequence, or the column of the index. `RENAME COLUMN` of a sequence fails with `42809`.
+
 ### Parameters
 
 | Parameter | Description |

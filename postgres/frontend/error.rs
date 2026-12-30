@@ -177,6 +177,31 @@ pub(crate) fn sequence_cannot_be_owned_by(name: &str, kind: RelationKind) -> Lim
     )
 }
 
+/// The error of the ALTER TABLE form `action` on the relation `name`, whose kind `kind`
+/// the form cannot change. Example: `ALTER TABLE ix DROP COLUMN c`, where `ix` is an index.
+pub(crate) fn alter_action_on_wrong_relation_kind(
+    action: &str,
+    name: &str,
+    kind: RelationKind,
+) -> LimboError {
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("ALTER action {action} cannot be performed on relation \"{name}\""),
+        Some(not_supported_for_kind(kind)),
+    )
+}
+
+/// The error of ALTER TABLE ... RENAME COLUMN on the relation `name`, whose kind `kind`
+/// has columns that cannot get a new name. Example: `ALTER TABLE s RENAME COLUMN a TO b`,
+/// where `s` is a sequence.
+pub(crate) fn cannot_rename_columns_of(name: &str, kind: RelationKind) -> LimboError {
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("cannot rename columns of relation \"{name}\""),
+        Some(not_supported_for_kind(kind)),
+    )
+}
+
 /// The DETAIL of PostgreSQL's `errdetail_relkind_not_supported` for a relation of `kind`.
 fn not_supported_for_kind(kind: RelationKind) -> String {
     let kinds = match kind {

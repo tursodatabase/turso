@@ -11,8 +11,9 @@ use crate::catalog_functions::{
 };
 use crate::descriptions::{check_owner, check_table_owner, lookup_relation_by_relname};
 use crate::error::{
-    cannot_open_relation, in_failed_sql_transaction_error, not_supported, sql_parse_error,
-    sqlstate_error, sqlstate_error_with_hint,
+    alter_action_on_wrong_relation_kind, cannot_open_relation, cannot_rename_columns_of,
+    in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
+    sqlstate_error_with_hint,
 };
 use crate::functions::lsyscache::{REGCLASSOID, UNKNOWNOID};
 use crate::identifiers::PostgresIdentRules;
@@ -775,6 +776,9 @@ fn translate_parsed<'a>(
             name,
             body: ast::AlterTableBody::OwnerTo { kind, .. },
         }) => reject_alter_owner_of_other_relation_kind(&pg_conn.conn, name, *kind)?,
+        ast::Stmt::AlterTable(ast::AlterTable { name, body }) => {
+            reject_alter_table_of_other_relation_kind(&pg_conn.conn, name, body)?;
+        }
         ast::Stmt::AlterSequenceOwnedBy { seq_name, owner } => {
             let owner_table = owner.as_ref().map(|(table, _)| table);
             reject_alter_sequence_of_other_relation_kind(&pg_conn.conn, seq_name, owner_table)?;
@@ -2729,6 +2733,90 @@ fn reject_alter_owner_of_other_relation_kind(
         ),
         None,
     ))
+}
+
+/// [`reject_drop_of_other_relation_kind`] for the forms of ALTER TABLE that change a
+/// table, which `body` is one of. Core looks for a table only, so it would take a table
+/// in a later schema, or find none.
+fn reject_alter_table_of_other_relation_kind(
+    conn: &Arc<Connection>,
+    name: &ast::QualifiedName,
+    body: &ast::AlterTableBody,
+) -> Result<()> {
+    let schema = committed_schema(conn);
+    let Some(class) = first_relation_named(conn, &schema, name)? else {
+        return Ok(());
+    };
+    if class.relkind == ast::RelationKind::Table {
+        return Ok(());
+    }
+    let relname = name.name.as_str();
+    let kind = class.relkind;
+    // The name that alter_table_type_to_string of tablecmds.c gives the form.
+    let action = match body {
+        ast::AlterTableBody::AddColumn(_) => "ADD COLUMN",
+        ast::AlterTableBody::DropColumn(_) => "DROP COLUMN",
+        ast::AlterTableBody::AddConstraint(_) => "ADD CONSTRAINT",
+        ast::AlterTableBody::EnableRowSecurity => "ENABLE ROW SECURITY",
+        ast::AlterTableBody::DisableRowSecurity => "DISABLE ROW SECURITY",
+        // PostgreSQL renames a relation of any kind (RenameRelation). Core renames tables
+        // only.
+        ast::AlterTableBody::RenameTo(_) => {
+            check_owner(conn, &schema, class, kind.name())?;
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "ALTER TABLE ... RENAME of {} is not supported",
+                    kind.with_article()
+                ),
+                None,
+            ));
+        }
+        // PostgreSQL refuses a sequence before it checks the owner, and renames the column
+        // of each other kind (renameatt_check). Core renames the columns of tables only.
+        ast::AlterTableBody::RenameColumn { .. } => {
+            if kind == ast::RelationKind::Sequence {
+                return Err(cannot_rename_columns_of(relname, kind));
+            }
+            check_owner(conn, &schema, class, kind.name())?;
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "ALTER TABLE ... RENAME COLUMN of {} is not supported",
+                    kind.with_article()
+                ),
+                None,
+            ));
+        }
+        ast::AlterTableBody::ChangeColumn { change, .. } => match change {
+            ast::ColumnChange::SetDefault(_) | ast::ColumnChange::DropDefault => {
+                // PostgreSQL also changes the default of a column of a view. Core changes
+                // the columns of tables only.
+                if kind == ast::RelationKind::View {
+                    check_owner(conn, &schema, class, kind.name())?;
+                    return Err(sqlstate_error(
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
+                        "ALTER TABLE ... ALTER COLUMN ... SET DEFAULT of a view is not supported",
+                        None,
+                    ));
+                }
+                // PostgreSQL has one name for SET DEFAULT and DROP DEFAULT.
+                "ALTER COLUMN ... SET DEFAULT"
+            }
+            ast::ColumnChange::SetNotNull => "ALTER COLUMN ... SET NOT NULL",
+            ast::ColumnChange::DropNotNull => "ALTER COLUMN ... DROP NOT NULL",
+        },
+        ast::AlterTableBody::OwnerTo { .. } => {
+            unreachable!("reject_alter_owner_of_other_relation_kind checks OWNER TO")
+        }
+        ast::AlterTableBody::AlterColumn { .. } => {
+            unreachable!("the PostgreSQL translator does not build ALTER COLUMN")
+        }
+    };
+    // PostgreSQL checks the owner when it finds the relation
+    // (RangeVarCallbackForAlterRelation), and the kind after that (ATSimplePermissions).
+    check_owner(conn, &schema, class, kind.name())?;
+    Err(alter_action_on_wrong_relation_kind(action, relname, kind))
 }
 
 /// [`reject_drop_of_other_relation_kind`] for ALTER SEQUENCE ... OWNED BY, which names a
