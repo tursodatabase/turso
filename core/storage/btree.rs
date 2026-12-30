@@ -973,8 +973,8 @@ pub trait CursorTrait: Any + Send + Sync {
     fn set_has_peers_for_external_writes(&self, _has_peers: bool) {}
     /// Save position so the cursor can re-seek after a peer write. Returns
     /// [`SavePositionResult::MustInvalidate`] when the position can't be
-    /// represented (MVCC cursors, stale page stack); the caller falls back to
-    /// invalidate_btree_cache.
+    /// represented (MVCC cursors, stale page stack, a move that waits for
+    /// I/O); the caller falls back to invalidate_btree_cache.
     fn try_save_position_for_external_balance(&mut self) -> IOResultOr<SavePositionResult> {
         Ok(IOResult::Done(SavePositionResult::MustInvalidate))
     }
@@ -6634,6 +6634,21 @@ impl BTreeCursor {
         }
     }
 
+    /// Returns true if a rewind, a seek, a move to the last row or a count
+    /// waits for I/O. Such an operation can start again from the root.
+    fn moves_from_root(&self) -> bool {
+        !matches!(self.rewind_state, RewindState::Start)
+            || !matches!(self.move_to_state, MoveToState::Start)
+            || !matches!(self.move_to_right_state.0, MoveToRightState::Start)
+            || !matches!(self.seek_to_last_state, SeekToLastState::Start)
+            || !matches!(self.count_state, CountState::Start)
+            // An insert leaves FoundLeaf behind. A seek never waits there.
+            || !matches!(
+                self.seek_state,
+                CursorSeekState::Start | CursorSeekState::FoundLeaf { .. }
+            )
+    }
+
     /// Drop the page stack and auxiliary caches so the cursor will re-navigate
     /// from the root on its next access. This does not save the position: a
     /// cursor without a saved position can only rewind or seek next, and
@@ -6642,6 +6657,10 @@ impl BTreeCursor {
     /// again from the root.
     fn drop_page_stack(&mut self) {
         self.stack.clear();
+        if matches!(self.valid_state, CursorValidState::RequireAdvance(_)) {
+            self.valid_state = CursorValidState::RequireSeek;
+        }
+        self.advance_state = AdvanceState::Start;
         self.rewind_state = RewindState::Start;
         self.seek_state = CursorSeekState::Start;
         self.move_to_state = MoveToState::Start;
@@ -7816,6 +7835,10 @@ impl CursorTrait for BTreeCursor {
         // (move_to_rightmost's skip-a-seek optimization) and the memoized
         // count. Positional state is preserved separately via save_context.
         // Idempotent, so safe across IO re-entry into this function.
+        if self.moves_from_root() || !matches!(self.advance_state, AdvanceState::Start) {
+            // The cursor waits in the middle of a move.
+            return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
+        }
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
         if self.valid_state != CursorValidState::Valid || !(self.has_record() || self.skip_advance)
