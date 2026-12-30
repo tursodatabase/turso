@@ -31,8 +31,8 @@ pub struct ReplayInfo {
 
 /// The part of a row change that selects its replay query. The rest of the query comes from the
 /// schema of the table.
-#[derive(PartialEq, Eq, Hash)]
-enum ReplayQueryKind {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ReplayQueryKind {
     Delete {
         use_rowid: bool,
     },
@@ -475,7 +475,10 @@ impl DatabaseReplayGenerator {
         cache.queries.insert(key, info.clone());
         Ok(info)
     }
-    fn replay_query_kind(&self, change: &DatabaseTapeRowChange) -> Result<ReplayQueryKind> {
+    pub(crate) fn replay_query_kind(
+        &self,
+        change: &DatabaseTapeRowChange,
+    ) -> Result<ReplayQueryKind> {
         Ok(match &change.change {
             DatabaseTapeRowChangeType::Delete { before, key } => ReplayQueryKind::Delete {
                 use_rowid: self.delete_uses_rowid(before, key.as_deref())?,
@@ -508,7 +511,7 @@ impl DatabaseReplayGenerator {
             },
         })
     }
-    async fn row_replay_info<Ctx>(
+    pub(crate) async fn row_replay_info<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         table_name: &str,
@@ -526,7 +529,7 @@ impl DatabaseReplayGenerator {
             }
         }
     }
-    pub(crate) async fn update_query<Ctx>(
+    async fn update_query<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         table_name: &str,
@@ -589,7 +592,7 @@ impl DatabaseReplayGenerator {
             is_ddl_replay: false,
         })
     }
-    pub(crate) async fn upsert_query<Ctx>(
+    async fn upsert_query<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         table_name: &str,
