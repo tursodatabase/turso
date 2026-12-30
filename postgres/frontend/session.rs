@@ -1715,14 +1715,14 @@ impl DeferredOperation {
                             ));
                         }
                         let statement = CatalogStatement::Type(stmt.stmt.clone());
-                        vec![ast_statement(statement.into_stmt(stmt.sql.clone()))]
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::ExtensionCatalog(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
                         let statement = CatalogStatement::Extension(stmt.stmt.clone());
-                        vec![ast_statement(statement.into_stmt(stmt.sql.clone()))]
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
@@ -3561,6 +3561,22 @@ fn engine_statement(sql: String) -> DeferredStatement {
         command: DeferredCommand::Engine(sql),
         context: CommandContext::Default,
     }
+}
+
+/// The command for `stmt`, a statement that only the frontend's catalog knows. There is no command
+/// if the statement changes nothing, such as `DROP FUNCTION IF EXISTS` for a missing function.
+fn catalog_commands(conn: &Arc<Connection>, stmt: ast::Stmt) -> Result<Vec<DeferredStatement>> {
+    // The savepoint around a command starts the snapshot of a BEGIN block. A block cannot write
+    // when another connection commits after its snapshot. So a statement that changes nothing
+    // must not start the snapshot.
+    if conn
+        .prepare_ast_stmt(stmt.clone())?
+        .get_program()
+        .is_readonly()
+    {
+        return Ok(Vec::new());
+    }
+    Ok(vec![ast_statement(stmt)])
 }
 
 fn ast_statement(stmt: ast::Stmt) -> DeferredStatement {

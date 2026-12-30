@@ -5,7 +5,7 @@
 //! see the schema that the bytecode changes. When another connection changes the schema before
 //! the statement gets the write lock, core compiles the statement again.
 
-use turso_core::{ast, CmdContext, ProgramBuilder};
+use turso_core::{ast, CatalogEffect, CmdContext, ProgramBuilder};
 use turso_pg_parser::extension_stmt::PgExtensionStmt;
 use turso_pg_parser::type_stmt::PgTypeStmt;
 
@@ -28,7 +28,7 @@ impl CatalogStatement {
         program: &mut ProgramBuilder,
         ctx: &CmdContext<'_>,
         sql: &str,
-    ) -> turso_core::Result<()> {
+    ) -> turso_core::Result<CatalogEffect> {
         match self {
             Self::Extension(stmt) => {
                 crate::extension_catalog::emit_extension_statement(program, ctx, stmt)

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::ast;
 use crate::{
-    dialect::{CatalogCmd, CmdContext, CreateFunction, DropFunction},
+    dialect::{CatalogCmd, CatalogEffect, CmdContext, CreateFunction, DropFunction},
     translate::{
         emitter::Resolver, expr::check_typed_sql_function_body, schema::emit_schema_cookie,
     },
@@ -74,8 +74,20 @@ pub(super) fn translate_dialect_catalog(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let cmd = CatalogCmd::DialectCatalog(statement);
-    translate_function_cmd(&cmd, resolver, program, connection)
+    let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+    let effect = resolver.catalog.dialect.catalog().emit_dialect_statement(
+        program,
+        &cmd_context,
+        statement,
+    )?;
+    match effect {
+        CatalogEffect::ChangesCatalog => {
+            program.begin_write_on_database(MAIN_DB_ID, resolver)?;
+            emit_schema_cookie(resolver, program);
+        }
+        CatalogEffect::ChangesNothing => {}
+    }
+    Ok(())
 }
 
 /// Functions are objects of the main database, which the dialect's catalog

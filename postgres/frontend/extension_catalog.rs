@@ -12,7 +12,7 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CmdContext, Connection, LimboError, Numeric, ProgramBuilder, Value,
+    CatalogApply, CatalogEffect, CmdContext, Connection, LimboError, Numeric, ProgramBuilder, Value,
 };
 use turso_pg_catalog::{
     column_position, CatalogTable as _, PgExtension, PgProc, StoredRow, PG_EXTENSION,
@@ -199,7 +199,7 @@ pub(crate) fn emit_extension_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     stmt: &PgExtensionStmt,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     match stmt {
         PgExtensionStmt::Create {
             name,
@@ -222,7 +222,7 @@ fn emit_drop_extension(
     names: &[String],
     if_exists: bool,
     cascade: bool,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     let state = schema_state(ctx.schema)
         .ok_or_else(|| LimboError::InternalError("the schema state is not loaded".to_string()))?;
     let mut dropped: Vec<Arc<InstalledExtension>> = Vec::new();
@@ -286,7 +286,7 @@ fn emit_drop_extension(
         });
     }
     if dropped.is_empty() {
-        return Ok(());
+        return Ok(CatalogEffect::ChangesNothing);
     }
     emit_delete_functions(program, ctx.schema, &members)?;
     let oids: Vec<i64> = dropped.iter().map(|extension| extension.oid).collect();
@@ -305,7 +305,7 @@ fn emit_drop_extension(
         writer.delete(program, &row);
     }
     emit_catalog_apply(program, ExtensionsDropped { oids }, vec![]);
-    Ok(())
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
 /// The oid of the extension that a COMMENT ON statement names.
@@ -340,7 +340,7 @@ fn emit_create_extension(
     name: &str,
     if_not_exists: bool,
     options: &[CreateExtensionOption],
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     check_valid_name("extension", "Extension", name)?;
     let installed = schema_state(ctx.schema)
         .is_some_and(|state| state.extensions.get(name).is_some())
@@ -349,7 +349,7 @@ fn emit_create_extension(
         // FIXME(pg-notice): PostgreSQL sends the NOTICE `extension "x" already exists,
         // skipping`. The frontend sends no notices.
         if if_not_exists {
-            return Ok(());
+            return Ok(CatalogEffect::ChangesNothing);
         }
         return Err(sqlstate_error(
             ERRCODE_DUPLICATE_OBJECT,
@@ -426,7 +426,7 @@ fn emit_create_extension(
         },
         registers,
     );
-    Ok(())
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
 /// The schema and the version that the options of CREATE EXTENSION give. An option that the

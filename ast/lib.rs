@@ -267,8 +267,8 @@ pub enum Stmt {
         functions: Vec<FunctionSignature>,
     },
     /// A statement that only the dialect's catalog knows, such as PostgreSQL's
-    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
-    /// the catalog's instructions and a new schema cookie.
+    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it the catalog's instructions and,
+    /// if it changes the catalog, a write transaction and a new schema cookie.
     #[cfg_attr(feature = "serde", serde(skip))]
     DialectCatalog(DialectStatement),
     /// `DELETE`

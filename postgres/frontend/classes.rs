@@ -49,10 +49,10 @@ use turso_core::schema::{
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    AccessStatement, AnalyzedExpression, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin,
-    Connection, CreateIndex, CreateTable, DropColumn, GrantedPrivilege, Insn, LimboError, LoadStep,
-    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SchemaExpression, SqliteCatalog,
-    Value,
+    AccessStatement, AnalyzedExpression, Catalog, CatalogApply, CatalogCmd, CatalogEffect,
+    CmdContext, CmdOrigin, Connection, CreateIndex, CreateTable, DropColumn, GrantedPrivilege,
+    Insn, LimboError, LoadStep, NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName,
+    SchemaExpression, SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -1120,12 +1120,6 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::DropFunction(drop) => {
                 return function_catalog::emit_drop_function(program, ctx, drop)
             }
-            CatalogCmd::DialectCatalog(statement) => {
-                return statement
-                    .parsed::<CatalogStatement>()
-                    .expect("the frontend makes each statement for its catalog")
-                    .emit(program, ctx, statement.sql())
-            }
             // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {
                 check_column_types(ctx.schema, table.table.columns())?
@@ -1552,13 +1546,23 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
-            CatalogCmd::CreateFunction(_)
-            | CatalogCmd::DropFunction(_)
-            | CatalogCmd::DialectCatalog(_) => {
-                unreachable!("functions and types are stored above")
+            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
+                unreachable!("functions are stored above")
             }
         }
         Ok(())
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> turso_core::Result<CatalogEffect> {
+        statement
+            .parsed::<CatalogStatement>()
+            .expect("the frontend makes each statement for its catalog")
+            .emit(program, ctx, statement.sql())
     }
 
     fn emit_access(

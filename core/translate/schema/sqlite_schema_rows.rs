@@ -3,8 +3,8 @@
 use crate::ast;
 use crate::dialect::catalog::{SchemaExpression, StateRows, StoredSchema, StoredSchemaRow};
 use crate::dialect::{
-    AutomaticIndex, Catalog, CatalogCmd, CmdContext, ConstraintIndexName, CreateIndex,
-    CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView,
+    AutomaticIndex, Catalog, CatalogCmd, CatalogEffect, CmdContext, ConstraintIndexName,
+    CreateIndex, CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView,
     CreateVirtualTable, Dialect, DropIndex, DropSequence, DropTable, DropTrigger, DropView,
     SchemaStateRow, TableChange, TableText,
 };
@@ -86,13 +86,19 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::DropFunction(_) => {
                 crate::bail_parse_error!("DROP FUNCTION is not supported")
             }
-            CatalogCmd::DialectCatalog(statement) => {
-                unreachable!(
-                    "SQLite writes no statement that only a dialect knows: {}",
-                    statement.sql()
-                )
-            }
         }
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        _program: &mut ProgramBuilder,
+        _ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> Result<CatalogEffect> {
+        unreachable!(
+            "SQLite writes no statement that only a dialect knows: {}",
+            statement.sql()
+        )
     }
 
     fn state_tables(&self) -> &'static [&'static str] {

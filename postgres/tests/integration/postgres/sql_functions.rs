@@ -82,6 +82,80 @@ fn a_rollback_undoes_the_change_of_a_function(db: TempDatabase) {
     assert_eq!(query(&conn, functions), [[Value::from_i64(0)]]);
 }
 
+/// A statement that changes no object of the catalog takes no write lock and does not change the
+/// schema cookie, so it completes next to an open transaction of another connection, and this
+/// transaction can commit.
+#[test]
+fn a_statement_that_changes_no_object_lets_another_connection_commit() {
+    let db = TempDatabase::builder().build();
+    let writer = db.connect_postgres();
+    let other = db.connect_postgres();
+    writer.execute("CREATE TABLE t (a int)").unwrap();
+    writer.execute("CREATE TYPE mood AS ENUM ('ok')").unwrap();
+
+    for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
+        writer.execute("BEGIN").unwrap();
+        writer.execute(change).unwrap();
+        for sql in [
+            "DROP FUNCTION IF EXISTS missing()",
+            "DROP TYPE IF EXISTS missing",
+            "DROP DOMAIN IF EXISTS missing",
+            "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'",
+            "DROP EXTENSION IF EXISTS missing",
+            "CREATE EXTENSION IF NOT EXISTS plpgsql",
+        ] {
+            other
+                .execute(sql)
+                .unwrap_or_else(|error| panic!("{sql} next to {change}: {error}"));
+        }
+        writer.execute("COMMIT").unwrap();
+    }
+
+    assert_eq!(query(&other, "SELECT a FROM t"), [[Value::from_i64(1)]]);
+    assert_eq!(
+        query(&other, "SELECT count(*) FROM u"),
+        [[Value::from_i64(0)]]
+    );
+}
+
+/// The first statement of the block that changes or reads something starts the snapshot. So the
+/// block sees what another connection committed before that statement.
+#[test]
+fn a_statement_that_changes_no_object_starts_no_snapshot_in_a_block() {
+    for no_change in [
+        "DROP FUNCTION IF EXISTS missing()",
+        "DROP TYPE IF EXISTS missing",
+        "DROP DOMAIN IF EXISTS missing",
+        "DROP EXTENSION IF EXISTS missing",
+        "CREATE EXTENSION IF NOT EXISTS plpgsql",
+    ] {
+        for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
+            let db = TempDatabase::builder().build();
+            let conn = db.connect_postgres();
+            let other = db.connect_postgres();
+            other.execute("CREATE TABLE t (a int)").unwrap();
+
+            conn.execute("BEGIN").unwrap();
+            conn.execute(no_change).unwrap();
+            other.execute(change).unwrap();
+            for sql in [
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "INSERT INTO t VALUES (2)",
+                "COMMIT",
+            ] {
+                conn.execute(sql).unwrap_or_else(|error| {
+                    panic!("{sql} after {no_change} and {change}: {error}")
+                });
+            }
+
+            assert_eq!(
+                query(&conn, "SELECT count(*) FROM pg_type WHERE typname = 'mood'"),
+                [[Value::from_i64(1)]]
+            );
+        }
+    }
+}
+
 #[test]
 fn the_columns_of_a_function_in_pg_proc_survive_a_reopen() {
     let columns = "SELECT proname, proowner = 10, prolang, procost, proleakproof, proisstrict, \

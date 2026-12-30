@@ -677,6 +677,8 @@ fn translate_statement(
     let is_select = matches!(stmt, Statement::Query(BoundStatement::Select(_)));
     let is_dml = matches!(stmt, Statement::Query(_)) && !is_select;
     let is_write = is_dml || matches!(stmt, Statement::Other { is_write: true, .. });
+    let registers_its_writes = is_dml
+        || matches!(&stmt, Statement::Other { stmt, .. } if matches!(**stmt, ast::Stmt::DialectCatalog(_)));
     let count_changes_column = if connection.get_count_changes()
         && !connection.is_nested_stmt()
         && !program.flags.is_subprogram()
@@ -698,11 +700,18 @@ fn translate_statement(
     }
 
     if is_write {
-        if is_dml {
+        if registers_its_writes {
             // DML translators register their actual write database. Keep a
             // main read transaction to coordinate connection-level autocommit,
             // without upgrading an unrelated main snapshot for attached-only
             // writes.
+            //
+            // `translate_dialect_catalog` registers a write only for a statement
+            // that changes the catalog. The read transaction compares the schema
+            // cookie. Suppose that a type does not exist when core compiles its
+            // `DROP TYPE IF EXISTS`. If another connection creates the type
+            // before the statement runs, core compiles the statement again, and
+            // then the statement drops the type.
             program.begin_read_operation()?;
         } else {
             program.begin_write_operation()?;
