@@ -7529,11 +7529,12 @@ impl CursorTrait for BTreeCursor {
     fn clear_btree(&mut self) -> IOResultOr<u64> {
         // First entry only — destroy_btree_contents yields IO and resumes
         // through this method, so guard with the same state==None gate it
-        // uses for its own state machine. Every page in this btree is about
-        // to be freed; peers must drop their page stacks rather than save
-        // positions that wouldn't outlive the clear (cf. sqlite3BtreeClearTable,
-        // btree.c:10194).
+        // uses for its own state machine. Peers save their positions, as in
+        // sqlite3BtreeClearTable (btree.c:10194), so that a scan finds no more
+        // rows. Every page in this btree is about to be freed, so peers must
+        // also drop their page stacks.
         if matches!(self.state, CursorState::None) {
+            return_if_io!(self.drive_pending_peer_save(None));
             self.pager.cursors().invalidate_peers(self);
             self.invalidate_count_cache();
             // Every page in this btree is about to be freed, so our own cached
