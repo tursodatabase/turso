@@ -6,14 +6,15 @@ use std::sync::Arc;
 
 use turso_core::{
     ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole, Statement,
-    StepResult,
+    StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
 use crate::common::ExecRows;
 use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+use crate::unreliable_io::{SyncFailure, UnreliableIo};
 
-fn open(io: &Arc<QueuedIo>, path: &str) -> (Arc<Database>, Arc<Connection>) {
+fn open(io: &Arc<impl IO + 'static>, path: &str) -> (Arc<Database>, Arc<Connection>) {
     let db = Database::open_file_with_flags(
         io.clone(),
         path,
@@ -835,5 +836,48 @@ fn reset_while_a_write_transaction_starts_keeps_a_reader() {
         conn.execute("CREATE TABLE u(x)").unwrap();
         let observer = connect(&db);
         observer.execute("INSERT INTO u VALUES (1)").unwrap();
+    }
+}
+
+/// A write whose commit fails rolls back while a SELECT is open. With this
+/// back end the commit fails in its first call, before it waits for I/O.
+#[test]
+fn failed_commit_rolls_back_while_a_reader_is_open() {
+    for table in ["main.t", "aux.t"] {
+        let io = Arc::new(UnreliableIo::new());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.db");
+        let aux_path = dir.path().join("aux.db");
+        let (path, aux_path) = (path.to_str().unwrap(), aux_path.to_str().unwrap());
+        let (db, conn) = open(&io, path);
+        let attach = format!("ATTACH '{aux_path}' AS aux");
+        conn.execute(&attach).unwrap();
+        // Without this, a failed fsync panics.
+        conn.execute("PRAGMA data_sync_retry = 1").unwrap();
+        conn.execute("CREATE TABLE seed(x)").unwrap();
+        conn.execute("INSERT INTO seed VALUES (1), (2)").unwrap();
+        conn.execute(format!("CREATE TABLE {table}(x)")).unwrap();
+        conn.execute(format!("INSERT INTO {table} VALUES (1), (2)"))
+            .unwrap();
+
+        let mut reader = conn.prepare("SELECT x FROM seed").unwrap();
+        assert!(matches!(reader.step().unwrap(), StepResult::Row));
+        let written = if table == "main.t" { path } else { aux_path };
+        io.fail_next_sync(&format!("{written}-wal"), SyncFailure::Returned);
+        let result = conn.execute(format!("INSERT INTO {table} VALUES (3)"));
+        assert!(
+            matches!(result, Err(LimboError::CompletionError(_))),
+            "{table}: {result:?}"
+        );
+        drop(reader);
+
+        let observer = connect(&db);
+        observer.execute(&attach).unwrap();
+        for conn in [observer, conn] {
+            let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT x FROM {table} WHERE x < 4"));
+            assert_eq!(rows, [(1,), (2,)], "{table}");
+            conn.execute(format!("INSERT INTO {table} VALUES (4)"))
+                .unwrap();
+        }
     }
 }
