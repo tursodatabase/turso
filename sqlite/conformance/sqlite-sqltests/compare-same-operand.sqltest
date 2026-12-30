@@ -228,3 +228,27 @@ expect {
     y|1
     z|0
 }
+
+# GROUP BY already computed both comparisons. After the grouping, the cursor of v is on a row that
+# is not in the group, so the condition must not compute abs(b) again.
+@setup rows
+test same-operand-of-comparisons-in-group-by {
+    CREATE TABLE v(id INTEGER PRIMARY KEY, b, keep);
+    INSERT INTO v VALUES (1, 3, 1), (2, 4, 1), (3, -9223372036854775807 - 1, 0);
+    SELECT CASE WHEN abs(b) > 1 AND abs(b) < 6 THEN 'y' ELSE 'n' END, count(*)
+    FROM u JOIN v ON v.id = u.rowid WHERE v.keep GROUP BY abs(b) > 1, abs(b) < 6;
+}
+expect {
+    y|2
+}
+
+@setup rows
+test same-operand-inside-an-expression-of-the-next-condition {
+    SELECT id FROM t WHERE length(x) > 1 AND substr(x, length(x), 1) = 'c';
+    SELECT id FROM t WHERE length(x) > 2 OR (i > 4 AND length(x) = 1) ORDER BY id;
+}
+expect {
+    5
+    4
+    5
+}

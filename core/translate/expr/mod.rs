@@ -100,11 +100,11 @@ pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_un
 pub use columns::{emit_stored_column, emit_table_column};
 pub(in crate::translate) use comparison::KeyUse;
 pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
-pub use condition::translate_condition_expr;
 pub(crate) use condition::{
-    emit_schema_condition_flag, shared_operand, translate_check_constraint_jumps,
-    translate_jump_if_not_true, translate_shared_operand,
+    emit_schema_condition_flag, resolver_with_operand, translate_check_constraint_jumps,
+    translate_jump_if_not_true,
 };
+pub use condition::{translate_condition_expr, ComputedOperand};
 pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
@@ -130,6 +130,7 @@ pub(crate) use utils::{
     in_operand_columns,
 };
 pub use vectors::expr_vector_size;
+pub(in crate::translate) use walk::expr_contains;
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,

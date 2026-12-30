@@ -1,6 +1,6 @@
 use super::*;
 use crate::translate::{
-    expr::{shared_operand, translate_shared_operand},
+    expr::{resolver_with_operand, ComputedOperand},
     plan::IndexMethodQuery,
     planner::determine_where_to_eval_term,
     subquery::emit_non_from_clause_subquery,
@@ -104,14 +104,16 @@ enum SubqueryRefFilter {
 
 /// Emit `term`. `any_index_method` is false when no table has an index method
 /// that can evaluate the term, and then the term is emitted as an expression.
-pub(super) fn emit_where_term(
+/// Returns the operand that the expression always computes, as
+/// [translate_condition_expr()] does.
+pub(super) fn emit_where_term<'t>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
-    term: &WhereTerm,
+    term: &'t WhereTerm,
     next: BranchOffset,
     any_index_method: bool,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<ComputedOperand<'t>>> {
     let index_method_predicate = if any_index_method {
         crate::translate::optimizer::plan_index_method_predicate(term, table_references, resolver)
     } else {
@@ -119,7 +121,7 @@ pub(super) fn emit_where_term(
     };
     let Some((table, query)) = index_method_predicate else {
         let matched = program.allocate_label();
-        translate_condition_expr(
+        let operand = translate_condition_expr(
             program,
             table_references,
             &term.expr,
@@ -132,10 +134,11 @@ pub(super) fn emit_where_term(
             resolver,
         )?;
         program.preassign_label_to_next_insn(matched);
-        return Ok(());
+        return Ok(operand);
     };
 
-    emit_index_method_predicate(program, table_references, table, &query, next, resolver)
+    emit_index_method_predicate(program, table_references, table, &query, next, resolver)?;
+    Ok(None)
 }
 
 fn emit_index_method_predicate(
@@ -417,8 +420,8 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
             })
             .map(|(cond, _)| cond)
             .peekable();
-        // The resolver that has the registers of the shared operands.
-        let mut resolver_with_operands: Option<Resolver> = None;
+        // Has the registers of the operands that the conditions before the current one computed.
+        let mut resolver_with_operands: Option<Box<Resolver>> = None;
         while let Some(cond) = conditions.next() {
             let any_index_method = *placements.any_index_method.get_or_init(|| {
                 crate::translate::optimizer::any_table_has_index_method(
@@ -426,32 +429,19 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                     resolver,
                 )
             });
-            let operand = match conditions.peek() {
-                Some(next) if !any_index_method => shared_operand(
-                    self.program,
-                    placements.table_references,
-                    &cond.expr,
-                    &next.expr,
-                    resolver_with_operands.as_ref().unwrap_or(resolver),
-                )?,
-                _ => None,
-            };
-            if let Some(operand) = operand {
-                translate_shared_operand(
-                    self.program,
-                    Some(placements.table_references),
-                    operand,
-                    resolver_with_operands.get_or_insert_with(|| resolver.fork_with_expr_cache()),
-                )?;
-            }
-            emit_where_term(
+            let cond_resolver = resolver_with_operands.as_deref().unwrap_or(resolver);
+            let operand = emit_where_term(
                 self.program,
                 placements.table_references,
                 cond,
                 self.condition_fail_target,
                 any_index_method,
-                resolver_with_operands.as_ref().unwrap_or(resolver),
+                cond_resolver,
             )?;
+            if let Some(next) = conditions.peek() {
+                let next_resolver = resolver_with_operand(operand, &next.expr, cond_resolver)?;
+                resolver_with_operands = next_resolver.or(resolver_with_operands);
+            }
         }
 
         Ok(())

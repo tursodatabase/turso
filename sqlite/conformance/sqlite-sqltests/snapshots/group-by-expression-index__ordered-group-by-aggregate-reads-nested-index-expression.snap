@@ -25,9 +25,9 @@ addr  opcode       p1  p2  p3  p4            p5  comment
    4  Gosub        12  38   0                 0  ; go to clear accumulator subroutine
    5  OpenRead      0   5   0  k(5,B,B,B,B)   0  index=ordered_input_idx, root=5, iDb=0
    6  Rewind        0  27   0                 0  Rewind index ordered_input_idx
-   7    Column      0   1  13                 0  r[13]=ordered_input_idx.d
-   8    Lt         13  15  26  Binary         0  if r[13]<r[15] goto 26
-   9    Gt         13  17  26  Binary         0  if r[13]>r[17] goto 26
+   7    Column      0   1  14                 0  r[14]=ordered_input_idx.d
+   8    Lt         14  15  26  Binary         0  if r[14]<r[15] goto 26
+   9    Gt         14  17  26  Binary         0  if r[14]>r[17] goto 26
   10    Column      0   0  10                 0  r[10]=ordered_input_idx.a
   11    Column      0   2  19                 0  r[19]=ordered_input_idx.b ->> 'x'
   12    Ne         19  20  15  Binary         0  if r[19]!=r[20] goto 15

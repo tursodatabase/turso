@@ -33,9 +33,9 @@ addr  opcode       p1  p2  p3  p4                                     p5  commen
    2  OpenRead      0  10   0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)   0  table=lineitem, root=10, iDb=0
    3  OpenRead      1   4   0  k(9,B,B,B,B,B,B,B,B,B)                  0  table=part, root=4, iDb=0
    4  Rewind        0  28   0                                          0  Rewind table lineitem
-   5    Column      0  10   4                                          0  r[4]=lineitem.L_SHIPDATE
-   6    Lt          4   6  27  Binary                                  0  if r[4]<r[6] goto 27
-   7    Ge          4   8  27  Binary                                  0  if r[4]>=r[8] goto 27
+   5    Column      0  10   5                                          0  r[5]=lineitem.L_SHIPDATE
+   6    Lt          5   6  27  Binary                                  0  if r[5]<r[6] goto 27
+   7    Ge          5   8  27  Binary                                  0  if r[5]>=r[8] goto 27
    8    Column      0   1   9                                          0  r[9]=lineitem.L_PARTKEY
    9    SeekRowid   1   9  27                                          0  if (r[9]!=cursor 1 for table part.rowid) goto 27
   10    Column      1   4  13                                          0  r[13]=part.P_TYPE

@@ -67,7 +67,8 @@ pub(super) fn translate_between_expr(
 }
 
 /// [translate_between_expr] for a condition: the two comparisons jump directly,
-/// as in SQLite's exprCodeBetween().
+/// as in SQLite's exprCodeBetween(). Returns the register of the left operand, or `None` if it is
+/// a row value.
 #[inline(never)]
 pub(super) fn translate_between_condition(
     program: &mut ProgramBuilder,
@@ -75,16 +76,18 @@ pub(super) fn translate_between_condition(
     between_expr: &ast::Expr,
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let (lower_expr, upper_expr, combine_op, between_resolver) =
         translate_between_operand(program, Some(referenced_tables), between_expr, resolver)?;
-    translate_condition_expr(
+    let comparisons = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));
+    let operand = translate_condition_expr(
         program,
         referenced_tables,
-        &ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr)),
+        &comparisons,
         condition_metadata,
         &between_resolver,
-    )
+    )?;
+    Ok(operand.map(|operand| operand.reg))
 }
 
 /// Computes the left operand of `between_expr` one time. Returns the two
@@ -107,8 +110,16 @@ fn translate_between_operand<'a>(
         unreachable!("translate_between_operand expects Expr::Between");
     };
 
+    let lhs_len = expr_vector_size(lhs)?;
+    let lhs_reg = program.alloc_registers(lhs_len);
+    translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
+
     let mut between_resolver = resolver.fork_with_expr_cache();
-    translate_shared_operand(program, referenced_tables, lhs, &mut between_resolver)?;
+    between_resolver.enable_expr_to_reg_cache();
+    for idx in 0..lhs_len {
+        let component = row_value_component_expr(lhs, idx)?.into_owned();
+        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
+    }
 
     let (lower_expr, upper_expr, combine_op) = build_between_terms(
         std::mem::take(lhs),

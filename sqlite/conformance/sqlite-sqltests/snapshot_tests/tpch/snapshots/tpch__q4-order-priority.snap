@@ -48,9 +48,9 @@ addr  opcode            p1  p2  p3  p4                                     p5  c
    7  OpenRead           3  10   0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)   0  table=lineitem, root=10, iDb=0
    8  OpenRead           4  11   0  k(3,B,B)                                0  index=sqlite_autoindex_LINEITEM_1, root=11, iDb=0
    9  Rewind             2  26   0                                          0  Rewind table orders
-  10    Column           2   4  13                                          0  r[13]=orders.O_ORDERDATE
-  11    Lt              13  15  25  Binary                                  0  if r[13]<r[15] goto 25
-  12    Ge              13  17  25  Binary                                  0  if r[13]>=r[17] goto 25
+  10    Column           2   4  14                                          0  r[14]=orders.O_ORDERDATE
+  11    Lt              14  15  25  Binary                                  0  if r[14]<r[15] goto 25
+  12    Ge              14  17  25  Binary                                  0  if r[14]>=r[17] goto 25
   13    RowId            2  18   0                                          0  r[18]=orders.rowid
   14    SeekGE           4  24  18                                          0  key=[18..18]
   15      IdxGT          4  24  18                                          0  key=[18..18]

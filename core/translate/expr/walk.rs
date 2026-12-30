@@ -663,6 +663,17 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
     }
 }
 
+/// Whether `part` is equivalent to `expr` or to an expression in it.
+pub(in crate::translate) fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= exprs_are_equivalent(e, part);
+        Ok(WalkControl::Continue)
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
 /// Whether the expression calls a function that `matches_function` accepts, or has a typed node
 /// that `matches_typed` accepts.
 pub(super) fn expr_contains_function(

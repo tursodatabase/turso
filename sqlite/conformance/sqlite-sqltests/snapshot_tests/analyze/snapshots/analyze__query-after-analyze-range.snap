@@ -17,10 +17,10 @@ addr  opcode          p1  p2  p3  p4                p5  comment
    0  Init             0  14   0                     0  Start at 14
    1  OpenRead         0   2   0  k(6,B,B,B,B,B,B)   0  table=products, root=2, iDb=0
    2  Rewind           0  13   0                     0  Rewind table products
-   3    Column         0   4   4                     0  r[4]=products.price
-   4    RealAffinity   4   0   0                     0
-   5    Le             4   6  12  Binary             0  if r[4]<=r[6] goto 12
-   6    Ge             4   8  12  Binary             0  if r[4]>=r[8] goto 12
+   3    Column         0   4   5                     0  r[5]=products.price
+   4    RealAffinity   5   0   0                     0
+   5    Le             5   6  12  Binary             0  if r[5]<=r[6] goto 12
+   6    Ge             5   8  12  Binary             0  if r[5]>=r[8] goto 12
    7    RowId          0   1   0                     0  r[1]=products.rowid
    8    Column         0   2   2                     0  r[2]=products.name
    9    Column         0   4   3                     0  r[3]=products.price

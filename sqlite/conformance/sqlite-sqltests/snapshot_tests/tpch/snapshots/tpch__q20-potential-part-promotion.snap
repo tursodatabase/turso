@@ -150,9 +150,9 @@ addr  opcode               p1   p2   p3  p4                                     
   82    RowId               8   53    0                                               0  r[53]=lineitem.rowid
   83    Integer             0   54    0                                               0  r[54]=0
   84    HashProbe           4   47    2  r[55]=102 payload=r[49]..r[52]               0
-  85    Column              8   10   56                                               0  r[56]=lineitem.L_SHIPDATE
-  86    Lt                 56   58   99  Binary                                       0  if r[56]<r[58] goto 99
-  87    Ge                 56   60   99  Binary                                       0  if r[56]>=r[60] goto 99
+  85    Column              8   10   57                                               0  r[57]=lineitem.L_SHIPDATE
+  86    Lt                 57   58   99  Binary                                       0  if r[57]<r[58] goto 99
+  87    Ge                 57   60   99  Binary                                       0  if r[57]>=r[60] goto 99
   88    HashMarkMatched     4    0    0                                               0
   89    Gosub              61   91    0                                               0
   90    Goto                0   99    0                                               0
