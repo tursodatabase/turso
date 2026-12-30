@@ -1826,11 +1826,31 @@ enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
     /// haven't been rewritten yet.
     RewriteLiveVersions(RewriteLiveVersionsCtx),
     /// Final post-rewrite cleanup: drain commit dependents, release the
-    /// commit lock, update the global header, finish the tx, and start
-    /// auto-checkpoint if needed.
+    /// commit lock, update the global header and finish the tx.
     FinalizeCommit {
         end_ts: u64,
     },
+    /// The transaction is committed and no longer in `txs`. Start the
+    /// auto-checkpoint if it is due, or else collect old versions.
+    PostCommit,
+}
+
+/// The stages of a commit. A COMMIT that has a transaction on more than one
+/// database runs each stage on all of them before the next stage starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CommitStage {
+    /// Check the transaction for conflicts, wait for the transactions that it
+    /// depends on, and build its log record. Another transaction can make this
+    /// stage fail. The log does not have the record yet, so a failure rolls the
+    /// transaction back.
+    Prepare,
+    /// Write and sync the log record, and make the transaction visible. No
+    /// other transaction can make this stage fail. After an I/O error, a crash
+    /// or a statement that is dropped here, the transaction is committed when
+    /// the log has the record.
+    Write,
+    /// Run the auto-checkpoint if it is due. The transaction is committed.
+    Checkpoint,
 }
 
 /// Iteration state for the chunked `BuildLogRecord` step.
@@ -1916,6 +1936,26 @@ pub enum CommitYieldPoint {
 #[repr(u8)]
 pub enum ExclusiveTxYieldPoint {
     AfterTimestampCheckBeforeCas,
+}
+
+/// The points of a COMMIT of all databases of a connection at which a test can
+/// inject a failure.
+#[cfg(any(test, injected_yields))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumCount)]
+#[repr(u8)]
+pub enum MultiDatabaseCommitPoint {
+    /// The MVCC databases are written, and the databases in the WAL mode are
+    /// not. Those have an IO of their own, so a test cannot make it fail.
+    BeforeWalDatabases,
+}
+
+#[cfg(any(test, injected_yields))]
+impl YieldPointMarker for MultiDatabaseCommitPoint {
+    const POINT_COUNT: u8 = Self::COUNT as u8;
+
+    fn ordinal(self) -> u8 {
+        self as u8
+    }
 }
 
 #[cfg(any(test, injected_yields))]
@@ -2041,6 +2081,39 @@ struct DeleteRowStateMachine {
 }
 
 impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
+    /// The stage that the next step of the commit belongs to.
+    pub(crate) fn stage(&self) -> CommitStage {
+        match &self.state {
+            CommitState::Initial
+            | CommitState::Commit { .. }
+            | CommitState::WaitForDependencies { .. }
+            | CommitState::BuildLogRecord(_)
+            | CommitState::MarkDirtyKeys { .. } => CommitStage::Prepare,
+            CommitState::BeginCommitLogicalLog { .. }
+            | CommitState::AwaitGroupCommit { .. }
+            | CommitState::UpgradeLogicalLogHeader { .. }
+            | CommitState::WriteLogicalLog { .. }
+            | CommitState::FinishLogicalLogWrite { .. }
+            | CommitState::MarkLogRecordWritten { .. }
+            | CommitState::SyncLogicalLog { .. }
+            | CommitState::SyncGroupPrefix { .. }
+            | CommitState::GroupPrefixSynced { .. }
+            | CommitState::EndCommitLogicalLog { .. }
+            | CommitState::CommitEnd { .. }
+            | CommitState::RewriteLiveVersions(_)
+            | CommitState::FinalizeCommit { .. } => CommitStage::Write,
+            CommitState::PostCommit | CommitState::Checkpoint { .. } => CommitStage::Checkpoint,
+        }
+    }
+
+    /// Whether the log has the record of the transaction. The transaction is
+    /// then committed, also when the commit fails or is dropped afterwards.
+    pub(crate) fn log_has_record(&self) -> bool {
+        self.tx_entry
+            .as_ref()
+            .is_some_and(|entry| entry.value().log_appended.load(Ordering::Acquire))
+    }
+
     pub(crate) fn cleanup_mvcc_checkpoint_state(&mut self) {
         if let CommitState::Checkpoint { state_machine } = &mut self.state {
             let _ = state_machine
@@ -2072,12 +2145,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         // which every DDL emits, so it covers all schema-changing operations
         // including ones that don't write to sqlite_schema (e.g. a statement
         // that changes only the dialect's own tables).
-        let schema_did_change_from_tx = matches!(
-            connection.get_tx_state(),
-            crate::connection::TransactionState::Write {
-                schema_did_change: true
-            }
-        );
+        // The flag is about the main database. An attached database compares
+        // the schema cookies in EndCommitLogicalLog, so a schema change of the
+        // main database does not fail the transactions of the attached one.
+        let schema_did_change_from_tx = db_id == crate::MAIN_DB_ID
+            && matches!(
+                connection.get_tx_state(),
+                crate::connection::TransactionState::Write {
+                    schema_did_change: true
+                }
+            );
         // SAFETY: only the lifetime changes. The entry really borrows
         // `mvcc_store.txs`, and the compiler no longer checks that. It stays
         // valid because:
@@ -3994,7 +4071,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // IOW since this txn committed, let's signal waiting transactions.
                 mvcc_store.notify_committed_dependents(tx_unlocked);
 
-                let appended_to_log = self.wrote_logical_log;
                 mvcc_store.unlock_commit_lock_if_held(tx_unlocked);
 
                 inject_transition_yield!(self, CommitYieldPoint::BeforeGlobalHeaderUpdate);
@@ -4022,7 +4098,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 inject_transition_yield!(self, CommitYieldPoint::BeforeFinishCommittedTx);
                 mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
                 inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
-                if appended_to_log && mvcc_store.storage.should_checkpoint() {
+                tracing::trace!("logged(tx_id={}, end_ts={})", self.tx_id, *end_ts);
+                self.state = CommitState::PostCommit;
+                Ok(TransitionResult::Continue)
+            }
+            CommitState::PostCommit => {
+                if self.wrote_logical_log && mvcc_store.storage.should_checkpoint() {
                     let auto_checkpoint_mode = if mvcc_store.uses_passive_checkpoint() {
                         crate::storage::wal::CheckpointMode::Passive {
                             upper_bound_inclusive: None,
@@ -4055,7 +4136,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 if mvcc_store.should_gc() {
                     mvcc_store.gc_incremental(MvStore::<Clock>::MAX_CHAINS_PER_GC);
                 }
-                tracing::trace!("logged(tx_id={}, end_ts={})", self.tx_id, *end_ts);
+
                 self.finalize(mvcc_store)?;
                 Ok(TransitionResult::Done(()))
             }
@@ -11451,6 +11532,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitState<Clock, A
                 .debug_struct("FinalizeCommit")
                 .field("end_ts", end_ts)
                 .finish(),
+            Self::PostCommit => write!(f, "PostCommit"),
         }
     }
 }
