@@ -504,7 +504,8 @@ fn an_in_subquery_with_a_converted_column_searches_an_index() {
         (false, ids(&[3])),
         "{not_in}"
     );
-    for sql in [in_subquery, not_in] {
+    // NOT IN also looks for a NULL in the subquery's rows one time.
+    for (sql, once_blocks) in [(in_subquery, 1), (not_in, 2)] {
         let stmt = conn.inner().prepare(sql).unwrap();
         let insns = &stmt.get_program().insns;
         let count = |test: fn(&Insn) -> bool| insns.iter().filter(|insn| test(insn)).count();
@@ -520,7 +521,11 @@ fn an_in_subquery_with_a_converted_column_searches_an_index() {
             1,
             "{sql}"
         );
-        assert_eq!(count(|insn| matches!(insn, Insn::Once { .. })), 1, "{sql}");
+        assert_eq!(
+            count(|insn| matches!(insn, Insn::Once { .. })),
+            once_blocks,
+            "{sql}"
+        );
     }
     // The probe of NOT IN looks the left value up in the ephemeral index.
     let stmt = conn.inner().prepare(not_in).unwrap();

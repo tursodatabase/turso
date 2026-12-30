@@ -3537,6 +3537,34 @@ impl Operation {
         }
     }
 
+    /// Whether the operation searches the table one time for each row of the `IN` subquery with
+    /// this cursor.
+    pub(super) fn loops_over_in_rows(&self, in_cursor_id: CursorID) -> bool {
+        let is_source = |source: &InSeekSource| match source {
+            InSeekSource::Subquery { cursor_id } => *cursor_id == in_cursor_id,
+            InSeekSource::LiteralList { .. } => false,
+        };
+        let has_source = |seek_def: &SeekDef| {
+            seek_def
+                .in_key_component()
+                .is_some_and(|(_, source)| is_source(source))
+        };
+        match self {
+            Operation::Search(Search::InSeek { source, .. }) => is_source(source),
+            Operation::Search(Search::Seek { seek_def, .. }) => has_source(seek_def),
+            Operation::MultiIndexScan(scan) => {
+                scan.branches.iter().any(|branch| match &branch.access {
+                    MultiIndexBranchAccess::InSeek { source } => is_source(source),
+                    MultiIndexBranchAccess::Seek { seek_def } => has_source(seek_def),
+                })
+            }
+            Operation::Search(Search::RowidEq { .. })
+            | Operation::Scan(_)
+            | Operation::IndexMethodQuery(_)
+            | Operation::HashJoin(_) => false,
+        }
+    }
+
     /// Returns true if this operation is guaranteed to access at most one row.
     /// Used to determine whether UPDATE/DELETE is single-write.
     ///

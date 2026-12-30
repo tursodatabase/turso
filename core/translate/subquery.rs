@@ -2644,6 +2644,22 @@ pub(super) fn emit_non_from_clause_subqueries_for_phase(
             }
         };
 
+        if let SubqueryType::In {
+            cursor_id,
+            scan: false,
+            ..
+        } = subquery.query_type
+        {
+            let is_loop = table_references.is_some_and(|tables| {
+                tables
+                    .joined_tables()
+                    .iter()
+                    .any(|table| table.op.loops_over_in_rows(cursor_id))
+            });
+            if !subquery.correlated && !is_loop {
+                program.mark_in_rows_constant(cursor_id)?;
+            }
+        }
         let subquery_plan = subquery.consume_plan(evaluated_at);
         let subroutine = emit_non_from_clause_subquery(
             program,

@@ -397,6 +397,8 @@ struct BuilderMaps {
     /// Schema cookies for attached databases opened for reading. The main
     /// database is not in it: its cookie comes from the schema.
     read_database_cookies: HashMap<usize, u32>,
+    /// See [ProgramBuilder::in_rows_are_constant].
+    constant_in_rows: BitSet,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2633,6 +2635,23 @@ impl ProgramBuilder {
                 target_pc: self.start_offset,
             });
         }
+    }
+
+    /// Records that each test of the `IN` subquery with this cursor searches the same rows.
+    pub(crate) fn mark_in_rows_constant(
+        &mut self,
+        cursor_id: CursorID,
+    ) -> Result<(), alloc::TryReserveError> {
+        self.maps_mut().constant_in_rows.set(cursor_id)
+    }
+
+    /// Whether each test of the `IN` subquery with this cursor searches the same rows. This is false
+    /// for a subquery that runs again for each row, such as a correlated one or one in the WHEN
+    /// clause of a trigger.
+    pub(crate) fn in_rows_are_constant(&self, cursor_id: CursorID) -> bool {
+        self.maps
+            .as_ref()
+            .is_some_and(|maps| maps.constant_in_rows.get(cursor_id))
     }
 
     /// Checks whether `table` or any of its indices has been opened in the program

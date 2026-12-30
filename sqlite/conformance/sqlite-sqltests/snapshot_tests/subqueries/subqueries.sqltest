@@ -209,15 +209,16 @@ snapshot-eqp not-in-subquery {
     );
 }
 
-# A value missing from the IN list checks only the first list row for NULL,
-# not the whole list once per outer row.
+# WHERE skips the row if the value is missing, and also if the result is NULL.
+# So the program does not look for a NULL in the rows of the subquery.
 @setup schema
-snapshot in-subquery-miss-checks-only-the-first-row-for-null {
+snapshot in-subquery-does-not-look-for-null {
     SELECT count(*) FROM products WHERE stock IN (SELECT parent_id FROM categories);
 }
 
+# The program looks for a NULL one time, not for each value that is missing.
 @setup schema
-snapshot not-in-subquery-miss-checks-only-the-first-row-for-null {
+snapshot not-in-subquery-looks-for-null-one-time {
     SELECT count(*) FROM products WHERE stock NOT IN (SELECT parent_id FROM categories);
 }
 
