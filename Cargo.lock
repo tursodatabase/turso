@@ -7481,6 +7481,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.16",
  "turso_ast",
+ "turso_macros",
 ]
 
 [[package]]

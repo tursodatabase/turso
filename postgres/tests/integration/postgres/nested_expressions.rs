@@ -34,6 +34,17 @@ fn scalar_subqueries_run_on_a_worker_stack() {
 }
 
 #[test]
+fn long_union_chain_runs_on_a_worker_stack() {
+    on_stack(WORKER_STACK, |conn| {
+        let sql = format!(
+            "SELECT count(*) FROM ({}) AS terms",
+            vec!["SELECT 1"; 120].join(" UNION ALL ")
+        );
+        conn.execute(sql).unwrap();
+    });
+}
+
+#[test]
 fn nested_exists_can_select_no_columns() {
     on_stack(WORKER_STACK, |conn| {
         conn.execute("CREATE TABLE t (x int)").unwrap();

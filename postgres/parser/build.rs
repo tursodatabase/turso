@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Only update pg_query/protobuf.rs if the generated output actually changed,
         // to avoid invalidating Cargo's fingerprint on every build
         let generated = std::fs::read_to_string(proto_tmp_dir.join("pg_query.rs"))?;
-        let new_content = use_node_decoder(&generated);
+        let new_content = use_select_stmt_links(&use_node_decoder(&generated));
         let path = src_dir.join("protobuf.rs");
         if std::fs::read_to_string(&path).as_deref().ok() != Some(&new_content) {
             std::fs::write(path, new_content)?;
@@ -152,6 +152,28 @@ fn use_node_decoder(generated: &str) -> String {
         "pg_query.Node changed"
     );
     generated.replace(header, "pub mod node {\n    crate::node::define_node! {")
+}
+
+/// A compound SELECT links SelectStmt messages without a Node between them.
+/// Use a wrapper that checks stack space before renewing Prost's count budget.
+fn use_select_stmt_links(generated: &str) -> String {
+    let mut result = generated.to_owned();
+    for field in ["larg", "rarg"] {
+        let original =
+            format!("pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<SelectStmt>>");
+        assert_eq!(
+            result.matches(&original).count(),
+            1,
+            "SelectStmt.{field} changed"
+        );
+        result = result.replace(
+            &original,
+            &format!(
+                "pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<crate::select_stmt_link::SelectStmtLink>>"
+            ),
+        );
+    }
+    result
 }
 
 /// Hash the contents of all files under the given paths to detect changes.

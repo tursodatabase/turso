@@ -27,6 +27,7 @@ mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
+mod select_stmt_link;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;

@@ -25,6 +25,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true, features = ["stacker"] }
+turso_macros = { workspace = true }
 
 [build-dependencies]
 bindgen = "0.66.1"
