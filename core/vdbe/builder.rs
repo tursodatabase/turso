@@ -1072,10 +1072,10 @@ impl ProgramBuilder {
     }
 
     /// Record that code emitted into this program writes something else than the row of the
-    /// statement. `nextval()` and `setval()` write the state row of the sequence before the
-    /// statement writes its row, and a later error of the statement must undo this write. The
-    /// mark is a separate monotonic bit, because the analysis calls [`Self::set_multi_write`]
-    /// after the emission of this code.
+    /// statement, and that a later error of the statement must undo this write. `nextval()` and
+    /// `setval()` write the state row of the sequence before the statement writes its row, and a
+    /// trigger body can write any row. The mark is a separate monotonic bit, because the analysis
+    /// calls [`Self::set_multi_write`] after the emission of this code.
     pub(crate) const fn mark_multi_write(&mut self) {
         self.emitted_extra_write = true;
     }
