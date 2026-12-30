@@ -201,6 +201,12 @@ pub struct WriteFacts {
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
 
+    /// Whether the only row of `INSERT INTO t WITH c AS (..) VALUES (..)` can read the CTE `c`.
+    /// Example: `INSERT INTO t WITH c AS (SELECT 5) VALUES ((SELECT * FROM c))` writes 5 in
+    /// PostgreSQL. SQLite ignores the WITH clause and fails when no table has the name `c`. With
+    /// two rows, SQLite reads the CTE too.
+    pub single_insert_row_reads_ctes_of_source: bool,
+
     /// Whether a statement converts the new values of a row to the types of their columns before
     /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
     /// the check. SQLite checks NOT NULL first, unless the table is STRICT and has generated
@@ -298,6 +304,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
+        single_insert_row_reads_ctes_of_source: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
