@@ -741,11 +741,6 @@ pub(super) fn emit_upsert(
             rowid_check_can_precede_conversion: rowid_changed,
         },
     );
-    // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
-    // checks of the new row, so the NOT NULL checks of the SET values wait for
-    // them. BEFORE triggers make the values convert before NOT NULL, so this
-    // covers them.
-    let defers_notnull_checks = conversion_plan.converts_before_not_null;
     let mut new_rowid_reg: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -760,7 +755,15 @@ pub(super) fn emit_upsert(
                 &mut do_update.subqueries,
                 SubqueryOrigin::DmlSet,
             )?;
-            for (col_idx, expr) in set_pairs {
+            // As in sqlite3Update, the new rowid is computed and checked first.
+            let sets_rowid = |col_idx: usize| {
+                col_idx == ROWID_SENTINEL || table.columns()[col_idx].is_rowid_alias()
+            };
+            let (rowid_pairs, column_pairs): (Vec<_>, Vec<_>) = set_pairs
+                .iter()
+                .partition(|(col_idx, _)| sets_rowid(*col_idx));
+
+            for (col_idx, expr) in rowid_pairs.into_iter().chain(column_pairs) {
                 if *col_idx == ROWID_SENTINEL {
                     let r = program.alloc_register();
                     translate_expr_no_constant_opt(
@@ -788,9 +791,11 @@ pub(super) fn emit_upsert(
                     resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
-                // A key is checked here in every dialect: the rowid is read from this
-                // register right below, and a NULL must fail as a NULL.
-                if !defers_notnull_checks || col.is_rowid_alias() {
+
+                if col.is_rowid_alias() {
+                    // A key is checked here, before the other columns: the
+                    // rowid is read from this register right below, and a NULL
+                    // must fail as a NULL.
                     emit_set_value_notnull_check(
                         program,
                         table,
@@ -798,8 +803,6 @@ pub(super) fn emit_upsert(
                         set_value_reg,
                         key_may_be_generated,
                     );
-                }
-                if col.is_rowid_alias() {
                     // Must be integer; remember the NEW rowid value
                     let r = program.alloc_register();
                     program.emit_insn(Insn::Copy {
@@ -828,13 +831,12 @@ pub(super) fn emit_upsert(
             StatementValues::of_insert(program),
         )?;
     }
-    let updated_positions: ColumnMask = set_pairs
+
+    // The SET columns, and the columns that the BEFORE triggers set in NEW.
+    let mut changed_positions: ColumnMask = set_pairs
         .iter()
         .map(|(col_idx, _)| *col_idx)
         .try_collect()?;
-    // The columns that the BEFORE triggers set in NEW. The row changes them as
-    // it changes the SET columns.
-    let mut changed_positions = updated_positions.clone();
     changed_positions.union_with(before_update_triggers.assigned_new_columns())?;
 
     // Fire BEFORE UPDATE triggers. They read and change the row before its
@@ -955,52 +957,30 @@ pub(super) fn emit_upsert(
         None
     };
 
-    if defers_notnull_checks {
-        for (col_idx, _) in set_pairs.iter().filter(|(idx, _)| *idx != ROWID_SENTINEL) {
-            let col = &table.columns()[*col_idx];
-            if col.is_rowid_alias() {
-                continue;
-            }
-            let set_value_reg = layout.to_register(new_start, *col_idx);
-            emit_set_value_notnull_check(program, table, col, set_value_reg, key_may_be_generated);
-        }
-        // The values that the triggers set in the columns that SET does not
-        // change. A trigger cannot set the rowid.
-        for index in before_update_triggers.assigned_new_columns().iter() {
-            if !updated_positions.get(index) {
-                emit_set_value_notnull_check(
-                    program,
-                    table,
-                    &table.columns()[index],
-                    layout.to_register(new_start, index),
-                    key_may_be_generated,
-                );
-            }
-        }
-    }
-
-    // Compute the generated columns of the new row from the SET values and from the
-    // columns that the BEFORE triggers changed. This must happen before CHECK
-    // constraints and index updates.
-    compute_new_row_generated_columns(
-        program,
-        ctx,
-        new_start,
-        new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-        &layout,
-        resolver,
-    )?;
-
-    // As in SQLite, the VIRTUAL generated columns are checked when they are
-    // computed, and the STORED ones with the whole row below. The early check
-    // is needed only when a step before the whole row can fail first.
+    // Computes the generated columns of the new row from the SET values and
+    // from the columns that the BEFORE triggers changed. As in SQLite, the
+    // VIRTUAL ones are checked when they are computed, and the STORED ones with
+    // the whole row below.
+    let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
+    compute_new_row_generated_columns(program, ctx, new_start, new_rowid, &layout, resolver)?;
 
     if conversion_plan.checks_virtual_early {
         emit_virtual_column_type_check(program, ctx.table, new_start);
     }
+
+    // As in SQLite and PostgreSQL, the NOT NULL checks come after all the SET
+    // values are computed and after the BEFORE UPDATE triggers fire. They are
+    // in the order of the columns of the table. The rowid was checked above,
+    // and a trigger cannot set it.
+    for (index, column) in table.columns().iter().enumerate() {
+        if changed_positions.get(index) && !column.is_rowid_alias() {
+            let value_reg = layout.to_register(new_start, index);
+            emit_set_value_notnull_check(program, table, column, value_reg, key_may_be_generated);
+        }
+    }
+
     emit_generated_column_notnull_checks(program, ctx, new_start, &layout);
 
-    let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
     let table_ref = ctx.table;
     let convert_row = |program: &mut ProgramBuilder, resolver: &Resolver| -> crate::Result<()> {
         emit_final_conversion(

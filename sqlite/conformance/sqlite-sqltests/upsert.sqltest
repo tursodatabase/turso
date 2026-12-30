@@ -2199,3 +2199,25 @@ test upsert-do-update-check-reads-converted-value {
 expect {
     1|7
 }
+
+# DO UPDATE checks that a new rowid is an integer before it checks NOT NULL,
+# also when SET names the rowid last.
+test upsert-do-update-rowid-type-before-not-null {
+    CREATE TABLE un (id INTEGER PRIMARY KEY, a INT NOT NULL);
+    INSERT INTO un VALUES (1, 1);
+    INSERT INTO un VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET a = NULL, id = 'x';
+}
+expect error {
+    datatype mismatch
+}
+
+# The NOT NULL checks are in the order of the columns of the table, not in the
+# order of SET.
+test upsert-do-update-not-null-checks-in-table-order {
+    CREATE TABLE uo (id INTEGER PRIMARY KEY, a INT NOT NULL, b INT NOT NULL);
+    INSERT INTO uo VALUES (1, 1, 1);
+    INSERT INTO uo VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET b = NULL, a = NULL;
+}
+expect error {
+    NOT NULL constraint failed: uo.a
+}

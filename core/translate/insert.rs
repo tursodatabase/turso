@@ -959,29 +959,42 @@ pub(super) fn compile_insert(
         emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
     }
 
-    // We need to emit NOT NULL constraints (and their actions) a first time for stored columns,
-    // then compute virtual columns, and then emit constraints+actions again for virtual columns
-    // only. For example, when running this:
+    // As in SQLite and PostgreSQL, the generated columns are computed first, so
+    // that an error in one comes before a NOT NULL violation. A NOT NULL check
+    // can put a DEFAULT in place of a NULL, and then they are computed again.
+    // For example:
     //
     //   CREATE TABLE t(a NOT NULL DEFAULT 5, b AS (a + 1) NOT NULL);
     //   INSERT OR REPLACE INTO t(a) VALUES(NULL);
     //
-    //  We need to do the following steps in order:
-    //    1. replace `a` with 5 (the NOT NULL REPLACE action)
-    //    2. compute `b`
-    //    3. check that `b` isn't null (the NOT NULL constraint)
-    //
-    // When the given values are converted before the NOT NULL checks, a wrong
-    // type wins over a NOT NULL violation.
-    if conversion_plan.converts_before_not_null && !converted_before_triggers {
-        emit_input_conversion(
+    // The steps are:
+    //    1. compute `b`
+    //    2. replace `a` with 5 (the NOT NULL REPLACE action)
+    //    3. compute `b` again
+    //    4. check that `b` isn't null (the NOT NULL constraint)
+    let first_col_reg = insertion.first_col_register();
+    let compute_generated = |program: &mut ProgramBuilder, resolver: &Resolver| -> Result<()> {
+        compute_generated_columns(
             program,
+            &btree_table.columns_topo_sort()?,
+            &dml_ctx,
             resolver,
-            ctx.table,
-            insertion.first_col_register(),
-            &layout,
-            values,
+            &btree_table,
         )?;
+
+        if conversion_plan.checks_virtual_early {
+            emit_virtual_column_type_check(program, &btree_table, first_col_reg);
+        }
+
+        Ok(())
+    };
+
+    if conversion_plan.converts_before_not_null && !converted_before_triggers {
+        emit_input_conversion(program, resolver, ctx.table, first_col_reg, &layout, values)?;
+    }
+
+    if insertion.has_generated_columns() {
+        compute_generated(program, resolver)?;
     }
 
     let can_replace_null = emit_notnulls(
@@ -1002,23 +1015,15 @@ pub(super) fn compile_insert(
             program,
             resolver,
             ctx.table,
-            insertion.first_col_register(),
+            first_col_reg,
             &layout,
             StatementValues::Given,
         )?;
     }
 
     if insertion.has_generated_columns() {
-        compute_generated_columns(
-            program,
-            &ctx.table.columns_topo_sort()?,
-            &dml_ctx,
-            resolver,
-            &btree_table,
-        )?;
-
-        if conversion_plan.checks_virtual_early {
-            emit_virtual_column_type_check(program, ctx.table, insertion.first_col_register());
+        if can_replace_null {
+            compute_generated(program, resolver)?;
         }
 
         emit_notnulls(

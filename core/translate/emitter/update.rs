@@ -1352,11 +1352,12 @@ fn emit_update_insns<'a>(
     let converts_before_not_null =
         conversion_plan.is_some_and(|plan| plan.converts_before_not_null);
 
-    // When the new row is converted before its NOT NULL checks, a wrong type of a STRICT
-    // table wins over a NOT NULL violation. The BEFORE triggers defer the checks anyway.
-    let notnull_checks_follow_type_check = !has_before_triggers
-        && converts_before_not_null
-        && target_btree.as_deref().is_some_and(|btree| btree.is_strict);
+    let has_generated_columns = target_btree
+        .as_deref()
+        .is_some_and(BTreeTable::has_generated_columns);
+    // The NOT NULL checks of the SET values wait for the steps that come before
+    // them.
+    let defers_notnull_checks = has_before_triggers || has_generated_columns;
 
     let table_column_was_read = emit_update_column_values(
         program,
@@ -1366,7 +1367,7 @@ fn emit_update_insns<'a>(
         t_ctx,
         skip_set_clauses,
         skip_row_label,
-        has_before_triggers || notnull_checks_follow_type_check,
+        defers_notnull_checks,
         columns_modified_by_triggers,
     )?;
 
@@ -1501,20 +1502,15 @@ fn emit_update_insns<'a>(
             None
         };
 
-    let mut can_replace_null_after_triggers = false;
-
-    // If BEFORE UPDATE triggers fired, they may have modified the row being updated.
-    // According to the SQLite documentation, the behavior in these cases is undefined:
-    // https://sqlite.org/lang_createtrigger.html
-    // However, based on fuzz testing and observations, the logic seems to be:
-    // The values that are NOT referred to in SET clauses will be evaluated again,
-    // and values in SET clauses are evaluated using the old values.
-    // sqlite> create table t(c0,c1,c2);
-    // sqlite> create trigger tu before update on t begin update t set c1=666, c2=666; end;
-    // sqlite> insert into t values (1,1,1);
-    // sqlite> update t set c0 = c1+1;
-    // sqlite> select * from t;
-    // 2|666|666
+    // If BEFORE UPDATE triggers fired, they may have modified the row being
+    // updated. According to the SQLite documentation, the behavior in these
+    // cases is undefined: https://sqlite.org/lang_createtrigger.html However,
+    // based on fuzz testing and observations, the logic seems to be: The values
+    // that are NOT referred to in SET clauses will be evaluated again, and
+    // values in SET clauses are evaluated using the old values. sqlite> create
+    // table t(c0,c1,c2); sqlite> create trigger tu before update on t begin
+    // update t set c1=666, c2=666; end; sqlite> insert into t values (1,1,1);
+    // sqlite> update t set c0 = c1+1; sqlite> select * from t; 2|666|666
     if target_table.table.btree().is_some() && has_before_triggers {
         let skip_set_clauses = true;
         // Re-read non-SET columns (triggers may have changed them).
@@ -1529,20 +1525,6 @@ fn emit_update_insns<'a>(
             skip_row_label,
             false,
             columns_modified_by_triggers,
-        )?;
-
-        // Now emit NOT NULL checks for SET clause columns that were deferred
-        // from the first emit_update_column_values call. In SQLite, NOT NULL
-        // constraint checks happen after BEFORE triggers fire. The generated
-        // columns are checked below, after they are computed again.
-        can_replace_null_after_triggers = emit_deferred_notnull_checks(
-            program,
-            table_references,
-            &target_table,
-            &column_ctx,
-            skip_row_label,
-            t_ctx,
-            |column| !column.is_generated(),
         )?;
     }
 
@@ -1574,46 +1556,6 @@ fn emit_update_insns<'a>(
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
 
     if let Table::BTree(ref btree) = target_table.table {
-        // With BEFORE triggers the row was converted before them. It is
-        // converted again here when a NOT NULL check after them can put a
-        // DEFAULT in it.
-        if converts_before_not_null && (!has_before_triggers || can_replace_null_after_triggers) {
-            emit_input_conversion(
-                program,
-                &t_ctx.resolver,
-                btree,
-                start,
-                &layout,
-                StatementValues::Given,
-            )?;
-        }
-        if notnull_checks_follow_type_check {
-            // Before the generated columns are computed again below, so that
-            // they read the DEFAULT that OR REPLACE put in place of a NULL.
-            let can_replace_null = emit_deferred_notnull_checks(
-                program,
-                table_references,
-                &target_table,
-                &column_ctx,
-                skip_row_label,
-                t_ctx,
-                |column| !column.is_generated(),
-            )?;
-
-            // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), the row
-            // is converted again after all the NOT NULL checks, so a NOT NULL
-            // error comes before the type error of a DEFAULT.
-            if can_replace_null {
-                emit_input_conversion(
-                    program,
-                    &t_ctx.resolver,
-                    btree,
-                    start,
-                    &layout,
-                    StatementValues::Given,
-                )?;
-            }
-        }
         let has_check_constraints = !btree.check_constraints.is_empty();
         let cols = btree.columns();
         let virtual_col_names: HashSet<String> = cols
@@ -1639,31 +1581,85 @@ fn emit_update_insns<'a>(
                 .is_some_and(expr_references_virtual)
         });
 
-        // compute virtual columns pre-encoding, so that we can type-check them later
-        if btree.is_strict
+        let computes_generated = btree.is_strict
             || update_affects_virtual_columns
             || has_before_triggers
             || has_after_triggers
             || has_returning
             || has_check_constraints
             || index_references_virtual_column
-            || cols.iter().any(Column::is_stored_generated)
-        {
-            let dml_ctx =
-                DmlColumnContext::layout(cols, start, effective_rowid_reg, layout.clone());
-            compute_generated_columns(
+            || cols.iter().any(Column::is_stored_generated);
+        let compute_generated =
+            |program: &mut ProgramBuilder, resolver: &Resolver| -> crate::Result<()> {
+                if !computes_generated {
+                    return Ok(());
+                }
+
+                let dml_ctx =
+                    DmlColumnContext::layout(cols, start, effective_rowid_reg, layout.clone());
+                compute_generated_columns(
+                    program,
+                    &btree.columns_topo_sort()?,
+                    &dml_ctx,
+                    resolver,
+                    btree,
+                )?;
+
+                // As in SQLite, the VIRTUAL generated columns are checked when
+                // they are computed, and the STORED ones with the whole row
+                // below.
+                if conversion_plan.is_some_and(|plan| plan.checks_virtual_early) {
+                    emit_virtual_column_type_check(program, btree, start);
+                }
+
+                Ok(())
+            };
+
+        // With BEFORE triggers the row was converted before them.
+        if converts_before_not_null && !has_before_triggers {
+            emit_input_conversion(
                 program,
-                &btree.columns_topo_sort()?,
-                &dml_ctx,
                 &t_ctx.resolver,
                 btree,
+                start,
+                &layout,
+                StatementValues::Given,
+            )?;
+        }
+
+        // As in SQLite and PostgreSQL, the generated columns are computed
+        // before the NOT NULL checks, so that an error in one comes before a
+        // NOT NULL violation.
+        compute_generated(program, &t_ctx.resolver)?;
+
+        let can_replace_null = defers_notnull_checks
+            && emit_deferred_notnull_checks(
+                program,
+                table_references,
+                &target_table,
+                &column_ctx,
+                skip_row_label,
+                t_ctx,
+                |column| !column.is_generated(),
             )?;
 
-            // As in SQLite, the VIRTUAL generated columns are checked when they are computed,
-            // and the STORED ones with the whole row below.
-            if conversion_plan.is_some_and(|plan| plan.checks_virtual_early) {
-                emit_virtual_column_type_check(program, btree, start);
-            }
+        // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), the row is
+        // converted again after all the NOT NULL checks, so a NOT NULL error
+        // comes before the type error of a DEFAULT. Then the generated columns
+        // are computed again, because they can read the DEFAULT.
+        if converts_before_not_null && can_replace_null {
+            emit_input_conversion(
+                program,
+                &t_ctx.resolver,
+                btree,
+                start,
+                &layout,
+                StatementValues::Given,
+            )?;
+        }
+
+        if can_replace_null {
+            compute_generated(program, &t_ctx.resolver)?;
         }
     }
 

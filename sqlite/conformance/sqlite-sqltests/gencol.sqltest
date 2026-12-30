@@ -7269,3 +7269,64 @@ test gencol_strict_insert_converts_default_before_generated_columns {
 expect {
     5|7.0|57.0|7.0
 }
+
+# The generated columns are computed before the NOT NULL checks, so an error in
+# one comes before a NOT NULL violation, and OR IGNORE does not hide it.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_insert_not_null {
+    CREATE TABLE t17(id INTEGER PRIMARY KEY, a INT NOT NULL, b ANY, g INT AS (b)) STRICT;
+    INSERT OR IGNORE INTO t17(id, a, b) VALUES (1, NULL, 'x');
+}
+expect error {
+    cannot store TEXT value in INT column t17.g
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_update_not_null {
+    CREATE TABLE t18(id INTEGER PRIMARY KEY, a INT NOT NULL, b ANY, g INT AS (b)) STRICT;
+    INSERT INTO t18(id, a, b) VALUES (1, 1, 1);
+    UPDATE OR IGNORE t18 SET a = NULL, b = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t18.g
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_do_update_not_null {
+    CREATE TABLE t19(id INTEGER PRIMARY KEY, a INT NOT NULL, b ANY, g INT AS (b)) STRICT;
+    INSERT INTO t19(id, a, b) VALUES (1, 1, 1);
+    INSERT INTO t19(id, a, b) VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET a = NULL, b = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t19.g
+}
+
+test gencol_insert_generated_column_error_before_not_null {
+    CREATE TABLE t20(id INTEGER PRIMARY KEY, a INT NOT NULL, b, g AS (abs(b)));
+    INSERT OR IGNORE INTO t20(id, a, b) VALUES (1, NULL, -9223372036854775808);
+}
+expect error {
+    integer overflow
+}
+
+test gencol_update_generated_column_error_before_not_null {
+    CREATE TABLE t21(id INTEGER PRIMARY KEY, a INT NOT NULL, b, g AS (abs(b)));
+    INSERT INTO t21(id, a, b) VALUES (1, 1, 1);
+    UPDATE OR IGNORE t21 SET a = NULL, b = -9223372036854775808;
+}
+expect error {
+    integer overflow
+}
+
+# The generated columns are computed again after a NOT NULL check puts a
+# DEFAULT in place of a NULL, so they read the DEFAULT.
+test gencol_recomputed_after_default_replaces_null {
+    CREATE TABLE t22(id INTEGER PRIMARY KEY, a REAL NOT NULL DEFAULT 5, g TEXT AS (a) STORED, h AS (a + 1) NOT NULL);
+    INSERT OR REPLACE INTO t22(id, a) VALUES (1, NULL), (2, 8);
+    UPDATE OR REPLACE t22 SET a = NULL WHERE id = 2;
+    SELECT id, quote(a), g, quote(h) FROM t22;
+}
+expect {
+    1|5.0|5.0|6.0
+    2|5.0|5.0|6.0
+}

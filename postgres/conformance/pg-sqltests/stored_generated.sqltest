@@ -1095,3 +1095,34 @@ expect {
     2|4|3
     3|6|4
 }
+
+# PostgreSQL computes the stored generated columns before it checks NOT NULL
+# (ExecComputeStoredGenerated comes before ExecConstraints).
+test stored-generated-error-before-not-null-on-insert {
+    CREATE TABLE sgn (a int NOT NULL, b int, g int GENERATED ALWAYS AS (1 / b) STORED);
+    INSERT INTO sgn (a, b) VALUES (NULL, 0);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test stored-generated-error-before-not-null-on-update {
+    CREATE TABLE sgn (a int NOT NULL, b int, g int GENERATED ALWAYS AS (1 / b) STORED);
+    INSERT INTO sgn (a, b) VALUES (1, 1);
+    UPDATE sgn SET a = NULL, b = 0;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test stored-generated-error-before-not-null-on-do-update {
+    CREATE TABLE sgn (id int PRIMARY KEY, a int NOT NULL, b int, g int GENERATED ALWAYS AS (1 / b) STORED);
+    INSERT INTO sgn (id, a, b) VALUES (1, 1, 1);
+    INSERT INTO sgn (id, a, b) VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET a = NULL, b = 0;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}

@@ -40,9 +40,9 @@ pub(in crate::translate) struct ConversionPlan {
     /// Whether a STRICT table checks its VIRTUAL generated columns when it
     /// computes them, apart from the final conversion. This is needed only when
     /// a check that SQLite runs after them could otherwise fail or skip the row
-    /// first: the NOT NULL check of a generated column, a conflict check of the
-    /// rowid before the final conversion, or the type check of a STORED
-    /// generated column, which is part of the final conversion.
+    /// first: a NOT NULL check, a conflict check of the rowid before the final
+    /// conversion, or the type check of a STORED generated column, which is
+    /// part of the final conversion.
     pub(in crate::translate) checks_virtual_early: bool,
     pub(in crate::translate) final_conversion: FinalConversion,
 }
@@ -103,7 +103,7 @@ pub(in crate::translate) fn plan_conversion(
         && columns.iter().any(Column::is_virtual_generated)
         && (final_conversion == FinalConversion::AfterRowidCheck
             || columns.iter().any(|column| {
-                column.is_stored_generated() || (column.is_generated() && column.notnull())
+                column.is_stored_generated() || (column.notnull() && !column.is_rowid_alias())
             }));
 
     ConversionPlan {
