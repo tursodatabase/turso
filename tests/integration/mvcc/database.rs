@@ -7562,6 +7562,103 @@ fn test_scan_waiting_for_btree_leaf_follows_rollback_to() {
     }
 }
 
+/// An equality seek of a join waits for a B-tree page while a statement on the same
+/// connection makes the row of the seek visible in MVCC memory. The seek must not
+/// leave its B-tree seek unfinished: the seek for the next key would continue it and
+/// miss its row. The write runs at each I/O stop of the first seek in turn.
+#[test]
+fn test_join_seek_waiting_for_btree_page_follows_own_write() {
+    let insert_51 = "INSERT INTO t VALUES (51, printf('%.900d', 51))";
+    for join_sql in [
+        "SELECT t.id FROM o CROSS JOIN t WHERE t.id = o.x",
+        "SELECT t.id FROM o CROSS JOIN t INDEXED BY t_u WHERE t.u = o.u",
+    ] {
+        for (before, during) in [
+            (
+                vec![insert_51, "SAVEPOINT s", "DELETE FROM t WHERE id = 51"],
+                "ROLLBACK TO s",
+            ),
+            (vec![], insert_51),
+        ] {
+            let mut stops_in_first_seek = 0;
+            for write_at_stop in 1.. {
+                // `QueuedIo` completes a read only in `io.step()`.
+                let io = Arc::new(QueuedIo::new());
+                let db = Database::open(
+                    io.clone(),
+                    "join-seek-waits-for-page.db",
+                    OpenOptions::new(Arc::new(SqliteDialect)),
+                )
+                .unwrap();
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+                conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+                    .unwrap();
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT)")
+                    .unwrap();
+                conn.execute("CREATE UNIQUE INDEX t_u ON t(u)").unwrap();
+                conn.execute("CREATE TABLE o(n INTEGER PRIMARY KEY, x INTEGER, u TEXT)")
+                    .unwrap();
+                // A leaf holds about four rows, and no row has overflow pages.
+                conn.execute(
+                    "INSERT INTO t SELECT value * 2, printf('%.900d', value * 2)                      FROM generate_series(1, 100)",
+                )
+                .unwrap();
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                conn.execute("BEGIN").unwrap();
+                for (n, x) in [(1, 51), (2, 150), (3, 20), (4, 100)] {
+                    conn.execute(format!(
+                        "INSERT INTO o VALUES ({n}, {x}, printf('%.900d', {x}))"
+                    ))
+                    .unwrap();
+                }
+                for sql in &before {
+                    conn.execute(sql).unwrap();
+                }
+                let mut join = conn.prepare(join_sql).unwrap();
+                conn.get_pager().test_evict_all_unpinned_clean();
+
+                let mut ids: Vec<i64> = Vec::new();
+                let mut stops = 0;
+                let mut wrote_in_first_seek = false;
+                loop {
+                    match join.step().unwrap() {
+                        StepResult::Row => ids.push(join.row().unwrap().get::<i64>(0).unwrap()),
+                        StepResult::IO => {
+                            stops += 1;
+                            if stops == write_at_stop && ids.is_empty() {
+                                wrote_in_first_seek = true;
+                                conn.execute(during).unwrap();
+                            }
+                            io.step().unwrap();
+                        }
+                        StepResult::Done => break,
+                        other => panic!("{join_sql}: unexpected step result {other:?}"),
+                    }
+                }
+                if !wrote_in_first_seek || ids.first() != Some(&51) {
+                    // The seek for 51 ended before this stop.
+                    assert_eq!(ids, vec![150, 20, 100], "{join_sql} {during}");
+                    break;
+                }
+                stops_in_first_seek += 1;
+                assert_eq!(
+                    ids,
+                    vec![51, 150, 20, 100],
+                    "{join_sql} {during} at stop {write_at_stop}"
+                );
+            }
+            // The seek waits at least for an interior page and for a leaf.
+            assert!(
+                stops_in_first_seek >= 2,
+                "{join_sql} {during}: {stops_in_first_seek} stops"
+            );
+        }
+    }
+}
+
 /// Steps `scan_sql` on `conn` and runs `write_sql` on `writer` once the scan has
 /// returned `rows_before_write` rows. Returns the rows, with columns joined by `|`.
 fn scan_with_write_after_rows(
