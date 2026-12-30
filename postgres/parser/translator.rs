@@ -8674,7 +8674,7 @@ pub enum FrontendStmt {
     /// pg_type rows itself.
     TypeCatalog(crate::type_stmt::PgTypeCatalogStmt),
     /// CREATE EXTENSION or DROP EXTENSION. The frontend writes the catalog rows itself.
-    ExtensionCatalog(String),
+    ExtensionCatalog(crate::extension_stmt::PgExtensionCatalogStmt),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if

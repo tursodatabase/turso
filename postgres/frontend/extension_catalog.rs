@@ -22,9 +22,7 @@ use turso_pg_parser::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_OBJECT,
 };
-use turso_pg_parser::extension_stmt::{
-    parse_extension_statement, CreateExtensionOption, PgExtensionStmt,
-};
+use turso_pg_parser::extension_stmt::{CreateExtensionOption, PgExtensionStmt};
 
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_columns::{stored_values, PrintedRow};
@@ -194,15 +192,6 @@ fn member_is_required(
             extension.name
         )),
     ))
-}
-
-/// The extension statement that the text `sql` is, or None for any other statement.
-pub(crate) fn parse(sql: &str) -> turso_core::Result<Option<PgExtensionStmt>> {
-    parse_extension_statement(sql).map_err(|error| {
-        LimboError::InternalError(format!(
-            "the text of a statement about an extension does not parse again: {error}"
-        ))
-    })
 }
 
 /// Emits the bytecode of CREATE EXTENSION and DROP EXTENSION.

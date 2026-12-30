@@ -97,7 +97,7 @@ impl StmtClass {
             | Stmt::DropView { .. }
             | Stmt::DropSequence { .. }
             | Stmt::AlterSequenceOwnedBy { .. }
-            | Stmt::DialectCatalog { .. } => Some(Self::Schema),
+            | Stmt::DialectCatalog(_) => Some(Self::Schema),
             Stmt::Analyze { .. }
             | Stmt::Attach { .. }
             | Stmt::Begin { .. }

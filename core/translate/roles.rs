@@ -93,7 +93,7 @@ pub(super) fn check_statement_privileges(
         // functions and their owners, checks it when it finds the function.
         ast::Stmt::DropFunction { .. } => return Ok(()),
         // The dialect knows these objects, so it checks the privileges itself.
-        ast::Stmt::DialectCatalog { .. } => return Ok(()),
+        ast::Stmt::DialectCatalog(_) => return Ok(()),
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()

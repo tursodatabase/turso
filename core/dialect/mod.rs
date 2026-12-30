@@ -38,11 +38,11 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, BoundExpressions,
     Catalog, CatalogApply, CatalogCmd, ChangeColumn, CmdContext, CmdOrigin, CreateFunction,
     CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger,
-    CreateView, CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn,
-    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
-    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, SchemaExpression, StateRows, StoredSchema, StoredSchemaRow,
-    TableText, TempTriggerOfRenamedTable,
+    CreateView, CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction,
+    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege,
+    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, SchemaExpression, StateRows, StoredSchema, StoredSchemaRow, TableText,
+    TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use expression::PreparedExpression;

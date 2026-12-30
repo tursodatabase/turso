@@ -626,7 +626,7 @@ fn analyze_statement(
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
-            | ast::Stmt::DialectCatalog { .. }
+            | ast::Stmt::DialectCatalog(_)
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -1037,8 +1037,8 @@ fn translate_other_statement(
         } => user_function::translate_drop_function(
             if_exists, &functions, resolver, program, connection,
         )?,
-        ast::Stmt::DialectCatalog { sql } => {
-            user_function::translate_dialect_catalog(&sql, resolver, program, connection)?
+        ast::Stmt::DialectCatalog(statement) => {
+            user_function::translate_dialect_catalog(&statement, resolver, program, connection)?
         }
         ast::Stmt::Pragma { .. } => {
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
@@ -1150,7 +1150,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Grant(_) => "grant",
         ast::Stmt::CreateFunction { .. } => "create_function",
         ast::Stmt::DropFunction { .. } => "drop_function",
-        ast::Stmt::DialectCatalog { .. } => "dialect_catalog",
+        ast::Stmt::DialectCatalog(_) => "dialect_catalog",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",

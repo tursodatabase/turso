@@ -465,7 +465,9 @@ pub enum CatalogCmd<'a> {
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
     DropFunction(DropFunction<'a>),
-    DialectCatalog(DialectCatalog<'a>),
+    /// A statement about an object that only the dialect's catalog knows, such as PostgreSQL's
+    /// `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
+    DialectCatalog(&'a ast::DialectStatement),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -829,14 +831,6 @@ pub struct CreateFunction<'a> {
 pub struct DropFunction<'a> {
     pub if_exists: bool,
     pub functions: &'a [ast::FunctionSignature],
-}
-
-/// A statement about an object that only the dialect's catalog knows, such as
-/// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
-#[derive(Debug, Clone, Copy)]
-pub struct DialectCatalog<'a> {
-    /// The statement text, in the frontend's syntax.
-    pub sql: &'a str,
 }
 
 /// A statement about roles, ownership, privileges or row-level security.

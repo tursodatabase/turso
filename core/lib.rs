@@ -146,11 +146,11 @@ pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, ChangeColumn, CmdContext, CmdOrigin, CreateFunction, CreateIndex,
     CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks,
-    DialectTyper, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression, SqliteCatalog, StateRows,
-    StatementTimes, StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
+    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyper,
+    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
+    DropView, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, SchemaExpression, SqliteCatalog, StateRows, StatementTimes,
+    StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
 pub use error::{

@@ -1,5 +1,5 @@
 //! User types: the `pg_type` and `pg_enum` rows that CREATE TYPE, CREATE DOMAIN
-//! and DROP TYPE write. The frontend parses the statement again, checks it and
+//! and DROP TYPE write. The frontend's catalog checks the statement and
 //! emits the bytecode that writes the rows. [`TypeCatalog`] keeps the same rows in
 //! memory for the typer. Each write changes it through a [`CatalogApply`], so a
 //! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
@@ -30,7 +30,7 @@ use turso_pg_parser::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::{PgDomainElement, PgTypeName, PgTypeStmt};
 
 use crate::attributes::ColumnNumbers;
 use crate::catalog_columns::{stored_values, PrintedRow};
@@ -39,7 +39,7 @@ use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
-use crate::namespace::acl::lookup_explicit_namespace;
+use crate::namespace::acl::{check_schema_privilege, lookup_explicit_namespace};
 use crate::namespace::namespace_oid;
 use crate::node_tree::NodeTree;
 use crate::oids::emit_allocate_oid;
@@ -624,10 +624,11 @@ fn array_type_name(name: &str) -> String {
     format!("_{}", &name[..end])
 }
 
-/// Emits the bytecode of a user type statement. `sql` is the source text.
+/// Emits the bytecode of a user type statement with the text `sql`.
 pub(crate) fn emit_type_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
+    stmt: &PgTypeStmt,
     sql: &str,
 ) -> turso_core::Result<()> {
     assert_eq!(
@@ -641,25 +642,17 @@ pub(crate) fn emit_type_statement(
             None,
         )
     })?;
-    match parse_type_statement(sql).map_err(sql_parse_error)? {
+    match stmt {
         PgTypeStmt::CreateEnum { name, labels } => {
-            emit_create_enum(program, ctx, state, &name, &labels)
+            emit_create_enum(program, ctx, state, name, labels)
         }
         PgTypeStmt::DropType {
             names,
             if_exists,
             cascade,
             domain,
-        } => emit_drop_types(program, ctx, state, &names, if_exists, cascade, domain),
-        PgTypeStmt::CreateDomain {
-            name,
-            base,
-            base_text,
-            collate,
-            elements,
-        } => emit_create_domain(
-            program, ctx, state, &name, &base, &base_text, collate, &elements,
-        ),
+        } => emit_drop_types(program, ctx, state, names, *if_exists, *cascade, *domain),
+        PgTypeStmt::CreateDomain { name, .. } => emit_create_domain(program, ctx, state, name, sql),
         PgTypeStmt::AddEnumValue {
             name,
             label,
@@ -669,15 +662,15 @@ pub(crate) fn emit_type_statement(
             program,
             ctx,
             state,
-            &name,
-            &label,
+            name,
+            label,
             neighbor
                 .as_ref()
                 .map(|(label, after)| (label.as_str(), *after)),
-            if_not_exists,
+            *if_not_exists,
         ),
         PgTypeStmt::RenameEnumValue { name, old, new } => {
-            emit_rename_enum_value(program, ctx, state, &name, &old, &new)
+            emit_rename_enum_value(program, ctx, state, name, old, new)
         }
     }
 }
@@ -690,9 +683,7 @@ fn emit_create_enum(
     name: &PgTypeName,
     labels: &[String],
 ) -> turso_core::Result<()> {
-    let namespace =
-        crate::sql_functions::creation_namespace(ctx.connection, name.schema.as_deref(), "a type")?
-            .1;
+    let namespace = creation_namespace(ctx, name)?;
     let typnamespace = pg_namespace_oid(namespace);
     let type_name = name.name.as_str();
     let array_name = new_type_array_name(
@@ -1192,21 +1183,25 @@ fn pg_namespace_oid(namespace: NamespaceId) -> Oid {
     Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
 }
 
-/// Port of `DefineDomain`.
-#[expect(clippy::too_many_arguments)]
+/// Port of `DefineDomain`. `sql` is the text of the CREATE DOMAIN statement.
 fn emit_create_domain(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     state: &SchemaState,
     name: &PgTypeName,
-    base: &turso_core::ast::Type,
-    base_text: &str,
-    collate: bool,
-    elements: &[PgDomainElement],
+    sql: &str,
 ) -> turso_core::Result<()> {
-    let namespace =
-        crate::sql_functions::creation_namespace(ctx.connection, name.schema.as_deref(), "a type")?
-            .1;
+    let namespace = creation_namespace(ctx, name)?;
+    let PgTypeStmt::CreateDomain {
+        base,
+        base_text,
+        collate,
+        elements,
+        ..
+    } = crate::session::create_domain_with_resolved_names(ctx.connection, sql)?
+    else {
+        unreachable!("`{sql}` is a CREATE DOMAIN statement");
+    };
     let typnamespace = pg_namespace_oid(namespace);
     let domain_name = name.name.as_str();
     let array_name = new_type_array_name(
@@ -1222,7 +1217,7 @@ fn emit_create_domain(
         .typer()
         .typer()
         .searching(crate::typer::session_search_path(ctx.connection))
-        .type_of_declaration(base, None)?;
+        .type_of_declaration(&base, None)?;
     let (base_oid, base_typmod) = (base_type.ty.id.0, base_type.ty.modifier.0);
     let base_row = match state.types.by_oid(base_oid) {
         Some(stored) => stored.as_ref(),
@@ -1281,7 +1276,7 @@ fn emit_create_domain(
     let mut default_uses = None;
     let mut null_defined = false;
     let mut not_null = false;
-    for element in elements {
+    for element in &elements {
         match element {
             PgDomainElement::Default { .. } if default_uses.is_some() => {
                 return Err(sqlstate_error(
@@ -1339,7 +1334,7 @@ fn emit_create_domain(
     let constraint_names = std::cell::OnceCell::new();
     let mut constraints: Vec<DomainConstraint> = Vec::new();
     let mut check_uses = Vec::new();
-    for element in elements {
+    for element in &elements {
         let (written_name, check, label) = match element {
             PgDomainElement::NotNull { name, .. } => (name, None, "not_null"),
             PgDomainElement::Check {
@@ -1462,6 +1457,14 @@ fn emit_create_domain(
             .collect(),
     );
     Ok(())
+}
+
+/// The schema to create the type `name` in. Fails if the current role does not have CREATE on it.
+fn creation_namespace(ctx: &CmdContext<'_>, name: &PgTypeName) -> turso_core::Result<NamespaceId> {
+    let (schema, namespace) =
+        crate::sql_functions::creation_namespace(ctx.connection, name.schema.as_deref(), "a type")?;
+    check_schema_privilege(ctx.connection, &schema, turso_core::ast::Privilege::Create)?;
+    Ok(namespace)
 }
 
 fn conflicting_null_constraints() -> LimboError {

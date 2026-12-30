@@ -10,7 +10,7 @@ pub use typed::{
     TypeMod, Typed, Unresolved, ValueType, WholeRow,
 };
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{any::Any, num::NonZeroU32, sync::Arc};
 
 use crate::keyword::is_quotable_keyword;
 use strum_macros::{EnumIter, EnumString};
@@ -269,10 +269,8 @@ pub enum Stmt {
     /// A statement that only the dialect's catalog knows, such as PostgreSQL's
     /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
     /// the catalog's instructions and a new schema cookie.
-    DialectCatalog {
-        /// The statement text as the frontend got it. The catalog parses it again.
-        sql: String,
-    },
+    #[cfg_attr(feature = "serde", serde(skip))]
+    DialectCatalog(DialectStatement),
     /// `DELETE`
     Delete {
         /// CTE
@@ -1720,6 +1718,51 @@ impl Name {
         self.quote.is_some()
     }
 }
+
+/// A statement in the syntax of a frontend, for the dialect's catalog.
+#[derive(Clone)]
+pub struct DialectStatement {
+    sql: String,
+    /// What the frontend parsed `sql` into. A frontend must not put a result in it that
+    /// depends on the schema, because the schema can change before the engine compiles the
+    /// statement. The catalog finds such results each time the engine compiles the statement.
+    parsed: Arc<dyn Any + Send + Sync>,
+}
+
+impl DialectStatement {
+    pub fn new(sql: String, parsed: impl Any + Send + Sync) -> Self {
+        Self {
+            sql,
+            parsed: Arc::new(parsed),
+        }
+    }
+
+    /// The text of the statement.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// The parsed statement. None if the frontend made it with another type.
+    pub fn parsed<T: Any>(&self) -> Option<&T> {
+        self.parsed.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for DialectStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DialectStatement").field(&self.sql).finish()
+    }
+}
+
+/// Two statements with the same text are equal, because a frontend parses the same text into the
+/// same statement.
+impl PartialEq for DialectStatement {
+    fn eq(&self, other: &Self) -> bool {
+        self.sql == other.sql
+    }
+}
+
+impl Eq for DialectStatement {}
 
 /// The declared types of a function that `CREATE FUNCTION` makes.
 #[derive(Clone, Debug, PartialEq, Eq)]

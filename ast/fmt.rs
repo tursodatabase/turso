@@ -716,7 +716,7 @@ impl WriteSql for Stmt {
                 }
             }
             // The text is in the frontend's syntax.
-            Self::DialectCatalog { sql } => s.text(sql),
+            Self::DialectCatalog(statement) => s.text(statement.sql()),
             Self::DropFunction {
                 if_exists,
                 functions,

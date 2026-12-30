@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::ast;
 use crate::{
-    dialect::{CatalogCmd, CmdContext, CreateFunction, DialectCatalog, DropFunction},
+    dialect::{CatalogCmd, CmdContext, CreateFunction, DropFunction},
     translate::{
         emitter::Resolver, expr::check_typed_sql_function_body, schema::emit_schema_cookie,
     },
@@ -69,12 +69,12 @@ pub(super) fn translate_drop_function(
 
 /// A statement that only the dialect's catalog knows ([ast::Stmt::DialectCatalog]).
 pub(super) fn translate_dialect_catalog(
-    sql: &str,
+    statement: &ast::DialectStatement,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let cmd = CatalogCmd::DialectCatalog(DialectCatalog { sql });
+    let cmd = CatalogCmd::DialectCatalog(statement);
     translate_function_cmd(&cmd, resolver, program, connection)
 }
 

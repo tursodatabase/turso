@@ -89,7 +89,7 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::DialectCatalog(statement) => {
                 unreachable!(
                     "SQLite writes no statement that only a dialect knows: {}",
-                    statement.sql
+                    statement.sql()
                 )
             }
         }

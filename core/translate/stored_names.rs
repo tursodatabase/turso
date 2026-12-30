@@ -72,7 +72,7 @@ pub(super) fn bind_names_in_stored_expressions(
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
-        | ast::Stmt::DialectCatalog { .. }
+        | ast::Stmt::DialectCatalog(_)
         | ast::Stmt::DropFunction { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::Delete { .. }
