@@ -3597,14 +3597,13 @@ impl Schema {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn handle_schema_row(
+    pub(crate) fn handle_schema_row(
         &mut self,
         ty: &str,
         name: &str,
         table_name: &str,
         root_page: i64,
         maybe_sql: Option<&str>,
-        syms: &SymbolTable,
         unbuilt: &mut UnbuiltViewsAndIndexes,
         // Resolves an attached database name (case-insensitive) to its
         // connection-local database id. Used when reparsing temp trigger
@@ -3618,51 +3617,10 @@ impl Schema {
     ) -> Result<()> {
         let rules = self.ident_rules;
         match ty {
-            "table" => {
-                let sql = maybe_sql.expect("sql should be present for table");
-                // In the SQLite file format a `type='table'` row describes a
-                // virtual table iff its rootpage is 0: virtual tables have no
-                // B-tree, while every real table stores a nonzero root (MVCC
-                // uses negative logical ids, which are still B-tree tables).
-                // Classify on the root page before touching the SQL text so
-                // only the B-tree arm needs to parse the row's stored SQL.
-                if root_page == 0 {
-                    let create_vtab = match crate::dialect::parse_statement(dialect, sql)? {
-                        Some(Cmd::Stmt(Stmt::CreateVirtualTable(create_vtab))) => create_vtab,
-                        other => {
-                            return Err(LimboError::Corrupt(format!(
-                                "sqlite_schema table row {name} with root page 0 has unexpected SQL {sql:?}: parsed as {other:?}"
-                            )));
-                        }
-                    };
-
-                    // a virtual table is found in the sqlite_schema, but it's no
-                    // longer in the in-memory schema. We need to recreate it if
-                    // the module is loaded in the symbol table.
-                    let vtab = if let Some(vtab) = syms.vtabs.get(name) {
-                        vtab.clone()
-                    } else {
-                        // Like SQLite, the module receives the argument text exactly
-                        // as written, the same as when the table was created.
-                        let args = create_vtab
-                            .args
-                            .into_iter()
-                            .map(crate::Value::from_text)
-                            .collect();
-                        crate::VirtualTable::table(
-                            dialect,
-                            Some(name),
-                            create_vtab.module_name.as_str(),
-                            args,
-                            syms,
-                        )?
-                    };
-                    self.add_virtual_table(NamespaceId::ROOT, vtab)?;
-                } else {
-                    let table = dialect.stored_sql().parse_table_sql(self, sql, root_page)?;
-                    self.add_stored_table(table, name, root_page, unbuilt)?;
-                }
-            }
+            // The catalog builds a table from what it stores for the row.
+            "table" => unreachable!(
+                "the catalog adds the table {name} with Schema::add_stored_table or Schema::add_stored_virtual_table"
+            ),
             "index" => {
                 match maybe_sql {
                     Some(sql) => {
@@ -3852,8 +3810,54 @@ impl Schema {
         Ok(())
     }
 
-    /// Adds the table of a `sqlite_schema` row.
-    fn add_stored_table(
+    /// Adds the virtual table of the `sqlite_schema` row with the name `name`. `sql` is
+    /// the `CREATE VIRTUAL TABLE` statement of the row. In the SQLite file format a
+    /// `type='table'` row describes a virtual table iff its root page is 0: a virtual
+    /// table has no B-tree.
+    pub(crate) fn add_stored_virtual_table(
+        &mut self,
+        name: &str,
+        sql: &str,
+        syms: &SymbolTable,
+        dialect: &dyn crate::dialect::Dialect,
+    ) -> Result<()> {
+        let create_vtab = match crate::dialect::parse_statement(dialect, sql)? {
+            Some(Cmd::Stmt(Stmt::CreateVirtualTable(create_vtab))) => create_vtab,
+            other => {
+                return Err(LimboError::Corrupt(format!(
+                    "sqlite_schema table row {name} with root page 0 has unexpected SQL {sql:?}: parsed as {other:?}"
+                )));
+            }
+        };
+
+        // a virtual table is found in the sqlite_schema, but it's no
+        // longer in the in-memory schema. We need to recreate it if
+        // the module is loaded in the symbol table.
+        let vtab = if let Some(vtab) = syms.vtabs.get(name) {
+            vtab.clone()
+        } else {
+            // Like SQLite, the module receives the argument text exactly
+            // as written, the same as when the table was created.
+            let args = create_vtab
+                .args
+                .into_iter()
+                .map(crate::Value::from_text)
+                .collect();
+            crate::VirtualTable::table(
+                dialect,
+                Some(name),
+                create_vtab.module_name.as_str(),
+                args,
+                syms,
+            )?
+        };
+        self.add_virtual_table(NamespaceId::ROOT, vtab)
+    }
+
+    /// Adds the B-tree table `table` of the `sqlite_schema` row with the name `name`
+    /// and the root page `root_page`. The catalog builds `table` from what it stores
+    /// for the row.
+    pub(crate) fn add_stored_table(
         &mut self,
         mut table: BTreeTable,
         name: &str,

@@ -114,13 +114,26 @@ impl Catalog for SqliteCatalog {
         resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
         dialect: &dyn Dialect,
     ) -> Result<()> {
+        // In the SQLite file format a `type='table'` row is a virtual table iff its
+        // root page is 0. Every other table row has a B-tree (MVCC uses negative
+        // logical ids, which are still B-tree tables), and its text is the definition
+        // of the table.
+        if row.kind == "table" {
+            let sql = row.definition.expect("sql should be present for table");
+            if row.root_page == 0 {
+                return schema.add_stored_virtual_table(row.name, sql, syms, dialect);
+            }
+            let table = dialect
+                .stored_sql()
+                .parse_table_sql(schema, sql, row.root_page)?;
+            return schema.add_stored_table(table, row.name, row.root_page, unbuilt);
+        }
         schema.handle_schema_row(
             row.kind,
             row.name,
             row.table_name,
             row.root_page,
             row.definition,
-            syms,
             unbuilt,
             resolve_attached_db,
             dialect,
