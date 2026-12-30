@@ -822,7 +822,7 @@ impl Plan {
 /// However, there are some cases where the results are not returned to the caller,
 /// but rather are yielded to a parent query via coroutine, or stored in a temp table,
 /// later used by the parent query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EphemeralRowidMode {
     /// The last result column is used as the rowid key.
     FromResultColumns {
@@ -834,7 +834,11 @@ pub(crate) enum EphemeralRowidMode {
         skip_null_key: bool,
     },
     /// Generate a fresh rowid for each inserted row.
-    Auto,
+    Auto {
+        /// Result column indexes whose text subtype is appended via
+        /// `Insn::GetSubtype` when writing the ephemeral row.
+        subtype_columns: Vec<usize>,
+    },
 }
 
 #[derive(Debug, Clone)]

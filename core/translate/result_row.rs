@@ -306,11 +306,20 @@ pub(super) fn emit_columns_to_destination(
                         program.preassign_label_to_next_insn(skip_row);
                     }
                 }
-                super::plan::EphemeralRowidMode::Auto => {
-                    if num_columns > 0 {
+                super::plan::EphemeralRowidMode::Auto { subtype_columns } => {
+                    for (offset, &col_idx) in subtype_columns.iter().enumerate() {
+                        program.emit_insn(Insn::GetSubtype {
+                            src_reg: start_reg + col_idx,
+                            dest_reg: start_reg + num_columns + offset,
+                        });
+                    }
+
+                    let total_columns = num_columns + subtype_columns.len();
+
+                    if total_columns > 0 {
                         program.emit_insn(Insn::MakeRecord {
                             start_reg: to_u32(start_reg),
-                            count: to_u32(num_columns),
+                            count: to_u32(total_columns),
                             dest_reg: to_u32(record_reg),
                             index_name: Some(table.name.compact_key()),
                             affinity_str: None,
