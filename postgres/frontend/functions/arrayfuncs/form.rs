@@ -171,14 +171,14 @@ impl<'a> ArrayType<'a> {
         let ndim = usize::from(bytes[1] & !HAS_NULL_BITMAP);
         let hasnull = bytes[1] & HAS_NULL_BITMAP != 0;
         assert!(ndim <= MAXDIM, "not an array datum");
-        let elemtype = u32::from_le_bytes(bytes[2..6].try_into().expect("4 bytes"));
+        let elemtype = datum::read_u32(bytes, 2);
         let header = FIXED_HEADER + 8 * ndim;
         assert!(bytes.len() >= header, "not an array datum");
         let mut dims = [0; MAXDIM];
         let mut lbound = [0; MAXDIM];
         for i in 0..ndim {
-            dims[i] = read_i32(bytes, FIXED_HEADER + 4 * i);
-            lbound[i] = read_i32(bytes, FIXED_HEADER + 4 * (ndim + i));
+            dims[i] = datum::read_i32(bytes, FIXED_HEADER + 4 * i);
+            lbound[i] = datum::read_i32(bytes, FIXED_HEADER + 4 * (ndim + i));
         }
         let nitems = array_get_n_items(&dims[..ndim]).expect("the size of a stored array") as usize;
         let (bitmap, data) = if hasnull {
@@ -195,11 +195,11 @@ impl<'a> ArrayType<'a> {
             }
             forms::TEXT | forms::BLOB => {
                 assert!(slots > 0 && data.len() >= 4 * slots, "not an array datum");
-                4 * slots + read_u32(data, 4 * (slots - 1)) as usize
+                4 * slots + datum::read_u32(data, 4 * (slots - 1)) as usize
             }
             forms::FIXED_BLOB => {
                 assert!(data.len() >= 4, "not an array datum");
-                4 + slots * read_u32(data, 0) as usize
+                4 + slots * datum::read_u32(data, 0) as usize
             }
             _ => slots * number_size(form),
         };
@@ -297,17 +297,17 @@ impl<'a> ArrayType<'a> {
             forms::UINT8 => ArrayElement::Integer(i64::from(data[slot])),
             forms::INT16 => ArrayElement::Integer(i64::from(read_u16(data, 2 * slot) as i16)),
             forms::UINT16 => ArrayElement::Integer(i64::from(read_u16(data, 2 * slot))),
-            forms::INT32 => ArrayElement::Integer(i64::from(read_i32(data, 4 * slot))),
-            forms::UINT32 => ArrayElement::Integer(i64::from(read_u32(data, 4 * slot))),
+            forms::INT32 => ArrayElement::Integer(i64::from(datum::read_i32(data, 4 * slot))),
+            forms::UINT32 => ArrayElement::Integer(i64::from(datum::read_u32(data, 4 * slot))),
             forms::INT64 => ArrayElement::Integer(read_i64(data, 8 * slot)),
             forms::FLOAT4 => {
-                ArrayElement::Float(f64::from(f32::from_bits(read_u32(data, 4 * slot))))
+                ArrayElement::Float(f64::from(f32::from_bits(datum::read_u32(data, 4 * slot))))
             }
             forms::FLOAT8 => ArrayElement::Float(f64::from_bits(read_i64(data, 8 * slot) as u64)),
             forms::TEXT => ArrayElement::Text(as_text(self.variable(slot))),
             forms::BLOB => ArrayElement::Blob(self.variable(slot)),
             forms::FIXED_BLOB => {
-                let length = read_u32(data, 0) as usize;
+                let length = datum::read_u32(data, 0) as usize;
                 let start = 4 + length * slot;
                 ArrayElement::Blob(&data[start..start + length])
             }
@@ -321,9 +321,9 @@ impl<'a> ArrayType<'a> {
         let payload = &self.data[4 * self.slots..];
         let start = match slot {
             0 => 0,
-            _ => read_u32(self.data, 4 * (slot - 1)) as usize,
+            _ => datum::read_u32(self.data, 4 * (slot - 1)) as usize,
         };
-        let end = read_u32(self.data, 4 * slot) as usize;
+        let end = datum::read_u32(self.data, 4 * slot) as usize;
         &payload[start..end]
     }
 
@@ -566,14 +566,6 @@ fn count_ones(bitmap: &[u8], from: usize, to: usize) -> usize {
 
 fn read_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2 bytes"))
-}
-
-fn read_i32(bytes: &[u8], at: usize) -> i32 {
-    i32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
-}
-
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
 fn read_i64(bytes: &[u8], at: usize) -> i64 {

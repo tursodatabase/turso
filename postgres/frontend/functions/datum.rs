@@ -291,6 +291,16 @@ fn float(value: &Value) -> f64 {
     }
 }
 
+/// The `int32` at the byte `at` of a value that is a blob.
+pub(super) fn read_i32(bytes: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+/// The `uint32` at the byte `at` of a value that is a blob.
+pub(super) fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

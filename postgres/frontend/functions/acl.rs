@@ -139,10 +139,9 @@ impl AclItem {
 
     fn from_bytes(bytes: &[u8]) -> Self {
         let bytes: &[u8; 16] = bytes.try_into().expect("an aclitem has 16 bytes");
-        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
         Self {
-            ai_grantee: u32_at(0),
-            ai_grantor: u32_at(4),
+            ai_grantee: datum::read_u32(bytes, 0),
+            ai_grantor: datum::read_u32(bytes, 4),
             ai_privs: u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes")),
         }
     }

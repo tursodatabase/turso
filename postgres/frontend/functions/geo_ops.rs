@@ -454,14 +454,14 @@ fn get_path(value: &Value) -> Path<'_> {
         bytes.len()
     );
     let (header, points) = bytes.split_at(PATH_HEADER_LEN);
-    let closed = read_int32(header, INT32_LEN);
+    let closed = datum::read_i32(header, INT32_LEN);
     assert!(
         closed == 0 || closed == 1,
         "{closed} is not the closed flag of a path datum"
     );
     Path {
         closed: closed == 1,
-        p: Points::new(points, read_int32(header, 0), "path"),
+        p: Points::new(points, datum::read_i32(header, 0), "path"),
     }
 }
 
@@ -490,7 +490,7 @@ fn get_polygon(value: &Value) -> Polygon<'_> {
             high: read_point(&boundbox[..POINT_LEN]),
             low: read_point(&boundbox[POINT_LEN..]),
         },
-        p: Points::new(points, read_int32(header, 0), "polygon"),
+        p: Points::new(points, datum::read_i32(header, 0), "polygon"),
     }
 }
 
@@ -526,11 +526,6 @@ fn push_npts(bytes: &mut Vec<u8>, npts: usize) {
     bytes.extend_from_slice(&npts.to_le_bytes());
 }
 
-/// The `int32` at the byte `at` of a stored path or polygon.
-fn read_int32(bytes: &[u8], at: usize) -> i32 {
-    i32::from_le_bytes(bytes[at..at + INT32_LEN].try_into().expect("4 bytes"))
-}
-
 /// The bytes of a stored polygon before its first point, with room for
 /// `npts` points. [set_boundbox] writes the bounding box when the points
 /// are there.
@@ -556,7 +551,7 @@ fn set_boundbox(bytes: &mut [u8], boundbox: &GeoBox) {
 fn polygon_with_bound_box(mut bytes: Vec<u8>) -> Value {
     let boundbox = make_bound_box(Points::new(
         &bytes[POLYGON_HEADER_LEN..],
-        read_int32(&bytes, 0),
+        datum::read_i32(&bytes, 0),
         "polygon",
     ));
     set_boundbox(&mut bytes, &boundbox);
