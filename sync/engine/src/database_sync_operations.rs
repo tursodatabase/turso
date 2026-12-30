@@ -2521,10 +2521,10 @@ fn convert_to_args(
                 value: f64::from(value),
             },
             Value::Text(value) => server_proto::Value::Text {
-                value: value.as_str().to_string(),
+                value: value.value.into_owned(),
             },
             Value::Blob(value) => server_proto::Value::Blob {
-                value: Bytes::copy_from_slice(&value),
+                value: Bytes::from_owner(value),
             },
         })
         .collect()
@@ -2853,7 +2853,8 @@ async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     };
 
     let no_ignored_steps = std::collections::HashSet::new();
-    let response = match sql_execute_http(ctx, init_hrana_request, &no_ignored_steps).await {
+    let body = serde_json::to_vec(&init_hrana_request)?;
+    let response = match sql_execute_http(ctx, body, &no_ignored_steps).await {
         Ok(response) => response,
         Err(Error::DatabaseSyncEngineError(err)) if err.contains("no such table") => {
             return Ok((source_pull_gen, None));
@@ -2978,7 +2979,7 @@ pub(crate) async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                     ctx,
                     &generator,
                     opts,
-                    &batch,
+                    std::mem::take(&mut batch),
                     client_id,
                     source_pull_gen,
                     last_change_id,
@@ -2986,7 +2987,6 @@ pub(crate) async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                 .await?;
                 total_rows_changed += rows_changed;
                 last_change_id = Some(next_change_id);
-                batch.clear();
             }
         }
     }
@@ -3018,13 +3018,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     generator: &DatabaseReplayGenerator,
     opts: &DatabaseSyncEngineOpts,
-    batch_changes: &[DatabaseTapeRowChange],
+    batch_changes: Vec<DatabaseTapeRowChange>,
     client_id: &str,
     source_pull_gen: i64,
     mut last_change_id: Option<i64>,
 ) -> Result<(i64, i64)> {
     let mut transformed = if opts.use_transform {
-        Some(apply_transformation(ctx, batch_changes, generator).await?)
+        Some(apply_transformation(ctx, &batch_changes, generator).await?)
     } else {
         None
     };
@@ -3044,24 +3044,23 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     };
 
     let mut add_column_step_indices = std::collections::HashSet::new();
-    let mut sql_over_http_requests = vec![
-        BatchStep {
-            stmt: Stmt {
-                sql: Some("BEGIN IMMEDIATE".to_string()),
-                sql_id: None,
-                args: Vec::new(),
-                named_args: Vec::new(),
-                want_rows: Some(false),
-                replication_index: None,
-            },
-            condition: None,
+    let mut request = BatchRequestBody::new()?;
+    request.push(&BatchStep {
+        stmt: Stmt {
+            sql: Some("BEGIN IMMEDIATE".to_string()),
+            sql_id: None,
+            args: Vec::new(),
+            named_args: Vec::new(),
+            want_rows: Some(false),
+            replication_index: None,
         },
-        step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()),
-    ];
+        condition: None,
+    })?;
+    request.push(&step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()))?;
 
     let mut replay_infos = ReplayInfoCache::default();
     let mut rows_changed: i64 = 0;
-    for (i, change) in batch_changes.iter().enumerate() {
+    for (i, change) in batch_changes.into_iter().enumerate() {
         let change_id = change.change_id;
         let transform_result = if let Some(transformed) = transformed.as_mut() {
             std::mem::replace(&mut transformed[i], DatabaseRowTransformResult::Skip)
@@ -3093,11 +3092,11 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         match transform_result {
             DatabaseRowTransformResult::Skip => panic!("Skip must be handled earlier"),
             DatabaseRowTransformResult::Rewrite(replay) => {
-                sql_over_http_requests.push(step(replay.sql, convert_to_args(replay.values)))
+                request.push(&step(replay.sql, convert_to_args(replay.values)))?
             }
             DatabaseRowTransformResult::Keep => {
                 let replay_info = generator
-                    .cached_replay_info(ctx.coro, change, &mut replay_infos)
+                    .cached_replay_info(ctx.coro, &change, &mut replay_infos)
                     .await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
                 // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
@@ -3122,18 +3121,12 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     None
                 };
                 let query = rewritten.unwrap_or_else(|| replay_info.query.clone());
-                match &change.change {
+                let values = match change.change {
                     DatabaseTapeRowChangeType::Delete { before, key } => {
-                        let values = generator.replay_delete_values(
-                            &replay_info,
-                            change.id,
-                            before.clone(),
-                            key.clone(),
-                        )?;
-                        sql_over_http_requests.push(step(query, convert_to_args(values)))
+                        generator.replay_delete_values(&replay_info, change.id, before, key)?
                     }
                     DatabaseTapeRowChangeType::Insert { after } => {
-                        if generator.upsert_needs_null_safe_predelete(&replay_info, after) {
+                        if generator.upsert_needs_null_safe_predelete(&replay_info, &after) {
                             // ON CONFLICT cannot resolve a key with a NULL
                             // component, so remove the remote row by its
                             // NULL-safe identity before inserting the new image.
@@ -3146,54 +3139,46 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                                 after.clone(),
                                 None,
                             )?;
-                            sql_over_http_requests.push(step(
-                                delete_info.query.clone(),
-                                convert_to_args(delete_values),
-                            ));
+                            request
+                                .push(&step(delete_info.query, convert_to_args(delete_values)))?;
                         }
-                        let values = generator.replay_values(
+                        generator.replay_values(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
+                            after,
                             None,
                             None,
-                        );
-                        sql_over_http_requests.push(step(query, convert_to_args(values)));
+                        )
                     }
                     DatabaseTapeRowChangeType::Update {
                         before,
                         after,
                         updates: Some(updates),
-                    } => {
-                        let values = generator.replay_values(
-                            &replay_info,
-                            replay_info.change_type,
-                            change.id,
-                            after.clone(),
-                            Some(updates.clone()),
-                            Some(before.clone()),
-                        );
-                        sql_over_http_requests.push(step(query, convert_to_args(values)));
-                    }
+                    } => generator.replay_values(
+                        &replay_info,
+                        replay_info.change_type,
+                        change.id,
+                        after,
+                        Some(updates),
+                        Some(before),
+                    ),
                     DatabaseTapeRowChangeType::Update {
                         after,
                         updates: None,
                         ..
-                    } => {
-                        let values = generator.replay_values(
-                            &replay_info,
-                            replay_info.change_type,
-                            change.id,
-                            after.clone(),
-                            None,
-                            None,
-                        );
-                        sql_over_http_requests.push(step(query, convert_to_args(values)));
-                    }
-                }
+                    } => generator.replay_values(
+                        &replay_info,
+                        replay_info.change_type,
+                        change.id,
+                        after,
+                        None,
+                        None,
+                    ),
+                };
+                request.push(&step(query, convert_to_args(values)))?;
                 if is_alter_add_column {
-                    add_column_step_indices.insert(sql_over_http_requests.len() - 1);
+                    add_column_step_indices.insert(request.steps - 1);
                 }
             }
         }
@@ -3204,7 +3189,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         // update turso_sync_last_change_id table with new value before commit
         let next_change_id = last_change_id.unwrap_or(0);
         tracing::info!("push_logical_changes: client_id={client_id}, set pull_gen={source_pull_gen}, change_id={next_change_id}, rows_changed={rows_changed}");
-        sql_over_http_requests.push(step(
+        request.push(&step(
             TURSO_SYNC_UPSERT_LAST_CHANGE_ID.to_string(),
             vec![
                 server_proto::Value::Text {
@@ -3217,24 +3202,59 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     value: next_change_id,
                 },
             ],
-        ));
+        ))?;
     }
-    sql_over_http_requests.push(step("COMMIT".to_string(), Vec::new()));
+    request.push(&step("COMMIT".to_string(), Vec::new()))?;
 
-    tracing::debug!("hrana request: {:?}", sql_over_http_requests);
-    let replay_hrana_request = server_proto::PipelineReqBody {
-        baton: None,
-        requests: vec![StreamRequest::Batch(BatchStreamReq {
-            batch: Batch {
-                steps: sql_over_http_requests.into(),
-                replication_index: None,
-            },
-        })]
-        .into(),
-    };
-
-    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
+    let body = request.finish();
+    tracing::debug!("hrana request: {}", String::from_utf8_lossy(&body));
+    let _ = sql_execute_http(ctx, body, &add_column_step_indices).await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
+}
+
+/// The body of a pipeline request that has one batch of steps. The body has each step only as
+/// JSON text, because the steps of a push have a copy of each value of the changed rows.
+struct BatchRequestBody {
+    json: Vec<u8>,
+    /// The JSON text after the list of steps.
+    tail: String,
+    steps: usize,
+}
+
+impl BatchRequestBody {
+    fn new() -> Result<Self> {
+        let empty = serde_json::to_string(&server_proto::PipelineReqBody {
+            baton: None,
+            requests: vec![StreamRequest::Batch(BatchStreamReq {
+                batch: Batch {
+                    steps: Default::default(),
+                    replication_index: None,
+                },
+            })]
+            .into(),
+        })?;
+        let (head, tail) = empty
+            .split_once("[]")
+            .expect("the list of steps must be in the request");
+        Ok(Self {
+            json: head.as_bytes().to_vec(),
+            tail: tail.to_string(),
+            steps: 0,
+        })
+    }
+
+    fn push(&mut self, step: &BatchStep) -> Result<()> {
+        self.json.push(if self.steps == 0 { b'[' } else { b',' });
+        serde_json::to_writer(&mut self.json, step)?;
+        self.steps += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.json.push(b']');
+        self.json.extend_from_slice(self.tail.as_bytes());
+        self.json
+    }
 }
 
 pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
@@ -3864,13 +3884,12 @@ pub(crate) async fn reset_wal_file<Ctx>(
     Ok(())
 }
 
+/// Sends `body`, the JSON text of a [server_proto::PipelineReqBody].
 async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
-    request: server_proto::PipelineReqBody,
+    body: Vec<u8>,
     ignored_step_indices: &std::collections::HashSet<usize>,
 ) -> Result<Vec<StmtResult>> {
-    let body = serde_json::to_vec(&request)?;
-
     ctx.io.network_stats.write(body.len());
     let completion = ctx.http(
         "POST",
@@ -6566,6 +6585,59 @@ mod tests {
             .map(|name| is_logically_replayable_table(name))
             .collect::<Vec<_>>();
         assert_eq!(matched, expected);
+    }
+
+    #[test]
+    fn batch_request_body_is_the_json_of_the_request() {
+        use super::BatchRequestBody;
+        use server_proto::{Batch, BatchCond, BatchStep, BatchStreamReq, Stmt, StreamRequest};
+
+        let step = |sql: &str, args, condition| BatchStep {
+            stmt: Stmt {
+                sql: Some(sql.to_string()),
+                sql_id: None,
+                args,
+                named_args: Vec::new(),
+                want_rows: Some(false),
+                replication_index: None,
+            },
+            condition,
+        };
+        let steps = [
+            step("BEGIN IMMEDIATE", Vec::new(), None),
+            step(
+                "INSERT INTO \"t[]\" VALUES (?,?,?)",
+                vec![
+                    server_proto::Value::Integer { value: 1 },
+                    server_proto::Value::Text {
+                        value: "\"steps\":[]".to_string(),
+                    },
+                    server_proto::Value::Blob {
+                        value: Bytes::from(vec![7; 1000]),
+                    },
+                ],
+                Some(BatchCond::IsAutocommit {}),
+            ),
+            step("COMMIT", Vec::new(), None),
+        ];
+        let mut body = BatchRequestBody::new().unwrap();
+        for step in &steps {
+            body.push(step).unwrap();
+        }
+        let request = server_proto::PipelineReqBody {
+            baton: None,
+            requests: vec![StreamRequest::Batch(BatchStreamReq {
+                batch: Batch {
+                    steps: steps.into(),
+                    replication_index: None,
+                },
+            })]
+            .into(),
+        };
+        assert_eq!(
+            String::from_utf8(body.finish()).unwrap(),
+            serde_json::to_string(&request).unwrap()
+        );
     }
 
     fn push_test_opts() -> DatabaseSyncEngineOpts {
