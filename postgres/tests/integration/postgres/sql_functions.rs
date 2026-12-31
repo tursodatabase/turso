@@ -414,14 +414,19 @@ fn a_trigger_function_in_plpgsql_keeps_its_language_after_a_reopen() {
 /// NEW with it. The function must compile under the same name when the schema loads it.
 #[test]
 fn a_trigger_function_whose_body_uses_its_name_loads_again_after_a_reopen() {
-    for name in ["keep_row", r#""keep ""row""#] {
+    // The body names the function without its schema.
+    for (name, name_in_body) in [
+        ("keep_row", "keep_row"),
+        (r#""keep ""row""#, r#""keep ""row""#),
+        ("public.keep_row", "keep_row"),
+    ] {
         let db = TempDatabase::builder().build();
         let conn = db.connect_postgres();
         for sql in [
             "CREATE TABLE t (a int)",
             &format!(
                 "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql \
-                 AS $$ BEGIN RETURN {name}.new; END $$"
+                 AS $$ BEGIN RETURN {name_in_body}.new; END $$"
             ),
             &format!(
                 "CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION {name}()"

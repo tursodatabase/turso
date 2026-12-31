@@ -299,7 +299,8 @@ pg_query_create_function(CreateFunctionStmt *stmt,
 	Oid			variadicArgType;
 	Oid			requiredResultType;
 
-	funcname = strVal(linitial(stmt->funcname));
+	/* The last name is the function. The names before it are the schema. */
+	funcname = strVal(llast(stmt->funcname));
 
 	*is_dml_trigger = false;
 	*is_event_trigger = false;

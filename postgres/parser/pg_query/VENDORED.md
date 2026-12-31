@@ -76,6 +76,11 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   error. The new patch keeps only the field `payload_param` of `NotifyStmt`.
   Thus the Protobuf schema and `protobuf.rs` keep this field, but the grammar
   never sets it.
+- `libpg_query/src/pg_query_parse_plpgsql.c`: `pg_query_create_function`
+  compiles a function under the last part of its name. libpg_query takes the
+  first part, which is the schema in `CREATE FUNCTION public.f()`. The
+  outermost block of a PL/pgSQL function has the name of the function, so
+  `RETURN f.new` in this function must compile, as in PostgreSQL.
 - `libpg_query/protobuf/pg_query.upb.h`: PostgreSQL 18.7 adds the value
   `WCO_VIEW_CONFLICT_CHECK` to `WCOKind`. The value is added to this file by
   hand, because the generator of this file needs protoc 36.2 with the upb
