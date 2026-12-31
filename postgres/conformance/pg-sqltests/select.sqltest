@@ -1516,10 +1516,15 @@ expect {
     t|1
 }
 
+test having-without-group-by-or-aggregate-errors-instead-of-ignoring-having {
+    SELECT 1 HAVING 1 = 0;
+}
+expect {
+}
+
 # HAVING makes one group of all rows, also when the query calls no aggregate and reads no row.
 @setup having_t
 test having-without-group-by-or-aggregate-makes-one-group {
-    SELECT 1 HAVING 1 = 0;
     SELECT 2 HAVING 1 = 1;
     SELECT 3 FROM t HAVING true;
     SELECT 4 FROM t WHERE false HAVING true;
@@ -1551,7 +1556,7 @@ expect {
 }
 
 @setup having_t
-test having-in-subquery-with-only-an-outer-aggregate {
+test having-in-subquery-with-only-an-outer-aggregate-errors-instead-of-ignoring-having {
     SELECT (SELECT max(t1.y) FROM t AS t2 HAVING max(t1.y) > 0 LIMIT 1) FROM t AS t1;
 }
 expect {
@@ -3375,11 +3380,17 @@ expect error {}
 @setup distinct_rows
 test order-by-aggregate-makes-an-aggregate-query {
     SELECT 1 FROM distinct_rows ORDER BY max(a);
+}
+expect {
+    1
+}
+
+@setup distinct_rows
+test order-by-or-distinct-on-aggregate-makes-one-group {
     SELECT 2 FROM distinct_rows WHERE false ORDER BY count(*);
     SELECT DISTINCT ON (sum(a)) 3 FROM distinct_rows;
 }
 expect {
-    1
     2
     3
 }

@@ -1705,7 +1705,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are

@@ -145,7 +145,7 @@ WITH d AS (WITH c AS (SELECT a FROM t WHERE a = $1) SELECT a FROM c) SELECT conc
 SELECT (WITH c AS (SELECT t.a + $1 AS x) SELECT x FROM c) FROM t
 WITH c AS (SELECT a FROM t WHERE a = $1) DELETE FROM u WHERE $1 IS NOT NULL AND a IN (SELECT a FROM c)
 WITH c AS (SELECT a FROM t WHERE a = $1) UPDATE u SET b = concat($1, 'x') WHERE a IN (SELECT a FROM c)
-""".strip().split("\n")
+""".strip().split("\n")  # noqa: E501
 
 # Runs PREPARE and EXECUTE of one statement, and rolls back what EXECUTE wrote.
 PROBE = """
