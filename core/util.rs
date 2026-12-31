@@ -1742,6 +1742,12 @@ pub trait AstVisitor {
         Ok(())
     }
 
+    /// Every item of a FROM clause, before the walk of its table, subquery or
+    /// group.
+    fn select_table(&mut self, _item: &ast::SelectTable) -> Result<()> {
+        Ok(())
+    }
+
     /// Before the CTEs and the body of a SELECT that has a WITH clause.
     fn enter_with(&mut self, _with: &ast::With) {}
 
@@ -2523,6 +2529,7 @@ fn visit_select_table<V: AstVisitor>(
     select_table: &ast::SelectTable,
     visitor: &mut V,
 ) -> Result<()> {
+    visitor.select_table(select_table)?;
     match select_table {
         ast::SelectTable::Table(name, _, _) => visitor.table(name),
         ast::SelectTable::Select { select, .. } => visit_select(select, visitor),

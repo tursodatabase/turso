@@ -15,8 +15,10 @@ use crate::mvcc::MvccClock;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::numeric::Numeric;
 use crate::schema::alter_table::{
-    rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_table_refs,
-    rewrite_view_for_table_rename, rewrite_views_in_schemas, table_qualifiers, RewrittenView,
+    names_trigger_row, on_clause_names_renamed_table, on_clause_qualifiers, rename_identifiers,
+    rewrite_check_expr_table_refs, rewrite_trigger_table_refs, rewrite_view_for_table_rename,
+    rewrite_views_in_schemas, table_qualifiers, RewrittenView, TablesWithOldName,
+    TriggerRowColumns,
 };
 use crate::schema::ident::Ident;
 use crate::schema::view::{SourceSchemas, ViewBodyColumns};
@@ -15719,30 +15721,48 @@ fn sql_might_reference_identifier(sql: &str, ident: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(ident))
 }
 
-/// Renames the table `normalized_from` to `normalized_to` in a trigger. In a
-/// database with namespaces, `unqualified_names_table` says whether the
-/// trigger is in the table's namespace, and `table_qualifiers` are the names
-/// of that namespace; without namespaces both are ignored.
+/// Renames the table `normalized_from` to `normalized_to` in a trigger of
+/// the database `trigger_database_id`. `unqualified_names_table` says
+/// whether a name without a qualifier names the table,
+/// `unqualified_targets_table` whether the table that a command changes
+/// does, and `table_qualifiers` are the qualifiers that name the table's
+/// database or namespace, see [table_qualifiers].
+#[expect(clippy::too_many_arguments)]
 fn rewrite_trigger_for_table_rename(
     conn: &Connection,
     trigger: &mut crate::schema::Trigger,
+    trigger_database_id: usize,
+    row_columns: &RowColumnsOfTriggers,
     normalized_from: &str,
     normalized_to: &str,
     unqualified_names_table: bool,
+    unqualified_targets_table: bool,
     table_qualifiers: Option<&[String]>,
 ) {
     let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
-    rewrite_trigger_table_refs(
+    let trigger_table_columns = row_columns
+        .trigger_tables
+        .get(&(trigger_database_id, trigger.name.clone()));
+    let kept_name = rewrite_trigger_table_refs(
         conn.ident_rules(),
         trigger.when_clause.as_mut(),
         &mut trigger.commands,
         normalized_from,
         normalized_to,
         unqualified_names_table,
+        unqualified_targets_table,
         table_qualifiers,
+        Some(TriggerRowColumns {
+            event: &trigger.event,
+            trigger_table: trigger_table_columns.map(Vec::as_slice),
+        }),
+        Some(row_columns.tables_of(trigger_database_id)),
     );
+    // ALTER TABLE refuses such a rename before this program runs, see
+    // rewrite_trigger_sql_for_table_rename.
+    turso_assert!(kept_name.is_none(), "the rename breaks a name of a trigger");
     let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
     if new_sql != old_sql {
         trigger.sql = new_sql;
@@ -15762,12 +15782,30 @@ pub(super) fn op_rename_table(
         namespace,
         from,
         to,
+        unqualified_temp_names_table,
     } = data.as_ref();
 
     let normalized_from = normalize_ident(connection.ident_rules(), from.as_str());
     let normalized_to = normalize_ident(connection.ident_rules(), to.as_str());
 
     let conn = connection.clone();
+    let database_name = conn.namespace_name(*db).ok_or_else(|| {
+        LimboError::InternalError(format!("unknown database id {} during ALTER TABLE", *db))
+    })?;
+    // The qualifiers that name the table in a view or trigger of the table's
+    // database and in a TEMP view or trigger, as the rewrite of the stored
+    // rows has them.
+    let (qualifiers, temp_qualifiers) = conn.with_schema(crate::MAIN_DB_ID, |schema| {
+        (
+            table_qualifiers(schema, *namespace, &database_name, *db == crate::TEMP_DB_ID),
+            table_qualifiers(schema, *namespace, &database_name, true),
+        )
+    });
+    let ident_rules = conn.ident_rules();
+    // A qualifier `new` or `old` of a trigger can name the renamed table or
+    // the row of the trigger, see [TriggerRowColumns]. Read the columns
+    // before the schemas change.
+    let row_columns = RowColumnsOfTriggers::read(&conn, *db, *namespace, &normalized_from);
 
     // Automatic indexes are named after the table's mangled name, as in its schema row.
     let mangled_from = crate::namespace::mangle_name(*namespace, &normalized_from);
@@ -15912,22 +15950,50 @@ pub(super) fn op_rename_table(
         }
 
         // Update triggers: move from old table name key to new, and update
-        // each trigger's table_name field and body commands.
-        let qualifiers = table_qualifiers(schema, *namespace);
-        if let Some(mut triggers) = schema.take_triggers(*namespace, &normalized_from) {
+        // each trigger's table_name field and body commands. A TEMP trigger
+        // on a table of another database with the same name, as `ON main.t`,
+        // keeps its table. The rewrite of the trigger's row decides with
+        // the same rule.
+        if let Some(triggers) = schema.take_triggers(*namespace, &normalized_from) {
+            let on_qualifiers =
+                on_clause_qualifiers(*db == crate::TEMP_DB_ID, qualifiers.as_deref());
+            let (mut triggers, triggers_on_other_table): (
+                std::collections::VecDeque<_>,
+                std::collections::VecDeque<_>,
+            ) = triggers.into_iter().partition(|trigger| {
+                on_clause_names_renamed_table(
+                    ident_rules,
+                    &trigger.written_table(dialect.as_ref()),
+                    &normalized_from,
+                    true,
+                    on_qualifiers,
+                )
+            });
             for trigger_arc in &mut triggers {
                 let trigger = Arc::make_mut(trigger_arc);
                 normalized_to.clone_into(&mut trigger.table_name);
                 rewrite_trigger_for_table_rename(
                     &conn,
                     trigger,
+                    *db,
+                    &row_columns,
                     &normalized_from,
                     &normalized_to,
+                    true,
                     true,
                     qualifiers.as_deref(),
                 );
             }
-            schema.insert_triggers(*namespace, normalized_to.to_owned(), triggers);
+            if !triggers_on_other_table.is_empty() {
+                schema.insert_triggers(
+                    *namespace,
+                    normalized_from.to_owned(),
+                    triggers_on_other_table,
+                );
+            }
+            if !triggers.is_empty() {
+                schema.insert_triggers(*namespace, normalized_to.to_owned(), triggers);
+            }
         }
 
         // If the renamed table owned an implicit AUTOINCREMENT sequence,
@@ -15985,47 +16051,26 @@ pub(super) fn op_rename_table(
                 rewrite_trigger_for_table_rename(
                     &conn,
                     trigger,
+                    *db,
+                    &row_columns,
                     &normalized_from,
                     &normalized_to,
+                    trigger_namespace == *namespace,
                     trigger_namespace == *namespace,
                     qualifiers.as_deref(),
                 );
             }
         }
 
-        let mut view_rewrites = Vec::new();
-        let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
-        for view_namespace in view_namespaces {
-            for (view_name, view) in schema.views(view_namespace) {
-                if !sql_might_reference_identifier(&view.sql, &normalized_from) {
-                    continue;
-                }
-                let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
-                    continue;
-                };
-                if let Some(rewrite) = rewrite_view_for_table_rename(
-                    connection.ident_rules(),
-                    stmt,
-                    &normalized_from,
-                    to,
-                    view_namespace == *namespace,
-                    qualifiers.as_deref(),
-                ) {
-                    view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
-                }
-            }
-        }
-        for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
-            let view = Arc::make_mut(
-                schema
-                    .view_mut(view_namespace, &view_name)
-                    .expect("view being rewritten should be in schema"),
-            );
-            view.sql = new_sql;
-            view.select_stmt = new_select;
-        }
-
-        Ok(())
+        rename_table_in_views(
+            &conn,
+            schema,
+            &normalized_from,
+            to,
+            &|view_namespace| view_namespace == *namespace,
+            qualifiers.as_deref(),
+            row_columns.tables_of(*db),
+        )
     })??;
 
     if *db != crate::TEMP_DB_ID && conn.temp.database.read().is_some() {
@@ -16035,25 +16080,31 @@ pub(super) fn op_rename_table(
             // move its TEMP triggers to the new name. Changing only the stored
             // SQL would leave them under the old name, so they would no longer
             // run.
-            let temp_shadows_old_name = schema.has_table(NamespaceId::ROOT, &normalized_from);
             if let Some(triggers) = schema.take_triggers(NamespaceId::ROOT, &normalized_from) {
                 let mut triggers_to_keep = std::collections::VecDeque::new();
                 let mut triggers_to_rename = std::collections::VecDeque::new();
                 for mut trigger_arc in triggers {
-                    let targets_renamed_database = match trigger_arc.target_database_id {
-                        Some(target_db) => target_db == *db,
-                        None => !temp_shadows_old_name,
-                    };
-                    if targets_renamed_database {
+                    // The rewrite of the trigger's row decides with the same
+                    // rule.
+                    if on_clause_names_renamed_table(
+                        ident_rules,
+                        &trigger_arc.written_table(dialect.as_ref()),
+                        &normalized_from,
+                        *unqualified_temp_names_table,
+                        temp_qualifiers.as_deref(),
+                    ) {
                         let trigger = Arc::make_mut(&mut trigger_arc);
                         normalized_to.clone_into(&mut trigger.table_name);
                         rewrite_trigger_for_table_rename(
                             &conn,
                             trigger,
+                            crate::TEMP_DB_ID,
+                            &row_columns,
                             &normalized_from,
                             &normalized_to,
+                            *unqualified_temp_names_table,
                             true,
-                            None,
+                            temp_qualifiers.as_deref(),
                         );
                         triggers_to_rename.push_back(trigger_arc);
                     } else {
@@ -16082,18 +16133,208 @@ pub(super) fn op_rename_table(
                 rewrite_trigger_for_table_rename(
                     &conn,
                     trigger,
+                    crate::TEMP_DB_ID,
+                    &row_columns,
                     &normalized_from,
                     &normalized_to,
+                    *unqualified_temp_names_table,
                     true,
-                    None,
+                    temp_qualifiers.as_deref(),
                 );
             }
-            Ok(())
+
+            // As in SQLite, a TEMP view that reads the table reads it with
+            // the new name. The statement writes the same text to the rows
+            // of temp.
+            rename_table_in_views(
+                &conn,
+                schema,
+                &normalized_from,
+                to,
+                &|_| *unqualified_temp_names_table,
+                temp_qualifiers.as_deref(),
+                row_columns.tables_of(crate::TEMP_DB_ID),
+            )
         })??;
     }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Renames the table `normalized_from` to `to` in the views of `schema` that
+/// name it. A view of the namespace `n` names the table without a qualifier
+/// when `unqualified_names_table(n)`, and `table_qualifiers` are the
+/// qualifiers that name the table, see [table_qualifiers]. `tables` are the
+/// tables and views with the old name that the views can read, see
+/// [rewrite_view_for_table_rename].
+fn rename_table_in_views(
+    conn: &Connection,
+    schema: &mut Schema,
+    normalized_from: &str,
+    to: &str,
+    unqualified_names_table: &dyn Fn(NamespaceId) -> bool,
+    table_qualifiers: Option<&[String]>,
+    tables: &TablesWithOldName,
+) -> crate::Result<()> {
+    let mut view_rewrites = Vec::new();
+    let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
+    for view_namespace in view_namespaces {
+        for (view_name, view) in schema.views(view_namespace) {
+            if !sql_might_reference_identifier(&view.sql, normalized_from) {
+                continue;
+            }
+            let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
+                continue;
+            };
+            if let Some(rewrite) = rewrite_view_for_table_rename(
+                conn.ident_rules(),
+                stmt,
+                normalized_from,
+                to,
+                unqualified_names_table(view_namespace),
+                table_qualifiers,
+                Some(tables),
+            ) {
+                view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
+            }
+        }
+    }
+    for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
+        let view = Arc::make_mut(
+            schema
+                .view_mut(view_namespace, &view_name)
+                .expect("view being rewritten should be in schema"),
+        );
+        view.sql = new_sql;
+        view.select_stmt = new_select;
+    }
+    Ok(())
+}
+
+/// The columns that decide what a qualifier `new` or `old` of each trigger
+/// names when RENAME TO renames a table with that name, and what a
+/// qualifier with the old name names when it also names another FROM item,
+/// read before the rename changes the schemas in memory, see
+/// [TriggerRowColumns] and [rewrite_trigger_table_refs].
+#[derive(Default)]
+struct RowColumnsOfTriggers {
+    /// The tables and views with the old name that a view or a trigger of
+    /// the database of the renamed table can read, see [TablesWithOldName].
+    tables_of_database: TablesWithOldName,
+    /// The tables and views with the old name that a TEMP view or trigger can
+    /// read.
+    tables_of_temp: TablesWithOldName,
+    /// The columns of the table of each trigger of the database of the
+    /// renamed table and of temp, by the database of the trigger and its
+    /// name.
+    trigger_tables: rustc_hash::FxHashMap<(usize, String), Vec<String>>,
+}
+
+impl RowColumnsOfTriggers {
+    /// Reads the columns for RENAME TO of the table `name` of the namespace
+    /// `namespace` of the database `database_id`. The columns of the tables
+    /// of the triggers only when the name is `new` or `old`.
+    fn read(
+        connection: &Connection,
+        database_id: usize,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Self {
+        let names_row = names_trigger_row(connection.ident_rules(), name);
+        let dialect = connection.dialect();
+        let trigger_databases = if database_id == crate::TEMP_DB_ID {
+            vec![crate::TEMP_DB_ID]
+        } else {
+            vec![database_id, crate::TEMP_DB_ID]
+        };
+        with_alter_resolver(connection, |resolver| {
+            let mut trigger_tables = rustc_hash::FxHashMap::default();
+            for trigger_database_id in trigger_databases.into_iter().filter(|_| names_row) {
+                let triggers: Vec<_> = resolver.with_schema(trigger_database_id, |schema| {
+                    schema
+                        .namespace_ids()
+                        .flat_map(|namespace| schema.triggers(namespace))
+                        .map(|trigger| {
+                            (
+                                trigger.name.clone(),
+                                trigger.written_table_qualifier(dialect.as_ref()),
+                                trigger.table_name.clone(),
+                            )
+                        })
+                        .collect()
+                });
+                for (trigger_name, written_db, table_name) in triggers {
+                    if let Some(columns) = crate::translate::alter::trigger_row_column_names(
+                        resolver,
+                        trigger_database_id,
+                        &table_name,
+                        written_db.as_ref().map(|database| database.as_str()),
+                    ) {
+                        trigger_tables.insert((trigger_database_id, trigger_name), columns);
+                    }
+                }
+            }
+            let table = crate::namespace::NamespaceRef {
+                database_id,
+                id: namespace,
+            };
+            let tables_with_old_name = |view_database_id| {
+                crate::translate::alter::tables_with_old_name(
+                    resolver,
+                    connection,
+                    view_database_id,
+                    table,
+                    name,
+                )
+            };
+            Self {
+                tables_of_database: tables_with_old_name(database_id),
+                tables_of_temp: if connection.temp.database.read().is_some() {
+                    tables_with_old_name(crate::TEMP_DB_ID)
+                } else {
+                    TablesWithOldName::default()
+                },
+                trigger_tables,
+            }
+        })
+    }
+
+    /// The tables and views with the old name that a view or a trigger of the
+    /// database `database_id` can read.
+    fn tables_of(&self, database_id: usize) -> &TablesWithOldName {
+        if database_id == crate::TEMP_DB_ID {
+            &self.tables_of_temp
+        } else {
+            &self.tables_of_database
+        }
+    }
+}
+
+/// Runs `f` with a resolver over the schemas of `connection`, as they are
+/// while the program runs, so that RENAME TO finds a table as the statement
+/// finds it, with the same functions.
+pub(crate) fn with_alter_resolver<T>(
+    connection: &Connection,
+    f: impl FnOnce(&crate::translate::emitter::Resolver) -> T,
+) -> T {
+    let schema = connection.schema.read().clone();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(&schema);
+    let resolver = crate::translate::emitter::Resolver::new(
+        &schema,
+        connection.database_schemas(),
+        &connection.temp.database,
+        connection.attached_databases(),
+        &qualifiers,
+        &syms,
+        connection.get_dqs_dml().into(),
+        connection.dialect(),
+        None,
+        crate::security::roles::RoleId::SUPERUSER,
+        crate::statement::StatementOrigin::InternalHelper,
+    );
+    f(&resolver)
 }
 
 pub(super) fn op_drop_column(
