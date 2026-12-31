@@ -241,11 +241,21 @@ struct WindowDefinition {
 struct WindowCall {
     /// An index in [TypedWindows::definitions].
     definition: usize,
-    /// None for an aggregate.
-    window_func: Option<crate::dialect::DialectWindowFunc>,
-    func: crate::function::AccumulatorFunc,
+    function: WindowCallFunction,
     /// The [ast::Typed::WindowFunc] node.
     expr: Expr,
+}
+
+#[derive(Debug)]
+enum WindowCallFunction {
+    /// Such as `rank()`.
+    Window(crate::dialect::DialectWindowFunc),
+    /// Such as `sum(x)`. The frame of the window decides which code computes it
+    /// ([rows_can_leave_aggregate]).
+    Aggregate {
+        function: ast::FunctionId,
+        site: crate::dialect::CallSite,
+    },
 }
 
 /// How SQLite's sqlite3NotPureFunc names `kind`, the place of a call that
@@ -2594,21 +2604,13 @@ fn bind_typed_window(
     else {
         unreachable!("the typer keeps the WindowFunc node");
     };
-    // Make this after the call is finished, because max(text) needs to know the collation.
-    let site = aggregate_call_site(binding, typed, args.iter(), *input_collation, resolver);
-    let func = match &window_func {
-        None => crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
-            crate::dialect::DialectAggregate {
-                site,
-                func: resolver
-                    .catalog
-                    .typer()
-                    .agg_func(crate::dialect::AggregateRequest::Function(function))?,
-                // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
-                direct_count: 0,
-            },
-        ))),
-        Some(window_func) => crate::function::AccumulatorFunc::Window(window_func.func.clone()),
+    let function = match window_func {
+        Some(window_func) => WindowCallFunction::Window(window_func),
+        // Make this after the call is finished, because max(text) needs to know the collation.
+        None => WindowCallFunction::Aggregate {
+            function,
+            site: aggregate_call_site(binding, typed, args.iter(), *input_collation, resolver),
+        },
     };
     // We run a subquery once for each row of the table. PostgreSQL runs it each time the function
     // reads the row.
@@ -2620,8 +2622,7 @@ fn bind_typed_window(
     }
     query.typed_windows.borrow_mut().calls.push(WindowCall {
         definition: window,
-        window_func,
-        func,
+        function,
         expr: expr.clone(),
     });
     Ok(())
@@ -2666,37 +2667,40 @@ fn add_window_call(
 ) -> Result<()> {
     let WindowCall {
         definition: _,
-        window_func,
-        func,
+        function,
         expr,
     } = call;
-    match &window_func {
-        Some(window_func) => use_own_frame_of_function(&mut window, window_func, resolver)?,
-        // FIXME(pg-moving-aggregate): when the first row of the frame moves, as in `ROWS 1
-        // PRECEDING`, PostgreSQL takes a row out of `sum(int4)` with the aggregate's inverse
-        // transition function (aggminvtransfn). We have ports of these functions, but the window
-        // code does not call them yet. With an EXCLUDE it computes the whole frame again for each
-        // row, so use the EXCLUDE that drops nothing.
-        None if !matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) => {
-            window
-                .frame
-                .exclude
-                .get_or_insert(ast::FrameExclude::NoOthers);
+    let func = match function {
+        WindowCallFunction::Window(window_func) => {
+            use_own_frame_of_function(&mut window, &window_func, resolver)?;
+            crate::function::AccumulatorFunc::Window(window_func.func)
         }
-        None => {}
-    }
+        WindowCallFunction::Aggregate { function, site } => {
+            // When the first row of the frame moves, as in `ROWS 1 PRECEDING`, a row can leave the
+            // aggregate. NoOthers drops nothing, but it tells the window code to keep the rows of
+            // the frame, so that it can take them out or read the frame again.
+            if !matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) {
+                window
+                    .frame
+                    .exclude
+                    .get_or_insert(ast::FrameExclude::NoOthers);
+            }
+            let request = if rows_can_leave_aggregate(&expr, &window, resolver)? {
+                crate::dialect::AggregateRequest::Moving(function)
+            } else {
+                crate::dialect::AggregateRequest::Function(function)
+            };
+            crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
+                crate::dialect::DialectAggregate {
+                    site,
+                    func: resolver.catalog.typer().agg_func(request)?,
+                    // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
+                    direct_count: 0,
+                },
+            )))
+        }
+    };
     let volatile = expr_is_volatile(&expr, resolver)?;
-    // PostgreSQL computes the argument of `sum(nextval('s')) OVER (ORDER BY a ROWS 1 PRECEDING)`
-    // again only when the first row of the frame changes. We do it for each output row.
-    if window_func.is_none()
-        && volatile
-        && matches!(window.frame.exclude, Some(ast::FrameExclude::NoOthers))
-    {
-        return Err(LimboError::NotSupported(
-            "an aggregate with a volatile argument over a frame whose start moves is not supported"
-                .to_string(),
-        ));
-    }
     let windows = &mut query.windows.borrow_mut().0;
     // The same call twice in one window runs only once, as in PostgreSQL. PostgreSQL runs a
     // volatile call each time, unless one of the two is an ORDER BY key of the query. We find the
@@ -2732,6 +2736,24 @@ fn add_window_call(
             argument_evaluation: resolver.facts().queries.window_argument_evaluation,
         });
     Ok(())
+}
+
+/// May core take rows out of the aggregate `call` when they leave the frame? Not when the frame
+/// always starts at the first row, because then no row leaves. Also not when the call has a
+/// volatile function or a subquery: the row could have other values the second time. Same rules as
+/// PostgreSQL's initialize_peragg (nodeWindowAgg.c).
+fn rows_can_leave_aggregate(call: &Expr, window: &Window, resolver: &Resolver<'_>) -> Result<bool> {
+    if matches!(window.frame.start, ast::FrameBound::UnboundedPreceding)
+        || expr_is_volatile(call, resolver)?
+    {
+        return Ok(false);
+    }
+    let mut has_subquery = false;
+    walk_expr(call, &mut |node: &Expr| -> Result<WalkControl> {
+        has_subquery |= matches!(node, Expr::SubqueryResult { .. });
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(!has_subquery)
 }
 
 /// Whether a subquery in `expr` calls a volatile function. [expr_is_volatile] does not look into
@@ -3269,7 +3291,6 @@ fn bind_window_call(
     ) = function_call_parts(expr);
     bind_list(binding, arguments, &components_scope, resolver)?;
     bind_list(binding, order_by, &components_scope, resolver)?;
-    let mut frame = None;
     if binding.error.is_none() {
         let named_window = match over.as_deref() {
             Some(ast::Over::Name(name)) => Some(name),
@@ -3292,17 +3313,12 @@ fn bind_window_call(
                 &components_scope,
                 resolver,
             )?;
-            frame = window.frame_clause.as_mut();
-        }
-    }
-    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
-    if let Some(frame) = frame {
-        for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
-            if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
-                bind_expr(binding, e, &components_scope, resolver)?;
+            if let Some(frame) = &mut window.frame_clause {
+                replace_offsets_that_are_not_constant(frame)?;
             }
         }
     }
+    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
     if binding.error.is_some() {
         return Ok(());
     }
@@ -3359,7 +3375,55 @@ fn bind_named_window(
         .rfind(|def| def.name == name)
         .expect("the named window is still in the list");
     def.bound = Some(bound);
+    if let Some(frame) = &mut def.user_frame_clause {
+        replace_offsets_that_are_not_constant(frame)?;
+    }
     Ok(())
+}
+
+/// Replaces each frame offset that is not a constant with NULL, as SQLite does when it reads the
+/// statement (window.c, sqlite3WindowOffsetExpr). Names are not looked up first, so `ROWS nosuch
+/// PRECEDING` is not a "no such column" error. The NULL is an error when the first partition
+/// starts, so a query without rows does not fail. An offset that stays has no names to bind.
+fn replace_offsets_that_are_not_constant(frame: &mut ast::FrameClause) -> Result<()> {
+    for offset in frame.offsets_mut() {
+        if !is_constant_frame_offset(offset)? {
+            *offset = Expr::Literal(ast::Literal::Null);
+        }
+    }
+    Ok(())
+}
+
+/// Whether SQLite reads a frame offset as a constant (expr.c, exprNodeIsConstant).
+/// `Expr::is_constant` does not work here: it needs names that are already looked up, and it
+/// accepts function calls. To SQLite, `LIKE`, `->` and `CURRENT_TIME` are function calls too.
+/// `new.a` in a trigger is a column, not a parameter.
+fn is_constant_frame_offset(offset: &Expr) -> Result<bool> {
+    let mut is_constant = true;
+    walk_expr(offset, &mut |node| {
+        is_constant &= match node {
+            Expr::Literal(literal) => !literal.varies_between_statements(),
+            Expr::Parameter(parameter) => {
+                !matches!(parameter.kind, ast::ParameterKind::CallerColumn { .. })
+            }
+            Expr::Binary(_, operator, _) => !matches!(
+                operator,
+                ast::Operator::ArrowRight | ast::Operator::ArrowRightShift
+            ),
+            Expr::Between { .. }
+            | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Collate(..)
+            | Expr::InList { .. }
+            | Expr::IsNull(_)
+            | Expr::NotNull(_)
+            | Expr::Parenthesized(_)
+            | Expr::Unary(..) => true,
+            _ => false,
+        };
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(is_constant)
 }
 
 /// Binds the aggregate call `expr`, which `scope` allows. The query that

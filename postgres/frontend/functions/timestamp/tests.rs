@@ -264,13 +264,14 @@ pub(in crate::functions) fn function(prosrc: &str) -> u32 {
 }
 
 /// Calls a transition function of `sum(interval)` on the state `state`
-/// and the text of an interval `text`, or NULL for `\N`.
+/// and the text of an interval `text`, or NULL for `\N`. Returns the result
+/// of the function.
 fn transition(
     function: u32,
     state: &RefCell<Internal>,
     text: &str,
     session: &FixedSession,
-) -> Result<()> {
+) -> Result<Value> {
     let row = PgProc::by_oid(function).expect("a pg_proc row");
     let port = implementation(function).unwrap_or_else(|| panic!("no port of {}", row.prosrc));
     let value = match text {
@@ -279,8 +280,7 @@ fn transition(
     };
     let args = [Value::Null, value];
     let site = Site::DIRECT;
-    port(&Call::new(&site, session, &args).in_aggregate(state))?;
-    Ok(())
+    port(&Call::new(&site, session, &args).in_aggregate(state))
 }
 
 /// The texts of `sum(interval)` and `avg(interval)` of the state `state`,
@@ -384,7 +384,10 @@ fn aggregates() {
             let mut lines = Vec::new();
             for (n, text) in inputs.iter().enumerate() {
                 if n >= 2 {
-                    transition(INTERVAL_AVG_ACCUM_INV, &state, inputs[n - 2], &session)?;
+                    let removed =
+                        transition(INTERVAL_AVG_ACCUM_INV, &state, inputs[n - 2], &session)?;
+                    // NULL means that the function cannot take the row out.
+                    assert_ne!(removed, Value::Null, "the window of {inputs:?}");
                 }
                 transition(INTERVAL_AVG_ACCUM, &state, text, &session)?;
                 lines.push(sum_and_average(&state, &session)?);
