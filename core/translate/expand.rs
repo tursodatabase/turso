@@ -30,6 +30,7 @@ use super::{
         OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
         SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
     },
+    plan_copy::copy_bound_cte,
     planner::{bind_join_condition, break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select, bind_select_arms, QueryUse},
 };
@@ -37,7 +38,7 @@ use crate::ast::{
     self, As, Expr, FromClause, JoinType, Materialized, QualifiedName, ResultColumn, Select,
     TableInternalId, With,
 };
-use crate::security::permission::Object;
+use crate::security::permission::{CteId, CtePlanning, Object};
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::check_column_has_type;
 use crate::translate::insert::expr_contains_subquery;
@@ -54,7 +55,7 @@ use crate::{
     Result,
 };
 use smallvec::SmallVec;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 /// Expands one SELECT core. The tables of `from` go to `table_references`,
 /// the join terms go to `where_predicates`, and
@@ -97,7 +98,7 @@ pub(super) fn expand_select(
         crate::bail_parse_error!("no tables specified");
     }
 
-    let from_scope = scope.from_clause();
+    let from_scope = scope.for_from_clause();
     parse_from(
         from,
         resolver,
@@ -249,25 +250,13 @@ pub(crate) struct CteScope<'a> {
     /// See [crate::dialect::NameFacts::plain_with_query_sees_itself_and_later_queries].
     bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
-    /// Where each body is bound. None in a dialect that binds a body where a FROM clause names
-    /// the CTE.
-    with_clause: Option<Box<WithClausePlace<'a>>>,
-}
-
-/// The place of a WITH clause, for a dialect with
-/// [crate::dialect::NameFacts::binds_ctes_at_with_clause].
-#[derive(Debug)]
-struct WithClausePlace<'a> {
-    /// The scope of the FROM clause of the query that has the WITH clause.
-    from_scope: BindScope<'a>,
-    /// The tables of the queries around that query.
-    outer_query_refs: Vec<OuterQueryReference>,
 }
 
 /// Data needed to plan each reference to a CTE separately.
 ///
 /// Separate plans prevent two references from accidentally sharing table IDs
-/// or cursor IDs unless the CTE is deliberately materialized once.
+/// or cursor IDs unless the CTE is deliberately materialized once. SQLite binds the body again for
+/// each reference. A dialect that binds it at the WITH clause copies `bound`.
 #[derive(Debug)]
 struct CteDefinition {
     /// Identifies materialized results shared by references to this CTE.
@@ -278,19 +267,36 @@ struct CteDefinition {
     select: Select,
     /// Explicit column names from `WITH t(a, b) AS (...)`.
     explicit_columns: Vec<String>,
-    /// True when `AS MATERIALIZED` requires one stored result.
-    materialize_hint: bool,
+    /// `Yes` requires one stored result.
+    materialized: Materialized,
     /// The CTE body contains a reference to its own name.
     references_itself: bool,
     /// True while the body is bound. A FROM clause that names the CTE then
     /// is a circular reference, like SQLite's `Cte.zCteErr`.
     being_bound: Cell<bool>,
-    /// [CteScope::check_bodies] bound the body.
-    checked: Cell<bool>,
+    /// The body, in a dialect that binds it at the WITH clause.
+    bound: OnceCell<BoundCte>,
     /// While the recursive queries of a recursive CTE are planned: the table
     /// that holds the rows of the previous step, which every use of the name
     /// reads, as SQLite's recursive reference shares the `Cte`'s table.
     recursive_input: RefCell<Option<(Table, TableInternalId)>>,
+}
+
+/// The body of a CTE that is bound at the WITH clause.
+#[derive(Debug)]
+pub(super) struct BoundCte {
+    /// The table that each use copies.
+    pub(super) table: Box<JoinedTable>,
+    /// The IDs that the tables and subqueries of the body were given.
+    pub(super) table_ids: std::ops::Range<TableInternalId>,
+    /// The IDs of the CTEs that the body defines.
+    pub(super) cte_ids: std::ops::Range<usize>,
+    /// How many levels of queries the body has.
+    query_depth: usize,
+    /// What [Resolver::remaining_query_depth] was at the WITH clause.
+    pub(super) remaining_query_depth: usize,
+    /// The privileges that the body needs, if the statement records privileges.
+    privileges: Option<CteId>,
 }
 
 impl<'a> CteScope<'a> {
@@ -338,10 +344,10 @@ impl<'a> CteScope<'a> {
                     .iter()
                     .map(|column| normalize_ident(binder.rules, column.col_name.as_str()))
                     .collect(),
-                materialize_hint: cte.materialized == Materialized::Yes,
+                materialized: cte.materialized,
                 references_itself,
                 being_bound: Cell::new(false),
-                checked: Cell::new(false),
+                bound: OnceCell::new(),
                 recursive_input: RefCell::new(None),
             });
         }
@@ -349,59 +355,25 @@ impl<'a> CteScope<'a> {
             definitions,
             bodies_see_all,
             outer: enclosing.ctes,
-            with_clause: resolver.facts().names.binds_ctes_at_with_clause.then(|| {
-                Box::new(WithClausePlace {
-                    from_scope: enclosing.from_clause(),
-                    outer_query_refs: outer_query_refs.to_vec(),
-                })
-            }),
         };
-        if let Some(place) = &scope.with_clause {
-            if !scope.is_in_checked_body() {
-                scope.check_bodies(place, resolver, binder, connection)?;
-            }
-        }
-        Ok(scope)
-    }
-
-    /// Whether the WITH clause is in the body of a CTE that [Self::check_bodies] bound before.
-    fn is_in_checked_body(&self) -> bool {
-        std::iter::successors(self.outer, |scope| scope.outer).any(|scope| {
-            scope
-                .definitions
-                .iter()
-                .any(|cte| cte.being_bound.get() && cte.checked.get())
-        })
-    }
-
-    /// Binds each body one time at the WITH clause, as PostgreSQL does (`transformWithClause`).
-    /// This gives the parameters in it their types, and reports the errors of a CTE that no query
-    /// uses. Each use binds the body again at the same place, for tables of its own. It finds the
-    /// same types, because the parameters now have them.
-    #[inline(never)]
-    fn check_bodies(
-        &self,
-        place: &WithClausePlace<'a>,
-        resolver: &Resolver,
-        binder: &mut BindContext<'_>,
-        connection: &Arc<crate::Connection>,
-    ) -> Result<()> {
-        for cte in &self.definitions {
-            // PostgreSQL does not check the privileges of a CTE that no query uses.
-            resolver.required_permissions.without_relations_of(|| {
-                bind_cte(
+        if resolver.facts().names.binds_ctes_at_with_clause {
+            for cte in &scope.definitions {
+                let bound = bind_cte_at_with_clause(
                     cte,
-                    self,
-                    &place.from_scope,
-                    &place.outer_query_refs,
+                    &scope,
+                    &enclosing.for_from_clause(),
+                    outer_query_refs,
                     resolver,
                     binder,
                     connection,
-                )
-            })?;
-            cte.checked.set(true);
+                )?;
+                assert!(
+                    cte.bound.set(bound).is_ok(),
+                    "a WITH clause binds a CTE one time"
+                );
+            }
         }
-        Ok(())
+        Ok(scope)
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like
@@ -674,6 +646,61 @@ impl RecursiveRefCounter<'_> {
     }
 }
 
+/// Binds the body of a CTE at its WITH clause, as PostgreSQL does (`transformWithClause`). This
+/// gives the parameters in it their types, and reports the errors of a CTE that no query uses.
+#[inline(never)]
+fn bind_cte_at_with_clause(
+    cte_definition: &CteDefinition,
+    defining_scope: &CteScope,
+    from_scope: &BindScope,
+    outer_query_refs: &[OuterQueryReference],
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<BoundCte> {
+    let first_table_id = binder.table_reference_counter.peek();
+    let first_cte_id = binder.next_cte_id();
+    let volatile_calls = resolver.typing.volatile_calls();
+    let (bound, privileges) = resolver.required_permissions.in_cte(|| {
+        resolver.measure_query_depth(|| {
+            bind_cte(
+                cte_definition,
+                defining_scope,
+                from_scope,
+                outer_query_refs,
+                resolver,
+                binder,
+                connection,
+            )
+        })
+    });
+    let (table, query_depth) = bound?;
+    if let Some(cte) = privileges {
+        // SS_process_ctes.
+        let planning = if cte_definition.references_itself
+            || cte_definition.materialized == Materialized::Yes
+            || resolver.typing.volatile_calls() > volatile_calls
+        {
+            CtePlanning::Separate
+        } else if cte_definition.materialized == Materialized::No {
+            CtePlanning::InEachUse
+        } else {
+            CtePlanning::InOneUse
+        };
+        resolver
+            .required_permissions
+            .set_cte_planning(cte, planning);
+    }
+    Ok(BoundCte {
+        table,
+        table_ids: first_table_id..binder.table_reference_counter.peek(),
+        cte_ids: first_cte_id..binder.next_cte_id(),
+        query_depth,
+        remaining_query_depth: resolver.remaining_query_depth(),
+        privileges,
+    })
+}
+
 /// Plans one use of a CTE that `defining_scope` defines.
 ///
 /// Each use gets separate table and cursor IDs unless it shares materialized
@@ -692,10 +719,6 @@ fn bind_cte(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<JoinedTable>> {
-    let (from_scope, outer_query_refs) = match &defining_scope.with_clause {
-        Some(place) => (&place.from_scope, &*place.outer_query_refs),
-        None => (from_scope, outer_query_refs),
-    };
     let body_scope = BindScope {
         ctes: Some(defining_scope),
         ..*from_scope
@@ -764,7 +787,7 @@ fn cte_table_from_plan(
                 explicit_columns,
                 OutputColumnNames::AsWritten,
                 Some(cte_definition.cte_id),
-                cte_definition.materialize_hint,
+                cte_definition.materialized == Materialized::Yes,
                 resolver,
             )?))
         }
@@ -2336,15 +2359,24 @@ fn parse_cte_table(
     if !args.is_empty() {
         crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
     }
-    let cte_table = bind_cte(
-        cte_definition,
-        defining_scope,
-        from_scope,
-        table_references.outer_query_refs(),
-        resolver,
-        binder,
-        connection,
-    )?;
+    let cte_table = match cte_definition.bound.get() {
+        Some(bound) => {
+            resolver.reserve_query_depth(bound.query_depth)?;
+            if let Some(cte) = bound.privileges {
+                resolver.required_permissions.use_cte(cte);
+            }
+            copy_bound_cte(bound, resolver, binder)
+        }
+        None => bind_cte(
+            cte_definition,
+            defining_scope,
+            from_scope,
+            table_references.outer_query_refs(),
+            resolver,
+            binder,
+            connection,
+        )?,
+    };
     add_cte_table(
         resolver.schema().ident_rules(),
         table_references,

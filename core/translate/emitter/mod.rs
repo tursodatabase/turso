@@ -211,6 +211,8 @@ pub(super) struct ForkShared {
     pub(super) trigger_bodies: TriggerBodies,
     /// Number of active SELECT scopes, including the outermost query.
     query_nesting_depth: Cell<usize>,
+    /// The largest value of `query_nesting_depth` since [Resolver::measure_query_depth] started.
+    deepest_query: Cell<usize>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -574,15 +576,38 @@ impl<'a> Resolver<'a> {
     /// Counts a SELECT until the binder leaves its scope.
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.fork_shared.query_nesting_depth.get();
-        if self.remaining_query_depth() == 0 {
-            return Err(query_nested_too_deeply_error());
-        }
+        self.reserve_query_depth(1)?;
         self.fork_shared.query_nesting_depth.set(depth + 1);
         self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
             depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
+    }
+
+    /// Fails when `levels` more levels of queries are too many.
+    pub(super) fn reserve_query_depth(&self, levels: usize) -> Result<()> {
+        if self.remaining_query_depth() < levels {
+            return Err(query_nested_too_deeply_error());
+        }
+        let deepest = self.fork_shared.query_nesting_depth.get() + levels;
+        let seen = &self.fork_shared.deepest_query;
+        seen.set(seen.get().max(deepest));
+        Ok(())
+    }
+
+    /// Runs `bind` and also returns how many levels of queries it bound inside the current one.
+    pub(super) fn measure_query_depth<T>(
+        &self,
+        bind: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, usize)> {
+        let start = self.fork_shared.query_nesting_depth.get();
+        let seen = &self.fork_shared.deepest_query;
+        let before = seen.replace(start);
+        let bound = bind()?;
+        let deepest = seen.get();
+        seen.set(before.max(deepest));
+        Ok((bound, deepest - start))
     }
 
     /// Forks the resolver for an internal statement about SQLite tables, such as the

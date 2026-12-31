@@ -32,6 +32,7 @@ pub(crate) mod main_loop;
 pub(crate) mod optimizer;
 mod order_by;
 pub(crate) mod plan;
+mod plan_copy;
 pub(crate) mod planner;
 pub(crate) mod pragma;
 mod recursive_cte;

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
+use super::plan_copy::for_each_table_id_mut;
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
     AssignKind, AssignTarget, CallResolution, ExprClauseKind, ResultListUse, StatementClock,
@@ -142,6 +143,45 @@ impl TyperHandle {
     /// The columns of the row of `table`, when the statement names the row: `t` or `(t).a`.
     pub(super) fn whole_row_columns(&self, table: TableInternalId) -> Option<Vec<usize>> {
         self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
+    }
+
+    /// Gives the tables and subqueries of a copied query what the typer knows about the originals.
+    /// `ids` has the new ID for each old ID. Does nothing for a statement with no typer.
+    pub(super) fn copy_facts_of_tables(&self, ids: &HashMap<TableInternalId, TableInternalId>) {
+        let Some(typing) = &self.0 else { return };
+        for (old, new) in ids {
+            let columns = typing.subquery_columns.borrow().get(old).cloned();
+            if let Some((types, mut outer)) = columns {
+                for id in &mut outer {
+                    *id = ids.get(id).copied().unwrap_or(*id);
+                }
+                typing
+                    .subquery_columns
+                    .borrow_mut()
+                    .insert(*new, (types, outer));
+            }
+            let row = typing.whole_rows.borrow().get(old).cloned();
+            if let Some(row) = row {
+                typing.whole_rows.borrow_mut().insert(*new, row);
+            }
+        }
+        let copies: Vec<_> = typing
+            .aggregates
+            .borrow()
+            .iter()
+            .filter_map(|(call, aggregate)| {
+                let mut call = call.clone();
+                let mut is_copied = false;
+                for_each_table_id_mut(&mut call, &mut |id| {
+                    if let Some(new) = ids.get(id) {
+                        *id = *new;
+                        is_copied = true;
+                    }
+                });
+                is_copied.then(|| (call, aggregate.clone()))
+            })
+            .collect();
+        typing.aggregates.borrow_mut().extend(copies);
     }
 
     /// Calls [StatementTyper::simplify]. Does nothing for a statement with no typer.

@@ -2324,6 +2324,31 @@ impl TableReferences {
         &self.joined_tables
     }
 
+    /// Returns the joined tables, and the IDs of the other tables and subqueries that the scope
+    /// names.
+    pub(super) fn tables_and_other_ids_mut(
+        &mut self,
+    ) -> (
+        &mut [JoinedTable],
+        impl Iterator<Item = &mut TableInternalId>,
+    ) {
+        let Self {
+            joined_tables,
+            outer_query_refs,
+            records,
+        } = self;
+        let outer = outer_query_refs
+            .iter_mut()
+            .map(|table| &mut table.internal_id);
+        let subqueries = records.iter_mut().flat_map(|records| {
+            let ScopeRecords {
+                scalar_subquery_affinities,
+            } = &mut **records;
+            scalar_subquery_affinities.iter_mut().map(|(id, _)| id)
+        });
+        (joined_tables, outer.chain(subqueries))
+    }
+
     /// Returns a mutable reference to the [JoinedTable]s in the query plan.
     pub(crate) const fn joined_tables_mut(&mut self) -> &mut Vec<JoinedTable> {
         &mut self.joined_tables

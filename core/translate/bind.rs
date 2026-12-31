@@ -27,6 +27,11 @@ impl<'a> BindContext<'a> {
         }
     }
 
+    /// The ID that [Self::alloc_cte_id] gives next.
+    pub(super) fn next_cte_id(&self) -> usize {
+        *self.next_cte_id
+    }
+
     pub(super) fn alloc_cte_id(&mut self) -> usize {
         let id = *self.next_cte_id;
         *self.next_cte_id += 1;
