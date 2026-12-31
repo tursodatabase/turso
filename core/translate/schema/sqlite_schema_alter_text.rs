@@ -388,6 +388,7 @@ pub(crate) fn exec_alter_table_function(
                             Some(database_id) => with_alter_resolver(connection, |resolver| {
                                 let tables = crate::translate::alter::tables_with_old_name(
                                     resolver,
+                                    connection,
                                     database_id,
                                     crate::namespace::NamespaceRef {
                                         database_id,
@@ -491,6 +492,7 @@ pub(crate) fn exec_alter_table_function(
                                 with_alter_resolver(connection, |resolver| {
                                     crate::translate::alter::tables_with_old_name(
                                         resolver,
+                                        connection,
                                         database_id,
                                         crate::namespace::NamespaceRef {
                                             database_id,

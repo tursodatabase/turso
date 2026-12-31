@@ -1143,3 +1143,138 @@ expect {
     2|3
     2|3
 }
+
+# As SQLite's lookupName finds it, `t.rowid` names the one FROM item named
+# `t` that has a row id: a WITH table or a subquery has none. So beside a
+# WITH table `t`, the name names the renamed table and gets the new name.
+test alter-table-rename-to-renames-a-rowid-beside-a-with-table-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS WITH t AS (SELECT 4 AS c) SELECT t.rowid FROM main.t JOIN t;
+    CREATE TABLE lg(x);
+    CREATE TABLE e(k);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg WITH t AS (SELECT 4 AS c) SELECT t.rowid FROM main.t JOIN t; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    1
+    1
+}
+
+# A WITH table with a column `rowid` has that column, so `t.rowid` names it
+# and keeps its name.
+test alter-table-rename-to-keeps-a-rowid-column-of-a-with-table-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS WITH t AS (SELECT 4 AS rowid) SELECT t.rowid FROM main.t JOIN t;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    4
+}
+
+# A column name with a database name names only a FROM item of that database.
+# A subquery has no database, so `main.t.b` in a subquery with the alias `t`
+# names the renamed table of the SELECT around it and gets the new name.
+test alter-table-rename-to-renames-a-qualified-name-beside-a-subquery-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE z(a);
+    INSERT INTO z VALUES (5);
+    CREATE VIEW v AS SELECT (SELECT main.t.b FROM (SELECT a FROM z) AS t) FROM t;
+    CREATE TABLE lg(x);
+    CREATE TABLE e(k);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT (SELECT main.t.b FROM (SELECT a FROM z) AS t) FROM t; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    2
+    2
+}
+
+# A table with the old name as its alias is a FROM item of its database. So
+# `main.t.a` names `z AS t` when `z` has the column `a`, and keeps its name.
+test alter-table-rename-to-keeps-a-qualified-name-of-an-alias-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE z(a);
+    INSERT INTO z VALUES (5);
+    CREATE VIEW v AS SELECT (SELECT main.t.a FROM z AS t), main.t.b FROM t;
+    CREATE TABLE lg(x, y);
+    CREATE TABLE e(k);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT (SELECT main.t.a FROM z AS t), main.t.b FROM t; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    5|2
+    5|2
+}
+
+# A WITH table has the columns of its SELECT. So `t.b` in a SELECT of a WITH
+# table `t` without the column `b` names the renamed table of the SELECT around
+# it and gets the new name.
+test alter-table-rename-to-renames-a-name-past-a-with-table-with-the-old-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT (WITH t AS (SELECT 4 AS c) SELECT t.b FROM t) FROM t;
+    CREATE TABLE lg(x);
+    CREATE TABLE e(k);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT (WITH t AS (SELECT 4 AS c) SELECT t.b FROM t) FROM t; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    2
+    2
+}
+
+# In a TEMP view, a table with the old name as its alias is a FROM item of
+# the database where the search of its name finds it. So `main.t.b` does not
+# name `z AS t` of temp and gets the new name, and `temp.t.a` names it and
+# keeps its name.
+test alter-table-rename-to-reads-the-database-of-an-alias-in-a-temp-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE z(a);
+    INSERT INTO z VALUES (5);
+    CREATE TEMP VIEW v AS SELECT (SELECT main.t.b FROM z AS t), (SELECT temp.t.a FROM z AS t) FROM main.t;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    2|5
+}
+
+# In an UPDATE of a TEMP trigger, `temp.t.b` names the table of the command,
+# a table of temp, and not `z AS t` of main. So it gets the new name with the
+# table of the command.
+test alter-table-rename-to-renames-a-qualified-name-of-the-target-of-a-temp-trigger-update {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE z(a);
+    INSERT INTO z VALUES (5);
+    CREATE TEMP TABLE t(a, b);
+    INSERT INTO temp.t VALUES (1, 3);
+    CREATE TABLE e(k);
+    CREATE TEMP TRIGGER g AFTER INSERT ON e BEGIN UPDATE t SET b = temp.t.b + 1 FROM z AS t; END;
+    ALTER TABLE temp.t RENAME TO u;
+    INSERT INTO e VALUES (1);
+    SELECT * FROM temp.u;
+    SELECT * FROM main.t;
+}
+expect {
+    1|4
+    1|2
+}

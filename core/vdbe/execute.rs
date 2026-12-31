@@ -16236,6 +16236,7 @@ impl RowColumnsOfTriggers {
             let tables_with_old_name = |view_database_id| {
                 crate::translate::alter::tables_with_old_name(
                     resolver,
+                    connection,
                     view_database_id,
                     table,
                     name,
