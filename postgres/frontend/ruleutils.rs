@@ -1861,9 +1861,12 @@ mod tests {
         let conn = connection();
         let columns = "id int, n bigint, s text, v varchar(10), arr int[], ts timestamptz, \
                        b bool, nm numeric(5,2)";
+        // The CHECKs of a table are in the order of their names, so each
+        // CHECK has a name that keeps the order of `cases`.
         let constraints: Vec<String> = cases
             .iter()
-            .map(|(check, _)| format!("CHECK ({check})"))
+            .enumerate()
+            .map(|(position, (check, _))| format!("CONSTRAINT c{position:03} CHECK ({check})"))
             .collect();
         conn.execute(format!(
             "CREATE TABLE zq ({columns}, {})",

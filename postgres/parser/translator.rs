@@ -596,7 +596,7 @@ impl PostgreSQLTranslator {
                                 let expr = self.translate_expr(raw_expr)?;
                                 table_constraints.push(ast::NamedTableConstraint {
                                     name: Some(exact_name(
-                                        self.new_check_name(relation, constraint, &mut names),
+                                        self.new_check_name(relation, constraint, &mut names)?,
                                     )),
                                     constraint: ast::TableConstraint::Check {
                                         expr: Box::new(expr),
@@ -844,7 +844,7 @@ impl PostgreSQLTranslator {
                     if let Some(ref raw_expr) = constraint.raw_expr {
                         check_constraints.push(ast::NamedColumnConstraint {
                             name: Some(exact_name(
-                                self.new_check_name(relation, constraint, names),
+                                self.new_check_name(relation, constraint, names)?,
                             )),
                             constraint: ast::ColumnConstraint::Check {
                                 expr: Box::new(self.translate_expr(raw_expr)?),
@@ -1587,7 +1587,7 @@ impl PostgreSQLTranslator {
                     expr: Box::new(self.translate_expr(raw_expr)?),
                     source: None,
                 };
-                (check, check_constraint_column(constraint), "check")
+                (check, check_constraint_column(constraint)?, "check")
             }
             other => unreachable!("ADD CONSTRAINT {other:?} was refused above"),
         };
@@ -1801,18 +1801,18 @@ impl PostgreSQLTranslator {
         relation: &pg_query::protobuf::RangeVar,
         constraint: &pg_query::protobuf::Constraint,
         names: &mut ConstraintNames,
-    ) -> String {
+    ) -> Result<String, ParseError> {
         let name = self.new_table_constraint_name(
             relation,
             constraint,
-            check_constraint_column(constraint),
+            check_constraint_column(constraint)?,
             "check",
             &mut names.checks,
             &names.not_null,
         );
         names.checks.insert(name.clone());
         names.used.insert(name.clone());
-        name
+        Ok(name)
     }
 
     /// The engine's UNIQUE table constraint on `columns`.
@@ -5545,28 +5545,16 @@ fn result_column_names(select: &ast::Select) -> Option<Vec<Option<String>>> {
 /// The column that the expression of the CHECK constraint `constraint` names,
 /// if the expression names exactly one column. PostgreSQL puts that column in
 /// the name that it chooses for a CHECK constraint without a name.
-fn check_constraint_column(constraint: &pg_query::protobuf::Constraint) -> Option<String> {
-    let mut columns = Vec::new();
-    if let Some(node) = constraint
-        .raw_expr
-        .as_ref()
-        .and_then(|expr| expr.node.as_ref())
-    {
-        for (node, _, _, _) in node.nodes() {
-            if let NodeRef::ColumnRef(column) = node {
-                if let Some(name) = last_string(&column.fields) {
-                    if !columns.contains(&name) {
-                        columns.push(name);
-                    }
-                }
-            }
-        }
-    }
-    if columns.len() == 1 {
-        columns.pop()
-    } else {
-        None
-    }
+fn check_constraint_column(
+    constraint: &pg_query::protobuf::Constraint,
+) -> Result<Option<String>, ParseError> {
+    let mut columns = crate::stored_table::columns_of_check(constraint)?
+        .unwrap_or_default()
+        .into_iter();
+    Ok(match (columns.next(), columns.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    })
 }
 
 fn join_keeps_unmatched_right_rows(join: &ast::JoinedSelectTable) -> bool {

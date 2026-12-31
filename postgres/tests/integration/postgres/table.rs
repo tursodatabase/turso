@@ -774,3 +774,153 @@ fn primary_key_of_each_integer_type_is_the_rowid() {
 //         ]
 //     );
 // }
+
+/// PostgreSQL does not keep where a statement wrote a CHECK. It does the
+/// CHECKs of a row in the order of their names, and `DROP COLUMN` drops a
+/// CHECK with the one column that the CHECK uses. The test opens the
+/// database again after each change, so the stored text and the rows of
+/// the catalog must agree.
+#[turso_macros::test(mvcc)]
+fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
+    let checks = |conn: &turso_pg::Connection| -> Vec<String> {
+        conn.query(
+            "SELECT conname FROM pg_constraint
+             WHERE contype = 'c' AND conrelid >= 16384 ORDER BY 1",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].to_string())
+        .collect()
+    };
+    let conn = db.connect_postgres();
+    for sql in [
+        // `z_first` is written first, and `a_second` comes first by name.
+        "CREATE TABLE t (a int, b int, CONSTRAINT z_first CHECK (a > 0), \
+         CONSTRAINT a_second CHECK (a > 1), CONSTRAINT m_both CHECK (a < b))",
+        // `only_b` was written after the columns, and `k` with another column.
+        "CREATE TABLE u (a int CONSTRAINT k CHECK (b < 9), b int, c int, \
+         CONSTRAINT only_b CHECK (b > 0))",
+        // The two CHECKs of `c` have the same default name before the number.
+        "CREATE TABLE v (a int CHECK (c > 0), b int CHECK (c < 9), c int, \
+         d int CHECK (true), e int)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let refuses = |conn: &turso_pg::Connection, sql: &str, check: &str| {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "23514", "{sql}: {error}");
+        let error = error.to_string();
+        assert!(error.contains(&format!("\"{check}\"")), "{sql}: {error}");
+    };
+    refuses(&conn, "INSERT INTO t VALUES (0, 5)", "a_second");
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    refuses(&conn, "INSERT INTO t VALUES (0, 5)", "a_second");
+    // `m_both` also uses the column `a`.
+    let refused = conn.execute("ALTER TABLE t DROP COLUMN b").unwrap_err();
+    assert_eq!(refused.sqlstate, "0A000");
+    let all = [
+        "a_second",
+        "k",
+        "m_both",
+        "only_b",
+        "v_c_check",
+        "v_c_check1",
+        "v_check",
+        "z_first",
+    ];
+    assert_eq!(checks(&conn), all);
+    // The CHECKs that were written with `a` and `d` do not use them, so
+    // they stay with their names, as in PostgreSQL.
+    for sql in [
+        "ALTER TABLE u DROP COLUMN a",
+        "ALTER TABLE v DROP COLUMN a",
+        "ALTER TABLE v DROP COLUMN d",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let stay_after_the_drop = |conn: &turso_pg::Connection| {
+        assert_eq!(checks(conn), all);
+        refuses(conn, "INSERT INTO u VALUES (9, 1)", "k");
+        refuses(conn, "INSERT INTO u VALUES (0, 1)", "only_b");
+        refuses(conn, "INSERT INTO v VALUES (1, 0, 1)", "v_c_check");
+        refuses(conn, "INSERT INTO v VALUES (1, 9, 1)", "v_c_check1");
+        conn.execute("INSERT INTO v VALUES (1, 5, 1)").unwrap();
+    };
+    stay_after_the_drop(&conn);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    stay_after_the_drop(&conn);
+    // The stored text takes a new constraint after the move.
+    conn.execute("ALTER TABLE v ADD CONSTRAINT e_small CHECK (e < 100)")
+        .unwrap();
+    refuses(&conn, "INSERT INTO v VALUES (1, 5, 200)", "e_small");
+    // `only_b` and `k` use only `b`, so they go with it.
+    conn.execute("ALTER TABLE u DROP COLUMN b").unwrap();
+    let left = [
+        "a_second",
+        "e_small",
+        "m_both",
+        "v_c_check",
+        "v_c_check1",
+        "v_check",
+        "z_first",
+    ];
+    assert_eq!(checks(&conn), left);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(checks(&conn), left);
+    refuses(&conn, "INSERT INTO v VALUES (1, 0, 1)", "v_c_check");
+    refuses(&conn, "INSERT INTO v VALUES (1, 5, 200)", "e_small");
+    // The stored text has no CHECK of the dropped column, so it takes a
+    // new constraint and a row that the dropped CHECKs refused.
+    conn.execute("ALTER TABLE u ADD CONSTRAINT c_small CHECK (c < 100)")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (1)").unwrap();
+    refuses(&conn, "INSERT INTO u VALUES (200)", "c_small");
+}
+
+/// PostgreSQL puts the column in the default name of a CHECK that uses one
+/// column, also when the column is in a COLLATE, a subscript or an ARRAY.
+/// The CHECKs of a row are done in the order of their names, so a wrong
+/// name can make a statement report another CHECK.
+#[turso_macros::test(mvcc)]
+fn default_check_name_has_the_column_of_each_expression(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE o (a text, b int, c int[], CHECK (a COLLATE \"C\" > 'x'), \
+         CONSTRAINT o_b CHECK (b > 0), CHECK (c[1] > 0), CHECK (ARRAY[b] IS NOT NULL))",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE o ADD CHECK (a COLLATE \"C\" < 'z')")
+        .unwrap();
+    let names: Vec<String> = conn
+        .query(
+            "SELECT conname FROM pg_constraint
+             WHERE contype = 'c' AND conrelid >= 16384 ORDER BY 1",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["o_a_check", "o_a_check1", "o_b", "o_b_check", "o_c_check"]
+    );
+    // The row fails `o_a_check` and `o_b`.
+    let error = conn.execute("INSERT INTO o VALUES ('a', 0)").unwrap_err();
+    assert_eq!(error.sqlstate, "23514", "{error}");
+    assert!(error.to_string().contains("\"o_a_check\""), "{error}");
+}

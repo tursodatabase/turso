@@ -740,6 +740,38 @@ impl PostgresDialect {
                         usage_role: &turso_core::UsageRole::none(),
                     },
                 )?;
+                // The CHECKs of a row are done in the order of their names, as in
+                // PostgreSQL. A table that the rows of the catalog make has the
+                // same order.
+                table.check_constraints.sort_by(|a, b| a.name.cmp(&b.name));
+                // PostgreSQL does not keep if a CHECK was written with a column
+                // or after the columns. DROP COLUMN drops a CHECK with the column
+                // that it uses. So a CHECK belongs to a column when it uses only
+                // that column, as its row of pg_constraint says with `conkey`.
+                let positions = ColumnNumbers::of_new_relation(table.columns().len());
+                let owners: Vec<Option<String>> = table
+                    .check_constraints
+                    .iter()
+                    .map(
+                        |check| match check_column_numbers(&check.expr, &table, &positions)[..] {
+                            [only] => {
+                                let position = positions.position(only)?;
+                                Some(table.columns()[position].name.clone())
+                            }
+                            // FIXME(pg-drop-column-constraints): PostgreSQL drops a
+                            // CHECK with each column that it uses (CreateConstraintEntry
+                            // of pg_constraint.c records a DEPENDENCY_AUTO on each column
+                            // of `conkey`). A CHECK that uses two columns or more belongs
+                            // to no column here, so DROP COLUMN of one of them is refused
+                            // with 0A000, also for `a int CHECK (a < b)`. When DROP COLUMN
+                            // drops each CHECK that uses the column, remove this note.
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                for (check, owner) in table.check_constraints.iter_mut().zip(owners) {
+                    check.column = owner;
+                }
                 // ALTER TABLE edits this text, not a print of the table.
                 table.stored_definition = StoredDefinition::dialect_text(sql);
                 Ok(table)
