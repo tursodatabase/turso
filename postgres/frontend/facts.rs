@@ -11,9 +11,11 @@ use turso_core::dialect::{
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: true,
-        join_condition_reads_only_tables_since_comma: true,
+        // transformFromClauseItem binds the condition of a JOIN after its two sides.
+        binds_join_condition_at_join: true,
         returning_uses_table_name: false,
-        cte_body_sees_queries_around_its_use: false,
+        // transformSelectStmt calls transformWithClause before all other clauses.
+        binds_ctes_at_with_clause: true,
         plain_with_query_sees_itself_and_later_queries: false,
         // `rowid` and `oid` are ordinary names in PostgreSQL. User tables have no `oid` column
         // since PostgreSQL 12, so `SELECT oid FROM t` fails with 42703.

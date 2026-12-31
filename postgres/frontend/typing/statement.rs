@@ -257,6 +257,7 @@ impl StatementTyperState {
                 },
                 ty: *ty,
                 collation: turso_ast::CollationId::NONE,
+                untyped_use: None,
             })));
             condition = Some(match condition {
                 Some(tests) => nodes::make_bool_expr(false, tests, test),
@@ -620,8 +621,13 @@ impl StatementTyperState {
 
     /// Returns each parameter's type. Fails when a parameter has no type.
     pub(crate) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
-        // FIXME(pg-typer-hooks): PostgreSQL refuses `$1 IS NULL AND $1 = 1` here with 42P08
-        // (check_variable_parameters). This hook gets no tree. A hook with the tree fixes it.
+        if let Some(number) = self.params.ambiguous_parameter() {
+            return Err(Report::new(
+                errcodes::ERRCODE_AMBIGUOUS_PARAMETER,
+                format!("could not determine data type of parameter ${number}"),
+            )
+            .into());
+        }
         let mut types = Vec::with_capacity(self.params.types.len());
         for (index, ptype) in self.params.types.iter().enumerate() {
             if *ptype == INVALID_OID || *ptype == UNKNOWNOID {

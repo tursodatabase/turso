@@ -163,22 +163,17 @@ impl TyperHandle {
         }
     }
 
-    /// Converts each value of an INSERT row to the type of its column. The names and subqueries of
-    /// the whole row are bound before, because PostgreSQL types the whole row before it converts a
-    /// value. So `VALUES ($1, $1)` into int and text columns fails.
-    pub(super) fn assign_insert_row<'c>(
+    /// Calls [StatementTypingState::assign_insert_value].
+    pub(super) fn assign_insert_value<'c>(
         &self,
-        row: &mut [Box<Expr>],
-        columns: impl FnOnce() -> Result<Vec<Option<&'c Column>>>,
+        value: &mut Expr,
+        column: impl FnOnce() -> Result<Option<&'c Column>>,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
-        let Some(typing) = &self.0 else {
-            return Ok(());
-        };
-        for (value, column) in row.iter_mut().zip(columns()?) {
-            typing.assign_insert_value(value, column, tables)?;
+        match &self.0 {
+            Some(typing) => typing.assign_insert_value(value, column()?, tables),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Calls [crate::translate::update::assign_set_values].
@@ -796,6 +791,11 @@ impl StatementTypingState {
         keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
     ) -> Result<()> {
         for column in columns.iter_mut() {
+            // An untyped parameter is text, as in any other result list.
+            if matches!(&column.expr, Expr::Typed(node) if matches!(**node, ast::Typed::Param { .. }))
+            {
+                self.finish_result_exprs(&mut [&mut column.expr], ResultListUse::Query, tables)?;
+            }
             keep_evaluated_parts(&mut column.expr)?;
             if matches!(column.expr, Expr::Literal(ast::Literal::Null)) {
                 self.type_node(&mut column.expr, Some(tables))?;

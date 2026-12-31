@@ -1,0 +1,1031 @@
+# PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5). generate.py writes this file.
+SELECT $1 FROM t JOIN u ON $1 IS NULL WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1 FROM t JOIN u ON t.a = $1 WHERE true	int4	ok
+SELECT $1 FROM t JOIN u ON t.b = $1 WHERE true	text	ok
+SELECT $1 FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE true	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') FROM t JOIN u ON $1 IS NULL WHERE true	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1 WHERE true	int4	ok
+SELECT concat($1, 'x') FROM t JOIN u ON t.b = $1 WHERE true	text	ok
+SELECT concat($1, 'x') FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE true	42P18 could not determine data type of parameter $1	
+SELECT $1 + 1 FROM t JOIN u ON $1 IS NULL WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1 + 1 FROM t JOIN u ON t.a = $1 WHERE true	int4	ok
+SELECT $1 + 1 FROM t JOIN u ON t.b = $1 WHERE true	42883 operator does not exist: text + integer	
+SELECT $1 + 1 FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1::int FROM t JOIN u ON $1 IS NULL WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1::int FROM t JOIN u ON t.a = $1 WHERE true	int4	ok
+SELECT $1::int FROM t JOIN u ON t.b = $1 WHERE true	text	ok
+SELECT $1::int FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL FROM t JOIN u ON $1 IS NULL WHERE true	42P18 could not determine data type of parameter $1	
+SELECT $1 IS NULL FROM t JOIN u ON t.a = $1 WHERE true	int4	ok
+SELECT $1 IS NULL FROM t JOIN u ON t.b = $1 WHERE true	text	ok
+SELECT $1 IS NULL FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE true	42P18 could not determine data type of parameter $1	
+SELECT $1 FROM t JOIN u ON true WHERE $1 IS NULL	42P08 could not determine data type of parameter $1	
+SELECT $1 FROM t JOIN u ON true WHERE t.a = $1	42P08 inconsistent types deduced for parameter $1	
+SELECT $1 FROM t JOIN u ON true WHERE t.b = $1	text	ok
+SELECT $1 FROM t JOIN u ON true WHERE concat($1, 'x') <> 'q'	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') FROM t JOIN u ON true WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x') FROM t JOIN u ON true WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') FROM t JOIN u ON true WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') FROM t JOIN u ON true WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT $1 + 1 FROM t JOIN u ON true WHERE $1 IS NULL	int4	ok
+SELECT $1 + 1 FROM t JOIN u ON true WHERE t.a = $1	int4	ok
+SELECT $1 + 1 FROM t JOIN u ON true WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT $1 + 1 FROM t JOIN u ON true WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT $1::int FROM t JOIN u ON true WHERE $1 IS NULL	int4	ok
+SELECT $1::int FROM t JOIN u ON true WHERE t.a = $1	int4	ok
+SELECT $1::int FROM t JOIN u ON true WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT $1::int FROM t JOIN u ON true WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT $1 IS NULL FROM t JOIN u ON true WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT $1 IS NULL FROM t JOIN u ON true WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL FROM t JOIN u ON true WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL FROM t JOIN u ON true WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON $1 IS NULL WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON $1 IS NULL WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON $1 IS NULL WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON $1 IS NULL WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON t.a = $1 WHERE $1 IS NULL	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = $1 WHERE t.a = $1	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = $1 WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT 1 FROM t JOIN u ON t.a = $1 WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT 1 FROM t JOIN u ON t.b = $1 WHERE $1 IS NULL	text	ok
+SELECT 1 FROM t JOIN u ON t.b = $1 WHERE t.a = $1	42883 operator does not exist: integer = text	
+SELECT 1 FROM t JOIN u ON t.b = $1 WHERE t.b = $1	text	ok
+SELECT 1 FROM t JOIN u ON t.b = $1 WHERE concat($1, 'x') <> 'q'	text	ok
+SELECT 1 FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') <> 'q' WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON $1 IS NULL WHERE true	text	ok
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON t.a = $1 WHERE true	42883 operator does not exist: integer = text	
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON t.b = $1 WHERE true	text	ok
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON concat($1, 'x') <> 'q' WHERE true	text	ok
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON $1 IS NULL WHERE true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON t.a = $1 WHERE true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON t.b = $1 WHERE true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON concat($1, 'x') <> 'q' WHERE true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON $1 IS NULL WHERE true	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON t.a = $1 WHERE true	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON t.b = $1 WHERE true	42883 operator does not exist: text = integer	
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON concat($1, 'x') <> 'q' WHERE true	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON $1 IS NULL WHERE true	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON t.a = $1 WHERE true	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON t.b = $1 WHERE true	42883 operator does not exist: text = integer	
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON concat($1, 'x') <> 'q' WHERE true	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON $1 IS NULL WHERE true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON t.a = $1 WHERE true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON t.b = $1 WHERE true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON concat($1, 'x') <> 'q' WHERE true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON true WHERE $1 IS NULL	text	ok
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON true WHERE t.a = $1	42883 operator does not exist: integer = text	
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON true WHERE t.b = $1	text	ok
+SELECT 1 FROM t JOIN (SELECT $1 AS x) s ON true WHERE concat($1, 'x') <> 'q'	text	ok
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON true WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON true WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON true WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT concat($1, 'x') AS x) s ON true WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON true WHERE $1 IS NULL	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON true WHERE t.a = $1	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON true WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT 1 FROM t JOIN (SELECT $1 + 1 AS x) s ON true WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON true WHERE $1 IS NULL	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON true WHERE t.a = $1	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON true WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT 1 FROM t JOIN (SELECT $1::int AS x) s ON true WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON true WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON true WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON true WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT $1 IS NULL AS x) s ON true WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON $1 IS NULL WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON $1 IS NULL WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON $1 IS NULL WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON $1 IS NULL WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.a = $1 WHERE $1 IS NULL	int4	ok
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.a = $1 WHERE t.a = $1	int4	ok
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.a = $1 WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.a = $1 WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.b = $1 WHERE $1 IS NULL	text	ok
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.b = $1 WHERE t.a = $1	42883 operator does not exist: integer = text	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.b = $1 WHERE t.b = $1	text	ok
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON t.b = $1 WHERE concat($1, 'x') <> 'q'	text	ok
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON concat($1, 'x') <> 'q' WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON concat($1, 'x') <> 'q' WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON concat($1, 'x') <> 'q' WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN (SELECT 1 AS x) s ON concat($1, 'x') <> 'q' WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE $1 IS NULL GROUP BY t.a, concat($1, 'x') ORDER BY 1	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE $1 IS NULL GROUP BY t.a, $1 + 1 ORDER BY 1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE $1 IS NULL GROUP BY t.a, $1::int ORDER BY 1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE $1 IS NULL GROUP BY t.a, $1 IS NULL ORDER BY 1	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE t.a = $1 GROUP BY t.a, concat($1, 'x') ORDER BY 1	int4	ok
+SELECT count(*) FROM t WHERE t.a = $1 GROUP BY t.a, $1 + 1 ORDER BY 1	int4	ok
+SELECT count(*) FROM t WHERE t.a = $1 GROUP BY t.a, $1::int ORDER BY 1	int4	ok
+SELECT count(*) FROM t WHERE t.a = $1 GROUP BY t.a, $1 IS NULL ORDER BY 1	int4	ok
+SELECT count(*) FROM t WHERE t.b = $1 GROUP BY t.a, concat($1, 'x') ORDER BY 1	text	ok
+SELECT count(*) FROM t WHERE t.b = $1 GROUP BY t.a, $1 + 1 ORDER BY 1	42883 operator does not exist: text + integer	
+SELECT count(*) FROM t WHERE t.b = $1 GROUP BY t.a, $1::int ORDER BY 1	text	ok
+SELECT count(*) FROM t WHERE t.b = $1 GROUP BY t.a, $1 IS NULL ORDER BY 1	text	ok
+SELECT count(*) FROM t WHERE concat($1, 'x') <> 'q' GROUP BY t.a, concat($1, 'x') ORDER BY 1	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE concat($1, 'x') <> 'q' GROUP BY t.a, $1 + 1 ORDER BY 1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE concat($1, 'x') <> 'q' GROUP BY t.a, $1::int ORDER BY 1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE concat($1, 'x') <> 'q' GROUP BY t.a, $1 IS NULL ORDER BY 1	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE $1 IS NULL GROUP BY t.a, t.a ORDER BY t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE $1 IS NULL GROUP BY t.a, t.a ORDER BY $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE t.a = $1 GROUP BY t.a, t.a ORDER BY t.a = $1	int4	ok
+SELECT count(*) FROM t WHERE t.a = $1 GROUP BY t.a, t.a ORDER BY $1 IS NULL	int4	ok
+SELECT count(*) FROM t WHERE t.b = $1 GROUP BY t.a, t.a ORDER BY t.a = $1	42883 operator does not exist: integer = text	
+SELECT count(*) FROM t WHERE t.b = $1 GROUP BY t.a, t.a ORDER BY $1 IS NULL	text	ok
+SELECT count(*) FROM t WHERE concat($1, 'x') <> 'q' GROUP BY t.a, t.a ORDER BY t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE concat($1, 'x') <> 'q' GROUP BY t.a, t.a ORDER BY $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE true GROUP BY t.a, concat($1, 'x') ORDER BY t.a = $1	int4	ok
+SELECT count(*) FROM t WHERE true GROUP BY t.a, concat($1, 'x') ORDER BY $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE true GROUP BY t.a, $1 + 1 ORDER BY t.a = $1	int4	ok
+SELECT count(*) FROM t WHERE true GROUP BY t.a, $1 + 1 ORDER BY $1 IS NULL	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE true GROUP BY t.a, $1::int ORDER BY t.a = $1	int4	ok
+SELECT count(*) FROM t WHERE true GROUP BY t.a, $1::int ORDER BY $1 IS NULL	42P08 could not determine data type of parameter $1	
+SELECT count(*) FROM t WHERE true GROUP BY t.a, $1 IS NULL ORDER BY t.a = $1	int4	ok
+SELECT count(*) FROM t WHERE true GROUP BY t.a, $1 IS NULL ORDER BY $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT t.a FROM t GROUP BY t.a HAVING $1 IS NULL ORDER BY t.a = $1 LIMIT 1	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t GROUP BY t.a HAVING $1 IS NULL ORDER BY concat($1, 'x') LIMIT 1	42P18 could not determine data type of parameter $1	
+SELECT t.a FROM t GROUP BY t.a HAVING t.a = $1 ORDER BY t.a = $1 LIMIT 1	int4	ok
+SELECT t.a FROM t GROUP BY t.a HAVING t.a = $1 ORDER BY concat($1, 'x') LIMIT 1	int4	ok
+SELECT t.a FROM t GROUP BY t.a HAVING $1 IS NULL ORDER BY 1 LIMIT $1	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t GROUP BY t.a HAVING t.a = $1 ORDER BY 1 LIMIT $1	int4	ok
+SELECT t.a FROM t GROUP BY t.a HAVING true ORDER BY t.a = $1 LIMIT $1	int4	ok
+SELECT t.a FROM t GROUP BY t.a HAVING true ORDER BY concat($1, 'x') LIMIT $1	42P08 could not determine data type of parameter $1	
+SELECT $1, EXISTS (SELECT $1 FROM u WHERE true) FROM t	text	ok
+SELECT $1, EXISTS (SELECT concat($1, 'x') FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT $1, EXISTS (SELECT $1 + 1 FROM u WHERE true) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT $1, EXISTS (SELECT $1::int FROM u WHERE true) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT $1, EXISTS (SELECT $1 IS NULL FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT $1 FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT concat($1, 'x') FROM u WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT $1 + 1 FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT $1::int FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT $1 IS NULL FROM u WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT $1 + 1, EXISTS (SELECT $1 FROM u WHERE true) FROM t	int4	ok
+SELECT $1 + 1, EXISTS (SELECT concat($1, 'x') FROM u WHERE true) FROM t	int4	ok
+SELECT $1 + 1, EXISTS (SELECT $1 + 1 FROM u WHERE true) FROM t	int4	ok
+SELECT $1 + 1, EXISTS (SELECT $1::int FROM u WHERE true) FROM t	int4	ok
+SELECT $1 + 1, EXISTS (SELECT $1 IS NULL FROM u WHERE true) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT $1 FROM u WHERE true) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT concat($1, 'x') FROM u WHERE true) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT $1 + 1 FROM u WHERE true) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT $1::int FROM u WHERE true) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT $1 IS NULL FROM u WHERE true) FROM t	int4	ok
+SELECT $1 IS NULL, EXISTS (SELECT $1 FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, EXISTS (SELECT concat($1, 'x') FROM u WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT $1 IS NULL, EXISTS (SELECT $1 + 1 FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, EXISTS (SELECT $1::int FROM u WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, EXISTS (SELECT $1 IS NULL FROM u WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT $1, EXISTS (SELECT 1 FROM u WHERE u.a = $1) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT $1, EXISTS (SELECT 1 FROM u WHERE $1 IS NULL) FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT 1 FROM u WHERE u.a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), EXISTS (SELECT 1 FROM u WHERE $1 IS NULL) FROM t	42P18 could not determine data type of parameter $1	
+SELECT $1 + 1, EXISTS (SELECT 1 FROM u WHERE u.a = $1) FROM t	int4	ok
+SELECT $1 + 1, EXISTS (SELECT 1 FROM u WHERE $1 IS NULL) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT 1 FROM u WHERE u.a = $1) FROM t	int4	ok
+SELECT $1::int, EXISTS (SELECT 1 FROM u WHERE $1 IS NULL) FROM t	int4	ok
+SELECT $1 IS NULL, EXISTS (SELECT 1 FROM u WHERE u.a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, EXISTS (SELECT 1 FROM u WHERE $1 IS NULL) FROM t	42P18 could not determine data type of parameter $1	
+SELECT 1, EXISTS (SELECT $1 FROM u WHERE u.a = $1) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT 1, EXISTS (SELECT $1 FROM u WHERE $1 IS NULL) FROM t	42P08 could not determine data type of parameter $1	
+SELECT 1, EXISTS (SELECT concat($1, 'x') FROM u WHERE u.a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT 1, EXISTS (SELECT concat($1, 'x') FROM u WHERE $1 IS NULL) FROM t	42P18 could not determine data type of parameter $1	
+SELECT 1, EXISTS (SELECT $1 + 1 FROM u WHERE u.a = $1) FROM t	int4	ok
+SELECT 1, EXISTS (SELECT $1 + 1 FROM u WHERE $1 IS NULL) FROM t	int4	ok
+SELECT 1, EXISTS (SELECT $1::int FROM u WHERE u.a = $1) FROM t	int4	ok
+SELECT 1, EXISTS (SELECT $1::int FROM u WHERE $1 IS NULL) FROM t	int4	ok
+SELECT 1, EXISTS (SELECT $1 IS NULL FROM u WHERE u.a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT 1, EXISTS (SELECT $1 IS NULL FROM u WHERE $1 IS NULL) FROM t	42P18 could not determine data type of parameter $1	
+SELECT $1, (SELECT $1 FROM u LIMIT 1) FROM t WHERE true	text	ok
+SELECT $1, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE true	42P08 inconsistent types deduced for parameter $1	
+SELECT $1, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE true	42P08 inconsistent types deduced for parameter $1	
+SELECT $1, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT $1 FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE true	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT $1::int FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE true	42P18 could not determine data type of parameter $1	
+SELECT $1 + 1, (SELECT $1 FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1 + 1, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1 + 1, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1 + 1, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1 + 1, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1::int, (SELECT $1 FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1::int, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1::int, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1::int, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1::int, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE true	int4	ok
+SELECT $1 IS NULL, (SELECT $1 FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE true	42P18 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE true	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE true	42P18 could not determine data type of parameter $1	
+SELECT $1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	42P08 could not determine data type of parameter $1	
+SELECT $1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.a = $1	42P08 inconsistent types deduced for parameter $1	
+SELECT $1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.b = $1	text	ok
+SELECT $1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT 1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x'), (SELECT 1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT $1 + 1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	int4	ok
+SELECT $1 + 1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.a = $1	int4	ok
+SELECT $1 + 1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT $1 + 1, (SELECT 1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT $1::int, (SELECT 1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	int4	ok
+SELECT $1::int, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.a = $1	int4	ok
+SELECT $1::int, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT $1::int, (SELECT 1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT $1 IS NULL, (SELECT 1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT 1 FROM u LIMIT 1) FROM t WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT $1 IS NULL, (SELECT 1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1, (SELECT $1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	text	ok
+SELECT 1, (SELECT $1 FROM u LIMIT 1) FROM t WHERE t.a = $1	42883 operator does not exist: integer = text	
+SELECT 1, (SELECT $1 FROM u LIMIT 1) FROM t WHERE t.b = $1	text	ok
+SELECT 1, (SELECT $1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	text	ok
+SELECT 1, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1, (SELECT concat($1, 'x') FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+SELECT 1, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE $1 IS NULL	int4	ok
+SELECT 1, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE t.a = $1	int4	ok
+SELECT 1, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT 1, (SELECT $1 + 1 FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT 1, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE $1 IS NULL	int4	ok
+SELECT 1, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE t.a = $1	int4	ok
+SELECT 1, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE t.b = $1	42883 operator does not exist: text = integer	
+SELECT 1, (SELECT $1::int FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	int4	ok
+SELECT 1, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT 1, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE t.b = $1	42P08 could not determine data type of parameter $1	
+SELECT 1, (SELECT $1 IS NULL FROM u LIMIT 1) FROM t WHERE concat($1, 'x') <> 'q'	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x FROM t WHERE $1 IS NULL) SELECT 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x FROM t WHERE t.a = $1) SELECT 1, (SELECT count(*) FROM c)	42P08 inconsistent types deduced for parameter $1	
+WITH c AS (SELECT $1 AS x FROM t WHERE t.b = $1) SELECT 1, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT $1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE $1 IS NULL) SELECT 1, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE t.a = $1) SELECT 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE t.b = $1) SELECT 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT 1, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE $1 IS NULL) SELECT 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE t.a = $1) SELECT 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE t.b = $1) SELECT 1, (SELECT count(*) FROM c)	42883 operator does not exist: text = integer	
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE $1 IS NULL) SELECT 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE t.a = $1) SELECT 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE t.b = $1) SELECT 1, (SELECT count(*) FROM c)	42883 operator does not exist: text = integer	
+WITH c AS (SELECT $1::int AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE $1 IS NULL) SELECT 1, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE t.a = $1) SELECT 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE t.b = $1) SELECT 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT 1, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x FROM t WHERE true) SELECT $1, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT $1 AS x FROM t WHERE true) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT $1 AS x FROM t WHERE true) SELECT $1 + 1, (SELECT count(*) FROM c)	42883 operator does not exist: text + integer	
+WITH c AS (SELECT $1 AS x FROM t WHERE true) SELECT $1::int, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT $1 AS x FROM t WHERE true) SELECT $1 IS NULL, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE true) SELECT $1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE true) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE true) SELECT $1 + 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE true) SELECT $1::int, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x FROM t WHERE true) SELECT $1 IS NULL, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE true) SELECT $1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE true) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE true) SELECT $1 + 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE true) SELECT $1::int, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 + 1 AS x FROM t WHERE true) SELECT $1 IS NULL, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE true) SELECT $1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE true) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE true) SELECT $1 + 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE true) SELECT $1::int, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1::int AS x FROM t WHERE true) SELECT $1 IS NULL, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE true) SELECT $1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE true) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE true) SELECT $1 + 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE true) SELECT $1::int, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x FROM t WHERE true) SELECT $1 IS NULL, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE $1 IS NULL) SELECT $1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE $1 IS NULL) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE $1 IS NULL) SELECT $1 + 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE $1 IS NULL) SELECT $1::int, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE $1 IS NULL) SELECT $1 IS NULL, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE t.a = $1) SELECT $1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.a = $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.a = $1) SELECT $1 + 1, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.a = $1) SELECT $1::int, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.a = $1) SELECT $1 IS NULL, (SELECT count(*) FROM c)	int4	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.b = $1) SELECT $1, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.b = $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.b = $1) SELECT $1 + 1, (SELECT count(*) FROM c)	42883 operator does not exist: text + integer	
+WITH c AS (SELECT 1 AS x FROM t WHERE t.b = $1) SELECT $1::int, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE t.b = $1) SELECT $1 IS NULL, (SELECT count(*) FROM c)	text	ok
+WITH c AS (SELECT 1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT $1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT concat($1, 'x'), (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT $1 + 1, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT $1::int, (SELECT count(*) FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT $1 IS NULL, (SELECT count(*) FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x) SELECT $1 FROM c	text	ok
+WITH c AS (SELECT $1 AS x) SELECT concat($1, 'x') FROM c	text	ok
+WITH c AS (SELECT $1 AS x) SELECT $1 + 1 FROM c	42883 operator does not exist: text + integer	
+WITH c AS (SELECT $1 AS x) SELECT $1::int FROM c	text	ok
+WITH c AS (SELECT $1 AS x) SELECT $1 IS NULL FROM c	text	ok
+WITH c AS (SELECT concat($1, 'x') AS x) SELECT $1 FROM c	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) SELECT concat($1, 'x') FROM c	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) SELECT $1 + 1 FROM c	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) SELECT $1::int FROM c	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) SELECT $1 IS NULL FROM c	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x) SELECT $1 FROM c	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) SELECT concat($1, 'x') FROM c	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) SELECT $1 + 1 FROM c	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) SELECT $1::int FROM c	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) SELECT $1 IS NULL FROM c	int4	ok
+WITH c AS (SELECT $1::int AS x) SELECT $1 FROM c	int4	ok
+WITH c AS (SELECT $1::int AS x) SELECT concat($1, 'x') FROM c	int4	ok
+WITH c AS (SELECT $1::int AS x) SELECT $1 + 1 FROM c	int4	ok
+WITH c AS (SELECT $1::int AS x) SELECT $1::int FROM c	int4	ok
+WITH c AS (SELECT $1::int AS x) SELECT $1 IS NULL FROM c	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x) SELECT $1 FROM c	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) SELECT concat($1, 'x') FROM c	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) SELECT $1 + 1 FROM c	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) SELECT $1::int FROM c	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) SELECT $1 IS NULL FROM c	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE $1 IS NULL) SELECT t.a FROM t WHERE $1 IS NULL AND t.a IN (SELECT x FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE $1 IS NULL) SELECT t.a FROM t WHERE t.a = $1 AND t.a IN (SELECT x FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE $1 IS NULL) SELECT t.a FROM t WHERE t.b = $1 AND t.a IN (SELECT x FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE $1 IS NULL) SELECT t.a FROM t WHERE concat($1, 'x') <> 'q' AND t.a IN (SELECT x FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE t.a = $1) SELECT t.a FROM t WHERE $1 IS NULL AND t.a IN (SELECT x FROM c)	int4	ok
+WITH c AS (SELECT t.a AS x FROM t WHERE t.a = $1) SELECT t.a FROM t WHERE t.a = $1 AND t.a IN (SELECT x FROM c)	int4	ok
+WITH c AS (SELECT t.a AS x FROM t WHERE t.a = $1) SELECT t.a FROM t WHERE t.b = $1 AND t.a IN (SELECT x FROM c)	42883 operator does not exist: text = integer	
+WITH c AS (SELECT t.a AS x FROM t WHERE t.a = $1) SELECT t.a FROM t WHERE concat($1, 'x') <> 'q' AND t.a IN (SELECT x FROM c)	int4	ok
+WITH c AS (SELECT t.a AS x FROM t WHERE t.b = $1) SELECT t.a FROM t WHERE $1 IS NULL AND t.a IN (SELECT x FROM c)	text	ok
+WITH c AS (SELECT t.a AS x FROM t WHERE t.b = $1) SELECT t.a FROM t WHERE t.a = $1 AND t.a IN (SELECT x FROM c)	42883 operator does not exist: integer = text	
+WITH c AS (SELECT t.a AS x FROM t WHERE t.b = $1) SELECT t.a FROM t WHERE t.b = $1 AND t.a IN (SELECT x FROM c)	text	ok
+WITH c AS (SELECT t.a AS x FROM t WHERE t.b = $1) SELECT t.a FROM t WHERE concat($1, 'x') <> 'q' AND t.a IN (SELECT x FROM c)	text	ok
+WITH c AS (SELECT t.a AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT t.a FROM t WHERE $1 IS NULL AND t.a IN (SELECT x FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT t.a FROM t WHERE t.a = $1 AND t.a IN (SELECT x FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT t.a FROM t WHERE t.b = $1 AND t.a IN (SELECT x FROM c)	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT t.a AS x FROM t WHERE concat($1, 'x') <> 'q') SELECT t.a FROM t WHERE concat($1, 'x') <> 'q' AND t.a IN (SELECT x FROM c)	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT 1 FROM d	text	ok
+WITH c AS (SELECT $1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT 1 FROM d	text	ok
+WITH c AS (SELECT $1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT 1 FROM d	42883 operator does not exist: text + integer	
+WITH c AS (SELECT $1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT 1 FROM d	text	ok
+WITH c AS (SELECT $1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT 1 FROM d	text	ok
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT 1 FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT 1 FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT 1 FROM d	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT 1 FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT 1 FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 FROM d	text	ok
+WITH c AS (SELECT $1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	text	ok
+WITH c AS (SELECT $1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	42883 operator does not exist: text + integer	
+WITH c AS (SELECT $1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1::int FROM d	text	ok
+WITH c AS (SELECT $1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	text	ok
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1::int FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1::int FROM d	int4	ok
+WITH c AS (SELECT $1 + 1 AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1::int FROM d	int4	ok
+WITH c AS (SELECT $1::int AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1::int FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x), d AS (SELECT 1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT $1 FROM d	text	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	text	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	42883 operator does not exist: text + integer	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT $1::int FROM d	text	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	text	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT $1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT $1 + 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT $1::int FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT concat($1, 'x') AS y, c.x FROM c) SELECT $1 IS NULL FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT $1 FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT $1 + 1 FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT $1::int FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 + 1 AS y, c.x FROM c) SELECT $1 IS NULL FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT $1 FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT $1 + 1 FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT $1::int FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1::int AS y, c.x FROM c) SELECT $1 IS NULL FROM d	int4	ok
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT $1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT concat($1, 'x') FROM d	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT $1 + 1 FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT $1::int FROM d	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x), d AS (SELECT $1 IS NULL AS y, c.x FROM c) SELECT $1 IS NULL FROM d	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES ($1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING 1	42P08 inconsistent types deduced for parameter $1	
+INSERT INTO t VALUES ($1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES ($1 + 1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING 1	42883 operator does not exist: text = integer	
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING 1	42883 operator does not exist: text = integer	
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING concat($1, 'x')	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 + 1	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1::int	int4	ok
+INSERT INTO t VALUES ($1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 IS NULL	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING concat($1, 'x')	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 + 1	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1::int	int4	ok
+INSERT INTO t VALUES ($1 + 1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 IS NULL	int4	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING 1	text	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING 1	text	ok
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING 1	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING 1	text	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING 1	42883 operator does not exist: integer = text	
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING 1	text	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING 1	text	ok
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING 1	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING 1	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1	text	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING concat($1, 'x')	text	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 + 1	42883 operator does not exist: text + integer	
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1::int	text	ok
+INSERT INTO t VALUES (1, $1) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 IS NULL	text	ok
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, concat($1, 'x')) ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE true RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE $1 IS NULL RETURNING 1	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE t.a = $1 RETURNING 1	42883 operator does not exist: integer = text	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE t.b = $1 RETURNING 1	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE concat($1, 'x') <> 'q' RETURNING 1	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE $1 IS NULL RETURNING 1	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE t.a = $1 RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE t.b = $1 RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE concat($1, 'x') <> 'q' RETURNING 1	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING $1	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING concat($1, 'x')	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING $1 + 1	42883 operator does not exist: text + integer	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING $1::int	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = $1 WHERE true RETURNING $1 IS NULL	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = concat($1, 'x') WHERE true RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE $1 IS NULL RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING $1	int4	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING concat($1, 'x')	int4	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING $1 + 1	int4	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING $1::int	int4	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.a = $1 RETURNING $1 IS NULL	int4	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING $1	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING concat($1, 'x')	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING $1 + 1	42883 operator does not exist: text + integer	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING $1::int	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE t.b = $1 RETURNING $1 IS NULL	text	ok
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES ($1, $1), (8, 'x') RETURNING 1	42P08 inconsistent types deduced for parameter $1	
+INSERT INTO t VALUES ($1, concat($1, 'x')), (8, 'x') RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES ($1, 'x'), ($1 + 5, 'x') RETURNING 1	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, $1) RETURNING 1	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, concat($1, 'x')) RETURNING 1	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, 'x') RETURNING $1	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, 'x') RETURNING concat($1, 'x')	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, 'x') RETURNING $1 + 1	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, 'x') RETURNING $1::int	int4	23505
+INSERT INTO t VALUES ($1, 'x'), (8, 'x') RETURNING $1 IS NULL	int4	23505
+INSERT INTO t VALUES (7, $1), ($1 + 5, 'x') RETURNING 1	42883 operator does not exist: text + integer	
+INSERT INTO t VALUES (7, concat($1, 'x')), ($1 + 5, 'x') RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, $1), (8, $1) RETURNING 1	text	ok
+INSERT INTO t VALUES (7, $1), (8, concat($1, 'x')) RETURNING 1	text	ok
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, $1) RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, concat($1, 'x')) RETURNING 1	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, $1), (8, 'x') RETURNING $1	text	ok
+INSERT INTO t VALUES (7, $1), (8, 'x') RETURNING concat($1, 'x')	text	ok
+INSERT INTO t VALUES (7, $1), (8, 'x') RETURNING $1 + 1	42883 operator does not exist: text + integer	
+INSERT INTO t VALUES (7, $1), (8, 'x') RETURNING $1::int	text	ok
+INSERT INTO t VALUES (7, $1), (8, 'x') RETURNING $1 IS NULL	text	ok
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, 'x') RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, 'x') RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, 'x') RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, 'x') RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, concat($1, 'x')), (8, 'x') RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, $1) RETURNING 1	int4	ok
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, concat($1, 'x')) RETURNING 1	int4	ok
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, 'x') RETURNING $1	int4	ok
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, 'x') RETURNING concat($1, 'x')	int4	ok
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, 'x') RETURNING $1 + 1	int4	ok
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, 'x') RETURNING $1::int	int4	ok
+INSERT INTO t VALUES (7, 'x'), ($1 + 5, 'x') RETURNING $1 IS NULL	int4	ok
+INSERT INTO t VALUES (7, 'x'), (8, $1) RETURNING $1	text	ok
+INSERT INTO t VALUES (7, 'x'), (8, $1) RETURNING concat($1, 'x')	text	ok
+INSERT INTO t VALUES (7, 'x'), (8, $1) RETURNING $1 + 1	42883 operator does not exist: text + integer	
+INSERT INTO t VALUES (7, 'x'), (8, $1) RETURNING $1::int	text	ok
+INSERT INTO t VALUES (7, 'x'), (8, $1) RETURNING $1 IS NULL	text	ok
+INSERT INTO t VALUES (7, 'x'), (8, concat($1, 'x')) RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, 'x'), (8, concat($1, 'x')) RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, 'x'), (8, concat($1, 'x')) RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, 'x'), (8, concat($1, 'x')) RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t VALUES (7, 'x'), (8, concat($1, 'x')) RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT $1, $1 RETURNING 1	42P08 inconsistent types deduced for parameter $1	
+INSERT INTO t (b, a) SELECT concat($1, 'x'), $1 RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT $1, $1 + 5 RETURNING 1	42P08 inconsistent types deduced for parameter $1	
+INSERT INTO t (b, a) SELECT concat($1, 'x'), $1 + 5 RETURNING 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT 'x', $1 RETURNING $1	int4	23505
+INSERT INTO t (b, a) SELECT 'x', $1 RETURNING concat($1, 'x')	int4	23505
+INSERT INTO t (b, a) SELECT 'x', $1 RETURNING $1 + 1	int4	23505
+INSERT INTO t (b, a) SELECT 'x', $1 RETURNING $1::int	int4	23505
+INSERT INTO t (b, a) SELECT 'x', $1 RETURNING $1 IS NULL	int4	23505
+INSERT INTO t (b, a) SELECT 'x', $1 + 5 RETURNING $1	int4	ok
+INSERT INTO t (b, a) SELECT 'x', $1 + 5 RETURNING concat($1, 'x')	int4	ok
+INSERT INTO t (b, a) SELECT 'x', $1 + 5 RETURNING $1 + 1	int4	ok
+INSERT INTO t (b, a) SELECT 'x', $1 + 5 RETURNING $1::int	int4	ok
+INSERT INTO t (b, a) SELECT 'x', $1 + 5 RETURNING $1 IS NULL	int4	ok
+INSERT INTO t (b, a) SELECT $1, 7 RETURNING $1	text	ok
+INSERT INTO t (b, a) SELECT $1, 7 RETURNING concat($1, 'x')	text	ok
+INSERT INTO t (b, a) SELECT $1, 7 RETURNING $1 + 1	42883 operator does not exist: text + integer	
+INSERT INTO t (b, a) SELECT $1, 7 RETURNING $1::int	text	ok
+INSERT INTO t (b, a) SELECT $1, 7 RETURNING $1 IS NULL	text	ok
+INSERT INTO t (b, a) SELECT concat($1, 'x'), 7 RETURNING $1	42P08 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT concat($1, 'x'), 7 RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT concat($1, 'x'), 7 RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT concat($1, 'x'), 7 RETURNING $1::int	42P08 could not determine data type of parameter $1	
+INSERT INTO t (b, a) SELECT concat($1, 'x'), 7 RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING 1	42804 column "a" is of type integer but expression is of type text	
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES ($1, 'x') RETURNING 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING 1	int4	23505
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES ($1, 'x') RETURNING 1	int4	23505
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES ($1, 'x') RETURNING 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, $1) RETURNING 1	text	ok
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING 1	text	ok
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, $1) RETURNING 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING 1	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, $1) RETURNING 1	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING 1	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, $1) RETURNING 1	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING 1	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, $1) RETURNING 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING 1	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1	text	ok
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING concat($1, 'x')	text	ok
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 + 1	42883 operator does not exist: text + integer	
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1::int	text	ok
+WITH c AS (SELECT $1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 IS NULL	text	ok
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, 'x') RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1::int	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT concat($1, 'x') AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING concat($1, 'x')	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 + 1	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1::int	int4	ok
+WITH c AS (SELECT $1 + 1 AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 IS NULL	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, 'x') RETURNING concat($1, 'x')	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 + 1	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1::int	int4	ok
+WITH c AS (SELECT $1::int AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 IS NULL	int4	ok
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, 'x') RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1::int	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT $1 IS NULL AS x) INSERT INTO t VALUES (7, 'x') RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, $1) RETURNING 1	42P08 inconsistent types deduced for parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, concat($1, 'x')) RETURNING 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING $1	int4	23505
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING concat($1, 'x')	int4	23505
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING $1 + 1	int4	23505
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING $1::int	int4	23505
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES ($1, 'x') RETURNING $1 IS NULL	int4	23505
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, $1) RETURNING $1	text	ok
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, $1) RETURNING concat($1, 'x')	text	ok
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, $1) RETURNING $1 + 1	42883 operator does not exist: text + integer	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, $1) RETURNING $1::int	text	ok
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, $1) RETURNING $1 IS NULL	text	ok
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING $1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING $1::int	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT 1 AS x) INSERT INTO t VALUES (7, concat($1, 'x')) RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = $1, b = $1 WHERE t.a = 1 RETURNING 1	42P08 inconsistent types deduced for parameter $1	
+UPDATE t SET a = $1, b = concat($1, 'x') WHERE t.a = 1 RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1 + 1, b = $1 WHERE t.a = 1 RETURNING 1	int4	ok
+UPDATE t SET a = $1 + 1, b = concat($1, 'x') WHERE t.a = 1 RETURNING 1	int4	ok
+UPDATE t SET a = $1, b = 'x' WHERE $1 IS NULL RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1, b = 'x' WHERE t.a = $1 RETURNING 1	int4	ok
+UPDATE t SET a = $1, b = 'x' WHERE t.b = $1 RETURNING 1	42804 column "a" is of type integer but expression is of type text	
+UPDATE t SET a = $1, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1 + 1, b = 'x' WHERE $1 IS NULL RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.a = $1 RETURNING 1	int4	ok
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.b = $1 RETURNING 1	42883 operator does not exist: text + integer	
+UPDATE t SET a = $1 + 1, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1, b = 'x' WHERE t.a = 1 RETURNING $1	42804 column "a" is of type integer but expression is of type text	
+UPDATE t SET a = $1, b = 'x' WHERE t.a = 1 RETURNING concat($1, 'x')	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1, b = 'x' WHERE t.a = 1 RETURNING $1 + 1	int4	23505
+UPDATE t SET a = $1, b = 'x' WHERE t.a = 1 RETURNING $1::int	int4	23505
+UPDATE t SET a = $1, b = 'x' WHERE t.a = 1 RETURNING $1 IS NULL	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.a = 1 RETURNING $1	42883 operator does not exist: text + integer	
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.a = 1 RETURNING concat($1, 'x')	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.a = 1 RETURNING $1 + 1	int4	ok
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.a = 1 RETURNING $1::int	int4	ok
+UPDATE t SET a = $1 + 1, b = 'x' WHERE t.a = 1 RETURNING $1 IS NULL	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = $1 WHERE $1 IS NULL RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = $1 WHERE t.a = $1 RETURNING 1	int4	ok
+UPDATE t SET a = t.a, b = $1 WHERE t.b = $1 RETURNING 1	text	ok
+UPDATE t SET a = t.a, b = $1 WHERE concat($1, 'x') <> 'q' RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE $1 IS NULL RETURNING 1	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.a = $1 RETURNING 1	int4	ok
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.b = $1 RETURNING 1	text	ok
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE concat($1, 'x') <> 'q' RETURNING 1	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = $1 WHERE t.a = 1 RETURNING $1	text	ok
+UPDATE t SET a = t.a, b = $1 WHERE t.a = 1 RETURNING concat($1, 'x')	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = $1 WHERE t.a = 1 RETURNING $1 + 1	int4	ok
+UPDATE t SET a = t.a, b = $1 WHERE t.a = 1 RETURNING $1::int	int4	ok
+UPDATE t SET a = t.a, b = $1 WHERE t.a = 1 RETURNING $1 IS NULL	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.a = 1 RETURNING $1	text	ok
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.a = 1 RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.a = 1 RETURNING $1 + 1	int4	ok
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.a = 1 RETURNING $1::int	int4	ok
+UPDATE t SET a = t.a, b = concat($1, 'x') WHERE t.a = 1 RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE $1 IS NULL RETURNING $1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE $1 IS NULL RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE $1 IS NULL RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE $1 IS NULL RETURNING $1::int	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE $1 IS NULL RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE t.a = $1 RETURNING $1	int4	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.a = $1 RETURNING concat($1, 'x')	int4	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.a = $1 RETURNING $1 + 1	int4	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.a = $1 RETURNING $1::int	int4	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.a = $1 RETURNING $1 IS NULL	int4	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.b = $1 RETURNING $1	text	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.b = $1 RETURNING concat($1, 'x')	text	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.b = $1 RETURNING $1 + 1	42883 operator does not exist: text + integer	
+UPDATE t SET a = t.a, b = 'x' WHERE t.b = $1 RETURNING $1::int	text	ok
+UPDATE t SET a = t.a, b = 'x' WHERE t.b = $1 RETURNING $1 IS NULL	text	ok
+UPDATE t SET a = t.a, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1::int	42P08 could not determine data type of parameter $1	
+UPDATE t SET a = t.a, b = 'x' WHERE concat($1, 'x') <> 'q' RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = $1 FROM u WHERE $1 IS NULL RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = $1 FROM u WHERE t.a = $1 RETURNING 1	int4	ok
+UPDATE t SET b = $1 FROM u WHERE t.b = $1 RETURNING 1	text	ok
+UPDATE t SET b = $1 FROM u WHERE concat($1, 'x') <> 'q' RETURNING 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = concat($1, 'x') FROM u WHERE $1 IS NULL RETURNING 1	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.a = $1 RETURNING 1	int4	ok
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.b = $1 RETURNING 1	text	ok
+UPDATE t SET b = concat($1, 'x') FROM u WHERE concat($1, 'x') <> 'q' RETURNING 1	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = $1 FROM u WHERE t.a = u.a RETURNING $1	text	ok
+UPDATE t SET b = $1 FROM u WHERE t.a = u.a RETURNING concat($1, 'x')	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = $1 FROM u WHERE t.a = u.a RETURNING $1 + 1	int4	ok
+UPDATE t SET b = $1 FROM u WHERE t.a = u.a RETURNING $1::int	int4	ok
+UPDATE t SET b = $1 FROM u WHERE t.a = u.a RETURNING $1 IS NULL	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.a = u.a RETURNING $1	text	ok
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.a = u.a RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.a = u.a RETURNING $1 + 1	int4	ok
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.a = u.a RETURNING $1::int	int4	ok
+UPDATE t SET b = concat($1, 'x') FROM u WHERE t.a = u.a RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE $1 IS NULL RETURNING $1	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE $1 IS NULL RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE $1 IS NULL RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE $1 IS NULL RETURNING $1::int	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE $1 IS NULL RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE t.a = $1 RETURNING $1	int4	ok
+UPDATE t SET b = 'x' FROM u WHERE t.a = $1 RETURNING concat($1, 'x')	int4	ok
+UPDATE t SET b = 'x' FROM u WHERE t.a = $1 RETURNING $1 + 1	int4	ok
+UPDATE t SET b = 'x' FROM u WHERE t.a = $1 RETURNING $1::int	int4	ok
+UPDATE t SET b = 'x' FROM u WHERE t.a = $1 RETURNING $1 IS NULL	int4	ok
+UPDATE t SET b = 'x' FROM u WHERE t.b = $1 RETURNING $1	text	ok
+UPDATE t SET b = 'x' FROM u WHERE t.b = $1 RETURNING concat($1, 'x')	text	ok
+UPDATE t SET b = 'x' FROM u WHERE t.b = $1 RETURNING $1 + 1	42883 operator does not exist: text + integer	
+UPDATE t SET b = 'x' FROM u WHERE t.b = $1 RETURNING $1::int	text	ok
+UPDATE t SET b = 'x' FROM u WHERE t.b = $1 RETURNING $1 IS NULL	text	ok
+UPDATE t SET b = 'x' FROM u WHERE concat($1, 'x') <> 'q' RETURNING $1	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE concat($1, 'x') <> 'q' RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE concat($1, 'x') <> 'q' RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE concat($1, 'x') <> 'q' RETURNING $1::int	42P08 could not determine data type of parameter $1	
+UPDATE t SET b = 'x' FROM u WHERE concat($1, 'x') <> 'q' RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+DELETE FROM t WHERE $1 IS NULL RETURNING $1	42P08 could not determine data type of parameter $1	
+DELETE FROM t WHERE $1 IS NULL RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+DELETE FROM t WHERE $1 IS NULL RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+DELETE FROM t WHERE $1 IS NULL RETURNING $1::int	42P08 could not determine data type of parameter $1	
+DELETE FROM t WHERE $1 IS NULL RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+DELETE FROM t WHERE t.a = $1 RETURNING $1	int4	ok
+DELETE FROM t WHERE t.a = $1 RETURNING concat($1, 'x')	int4	ok
+DELETE FROM t WHERE t.a = $1 RETURNING $1 + 1	int4	ok
+DELETE FROM t WHERE t.a = $1 RETURNING $1::int	int4	ok
+DELETE FROM t WHERE t.a = $1 RETURNING $1 IS NULL	int4	ok
+DELETE FROM t WHERE t.b = $1 RETURNING $1	text	ok
+DELETE FROM t WHERE t.b = $1 RETURNING concat($1, 'x')	text	ok
+DELETE FROM t WHERE t.b = $1 RETURNING $1 + 1	42883 operator does not exist: text + integer	
+DELETE FROM t WHERE t.b = $1 RETURNING $1::int	text	ok
+DELETE FROM t WHERE t.b = $1 RETURNING $1 IS NULL	text	ok
+DELETE FROM t WHERE concat($1, 'x') <> 'q' RETURNING $1	42P08 could not determine data type of parameter $1	
+DELETE FROM t WHERE concat($1, 'x') <> 'q' RETURNING concat($1, 'x')	42P18 could not determine data type of parameter $1	
+DELETE FROM t WHERE concat($1, 'x') <> 'q' RETURNING $1 + 1	42P08 could not determine data type of parameter $1	
+DELETE FROM t WHERE concat($1, 'x') <> 'q' RETURNING $1::int	42P08 could not determine data type of parameter $1	
+DELETE FROM t WHERE concat($1, 'x') <> 'q' RETURNING $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT $1 UNION ALL SELECT $1 ORDER BY 1	text	ok
+SELECT $1 UNION ALL SELECT concat($1, 'x') ORDER BY 1	42P08 could not determine data type of parameter $1	
+SELECT $1 UNION ALL SELECT $1 + 1 ORDER BY 1	int4	ok
+SELECT $1 UNION ALL SELECT $1::int ORDER BY 1	int4	ok
+SELECT concat($1, 'x') UNION ALL SELECT $1 ORDER BY 1	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') UNION ALL SELECT concat($1, 'x') ORDER BY 1	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x') UNION ALL SELECT $1 + 1 ORDER BY 1	42804 UNION types text and integer cannot be matched	
+SELECT concat($1, 'x') UNION ALL SELECT $1::int ORDER BY 1	42804 UNION types text and integer cannot be matched	
+SELECT $1 + 1 UNION ALL SELECT $1 ORDER BY 1	int4	ok
+SELECT $1 + 1 UNION ALL SELECT concat($1, 'x') ORDER BY 1	42804 UNION types integer and text cannot be matched	
+SELECT $1 + 1 UNION ALL SELECT $1 + 1 ORDER BY 1	int4	ok
+SELECT $1 + 1 UNION ALL SELECT $1::int ORDER BY 1	int4	ok
+SELECT $1::int UNION ALL SELECT $1 ORDER BY 1	int4	ok
+SELECT $1::int UNION ALL SELECT concat($1, 'x') ORDER BY 1	42804 UNION types integer and text cannot be matched	
+SELECT $1::int UNION ALL SELECT $1 + 1 ORDER BY 1	int4	ok
+SELECT $1::int UNION ALL SELECT $1::int ORDER BY 1	int4	ok
+VALUES ($1, $1), (1, 1)	int4	ok
+VALUES ($1, concat($1, 'x')), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES ($1, $1 + 1), (1, 1)	int4	ok
+VALUES ($1, $1::int), (1, 1)	int4	ok
+VALUES (concat($1, 'x'), $1), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), concat($1, 'x')), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), $1 + 1), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), $1::int), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES ($1 + 1, $1), (1, 1)	int4	ok
+VALUES ($1 + 1, concat($1, 'x')), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES ($1 + 1, $1 + 1), (1, 1)	int4	ok
+VALUES ($1 + 1, $1::int), (1, 1)	int4	ok
+VALUES ($1::int, $1), (1, 1)	int4	ok
+VALUES ($1::int, concat($1, 'x')), (1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES ($1::int, $1 + 1), (1, 1)	int4	ok
+VALUES ($1::int, $1::int), (1, 1)	int4	ok
+VALUES ($1, 1), ($1, 1)	text	ok
+VALUES ($1, 1), (concat($1, 'x'), 1)	42P08 could not determine data type of parameter $1	
+VALUES ($1, 1), ($1 + 1, 1)	int4	ok
+VALUES ($1, 1), ($1::int, 1)	int4	ok
+VALUES (concat($1, 'x'), 1), ($1, 1)	42P08 could not determine data type of parameter $1	
+VALUES (concat($1, 'x'), 1), (concat($1, 'x'), 1)	42P18 could not determine data type of parameter $1	
+VALUES (concat($1, 'x'), 1), ($1 + 1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), 1), ($1::int, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES ($1 + 1, 1), ($1, 1)	int4	ok
+VALUES ($1 + 1, 1), (concat($1, 'x'), 1)	42804 VALUES types integer and text cannot be matched	
+VALUES ($1 + 1, 1), ($1 + 1, 1)	int4	ok
+VALUES ($1 + 1, 1), ($1::int, 1)	int4	ok
+VALUES ($1::int, 1), ($1, 1)	int4	ok
+VALUES ($1::int, 1), (concat($1, 'x'), 1)	42804 VALUES types integer and text cannot be matched	
+VALUES ($1::int, 1), ($1 + 1, 1)	int4	ok
+VALUES ($1::int, 1), ($1::int, 1)	int4	ok
+VALUES ($1, 1), (1, $1)	int4	ok
+VALUES ($1, 1), (1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES ($1, 1), (1, $1 + 1)	int4	ok
+VALUES ($1, 1), (1, $1::int)	int4	ok
+VALUES (concat($1, 'x'), 1), (1, $1)	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), 1), (1, concat($1, 'x'))	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), 1), (1, $1 + 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (concat($1, 'x'), 1), (1, $1::int)	42804 VALUES types text and integer cannot be matched	
+VALUES ($1 + 1, 1), (1, $1)	int4	ok
+VALUES ($1 + 1, 1), (1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES ($1 + 1, 1), (1, $1 + 1)	int4	ok
+VALUES ($1 + 1, 1), (1, $1::int)	int4	ok
+VALUES ($1::int, 1), (1, $1)	int4	ok
+VALUES ($1::int, 1), (1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES ($1::int, 1), (1, $1 + 1)	int4	ok
+VALUES ($1::int, 1), (1, $1::int)	int4	ok
+VALUES (1, $1), ($1, 1)	int4	ok
+VALUES (1, $1), (concat($1, 'x'), 1)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, $1), ($1 + 1, 1)	int4	ok
+VALUES (1, $1), ($1::int, 1)	int4	ok
+VALUES (1, concat($1, 'x')), ($1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (1, concat($1, 'x')), (concat($1, 'x'), 1)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, concat($1, 'x')), ($1 + 1, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (1, concat($1, 'x')), ($1::int, 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (1, $1 + 1), ($1, 1)	int4	ok
+VALUES (1, $1 + 1), (concat($1, 'x'), 1)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, $1 + 1), ($1 + 1, 1)	int4	ok
+VALUES (1, $1 + 1), ($1::int, 1)	int4	ok
+VALUES (1, $1::int), ($1, 1)	int4	ok
+VALUES (1, $1::int), (concat($1, 'x'), 1)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, $1::int), ($1 + 1, 1)	int4	ok
+VALUES (1, $1::int), ($1::int, 1)	int4	ok
+VALUES (1, $1), (1, $1)	text	ok
+VALUES (1, $1), (1, concat($1, 'x'))	42P08 could not determine data type of parameter $1	
+VALUES (1, $1), (1, $1 + 1)	int4	ok
+VALUES (1, $1), (1, $1::int)	int4	ok
+VALUES (1, concat($1, 'x')), (1, $1)	42P08 could not determine data type of parameter $1	
+VALUES (1, concat($1, 'x')), (1, concat($1, 'x'))	42P18 could not determine data type of parameter $1	
+VALUES (1, concat($1, 'x')), (1, $1 + 1)	42804 VALUES types text and integer cannot be matched	
+VALUES (1, concat($1, 'x')), (1, $1::int)	42804 VALUES types text and integer cannot be matched	
+VALUES (1, $1 + 1), (1, $1)	int4	ok
+VALUES (1, $1 + 1), (1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES (1, $1 + 1), (1, $1 + 1)	int4	ok
+VALUES (1, $1 + 1), (1, $1::int)	int4	ok
+VALUES (1, $1::int), (1, $1)	int4	ok
+VALUES (1, $1::int), (1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES (1, $1::int), (1, $1 + 1)	int4	ok
+VALUES (1, $1::int), (1, $1::int)	int4	ok
+VALUES (1, 1), ($1, $1)	int4	ok
+VALUES (1, 1), ($1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), ($1, $1 + 1)	int4	ok
+VALUES (1, 1), ($1, $1::int)	int4	ok
+VALUES (1, 1), (concat($1, 'x'), $1)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), (concat($1, 'x'), concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), (concat($1, 'x'), $1 + 1)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), (concat($1, 'x'), $1::int)	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), ($1 + 1, $1)	int4	ok
+VALUES (1, 1), ($1 + 1, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), ($1 + 1, $1 + 1)	int4	ok
+VALUES (1, 1), ($1 + 1, $1::int)	int4	ok
+VALUES (1, 1), ($1::int, $1)	int4	ok
+VALUES (1, 1), ($1::int, concat($1, 'x'))	42804 VALUES types integer and text cannot be matched	
+VALUES (1, 1), ($1::int, $1 + 1)	int4	ok
+VALUES (1, 1), ($1::int, $1::int)	int4	ok
+SELECT f($1 IS NULL), $1	42P08 could not determine data type of parameter $1	
+SELECT f($1 IS NULL), concat($1, 'x')	42P18 could not determine data type of parameter $1	
+SELECT f($1 IS NULL), $1 + 1	42P08 could not determine data type of parameter $1	
+SELECT f($1 IS NULL), $1::int	42P08 could not determine data type of parameter $1	
+SELECT f($1 IS NULL), $1 IS NULL	42P18 could not determine data type of parameter $1	
+SELECT f($1 = 1), $1	int4	ok
+SELECT f($1 = 1), concat($1, 'x')	int4	ok
+SELECT f($1 = 1), $1 + 1	int4	ok
+SELECT f($1 = 1), $1::int	int4	ok
+SELECT f($1 = 1), $1 IS NULL	int4	ok
+SELECT ($1 IS NULL) BETWEEN $1 = 1 AND true	42P08 could not determine data type of parameter $1	
+SELECT ($1 IS NULL) BETWEEN $1 IS NULL AND true	42601 syntax error at or near "NULL"	
+SELECT ($1 = 1) BETWEEN $1 = 1 AND true	int4	ok
+SELECT ($1 = 1) BETWEEN $1 IS NULL AND true	42601 syntax error at or near "NULL"	
+SELECT ($1 IS NULL) BETWEEN false AND $1 = 1	42883 operator does not exist: boolean = integer	
+SELECT ($1 IS NULL) BETWEEN false AND $1 IS NULL	42P08 could not determine data type of parameter $1	
+SELECT ($1 = 1) BETWEEN false AND $1 = 1	42883 operator does not exist: boolean <= integer	
+SELECT ($1 = 1) BETWEEN false AND $1 IS NULL	42883 operator does not exist: boolean <= integer	
+SELECT (true) BETWEEN $1 = 1 AND $1 = 1	42883 operator does not exist: boolean <= integer	
+SELECT (true) BETWEEN $1 = 1 AND $1 IS NULL	42883 operator does not exist: boolean <= integer	
+SELECT (true) BETWEEN $1 IS NULL AND $1 = 1	42601 syntax error at or near "NULL"	
+SELECT (true) BETWEEN $1 IS NULL AND $1 IS NULL	42601 syntax error at or near "NULL"	
+SELECT coalesce(1, $1), ARRAY[1, $1]	int4	ok
+SELECT coalesce(1, concat($1, 'x')), ARRAY[1, concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce(1, $1 + 1), ARRAY[1, $1 + 1]	int4	ok
+SELECT coalesce(1, $1::int), ARRAY[1, $1::int]	int4	ok
+SELECT coalesce($1, $1), ARRAY[1, $1]	42804 ARRAY types integer and text cannot be matched	
+SELECT coalesce($1, concat($1, 'x')), ARRAY[1, concat($1, 'x')]	42804 ARRAY types integer and text cannot be matched	
+SELECT coalesce($1, $1 + 1), ARRAY[1, $1 + 1]	int4	ok
+SELECT coalesce($1, $1::int), ARRAY[1, $1::int]	int4	ok
+SELECT coalesce(concat($1, 'x'), $1), ARRAY[1, $1]	42804 ARRAY types integer and text cannot be matched	
+SELECT coalesce(concat($1, 'x'), concat($1, 'x')), ARRAY[1, concat($1, 'x')]	42804 ARRAY types integer and text cannot be matched	
+SELECT coalesce(concat($1, 'x'), $1 + 1), ARRAY[1, $1 + 1]	42804 COALESCE types text and integer cannot be matched	
+SELECT coalesce(concat($1, 'x'), $1::int), ARRAY[1, $1::int]	42804 COALESCE types text and integer cannot be matched	
+SELECT coalesce($1 + 1, $1), ARRAY[1, $1]	int4	ok
+SELECT coalesce($1 + 1, concat($1, 'x')), ARRAY[1, concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce($1 + 1, $1 + 1), ARRAY[1, $1 + 1]	int4	ok
+SELECT coalesce($1 + 1, $1::int), ARRAY[1, $1::int]	int4	ok
+SELECT coalesce($1::int, $1), ARRAY[1, $1]	int4	ok
+SELECT coalesce($1::int, concat($1, 'x')), ARRAY[1, concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce($1::int, $1 + 1), ARRAY[1, $1 + 1]	int4	ok
+SELECT coalesce($1::int, $1::int), ARRAY[1, $1::int]	int4	ok
+SELECT coalesce($1, 1), ARRAY[$1, 1]	int4	ok
+SELECT coalesce($1, 1), ARRAY[concat($1, 'x'), 1]	42804 ARRAY types text and integer cannot be matched	
+SELECT coalesce($1, 1), ARRAY[$1 + 1, 1]	int4	ok
+SELECT coalesce($1, 1), ARRAY[$1::int, 1]	int4	ok
+SELECT coalesce(concat($1, 'x'), 1), ARRAY[$1, 1]	42804 COALESCE types text and integer cannot be matched	
+SELECT coalesce(concat($1, 'x'), 1), ARRAY[concat($1, 'x'), 1]	42804 COALESCE types text and integer cannot be matched	
+SELECT coalesce(concat($1, 'x'), 1), ARRAY[$1 + 1, 1]	42804 COALESCE types text and integer cannot be matched	
+SELECT coalesce(concat($1, 'x'), 1), ARRAY[$1::int, 1]	42804 COALESCE types text and integer cannot be matched	
+SELECT coalesce($1 + 1, 1), ARRAY[$1, 1]	int4	ok
+SELECT coalesce($1 + 1, 1), ARRAY[concat($1, 'x'), 1]	42804 ARRAY types text and integer cannot be matched	
+SELECT coalesce($1 + 1, 1), ARRAY[$1 + 1, 1]	int4	ok
+SELECT coalesce($1 + 1, 1), ARRAY[$1::int, 1]	int4	ok
+SELECT coalesce($1::int, 1), ARRAY[$1, 1]	int4	ok
+SELECT coalesce($1::int, 1), ARRAY[concat($1, 'x'), 1]	42804 ARRAY types text and integer cannot be matched	
+SELECT coalesce($1::int, 1), ARRAY[$1 + 1, 1]	int4	ok
+SELECT coalesce($1::int, 1), ARRAY[$1::int, 1]	int4	ok
+SELECT coalesce(1, $1), ARRAY[$1, $1]	int4	ok
+SELECT coalesce(1, $1), ARRAY[concat($1, 'x'), $1]	42804 ARRAY types text and integer cannot be matched	
+SELECT coalesce(1, $1), ARRAY[$1 + 1, $1]	int4	ok
+SELECT coalesce(1, $1), ARRAY[$1::int, $1]	int4	ok
+SELECT coalesce(1, concat($1, 'x')), ARRAY[$1, concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce(1, concat($1, 'x')), ARRAY[concat($1, 'x'), concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce(1, concat($1, 'x')), ARRAY[$1 + 1, concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce(1, concat($1, 'x')), ARRAY[$1::int, concat($1, 'x')]	42804 COALESCE types integer and text cannot be matched	
+SELECT coalesce(1, $1 + 1), ARRAY[$1, $1 + 1]	int4	ok
+SELECT coalesce(1, $1 + 1), ARRAY[concat($1, 'x'), $1 + 1]	42804 ARRAY types text and integer cannot be matched	
+SELECT coalesce(1, $1 + 1), ARRAY[$1 + 1, $1 + 1]	int4	ok
+SELECT coalesce(1, $1 + 1), ARRAY[$1::int, $1 + 1]	int4	ok
+SELECT coalesce(1, $1::int), ARRAY[$1, $1::int]	int4	ok
+SELECT coalesce(1, $1::int), ARRAY[concat($1, 'x'), $1::int]	42804 ARRAY types text and integer cannot be matched	
+SELECT coalesce(1, $1::int), ARRAY[$1 + 1, $1::int]	int4	ok
+SELECT coalesce(1, $1::int), ARRAY[$1::int, $1::int]	int4	ok
+SELECT CASE WHEN $1 IS NULL THEN $1 ELSE 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN $1 IS NULL THEN concat($1, 'x') ELSE 1 END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN $1 IS NULL THEN $1 + 1 ELSE 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN $1 IS NULL THEN $1::int ELSE 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN t.a = $1 THEN $1 ELSE 1 END FROM t	int4	ok
+SELECT CASE WHEN t.a = $1 THEN concat($1, 'x') ELSE 1 END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN t.a = $1 THEN $1 + 1 ELSE 1 END FROM t	int4	ok
+SELECT CASE WHEN t.a = $1 THEN $1::int ELSE 1 END FROM t	int4	ok
+SELECT CASE WHEN t.b = $1 THEN $1 ELSE 1 END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN t.b = $1 THEN concat($1, 'x') ELSE 1 END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN t.b = $1 THEN $1 + 1 ELSE 1 END FROM t	42883 operator does not exist: text + integer	
+SELECT CASE WHEN t.b = $1 THEN $1::int ELSE 1 END FROM t	text	ok
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN $1 ELSE 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN concat($1, 'x') ELSE 1 END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN $1 + 1 ELSE 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN $1::int ELSE 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN $1 IS NULL THEN 1 ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN $1 IS NULL THEN 1 ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN $1 IS NULL THEN 1 ELSE $1 + 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN $1 IS NULL THEN 1 ELSE $1::int END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN t.a = $1 THEN 1 ELSE $1 END FROM t	int4	ok
+SELECT CASE WHEN t.a = $1 THEN 1 ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN t.a = $1 THEN 1 ELSE $1 + 1 END FROM t	int4	ok
+SELECT CASE WHEN t.a = $1 THEN 1 ELSE $1::int END FROM t	int4	ok
+SELECT CASE WHEN t.b = $1 THEN 1 ELSE $1 END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN t.b = $1 THEN 1 ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN t.b = $1 THEN 1 ELSE $1 + 1 END FROM t	42883 operator does not exist: text + integer	
+SELECT CASE WHEN t.b = $1 THEN 1 ELSE $1::int END FROM t	text	ok
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN 1 ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN 1 ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN 1 ELSE $1 + 1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') <> 'q' THEN 1 ELSE $1::int END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN $1 ELSE $1 END FROM t	text	ok
+SELECT CASE WHEN true THEN $1 ELSE concat($1, 'x') END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN $1 ELSE $1 + 1 END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1 ELSE $1::int END FROM t	int4	ok
+SELECT CASE WHEN true THEN concat($1, 'x') ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') ELSE concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') ELSE $1 + 1 END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN true THEN concat($1, 'x') ELSE $1::int END FROM t	42804 CASE types integer and text cannot be matched	
+SELECT CASE WHEN true THEN $1 + 1 ELSE $1 END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1 + 1 ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN true THEN $1 + 1 ELSE $1 + 1 END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1 + 1 ELSE $1::int END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1::int ELSE $1 END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1::int ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
+SELECT CASE WHEN true THEN $1::int ELSE $1 + 1 END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1::int ELSE $1::int END FROM t	int4	ok
+SELECT ARRAY[$1]::int[], $1	int4	ok
+SELECT ARRAY[$1, $1]::int[]	int4	ok
+SELECT ($1, 2) = (1, 2)	int4	ok
+SELECT $1 COLLATE "C"	text	ok
+SELECT $1 COLLATE "C", $1	text	ok
+SELECT t.b = $1 COLLATE "C" FROM t	text	ok
+SELECT $1 COLLATE "C" = t.b FROM t	text	ok
+SELECT ($1) IS NULL, (($1)) + 1	42P08 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE a = $1), $1 FROM t	int4	ok
+SELECT count(*) FILTER (WHERE $1 IS NULL), sum(a) FILTER (WHERE a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT sum($1::int), $1 FROM t	int4	ok
+SELECT string_agg(b, $1 ORDER BY a), $1 FROM t	text	ok
+SELECT a FROM t WHERE $1 IN (SELECT a FROM u)	int4	ok
+SELECT a FROM t WHERE a IN (SELECT $1::int) AND $1 IS NOT NULL	int4	ok
+SELECT a FROM t WHERE a = $1 OR ($1 IS NULL AND b = 'z')	int4	ok
+SELECT a FROM t WHERE ($1 IS NULL AND b = 'z') OR a = $1	42P08 could not determine data type of parameter $1	
+SELECT a FROM t WHERE $1::int IS NULL OR a = $1	int4	ok
+SELECT concat($1, 'x') FROM generate_series(1, $1) g	int4	ok
+SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1 JOIN (SELECT concat($1, 'y')) s ON true	int4	ok
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	int4	ok
+WITH RECURSIVE c(n) AS (SELECT $1::int UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT count(*), $1 FROM c GROUP BY $1	int4	ok
+WITH d AS (WITH c AS (SELECT a FROM t WHERE a = $1) SELECT a FROM c) SELECT concat($1, 'x'), (SELECT count(*) FROM d)	int4	ok
+SELECT (WITH c AS (SELECT t.a + $1 AS x) SELECT x FROM c) FROM t	int4	ok
+WITH c AS (SELECT a FROM t WHERE a = $1) DELETE FROM u WHERE $1 IS NOT NULL AND a IN (SELECT a FROM c)	int4	ok
+WITH c AS (SELECT a FROM t WHERE a = $1) UPDATE u SET b = concat($1, 'x') WHERE a IN (SELECT a FROM c)	int4	ok

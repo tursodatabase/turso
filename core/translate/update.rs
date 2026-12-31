@@ -288,7 +288,7 @@ pub(super) fn bind_update(
     let cte_scope = body
         .with
         .take()
-        .map(|with| CteScope::new(with, None, &[], resolver, binder))
+        .map(|with| CteScope::new(with, root, &[], resolver, binder, connection))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -602,31 +602,34 @@ fn bind_update_clauses(
     let mut from_tables = TableReferences::new_empty();
     let mut where_clause = vec![];
     let mut vtab_predicates = vec![];
-    parse_from(
-        body.from.take(),
-        resolver,
-        binder,
-        scope,
-        &mut where_clause,
-        &mut vtab_predicates,
-        &mut from_tables,
-        connection,
-    )?;
     let query = QueryBindContext::default();
     let where_scope = BindScope {
         clause: SubqueryOrigin::DmlWhere,
         query: Some(&query),
         ..*scope
     };
-    bind_join_conditions(
-        &mut where_clause,
-        &mut from_tables,
-        &[],
-        &where_scope,
+    parse_from(
+        body.from.take(),
         resolver,
         binder,
+        scope,
+        &where_scope,
+        &mut where_clause,
+        &mut vtab_predicates,
+        &mut from_tables,
         connection,
     )?;
+    if !resolver.facts().names.binds_join_condition_at_join {
+        bind_join_conditions(
+            &mut where_clause,
+            &mut from_tables,
+            &[],
+            &where_scope,
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
     row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
     // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
     // a column name that already appears in another FROM-side table without being
@@ -699,25 +702,14 @@ fn bind_update_clauses(
                     completion: crate::translate::expr::FinishMode::ByCaller,
                     ..where_scope.in_clause(set_origin)
                 };
-                let mut row_subqueries = Vec::new();
-                for set in &mut body.sets {
-                    bind_set_expr(&mut set.expr, &mut |expr| {
-                        bind_names_and_subqueries(
-                            expr,
-                            Some(&mut read_scope_tables),
-                            &set_scope,
-                            resolver,
-                            binder,
-                            connection,
-                        )
-                    })?;
-                    row_subqueries.extend(set_row_subquery(set));
-                    resolver.typing.assign_set_values(
-                        set,
-                        &read_scope_tables,
-                        &*resolver.catalog.dialect,
-                    )?;
-                }
+                let row_subqueries = bind_set_values(
+                    &mut body.sets,
+                    &mut read_scope_tables,
+                    &set_scope,
+                    resolver,
+                    binder,
+                    connection,
+                )?;
                 // UPDATE ... FROM computes all values before it writes the first row.
                 if !is_update_from {
                     let subqueries = query.subqueries.borrow();
@@ -1023,7 +1015,7 @@ pub(super) fn assign_set_values(
 }
 
 /// The subquery of `SET (a, b) = (SELECT ...)`, whose value is bound.
-pub(super) fn set_row_subquery(set: &ast::Set) -> Option<ast::TableInternalId> {
+fn set_row_subquery(set: &ast::Set) -> Option<ast::TableInternalId> {
     let mut expr = set.expr.as_ref();
     while let Expr::Parenthesized(exprs) = expr {
         let [inner] = exprs.as_slice() else {
@@ -1159,9 +1151,38 @@ fn tables_changed_by_cascades(
     Ok(changed)
 }
 
+/// Binds the values of `sets`, the SET clause of an UPDATE or of ON CONFLICT DO UPDATE, and
+/// converts each to the type of its column. Returns the subqueries that give a row of values, as in
+/// `SET (a, b) = (SELECT 1, 2)`.
+///
+/// PostgreSQL gives types to all values before it converts the first one. Example:
+/// `SET a = $1, b = $1` with int `a` and text `b` fails.
+pub(super) fn bind_set_values(
+    sets: &mut [ast::Set],
+    tables: &mut TableReferences,
+    scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut super::bind::BindContext<'_>,
+    connection: &Arc<Connection>,
+) -> crate::Result<Vec<ast::TableInternalId>> {
+    let mut row_subqueries = Vec::new();
+    for set in sets.iter_mut() {
+        bind_set_expr(&mut set.expr, &mut |expr| {
+            bind_names_and_subqueries(expr, Some(tables), scope, resolver, binder, connection)
+        })?;
+        row_subqueries.extend(set_row_subquery(set));
+    }
+    for set in sets {
+        resolver
+            .typing
+            .assign_set_values(set, tables, &*resolver.catalog.dialect)?;
+    }
+    Ok(row_subqueries)
+}
+
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.
 /// DEFAULT is not an expression to bind.
-pub(super) fn bind_set_expr(
+fn bind_set_expr(
     expr: &mut Box<Expr>,
     bind: &mut impl FnMut(&mut Expr) -> crate::Result<()>,
 ) -> crate::Result<()> {

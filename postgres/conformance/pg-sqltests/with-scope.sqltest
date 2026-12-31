@@ -120,3 +120,69 @@ expect {
     2
     2|3|2
 }
+
+# PostgreSQL analyzes a WITH query one time, at its WITH clause.
+
+test with-query-that-no-query-uses-is-checked {
+    WITH c AS (SELECT nosuch) SELECT 1;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup tables
+test with-query-in-an-unused-with-query-is-checked {
+    WITH c AS (WITH d AS (SELECT nosuch FROM wy) SELECT 1) SELECT 1;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+# The aggregate in the WITH query belongs to the query that reads wy, also when nothing uses it.
+@setup tables
+test with-query-that-calls-an-aggregate-of-the-query-around-it {
+    SELECT (WITH c AS (SELECT sum(wy.a) AS s) SELECT s FROM c) FROM wy;
+    SELECT (WITH c AS (SELECT sum(wy.a) AS s) SELECT 7) FROM wy;
+}
+expect {
+    3
+    7
+}
+
+# The aggregate reads the WITH query, and not the column that the WITH query reads.
+@setup tables
+test aggregate-of-a-with-query-that-reads-the-query-around-it {
+    SELECT (WITH c AS (SELECT wy.a AS x) SELECT sum((SELECT x FROM c)) FROM wb) FROM wy ORDER BY 1;
+}
+expect {
+    1
+    2
+}
+
+# A role needs no privilege on the tables of an unused WITH query. It needs one on a column that
+# the WITH query reads from the query around it.
+# PostgreSQL shares roles between databases, so each test has a role of its own.
+test unused-with-query-that-reads-a-private-table {
+    CREATE TABLE ws_private (a int);
+    CREATE ROLE ws_reader_of_no_table;
+    SET ROLE ws_reader_of_no_table;
+    WITH c AS (SELECT a FROM ws_private) SELECT 1;
+}
+expect {
+    1
+}
+
+test unused-with-query-that-reads-a-private-column-of-the-query-around-it {
+    CREATE TABLE ws_partly_private (a int, b int);
+    INSERT INTO ws_partly_private VALUES (1, 2);
+    CREATE ROLE ws_reader_of_one_column;
+    GRANT SELECT (a) ON ws_partly_private TO ws_reader_of_one_column;
+    SET ROLE ws_reader_of_one_column;
+    SELECT (WITH c AS (SELECT ws_partly_private.b) SELECT 1) FROM ws_partly_private;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ws_partly_private
+}

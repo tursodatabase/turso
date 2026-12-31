@@ -191,3 +191,12 @@ test more-values-than-columns-with-a-value-of-a-wrong-type {
 expect error {
     INSERT has more expressions than target columns
 }
+
+@setup tables
+test unknown-column-in-the-column-list-before-the-values {
+    INSERT INTO t (nosuch) VALUES (also_not_there);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}

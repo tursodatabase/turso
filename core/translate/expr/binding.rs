@@ -196,18 +196,6 @@ pub(crate) struct QueryBindContext {
     pub(in crate::translate) set_returning_scan: std::cell::Cell<Option<TableInternalId>>,
 }
 
-impl QueryBindContext {
-    /// The context of a SELECT whose WINDOW clause has `named_windows`.
-    pub(in crate::translate) fn select(
-        named_windows: Vec<crate::translate::plan::NamedWindowDef>,
-    ) -> Self {
-        QueryBindContext {
-            windows: std::cell::RefCell::new((Vec::new(), named_windows)),
-            ..QueryBindContext::default()
-        }
-    }
-}
-
 /// How SQLite's sqlite3NotPureFunc names `kind`, the place of a call that
 /// reads the clock or the local time zone.
 pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
@@ -299,17 +287,28 @@ impl SubqueryOuterReads {
     }
 }
 
-impl BindScope<'_> {
+impl<'a> BindScope<'a> {
     /// The scope of the clause without its clause-specific fields: what a
     /// name in any clause of a query here can find besides the tables of the
     /// query. These are the CTEs of the WITH clauses around it. A statement
     /// entry point takes such a scope, and a scope that starts again in the
     /// middle of a statement starts from it.
-    pub(crate) fn root(&self) -> BindScope<'_> {
+    pub(crate) fn root(&self) -> BindScope<'a> {
         BindScope {
             ctes: self.ctes,
             inlined_functions: self.inlined_functions,
             ..BindScope::default()
+        }
+    }
+
+    /// The scope that the subqueries, views and CTEs in the FROM clause of a
+    /// query are bound in, when this is the scope of the query. As in SQLite,
+    /// it is the clause that encloses the query.
+    pub(in crate::translate) fn for_from_clause(&self) -> BindScope<'a> {
+        BindScope {
+            ctes: self.ctes,
+            nested_from_clause: true,
+            ..self.parent.copied().unwrap_or_else(|| self.root())
         }
     }
 
@@ -1823,6 +1822,7 @@ fn type_parameters(body: &mut Expr, parameters: &[ast::DialectType]) -> Result<(
                 },
                 ty: *ty,
                 collation: ast::CollationId::NONE,
+                untyped_use: None,
             }));
         }
         Ok(WalkControl::Continue)
@@ -4720,7 +4720,7 @@ fn bind_subquery(
         .nested(),
         query_destination,
         connection,
-        crate::dialect::ResultListUse::Query,
+        crate::translate::select::QueryUse::Query,
     )?;
     let column_count = plan.select_result_columns().len();
     resolver.typing.set_subquery_columns(subquery_id, &plan);

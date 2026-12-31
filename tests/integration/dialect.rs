@@ -4205,6 +4205,7 @@ mod typing {
                         parameter,
                         ty: DialectType::plain(UNKNOWN),
                         collation: CollationId::NONE,
+                        untyped_use: None,
                     });
                 }
                 Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) => {
@@ -4730,6 +4731,7 @@ mod typing {
                         },
                         ty: *parameter,
                         collation: CollationId::NONE,
+                        untyped_use: None,
                     }))),
                     std::mem::take(body),
                 )],
@@ -5368,12 +5370,12 @@ fn typer_converts_the_values_of_insert() {
         &[
             "type_node Literal",
             "type_node Literal",
-            "type_node Literal",
-            "type_node Literal",
             "assign a integer Insert",
             "finish Stored",
             "assign b text Insert",
             "finish Stored",
+            "type_node Literal",
+            "type_node Literal",
             "assign a integer Insert",
             "finish Stored",
             "assign b text Insert",
@@ -5541,6 +5543,20 @@ fn typer_converts_the_values_of_update() {
         ],
         None,
     );
+    // Every value gets its type before the first one is cast to its column.
+    check(
+        "UPDATE t SET a = 1, b = 'x'",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "assign a integer Update",
+            "finish Stored",
+            "assign b text Update",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
     // Each column of the subquery's row is cast to its own target column.
     check(
         "UPDATE t SET (a, b) = (SELECT a, c FROM u)",
@@ -5621,11 +5637,6 @@ fn typer_completes_returning() {
         "INSERT INTO t SELECT a, c FROM u RETURNING a, 'k'",
         &[
             "type_node Column",
-            "type_node Literal",
-            "finish Result",
-            "finish Result",
-            "finish_result_list Query 2",
-            "type_node Column",
             "type_node Column",
             "finish Result",
             "finish Result",
@@ -5634,6 +5645,11 @@ fn typer_completes_returning() {
             "finish Stored",
             "assign b text Insert",
             "finish Stored",
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 2",
             "finish_statement",
         ],
         None,
