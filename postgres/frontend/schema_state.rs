@@ -21,7 +21,7 @@ use turso_core::{
     CatalogApply, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
+use turso_pg_catalog::{CatalogTable, PgClass, PgConstraint, PgEnum, PgNamespace, PgType};
 
 use crate::attrdefs::{self, ColumnDefaults};
 use crate::attributes::{self, StoredColumns};
@@ -295,10 +295,12 @@ impl SchemaStateLoad {
 }
 
 /// The tables that hold the schemas and types that stored table text names,
-/// with the constraints of the domains.
+/// with the constraints of the domains. `pg_class` is here for the relations that
+/// are composite types.
 pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgNamespace::NAME,
     TOMBSTONE_TABLE_NAME,
+    PgClass::NAME,
     PgType::NAME,
     PgEnum::NAME,
     PgConstraint::NAME,
@@ -306,9 +308,9 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
 
 /// Applies rows of [`RECOVERED_TABLES`]: the rows that a logical log
 /// transaction wrote or deleted, or all rows at the snapshot of a passive
-/// checkpoint or of a schema load. Then rebuilds the typer. Only schemas and
-/// types change, because stored table text names only those. The load reads
-/// the rest again.
+/// checkpoint or of a schema load. Then rebuilds the typer. Only schemas, types
+/// and the set of composite relations change, because stored table text names
+/// only those. The load reads the rest again.
 pub(crate) fn apply_recovered_rows(
     schema: &mut Schema,
     rows: &[SchemaStateRow],

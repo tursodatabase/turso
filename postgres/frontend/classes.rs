@@ -990,18 +990,21 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
 /// command. A statement snapshot for the stored catalogs would replace
 /// this check, and would hide the rows of the other catalogs too.
 pub(crate) fn hides_stored_row(schema: &Schema, row: &[Value]) -> bool {
-    let (Some(namespace), Value::Text(name), Value::Text(kind)) = (
+    let (Some(namespace), Value::Text(name), Some(kind)) = (
         row[COLUMN_RELNAMESPACE].as_int(),
         &row[COLUMN_RELNAME],
-        &row[COLUMN_RELKIND],
+        class_kind_of_stored_row(row),
     ) else {
         return false;
     };
-    class_kind_of_letter(kind.as_str())
-        .zip(stored_namespace(namespace))
-        .is_some_and(|(kind, namespace)| {
-            is_unfinished_table(schema, kind, namespace, name.as_str())
-        })
+    stored_namespace(namespace)
+        .is_some_and(|namespace| is_unfinished_table(schema, kind, namespace, name.as_str()))
+}
+
+/// The kind of the class that the stored `pg_class` row `row` is. None when the row has no
+/// `relkind` that is the letter of a kind.
+pub(crate) fn class_kind_of_stored_row(row: &[Value]) -> Option<ClassKind> {
+    class_kind_of_letter(row.get(COLUMN_RELKIND)?.to_text()?)
 }
 
 /// Whether the relation of the kind `kind` with the name `name` in

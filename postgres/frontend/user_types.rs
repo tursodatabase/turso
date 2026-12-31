@@ -5,7 +5,7 @@
 //! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::functions::lsyscache::format_type_be;
@@ -20,8 +20,8 @@ use turso_core::{
     ProgramBuilder, Value, MAIN_DB_ID,
 };
 use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, PG_CATALOG_NAMESPACE,
-    PG_PROC,
+    column_position, CatalogTable, PgClass, PgConstraint, PgEnum, PgType, StoredRow,
+    PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::errcodes::{
     ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
@@ -36,7 +36,7 @@ use crate::attributes::ColumnNumbers;
 use crate::catalog_columns::{stored_values, PrintedRow};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
-use crate::classes::{ClassCatalog, ClassKind, FIRST_NORMAL_OBJECT_ID};
+use crate::classes::{class_kind_of_stored_row, ClassCatalog, ClassKind, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::{check_schema_privilege, lookup_explicit_namespace};
@@ -71,6 +71,10 @@ pub(crate) struct TypeCatalog {
     oids_by_name: HashMap<(Oid, String), Oid>,
     /// Row types by `typrelid`.
     oids_by_relation: HashMap<Oid, Oid>,
+    /// The oids of the relations that are composite types, whose rows in `pg_class` have the
+    /// kind `c`. The rows of the tables that use a composite type name it, so the load needs
+    /// them before it has the classes.
+    composite_relations: BTreeSet<Oid>,
     /// Each enum's labels, by `enumsortorder`.
     labels: HashMap<Oid, Vec<EnumLabel>>,
     /// The enum of each label oid.
@@ -99,7 +103,12 @@ impl TypeCatalog {
     /// Applies the type rows that a logical log transaction wrote or deleted, in
     /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
+        // Most transactions change no type, and then the catalog stays as it is.
+        if !rows.iter().any(|row| self.is_changed_by(row, rows)) {
+            return Ok(self.clone());
+        }
         let mut types = self.by_oid.clone();
+        let mut composites = self.composite_relations.clone();
         let mut labels = BTreeMap::new();
         for (type_oid, labels_of_type) in &self.labels {
             for label in labels_of_type {
@@ -113,7 +122,7 @@ impl TypeCatalog {
             }
         }
         for row in rows {
-            if ![PgType::NAME, PgEnum::NAME, PgConstraint::NAME].contains(&row.table) {
+            if !self.is_changed_by(row, rows) {
                 continue;
             }
             let oid = Oid::try_from(row.rowid).map_err(|_| {
@@ -134,6 +143,18 @@ impl TypeCatalog {
                         types.insert(oid, stored_type_from_row(&values)?);
                     }
                 }
+                PgClass::NAME => {
+                    composites.remove(&oid);
+                    if let Some(values) = values {
+                        if is_composite_class_row(&values).ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "the logical log has an invalid row: {row:?}"
+                            ))
+                        })? {
+                            composites.insert(oid);
+                        }
+                    }
+                }
                 PgEnum::NAME => {
                     labels.remove(&oid);
                     if let Some(values) = values {
@@ -151,7 +172,10 @@ impl TypeCatalog {
                 }
             }
         }
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            composite_relations: composites,
+            ..Self::default()
+        };
         for stored in types.into_values() {
             catalog.add_type(stored)?;
         }
@@ -162,6 +186,35 @@ impl TypeCatalog {
             catalog.add_domain_constraint(domain, constraint)?;
         }
         Ok(catalog)
+    }
+
+    /// Whether `row`, one of `rows`, changes the types, the labels, the constraints of the
+    /// domains or the set of composite relations. A row of `pg_class` does so only when it is, or
+    /// was, the row of a composite type: a deleted row may be of one that an earlier row of `rows`
+    /// wrote.
+    fn is_changed_by(&self, row: &SchemaStateRow, rows: &[SchemaStateRow]) -> bool {
+        if row.table == PgType::NAME || row.table == PgEnum::NAME || row.table == PgConstraint::NAME
+        {
+            return true;
+        }
+        if row.table != PgClass::NAME {
+            return false;
+        }
+        match &row.values {
+            // An invalid row is corruption, which the change reports.
+            Some(values) => is_composite_class_row(values).unwrap_or(true),
+            None => {
+                Oid::try_from(row.rowid).map_or(true, |oid| self.composite_relations.contains(&oid))
+                    || rows.iter().any(|other| {
+                        other.table == PgClass::NAME
+                            && other.rowid == row.rowid
+                            && other
+                                .values
+                                .as_deref()
+                                .is_some_and(|values| is_composite_class_row(values) != Some(false))
+                    })
+            }
+        }
     }
 
     /// Ordered by name.
@@ -205,6 +258,11 @@ impl TypeCatalog {
         Ok(())
     }
 
+    /// Whether the class `relation` is a composite type.
+    pub(crate) fn is_composite_relation(&self, relation: Oid) -> bool {
+        self.composite_relations.contains(&relation)
+    }
+
     pub(crate) fn by_oid(&self, oid: Oid) -> Option<&StoredType> {
         self.by_oid.get(&oid)
     }
@@ -226,6 +284,18 @@ impl TypeCatalog {
                 "the row types of {} are not those of the relations: {:?} and {relations:?}",
                 PgType::NAME,
                 self.oids_by_relation
+            )));
+        }
+        let composites: BTreeSet<Oid> = classes
+            .classes()
+            .filter(|class| class.relkind == ClassKind::CompositeType)
+            .map(|class| Oid::try_from(class.oid).expect("the oid of a class row is an oid"))
+            .collect();
+        if composites != self.composite_relations {
+            return Err(LimboError::Corrupt(format!(
+                "the composite types of {} are not those of the relations: {:?} and {composites:?}",
+                PgClass::NAME,
+                self.composite_relations
             )));
         }
         Ok(())
@@ -328,6 +398,7 @@ impl TypeCatalog {
             .by_oid
             .remove(&oid)
             .expect("a dropped type is in the catalog");
+        self.composite_relations.remove(&stored.typrelid);
         self.oids_by_name
             .remove(&(stored.typnamespace, stored.typname));
         self.oids_by_relation.remove(&stored.typrelid);
@@ -583,6 +654,12 @@ fn new_array_type(element: &StoredType, name: String) -> StoredType {
         typdefault: None,
         typacl: None,
     }
+}
+
+/// Whether a stored `pg_class` row is the row of a composite type. None when the row has no
+/// `relkind` that is the letter of a kind.
+fn is_composite_class_row(row: &[Value]) -> Option<bool> {
+    Some(class_kind_of_stored_row(row)? == ClassKind::CompositeType)
 }
 
 /// A stored pg_type row of a user type. The rowid is the oid, so `row[0]` is the
@@ -927,6 +1004,7 @@ pub(crate) fn emit_new_row_type(
         RowTypeCreated {
             row_type,
             array_type,
+            composite: kind == ClassKind::CompositeType,
         },
         vec![relation_oid_reg, array_oid_reg, type_oid_reg],
     );
@@ -2394,6 +2472,7 @@ impl CatalogApply for EnumCreated {
 struct RowTypeCreated {
     row_type: StoredType,
     array_type: StoredType,
+    composite: bool,
 }
 
 impl CatalogApply for RowTypeCreated {
@@ -2413,6 +2492,9 @@ impl CatalogApply for RowTypeCreated {
         };
         change_schema_state(schema, |state| {
             let types = Arc::make_mut(&mut state.types);
+            if self.composite {
+                types.composite_relations.insert(relation_oid);
+            }
             types.add_type(row_type)?;
             types.add_type(array_type)
         })
