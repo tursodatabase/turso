@@ -679,9 +679,9 @@ pub(super) fn parse_where(
     Ok(())
 }
 
-/// Binds the names of the ON terms in `where_terms`. They can name the tables
-/// of `table_references` that `scope` does not hide, and the
-/// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
+/// Binds the names of the ON terms in `where_terms`, for a dialect that binds
+/// ON with WHERE. They can also name the tables to the right of their join, and
+/// the `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
 /// is the scope of the SELECT core without its aliases.
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
@@ -728,25 +728,14 @@ pub(super) fn bind_join_conditions(
             .copied()
             .chain(lateral_tables_to_the_right)
             .collect();
-        let names = clause_visibility(
-            resolver,
-            ClauseKind::On,
-            bare_name(&term.expr).is_some(),
-            aliases,
-        );
-        let term_scope = BindScope {
-            aliases: names.aliases,
-            hides_enclosing_queries: names.hides_enclosing_queries,
-            hidden_tables: &hidden_tables,
-            completion: crate::translate::expr::FinishMode::Place(
-                crate::dialect::ExprClauseKind::Condition { clause: "JOIN/ON" },
-            ),
-            ..*scope
-        };
-        bind_names_and_subqueries(
+        bind_join_condition(
             &mut term.expr,
-            Some(table_references),
-            &term_scope,
+            table_references,
+            aliases,
+            &BindScope {
+                hidden_tables: &hidden_tables,
+                ..*scope
+            },
             resolver,
             binder,
             connection,
@@ -765,6 +754,40 @@ pub(super) fn bind_join_conditions(
         }
     }
     Ok(())
+}
+
+/// Binds the names of `condition`, an ON clause or a term of it. It can name the
+/// tables of `table_references` that `scope` does not hide.
+pub(super) fn bind_join_condition(
+    condition: &mut Expr,
+    table_references: &mut TableReferences,
+    aliases: &[ResultSetColumn],
+    scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let names = clause_visibility(
+        resolver,
+        ClauseKind::On,
+        bare_name(condition).is_some(),
+        aliases,
+    );
+    bind_names_and_subqueries(
+        condition,
+        Some(table_references),
+        &BindScope {
+            aliases: names.aliases,
+            hides_enclosing_queries: names.hides_enclosing_queries,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause: "JOIN/ON" },
+            ),
+            ..*scope
+        },
+        resolver,
+        binder,
+        connection,
+    )
 }
 
 pub(super) fn rewrite_between_exprs(

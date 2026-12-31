@@ -44,11 +44,11 @@ fn prepare_and_execute(conn: &Connection, sql: &str) -> String {
         panic!("the statement has one parameter: {sql}");
     };
     let type_name = client_type(parameter.id.0, conn.inner()).unwrap();
-    statement
-        .bind_at(NonZero::<usize>::MIN, Value::from_text("3"))
-        .unwrap();
     conn.execute("BEGIN").unwrap();
-    let result = match statement.run_ignore_rows() {
+    let executed = statement
+        .bind_at(NonZero::<usize>::MIN, Value::from_text("3"))
+        .and_then(|()| statement.run_ignore_rows());
+    let result = match executed {
         Ok(()) => "ok".to_string(),
         Err(error) => error.sqlstate.to_string(),
     };

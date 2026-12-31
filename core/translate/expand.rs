@@ -30,7 +30,7 @@ use super::{
         OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
         SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
     },
-    planner::{bind_join_conditions, break_predicate_at_and_boundaries, parse_limit},
+    planner::{bind_join_condition, break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select, bind_select_arms, QueryUse},
 };
 use crate::ast::{
@@ -2840,71 +2840,34 @@ fn parse_join(
         from_scope,
         connection,
     )?;
-    let first_term = out_where_clause.len();
     plan_join_constraint(
         join_operator,
         constraint,
         resolver,
+        binder,
+        on_scope,
         out_where_clause,
         table_references,
+        connection,
         has_right_or_full_join,
         from_item_start,
-    )?;
-    if resolver.facts().names.binds_join_condition_at_join {
-        bind_condition_of_last_join(
-            &mut out_where_clause[first_term..],
-            table_references,
-            from_item_start,
-            on_scope,
-            resolver,
-            binder,
-            connection,
-        )?;
-    }
-    Ok(())
-}
-
-/// Binds `terms`, the condition of the join that added the last table. It cannot name the tables
-/// before `from_item_start`, which are before the last comma.
-#[inline(never)]
-fn bind_condition_of_last_join(
-    terms: &mut [WhereTerm],
-    table_references: &mut TableReferences,
-    from_item_start: usize,
-    on_scope: &BindScope,
-    resolver: &Resolver,
-    binder: &mut BindContext<'_>,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let hidden_tables: Vec<TableInternalId> = table_references.joined_tables()[..from_item_start]
-        .iter()
-        .map(|table| table.internal_id)
-        .collect();
-    let on_scope = BindScope {
-        hidden_tables: &hidden_tables,
-        ..*on_scope
-    };
-    bind_join_conditions(
-        terms,
-        table_references,
-        &[],
-        &on_scope,
-        resolver,
-        binder,
-        connection,
     )
 }
 
 /// Plans the join operator and the join constraint of the table that a join
 /// added last to `table_references`.
 /// `from_item_start` is the index of the first table listed after the last comma.
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn plan_join_constraint(
     join_operator: ast::JoinOperator,
     constraint: Option<ast::JoinConstraint>,
     resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    on_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     table_references: &mut TableReferences,
+    connection: &Arc<crate::Connection>,
     has_right_or_full_join: bool,
     from_item_start: usize,
 ) -> Result<()> {
@@ -2944,11 +2907,8 @@ fn plan_join_constraint(
     // SQLite allows duplicate table names/aliases in FROM clauses.
     // Ambiguity is detected later during column resolution.
     // The condition can name the tables from `first_visible_table` on.
-    let first_visible_table = if resolver.facts().names.binds_join_condition_at_join {
-        from_item_start
-    } else {
-        0
-    };
+    let binds_condition = resolver.facts().names.binds_join_condition_at_join;
+    let first_visible_table = if binds_condition { from_item_start } else { 0 };
     let (rightmost_table, left_tables) = table_references
         .joined_tables()
         .split_last()
@@ -2991,16 +2951,11 @@ fn plan_join_constraint(
     };
 
     let mut using = vec![];
+    let mut on = None;
 
     if let Some(constraint) = constraint {
         match constraint {
-            ast::JoinConstraint::On(expr) => {
-                let start_idx = out_where_clause.len();
-                break_predicate_at_and_boundaries(*expr, out_where_clause);
-                for predicate in out_where_clause[start_idx..].iter_mut() {
-                    predicate.origin = WhereTermOrigin::Join(join_origin);
-                }
-            }
+            ast::JoinConstraint::On(condition) => on = Some(condition),
             ast::JoinConstraint::Using(distinct_names) => {
                 // USING join is replaced with a list of equality predicates
                 for distinct_name in distinct_names.iter() {
@@ -3087,6 +3042,34 @@ fn plan_join_constraint(
         no_reorder: is_cross,
         lateral: lateral_reference.is_some(),
     });
+
+    if let Some(mut condition) = on {
+        if binds_condition {
+            // The condition cannot name the tables before the last comma.
+            let hidden_tables: Vec<TableInternalId> = table_references.joined_tables()
+                [..from_item_start]
+                .iter()
+                .map(|table| table.internal_id)
+                .collect();
+            bind_join_condition(
+                &mut condition,
+                table_references,
+                &[],
+                &BindScope {
+                    hidden_tables: &hidden_tables,
+                    ..*on_scope
+                },
+                resolver,
+                binder,
+                connection,
+            )?;
+        }
+        let first_term = out_where_clause.len();
+        break_predicate_at_and_boundaries(*condition, out_where_clause);
+        for term in &mut out_where_clause[first_term..] {
+            term.origin = WhereTermOrigin::Join(join_origin);
+        }
+    }
 
     Ok(())
 }
