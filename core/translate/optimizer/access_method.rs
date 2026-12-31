@@ -36,6 +36,7 @@ use crate::{
 };
 
 use super::{
+    cardinality::KeyContainment,
     constraints::{
         fill_usable_constraints_for_lhs_mask, usable_constraints_for_join_order,
         usable_constraints_for_lhs_mask, TableConstraints,
@@ -260,6 +261,9 @@ pub(super) struct AccessMethodSearch<'a, 'p> {
     /// The parts of the multi-index planning that the join order search keeps
     /// for `rhs_table`, or `None` to do them again.
     pub(super) multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
+    /// The part of the rows of the tables of `lhs_mask` whose values are in
+    /// `rhs_table`, if the estimate of the join gives this number.
+    pub(super) key_containment: Option<KeyContainment>,
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -281,6 +285,7 @@ impl AccessMethodSearch<'_, '_> {
         rhs_table_idx: usize,
         maybe_order_target: Option<&OrderTarget>,
         input_cardinality: f64,
+        key_containment: Option<&KeyContainment>,
         best_choice: &mut ChosenBtreeCandidate,
     ) -> Result<bool> {
         let Self {
@@ -321,6 +326,7 @@ impl AccessMethodSearch<'_, '_> {
                 false,
                 params,
                 None,
+                self.planning_context.statement_tables,
             );
             let filter_cost = if has_in_terms {
                 in_filter_cost(
@@ -553,6 +559,15 @@ impl AccessMethodSearch<'_, '_> {
                     is_index_ordered,
                     params,
                     Some(&analyze_ctx),
+                    self.planning_context.statement_tables,
+                    key_containment
+                        .filter(|containment| {
+                            containment.is_of_seek_key(
+                                &rhs_constraints.constraints,
+                                &usable_constraint_refs,
+                            )
+                        })
+                        .map_or(1.0, |containment| containment.part_of_inputs),
                 ),
                 None => estimate_cost_for_scan_or_seek(
                     None,
@@ -563,6 +578,7 @@ impl AccessMethodSearch<'_, '_> {
                     is_index_ordered,
                     params,
                     Some(&analyze_ctx),
+                    self.planning_context.statement_tables,
                 ),
             };
             let ranked_cost = if has_in_terms {
@@ -791,6 +807,7 @@ impl AccessMethodSearch<'_, '_> {
                     estimated_values * input_cardinality,
                     rows_per_seek,
                     params,
+                    self.planning_context.statement_tables,
                 );
                 if in_cost >= best_in_seek_cost {
                     continue;
@@ -862,6 +879,7 @@ impl AccessMethodSearch<'_, '_> {
                     false,
                     self.planning_context.params,
                     None,
+                    self.planning_context.statement_tables,
                 ),
                 estimated_rows_per_outer_row: *self.table_rows.rows,
                 consumed_where_terms: Default::default(),
@@ -905,6 +923,7 @@ impl AccessMethodSearch<'_, '_> {
                 false,
                 self.planning_context.params,
                 None,
+                self.planning_context.statement_tables,
             ),
             estimated_rows_per_outer_row: *rows,
             consumed_where_terms: Default::default(),
@@ -941,6 +960,7 @@ impl AccessMethodSearch<'_, '_> {
             rhs_table_idx,
             maybe_order_target,
             input_cardinality,
+            self.key_containment.as_ref(),
             &mut best,
         )? {
             return Ok(None);
@@ -1076,11 +1096,15 @@ impl AccessMethodSearch<'_, '_> {
                     false,
                     params,
                     None,
+                    self.planning_context.statement_tables,
                 );
                 let build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
                 let seek_cost = Cost(
-                    input_cardinality * params.cpu_cost_per_seek
-                        + input_cardinality * rows_per_seek * params.cpu_cost_per_row,
+                    self.planning_context.statement_tables.searches_cpu_cost(
+                        input_cardinality,
+                        *base_row_count,
+                        params,
+                    ) + input_cardinality * rows_per_seek * params.cpu_cost_per_row,
                 );
                 let cost = scan_cost + build_cost + seek_cost;
                 let temporary_index = AccessMethod {
@@ -1235,6 +1259,7 @@ impl AccessMethodSearch<'_, '_> {
                 false,
                 params,
                 None,
+                self.planning_context.statement_tables,
             ),
             estimated_rows_per_outer_row,
             consumed_where_terms,
@@ -1749,11 +1774,7 @@ pub(super) fn try_hash_join_access_method(
         build_table.internal_id,
         probe_table.internal_id,
         equal_terms.filter(|(where_idx, _, _)| {
-            // A LEFT JOIN can use only its own ON terms to decide which rows matched.
-            // An anti-join gets its match terms from the NOT EXISTS subquery.
-            matches!(hash_join_type, HashJoinType::Inner | HashJoinType::LeftAnti)
-                || where_clause[*where_idx].origin.join_origin()
-                    == Some(JoinOrigin::Outer(probe_table.internal_id))
+            term_can_be_hash_join_key(where_clause, *where_idx, hash_join_type, probe_table)
         }),
     );
     tracing::debug!(
@@ -1867,6 +1888,71 @@ pub(super) fn try_hash_join_access_method(
             join_type: hash_join_type,
         },
     }))
+}
+
+/// Whether [try_hash_join_access_method] makes no hash join of `build_table`
+/// and `probe_table` because `seek_key` has one of their join keys.
+///
+/// That function prefers a nested loop when an index of the probe table can
+/// seek a join key. `seek_key` is the seek key of an access method of the
+/// probe table without a temporary index, so an index can seek each
+/// equality that it has. This check reads only the terms of the seek key.
+/// The join step does it first, because the other checks of a hash join
+/// read each term of the statement. `equal_term` gives the tables of an
+/// equality term, as the terms that the join step gives to
+/// [try_hash_join_access_method].
+pub(super) fn seek_key_has_hash_join_key(
+    build_table: &JoinedTable,
+    probe_table: &JoinedTable,
+    probe_constraints: &TableConstraints,
+    seek_key: &[RangeConstraintRef],
+    where_clause: &[WhereTerm],
+    equal_term: impl Fn(usize) -> Option<(usize, TableInternalId, TableInternalId)>,
+) -> bool {
+    let hash_join_type = hash_join_type(probe_table);
+    let equal_terms = seek_key.iter().filter_map(|key_column| {
+        let equality = key_column.eq.as_ref()?;
+        let where_idx = probe_constraints.constraints[equality.constraint_pos]
+            .where_clause_pos
+            .0;
+        // probe_index_can_seek_join_key reads the first constraint of the
+        // term.
+        let first_constraint_of_term = probe_constraints
+            .constraints
+            .iter()
+            .position(|constraint| constraint.where_clause_pos.0 == where_idx);
+        (first_constraint_of_term == Some(equality.constraint_pos)
+            && term_can_be_hash_join_key(where_clause, where_idx, hash_join_type, probe_table))
+        .then(|| equal_term(where_idx))
+        .flatten()
+    });
+    find_hash_join_keys(
+        build_table.internal_id,
+        probe_table.internal_id,
+        equal_terms,
+    )
+    .iter()
+    .any(|join_key| {
+        expr_is_simple_column_from_table(
+            join_key.get_probe_expr(where_clause),
+            probe_table.internal_id,
+        )
+    })
+}
+
+/// Whether the WHERE term at `where_idx` can be a key of a hash join of
+/// `hash_join_type` with the probe table `probe_table`.
+fn term_can_be_hash_join_key(
+    where_clause: &[WhereTerm],
+    where_idx: usize,
+    hash_join_type: HashJoinType,
+    probe_table: &JoinedTable,
+) -> bool {
+    // A LEFT JOIN can use only its own ON terms to decide which rows matched.
+    // An anti-join gets its match terms from the NOT EXISTS subquery.
+    matches!(hash_join_type, HashJoinType::Inner | HashJoinType::LeftAnti)
+        || where_clause[where_idx].origin.join_origin()
+            == Some(JoinOrigin::Outer(probe_table.internal_id))
 }
 
 /// Returns true if we should definitely not use a hash join.
@@ -2154,6 +2240,7 @@ impl AccessMethodSearch<'_, '_> {
             false,
             params,
             None,
+            self.planning_context.statement_tables,
         );
         let subquery_cost = subquery.plan.estimated_cost().unwrap_or(0.0);
         let coroutine_reexecution_overhead =
@@ -2386,6 +2473,7 @@ impl AccessMethodSearch<'_, '_> {
             false,
             params,
             None,
+            self.planning_context.statement_tables,
         );
         let append_build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
         let seek_setup_cost = if table_materialization_required || can_direct_materialize_index {
@@ -2400,8 +2488,11 @@ impl AccessMethodSearch<'_, '_> {
             one_pass_scan_cost + one_pass_scan_cost + append_build_cost
         };
         let seek_cost = Cost(
-            input_cardinality * params.cpu_cost_per_seek
-                + input_cardinality * estimated_rows_per_outer_row * params.cpu_cost_per_row,
+            self.planning_context.statement_tables.searches_cpu_cost(
+                input_cardinality,
+                *base_row_count,
+                params,
+            ) + input_cardinality * estimated_rows_per_outer_row * params.cpu_cost_per_row,
         );
         let total_cost = Cost(subquery_cost) + seek_setup_cost + seek_cost;
         let scan_method = AccessMethod {

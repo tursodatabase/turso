@@ -82,6 +82,65 @@ For an outer join, the model estimates both matched and unmatched rows.
 It uses a Poisson model when only the average match count is known.
 This estimate handles common `LEFT JOIN ... WHERE right.key IS NULL` anti-joins.
 
+### Cost of index searches
+
+A join searches the index of its right table one time for each row of the tables before it.
+The cost of these searches has page reads and CPU work.
+
+Page reads: the searches read the same pages again and again, and a page that is in the cache needs no read.
+The model uses the approximation of Mackert and Lohman ("Index Scans Using a Finite LRU Buffer: A Validated I/O Model", ACM TODS 14(3), 1989) for the pages that the searches read from the disk.
+The formula is the formula of `index_pages_fetched()` of PostgreSQL (`costsize.c`).
+PostgreSQL uses it for the pages of the index (`genericcostestimate()`) and for the pages of the table (`cost_index()`), and this model does the same.
+The size of the cache is the parameter `effective_cache_pages`.
+Its default is 4 GiB, which is the default of `effective_cache_size` of PostgreSQL.
+As in PostgreSQL, the tables of the statement share the cache.
+These are the differences from PostgreSQL:
+
+- PostgreSQL multiplies the pages by `random_page_cost`. This model has one cost for each page read.
+- PostgreSQL gives no read to the pages above the leaf pages. This model reads them one time.
+- PostgreSQL rounds to complete pages. This model does not, so that the cost has no steps.
+
+One search, and a repeated scan of all rows of an index, keep the page reads that they had before.
+
+CPU work: a search is a binary search in each page from the root to a leaf, which is about log2(rows) comparisons.
+`btcostestimate()` of PostgreSQL counts the same number.
+The parameter `cpu_cost_per_seek` is the cost of the search of a B-tree of 1,000 rows, and `search_cpu_cost()` in `cost.rs` multiplies it by `log2(rows) / log2(1000)`.
+A row of an index that does not have each column of the statement needs its table row, which is one more search of a B-tree: the table.
+SQLite counts this work in the same way (`whereLoopAddBtreeIndex()` in `where.c`).
+
+Two kinds of searches keep the CPU cost that they had before:
+
+- The first search of a statement with one table. It costs `cpu_cost_per_seek` for each size, and its table rows have no search cost.
+  The cost of that search decides between an index and a scan of the table.
+  This choice also depends on things that the model does not know: the selectivity of a range without statistics is a fixed number, and a LIMIT stops a search early.
+  Thus a statement with one table keeps its plan.
+  A correlated subquery with one table searches one time for each call, and each search after the first one has the new cost.
+- A scan of all rows of an index: its table rows have no search cost.
+  With that cost, a scan of an index in the order of ORDER BY costs about as much as a scan of the table and a sort.
+
+The numbers come from a count of the instructions of a release build with callgrind.
+Each statement made 200,000 searches with keys in a random order.
+One row of a table scan was 472 instructions, and its cost is `cpu_cost_per_row`.
+
+| Rows of the B-tree | 100 | 1,000 | 10,000 | 100,000 | 1,000,000 |
+| --- | --- | --- | --- | --- | --- |
+| Search of the rowid | | 1,136 | 1,263 | 1,883 | 3,611 |
+| Search of an index | 1,629 | 2,406 | 2,896 | 3,746 | 4,838 |
+| Table row of an index row | 1,231 | 1,937 | 2,071 | 2,686 | 5,188 |
+| `search_cpu_cost()` | 1,050 | 1,575 | 2,100 | 2,625 | 3,149 |
+
+The B-trees of 1,000,000 rows have more pages than the page cache of 2,000 pages.
+Their numbers also have the work to get a page that is not in the page cache, which the model does not count.
+
+Rows: an index estimates the rows of a search value that is in the index.
+When the other tables of the join have more values than the index, only a part of the searches find rows.
+The estimate of the join gives this part (`KeyContainment` in `cardinality.rs`), and the cost counts the rows of these searches only.
+The rows that the searches read are then the rows that the estimate of the join has.
+The part is for a seek key that has each column that the join makes equal.
+
+A hash join scans its probe table one time or more.
+Thus the join step makes a hash join only when the best other access method costs more than one scan of the table, and then the cost decides.
+
 ### Rows of a join
 
 The number of rows of the join of a set of tables does not depend on the table order.
@@ -158,7 +217,8 @@ The estimate gives these numbers:
 - The number of calls of a correlated subquery.
   This is the estimate of the join of the tables that the plan reads before the subquery runs, without the WHERE terms that run after the subquery.
 
-An access method keeps its own estimate of the rows that it reads, because that number is a part of its cost.
+An access method keeps its own estimate of the rows that one search value has, because that number is a part of its cost.
+The estimate of the join gives the part of the searches that find rows (see "Cost of index searches").
 
 ### Keys
 

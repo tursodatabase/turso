@@ -69,7 +69,7 @@ use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, null_test, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
-use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
+use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, StatementTables, TableRows};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
     CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
@@ -3380,6 +3380,7 @@ fn find_table_access_plan(
         subqueries,
         where_clause,
         params,
+        statement_tables: StatementTables::new(&base_table_rows, params),
     };
 
     // Each row count of the plan comes from this estimate: the rows of each
@@ -3633,6 +3634,7 @@ fn plan_unmatched_right_rows(
             table_rows: TableRows::new(base_row_count, params),
             // This read is planned once, so there is no work to share.
             multi_index_work: None,
+            key_containment: None,
         };
         let Some(access_method) = search.find_best_access_method()? else {
             // The rowid candidate, or the INDEXED BY candidate, can always scan the table.
