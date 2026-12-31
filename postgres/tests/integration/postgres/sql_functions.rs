@@ -410,6 +410,39 @@ fn a_trigger_function_in_plpgsql_keeps_its_language_after_a_reopen() {
     assert_eq!(sqlstate_of(&conn, call), refusal);
 }
 
+/// PL/pgSQL gives the outermost block of a function the name of the function, so the body can name
+/// NEW with it. The function must compile under the same name when the schema loads it.
+#[test]
+fn a_trigger_function_whose_body_uses_its_name_loads_again_after_a_reopen() {
+    for name in ["keep_row", r#""keep ""row""#] {
+        let db = TempDatabase::builder().build();
+        let conn = db.connect_postgres();
+        for sql in [
+            "CREATE TABLE t (a int)",
+            &format!(
+                "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN RETURN {name}.new; END $$"
+            ),
+            &format!(
+                "CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION {name}()"
+            ),
+            "INSERT INTO t VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        conn.execute("INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(
+            query(&conn, "SELECT a FROM t ORDER BY a"),
+            [[Value::from_i64(1)], [Value::from_i64(2)]],
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     let db = TempDatabase::builder().build();

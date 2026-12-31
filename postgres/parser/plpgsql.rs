@@ -38,14 +38,19 @@ pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
         .ok_or_else(|| ParseError::internal_error("the statement defines no PL/pgSQL function"))
 }
 
-/// The parse tree of a stored trigger function whose `pg_proc.prosrc` is
-/// `source`. The compiler reads a CREATE FUNCTION statement, and pg_proc does
-/// not keep the statement. A trigger function has no parameters, so its tree
-/// depends only on the body.
-pub fn compile_stored_trigger_function(source: &str) -> Result<PLpgSqlFunction, ParseError> {
+/// The parse tree of the stored trigger function `name` whose
+/// `pg_proc.prosrc` is `source`. The compiler reads a CREATE FUNCTION
+/// statement, and pg_proc does not keep the statement. A trigger function has
+/// no parameters, so its tree depends only on the body and the name: the
+/// outermost block has the name of the function, as in `RETURN name.new`.
+pub fn compile_stored_trigger_function(
+    name: &str,
+    source: &str,
+) -> Result<PLpgSqlFunction, ParseError> {
+    let name = crate::quote_identifier(name);
     let source = source.replace('\'', "''");
     compile(&format!(
-        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS '{source}'"
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS '{source}'"
     ))
 }
 

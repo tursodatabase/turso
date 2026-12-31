@@ -800,9 +800,11 @@ impl Definition {
         )
     }
 
-    /// The definition of the function that a row of `pg_proc` stores. `language` is its
+    /// The definition of the function `name` that a row of `pg_proc` stores. `language` is its
     /// `prolang`.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_stored(
+        name: &str,
         language: Oid,
         parameter_names: Vec<Option<String>>,
         argument_types: Vec<Oid>,
@@ -827,7 +829,7 @@ impl Definition {
             ));
         }
         let body = if is_plpgsql {
-            turso_pg_parser::plpgsql::compile_stored_trigger_function(&source)
+            turso_pg_parser::plpgsql::compile_stored_trigger_function(name, &source)
                 .map(|function| FunctionBody::Plpgsql(Box::new(function)))
         } else {
             PostgreSQLTranslator::new()

@@ -334,6 +334,7 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
                 None => vec![None; argument_count],
             };
             let definition = Definition::from_stored(
+                &name,
                 crate::typing::Oid::try_from(language).map_err(|_| corrupt())?,
                 parameter_names,
                 argument_types,
