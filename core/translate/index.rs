@@ -6,6 +6,7 @@ use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
 use crate::schema::ident::Ident;
+use crate::schema::RelationKinds;
 use crate::schema::{
     Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
 };
@@ -139,7 +140,12 @@ pub(super) fn translate_create_index(
         None if original_idx_name.namespace.is_some() => {
             resolver.resolve_namespace(&original_idx_name)?
         }
-        None => resolver.resolve_existing_table_named(original_tbl_name.as_str())?,
+        None => resolver
+            .relation(
+                &ast::QualifiedName::single(original_tbl_name.clone()),
+                RelationKinds::TABLE_LIKE,
+            )?
+            .namespace_for(original_tbl_name.as_str())?,
     };
     let database_id = namespace.database_id;
     let idx_name = normalize_ident(

@@ -434,17 +434,6 @@ impl<'a> CatalogContext<'a> {
             .or_else(|| search_order.first().copied())
     }
 
-    /// The namespace of the table, view or materialized view named
-    /// `qualified_name`.
-    pub(super) fn resolve_existing_table(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.find_existing_table(qualified_name)?.ok_or_else(|| {
-            LimboError::UndefinedTable(format!("no such object: {}", qualified_name.name.as_str()))
-        })
-    }
-
     /// [Self::relation] for a relation that a statement reads or writes. A
     /// relation in a database that does not exist is a missing table here, as
     /// in SQLite's sqlite3LocateTable.
@@ -468,12 +457,6 @@ impl<'a> CatalogContext<'a> {
             }
         }
         self.relation(qualified_name, kinds)
-    }
-
-    pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
-        let name = ast::QualifiedName::single(ast::Name::exact(table_name.to_string()));
-        self.find_existing_table(&name)?
-            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {table_name}")))
     }
 
     pub(super) fn find_existing_table(
@@ -908,7 +891,7 @@ impl RelationLookup {
     }
 
     /// The namespace of the relation, or the one in which the name is missing.
-    fn namespace(&self) -> Option<NamespaceRef> {
+    pub(super) fn namespace(&self) -> Option<NamespaceRef> {
         match self {
             Self::Found(relation) => Some(relation.namespace),
             Self::Missing(namespace) => *namespace,

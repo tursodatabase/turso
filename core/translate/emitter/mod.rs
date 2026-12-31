@@ -798,13 +798,14 @@ impl<'a> Resolver<'a> {
             .resolve_unqualified_existing(object_name, namespace_has_object)
     }
 
-    /// The namespace of the table, view or materialized view named
-    /// `qualified_name`.
-    pub(super) fn resolve_existing_table(
+    /// The relation that `qualified_name` means for a statement that accepts a
+    /// relation of one of `kinds` ([`CatalogContext::relation`]).
+    pub(super) fn relation(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.catalog.resolve_existing_table(qualified_name)
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        self.catalog.relation(qualified_name, kinds)
     }
 
     /// [`CatalogContext::relation`] for a relation that a statement reads or
@@ -843,10 +844,6 @@ impl<'a> Resolver<'a> {
             schema.get_btree_table(namespace.id, table_name)
         })?;
         Some(overlay.clone())
-    }
-
-    pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
-        self.catalog.resolve_existing_table_named(table_name)
     }
 
     pub(super) fn find_existing_table(

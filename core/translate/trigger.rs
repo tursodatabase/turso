@@ -2,6 +2,7 @@ use crate::ast::{self, QualifiedName};
 use crate::dialect::{CatalogCmd, CmdContext, CreateTrigger, DropTrigger};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::NamespaceRef;
+use crate::schema::RelationKinds;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::ProgramBuilder;
@@ -119,7 +120,9 @@ pub(super) fn translate_create_trigger(
     let database_id = namespace.database_id;
     let target_table_namespace = if temporary {
         // A temp trigger's target table can be in any schema.
-        resolver.resolve_existing_table(&tbl_name)?
+        resolver
+            .relation(&tbl_name, RelationKinds::TABLE_LIKE)?
+            .namespace_for(tbl_name.name.as_str())?
     } else if tbl_name.namespace.is_some() {
         resolver.resolve_namespace(&tbl_name)?
     } else {
@@ -311,7 +314,9 @@ fn resolve_create_trigger_namespace(
     // An unqualified trigger name goes with its table: into the namespace
     // of a table of the main database, into temp for a temp table. SQLite
     // stores a trigger on an attached database's table in main.
-    let table = resolver.resolve_existing_table(tbl_name)?;
+    let table = resolver
+        .relation(tbl_name, RelationKinds::TABLE_LIKE)?
+        .namespace_for(tbl_name.name.as_str())?;
     match table.database_id {
         crate::TEMP_DB_ID => Ok(NamespaceRef::root_of(crate::TEMP_DB_ID)),
         crate::MAIN_DB_ID => Ok(table),

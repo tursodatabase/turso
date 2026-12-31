@@ -15,6 +15,7 @@ use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
     OwnerColumn,
 };
+use crate::schema::{Relation, RelationKinds};
 use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
 
@@ -1506,14 +1507,13 @@ pub(super) fn translate_alter_sequence_owned_by(
         Some((table_name, column)) => {
             let normalized_table =
                 normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
-            // The lookup names a namespace even when no table has the name,
-            // so the table is looked up there before the namespace is trusted.
-            let table_namespace = resolver.find_existing_table(table_name)?;
-            let table = table_namespace.and_then(|table_namespace| {
-                resolver.with_schema(table_namespace.database_id, |schema| {
-                    schema.get_btree_table(table_namespace.id, &normalized_table)
-                })
-            });
+            let relation = resolver
+                .relation(table_name, RelationKinds::TABLE_LIKE)?
+                .found();
+            let table_namespace = relation.as_ref().map(|relation| relation.namespace);
+            let table = relation
+                .and_then(Relation::into_table)
+                .and_then(|table| table.btree());
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
                 bail_error!(
                     UndefinedTable,

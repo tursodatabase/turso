@@ -5,6 +5,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::alter_table::qualify_select_table_refs;
 use crate::schema::view::{extract_view_columns, referenced_tables};
 use crate::schema::{BTreeCharacteristics, BTreeTable, SchemaObjectType};
+use crate::schema::{RelationKinds, RelationObject};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
@@ -509,7 +510,8 @@ pub(super) fn translate_drop_view(
     // attached databases, so DROP VIEW finds temp views like SQLite does.
     let normalized_view_name =
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
-    let Some(namespace) = resolver.find_existing_table(view_name)? else {
+    let lookup = resolver.relation(view_name, RelationKinds::TABLE_LIKE)?;
+    let Some(namespace) = lookup.namespace() else {
         if if_exists {
             return Ok(());
         }
@@ -827,15 +829,19 @@ pub(super) fn bind_table_names(select: &mut ast::Select, resolver: &Resolver) {
 /// table or view `table` in when it names it without a schema.
 fn schema_with_table(resolver: &Resolver, table: &str) -> Option<String> {
     let unqualified = ast::QualifiedName::single(ast::Name::exact(table.to_string()));
-    let namespace = resolver.find_existing_table(&unqualified).ok()??;
-    if namespace.database_id != crate::MAIN_DB_ID {
+    let relation = resolver
+        .relation(&unqualified, RelationKinds::TABLE_LIKE)
+        .ok()?
+        .found()?;
+    let namespace = relation.namespace;
+    let is_table_or_view = matches!(
+        relation.object,
+        RelationObject::Table(_) | RelationObject::View(_)
+    );
+    if namespace.database_id != crate::MAIN_DB_ID || !is_table_or_view {
         return None;
     }
     resolver.with_schema(namespace.database_id, |schema| {
-        let has_relation = schema.get_table(namespace.id, table).is_some()
-            || schema.get_view(namespace.id, table).is_some();
-        has_relation
-            .then(|| schema.namespace_name(namespace.id).map(str::to_string))
-            .flatten()
+        schema.namespace_name(namespace.id).map(str::to_string)
     })
 }

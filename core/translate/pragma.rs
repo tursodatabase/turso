@@ -4,6 +4,7 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::PragmaName;
 use crate::ast::{self, Expr, Literal};
+use crate::schema::RelationKinds;
 use crate::sync::Arc;
 use crate::turso_soft_unreachable;
 use chrono::Datelike;
@@ -114,7 +115,12 @@ fn resolve_table_pragma_namespace(
     {
         return Ok(NamespaceRef::root_of(crate::TEMP_DB_ID));
     }
-    resolver.resolve_existing_table_named(table_name)
+    resolver
+        .relation(
+            &ast::QualifiedName::single(ast::Name::exact(table_name.to_string())),
+            RelationKinds::TABLE_LIKE,
+        )?
+        .namespace_for(table_name)
 }
 
 fn resolve_index_pragma_namespace(

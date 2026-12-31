@@ -9,6 +9,7 @@ use crate::dialect::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
+use crate::schema::{Relation, RelationKinds};
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::translate::stored_names::statement_with_call_schemas;
@@ -514,11 +515,12 @@ pub(super) fn translate_alter_table(
         }
         _ => {}
     }
-    let namespace = resolver.resolve_existing_table(&qualified_name)?;
+    let table_name = qualified_name.name.as_str();
+    let lookup = resolver.relation(&qualified_name, RelationKinds::TABLE_LIKE)?;
+    let namespace = lookup.namespace_for(table_name)?;
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
-    let table_name = qualified_name.name.as_str();
     let mangled_table_name = resolver.mangle_name(
         namespace,
         &normalize_ident(resolver.schema().ident_rules(), table_name),
@@ -538,8 +540,7 @@ pub(super) fn translate_alter_table(
             .collect::<Vec<_>>()
     });
 
-    let Some(table) = resolver.with_schema(database_id, |s| s.get_table(namespace.id, table_name))
-    else {
+    let Some(table) = lookup.found().and_then(Relation::into_table) else {
         return Err(LimboError::UndefinedTable(format!(
             "no such table: {}",
             crate::util::table_name_for_error(&qualified_name)
