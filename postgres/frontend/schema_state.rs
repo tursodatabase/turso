@@ -234,14 +234,14 @@ impl LoadStep for SchemaStateLoad {
         Ok(())
     }
 
-    fn end_of_rows(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
+    fn end_of_rows(&mut self, _load: &mut SchemaLoad) -> turso_core::Result<()> {
         let TableRows { table, rows } = self.reading.as_ref().expect("rows belong to a statement");
         match table {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows, &self.roles)?,
             Table::Columns => self.columns = self.classes.set_columns(rows, &self.roles)?,
             Table::Indexes => self.index_keys = self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
-            Table::Triggers => self.classes.set_triggers(load.schema(), rows)?,
+            Table::Triggers => self.classes.set_triggers(rows)?,
             Table::Depends => self.classes.set_sequence_owners(rows)?,
             Table::Defaults => self.defaults = ColumnDefaults::from_rows(rows)?,
             Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,

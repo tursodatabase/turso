@@ -12,8 +12,10 @@
 //! The schema state keeps each trigger as one `Arc<Trigger>` of core, with a
 //! [`PgTriggerData`]. Core knows a trigger by its `Arc`, so the state gives
 //! the same `Arc` at each call of [`turso_core::Dialect::table_triggers`].
-//! The event of a core trigger of `UPDATE OF` has the names of the columns,
-//! so `RENAME COLUMN` gives such a trigger a new `Arc` with the new name.
+//! A core trigger of `UPDATE OF` has the event `UPDATE`, and its
+//! [`PgTriggerData`] has the numbers of the columns, which `RENAME COLUMN`
+//! does not change. [`fired_triggers`] compares them with the columns that a
+//! statement sets.
 //!
 //! A statement that fires such a trigger runs the body that
 //! [`crate::plpgsql`] compiles from the trigger function.
@@ -22,7 +24,8 @@ use std::sync::Arc;
 
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema, Trigger};
+use turso_core::schema::{BTreeTable, RelationKind, Schema, Trigger};
+use turso_core::trigger_body::FiringEvent;
 use turso_core::{
     CatalogApply, CatalogEffect, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder,
     Result, Value, MAIN_DB_ID, TEMP_DB_ID,
@@ -177,23 +180,54 @@ impl TableTriggers {
         }
         renamed
     }
+}
 
-    /// Gives the column with the number `number` the name `new_name` in the
-    /// events that name it. The event of a trigger of `UPDATE OF` names the
-    /// columns of tgattr in the same order. A trigger that a copy of the
-    /// schema shares gets a new `Arc`.
-    pub(crate) fn rename_column(&mut self, number: AttrNumber, new_name: &str) {
-        for trigger in &mut self.0 {
-            let data = PgTriggerData::of(trigger).expect("a trigger of pg_trigger has its data");
-            let Some(index) = data.columns.iter().position(|column| *column == number) else {
-                continue;
-            };
-            // The event of a list with a generated column names no column.
-            if let ast::TriggerEvent::UpdateOf(names) = &mut Arc::make_mut(trigger).event {
-                names[index] = ast::Name::exact(new_name.to_string());
-            }
-        }
-    }
+/// The triggers of `pg_trigger` on table `table` of `namespace` that a
+/// statement with the change `event` to the table fires.
+pub(crate) fn fired_triggers<'a>(
+    schema: &'a Schema,
+    namespace: NamespaceId,
+    table: &'a str,
+    event: &'a FiringEvent<'_>,
+) -> impl Iterator<Item = &'a Arc<Trigger>> {
+    let class = class_catalog(schema).and_then(|classes| classes.get_by_name(namespace, table));
+    class.into_iter().flat_map(move |class| {
+        class
+            .reltriggers
+            .iter()
+            .filter(move |(trigger, data)| {
+                event.fires(&trigger.event)
+                    && (data.columns.is_empty()
+                        || updates_a_column(schema, class, &data.columns, event))
+            })
+            .map(|(trigger, _)| trigger)
+    })
+}
+
+/// Whether an UPDATE of the table of `class` with the change `event` updates
+/// one of `columns`, the `tgattr` of a trigger.
+fn updates_a_column(
+    schema: &Schema,
+    class: &RelationClass,
+    columns: &[AttrNumber],
+    event: &FiringEvent<'_>,
+) -> bool {
+    let table = engine_table(schema, class);
+    // FIXME(pg-triggers): A generated column in the list makes the trigger fire
+    // for each UPDATE. This is correct only when the table has a BEFORE UPDATE
+    // trigger FOR EACH ROW, and tursopg stores no other UPDATE triggers. For an
+    // AFTER trigger on a table without one, PostgreSQL counts a generated column
+    // as updated only when the UPDATE sets a column that it reads (see
+    // ExecInitGenerated in nodeModifyTable.c). A list of the columns that
+    // PostgreSQL counts as updated (ExecGetAllUpdatedCols) would replace this.
+    columns.iter().any(|number| {
+        let position = class
+            .columns
+            .position(*number)
+            .expect("DROP COLUMN does not drop a column of UPDATE OF");
+        let column = &table.columns()[position];
+        column.is_generated() || event.sets_column(&column.name)
+    })
 }
 
 /// The query that reads the rows of the stored table of `pg_trigger` in the
@@ -210,10 +244,8 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
 }
 
 /// The oid of the table of `row`, a row that [`schema_state_query`] read,
-/// and the name, the event and the data of its trigger. The event of a
-/// trigger of `UPDATE OF` is `UPDATE`: [`fired_event`] gives the event of
-/// core. Stored rows are input from disk, so an invalid row is
-/// corruption.
+/// and the name, the event and the data of its trigger. Stored rows are
+/// input from disk, so an invalid row is corruption.
 pub(crate) fn trigger_from_row(
     row: &[Value],
 ) -> Result<(i64, String, ast::TriggerEvent, PgTriggerData)> {
@@ -353,10 +385,7 @@ fn update_of_columns(
     let ast::TriggerEvent::UpdateOf(names) = event else {
         return Ok(Vec::new());
     };
-    let engine_name = class.engine_name.as_deref().unwrap_or(&class.relname);
-    let table = schema
-        .get_btree_table(class.relnamespace, engine_name)
-        .expect("the schema has the table of a class row");
+    let table = engine_table(schema, class);
     let mut numbers = Vec::new();
     for name in names.iter().map(ast::Name::as_str) {
         let Some((position, _)) = table.get_column(name) else {
@@ -380,6 +409,14 @@ fn update_of_columns(
         numbers.push(number);
     }
     Ok(numbers)
+}
+
+/// The table of `class` in the schema of the engine.
+fn engine_table(schema: &Schema, class: &RelationClass) -> Arc<BTreeTable> {
+    let name = class.engine_name.as_deref().unwrap_or(&class.relname);
+    schema
+        .get_btree_table(class.relnamespace, name)
+        .expect("the schema has the table of a class row")
 }
 
 /// Refuses a relation of `kind` with the error of PostgreSQL's CREATE
@@ -579,8 +616,11 @@ pub(crate) fn emit_create(
     create: &PgCreateTriggerStmt,
 ) -> Result<()> {
     let (class, function, columns) = check_create(ctx, create)?;
-    let event = fired_event(ctx.schema, class, create.event.clone(), &columns)
-        .expect("the table has the columns that CREATE TRIGGER checked");
+    // The numbers of the columns of UPDATE OF are in `columns`.
+    let event = match &create.event {
+        ast::TriggerEvent::UpdateOf(_) => ast::TriggerEvent::Update,
+        event => event.clone(),
+    };
     let function_oid = function.oid;
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgTrigger>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
@@ -666,45 +706,6 @@ pub(crate) fn emit_create(
         vec![row.rowid],
     );
     Ok(())
-}
-
-/// The event on which core fires a trigger on `event` of the table of
-/// `class`, whose `tgattr` is `columns`. None when the table does not have
-/// one of the columns.
-pub(crate) fn fired_event(
-    schema: &Schema,
-    class: &RelationClass,
-    event: ast::TriggerEvent,
-    columns: &[AttrNumber],
-) -> Option<ast::TriggerEvent> {
-    if columns.is_empty() {
-        return Some(event);
-    }
-    let table = schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
-    let columns = columns
-        .iter()
-        .map(|number| table.columns().get(class.columns.position(*number)?))
-        .collect::<Option<Vec<_>>>()?;
-    // FIXME(pg-triggers): TriggerEnabled of trigger.c fires a trigger of
-    // UPDATE OF when its list has a column of ExecGetAllUpdatedCols. These are
-    // the columns that the UPDATE sets, and the generated columns that
-    // ExecInitGenerated of nodeModifyTable.c adds. When the table has a
-    // BEFORE UPDATE trigger FOR EACH ROW, ExecInitGenerated adds each
-    // generated column. tursopg stores only BEFORE triggers FOR EACH ROW, so
-    // a generated column in the list makes the trigger fire for each UPDATE
-    // of the table. Core fires a trigger of UPDATE OF only by the columns that
-    // the statement sets. An AFTER trigger needs the general rule: without a
-    // BEFORE UPDATE trigger FOR EACH ROW, ExecInitGenerated adds only the
-    // generated columns that read a column that the UPDATE sets. A list of the
-    // updated columns of PostgreSQL, which core compares with the list of the
-    // trigger, would replace this.
-    if columns.iter().any(|column| column.is_generated()) {
-        return Some(ast::TriggerEvent::Update);
-    }
-    let names = columns
-        .iter()
-        .map(|column| ast::Name::exact(column.name.clone()));
-    Some(ast::TriggerEvent::UpdateOf(names.collect()))
 }
 
 /// Checks `DROP TRIGGER` and emits the bytecode that drops the trigger.
@@ -860,7 +861,6 @@ fn stored_triggers(
 struct TriggerCreated {
     table_oid: i64,
     name: String,
-    /// The event on which core fires the trigger.
     event: ast::TriggerEvent,
     function_oid: i64,
     arguments: Vec<String>,
