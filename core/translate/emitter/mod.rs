@@ -846,27 +846,6 @@ impl<'a> Resolver<'a> {
         Some(overlay.clone())
     }
 
-    pub(super) fn find_existing_table(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        self.catalog.find_existing_table(qualified_name)
-    }
-
-    pub(super) fn resolve_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.catalog.resolve_existing_index(qualified_name)
-    }
-
-    pub(super) fn find_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        self.catalog.find_existing_index(qualified_name)
-    }
-
     pub(super) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,
@@ -878,10 +857,6 @@ impl<'a> Resolver<'a> {
     /// `mangled`.
     pub(super) fn sequence_of_mangled_name(&self, mangled: &str) -> Option<(NamespaceRef, String)> {
         self.catalog.sequence_of_mangled_name(mangled)
-    }
-
-    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Result<Option<NamespaceRef>> {
-        self.catalog.find_existing_sequence(seq_name)
     }
 
     /// `seq_name` qualified with the namespace it resolved to, for the

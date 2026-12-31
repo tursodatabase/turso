@@ -1466,20 +1466,8 @@ pub(super) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let namespace = if seq_name.namespace.is_some() {
-        resolver.resolve_namespace(seq_name)?
-    } else {
-        match resolver.find_existing_sequence(seq_name.name.as_str())? {
-            Some(namespace) => namespace,
-            None => return Ok(None),
-        }
-    };
-    let exists = resolver.with_schema(namespace.database_id, |schema| {
-        schema
-            .get_sequence(namespace.id, seq_name.name.as_str())
-            .is_some()
-    });
-    Ok(exists.then_some(namespace))
+    let lookup = resolver.relation(seq_name, RelationKinds::SEQUENCE)?;
+    Ok(lookup.found().map(|relation| relation.namespace))
 }
 
 /// Translates `ALTER SEQUENCE name OWNED BY table.column`, or `OWNED BY
@@ -1620,10 +1608,9 @@ pub(super) fn resolve_sequence_name(
     };
     let bare_name = normalize_ident(rules, bare_name);
     resolver.sequence_of_mangled_name(&bare_name).or_else(|| {
-        Some((
-            resolver.find_existing_sequence(&bare_name).ok()??,
-            bare_name,
-        ))
+        let name = ast::QualifiedName::single(ast::Name::exact(bare_name.clone()));
+        let lookup = resolver.relation(&name, RelationKinds::SEQUENCE).ok()?;
+        Some((lookup.namespace()?, bare_name))
     })
 }
 

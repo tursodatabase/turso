@@ -1,4 +1,5 @@
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::RelationKinds;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::emit_jump_if_other_spelling;
@@ -78,13 +79,15 @@ fn resolve_analyze_targets(
             // Like SQLite, look the name up as an index before a table, in the
             // same database order as other unqualified names (temp first).
             let index_namespace = resolver
-                .find_existing_index(target)?
+                .relation(target, RelationKinds::INDEX)?
+                .namespace()
                 .unwrap_or(NamespaceRef::root_of(crate::MAIN_DB_ID));
             if let Some(target) = find_index_target(&normalized, index_namespace, resolver) {
                 return Ok((index_namespace, vec![target]));
             }
             let table_namespace = resolver
-                .find_existing_table(target)?
+                .relation(target, RelationKinds::TABLE_LIKE)?
+                .namespace()
                 .unwrap_or(NamespaceRef::root_of(crate::MAIN_DB_ID));
             let targets = resolve_targets_in_db(&normalized, table_namespace, resolver)?;
             if targets.is_empty() {

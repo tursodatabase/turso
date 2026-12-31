@@ -459,14 +459,6 @@ impl<'a> CatalogContext<'a> {
         self.relation(qualified_name, kinds)
     }
 
-    pub(super) fn find_existing_table(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        let lookup = self.relation(qualified_name, RelationKinds::TABLE_LIKE)?;
-        Ok(lookup.namespace())
-    }
-
     pub(super) fn namespace_has_table_like_object(
         schema: &Schema,
         namespace: NamespaceId,
@@ -478,26 +470,6 @@ impl<'a> CatalogContext<'a> {
                 .get_materialized_view(namespace, table_name)
                 .is_some()
             || schema.get_sequence(namespace, table_name).is_some()
-    }
-
-    pub(super) fn resolve_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.find_existing_index(qualified_name)?.ok_or_else(|| {
-            LimboError::UndefinedTable(format!(
-                "no such object: {}",
-                normalize_ident(self.schema().ident_rules(), qualified_name.name.as_str())
-            ))
-        })
-    }
-
-    pub(super) fn find_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        let lookup = self.relation(qualified_name, RelationKinds::INDEX)?;
-        Ok(lookup.namespace())
     }
 
     pub(super) fn resolve_existing_trigger(
@@ -514,12 +486,6 @@ impl<'a> CatalogContext<'a> {
 
     fn namespace_has_trigger(schema: &Schema, namespace: NamespaceId, trigger_name: &str) -> bool {
         schema.get_trigger(namespace, trigger_name).is_some()
-    }
-
-    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Result<Option<NamespaceRef>> {
-        let name = ast::QualifiedName::single(ast::Name::exact(seq_name.to_string()));
-        let lookup = self.relation(&name, RelationKinds::SEQUENCE)?;
-        Ok(lookup.namespace())
     }
 
     /// Looks up the relation that `name` means for a statement that accepts a relation of

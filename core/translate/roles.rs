@@ -13,6 +13,7 @@
 
 use crate::ast;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::RelationKinds;
 use crate::sync::Arc;
 use crate::Connection;
 
@@ -202,7 +203,10 @@ pub(super) fn check_statement_privileges(
             )
         }
         ast::Stmt::DropIndex { idx_name, .. } => {
-            let namespace = resolver.find_existing_index(idx_name).ok().flatten();
+            let namespace = resolver
+                .relation(idx_name, RelationKinds::INDEX)
+                .ok()
+                .and_then(|lookup| lookup.namespace());
             if may_act_as_owner(resolver, connection, namespace, idx_name.name.as_str()) {
                 return Ok(());
             }
@@ -283,13 +287,13 @@ fn may_act_as_owner_of_table(
     connection: &Arc<Connection>,
     name: &ast::QualifiedName,
 ) -> bool {
-    // find_existing_table can give the namespace that the name would be
-    // looked up in even when that namespace has no such relation. An index
-    // is a relation too, so its name does not pass as missing.
+    // The lookup can give the namespace that the name would be looked up in
+    // even when that namespace has no such relation. An index is a relation
+    // too, so its name does not pass as missing.
     let namespace = resolver
-        .find_existing_table(name)
+        .relation(name, RelationKinds::TABLE_LIKE)
         .ok()
-        .flatten()
+        .and_then(|lookup| lookup.namespace())
         .filter(|namespace| {
             resolver.with_schema(namespace.database_id, |schema| {
                 let name = name.name.as_str();
@@ -343,7 +347,10 @@ fn settable_role(
 
 /// The role that owns the table or view `name` of the main database names.
 fn table_owner(resolver: &Resolver, name: &ast::QualifiedName) -> Option<RoleId> {
-    let namespace = resolver.find_existing_table(name).ok().flatten()?;
+    let namespace = resolver
+        .relation(name, RelationKinds::TABLE_LIKE)
+        .ok()?
+        .namespace()?;
     relation_owner(resolver, namespace, name.name.as_str())
 }
 

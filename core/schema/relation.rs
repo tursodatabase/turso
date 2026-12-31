@@ -55,6 +55,14 @@ pub struct Relation {
 }
 
 impl Relation {
+    /// The index, when the relation is one.
+    pub(crate) fn into_index(self) -> Option<Arc<Index>> {
+        match self.object {
+            RelationObject::Index(index) => Some(index),
+            _ => None,
+        }
+    }
+
     /// The table of the relation: the relation itself, or the table that holds the rows
     /// of a materialized view. None for a relation of another kind.
     pub(crate) fn into_table(self) -> Option<Arc<Table>> {

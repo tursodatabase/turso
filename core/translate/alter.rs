@@ -2584,17 +2584,12 @@ pub(super) fn owned_relation(
     let namespace = if qualified_name.namespace.is_some() {
         resolver.resolve_namespace(qualified_name).ok()?
     } else {
-        resolver
-            .find_existing_table(qualified_name)
-            .ok()
-            .flatten()
-            .or_else(|| resolver.find_existing_index(qualified_name).ok().flatten())
-            .or_else(|| {
-                resolver
-                    .find_existing_sequence(normalized_name)
-                    .ok()
-                    .flatten()
-            })?
+        // The lookup of a table gives the first namespace of the lookup order
+        // when no namespace has a table with the name, so that an index or a
+        // sequence of a later namespace is not found. The lookup of an index
+        // is for a name that the lookup of a table refuses.
+        let namespace_of = |kinds| resolver.relation(qualified_name, kinds).ok()?.namespace();
+        namespace_of(RelationKinds::TABLE_LIKE).or_else(|| namespace_of(RelationKinds::INDEX))?
     };
     resolver
         .with_schema(namespace.database_id, |schema| {
