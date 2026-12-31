@@ -267,6 +267,62 @@ fn postgres_has_no_table_module_of_the_engine() {
     assert!(!modules.contains("generate_series"), "{modules:?}");
 }
 
+/// Two databases can be opened with one dialect value, and their enum labels can have the same
+/// oids. The new label of the first database must not change the order in the second one.
+#[test]
+fn databases_that_share_a_dialect_value_keep_their_own_enum_order() {
+    use std::sync::Arc;
+    use turso_core::storage::database::DatabaseFile;
+    use turso_core::{
+        ConnectOpts, DatabaseOpts, IOResult, MemoryIO, OpenFlags, OpenOptions, SessionRole, IO,
+    };
+
+    let options = OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        .db_opts(DatabaseOpts::new().with_mvcc(true));
+    let [first, second] = ["first.db", "second.db"].map(|path| {
+        let io = Arc::new(MemoryIO::new());
+        let file = io.open_file(path, OpenFlags::default(), true).unwrap();
+        let options = options.clone().storage(Arc::new(DatabaseFile::new(file)));
+        let mut state = turso_pg::OpenDatabaseState::default();
+        let superuser = ConnectOpts::new(SessionRole::Superuser);
+        let db = loop {
+            match turso_pg::open_database_async(
+                &mut state,
+                io.clone(),
+                path,
+                &options,
+                superuser.clone(),
+            )
+            .unwrap()
+            {
+                IOResult::Done(db) => break db,
+                IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+            }
+        };
+        let conn = turso_pg::Connection::connect(&db).unwrap();
+        conn.execute("CREATE TYPE mood AS ENUM ('a', 'b')").unwrap();
+        conn.execute("CREATE TABLE t (m mood)").unwrap();
+        conn.execute("CREATE INDEX i ON t (m)").unwrap();
+        conn
+    });
+    for (conn, sql) in [
+        (&second, "ALTER TYPE mood ADD VALUE 'x' AFTER 'a'"),
+        (&second, "INSERT INTO t VALUES ('x'), ('a'), ('b')"),
+        (&first, "ALTER TYPE mood ADD VALUE 'x' BEFORE 'a'"),
+        (&second, "INSERT INTO t VALUES ('x'), ('a')"),
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let texts = |sql: &str| {
+        query_output_texts(&second, sql)
+            .concat()
+            .into_iter()
+            .flatten()
+    };
+    assert!(texts("SELECT m FROM t WHERE m = 'x'").eq(["x", "x"]));
+    assert!(texts("SELECT m FROM t ORDER BY m").eq(["a", "a", "x", "x", "b"]));
+}
+
 #[turso_macros::test(mvcc)]
 fn test_postgres_simple_select_literal(db: TempDatabase) {
     let conn = db.connect_postgres();

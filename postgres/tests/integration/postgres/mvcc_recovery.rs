@@ -198,9 +198,8 @@ fn recovery_reads_an_index_on_an_enum_column_of_the_log() {
     );
 }
 
-/// The log adds labels to an enum between writes to an index on it. A label that sorts
-/// before an older one is refused while an index uses the enum, so the test drops the table
-/// first and creates it again after.
+/// The log adds labels to an enum between writes to an index on it, drops the table, adds a
+/// label that sorts before an older one and creates the table again.
 #[test]
 fn recovery_reads_an_index_on_an_enum_that_the_log_adds_labels_to() {
     check_reopen(
@@ -231,6 +230,143 @@ fn recovery_reads_an_index_on_an_enum_that_the_log_adds_labels_to() {
             "duplicate key value violates unique constraint \"t_m_key\"",
         )],
     );
+}
+
+/// The log puts labels between the labels of keys that the file has. The keys of the log
+/// compare with both.
+#[test]
+fn recovery_reads_index_keys_older_than_a_label_put_between_their_labels() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+            "CREATE TABLE t (id int, m mood)",
+            "CREATE INDEX t_m ON t (m)",
+            "CREATE TABLE u (m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'happy'), (2, 'sad')",
+            "INSERT INTO u VALUES ('happy')",
+        ],
+        &[
+            "INSERT INTO u VALUES ('sad')",
+            "BEGIN",
+            "ALTER TYPE mood ADD VALUE 'odd' BEFORE 'sad'",
+            "ROLLBACK",
+            "BEGIN",
+            "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'",
+            "COMMIT",
+            "INSERT INTO t VALUES (4, 'ok'), (6, NULL)",
+            "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
+            "INSERT INTO t VALUES (3, 'meh'), (5, 'meh')",
+            "INSERT INTO u VALUES ('meh')",
+        ],
+        ENUM_INDEX_QUERIES,
+        ENUM_INDEX_ERRORS,
+    );
+}
+
+/// The enum has no label when its index is made, so all labels of its keys are new.
+#[test]
+fn recovery_reads_an_index_on_an_enum_that_was_made_without_labels() {
+    let index = [
+        "CREATE TYPE mood AS ENUM ()",
+        "CREATE TABLE t (m mood)",
+        "CREATE INDEX i ON t (m)",
+    ];
+    let labels = [
+        "ALTER TYPE mood ADD VALUE 'ok'",
+        "ALTER TYPE mood ADD VALUE 'sad' BEFORE 'ok'",
+        "INSERT INTO t VALUES ('ok'), ('sad')",
+        "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+        "INSERT INTO t VALUES ('meh')",
+    ];
+    let queries = [
+        (
+            "SELECT m::text AS label FROM t ORDER BY m",
+            "sad ; meh ; ok",
+        ),
+        ("SELECT m::text AS label FROM t WHERE m = 'ok'", "ok"),
+    ];
+    check_reopen(&index, &labels, &queries, &[]);
+    check_reopen(&[], &[&index[..], &labels[..]].concat(), &queries, &[]);
+}
+
+/// The log has a transaction that gives all labels new sort orders, and one that adds a label
+/// after that.
+#[test]
+fn recovery_reads_index_keys_older_than_new_sort_orders() {
+    let labels: Vec<String> = (1..=26)
+        .map(|n| format!("ALTER TYPE mood ADD VALUE 'x{n}' AFTER 'a'"))
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let file = [
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+        "CREATE TABLE t (m mood PRIMARY KEY)",
+        "INSERT INTO t VALUES ('b')",
+    ];
+    let log = [
+        &["INSERT INTO t VALUES ('a')"],
+        &labels[..23],
+        &["INSERT INTO t VALUES ('x23'), ('x1')"],
+        &labels[23..],
+        &["INSERT INTO t VALUES ('x26'), ('x24')"],
+    ]
+    .concat();
+    check_reopen(
+        &file,
+        &log,
+        &[(
+            "SELECT m::text AS label FROM t ORDER BY m",
+            "a ; x26 ; x24 ; x23 ; x1 ; b",
+        )],
+        &[],
+    );
+}
+
+/// The labels are added after the reopen, to an index whose keys come from the file and the log.
+#[test]
+fn an_index_that_recovery_read_takes_a_label_put_between_the_labels_of_its_keys() {
+    let db = TempDatabase::builder().build();
+    switch_to_mvcc_journal_mode(&db);
+    let conn = db.connect_postgres();
+    let run = |conn: &Connection, statements: &[&str]| {
+        for sql in statements {
+            conn.execute(sql).unwrap();
+        }
+    };
+    run(
+        &conn,
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+            "CREATE TABLE t (id int, m mood)",
+            "CREATE INDEX t_m ON t (m)",
+            "INSERT INTO t VALUES (1, 'happy')",
+        ],
+    );
+    conn.inner()
+        .checkpoint(turso_core::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    run(&conn, &["INSERT INTO t VALUES (2, 'sad')"]);
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    run(
+        &conn,
+        &[
+            "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'",
+            "INSERT INTO t VALUES (4, 'ok')",
+            "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+            "INSERT INTO t VALUES (3, 'meh'), (5, 'meh')",
+        ],
+    );
+    for (sql, expected) in ENUM_INDEX_QUERIES
+        .iter()
+        .filter(|(sql, _)| sql.contains("FROM t"))
+    {
+        assert_eq!(rows(&conn, sql), *expected, "{sql}");
+    }
 }
 
 const ENUM_INDEX_QUERIES: &[(&str, &str)] = &[

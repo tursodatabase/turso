@@ -167,6 +167,18 @@ pub trait Catalog: Send + Sync {
     /// tables that a transaction of the log changes.
     fn state_tables(&self) -> &'static [&'static str];
 
+    /// Whether an index that exists can need `row`, a changed row of [`Catalog::state_tables`], to
+    /// compare its next key. `dialect_schema` is [`Schema::dialect_schema`] without the row. For
+    /// PostgreSQL it is true for a new label of an enum that `dialect_schema` has. MVCC log
+    /// recovery applies such a row before it compares the key. It applies other rows only when it
+    /// builds a table, because [`Catalog::apply_state_rows`] can take time for each row that the
+    /// catalog has.
+    fn existing_index_needs_state_row(
+        &self,
+        dialect_schema: Option<&(dyn std::any::Any + Send + Sync)>,
+        row: &SchemaStateRow,
+    ) -> bool;
+
     /// Applies rows of [`Catalog::state_tables`] to the dialect's state of `schema`.
     /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
     /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is

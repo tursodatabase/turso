@@ -13,7 +13,7 @@ use crate::functions::EnumType;
 use crate::typing::{Builtins, Catalog as _, Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema, Table};
+use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{
     ast, CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
@@ -38,6 +38,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::enum_labels::{EnumLabelOrder, UncommittedEnumRows};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
@@ -65,7 +66,7 @@ const CONTYPID_COLUMN: usize = column_position(PgConstraint::COLUMNS, "contypid"
 const CONBIN_COLUMN: usize = column_position(PgConstraint::COLUMNS, "conbin");
 
 /// A database's user types, with each enum's labels.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TypeCatalog {
     by_oid: BTreeMap<Oid, StoredType>,
     oids_by_name: HashMap<(Oid, String), Oid>,
@@ -77,6 +78,9 @@ pub(crate) struct TypeCatalog {
     label_types: HashMap<Oid, Oid>,
     /// Each domain's constraints, by name.
     domain_constraints: HashMap<Oid, Vec<DomainConstraint>>,
+    /// Shared by all catalogs of the open database.
+    enum_label_order: Arc<EnumLabelOrder>,
+    uncommitted_enum_rows: UncommittedEnumRows,
 }
 
 /// A pg_constraint row of a domain.
@@ -96,6 +100,24 @@ struct EnumLabel {
 }
 
 impl TypeCatalog {
+    pub(crate) fn with_enum_label_order(enum_label_order: Arc<EnumLabelOrder>) -> Self {
+        Self {
+            enum_label_order,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `row` is a pg_enum row that adds or changes a label of an enum of this catalog.
+    pub(crate) fn has_enum_of_label_row(&self, row: &SchemaStateRow) -> bool {
+        row.table == PgEnum::NAME
+            && row
+                .values
+                .as_deref()
+                .and_then(|values| values.get(ENUMTYPID_COLUMN)?.as_int())
+                .and_then(|oid| Oid::try_from(oid).ok())
+                .is_some_and(|oid| self.by_oid.contains_key(&oid))
+    }
+
     /// Applies the type rows that a logical log transaction wrote or deleted, in
     /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
@@ -151,12 +173,16 @@ impl TypeCatalog {
                 }
             }
         }
-        let mut catalog = Self::default();
+        let mut catalog = Self::with_enum_label_order(self.enum_label_order.clone());
         for stored in types.into_values() {
             catalog.add_type(stored)?;
         }
+        let mut labels_by_type = BTreeMap::<Oid, Vec<EnumLabel>>::new();
         for (type_oid, label) in labels.into_values() {
-            catalog.add_label(type_oid, label)?;
+            labels_by_type.entry(type_oid).or_default().push(label);
+        }
+        for (type_oid, labels) in labels_by_type {
+            catalog.add_labels(type_oid, labels)?;
         }
         for (domain, constraint) in constraints.into_values() {
             catalog.add_domain_constraint(domain, constraint)?;
@@ -268,6 +294,14 @@ impl TypeCatalog {
         self.labels.get(&type_oid).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn enum_label_order(&self) -> &EnumLabelOrder {
+        &self.enum_label_order
+    }
+
+    pub(crate) fn uncommitted_enum_rows(&self) -> &UncommittedEnumRows {
+        &self.uncommitted_enum_rows
+    }
+
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
         self.label_types.get(&oid).copied()
     }
@@ -291,26 +325,37 @@ impl TypeCatalog {
         Ok(())
     }
 
-    fn add_label(&mut self, type_oid: Oid, label: EnumLabel) -> turso_core::Result<()> {
+    /// Adds `new_labels` to an enum, also to the label order that all connections share. The enum
+    /// must then have all its labels, because [EnumLabelOrder::set_order] needs them all. So a
+    /// caller with more than one label gives them in one call.
+    fn add_labels(
+        &mut self,
+        type_oid: Oid,
+        new_labels: impl IntoIterator<Item = EnumLabel>,
+    ) -> turso_core::Result<()> {
         let is_enum = self
             .by_oid
             .get(&type_oid)
             .is_some_and(|stored| stored.typtype == 'e');
         let labels = self.labels.entry(type_oid).or_default();
-        if !is_enum
-            || self.label_types.contains_key(&label.oid)
-            || labels
-                .iter()
-                .any(|other| other.label == label.label || other.sort_order == label.sort_order)
-        {
-            return Err(LimboError::Corrupt(format!(
-                "{} has an invalid row for type {type_oid}: {label:?}",
-                PgEnum::NAME
-            )));
+        for label in new_labels {
+            if !is_enum
+                || self.label_types.contains_key(&label.oid)
+                || labels
+                    .iter()
+                    .any(|other| other.label == label.label || other.sort_order == label.sort_order)
+            {
+                return Err(LimboError::Corrupt(format!(
+                    "{} has an invalid row for type {type_oid}: {label:?}",
+                    PgEnum::NAME
+                )));
+            }
+            self.label_types.insert(label.oid, type_oid);
+            let position = labels.partition_point(|other| other.sort_order < label.sort_order);
+            labels.insert(position, label);
         }
-        self.label_types.insert(label.oid, type_oid);
-        let position = labels.partition_point(|other| other.sort_order < label.sort_order);
-        labels.insert(position, label);
+        let order: Vec<Oid> = labels.iter().map(|label| label.oid).collect();
+        self.enum_label_order.set_order(&order);
         Ok(())
     }
 
@@ -1817,16 +1862,21 @@ fn emit_add_enum_value(
         }
         return Err(label_exists(label));
     }
-    let sort_order = new_label_sort_order(labels, neighbor)?;
+    let mut labels = labels.to_vec();
+    let enums = open_writer::<PgEnum>(program, ctx.schema)?;
+    let sort_order = match new_label_sort_order(&labels, neighbor)? {
+        Some(sort_order) => sort_order,
+        None => {
+            emit_renumber_enum(program, &enums, &mut labels);
+            new_label_sort_order(&labels, neighbor)?
+                .expect("a number is between two neighboring whole numbers")
+        }
+    };
     // The new oid is the largest, so it sorts right unless an even label sorts after
-    // it. Then it gets an odd oid, and enum_cmp compares by sort order.
+    // it. Then it gets an odd oid, and enum_cmp reads the order of the labels.
     let misorders = labels
         .iter()
         .any(|existing| existing.oid & 1 == 0 && existing.sort_order >= sort_order);
-    if misorders || labels.iter().any(|existing| existing.oid & 1 == 1) {
-        check_no_index_key_of_enum(ctx, state, stored, misorders)?;
-    }
-    let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     let oid_reg = emit_allocate_oid_of_parity(program, ctx, misorders)?;
     let row = enums.alloc_row(program);
     copy(program, oid_reg, row.rowid);
@@ -1844,6 +1894,7 @@ fn emit_add_enum_value(
         program,
         EnumLabelAdded {
             type_oid: stored.oid,
+            older_labels: labels,
             sort_order,
             label: label.to_string(),
         },
@@ -1852,70 +1903,25 @@ fn emit_add_enum_value(
     Ok(())
 }
 
-/// Workaround: fails when an index key has this enum's type, or a domain over it.
-/// An odd label makes enum_cmp read the catalog, and an MVCC index keeps the old
-/// catalog. Its comparisons cannot fail, so they must not meet a new label.
-// FIXME(pg-opfamily): PostgreSQL reloads pg_enum when a label is not found.
-fn check_no_index_key_of_enum(
-    ctx: &CmdContext<'_>,
-    state: &SchemaState,
-    stored: &StoredType,
-    new_label_is_odd: bool,
-) -> turso_core::Result<()> {
-    // `getBaseType`: the type under the domains of `oid`.
-    let base_type = |mut oid: Oid| {
-        while let Some(domain) = state.types.by_oid(oid).filter(|ty| ty.typtype == 'd') {
-            oid = domain.typbasetype;
-        }
-        oid
-    };
-    // The key's type, or the type of the elements of an array key: `array_cmp` compares
-    // the elements with the comparison function of their type.
-    let compared_type = |oid: Oid| {
-        let oid = base_type(oid);
-        match state.types.by_oid(oid).filter(|ty| ty.typelem != 0) {
-            Some(array) => base_type(array.typelem),
-            None => oid,
-        }
-    };
-    let schema = ctx.schema;
-    for namespace in schema.namespace_ids() {
-        for table in schema.tables(namespace) {
-            let Table::BTree(btree) = table.as_ref() else {
-                continue;
-            };
-            for index in schema.get_indices(namespace, btree.name.as_str()) {
-                let key_of_enum = index.columns.iter().find(|key| {
-                    key.expression().is_none()
-                        && btree.columns()[key.pos_in_table]
-                            .value_type()
-                            .is_some_and(|ty| compared_type(ty.ty.id.0) == stored.oid)
-                });
-                if let Some(key) = key_of_enum {
-                    let type_name = format_type(ctx.connection, state, stored.oid)?;
-                    return Err(sqlstate_error(
-                        ERRCODE_FEATURE_NOT_SUPPORTED,
-                        if new_label_is_odd {
-                            format!(
-                                "ALTER TYPE ... ADD VALUE of a label that is not the last label of {type_name}, which is the type of a key of an index, is not supported"
-                            )
-                        } else {
-                            format!(
-                                "ALTER TYPE ... ADD VALUE for {type_name}, which has a label that was not its last label when it was added and is the type of a key of an index, is not supported"
-                            )
-                        },
-                        Some(format!(
-                            "Column \"{}\" of table \"{}\" is a key of index \"{}\".",
-                            key.name,
-                            btree.name.as_str(),
-                            index.name.as_str()
-                        )),
-                    ));
-                }
-            }
-        }
+/// `RenumberEnumType` of `pg_enum.c`: gives all labels of an enum new sort orders, in `labels` and
+/// in pg_enum. [EnumLabelAdded] puts them into the schema state.
+fn emit_renumber_enum(
+    program: &mut ProgramBuilder,
+    enums: &CatalogWriter,
+    labels: &mut [EnumLabel],
+) {
+    renumber_labels(labels);
+    // From the last label to the first, as PostgreSQL does. No label gets a smaller number
+    // than it had, so the number that a label gets is never one that another label still has.
+    for label in labels.iter().rev() {
+        let row = emit_seek(program, enums, label.oid);
+        enums.update(program, &row, &[ENUMSORTORDER_COLUMN], |program| {
+            program.emit_insn(Insn::Real {
+                value: f64::from(label.sort_order),
+                dest: row.column(ENUMSORTORDER_COLUMN),
+            })
+        });
     }
-    Ok(())
 }
 
 /// Takes oids until one is odd when `odd`, else even.
@@ -2049,13 +2055,16 @@ fn not_an_existing_label(label: &str) -> LimboError {
     )
 }
 
-/// A new label's `enumsortorder`: after the last label, or next to `neighbor`.
+/// A new label's `enumsortorder`: after the last label, or next to `neighbor`. None when float4
+/// has no number between the two labels at that place.
 fn new_label_sort_order(
     labels: &[EnumLabel],
     neighbor: Option<(&str, bool)>,
-) -> turso_core::Result<f32> {
+) -> turso_core::Result<Option<f32>> {
     let Some((neighbor, after)) = neighbor else {
-        return Ok(labels.last().map_or(1.0, |last| last.sort_order + 1.0));
+        return Ok(Some(
+            labels.last().map_or(1.0, |last| last.sort_order + 1.0),
+        ));
     };
     let position = labels
         .iter()
@@ -2068,19 +2077,17 @@ fn new_label_sort_order(
         position.checked_sub(1).map(|other| &labels[other])
     };
     let Some(other) = other else {
-        return Ok(if after { next_to + 1.0 } else { next_to - 1.0 });
+        return Ok(Some(if after { next_to + 1.0 } else { next_to - 1.0 }));
     };
     let midpoint = (next_to + other.sort_order) / 2.0;
-    if midpoint == next_to || midpoint == other.sort_order {
-        // FIXME(pg-user-types): PostgreSQL renumbers all labels (RenumberEnumType) and
-        // tries again.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported",
-            None,
-        ));
+    Ok((midpoint != next_to && midpoint != other.sort_order).then_some(midpoint))
+}
+
+/// Gives `labels` the sort orders 1, 2, 3 and so on, in the same order.
+fn renumber_labels(labels: &mut [EnumLabel]) {
+    for (position, label) in labels.iter_mut().enumerate() {
+        label.sort_order = sort_order(position);
     }
-    Ok(midpoint)
 }
 
 /// Fails when a stored expression has a string constant that contains `label`.
@@ -2370,17 +2377,16 @@ impl CatalogApply for EnumCreated {
             let types = Arc::make_mut(&mut state.types);
             types.add_type(enum_type)?;
             types.add_type(array_type)?;
-            for (position, (label, &oid)) in self.labels.iter().zip(&oids[2..]).enumerate() {
-                types.add_label(
-                    type_oid,
-                    EnumLabel {
-                        oid,
-                        sort_order: sort_order(position),
-                        label: label.clone(),
-                    },
-                )?;
-            }
-            Ok(())
+            types.uncommitted_enum_rows.add(type_oid);
+            let labels = self.labels.iter().zip(&oids[2..]).enumerate();
+            types.add_labels(
+                type_oid,
+                labels.map(|(position, (label, &oid))| EnumLabel {
+                    oid,
+                    sort_order: sort_order(position),
+                    label: label.clone(),
+                }),
+            )
         })
     }
 }
@@ -2524,6 +2530,10 @@ impl CatalogApply for DomainCreated {
 #[derive(Debug)]
 struct EnumLabelAdded {
     type_oid: Oid,
+    /// The other labels of the enum, with the sort orders that the statement can have changed.
+    /// They change in memory together with the new label: a rollback of a statement that stops
+    /// between two changes does not always restore the schema in memory.
+    older_labels: Vec<EnumLabel>,
     sort_order: f32,
     label: String,
 }
@@ -2532,14 +2542,20 @@ impl CatalogApply for EnumLabelAdded {
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
-            Arc::make_mut(&mut state.types).add_label(
+            let types = Arc::make_mut(&mut state.types);
+            types
+                .labels
+                .insert(self.type_oid, self.older_labels.clone());
+            types.add_labels(
                 self.type_oid,
-                EnumLabel {
+                [EnumLabel {
                     oid,
                     sort_order: self.sort_order,
                     label: self.label.clone(),
-                },
-            )
+                }],
+            )?;
+            types.uncommitted_enum_rows.add(oid);
+            Ok(())
         })
     }
 }
@@ -2602,7 +2618,6 @@ pub(crate) fn enum_type(
             .iter()
             .map(|label| crate::functions::EnumLabel {
                 oid: label.oid,
-                sort_order: label.sort_order,
                 label: label.label.clone(),
             })
             .collect(),
@@ -2681,11 +2696,27 @@ mod tests {
             let conn = crate::session::PgConnection::connect(&db).unwrap();
             (db, conn)
         };
+        // Everything in the catalog that comes from stored rows.
         let types = |conn: &crate::session::PgConnection| {
-            schema_state(&conn.inner().current_schema())
-                .unwrap()
-                .types
-                .clone()
+            let schema = conn.inner().current_schema();
+            let TypeCatalog {
+                by_oid,
+                oids_by_name,
+                oids_by_relation,
+                labels,
+                label_types,
+                domain_constraints,
+                enum_label_order: _,
+                uncommitted_enum_rows: _,
+            } = TypeCatalog::clone(&schema_state(&schema).unwrap().types);
+            (
+                by_oid,
+                oids_by_name,
+                oids_by_relation,
+                labels,
+                label_types,
+                domain_constraints,
+            )
         };
         let statements = [
             "CREATE TYPE mood AS ENUM ('sad', 'ok')",

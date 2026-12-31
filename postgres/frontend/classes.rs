@@ -1615,6 +1615,16 @@ impl Catalog for PostgresCatalog {
         crate::schema_state::RECOVERED_TABLES
     }
 
+    fn existing_index_needs_state_row(
+        &self,
+        dialect_schema: Option<&(dyn std::any::Any + Send + Sync)>,
+        row: &turso_core::dialect::SchemaStateRow,
+    ) -> bool {
+        dialect_schema
+            .and_then(|state| state.downcast_ref::<crate::schema_state::SchemaState>())
+            .is_some_and(|state| state.types.has_enum_of_label_row(row))
+    }
+
     fn apply_state_rows(
         &self,
         schema: &mut Schema,

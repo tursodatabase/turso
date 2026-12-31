@@ -8,13 +8,14 @@
 
 use super::{LogicalClock, MVTableId, MvStore, RowVersionAllocator, SQLITE_SCHEMA_MVCC_TABLE_ID};
 use crate::dialect::catalog::StateRows;
-use crate::dialect::SchemaStateRow;
+use crate::dialect::{Catalog, SchemaStateRow};
 use crate::mvcc::index_layouts::IndexLayouts;
 use crate::mvcc::persistent_storage::logical_log::{IndexOpKind, ParsedOp};
 use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
 use crate::schema::ident::IdentRules;
 use crate::schema::Schema;
 use crate::sync::Arc;
+use crate::translate::collate::CollationSeq;
 use crate::types::{ImmutableRecord, ImmutableRecordRef, IndexInfo};
 use crate::util::normalize_ident;
 use crate::{Connection, Result};
@@ -30,11 +31,15 @@ pub(super) struct ReplayedSchema {
     dialect_schema: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The changes of the state tables that `dialect_schema` does not have yet.
     new_state_rows: std::vec::Vec<SchemaStateRow>,
+    /// Whether an index in `index_infos` can need `new_state_rows` to compare a key
+    /// ([crate::dialect::Catalog::existing_index_needs_state_row]).
+    existing_indexes_need_new_rows: bool,
     /// By the root page of the index. An index that is not here can still exist.
     ///
-    /// A comparison function of the dialect can keep the types that it was made with, as
-    /// enum_cmp does. It stays right when a transaction changes a type: the dialect refuses
-    /// a change that an existing index cannot compare. An open database relies on this too.
+    /// It stays right when a transaction changes a type. The dialect refuses a change that an
+    /// existing index cannot compare, and a comparison function that was made before the change
+    /// gets the new values, such as an enum label, from [crate::dialect::Catalog::apply_state_rows].
+    /// An open database relies on this too.
     index_infos: HashMap<i64, Arc<IndexInfo>>,
     /// Whether a transaction changed the schema.
     changed: bool,
@@ -64,6 +69,7 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
             state_table_ids: Vec::new(),
             dialect_schema: file_schema.dialect_schema.clone(),
             new_state_rows: Vec::new(),
+            existing_indexes_need_new_rows: false,
             index_infos: HashMap::default(),
             changed: false,
         };
@@ -141,7 +147,7 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         }
         // A transaction can create a state table and write to it, so its writes to state
         // tables come after all of its writes to sqlite_schema.
-        change.changes_schema |= schema.add_state_rows(frame)?;
+        change.changes_schema |= schema.add_state_rows(connection.dialect().catalog(), frame)?;
         schema.changed |= change.changes_schema;
         Ok(change)
     }
@@ -178,6 +184,18 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         let root_page = self
             .current_root_page(&index_id)
             .map_or_else(|| i64::from(index_id), |root_page| root_page as i64);
+        let compares_with_dialect = |info: &Arc<IndexInfo>| {
+            let mut keys = info.key_info.iter();
+            keys.any(|key| matches!(key.collation, CollationSeq::Dialect(_)))
+        };
+        if schema.existing_indexes_need_new_rows
+            && schema
+                .index_infos
+                .get(&root_page)
+                .is_some_and(compares_with_dialect)
+        {
+            self.apply_new_state_rows(connection, schema)?;
+        }
         if !schema.index_infos.contains_key(&root_page) {
             let Some(table) = schema.rows.table_of_index(root_page)? else {
                 return Ok(None);
@@ -233,6 +251,7 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
             .apply_state_rows(&mut updated, &schema.new_state_rows)?;
         schema.dialect_schema = updated.dialect_schema;
         schema.new_state_rows.clear();
+        schema.existing_indexes_need_new_rows = false;
         Ok(())
     }
 
@@ -258,7 +277,7 @@ impl ReplayedSchema {
     }
 
     /// Adds the writes of `frame` to the state tables. Returns whether there are any.
-    fn add_state_rows(&mut self, frame: &[ParsedOp]) -> Result<bool> {
+    fn add_state_rows(&mut self, catalog: &dyn Catalog, frame: &[ParsedOp]) -> Result<bool> {
         if self.state_table_ids.is_empty() {
             return Ok(false);
         }
@@ -282,7 +301,7 @@ impl ReplayedSchema {
             else {
                 continue;
             };
-            self.new_state_rows.push(SchemaStateRow {
+            let row = SchemaStateRow {
                 table,
                 rowid: rowid.row_id.to_int_or_panic(),
                 values: record
@@ -291,7 +310,10 @@ impl ReplayedSchema {
                     // The dialect API takes a std Vec and the record gives a Vec of
                     // core's allocator. On stable they are the same type.
                     .map(|values| values.into_iter().collect()),
-            });
+            };
+            self.existing_indexes_need_new_rows |=
+                catalog.existing_index_needs_state_row(self.dialect_schema.as_deref(), &row);
+            self.new_state_rows.push(row);
         }
         Ok(self.new_state_rows.len() > count_before)
     }

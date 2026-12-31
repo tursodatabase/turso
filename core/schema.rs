@@ -652,6 +652,23 @@ impl std::fmt::Debug for SchemaDialect {
     }
 }
 
+/// A value that the dialect keeps as long as a database is open. A schema is built again many
+/// times, and all schemas of an open database share one of these. Core never looks inside.
+///
+/// Example: PostgreSQL keeps the order of enum labels in it.
+#[derive(Debug, Clone, Default)]
+pub struct OpenDatabaseValue(Arc<OnceLock<Box<dyn std::any::Any + Send + Sync>>>);
+
+impl OpenDatabaseValue {
+    /// The value. The first call makes it. A dialect keeps only one type of value.
+    pub fn get_or_default<T: std::any::Any + Default + Send + Sync>(&self) -> &T {
+        self.0
+            .get_or_init(|| Box::new(T::default()))
+            .downcast_ref()
+            .expect("the dialect keeps one type of value")
+    }
+}
+
 /// The objects of one database: the root namespace, which every database
 /// has, and the namespaces stored in it, each with its own objects.
 #[derive(Debug)]
@@ -697,6 +714,9 @@ pub struct Schema {
     /// The dialect of the database. [crate::Database] sets it on each schema that it creates.
     /// The schema reads only the typer of its typed columns from it ([Schema::typer]).
     dialect: Option<SchemaDialect>,
+
+    /// [crate::Database] sets it on each schema that it creates, together with `dialect`.
+    open_database_value: OpenDatabaseValue,
 
     /// Workaround: views seen before the namespace names were loaded. A view body names
     /// tables by namespace, and PostgreSQL loads the names late. Always None for SQLite.
@@ -823,6 +843,7 @@ impl SchemaBuilder {
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
                 dialect: None,
+                open_database_value: OpenDatabaseValue::default(),
                 pending_views: None,
                 dialect_schema: None,
             },
@@ -913,9 +934,20 @@ impl Schema {
             .build()
     }
 
-    /// Sets the dialect of the database that the schema belongs to.
-    pub(crate) fn set_dialect(&mut self, dialect: Arc<dyn crate::dialect::Dialect>) {
+    /// Sets the dialect of the open database that the schema belongs to, and the value that the
+    /// dialect keeps for that database.
+    pub(crate) fn set_dialect(
+        &mut self,
+        dialect: Arc<dyn crate::dialect::Dialect>,
+        open_database_value: OpenDatabaseValue,
+    ) {
         self.dialect = Some(SchemaDialect(dialect));
+        self.open_database_value = open_database_value;
+    }
+
+    /// The value that the dialect keeps as long as the database of this schema is open.
+    pub fn open_database_value(&self) -> &OpenDatabaseValue {
+        &self.open_database_value
     }
 
     /// The typer of the schema's typed columns, or None when the dialect has no typer.
@@ -4793,6 +4825,7 @@ impl TryClone for Schema {
             last_table_schema_order: self.last_table_schema_order,
             foreign_key_order: self.foreign_key_order,
             dialect: self.dialect.clone(),
+            open_database_value: self.open_database_value.clone(),
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,

@@ -99,6 +99,14 @@ impl Catalog for SqliteCatalog {
         &[]
     }
 
+    fn existing_index_needs_state_row(
+        &self,
+        _dialect_schema: Option<&(dyn std::any::Any + Send + Sync)>,
+        _row: &SchemaStateRow,
+    ) -> bool {
+        unreachable!("the catalog of SQLite has no state table")
+    }
+
     fn apply_state_rows(&self, _schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()> {
         assert!(rows.is_empty(), "the catalog of SQLite has no state table");
         Ok(())
