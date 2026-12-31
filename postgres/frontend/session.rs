@@ -2073,6 +2073,9 @@ fn name_foreign_key_tables<'a>(
                     .qualifier(schema)
                     .ok_or_else(|| undefined_schema(schema))?;
                 check_schema_usage(conn, schema)?;
+                // As in PostgreSQL, the lookup fails when the name means an index.
+                let namespaces = std::slice::from_ref(&namespace);
+                resolve_relation(conn, namespaces, name, RelationKinds::TABLE_LIKE)?;
                 namespace
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
@@ -2451,7 +2454,6 @@ fn foreign_key_table_namespace(
     name: &str,
     created: Option<&(Qualifier, String)>,
 ) -> Result<Qualifier> {
-    let schema = conn.current_schema();
     let is_in_main = |namespace: &Qualifier| namespace.database_id() == turso_core::MAIN_DB_ID;
     for schema_name in current_schemas(conn, true) {
         match schema_name.as_str() {
@@ -2470,7 +2472,13 @@ fn foreign_key_table_namespace(
         let is_created = created.is_some_and(|(created_namespace, created_name)| {
             *created_namespace == namespace && created_name == name
         });
-        if is_created || schema.relation_kind(namespace.target.id, name).is_some() {
+        if is_created {
+            return Ok(namespace);
+        }
+        // As in PostgreSQL, the name means the first relation of any kind, and the lookup
+        // fails when that relation is an index.
+        let namespaces = std::slice::from_ref(&namespace);
+        if resolve_relation(conn, namespaces, name, RelationKinds::TABLE_LIKE)?.is_some() {
             return Ok(namespace);
         }
     }

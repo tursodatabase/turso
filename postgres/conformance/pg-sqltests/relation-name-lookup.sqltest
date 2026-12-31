@@ -726,3 +726,41 @@ test drop-table-reports-a-missing-name-before-an-index-that-comes-later {
 expect error {
     rn_miss_none
 }
+
+# The parent table of a foreign key is the first relation of the name too.
+test references-takes-the-index-of-a-primary-key-that-comes-first {
+    CREATE SCHEMA rn_fkp_a;
+    CREATE SCHEMA rn_fkp_b;
+    CREATE TABLE rn_fkp_a.rn_fkp_t (i int PRIMARY KEY);
+    CREATE TABLE rn_fkp_b.rn_fkp_t_pkey (i int PRIMARY KEY);
+    SET search_path TO rn_fkp_a, rn_fkp_b;
+    CREATE TABLE rn_fkp_a.rn_fkp_child (i int REFERENCES rn_fkp_t_pkey (i));
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_fkp_t_pkey"
+}
+
+test references-with-a-schema-takes-the-index-of-a-primary-key {
+    CREATE SCHEMA rn_fkq_a;
+    CREATE TABLE rn_fkq_a.rn_fkq_t (i int PRIMARY KEY);
+    CREATE TABLE rn_fkq_a.rn_fkq_child (i int REFERENCES rn_fkq_a.rn_fkq_t_pkey (i));
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_fkq_t_pkey"
+}
+
+test references-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_fkx_a;
+    CREATE SCHEMA rn_fkx_b;
+    CREATE TABLE rn_fkx_a.rn_fkx_t (i text);
+    CREATE INDEX rn_fkx_x ON rn_fkx_a.rn_fkx_t (i);
+    CREATE TABLE rn_fkx_b.rn_fkx_x (i int PRIMARY KEY);
+    SET search_path TO rn_fkx_a, rn_fkx_b;
+    CREATE TABLE rn_fkx_a.rn_fkx_child (i int REFERENCES rn_fkx_x (i));
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_fkx_x"
+}
