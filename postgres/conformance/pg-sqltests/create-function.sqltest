@@ -1752,6 +1752,22 @@ expect error {
     function name "lower" is not unique
 }
 
+test drop-function-that-pg-catalog-does-not-have-errors {
+    DROP FUNCTION pg_catalog.nothing();
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.nothing\(\) does not exist
+}
+
+test comment-on-function-that-information-schema-does-not-have-errors {
+    COMMENT ON FUNCTION information_schema.nothing() IS 'x';
+}
+@sqlstate 42883
+expect error {
+    function information_schema\.nothing\(\) does not exist
+}
+
 test drop-function-that-does-not-exist-as-another-role-errors {
     CREATE ROLE missing_function_dropper;
     SET ROLE missing_function_dropper;
