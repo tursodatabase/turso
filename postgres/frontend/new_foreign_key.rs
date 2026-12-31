@@ -12,7 +12,7 @@ use turso_pg_parser::errcodes::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 
-use crate::catalog::{is_catalog_relation_name, is_catalog_view_name};
+use crate::catalog::{is_catalog_relation_name, is_catalog_view_name, referenced_columns};
 use crate::error::{not_supported, sqlstate_error};
 
 /// [turso_core::DialectChecks::check_new_foreign_key].
@@ -32,50 +32,14 @@ pub(crate) fn check_new_foreign_key(
         existing = referenced_table(schema, fk.parent_namespace, name)?;
         existing.as_ref()
     };
-    // The referenced columns as positions in the parent table, in the order of the foreign key.
-    let columns: Vec<usize> = if fk.parent_columns.is_empty() {
-        if parent.primary_key_columns.is_empty() {
-            return Err(sqlstate_error(
-                ERRCODE_UNDEFINED_OBJECT,
-                format!("there is no primary key for referenced table \"{name}\""),
-                None,
-            ));
-        }
-        let key = parent.primary_key_columns.iter().map(|(name, _)| name);
-        match column_positions(parent, key) {
-            Some(columns) => columns,
-            // The new table names a key column that it does not have. A later check reports it.
-            None => return Ok(()),
-        }
-    } else {
-        fk.parent_columns
-            .iter()
-            .map(|column| match parent.get_column(column) {
-                Some((position, _)) => Ok(position),
-                None => Err(sqlstate_error(
-                    ERRCODE_UNDEFINED_COLUMN,
-                    format!(
-                        "column \"{column}\" referenced in foreign key constraint does not exist"
-                    ),
-                    None,
-                )),
-            })
-            .collect::<Result<_>>()?
+    let columns = referenced_positions(parent, fk)?;
+    let sorted = |key: &[usize]| {
+        let mut key = key.to_vec();
+        key.sort_unstable();
+        key
     };
-    let column_set: BTreeSet<usize> = columns.iter().copied().collect();
-    // Only a column list that the foreign key writes is checked for repeats.
-    if !fk.parent_columns.is_empty() && column_set.len() < columns.len() {
-        return Err(sqlstate_error(
-            ERRCODE_INVALID_FOREIGN_KEY,
-            "foreign key referenced-columns list must not contain duplicates",
-            None,
-        ));
-    }
-    // The length check keeps a key that repeats a column, such as (a, a), from matching (a).
     let mut keys = unique_keys(parent, references_new_table, schema, fk.parent_namespace);
-    keys.retain(|key| {
-        key.len() == columns.len() && key.iter().copied().collect::<BTreeSet<_>>() == column_set
-    });
+    keys.retain(|key| sorted(key) == sorted(&columns));
     if keys.is_empty() {
         return Err(sqlstate_error(
             ERRCODE_INVALID_FOREIGN_KEY,
@@ -106,10 +70,9 @@ pub(crate) fn check_new_foreign_key(
         )));
     }
     for (child_column, parent_column) in fk.child_columns.iter().zip(columns) {
-        // A later check reports a missing column of the new table.
-        let Some((_, child_column)) = table.get_column(child_column) else {
-            continue;
-        };
+        let (_, child_column) = table
+            .get_column(child_column)
+            .expect("core checks that the table has the columns of the foreign key");
         let parent_column = &parent.columns()[parent_column];
         let value_type = |column: &Column| {
             column
@@ -180,10 +143,44 @@ fn referenced_table(
     }
 }
 
+/// The columns that `fk` references, as positions in `parent`, in the order of the foreign key:
+/// the columns that it names, or the primary key of `parent`.
+fn referenced_positions(parent: &BTreeTable, fk: &ForeignKey) -> Result<Vec<usize>> {
+    let names = referenced_columns(fk, Some(parent));
+    if names.is_empty() {
+        return Err(sqlstate_error(
+            ERRCODE_UNDEFINED_OBJECT,
+            format!(
+                "there is no primary key for referenced table \"{}\"",
+                fk.parent_table.as_str()
+            ),
+            None,
+        ));
+    }
+    let positions = names
+        .into_iter()
+        .map(|name| match parent.get_column(name) {
+            Some((position, _)) => Ok(position),
+            None => Err(sqlstate_error(
+                ERRCODE_UNDEFINED_COLUMN,
+                format!("column \"{name}\" referenced in foreign key constraint does not exist"),
+                None,
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if positions.iter().collect::<BTreeSet<_>>().len() < positions.len() {
+        return Err(sqlstate_error(
+            ERRCODE_INVALID_FOREIGN_KEY,
+            "foreign key referenced-columns list must not contain duplicates",
+            None,
+        ));
+    }
+    Ok(positions)
+}
+
 /// The unique keys of `table` that a foreign key can reference, each as the positions of its
 /// columns: the primary key and the unique constraints, and for a table that exists already, the
-/// unique indexes. A partial index or an index on an expression is not one. A key that names a
-/// column that the table does not have is left out, because a later check reports it.
+/// unique indexes. A partial index or an index on an expression is not one.
 fn unique_keys(
     table: &BTreeTable,
     table_is_new: bool,
@@ -193,12 +190,15 @@ fn unique_keys(
     let mut keys = Vec::new();
     if !table.primary_key_columns.is_empty() {
         let names = table.primary_key_columns.iter().map(|(name, _)| name);
-        keys.extend(column_positions(table, names));
+        keys.push(key_positions(table, names));
     }
     if table_is_new {
-        keys.extend(table.unique_sets.iter().filter_map(|set| {
-            column_positions(table, set.columns.iter().map(|column| &column.name))
-        }));
+        keys.extend(
+            table
+                .unique_sets
+                .iter()
+                .map(|set| key_positions(table, set.columns.iter().map(|column| &column.name))),
+        );
     } else {
         keys.extend(
             schema
@@ -211,13 +211,14 @@ fn unique_keys(
     keys
 }
 
-/// The positions of the columns `names` of `table`, or None when `table` has no column of one of
-/// the names.
-fn column_positions<'a>(
-    table: &BTreeTable,
-    names: impl Iterator<Item = &'a String>,
-) -> Option<Vec<usize>> {
+/// The positions of the columns `names` of a key of `table`.
+fn key_positions<'a>(table: &BTreeTable, names: impl Iterator<Item = &'a String>) -> Vec<usize> {
     names
-        .map(|name| table.get_column(name).map(|(position, _)| position))
+        .map(|name| {
+            let (position, _) = table
+                .get_column(name)
+                .expect("core checks the columns of the keys before the foreign keys");
+            position
+        })
         .collect()
 }

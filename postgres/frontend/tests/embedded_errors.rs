@@ -3926,6 +3926,23 @@ fn drop_index_names_each_foreign_key_that_depends_on_the_index() {
     );
 }
 
+/// The error comes from the check of the key, before the foreign key reads the columns of the key.
+/// tursopg has no system columns.
+#[test]
+fn foreign_key_to_a_key_of_its_own_table_with_a_missing_column_fails_for_the_key() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (ctid))",
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (a, ctid))",
+        "CREATE TABLE t (a int, b int REFERENCES t (a), UNIQUE (ctid))",
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (zz))",
+        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (zz) REFERENCES t)",
+        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "42703", "{sql}");
+    }
+}
+
 /// PostgreSQL drops both keys with the column. tursopg cannot drop a key.
 #[test]
 fn drop_column_names_each_foreign_key_that_has_the_column_on_both_sides() {
