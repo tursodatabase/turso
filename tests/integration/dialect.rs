@@ -4589,17 +4589,25 @@ mod typing {
             Ok(chosen(function.id, CallKind::Scalar, function.result))
         }
 
-        fn window_frame(
+        fn check_window_frame(
             &mut self,
-            frame: &mut turso_core::ast::FrameClause,
+            frame: &turso_core::ast::FrameClause,
             order_by: &[&Expr],
-            context: &dyn ColumnTypes,
+            _context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            Ok(())
+        }
+
+        fn window_frame_offset(
+            &mut self,
+            offset: &mut Expr,
+            _mode: turso_core::ast::FrameMode,
+            _order_by: &[&Expr],
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
             // An offset with no type, such as `?`, is an integer.
-            for offset in frame.offsets_mut() {
-                self.settle(offset, INT, context);
-            }
+            self.settle(offset, INT, context);
             Ok(())
         }
 
@@ -6084,7 +6092,7 @@ fn typer_chooses_window_calls() {
         None,
     );
     // Core binds the WINDOW clause first, and only once, also when a call builds on it. The typer
-    // gives the offset its type.
+    // checks the frame, then gives the offset its type.
     check(
         "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
         &[
@@ -6094,8 +6102,8 @@ fn typer_chooses_window_calls() {
             "finish SortOrGroup",
             "type_node Column",
             "call sum(integer) over",
-            "type_node Literal",
             "window_frame Rows 1",
+            "type_node Literal",
             "finish Result",
             "finish Result",
             "finish_result_list Query 1",

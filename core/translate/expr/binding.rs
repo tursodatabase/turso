@@ -2782,8 +2782,8 @@ fn bind_typed_window_keys(
     Ok(())
 }
 
-/// Binds a frame's offsets. Then the typer checks the frame and casts the offsets
-/// ([crate::dialect::StatementTyper::window_frame]).
+/// Checks a frame, and binds and casts its offsets one after the other, so that the error of the
+/// first offset comes first ([crate::dialect::StatementTyper::window_frame_offset]).
 fn bind_typed_window_frame(
     binding: &mut NameBinding<'_, '_, '_>,
     frame: &mut ast::FrameClause,
@@ -2793,10 +2793,10 @@ fn bind_typed_window_frame(
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
 ) -> Result<()> {
-    let (mode, clause) = match frame.mode {
-        ast::FrameMode::Rows => ("ROWS", "window ROWS"),
-        ast::FrameMode::Range => ("RANGE", "window RANGE"),
-        ast::FrameMode::Groups => ("GROUPS", "window GROUPS"),
+    let clause = match frame.mode {
+        ast::FrameMode::Rows => "window ROWS",
+        ast::FrameMode::Range => "window RANGE",
+        ast::FrameMode::Groups => "window GROUPS",
     };
     let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
     // An offset follows the same rules as LIMIT. Example: `ROWS count(*) PRECEDING` fails with
@@ -2807,23 +2807,16 @@ fn bind_typed_window_frame(
         outer_reads: Some(&reads),
         ..*scope
     };
+    let keys: Vec<&Expr> = order_by.iter().map(|(key, _, _)| key).collect();
+    typing.check_window_frame(frame, &keys, binding.tables.as_deref())?;
+    let mode = frame.mode;
     for offset in frame.offsets_mut() {
         bind_and_type(binding, offset, scope, resolver, typing)?;
+        typing.window_frame_offset(offset, mode, &keys, binding.tables.as_deref())?;
     }
-    let keys: Vec<&Expr> = order_by.iter().map(|(key, _, _)| key).collect();
-    typing.window_frame(frame, &keys, binding.tables.as_deref())?;
-    // An offset is one value for the whole query, so it cannot come from a column of the query,
-    // also not in a subquery. PostgreSQL rejects `ROWS a PRECEDING` with 42P10.
+    // The typer accepted the offset, but we compute it before we read any row, so it cannot
+    // come from a column of the query, also not in a subquery.
     if reads.borrow().column_depth == Some(0) {
-        resolver
-            .catalog
-            .dialect
-            .checks()
-            .check_row_count_column(&[mode], &mut |_| {
-                Ok(crate::dialect::RowCountColumn::OfQuery)
-            })?;
-        // The dialect allowed a column here, but we cannot do it: we compute the offset before we
-        // read any row.
         return Err(LimboError::NotSupported(
             "an offset of a window frame that reads a column is not supported".to_string(),
         ));

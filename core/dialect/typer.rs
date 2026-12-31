@@ -267,11 +267,21 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
 
-    /// Checks a frame and casts its offsets to the right type. `order_by` has no repeated keys.
+    /// Checks a frame before its offsets have names and types. `order_by` has no repeated keys.
     /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
-    fn window_frame(
+    fn check_window_frame(
         &mut self,
-        frame: &mut ast::FrameClause,
+        frame: &ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
+
+    /// Checks one offset of a frame that [Self::check_window_frame] accepted, and casts it to the
+    /// right type. Example: `ROWS 'x' PRECEDING` is an error.
+    fn window_frame_offset(
+        &mut self,
+        offset: &mut ast::Expr,
+        mode: ast::FrameMode,
         order_by: &[&ast::Expr],
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
