@@ -1278,3 +1278,59 @@ expect {
     1|4
     1|2
 }
+
+# A command of a TEMP trigger reads a column name without a table name in the
+# table of the command. When the rename gives that table the new name by its
+# name while the search of the old name finds a TEMP table, the name names a
+# column of the renamed table after the rename. So the rename fails when only
+# the TEMP table has the column, as in SQLite.
+test rename-table-of-main-refuses-a-temp-trigger-update-that-reads-a-column-of-the-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = c; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: c
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-delete-that-reads-a-column-of-the-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN DELETE FROM t WHERE c = 1; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: c
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-upsert-that-reads-a-column-of-the-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO t(a) VALUES (1) ON CONFLICT DO UPDATE SET b = c; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: c
+}
+
+# A column name of a FROM item of a subquery names that item, so it does not
+# stop the rename.
+test rename-table-of-main-keeps-a-temp-trigger-update-that-reads-a-column-of-a-subquery {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TABLE z(c);
+    INSERT INTO z VALUES (7);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT c FROM z); END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM main.u;
+}
+expect {
+    1|7
+}

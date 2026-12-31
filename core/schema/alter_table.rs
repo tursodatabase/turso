@@ -1744,12 +1744,13 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
             let frame = scope.command_frame(tbl_name, from.as_ref());
             let target_scope = scope.inside_command_target(tbl_name);
             scope.rename_command_target(tbl_name);
-            let expr_scope = from
-                .as_ref()
-                .map_or(target_scope, |from| {
+            let expr_scope = TableRenameScope {
+                in_command_expression: true,
+                ..from.as_ref().map_or(target_scope, |from| {
                     target_scope.inside_update_from_clause(from)
                 })
-                .with_frame(&frame);
+            }
+            .with_frame(&frame);
             for set in sets {
                 rewrite_expr_table_refs(&mut set.expr, expr_scope);
             }
@@ -1768,7 +1769,11 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
             ..
         } => {
             let frame = scope.command_frame(tbl_name, None);
-            let target_scope = scope.inside_command_target(tbl_name).with_frame(&frame);
+            let target_scope = TableRenameScope {
+                in_command_expression: true,
+                ..scope.inside_command_target(tbl_name)
+            }
+            .with_frame(&frame);
             scope.rename_command_target(tbl_name);
             rewrite_select_in_scope(select, scope);
             if let Some(ref mut upsert) = upsert {
@@ -1780,7 +1785,11 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
             where_clause,
         } => {
             let frame = scope.command_frame(tbl_name, None);
-            let target_scope = scope.inside_command_target(tbl_name).with_frame(&frame);
+            let target_scope = TableRenameScope {
+                in_command_expression: true,
+                ..scope.inside_command_target(tbl_name)
+            }
+            .with_frame(&frame);
             scope.rename_command_target(tbl_name);
             if let Some(ref mut wc) = where_clause {
                 rewrite_expr_table_refs(wc, target_scope);
@@ -3825,6 +3834,10 @@ struct TableRenameScope<'a> {
     /// that the INSERT did not insert: in the DO UPDATE clause of an upsert,
     /// see [Self::inside_do_update].
     excluded_names_row: bool,
+    /// Whether the scope is an expression of a trigger command outside its
+    /// subqueries, where [Self::note_column_of_kept_table] checks the column
+    /// names without a table name.
+    in_command_expression: bool,
 }
 
 /// The FROM items of one SELECT, or the table of a trigger command with the
@@ -3896,6 +3909,7 @@ impl<'a> TableRenameScope<'a> {
             ctes: None,
             ctes_known: true,
             excluded_names_row: false,
+            in_command_expression: false,
         }
     }
 
@@ -4713,6 +4727,42 @@ impl<'a> TableRenameScope<'a> {
         self.note_broken_name(format!("no such column: {name}"));
     }
 
+    /// Notes the column name `column` without a table name, in an expression
+    /// of a trigger command ([Self::in_command_expression]), when it names the
+    /// table of the command, or a FROM item of an UPDATE, that gets the new
+    /// name by its name ([ReadsRenamedTable::ByNameOnly]), and the renamed
+    /// table does not have the column. As SQLite checks the trigger after the
+    /// rename, the name then names no column, so the rename fails. A name in
+    /// double quotes is then a string, as in SQLite, so it does not stop the
+    /// rename.
+    fn note_column_of_kept_table(&self, column: &ast::Name) {
+        if !self.in_command_expression || self.kept_name.is_none() || column.quoted_with('"') {
+            return;
+        }
+        let (Some(frame), Some(tables)) = (self.frame, self.tables) else {
+            return;
+        };
+        let Some(renamed_columns) = tables.renamed().and_then(|table| table.columns.as_ref())
+        else {
+            return;
+        };
+        let column_name = normalize_ident(self.rules, column.as_str());
+        let found = find_from_item(
+            self.rules,
+            std::iter::once(frame.items.as_slice()),
+            None,
+            None,
+            &column_name,
+        );
+        if let FoundFromItem::Item(item) = found {
+            if item.renamed_table == ReadsRenamedTable::ByNameOnly
+                && !renamed_columns.contains(&column_name)
+            {
+                self.note_broken_name(format!("no such column: {}", column.as_str()));
+            }
+        }
+    }
+
     /// Notes `error`, the error of a name that the rename breaks, when the
     /// walk has noted no other one, see [rewrite_trigger_table_refs].
     fn note_broken_name(&self, error: String) {
@@ -4789,6 +4839,10 @@ impl crate::util::AstVisitor for OldNameItems<'_> {
 }
 
 fn rewrite_select_in_scope(select: &mut ast::Select, scope: TableRenameScope) {
+    let scope = TableRenameScope {
+        in_command_expression: false,
+        ..scope
+    };
     // The columns of the CTEs, as the view code finds them before the rename
     // changes the SELECT. Only a FROM item with the old name needs them, see
     // [TableRenameScope::item_of].
@@ -4967,6 +5021,7 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
                         scope.note_kept_name(Some(schema), tbl, column);
                     }
                 }
+                ast::Expr::Id(column) => scope.note_column_of_kept_table(column),
                 ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
                     rewrite_select_in_scope(select, scope);
                 }
