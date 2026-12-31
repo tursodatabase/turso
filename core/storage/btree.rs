@@ -1508,7 +1508,7 @@ impl BTreeCursor {
                 .get_column(col_name)
                 .expect("WITHOUT ROWID primary key column should exist");
             crate::types::KeyInfo {
-                sort_order: *order,
+                sort_order: table.stored_key_order(*order),
                 collation: column.collation(),
                 nulls_order: None,
             }

@@ -114,6 +114,7 @@ impl Connection {
         // create fresh schema as some objects can be deleted
         let mut fresh = self.db.new_schema()?;
         fresh.schema_version = cookie;
+        fresh.ignores_index_desc = header.ignores_index_desc();
 
         fresh.copy_table_valued_functions(&self.schema.read());
 

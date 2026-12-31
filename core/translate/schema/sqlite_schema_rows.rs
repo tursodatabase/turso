@@ -232,6 +232,7 @@ impl Catalog for SqliteCatalog {
     ) -> Result<Arc<Schema>> {
         let mut fresh = connection.db.new_schema()?;
         fresh.schema_version = stored.schema_cookie;
+        fresh.ignores_index_desc = stored.ignores_index_desc;
         fresh.add_table_valued_functions(stored.table_valued_functions);
         // The dialect state comes before the tables, because a table can have a column of
         // a type that only the dialect state has.

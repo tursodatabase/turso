@@ -693,6 +693,9 @@ pub struct Schema {
     #[cfg(feature = "conn_raw_api")]
     pub(crate) table_names_by_root_page: HashMap<i64, String>,
     pub schema_version: u32,
+    /// See [crate::storage::sqlite3_ondisk::DatabaseHeader::ignores_index_desc].
+    /// [Schema::add_btree_table] copies it to each table.
+    pub(crate) ignores_index_desc: bool,
     /// Statistics collected via ANALYZE for regular B-tree tables and indexes.
     pub analyze_stats: AnalyzeStats,
 
@@ -845,6 +848,7 @@ impl SchemaBuilder {
                 #[cfg(feature = "conn_raw_api")]
                 table_names_by_root_page,
                 schema_version: 0,
+                ignores_index_desc: false,
                 analyze_stats: AnalyzeStats::default(),
                 dropped_root_pages: HashSet::default(),
                 supports_namespaces: false,
@@ -2037,9 +2041,12 @@ impl Schema {
     pub fn add_btree_table(
         &mut self,
         namespace: NamespaceId,
-        table: Arc<BTreeTable>,
+        mut table: Arc<BTreeTable>,
     ) -> Result<()> {
         self.check_object_name_conflict(namespace, &table.name.key(), SchemaObjectType::Table)?;
+        if table.ignores_index_desc != self.ignores_index_desc {
+            Arc::make_mut(&mut table).ignores_index_desc = self.ignores_index_desc;
+        }
         let name = table.name.key();
         #[cfg(feature = "conn_raw_api")]
         self.table_names_by_root_page
@@ -2891,6 +2898,7 @@ impl Schema {
                 root_page: main_root,
                 columns: cols,
                 primary_key_columns: vec![],
+                ignores_index_desc: false,
                 primary_key_placement: None,
                 has_rowid: true,
                 is_strict: false,
@@ -4705,6 +4713,7 @@ impl TryClone for BTreeTable {
             root_page: self.root_page,
             name: self.name.clone(),
             primary_key_columns: self.primary_key_columns.try_clone()?,
+            ignores_index_desc: self.ignores_index_desc,
             primary_key_placement: self.primary_key_placement,
             columns: self.columns.try_clone()?,
             has_rowid: self.has_rowid,
@@ -4819,6 +4828,7 @@ impl TryClone for Schema {
             #[cfg(feature = "conn_raw_api")]
             table_names_by_root_page: self.table_names_by_root_page.try_clone()?,
             schema_version: self.schema_version,
+            ignores_index_desc: self.ignores_index_desc,
             analyze_stats: self.analyze_stats.clone(),
             supports_namespaces: self.supports_namespaces,
             default_namespaces: self.default_namespaces,
@@ -5473,7 +5483,11 @@ impl GeneratedColGraph {
 pub struct BTreeTable {
     pub root_page: i64,
     pub name: Ident,
+    /// The PRIMARY KEY columns, each with the order that the SQL declares.
+    /// [BTreeTable::stored_key_order] gives the order in the B-tree.
     pub primary_key_columns: Vec<(String, SortOrder)>,
+    /// Whether the database file ignores DESC in the keys of this table and its indexes.
+    ignores_index_desc: bool,
     /// Where the PRIMARY KEY is declared. None when the table has no PRIMARY KEY.
     pub(crate) primary_key_placement: Option<ConstraintPlacement>,
     columns: Vec<Column>,
@@ -5585,6 +5599,7 @@ impl BTreeTable {
             root_page,
             name: Ident::with_rules(name, rules),
             primary_key_columns,
+            ignores_index_desc: false,
             primary_key_placement,
             columns,
             has_rowid,
@@ -5611,6 +5626,16 @@ impl BTreeTable {
 
     pub(crate) fn columns_mut(&mut self) -> ColumnsMut<'_> {
         ColumnsMut { table: self }
+    }
+
+    /// The order in which the B-tree of this table's index, or of this WITHOUT ROWID table,
+    /// stores a key column that the SQL declares with the order `declared`.
+    pub(crate) fn stored_key_order(&self, declared: SortOrder) -> SortOrder {
+        if self.ignores_index_desc {
+            SortOrder::Asc
+        } else {
+            declared
+        }
     }
 
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
@@ -6872,6 +6897,7 @@ pub fn create_table(
         name: Ident::with_rules(tbl_name.to_string(), rules),
         has_rowid,
         primary_key_columns,
+        ignores_index_desc: false,
         primary_key_placement,
         has_autoincrement,
         columns: cols,
@@ -8156,6 +8182,7 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
         is_strict: false,
         has_autoincrement: false,
         primary_key_columns: try_vec![]?,
+        ignores_index_desc: false,
         primary_key_placement: None,
         columns,
         foreign_keys: try_vec![]?,
@@ -8562,7 +8589,7 @@ impl Index {
             primary_keys
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(table.name.rules(), col_name),
-                    order: *order,
+                    order: table.stored_key_order(*order),
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
                     collation,
@@ -8629,7 +8656,7 @@ impl Index {
             unique_cols
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(table.name.rules(), col.name.as_str()),
-                    order: *sort_order,
+                    order: table.stored_key_order(*sort_order),
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
                     collation,
@@ -9038,6 +9065,7 @@ mod tests {
             is_strict: false,
             has_autoincrement: false,
             primary_key_columns: vec![("nonexistent".to_string(), SortOrder::Asc)],
+            ignores_index_desc: false,
             primary_key_placement: Some(ConstraintPlacement::Table),
             columns,
             unique_sets: vec![],

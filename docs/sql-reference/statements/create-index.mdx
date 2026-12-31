@@ -31,7 +31,7 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] [schema-name.]index-name
 | `table-name` | The table to index. |
 | `column-or-expr` | A column name or an expression to include in the index. Multiple entries are separated by commas. |
 | `COLLATE collation-name` | An optional collation sequence applied to the indexed column (e.g. `NOCASE`). |
-| `ASC` / `DESC` | Sort direction for the indexed column. Default is `ASC`. |
+| `ASC` / `DESC` | Sort direction for the indexed column. Default is `ASC`. In a database file with schema format 1, 2 or 3, which SQLite before 3.7.10 made by default, `DESC` is ignored and the index is ascending, as in SQLite. `VACUUM` changes the file to schema format 4, where `DESC` applies. |
 | `NULLS FIRST` / `NULLS LAST` | Where NULL values are stored relative to non-NULL values in the index. Defaults to `NULLS FIRST` for `ASC` columns and `NULLS LAST` for `DESC` columns. See [NULL Ordering](#nulls-first-last). |
 | `WHERE filter-expression` | An optional filter that creates a partial index. Only rows matching the expression are included in the index. |
 

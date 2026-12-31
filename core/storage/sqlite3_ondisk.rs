@@ -369,6 +369,13 @@ impl DatabaseHeader {
     pub fn usable_space(self) -> usize {
         (self.page_size.get() as usize) - (self.reserved_space as usize)
     }
+
+    /// Whether the file stores each index column in ascending order, also a column that the
+    /// schema declares DESC. SQLite does this in schema formats 1 to 3. Format 0 is a file that
+    /// has no schema yet. The first CREATE TABLE changes it to 4.
+    pub(crate) fn ignores_index_desc(&self) -> bool {
+        matches!(self.schema_format.get(), 1..=3)
+    }
 }
 
 impl Default for DatabaseHeader {
