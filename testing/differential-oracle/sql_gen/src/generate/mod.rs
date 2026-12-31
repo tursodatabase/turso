@@ -17,7 +17,12 @@
 //! 2. Access configs via `generator.policy().<config_name>`
 //! 3. Never use hardcoded values for probabilities, ranges, or weights
 
-pub mod expr;
-pub mod literal;
-pub mod select;
+mod expr;
+mod fk_shapes;
+mod fk_trigger;
+mod foreign_key;
+mod literal;
+pub(crate) mod select;
 pub mod stmt;
+pub mod typed;
+mod upsert;

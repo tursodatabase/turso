@@ -1,0 +1,247 @@
+@database :memory:
+
+# SQLite binds a date and time function in a CHECK constraint, an index or a
+# generated column. A call fails when it reads the clock or the local time
+# zone (sqlite3NotPureFunc). Before, Turso refused 'now' in CREATE, accepted
+# it in a CHECK, and accepted a 'now' that came from a column value.
+
+test check-date-now {
+    CREATE TABLE t1(a CHECK(date('now') IS NOT NULL));
+    INSERT INTO t1 VALUES(1);
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test check-date-of-now-value {
+    CREATE TABLE t2(a CHECK(date(a) IS NOT NULL));
+    INSERT INTO t2 VALUES('now');
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test check-date-localtime {
+    CREATE TABLE t3(a CHECK(date(a, 'localtime') IS NOT NULL));
+    INSERT INTO t3 VALUES('2020-01-01');
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test check-date-now-with-bad-modifier {
+    CREATE TABLE t4(a, b CHECK(date('now', 'x') IS NULL));
+    INSERT OR IGNORE INTO t4 VALUES(1, 2);
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test index-key-date-of-now-value {
+    CREATE TABLE t5(a);
+    CREATE INDEX i5 ON t5(date(a));
+    INSERT INTO t5 VALUES('now');
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test partial-index-date-utc {
+    CREATE TABLE t6(a);
+    CREATE INDEX i6 ON t6(a) WHERE date(a, 'utc') > '2000';
+    INSERT INTO t6 VALUES('2020-01-01');
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test create-index-date-now-on-rows {
+    CREATE TABLE t7(a);
+    INSERT INTO t7 VALUES(1);
+    CREATE INDEX i7 ON t7(date('now'));
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test virtual-column-unixepoch-subsec {
+    CREATE TABLE t8(a, b AS (unixepoch('subsec')));
+    INSERT INTO t8(a) VALUES(1);
+    SELECT b FROM t8;
+}
+expect error {
+    ^non-deterministic use of unixepoch\(\) in a generated column$
+}
+
+test stored-column-strftime-now {
+    CREATE TABLE t9(a, b AS (strftime('%Y', 'now')) STORED);
+    INSERT INTO t9(a) VALUES(1);
+}
+expect error {
+    ^non-deterministic use of strftime\(\) in a generated column$
+}
+
+test virtual-column-timediff-now {
+    CREATE TABLE t10(a, b AS (timediff(a, 'now')));
+    INSERT INTO t10(a) VALUES('2020-01-01');
+    SELECT b FROM t10;
+}
+expect error {
+    ^non-deterministic use of timediff\(\) in a generated column$
+}
+
+# A call that does not read the clock or the time zone works.
+test schema-date-functions-without-clock {
+    CREATE TABLE t11(a CHECK(date(a, '+1 day') IS NOT NULL), b AS (date(a, 'start of month')));
+    CREATE INDEX i11 ON t11(julianday(a));
+    INSERT INTO t11(a) VALUES('2020-01-05');
+    SELECT b FROM t11;
+}
+expect {
+    2020-01-01
+}
+
+# As in SQLite, a CHECK constraint and the WHERE clause of a partial index are
+# coded as jumps. An AND or OR does not run an operand that cannot change its
+# result, so a date() call that would read the clock does not run.
+test check-or-skips-date-of-now-value {
+    CREATE TABLE t12(a CHECK(a = 'now' OR date(a) > '2000'));
+    INSERT INTO t12 VALUES('now');
+    UPDATE t12 SET a = 'now';
+    SELECT a FROM t12;
+}
+expect {
+    now
+}
+
+test check-is-not-null-or-skips-date {
+    CREATE TABLE t13(a CHECK(a IS NOT NULL OR date(a)));
+    INSERT INTO t13 VALUES('now');
+    SELECT a FROM t13;
+}
+expect {
+    now
+}
+
+# A CHECK passes when it is NULL. So when the left side of an OR is NULL, the
+# right side does not run.
+test check-null-or-skips-date {
+    CREATE TABLE t30(a, b, CHECK(b = 1 OR date(a) > '2000'));
+    INSERT INTO t30 VALUES('now', NULL);
+    SELECT a, b FROM t30;
+}
+expect {
+    now|
+}
+
+# NOT in a CHECK is coded as jumps too, so the AND inside it stops at its
+# false left side.
+test check-not-and-skips-date {
+    CREATE TABLE t31(a CHECK(NOT (a <> 'now' AND date(a) < '2000')));
+    INSERT INTO t31 VALUES('now');
+    SELECT a FROM t31;
+}
+expect {
+    now
+}
+
+# SQLite drops the operands of `x OR 1`, because the OR is always true.
+test check-or-true-skips-date {
+    CREATE TABLE t14(a CHECK(date(a) IS NOT NULL OR 1));
+    INSERT INTO t14 VALUES('now');
+    SELECT a FROM t14;
+}
+expect {
+    now
+}
+
+test check-upsert-or-skips-date {
+    CREATE TABLE t15(id INTEGER PRIMARY KEY, a CHECK(a = 'now' OR date(a) > '2000'));
+    INSERT INTO t15 VALUES(1, '2020-01-01');
+    INSERT INTO t15 VALUES(1, 'x') ON CONFLICT(id) DO UPDATE SET a = 'now';
+    SELECT a FROM t15;
+}
+expect {
+    now
+}
+
+test partial-index-or-skips-date {
+    CREATE TABLE t16(a, b);
+    CREATE INDEX i16 ON t16(b) WHERE a = 'now' OR date(a) > '2000';
+    INSERT INTO t16 VALUES('now', 1);
+    UPDATE t16 SET b = 2;
+    INSERT OR REPLACE INTO t16(rowid, a, b) VALUES(1, 'now', 3);
+    SELECT a, b FROM t16 WHERE a = 'now' OR date(a) > '2000';
+    DELETE FROM t16;
+    SELECT count(*) FROM t16;
+}
+expect {
+    now|3
+    0
+}
+
+test partial-index-and-skips-date {
+    CREATE TABLE t17(id INTEGER PRIMARY KEY, a, b);
+    CREATE UNIQUE INDEX i17 ON t17(b) WHERE a <> 'now' AND date(a) > '2000';
+    INSERT INTO t17 VALUES(1, 'now', 1);
+    INSERT INTO t17 VALUES(1, 'now', 2) ON CONFLICT(id) DO UPDATE SET b = 5;
+    SELECT a, b FROM t17;
+    PRAGMA integrity_check;
+}
+expect {
+    now|5
+    ok
+}
+
+# NOT in a partial index WHERE is coded as jumps, as in SQLite. A NULL left
+# side of the OR makes the OR true or NULL, and both skip the index entry, so
+# date() does not run.
+test partial-index-not-or-skips-date {
+    CREATE TABLE t18(a, b);
+    CREATE INDEX i18 ON t18(a) WHERE NOT (b = 1 OR date(a) > '2000');
+    INSERT INTO t18 VALUES('now', NULL);
+    SELECT a, b FROM t18;
+}
+expect {
+    now|
+}
+
+# CREATE INDEX checks the WHERE on each row that is already there. The AND
+# under NOT stops at its false left side.
+test partial-index-not-and-skips-date-on-create {
+    CREATE TABLE t19(a, b);
+    INSERT INTO t19 VALUES(1, 5);
+    CREATE INDEX i19 ON t19(a) WHERE NOT (b < 0 AND date('now') > '2000');
+    PRAGMA integrity_check;
+}
+expect {
+    ok
+}
+
+# date(*) is date() with no arguments, which reads the clock. Binding records
+# the kind of schema expression on the call with '*' too.
+test index-key-date-star {
+    CREATE TABLE t40(a);
+    CREATE INDEX i40 ON t40(date(*));
+    INSERT INTO t40 VALUES(1);
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test check-date-star {
+    CREATE TABLE t41(a, CHECK(date(*) IS NOT NULL));
+    INSERT INTO t41 VALUES(1);
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test virtual-column-date-star {
+    CREATE TABLE t42(a, b AS (date(*)));
+    INSERT INTO t42(a) VALUES(1);
+    SELECT b FROM t42;
+}
+expect error {
+    ^non-deterministic use of date\(\) in a generated column$
+}

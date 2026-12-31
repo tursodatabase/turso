@@ -9,6 +9,10 @@ on:
       - v*
   pull_request:
 
+# No job writes with GITHUB_TOKEN. publish asks for id-token itself.
+permissions:
+  contents: read
+
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: 10
@@ -206,8 +210,73 @@ jobs:
         run: npm install
         working-directory: examples/react-native
 
+      # React Native 0.83.1 downloads its prebuilt core, dependencies and
+      # Hermes tarballs (debug and release, about 206 MB) from Maven Central
+      # into Pods/*-artifacts with curl, and skips a file that exists
+      # (scripts/cocoapods/rncore.rb, rndependencies.rb and
+      # sdks/hermes-engine/hermes-utils.rb). CocoaPods downloads the Hermes
+      # debug tarball once more into its own cache. The rest of Pods is
+      # build input and is not cached. Only main saves, as for the Rust
+      # caches: pull requests do not add their own copies, and no entry that
+      # main or a tag restores comes from a pull request, even on a cache
+      # backend that does not keep branches apart.
+      - name: Restore React Native tarballs
+        id: rn-tarballs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            examples/react-native/ios/Pods/ReactNativeCore-artifacts
+            examples/react-native/ios/Pods/ReactNativeDependencies-artifacts
+            examples/react-native/ios/Pods/hermes-engine-artifacts
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-rn-tarballs-v1-${{ hashFiles('examples/react-native/package.json', 'examples/react-native/ios/Podfile.lock') }}
+
+      # React Native checks that its prebuilt artifacts exist on Maven
+      # Central with `curl -I` and plain curl downloads, on every run. When a
+      # check gets no answer, it does not fail: it falls back to building
+      # React Native, or Hermes from its GitHub main branch, from source, and
+      # pod install exits 0. So:
+      # - Every curl in this step reads $CURL_HOME/.curlrc, which bounds
+      #   each request, retries transient errors and keeps an HTTP error
+      #   page from being saved as a tarball.
+      # - An attempt passes only if it installed the prebuilt pods.
+      # - A failed attempt is tried again after a pause.
       - name: Install CocoaPods dependencies
-        run: bundle exec pod install
+        timeout-minutes: 25
+        env:
+          CURL_HOME: ${{ runner.temp }}/curl
+        run: |
+          mkdir -p "$CURL_HOME"
+          printf '%s\n' fail 'connect-timeout = 20' 'speed-limit = 1024' \
+            'speed-time = 60' 'retry = 3' retry-connrefused \
+            'proto-redir = "=https"' > "$CURL_HOME/.curlrc"
+
+          uses_prebuilt_pods() {
+            for pod in hermes-engine/Pre-built React-Core-prebuilt ReactNativeDependencies; do
+              if ! grep -q "^  - $pod " Pods/Manifest.lock; then
+                echo "::warning::pod install did not install the prebuilt $pod: a Maven Central check failed and React Native fell back to building from source."
+                return 1
+              fi
+            done
+          }
+
+          attempts=3
+          for attempt in $(seq "$attempts"); do
+            echo "::group::pod install, attempt $attempt of $attempts"
+            status=0
+            bundle exec pod install || status=$?
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ] && uses_prebuilt_pods; then
+              exit 0
+            fi
+            if [ "$attempt" -lt "$attempts" ]; then
+              delay=$((attempt * 60))
+              echo "::warning::pod install attempt $attempt of $attempts failed; trying again in $delay seconds."
+              sleep "$delay"
+            fi
+          done
+          echo "::error::pod install failed $attempts times. Open the groups of the attempts above for the cause."
+          exit 1
         working-directory: examples/react-native/ios
 
       - name: Verify xcframework
@@ -228,8 +297,46 @@ jobs:
             ONLY_ACTIVE_ARCH=YES
         working-directory: examples/react-native/ios
 
+      - name: Save React Native tarballs
+        if: github.ref == 'refs/heads/main' && steps.rn-tarballs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            examples/react-native/ios/Pods/ReactNativeCore-artifacts
+            examples/react-native/ios/Pods/ReactNativeDependencies-artifacts
+            examples/react-native/ios/Pods/hermes-engine-artifacts
+            ~/Library/Caches/CocoaPods
+          key: ${{ steps.rn-tarballs.outputs.cache-primary-key }}
+
+  # Packs the npm packages without publishing them. It does not wait for the
+  # tests, because a pull request publishes nothing. The publish job does wait.
+  package:
+    name: Package for npm
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    needs:
+      - build-ios
+      - build-android
+      - build-typescript
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: "./.github/shared/prepare-react-native-package"
+      - name: Pack
+        run: npm pack
+        working-directory: ${{ env.working-directory }}
+
+      - name: Upload package tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: bindings/react-native/*.tgz
+
   publish:
     name: Publish to npm
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs:
@@ -242,54 +349,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-
-      - name: Update npm
-        run: npm install -g npm@11
-
-      - name: Download iOS artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: ios-libs
-          path: bindings/react-native/libs/ios/
-
-      # One artifact per architecture; each holds libs/android/<abi>/ plus the
-      # same two headers, so merging them rebuilds the full libs/android.
-      - name: Download Android artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: android-libs-*
-          merge-multiple: true
-          path: bindings/react-native/libs/android/
-
-      - name: Download TypeScript build
-        uses: actions/download-artifact@v4
-        with:
-          name: typescript-build
-          path: bindings/react-native/lib/
-
-      - name: Install dependencies
-        run: npm install
-        working-directory: ${{ env.working-directory }}
-
-      - name: List package contents
-        run: |
-          echo "=== Package contents ==="
-          ls -la
-          echo "=== libs/ios ==="
-          ls -laR libs/ios/ || echo "No iOS libs"
-          echo "=== libs/android ==="
-          ls -laR libs/android/ || echo "No Android libs"
-          echo "=== lib (TypeScript) ==="
-          ls -laR lib/ || echo "No lib"
-        working-directory: ${{ env.working-directory }}
-
+      - uses: "./.github/shared/prepare-react-native-package"
       - name: Publish
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           if git log -1 --pretty=%B | grep "^Turso [0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
@@ -302,15 +363,3 @@ jobs:
             npm publish --dry-run
           fi
         working-directory: ${{ env.working-directory }}
-
-      - name: Publish (dry-run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: npm pack
-        working-directory: ${{ env.working-directory }}
-
-      - name: Upload package tarball
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: npm-package
-          path: bindings/react-native/*.tgz

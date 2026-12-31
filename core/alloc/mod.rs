@@ -23,9 +23,9 @@ pub use api::ApiAllocator;
 pub use api::{AllocError, Global, Layout};
 pub use arc::{try_arc_slice_from_slice, try_arc_slice_from_slice_in, ArcSlice};
 pub use backend::{set_allocator, SetAllocatorError, TursoAllocBackend};
-pub(crate) use collections::impl_try_clone_via_clone;
 #[cfg(nightly)]
 pub use collections::TursoFromIteratorIn;
+pub(crate) use collections::{impl_try_clone_via_clone, DropSpareRoom};
 pub use collections::{
     DynBox, DynBoxedSlice, DynVec, TryClone, TursoAllocExt, TursoBinaryHeapExt, TursoBoxExt,
     TursoFromIterator, TursoHashMapExt, TursoHashSetExt, TursoIteratorExt, TursoNewExt,
@@ -237,7 +237,7 @@ pub type VecDeque<T> = std::collections::VecDeque<T>;
 
 pub type BinaryHeap<T> = std::collections::BinaryHeap<T>;
 
-pub type LinkedList<T> = std::collections::LinkedList<T>;
+type LinkedList<T> = std::collections::LinkedList<T>;
 
 // TODO: design allocator-aware shared-pointer support that still preserves
 // shuttle's deterministic sync behavior.

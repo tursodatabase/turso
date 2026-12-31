@@ -102,3 +102,434 @@ test nested-shadowed-table-alias-same-column {
 expect {
     2
 }
+
+# A subquery can name the result aliases of the queries that enclose it.
+
+setup aliases {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    CREATE TABLE s(c);
+    INSERT INTO s VALUES (10), (30);
+    CREATE TABLE w(x);
+    INSERT INTO w VALUES (99);
+}
+
+@setup aliases
+test where-subquery-reads-outer-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = x);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test subquery-two-levels-down-reads-outer-alias {
+    SELECT a AS x FROM t
+    WHERE EXISTS (SELECT 1 FROM t u WHERE EXISTS (SELECT 1 FROM t v WHERE v.a = x));
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test outer-alias-of-expression {
+    SELECT a + b AS x FROM t WHERE EXISTS (SELECT 1 FROM s WHERE c > x * 5);
+}
+expect {
+    3
+}
+
+@setup aliases
+test outer-alias-of-rowid {
+    SELECT rowid AS r, a FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = r);
+}
+expect {
+    1|1
+}
+
+@setup aliases
+test inner-table-column-wins-over-outer-alias {
+    SELECT a AS b FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = b);
+}
+expect {
+}
+
+@setup aliases
+test own-alias-wins-over-outer-table-column {
+    SELECT b FROM t WHERE EXISTS (SELECT c AS b FROM s WHERE b = 10);
+}
+expect {
+    2
+    4
+}
+
+@setup aliases
+test own-alias-of-middle-query-wins-over-outer-table-column {
+    SELECT x FROM w WHERE EXISTS (SELECT a AS x FROM t WHERE EXISTS (SELECT 1 WHERE x = 1));
+}
+expect {
+    99
+}
+
+@setup aliases
+test select-list-subquery-cannot-read-alias {
+    SELECT a AS x, (SELECT x + 100) AS y FROM t;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test having-subquery-reads-outer-alias {
+    SELECT a AS x FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM t u WHERE u.a = x);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test group-by-subquery-reads-outer-alias {
+    SELECT a AS x FROM t GROUP BY (SELECT x) ORDER BY x;
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test order-by-subquery-reads-outer-alias {
+    SELECT a AS x FROM t ORDER BY (SELECT -x);
+}
+expect {
+    3
+    1
+}
+
+@setup aliases
+test join-on-subquery-reads-outer-alias {
+    SELECT t.a AS x FROM t JOIN t u ON EXISTS (SELECT 1 WHERE u.a = x);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test from-subquery-inside-exists-reads-outer-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT * FROM (SELECT x) WHERE 1);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test scalar-subquery-reads-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT count(*) FROM s WHERE c > x) = 2;
+}
+expect {
+    1
+    3
+}
+
+# Like SQLite, the enclosing query computes the aggregate of an alias that a
+# subquery reads, once for each group.
+@setup aliases
+test having-subquery-reads-aggregate-alias {
+    SELECT count(*) AS n FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM t u WHERE u.a = n);
+}
+expect {
+    1
+    1
+}
+
+@setup aliases
+test having-subquery-reads-alias-of-an-aggregate-of-a-column {
+    SELECT sum(a) AS s FROM t GROUP BY b HAVING (SELECT s) > 1;
+}
+expect {
+    3
+}
+
+@setup aliases
+test order-by-subquery-reads-alias-of-an-aggregate-of-a-column {
+    SELECT b, sum(a) AS s FROM t GROUP BY b ORDER BY (SELECT -s);
+}
+expect {
+    4|3
+    2|1
+}
+
+# A query computes no aggregate for its WHERE clause.
+@setup aliases
+test where-subquery-reading-alias-of-an-aggregate-is-an-error {
+    SELECT sum(a) AS s FROM t WHERE (SELECT s) > 1;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup aliases
+test from-subquery-of-scalar-subquery-reads-outer-alias {
+    SELECT a * 2 AS k FROM t WHERE (SELECT x FROM (SELECT k AS x)) > 3;
+}
+expect {
+    6
+}
+
+# SQLite binds the GROUP BY and ORDER BY of each SELECT without the enclosing
+# queries (resolve.c: "The ORDER BY and GROUP BY clauses may not refer to
+# terms in outer queries"), so they cannot name an alias of an enclosing query.
+@setup aliases
+test subquery-order-by-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY x) = 10;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-order-by-expression-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY abs(c - x)) = 10;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-of-subquery-order-by-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY (SELECT x)) = 10;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-group-by-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT max(c) FROM s GROUP BY x) = 30;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-order-by-reads-own-alias {
+    SELECT a AS x FROM t WHERE (SELECT c AS x FROM s ORDER BY x) = 10;
+}
+expect {
+    1
+    3
+}
+
+# The ORDER BY of a query with one aggregate row is dropped, but its names are
+# still bound, so a subquery there that names no column is an error.
+@setup aliases
+test order-by-subquery-of-single-row-aggregate-names-unknown-column {
+    SELECT count(*) FROM t ORDER BY (SELECT nosuch);
+}
+expect error {
+    no such column: nosuch
+}
+
+# A subquery in the WHERE clause of a query with a window function can name
+# an alias of the result columns.
+@setup aliases
+test where-subquery-of-window-query-reads-alias {
+    SELECT a AS k, row_number() OVER () FROM t WHERE (SELECT k) = 1;
+}
+expect {
+    1|1
+}
+
+setup subquery_aliases {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5);
+    CREATE TABLE r(a);
+    INSERT INTO r VALUES (1), (2), (3), (4), (5), (6);
+}
+
+# A subquery can name an alias whose value is itself a subquery.
+@setup subquery_aliases
+test where-subquery-reads-alias-of-a-constant-subquery {
+    SELECT (SELECT 7) AS q FROM t WHERE (SELECT q) = 7;
+}
+expect {
+    7
+    7
+}
+
+@setup subquery_aliases
+test where-subquery-reads-alias-of-a-correlated-subquery {
+    SELECT (SELECT b) AS q FROM t WHERE (SELECT q) = 10;
+}
+expect {
+    10
+}
+
+@setup subquery_aliases
+test order-by-subquery-reads-alias-of-a-correlated-subquery {
+    SELECT (SELECT b) AS q FROM t ORDER BY (SELECT -q);
+}
+expect {
+    20
+    10
+}
+
+@setup subquery_aliases
+test order-by-subquery-reads-alias-of-a-constant-subquery {
+    SELECT (SELECT 7) AS q FROM t ORDER BY (SELECT q);
+}
+expect {
+    7
+    7
+}
+
+@setup subquery_aliases
+test where-subquery-reads-alias-of-an-in-subquery {
+    SELECT a IN (SELECT x FROM u) AS q FROM t WHERE (SELECT q) = 0;
+}
+expect {
+    0
+    0
+}
+
+@setup subquery_aliases
+test where-subquery-reads-alias-of-a-row-value-comparison {
+    SELECT (SELECT 1, 2) = (1, 2) AS q FROM t WHERE (SELECT q);
+}
+expect {
+    1
+    1
+}
+
+@setup subquery_aliases
+test same-subquery-in-result-and-group-by {
+    SELECT (SELECT 1) FROM t GROUP BY (SELECT 1);
+}
+expect {
+    1
+}
+
+@setup subquery_aliases
+test correlated-subquery-next-to-a-window-function {
+    SELECT a, (SELECT x FROM u WHERE x > a), row_number() OVER (ORDER BY a) FROM t;
+}
+expect {
+    1|5|1
+    2|5|2
+}
+
+@setup subquery_aliases
+test window-order-by-holds-a-subquery {
+    SELECT a, sum(a) OVER (ORDER BY (SELECT a)) FROM t;
+}
+expect {
+    1|1
+    2|3
+}
+
+# Each use of an alias whose value is a subquery evaluates the subquery again,
+# as SQLite copies the expression, so the two random() values differ.
+@setup subquery_aliases
+test each-use-of-a-subquery-alias-evaluates-it-again {
+    SELECT count(*) FROM (SELECT (SELECT random()) AS q FROM r WHERE (SELECT q) = q);
+}
+expect {
+    0
+}
+
+@setup subquery_aliases
+test each-use-of-a-correlated-subquery-alias-evaluates-it-again {
+    SELECT count(*) FROM (SELECT (SELECT random() FROM r AS r2 WHERE r2.a = r.a) AS q FROM r WHERE q = q);
+}
+expect {
+    0
+}
+
+setup grouped_alias_of_subquery {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 1), (1, 5), (2, 3), (2, 10);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (1), (2);
+}
+
+# SQLite's resolveAlias moves the aggregates of a copied alias into the query
+# that names the alias, but not the aggregates in the subqueries of the copy.
+# Such an aggregate is computed by no query, which is an error.
+@setup grouped_alias_of_subquery
+test order-by-subquery-reads-alias-of-a-subquery-with-an-outer-aggregate {
+    SELECT a, (SELECT sum(t.b)) AS s FROM t GROUP BY a ORDER BY (SELECT s FROM u LIMIT 1) DESC;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup grouped_alias_of_subquery
+test having-exists-reads-alias-of-a-subquery-with-an-outer-aggregate {
+    SELECT a, (SELECT sum(t.b)) AS s FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM u WHERE x * 7 < s);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup grouped_alias_of_subquery
+test having-subquery-reads-alias-of-a-subquery-with-an-outer-aggregate {
+    SELECT (SELECT sum(t.b)) AS s FROM t HAVING (SELECT s + 0 FROM u LIMIT 1) > 7;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup grouped_alias_of_subquery
+test subquery-reads-alias-of-a-nested-subquery-with-an-outer-aggregate {
+    SELECT (SELECT (SELECT sum(t.b)) AS s FROM u ORDER BY (SELECT s FROM u AS u2 LIMIT 1)) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# The query of the alias computes an aggregate outside a subquery.
+@setup grouped_alias_of_subquery
+test order-by-subquery-reads-alias-of-an-aggregate {
+    SELECT a, sum(b) AS s FROM t GROUP BY a ORDER BY (SELECT s FROM u LIMIT 1) DESC;
+}
+expect {
+    2|13
+    1|6
+}
+
+# The subquery computes its own aggregate.
+@setup grouped_alias_of_subquery
+test order-by-subquery-reads-alias-of-a-subquery-with-its-own-aggregate {
+    SELECT a, (SELECT sum(u.x + t.a) FROM u) AS s FROM t GROUP BY a ORDER BY (SELECT s FROM u LIMIT 1) DESC;
+}
+expect {
+    2|7
+    1|5
+}
+
+# The same name in the same query is not a copy into a subquery.
+@setup grouped_alias_of_subquery
+test order-by-reads-alias-of-a-subquery-with-an-outer-aggregate {
+    SELECT a, (SELECT sum(t.b)) AS s FROM t GROUP BY a ORDER BY s + 0 DESC;
+}
+expect {
+    2|13
+    1|6
+}
+
+# EXISTS never evaluates its result columns, so SQLite makes no code for the
+# copy there.
+@setup grouped_alias_of_subquery
+test exists-columns-read-alias-of-a-subquery-with-an-outer-aggregate {
+    SELECT a, (SELECT sum(t.b)) AS s FROM t GROUP BY a HAVING EXISTS (SELECT (SELECT s) FROM u);
+}
+expect {
+    1|6
+    2|13
+}

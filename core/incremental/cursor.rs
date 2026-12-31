@@ -153,6 +153,10 @@ impl CursorTrait for MaterializedViewCursor {
         self.btree_cursor.record_payload()
     }
 
+    fn payload_equals(&mut self, payload: &[u8]) -> IOResultOr<bool> {
+        self.btree_cursor.payload_equals(payload)
+    }
+
     fn seek(&mut self, key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
         if matches!(key, SeekKey::IndexKey(_)) {
             return Err(index_seek_error());
@@ -218,6 +222,10 @@ impl CursorTrait for MaterializedViewCursor {
 
     fn set_has_record(&mut self, has_record: bool) {
         self.btree_cursor.set_has_record(has_record)
+    }
+
+    fn clear_position(&mut self) {
+        self.btree_cursor.clear_position()
     }
 
     fn index_info(&self) -> Option<&Arc<IndexInfo>> {
@@ -541,6 +549,8 @@ mod tests {
         }
 
         fn set_has_record(&mut self, _has_record: bool) {}
+
+        fn clear_position(&mut self) {}
 
         fn index_info(&self) -> Option<&Arc<IndexInfo>> {
             Some(&self.index_info)

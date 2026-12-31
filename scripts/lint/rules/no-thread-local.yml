@@ -1,0 +1,51 @@
+# Refuses thread_local! outside tests. One thread runs the statements of many
+# databases and sessions, so what a thread_local! keeps goes from one of them
+# to the next, and its memory stays after the database is closed.
+#
+# State of a database belongs in Database, state of a session in Connection or
+# in the session of the PostgreSQL frontend.
+#
+# An exception needs a comment above the macro that says why the state can be
+# shared, and then this line:
+#   // ast-grep-ignore: no-thread-local
+id: no-thread-local
+language: rust
+severity: error
+message: "Keep this state in the database, the connection or the statement. A thread runs many databases, and they all share a thread_local!. See scripts/lint/rules/no-thread-local.yml."
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+  - "**/benches/**"
+  - testing/**
+  - perf/**
+rule:
+  all:
+    - kind: macro_invocation
+    - has:
+        field: macro
+        regex: (^|::)thread_local$
+    - not:
+        matches: test-only
+    - not:
+        inside:
+          stopBy: end
+          matches: test-only
+utils:
+  # An item right after #[test], #[cfg(test)] or #[cfg(all(.., test, ..))], with other attributes or
+  # comments between.
+  test-only:
+    follows:
+      stopBy:
+        not:
+          any:
+            - kind: attribute_item
+            - kind: line_comment
+            - kind: block_comment
+      kind: attribute_item
+      any:
+        - regex: ^#\[(\w+::)*test[\](]
+        - regex: ^#\[cfg\(test\)\]$
+        # `test` is an argument of all() itself, not of a not() or any() in it.
+        - regex: ^#\[cfg\(all\((([^()]|\([^()]*\))*,)?\s*test\s*[,)]

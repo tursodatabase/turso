@@ -1,39 +1,39 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn};
-use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, DropIndex};
+use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
+use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
-use crate::function::Func;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
+use crate::schema::ident::Ident;
 use crate::schema::{
     Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
 };
 use crate::sync::Arc;
 use crate::translate::{
     catalog::CatalogContext,
-    collate::{key_collation, CollationSeq, TextCollation},
+    collate::{CollationSeq, TextCollation},
     emitter::Resolver,
-    expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
+    expr::emit_typed_constraint_values_output,
     expr::{
-        bind_and_rewrite_expr, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, BindingBehavior, ConditionMetadata, WalkControl,
+        bind_self_reference, bound_to_table, emit_stored_column, emit_table_column, translate_expr,
+        translate_jump_if_not_true, unwrap_parens, walk_expr_mut, ConditionKind, SelfReference,
+        WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
+    stored_names::statement_with_call_schemas,
 };
-use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
-use crate::vdbe::insn::{to_u32, ClearBtreeCount, Cookie};
-use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
+use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie};
+use crate::{bail_parse_error, LimboError, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
-        is_deterministic_schema_function_call, BTreeTable, Index, IndexColumn, PseudoCursorType,
-        SchemaObjectType,
+        BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
     },
     storage::pager::CreateBTreeFlags,
-    util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::normalize_ident,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
         insn::{IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
@@ -83,26 +83,31 @@ fn validate(
     if tbl_name.eq_ignore_ascii_case("sqlite_sequence") {
         crate::bail_parse_error!("table sqlite_sequence may not be indexed");
     }
-    if (is_reserved_object_name(connection.dialect().supports_namespaces(), idx_name)
-        || RESERVED_TABLE_PREFIXES
-            .iter()
-            .any(|prefix| tbl_name.starts_with(prefix)))
+    if (is_reserved_object_name(
+        connection.dialect().facts().schema.supports_namespaces,
+        idx_name,
+    ) || RESERVED_TABLE_PREFIXES
+        .iter()
+        .any(|prefix| tbl_name.starts_with(prefix)))
         && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            original_idx_name
-        );
+        return Err(connection.dialect().refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: &original_idx_name.to_string(),
+            },
+        ));
     }
     Ok(())
 }
 
-pub fn translate_create_index(
+pub(super) fn translate_create_index(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
     stmt: ast::Stmt,
+    input: &str,
 ) -> crate::Result<()> {
+    program.flags.set_checks_existing_rows(true);
     let written_stmt = stmt.clone();
     let ast::Stmt::CreateIndex {
         unique,
@@ -137,8 +142,11 @@ pub fn translate_create_index(
         None => resolver.resolve_existing_table_named(original_tbl_name.as_str())?,
     };
     let database_id = namespace.database_id;
-    let idx_name = normalize_ident(original_idx_name.name.as_str());
-    let tbl_name = normalize_ident(original_tbl_name.as_str());
+    let idx_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        original_idx_name.name.as_str(),
+    );
+    let tbl_name = normalize_ident(resolver.schema().ident_rules(), original_tbl_name.as_str());
 
     validate(
         &tbl_name,
@@ -151,8 +159,7 @@ pub fn translate_create_index(
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     if schema::relation_name_is_taken(resolver, namespace, &idx_name, if_not_exists)? {
         return Ok(());
@@ -167,7 +174,11 @@ pub fn translate_create_index(
         if if_not_exists {
             return Ok(());
         }
-        crate::bail_parse_error!("index {} already exists", original_idx_name.name.as_str());
+        crate::bail_error!(
+            DuplicateTable,
+            "index {} already exists",
+            original_idx_name.name.as_str()
+        );
     }
     // Materialized views store their rows in a real table btree (so plain
     // reads can use get_table() below like any other table), but writes to
@@ -190,7 +201,12 @@ pub fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
+        crate::bail_error!(
+            UndefinedTable,
+            "no such table: {}.{}",
+            db_name,
+            original_tbl_name.as_str()
+        );
     };
     let Some(tbl) = table.btree() else {
         crate::bail_parse_error!("virtual tables may not be indexed");
@@ -198,73 +214,81 @@ pub fn translate_create_index(
     if !tbl.has_rowid {
         bail_parse_error!("CREATE INDEX on WITHOUT ROWID tables is not supported");
     }
-    // Not checked when the schema loads or when a nested statement such as VACUUM
-    // replays the stored schema, so databases that already have such an index keep
-    // working.
-    let reject_qualified_columns_in_db = (!resolver
-        .catalog
-        .dialect
-        .allows_qualified_columns_in_index_terms()
-        && !connection.is_nested_stmt())
-    .then_some(db_name.as_str());
+    // As in SQLite's sqlite3CreateIndex, the WHERE clause is checked before the
+    // indexed terms. The terms are not checked when a nested statement such as
+    // VACUUM replays the stored schema, so databases where older Turso versions
+    // stored an index with a qualified column keep working.
+    // The stored index text keeps the typer's function choices from the binds below.
+    resolver.typing.keep_written_calls();
+    let bind = |expr: &Expr, kind: SelfReference| {
+        let mut expr = expr.clone();
+        bind_self_reference(
+            &mut expr,
+            &table,
+            TableInternalId::SELF_TABLE,
+            namespace,
+            kind,
+            resolver,
+        )
+        .map(|()| expr)
+    };
+    let bound_where_clause = where_clause
+        .as_deref()
+        .map(|expr| bind(expr, SelfReference::PartialIndexWhere))
+        .transpose()?;
+    let mut bound_terms = Vec::new();
+    for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
+        let (_, base_expr) = extract_collation(&term.expr)?;
+        // SQLite's sqlite3StringToId: a string alone names a column.
+        let mut expr = match base_expr {
+            Expr::Literal(ast::Literal::String(name)) => {
+                Expr::Id(ast::Name::exact(crate::util::dequote(name).into_owned()))
+            }
+            // The key's own COLLATE is no part of the expression, as in PostgreSQL's IndexElem.
+            _ => match term.expr.as_ref() {
+                Expr::Collate(key, _) => key.as_ref().clone(),
+                key => key.clone(),
+            },
+        };
+        bind_self_reference(
+            &mut expr,
+            &table,
+            TableInternalId::SELF_TABLE,
+            namespace,
+            SelfReference::IndexExpression,
+            resolver,
+        )?;
+        bound_terms.push(expr);
+    }
+    // As in PostgreSQL's DefineIndex, the WHERE clause is checked first, and
+    // both are checked only when all the names are bound.
+    let predicate = bound_where_clause
+        .iter()
+        .map(|expr| (expr, SelfReference::PartialIndexWhere));
+    let terms = bound_terms
+        .iter()
+        .map(|expr| (expr, SelfReference::IndexExpression));
+    for (expr, kind) in predicate.chain(terms) {
+        crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
+    }
     let columns = resolver.with_schema(database_id, |schema| {
         resolve_sorted_columns_with_catalog(
             &tbl,
             &columns,
             Some(&resolver.catalog),
-            reject_qualified_columns_in_db,
             schema,
-            resolver.catalog.symbol_table,
+            resolver.catalog.dialect.as_ref(),
         )
     })?;
 
-    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-    for expr in columns.iter().filter_map(|col| col.expression()) {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            expr,
-            &tbl,
-            resolver,
-            crate::translate::collate::INDEX_EXPRESSION_NOT_IMMUTABLE,
-        )?;
-    }
-    if let Some(where_clause) = &where_clause {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            where_clause,
-            &tbl,
-            resolver,
-            crate::translate::collate::INDEX_PREDICATE_NOT_IMMUTABLE,
-        )?;
-    }
-
-    // Block CREATE INDEX on STRUCT/UNION columns, on types that can't be sorted
-    // and on lossy types
-    for col in &columns {
+    // Refuse a key that the index cannot order.
+    for (position, col) in columns.iter().enumerate() {
+        check_typed_index_key(col, bound_terms.get(position), &tbl, resolver)?;
         // A table column, including a virtual generated column. `col.expr` also
         // holds a virtual generated column's expression, so it cannot tell.
+        // `col.collation` is the order of the key, with its COLLATE.
         if col.expression().is_none() {
-            if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                if let Some(type_def) = resolver
-                    .schema()
-                    .get_type_def(&column.ty_str, tbl.is_strict)
-                {
-                    if type_def.is_struct() || type_def.is_union() {
-                        bail_parse_error!(
-                            "cannot create index on STRUCT/UNION column '{}'",
-                            col.name
-                        );
-                    }
-                    if column.type_ordering().is_none() && !type_def.is_sortable() {
-                        bail_parse_error!(
-                            "cannot create index on column '{}' of type '{}': type does not declare OPERATOR '<'",
-                            col.name,
-                            type_def.name
-                        );
-                    }
-                }
-                resolver
-                    .schema()
-                    .check_column_can_be_key(column, tbl.is_strict)?;
-            }
+            check_index_key_order(&col.collation, program.is_mvcc_enabled())?;
         }
     }
 
@@ -287,7 +311,7 @@ pub fn translate_create_index(
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),
                 &IndexMethodConfiguration {
-                    table_name: tbl.name.clone(),
+                    table_name: tbl.name.key(),
                     index_name: idx_name.clone(),
                     columns: columns.try_clone()?,
                     parameters,
@@ -295,9 +319,24 @@ pub fn translate_create_index(
             )?);
         }
     }
+    let bound = BoundIndexExpressions {
+        keys: columns
+            .iter()
+            .map(|c| {
+                c.expression()
+                    .map(|expr| bind(expr, SelfReference::IndexExpression))
+                    .transpose()
+            })
+            .try_collect::<crate::Result<_>>()??,
+        where_clause: bound_where_clause,
+    };
     let idx = Arc::new(Index {
-        name: idx_name.clone(),
-        table_name: tbl.name.clone(),
+        // The name as the statement wrote it, as in SQLite.
+        name: Ident::with_rules(
+            original_idx_name.name.as_str().to_string(),
+            tbl.name.rules(),
+        ),
+        table_name: tbl.name.key(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
         columns,
         unique,
@@ -305,21 +344,13 @@ pub fn translate_create_index(
         has_rowid: tbl.has_rowid,
         // store the *original* where clause, because we need to rewrite it
         // before translating, and it cannot reference a table alias
-        where_clause: where_clause.clone(),
+        where_clause,
+        prefilter: None,
         index_method: index_method.clone(),
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
+        bound: Some(Box::new(bound)),
     });
-
-    if !idx.validate_where_expr(&table, resolver) {
-        crate::bail_parse_error!(
-            "Error: cannot use aggregate, window functions or reference other tables in WHERE clause of CREATE INDEX:\n {}",
-            where_clause
-                .as_ref()
-                .expect("where expr has to exist in order to fail")
-                .to_string()
-        );
-    }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     cmd_context.alloc_sqlite_schema_cursor(program);
@@ -342,6 +373,8 @@ pub fn translate_create_index(
         });
     }
 
+    // A schema load has no search path, so the text qualifies each user function.
+    let input = statement_with_call_schemas(input, resolver)?;
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
@@ -351,7 +384,10 @@ pub fn translate_create_index(
             written_name: &original_idx_name.name,
             table: &tbl_name,
             written_table: &original_tbl_name,
+            declared_table: tbl.name.as_str(),
             statement: &written_stmt,
+            input: &input,
+            index: &idx,
             root_reg: root_page_reg,
         }),
     )?;
@@ -375,7 +411,10 @@ pub fn translate_create_index(
         p5: 0,
     });
     // Parse the schema table to get the index root page and add new index to Schema
-    let escaped_idx_name = escape_sql_string_literal(&resolver.mangle_name(namespace, &idx_name));
+    // The row of the index has the name as the statement wrote it.
+    let escaped_idx_name = escape_sql_string_literal(
+        &resolver.mangle_name(namespace, original_idx_name.name.as_str()),
+    );
     let parse_schema_where_clause = format!("name = '{escaped_idx_name}' AND type = 'index'");
     program.emit_insn(Insn::ParseSchema {
         db: database_id,
@@ -384,6 +423,70 @@ pub fn translate_create_index(
     });
     cmd_context.close_sqlite_schema_cursor(program);
 
+    Ok(())
+}
+
+/// Fails when the expression key `key` of an index on `table` does not sort by its stored value
+/// in the typed dialect. `bound` is the bound key expression, without the key's COLLATE.
+// FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
+// its type's default btree comparison function. The index would need to keep the type.
+pub(crate) fn check_typed_index_key(
+    key: &IndexColumn,
+    bound: Option<&Expr>,
+    table: &BTreeTable,
+    resolver: &Resolver,
+) -> crate::Result<()> {
+    if key.expression().is_none() {
+        // check_index_key_column_type checks the column's type.
+        return Ok(());
+    }
+    // An internal statement, such as a schema copy, binds no key. The schema checks it on read.
+    let Some(bound) = bound else {
+        return Ok(());
+    };
+    let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
+    // An untyped key sorts by its stored value.
+    let Some(mut ty) = context.dialect_type(bound)? else {
+        return Ok(());
+    };
+    let typer = resolver.catalog.typer();
+    if let Some(collation) = key.explicit_collation() {
+        ty = typer.type_with_collation(ty, collation)?;
+    }
+    crate::translate::collate::engine_order_collation(
+        typer,
+        ty,
+        crate::dialect::KeyRequirement::Order,
+    )?;
+    Ok(())
+}
+
+/// Fails when the dialect does not index values of the type of the table
+/// column `column`, or when the index cannot keep keys in the type's order.
+/// - `mvcc`: the database is in MVCC journal mode.
+pub(super) fn check_index_key_column_type(
+    column: &Column,
+    resolver: &Resolver,
+    mvcc: bool,
+) -> crate::Result<()> {
+    // A typed key orders with its type's default btree comparison function
+    // ([crate::dialect::DialectTyper::key_order]). A type without one, like xml, cannot be a key.
+    let order = column.key_collation(
+        resolver.catalog.typer_if_any(),
+        crate::dialect::KeyRequirement::Order,
+    )?;
+    check_index_key_order(&order, mvcc)
+}
+
+/// Fails when the index cannot keep keys in the order `order`.
+/// - `mvcc`: the database is in MVCC journal mode.
+fn check_index_key_order(order: &CollationSeq, mvcc: bool) -> crate::Result<()> {
+    // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
+    // refuse a typed key unless [crate::dialect::DialectCompareFunc::infallible] is true.
+    // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
+    if mvcc && matches!(order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
+        return Err(crate::translate::collate::no_native_comparison_error());
+    }
     Ok(())
 }
 
@@ -423,8 +526,8 @@ fn stored_index_of_namespace(
 /// `clear_existing_root` so the existing b-tree is emptied only after all replacement
 /// records have been collected and sorted. Statement journaling is therefore required
 /// around REINDEX callers so any later refill error restores the original index b-tree.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_refill_index(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn emit_refill_index(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -444,7 +547,7 @@ pub(crate) fn emit_refill_index(
         column_count: tbl.columns().len(),
     }));
     let columns = &idx.columns;
-    let tbl_name = normalize_ident(tbl.name.as_str());
+    let tbl_name = tbl.name.key();
 
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
@@ -454,7 +557,7 @@ pub(crate) fn emit_refill_index(
             }),
             unmatched_right_rows_plan: None,
             table: Table::BTree(tbl.clone()),
-            identifier: tbl_name,
+            identifier: tbl_name.into(),
             has_alias: false,
             internal_id: table_ref,
             join_info: None,
@@ -465,10 +568,13 @@ pub(crate) fn emit_refill_index(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
-    let where_clause = idx.bind_where_expr(Some(&mut table_references), resolver)?;
+    let where_clause = idx
+        .bound_where_clause()
+        .map(|where_clause| bound_to_table(where_clause, table_ref));
 
     if idx
         .index_method
@@ -498,32 +604,27 @@ pub(crate) fn emit_refill_index(
         let mut skip_row_label = None;
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
+                ConditionKind::Clause,
+                label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
 
         let start_reg = program.alloc_registers(columns.len() + 1);
-        for (i, col) in columns.iter().enumerate() {
+        for i in 0..columns.len() {
             emit_index_column_value_from_cursor(
                 program,
                 resolver,
                 &mut table_references,
                 table_cursor_id,
                 tbl,
-                col,
+                idx,
+                i,
                 start_reg + i,
             )?;
         }
@@ -537,7 +638,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.clone()),
+            index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
         });
 
@@ -560,15 +661,23 @@ pub(crate) fn emit_refill_index(
         });
         program.preassign_label_to_next_insn(loop_end_label);
     } else {
+        // The rowid is the last key of the sort, as in SQLite. Then the records
+        // come out of the sorter in the exact order of the index, and each one
+        // goes to the end of the index.
         let order_collations_nulls = idx
             .columns
             .iter()
-            .map(|c| (c.order, c.collation, c.nulls_order))
+            .map(|c| (c.order, c.collation.clone(), c.nulls_order))
+            .chain(std::iter::once((
+                SortOrder::Asc,
+                CollationSeq::for_internal_values(),
+                None,
+            )))
             .try_collect()?;
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
                 cursor_id: sorter_cursor_id,
-                columns: columns.len(),
+                columns: columns.len() + 1,
                 order_collations_nulls,
             }),
         });
@@ -598,32 +707,27 @@ pub(crate) fn emit_refill_index(
         let mut skip_row_label = None;
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
+                ConditionKind::Clause,
+                label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
 
         let start_reg = program.alloc_registers(columns.len() + 1);
-        for (i, col) in columns.iter().enumerate() {
+        for i in 0..columns.len() {
             emit_index_column_value_from_cursor(
                 program,
                 resolver,
                 &mut table_references,
                 table_cursor_id,
                 tbl,
-                col,
+                idx,
+                i,
                 start_reg + i,
             )?;
         }
@@ -637,7 +741,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.clone()),
+            index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::SorterInsert {
@@ -691,11 +795,31 @@ pub(crate) fn emit_refill_index(
                 num_regs: columns.len(),
                 pc_when_nonequal: goto_label,
             });
+            // SQLite's message names only the columns, so the program reads the
+            // key only for a dialect that shows the values.
+            let constraint_info = if resolver.facts().writes.constraint_errors_show_values {
+                // The pseudo cursor still reads the previous record, which has
+                // the same key as the current record.
+                let key_start = program.alloc_registers(columns.len());
+                for i in 0..columns.len() {
+                    program.emit_column_or_rowid(pseudo_cursor_id, i, key_start + i);
+                }
+                let mut info = ConstraintInfo::unique_index(
+                    namespace.id,
+                    tbl,
+                    idx,
+                    key_start..key_start + columns.len(),
+                );
+                emit_typed_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
+                Some(Box::new(info))
+            } else {
+                None
+            };
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                constraint_info,
                 err_code: SQLITE_CONSTRAINT_UNIQUE,
                 description: format_unique_violation_desc(tbl, idx),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(label_after_sorter_compare);
@@ -717,7 +841,10 @@ pub(crate) fn emit_refill_index(
             record_reg: content_reg,
             unpacked_start: None,
             unpacked_count: None,
-            flags: IdxInsertFlags::new().use_seek(false),
+            // The key of a backing_btree index has no rowid, so two records can
+            // have equal keys. The seek of the insert finds the first one, and
+            // the insert replaces it.
+            flags: IdxInsertFlags::new().append(!idx.is_backing_btree_index()),
         });
         program.emit_insn(Insn::SorterNext {
             cursor_id: sorter_cursor_id,
@@ -738,7 +865,7 @@ type ReindexTarget = (NamespaceRef, Arc<BTreeTable>, Arc<Index>);
 /// resolution accepts SQLite's all-index, collation-name, table-name, and
 /// index-name forms, then emits a destructive clear-plus-refill program for
 /// each resolved index.
-pub fn translate_reindex(
+pub(super) fn translate_reindex(
     name: Option<QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -747,6 +874,7 @@ pub fn translate_reindex(
     if connection.mvcc_enabled() {
         bail_parse_error!("REINDEX is not supported in MVCC mode");
     }
+    program.flags.set_checks_existing_rows(true);
 
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
@@ -755,15 +883,11 @@ pub fn translate_reindex(
     if targets.is_empty() {
         return Ok(());
     }
-    if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode");
-    }
 
     let mut write_databases = Vec::new();
     for (namespace, _, _) in &targets {
         if !write_databases.contains(&namespace.database_id) {
-            let schema_cookie = resolver.with_schema(namespace.database_id, |s| s.schema_version);
-            program.begin_write_on_database(namespace.database_id, schema_cookie)?;
+            program.begin_write_on_database(namespace.database_id, resolver)?;
             write_databases.push(namespace.database_id);
         }
     }
@@ -810,10 +934,10 @@ fn resolve_reindex_targets(
         return Ok(collect_all_reindex_targets(resolver, connection));
     };
 
-    let normalized_name = normalize_ident(name.name.as_str());
+    let normalized_name = normalize_ident(connection.ident_rules(), name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
-        if let Some(collation) = collation {
+        if let Some(collation) = &collation {
             let targets = collect_reindex_targets_by_collation(resolver, connection, collation);
             if !targets.is_empty()
                 || !matches!(collation, CollationSeq::Text(TextCollation::Locale(_)))
@@ -861,7 +985,7 @@ fn collect_all_reindex_targets(
 fn collect_reindex_targets_by_collation(
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Vec<ReindexTarget> {
     let mut targets = Vec::new();
     for (database_id, _, _) in connection.list_all_databases() {
@@ -948,7 +1072,7 @@ fn find_reindex_table_in_namespace(
         };
         Some(
             schema
-                .indices_including_backing(namespace.id, table.name.as_str())
+                .indices_including_backing(namespace.id, &table.name.key())
                 .cloned()
                 .map(|index| (namespace, table.clone(), index))
                 .collect(),
@@ -980,10 +1104,7 @@ fn find_reindex_index_in_db(
 ) -> Option<ReindexTarget> {
     resolver.with_schema(database_id, |schema| {
         for namespace in schema.namespace_ids() {
-            if let Some(index) = schema
-                .indexes(namespace)
-                .find(|index| index.name.eq_ignore_ascii_case(index_name))
-            {
+            if let Some(index) = schema.get_index_by_name(namespace, index_name) {
                 let table = schema.get_btree_table(namespace, &index.table_name)?;
                 return Some((
                     NamespaceRef {
@@ -1015,23 +1136,23 @@ fn reindex_unqualified_search_database_ids(connection: &Arc<crate::Connection>) 
 }
 
 /// Returns whether any indexed term explicitly uses `collation`.
-fn index_matches_collation(index: &Index, collation: CollationSeq) -> bool {
+fn index_matches_collation(index: &Index, collation: &CollationSeq) -> bool {
     index
         .columns
         .iter()
-        .any(|column| column.collation == collation)
+        .any(|column| column.collation == *collation)
 }
 
-pub fn resolve_sorted_columns(
+pub(crate) fn resolve_sorted_columns(
     table: &BTreeTable,
     cols: &[SortedColumn],
     schema: &Schema,
-    syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
-    resolve_sorted_columns_with_catalog(table, cols, None, None, schema, syms)
+    resolve_sorted_columns_with_catalog(table, cols, None, schema, dialect)
 }
 
-pub fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
+pub(super) fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
     for sc in cols {
         if let Some(nulls) = sc.nulls {
             crate::bail_parse_error!("unsupported use of {}", nulls);
@@ -1042,39 +1163,29 @@ pub fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
 
 /// The index columns of `cols`. A column, or an expression, whose type has an
 /// order is kept in that order, so the index is in the order comparisons on
-/// it use; an explicit COLLATE on it is an error.
-///
-/// When `reject_qualified_columns_in_db` names the index's database, a qualified
-/// column name in an indexed term is an error, as in SQLite. The WHERE clause of a
-/// partial index is not checked: SQLite allows qualified names there.
+/// it use. A COLLATE on a typed column gives the key the type's order under
+/// that collation.
 fn resolve_sorted_columns_with_catalog(
     table: &BTreeTable,
     cols: &[SortedColumn],
     resolver: Option<&CatalogContext>,
-    reject_qualified_columns_in_db: Option<&str>,
     schema: &Schema,
-    syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
     let mut resolved =
         <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(
             cols.len(),
         )?;
     for sc in cols {
-        let has_qualified_column = match reject_qualified_columns_in_db {
-            Some(db_name) => has_qualified_columns(&sc.expr, table, db_name)?,
-            None => false,
-        };
         let order = sc.order.unwrap_or(SortOrder::Asc);
         let nulls = sc.nulls;
-        let (explicit_collation, base_expr) = extract_collation(sc.expr.as_ref(), resolver)?;
+        let (collation_name, base_expr) = extract_collation(sc.expr.as_ref())?;
+        let typer = dialect.typer(Some(schema));
         // Unwrap parentheses for column resolution (SQLite treats (('col')) same as 'col')
         let unwrapped_expr = unwrap_parens(base_expr)?;
-        let index_column = if let Some((pos, column_name, column)) =
-            resolve_index_column(unwrapped_expr, table)
-        {
-            let ty = column_type(column, table.is_strict, schema);
-            let collation = key_collation(explicit_collation, &ty, schema)?
-                .unwrap_or_else(|| column.collation());
+        let table_column = resolve_index_column(unwrapped_expr, table);
+        let index_column = if let Some((pos, column_name, column)) = table_column {
+            let collation = column_key_collation(column, collation_name, typer, resolver)?;
             let expr = match column.generated_type() {
                 GeneratedType::Virtual { expr, .. } => Some(expr.clone()),
                 GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
@@ -1085,31 +1196,31 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: pos,
                 collation,
-                explicit_collation,
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: column.default.clone(),
                 expr,
             }
         } else {
-            if !validate_index_expression(unwrapped_expr, table) {
-                crate::bail_parse_error!("Error: invalid expression in CREATE INDEX: {}", sc.expr);
-            }
-            let ty = expression_type(unwrapped_expr, table, schema, syms)?;
-            let collation = key_collation(explicit_collation, &ty, schema)?;
+            let collation = match collation_name {
+                Some(name) if typer.is_none() => {
+                    CollationSeq::Text(resolve_text_collation(name, resolver)?)
+                }
+                // Only the typer knows an expression's type. [check_typed_index_key] accepts only
+                // keys that sort by their stored values, so BINARY is correct.
+                Some(_) | None => CollationSeq::BINARY,
+            };
+            let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
-                name: sc.expr.to_string(),
+                name: expr.to_string(),
                 order,
                 nulls_order: nulls,
                 pos_in_table: EXPR_INDEX_SENTINEL,
-                collation: collation.unwrap_or(CollationSeq::BINARY),
-                explicit_collation,
+                collation,
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: None,
-                expr: Some(sc.expr.clone()),
+                expr: Some(expr),
             }
         };
-        // SQLite reports any other error in the same term instead of this one.
-        if has_qualified_column {
-            crate::bail_parse_error!("the \".\" operator prohibited in index expressions");
-        }
         resolved
             .push_within_capacity(index_column)
             .expect("resolved index columns vector was preallocated to cols.len()");
@@ -1117,87 +1228,75 @@ fn resolve_sorted_columns_with_catalog(
     Ok(resolved)
 }
 
-/// Returns whether `expr` contains a qualified column name. A qualified name that
-/// does not name a column of `table` is reported as `no such column`, which SQLite
-/// reports before any other error in the term.
-fn has_qualified_columns(expr: &Expr, table: &BTreeTable, db_name: &str) -> crate::Result<bool> {
-    let mut has_qualified_column = false;
-    walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
-        let (db_qualifier, table_qualifier, column) = match e {
-            Expr::Qualified(table_qualifier, column) => (None, table_qualifier, column),
-            Expr::DoublyQualified(db_qualifier, table_qualifier, column) => {
-                (Some(db_qualifier), table_qualifier, column)
-            }
-            _ => return Ok(WalkControl::Continue),
-        };
-        let resolves = db_qualifier.is_none_or(|db| db.as_str().eq_ignore_ascii_case(db_name))
-            && table_qualifier.as_str().eq_ignore_ascii_case(&table.name)
-            && table.get_column(column.as_str()).is_some();
-        if !resolves {
-            let table_column = format!("{}.{}", table_qualifier.as_str(), column.as_str());
-            match db_qualifier {
-                Some(db) => bail_parse_error!("no such column: {}.{table_column}", db.as_str()),
-                None => bail_parse_error!("no such column: {table_column}"),
-            }
-        }
-        has_qualified_column = true;
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(has_qualified_column)
-}
-
-/// The order of the type of an index expression over `table`'s columns, such
-/// as numeric's order for `n * 2` when n is numeric.
-pub(crate) fn expression_type_ordering(
-    expr: &Expr,
-    table: &BTreeTable,
-    schema: &Schema,
-    syms: &SymbolTable,
-) -> crate::Result<Option<TypeOrdering>> {
-    let ty = expression_type(expr, table, schema, syms)?;
-    Ok(type_ordering(&ty, schema))
-}
-
-/// The type of an index expression over `table`'s columns.
-pub(crate) fn expression_type(
-    expr: &Expr,
-    table: &BTreeTable,
-    schema: &Schema,
-    syms: &SymbolTable,
-) -> crate::Result<ExprType> {
-    let mut expr = expr.clone();
-    crate::schema::resolve_gencol_expr_columns(&mut expr, table.columns())?;
-    Ok(type_of(&expr, &TypeEnv::over_table(table, schema, syms)))
-}
-
-/// Extracts collation sequence from an expression if it is a Collate expression.
-/// Given the example: `col1 COLLATE NOCASE` / Expr::Collation(Expr::Id(col1), CollationSeq)
-/// returns (Some(CollationSeq), Expr::Id(col1))
-fn extract_collation<'a>(
-    expr: &'a Expr,
+/// The order of the index key `column COLLATE collation`, or of `column` alone.
+/// Example: the key `s COLLATE "C"` of a PostgreSQL text column sorts by its bytes.
+pub(super) fn column_key_collation(
+    column: &Column,
+    collation: Option<&ast::Name>,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
     resolver: Option<&CatalogContext>,
-) -> crate::Result<(Option<TextCollation>, &'a Expr)> {
+) -> crate::Result<CollationSeq> {
+    let need = crate::dialect::KeyRequirement::Order;
+    match (column.value_type(), collation) {
+        (Some(ty), Some(name)) => {
+            let typer = typer.expect("a typed column has a typer");
+            let ty = typer.type_with_collation(ty, name)?;
+            crate::translate::collate::dialect_key_collation(typer, ty, need)
+        }
+        (None, Some(name)) => Ok(CollationSeq::Text(resolve_text_collation(name, resolver)?)),
+        (_, None) => column.key_collation(typer, need),
+    }
+}
+
+/// `expr` with each qualified column name written as the bare column name.
+/// An index expression can only name columns of its own table, and a
+/// statement on the table can give the table another name (`DELETE FROM t AS x`), so the stored expression must
+/// not depend on the table's name. PostgreSQL stores index expressions the
+/// same way.
+fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
+    let mut expr = Box::new(expr.clone());
+    walk_expr_mut(
+        &mut expr,
+        &mut |e: &mut Expr| -> crate::Result<WalkControl> {
+            if let Expr::Qualified(_, column) | Expr::DoublyQualified(_, _, column) = e {
+                *e = Expr::Id(column.clone());
+            }
+            Ok(WalkControl::Continue)
+        },
+    )?;
+    Ok(expr)
+}
+
+/// Splits the outermost COLLATE from an index key.
+/// Example: `col1 COLLATE NOCASE` gives `NOCASE` and `col1`.
+fn extract_collation(expr: &Expr) -> crate::Result<(Option<&ast::Name>, &Expr)> {
     let mut current = expr;
-    let mut coll = None;
+    let mut collation = None;
     loop {
         current = unwrap_parens(current)?;
         match current {
-            Expr::Collate(inner, seq) => {
-                if coll.is_none() {
-                    let collation = match resolver {
-                        Some(resolver) => resolver.resolve_collation(seq.as_str())?,
-                        None => TextCollation::new(seq.as_str())?,
-                    };
-                    if collation.is_custom() {
-                        crate::bail_parse_error!("custom collations are not supported in indexes");
-                    }
-                    coll = Some(collation);
-                }
+            Expr::Collate(inner, name) => {
+                collation = collation.or(Some(name));
                 current = inner.as_ref();
             }
-            _ => return Ok((coll, current)),
+            _ => return Ok((collation, current)),
         }
     }
+}
+
+/// The text collation that the COLLATE of an untyped index key names.
+fn resolve_text_collation(
+    name: &ast::Name,
+    resolver: Option<&CatalogContext>,
+) -> crate::Result<TextCollation> {
+    let collation = match resolver {
+        Some(resolver) => resolver.resolve_collation(name.as_str())?,
+        None => TextCollation::new(name.as_str())?,
+    };
+    if collation.is_custom() {
+        crate::bail_parse_error!("custom collations are not supported in indexes");
+    }
+    Ok(collation)
 }
 
 /// For a given Index Expression, attempts to resolve it to a column position in the table.
@@ -1219,127 +1318,25 @@ fn resolve_index_column<'a>(
         Expr::Qualified(_, col) | Expr::DoublyQualified(_, _, col) => {
             table.get_column(col.as_str())?
         }
-        Expr::RowId { .. } => table.get_rowid_alias_column()?,
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => table.get_rowid_alias_column()?,
         _ => return None,
     };
-    let column_name = column
-        .name
-        .as_ref()
-        .expect("column name must exist for indexed column")
-        .clone();
+    let column_name = column.name.clone();
     Some((pos, column_name, column))
 }
 
-/// Validates that an index expression only contains allowed constructs.
-///
-/// https://sqlite.org/expridx.html
-/// There are certain reasonable restrictions on expressions that appear in CREATE INDEX statements:
-/// Expressions in CREATE INDEX statements may only refer to columns of the table being indexed, not to columns in other tables.
-/// Expressions in CREATE INDEX statements may contain function calls, but only to functions whose output is always determined completely by its input parameters
-/// (a.k.a.: deterministic functions). Obviously, functions like random() will not work well in an index. But also functions like sqlite_version(), though they
-/// are constant across any one database connection, are not constant across the life of the underlying database file, and hence may not be used in a CREATE INDEX statement.
-/// Expressions in CREATE INDEX statements may not use subqueries.
-/// Additionally, a standalone string literal is interpreted as a column name (for backwards
-/// compatibility with SQLite), not as a string literal. It is rejected if no such column exists.
-fn validate_index_expression(expr: &Expr, table: &BTreeTable) -> bool {
-    // A top-level string literal would have been handled by resolve_index_column().
-    // If we get here with a string literal, it means the column doesn't exist.
-    // (SQLite interprets standalone string literals as column names for backwards compat.)
-    // Note: extract_collation already unwraps parentheses, so we check the unwrapped expr.
-    if matches!(expr, Expr::Literal(ast::Literal::String(_))) {
-        return false;
-    }
-
-    let tbl_norm = normalize_ident(table.name.as_str());
-    let has_col = |name: &str| {
-        let n = normalize_ident(name);
-        table
-            .columns()
-            .iter()
-            .any(|c| c.name.as_ref().is_some_and(|cn| normalize_ident(cn) == n))
-    };
-    let is_tbl = |ns: &str| normalize_ident(ns).eq_ignore_ascii_case(&tbl_norm);
-    let is_deterministic_fn = |name: &str, args: &[Box<Expr>]| {
-        let n = normalize_ident(name);
-        Func::resolve_function(&n, args.len())
-            .is_ok_and(|f| f.is_some_and(|f| is_deterministic_schema_function_call(&f, args)))
-    };
-
-    let mut ok = true;
-    let _ = walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
-        if !ok {
-            return Ok(WalkControl::SkipChildren);
-        }
-        match e {
-            // String literals inside expressions are allowed (e.g., `c0 || 'suffix'`).
-            // Standalone string literals are handled by resolve_index_column() which interprets
-            // them as column names (SQLite backwards compat quirk).
-            Expr::Literal(
-                ast::Literal::CurrentDate
-                | ast::Literal::CurrentTime
-                | ast::Literal::CurrentTimestamp,
-            ) => {
-                ok = false;
-            }
-            Expr::Literal(_) | Expr::RowId { .. } => {}
-            // must be a column of the target table
-            Expr::Id(n) | Expr::Name(n) => {
-                if !has_col(n.as_str()) {
-                    ok = false;
-                }
-            }
-            // Qualified: qualifier must match this index's table, column must exist
-            Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-                if !is_tbl(ns.as_str()) || !has_col(col.as_str()) {
-                    ok = false;
-                }
-            }
-            Expr::FunctionCall {
-                name, filter_over, ..
-            }
-            | Expr::FunctionCallStar {
-                name, filter_over, ..
-            } => {
-                // reject windowed
-                if filter_over.over_clause.is_some() {
-                    ok = false;
-                } else {
-                    let argc = match e {
-                        Expr::FunctionCall { args, .. } => args.as_slice(),
-                        Expr::FunctionCallStar { .. } => &[] as &[Box<Expr>],
-                        _ => unreachable!(),
-                    };
-                    if !is_deterministic_fn(name.as_str(), argc) {
-                        ok = false;
-                    }
-                }
-            }
-            // Explicitly disallowed constructs
-            Expr::Exists(_)
-            | Expr::InSelect { .. }
-            | Expr::Subquery(_)
-            | Expr::Raise { .. }
-            | Expr::Variable(_) => {
-                ok = false;
-            }
-            _ => {}
-        }
-        Ok(if ok {
-            WalkControl::Continue
-        } else {
-            WalkControl::SkipChildren
-        })
-    });
-    ok
-}
-
+#[expect(clippy::too_many_arguments)]
 fn emit_index_column_value_from_cursor(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &mut TableReferences,
     table_cursor_id: usize,
     table: &BTreeTable,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> crate::Result<()> {
     let table_ref_id = table_references
@@ -1347,15 +1344,9 @@ fn emit_index_column_value_from_cursor(
         .first()
         .expect("CREATE INDEX reads one table")
         .internal_id;
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        bind_and_rewrite_expr(
-            &mut expr,
-            Some(table_references),
-            None,
-            resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
-        )?;
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
+        let expr = bound_to_table(expr, table_ref_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id,
             referenced_tables: table_references.clone(),
@@ -1376,18 +1367,12 @@ fn emit_index_column_value_from_cursor(
             resolver,
         )?;
     } else {
-        emit_stored_column(
-            program,
-            table_cursor_id,
-            idx_col.pos_in_table,
-            dest_reg,
-            resolver,
-        )?;
+        emit_stored_column(program, table_cursor_id, idx_col.pos_in_table, dest_reg);
     }
     Ok(())
 }
 
-pub fn resolve_index_method_parameters(
+pub(crate) fn resolve_index_method_parameters(
     parameters: Vec<(crate::ast::Name, Box<Expr>)>,
 ) -> crate::Result<HashMap<String, crate::Value>> {
     let mut resolved = HashMap::default();
@@ -1412,14 +1397,17 @@ pub fn resolve_index_method_parameters(
     Ok(resolved)
 }
 
-pub fn translate_drop_index(
+pub(super) fn translate_drop_index(
     qualified_name: &QualifiedName,
     resolver: &Resolver,
     if_exists: bool,
     connection: &Arc<crate::Connection>,
     program: &mut ProgramBuilder,
 ) -> crate::Result<()> {
-    let idx_name = normalize_ident(qualified_name.name.as_str());
+    let idx_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
 
@@ -1427,26 +1415,17 @@ pub fn translate_drop_index(
         if if_exists {
             return Ok(());
         }
-        return Err(crate::error::LimboError::InvalidArgument(format!(
-            "No such index: {}",
-            &idx_name
-        )));
+        return Err(crate::error::LimboError::UndefinedIndex {
+            name: idx_name.to_string(),
+        });
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     // Find the index in Schema
-    let mut maybe_index = None;
-    let indexes: Vec<_> = resolver.with_schema(database_id, |s| {
-        s.indexes(namespace.id)
-            .filter(|idx| idx.name == idx_name)
-            .cloned()
-            .collect()
+    let maybe_index = resolver.with_schema(database_id, |s| {
+        s.get_index_by_name(namespace.id, &idx_name).cloned()
     });
-    if let Some(idx) = indexes.first() {
-        maybe_index = Some(idx.clone());
-    }
 
     // If there's no index if_exist is true,
     // then return normaly, otherwise show an error.
@@ -1454,24 +1433,30 @@ pub fn translate_drop_index(
         if if_exists {
             return Ok(());
         } else {
-            return Err(crate::error::LimboError::InvalidArgument(format!(
-                "No such index: {}",
-                &idx_name
-            )));
+            return Err(crate::error::LimboError::UndefinedIndex {
+                name: idx_name.to_string(),
+            });
         }
     }
     // Return an error if the index is an auto-generated constraint-backing index.
     // User-created UNIQUE indexes (via CREATE UNIQUE INDEX) are allowed to be dropped.
     if let Some(ref idx) = maybe_index {
-        if idx
-            .name
-            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        {
-            return Err(crate::error::LimboError::InvalidArgument(
-                "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
-                    .to_string(),
+        if idx.enforces_constraint() {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::DropOfConstraintIndex {
+                    index: idx.name.as_str(),
+                    table: &idx.table_name,
+                    constraint: idx.constraint_name(),
+                },
             ));
         }
+
+        resolver.with_schema(database_id, |schema| {
+            connection
+                .dialect()
+                .checks()
+                .check_index_removal(connection, schema, namespace.id, idx)
+        })?;
     }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -1522,7 +1507,7 @@ pub fn translate_drop_index(
 /// Translate `OPTIMIZE INDEX [idx_name]` statement.
 /// If idx_name is provided, optimize that specific index.
 /// If idx_name is None, optimize all index method indexes.
-pub fn translate_optimize(
+pub(super) fn translate_optimize(
     idx_name: Option<ast::QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1541,33 +1526,28 @@ pub fn translate_optimize(
 
     if let Some(name) = idx_name {
         // Optimize a specific index
-        let idx_name = normalize_ident(name.name.as_str());
+        let idx_name = normalize_ident(resolver.schema().ident_rules(), name.name.as_str());
         let namespace = resolver.resolve_existing_index(&name)?;
         let database_id = namespace.database_id;
         let mut found = false;
 
         resolver.with_schema(database_id, |schema| {
-            for idx in schema.indexes(namespace.id) {
-                if idx.name == idx_name {
-                    if idx.index_method.is_some() && !idx.is_backing_btree_index() {
-                        indexes_to_optimize.push((database_id, idx.clone()));
-                    } else {
-                        // Not an index method index - nothing to optimize
-                        tracing::debug!(
-                            "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
-                            idx_name
-                        );
-                    }
-                    found = true;
-                    break;
+            if let Some(idx) = schema.get_index_by_name(namespace.id, &idx_name) {
+                if idx.index_method.is_some() && !idx.is_backing_btree_index() {
+                    indexes_to_optimize.push((database_id, idx.clone()));
+                } else {
+                    // Not an index method index - nothing to optimize
+                    tracing::debug!(
+                        "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
+                        idx_name
+                    );
                 }
+                found = true;
             }
         });
 
         if !found {
-            return Err(LimboError::InvalidArgument(format!(
-                "No such index: {idx_name}"
-            )));
+            return Err(LimboError::UndefinedIndex { name: idx_name });
         }
     } else {
         // Optimize all index method indexes across all visible databases.

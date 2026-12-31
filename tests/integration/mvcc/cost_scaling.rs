@@ -39,18 +39,67 @@
 //! [`PULL_CELLS`]. A cell that
 //! is known to fail with the current cursor is listed in [`KNOWN_SUPER_LINEAR`]. The test
 //! fails if such a cell starts to pass, so the list stays correct, and a fix removes the
-//! cells that it fixes from the list.
+//! cells that it fixes from the list. A cell whose work is linear in the hidden entries by
+//! design is listed in [`HIDDEN_AT_EDGE`] and checked as [`Class::Linear`].
+
 //!
 //! Run with `MVCC_COST_REPORT=1` and `--nocapture` to print the counts of each cell.
+//!
+//! # Environments
+//!
+//! In a plain run, one connection runs each statement to its end without a pause, and all
+//! the pages are in the page cache. A cost that depends on what other connections do while
+//! a cursor waits is not visible in such a run. For example, a cursor that starts its
+//! MvStore walk again after each change of another connection does work in proportion to
+//! (pauses x hidden entries) only when the walk pauses and another connection changes the
+//! MvStore during the pause.
+//!
+//! So three more tests run all the cells again, each database in an [`Environment`]:
+//!
+//! - The measured statements pause ([`Pauses`]): the cursors yield at each cursor yield
+//!   point, or each page read waits on IO and returns `StepResult::IO`, or both.
+//! - At each pause, a seeded scheduler on the thread of the test runs one step of one of
+//!   1 to 3 other connections ([`Scheduler`]). The other connections change table `f`,
+//!   which no cell reads ([`Workload`]): they keep `BEGIN CONCURRENT` transactions open
+//!   with uncommitted inserts, commit, roll back, collect garbage and run passive
+//!   checkpoints. An other connection can stop in the middle of a statement, for example
+//!   in a commit that waits on IO.
+//!
+//! The measured transaction started before the changes of the other connections, so it
+//! cannot see them. Thus each statement of a query cell must return the rows of the plain
+//! run of the cell, and the work of each cell must stay in its class. A cell that fails
+//! only in an environment is listed in [`KNOWN_ENVIRONMENT_SUPER_LINEAR`]. A cell of
+//! [`KNOWN_SUPER_LINEAR`] already fails in a plain run, so it runs without its
+//! environment and is not checked there ([`known_cell_plain`]).
+//!
+//! The tests do not run each cell in all the environments. The [`environments`] contain
+//! each pair of values of two parameters, and the seed rotates them over the databases of
+//! the cells. Each test prints its seed. Set `MVCC_COST_SEED` to run the cells in other
+//! environments. The known failures are for the default seed, so with another seed a
+//! known cell that passes is not an error, but a new failure is.
+//!
+//! The plain tests and the environment tests share the plain runs, and each database runs
+//! on its own thread. Together the tests take about a minute in a debug build.
 
 use super::test_db::MvccTestDbNoConn;
+use crate::queued_io::QueuedIo;
 use rand::seq::SliceRandom;
+use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::num::NonZero;
-use std::sync::Arc;
-use turso_core::{Connection, CursorWork, Value};
+use std::sync::{Arc, OnceLock};
+use turso_core::alloc::DynAllocator;
+use turso_core::io::MemoryIO;
+use turso_core::mvcc::cursor::CursorYieldPoint;
+use turso_core::mvcc::database::MvStore;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::mvcc::MvccClock;
+use turso_core::{Connection, CursorWork, DatabaseOpts, LimboError, Statement, StepResult, Value};
 
 /// The size of the state at the smaller run. The larger run uses `4 * N`.
 const N: usize = 200;
@@ -77,13 +126,14 @@ impl Class {
 }
 
 /// The counters of [`CursorWork`] with their names.
-fn counters(work: &CursorWork) -> [(&'static str, u64); 5] {
+fn counters(work: &CursorWork) -> [(&'static str, u64); 6] {
     [
         ("mvcc_entries", work.mvcc_entries_examined),
         ("btree_rows", work.btree_rows_examined),
         ("mvcc_seeks", work.mvcc_seeks),
         ("btree_seeks", work.btree_seeks),
         ("visibility_checks", work.visibility_checks),
+        ("mvcc_point_lookups", work.mvcc_point_lookups),
     ]
 }
 
@@ -107,7 +157,8 @@ fn run(conn: &Arc<Connection>, sql: &str) {
 }
 
 /// Runs `sql` once for each list of parameters with one prepared statement, and returns
-/// the rows and the cursor work of all the runs.
+/// the rows and the cursor work of all the runs. In an environment ([`in_environment`]),
+/// the statement pauses and other connections run at each pause.
 fn run_measured(
     conn: &Arc<Connection>,
     sql: &str,
@@ -116,6 +167,15 @@ fn run_measured(
     let mut stmt = conn
         .prepare(sql)
         .unwrap_or_else(|e| panic!("prepare `{sql}` failed: {e}"));
+    let pauses = current_pauses();
+    let yields = pauses.is_some_and(Pauses::yields);
+    if yields {
+        conn.set_yield_injector(Some(Arc::new(YieldAtCursorPoints)));
+    }
+    if pauses.is_some_and(Pauses::page_reads) {
+        conn.get_pager().clear_page_cache(false);
+    }
+    statement_started();
     let mut rows = Vec::new();
     let no_params = [Vec::new()];
     let params = if params.is_empty() {
@@ -129,11 +189,18 @@ fn run_measured(
             stmt.bind_at(NonZero::new(i + 1).unwrap(), value.clone())
                 .unwrap();
         }
-        stmt.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
+        match pauses {
+            Some(_) => run_paused(&mut stmt, sql, &mut rows),
+            None => stmt
+                .run_with_row_callback(|row| {
+                    rows.push(row.get_values().cloned().collect());
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("`{sql}` failed: {e}")),
+        }
+    }
+    if yields {
+        conn.set_yield_injector(None);
     }
     let work = stmt.metrics().cursor_work;
     (rows, work)
@@ -141,6 +208,524 @@ fn run_measured(
 
 fn int(v: i64) -> Value {
     Value::from_i64(v)
+}
+
+// ---------------------------------------------------------------------------------------
+// Environments: other connections, and pauses of the measured statement
+// ---------------------------------------------------------------------------------------
+
+/// What pauses a measured statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pauses {
+    /// The cursors yield at each cursor yield point.
+    Yields,
+    /// The page cache is empty at the start of each statement, and each IO request
+    /// waits in [`QueuedIo`] until the test runs it. So each page read returns
+    /// `StepResult::IO`, as with an asynchronous IO backend. The minimum size of the page
+    /// cache is larger than the tables of the cells, so a small cache cannot do this.
+    PageReads,
+    /// Both of them.
+    Both,
+}
+
+impl Pauses {
+    fn yields(self) -> bool {
+        matches!(self, Pauses::Yields | Pauses::Both)
+    }
+
+    fn page_reads(self) -> bool {
+        matches!(self, Pauses::PageReads | Pauses::Both)
+    }
+}
+
+/// What the other connections do. They change table `f` only, which no cell reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Workload {
+    /// Long `BEGIN CONCURRENT` transactions with uncommitted inserts, committed from time
+    /// to time.
+    Uncommitted,
+    /// Autocommit inserts: each one is a commit.
+    Commits,
+    /// Short `BEGIN CONCURRENT` transactions that insert rows and roll back.
+    Rollbacks,
+    /// Autocommit inserts, incremental garbage collection of the MvStore and passive
+    /// checkpoints.
+    Maintenance,
+}
+
+const PAUSES: [Pauses; 3] = [Pauses::Yields, Pauses::PageReads, Pauses::Both];
+const WORKLOADS: [Workload; 4] = [
+    Workload::Uncommitted,
+    Workload::Commits,
+    Workload::Rollbacks,
+    Workload::Maintenance,
+];
+/// The number of checkpoints and garbage collections that each measured statement can see.
+const MAINTENANCE_PER_STATEMENT: u32 = 4;
+/// The largest number of other connections.
+const MAX_OTHERS: usize = 3;
+
+/// The environment of a measured run: the measured connection pauses, and at each pause a
+/// seeded scheduler runs one step of one of `others` other connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Environment {
+    pauses: Pauses,
+    workload: Workload,
+    others: usize,
+}
+
+/// Environments that contain each pair of values of two parameters at least once. They
+/// are fewer than all the combinations, which keeps the tests short.
+fn environments() -> Vec<Environment> {
+    let mut environments = Vec::new();
+    for (p, &pauses) in PAUSES.iter().enumerate() {
+        for (w, &workload) in WORKLOADS.iter().enumerate() {
+            environments.push(Environment {
+                pauses,
+                workload,
+                others: 1 + (p + w) % MAX_OTHERS,
+            });
+        }
+    }
+    environments
+}
+
+/// The seed of the environments when `MVCC_COST_SEED` is not set. The lists of known
+/// failures are for this seed.
+const DEFAULT_SEED: u64 = 0x5eed;
+
+fn seed() -> u64 {
+    std::env::var("MVCC_COST_SEED")
+        .ok()
+        .map(|v| v.parse().expect("MVCC_COST_SEED must be a number"))
+        .unwrap_or(DEFAULT_SEED)
+}
+
+/// How a measured run is set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setting {
+    /// A plain run with files on disk.
+    Disk,
+    /// A run in an environment with files in memory, and the seed of its scheduler. The
+    /// other connections make many commits, and commits to files on disk would make the
+    /// tests slow. The cursor work does not depend on where the files are.
+    Environment(Environment, u64),
+}
+
+/// The setting of the `i`-th database of an environment test. The seed rotates the
+/// environments over the databases.
+fn environment_setting(seed: u64, i: usize) -> Setting {
+    let environments = environments();
+    let count = environments.len();
+    let environment = environments[((seed % count as u64) as usize + i) % count];
+    Setting::Environment(
+        environment,
+        seed ^ (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    )
+}
+
+fn open_db(setting: Setting) -> MvccTestDbNoConn {
+    match setting {
+        Setting::Disk => MvccTestDbNoConn::new_with_random_db(),
+        // The other connections run passive checkpoints, which need the option.
+        Setting::Environment(environment, _) if environment.pauses.page_reads() => {
+            let queue = Arc::new(QueuedIo::new());
+            let db = MvccTestDbNoConn::new_with_random_db_and_io(queue.clone(), passive_opts());
+            QUEUES.with(|q| q.borrow_mut().insert(db.path().to_string(), queue));
+            db
+        }
+        Setting::Environment(..) => {
+            MvccTestDbNoConn::new_with_random_db_and_io(Arc::new(MemoryIO::new()), passive_opts())
+        }
+    }
+}
+
+fn passive_opts() -> DatabaseOpts {
+    DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true)
+}
+
+/// Creates the table that the other connections change. A database in a plain setting
+/// does not have it, so the work of the plain runs does not change.
+fn create_other_table(conn: &Arc<Connection>, setting: Setting) {
+    if let Setting::Environment(..) = setting {
+        run(conn, "CREATE TABLE f(id INTEGER PRIMARY KEY, x INTEGER)");
+        run(conn, "CREATE INDEX f_x ON f(x)");
+    }
+}
+
+/// All the cursor yield points. Each one is a boundary where the cursor can resume, and a
+/// cursor that waits on IO pauses at each of them.
+const CURSOR_YIELD_POINTS: [CursorYieldPoint; 7] = [
+    CursorYieldPoint::NextStart,
+    CursorYieldPoint::SeekStart,
+    CursorYieldPoint::SeekBtreeProgress,
+    CursorYieldPoint::ExistsBtreeFallback,
+    CursorYieldPoint::CountProgress,
+    CursorYieldPoint::AdvanceBtreeForwardProgress,
+    CursorYieldPoint::AdvanceBtreeBackwardProgress,
+];
+
+/// Yields each time a cursor reaches one of [`CURSOR_YIELD_POINTS`].
+#[derive(Debug)]
+struct YieldAtCursorPoints;
+
+impl YieldInjector for YieldAtCursorPoints {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        CURSOR_YIELD_POINTS.iter().any(|p| p.point() == point)
+    }
+}
+
+const INSERT_OTHER: &str = "INSERT INTO f(id, x) VALUES (?, ?)";
+const BEGIN_CONCURRENT: &str = "BEGIN CONCURRENT";
+const COMMIT: &str = "COMMIT";
+const ROLLBACK: &str = "ROLLBACK";
+const PASSIVE_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
+
+/// The next operation of another connection.
+enum OtherOp {
+    Sql(&'static str),
+    Insert,
+    GarbageCollection,
+}
+
+/// Another connection. It runs one statement at a time, one step for each pause of the
+/// measured statement, so it can also stop in the middle of a statement, for example in
+/// a commit that waits on IO.
+struct Other {
+    conn: Arc<Connection>,
+    /// The statements are prepared once, because the tests run them many times.
+    statements: HashMap<&'static str, Statement>,
+    /// The statement that runs now.
+    current: Option<&'static str>,
+}
+
+impl Other {
+    fn in_transaction(&self) -> bool {
+        !self.conn.get_auto_commit()
+    }
+
+    fn statement(&mut self, sql: &'static str) -> &mut Statement {
+        let conn = &self.conn;
+        self.statements
+            .entry(sql)
+            .or_insert_with(|| conn.prepare(sql).unwrap())
+    }
+
+    /// Runs one step of the current statement. Returns true when the statement ended.
+    fn step(&mut self) -> bool {
+        let sql = self.current.expect("a statement runs");
+        let stmt = self.statement(sql);
+        let ended = match stmt.step() {
+            Ok(StepResult::Done) => true,
+            Ok(StepResult::Row | StepResult::Yield) => false,
+            // The IO of the request runs now, so the next step can go on.
+            Ok(StepResult::IO) => {
+                stmt._io().step().unwrap();
+                false
+            }
+            // A change that conflicts with another connection is dropped, as an
+            // application drops or retries it.
+            Ok(StepResult::Busy)
+            | Err(
+                LimboError::Busy
+                | LimboError::BusySnapshot
+                | LimboError::Conflict(_)
+                | LimboError::WriteWriteConflict
+                | LimboError::CommitDependencyAborted
+                | LimboError::TxTerminated
+                | LimboError::TxError(_),
+            ) => {
+                stmt.reset().unwrap();
+                true
+            }
+            Ok(other) => panic!("`{sql}` of another connection: unexpected {other:?}"),
+            Err(e) => panic!("`{sql}` of another connection failed: {e}"),
+        };
+        if ended {
+            self.current = None;
+        }
+        ended
+    }
+
+    /// Runs the current statement to its end.
+    fn finish(&mut self) {
+        while self.current.is_some() {
+            self.step();
+        }
+    }
+}
+
+/// Runs the other connections of an environment, one step at each pause of the measured
+/// statement. All of it runs on the thread of the test, in an order that the seed sets.
+struct Scheduler {
+    environment: Environment,
+    store: Arc<MvStore<MvccClock, DynAllocator>>,
+    /// The IO queue of the database, if its page reads pause.
+    queue: Option<Arc<QueuedIo>>,
+    others: Vec<Other>,
+    rng: ChaCha8Rng,
+    /// The next id of `f`. The ids grow, so the inserts do not conflict.
+    next_id: i64,
+    /// The number of pauses of the measured statements.
+    pauses: u64,
+    /// How many more checkpoints and garbage collections the current measured statement
+    /// can see. Each one reads all the MvStore, so without a limit the test would take
+    /// time in proportion to (pauses x rows).
+    maintenance_left: u32,
+}
+
+impl Scheduler {
+    fn new(db: &MvccTestDbNoConn, environment: Environment, seed: u64) -> Self {
+        let others = (0..environment.others)
+            .map(|_| {
+                let conn = db.connect();
+                run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+                Other {
+                    conn,
+                    statements: HashMap::new(),
+                    current: None,
+                }
+            })
+            .collect();
+        Self {
+            environment,
+            store: db.get_mvcc_store(),
+            queue: QUEUES.with(|q| q.borrow().get(db.path()).cloned()),
+            others,
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            next_id: 1,
+            pauses: 0,
+            maintenance_left: 0,
+        }
+    }
+
+    /// Called when a measured statement starts.
+    fn statement_started(&mut self) {
+        self.maintenance_left = MAINTENANCE_PER_STATEMENT;
+    }
+
+    /// Called at each pause of a measured statement: runs one step of one other
+    /// connection, then all the IO requests that wait, as an IO backend completes them
+    /// while the statements wait. If each pause ran one request only, the requests of the
+    /// other connections could fill the queue, and each page read of the measured
+    /// statement would wait for more pauses.
+    fn at_pause(&mut self) {
+        self.pauses += 1;
+        self.step_other();
+        if let Some(queue) = &self.queue {
+            queue.drain_all().unwrap();
+        }
+    }
+
+    fn step_other(&mut self) {
+        let i = self.rng.random_range(0..self.others.len());
+        if self.others[i].current.is_none() {
+            let op = self.next_op(self.others[i].in_transaction());
+            let other = &mut self.others[i];
+            match op {
+                OtherOp::GarbageCollection => {
+                    self.store
+                        .gc_incremental(MvStore::<MvccClock, DynAllocator>::MAX_CHAINS_PER_GC);
+                    return;
+                }
+                OtherOp::Insert => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let stmt = other.statement(INSERT_OTHER);
+                    stmt.reset().unwrap();
+                    // `x` repeats, so the index entries of `f` are next to each other.
+                    stmt.bind_at(NonZero::new(1).unwrap(), int(id)).unwrap();
+                    stmt.bind_at(NonZero::new(2).unwrap(), int(id % 7)).unwrap();
+                    other.current = Some(INSERT_OTHER);
+                }
+                OtherOp::Sql(sql) => {
+                    other.statement(sql).reset().unwrap();
+                    other.current = Some(sql);
+                }
+            }
+        }
+        self.others[i].step();
+    }
+
+    fn next_op(&mut self, in_transaction: bool) -> OtherOp {
+        let r = self.rng.random_range(0..16);
+        match self.environment.workload {
+            Workload::Uncommitted if !in_transaction => OtherOp::Sql(BEGIN_CONCURRENT),
+            Workload::Uncommitted if r == 0 => OtherOp::Sql(COMMIT),
+            Workload::Uncommitted | Workload::Commits => OtherOp::Insert,
+            Workload::Rollbacks if !in_transaction => OtherOp::Sql(BEGIN_CONCURRENT),
+            Workload::Rollbacks if r < 4 => OtherOp::Sql(ROLLBACK),
+            Workload::Rollbacks => OtherOp::Insert,
+            Workload::Maintenance if self.maintenance_left > 0 && r < 4 => {
+                self.maintenance_left -= 1;
+                if r == 0 {
+                    OtherOp::Sql(PASSIVE_CHECKPOINT)
+                } else {
+                    OtherOp::GarbageCollection
+                }
+            }
+            Workload::Maintenance => OtherOp::Insert,
+        }
+    }
+
+    /// Runs the current statement of each other connection to its end, so that the
+    /// measured connection can start a transaction that needs the exclusive lock.
+    fn settle(&mut self) {
+        for other in &mut self.others {
+            other.finish();
+        }
+    }
+}
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        self.settle();
+        for other in &self.others {
+            if other.in_transaction() {
+                run(&other.conn, ROLLBACK);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The IO queues of the databases of this thread, by path.
+    static QUEUES: RefCell<HashMap<String, Arc<QueuedIo>>> = RefCell::new(HashMap::new());
+    /// The schedulers of the environments that run on this thread. The last one is the
+    /// scheduler of the database that the measured statements use now.
+    static SCHEDULERS: RefCell<Vec<Scheduler>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` in the environment of `setting`: each statement that [`run_measured`] runs
+/// on `db` pauses, and other connections run at each pause.
+fn in_environment<T>(db: &MvccTestDbNoConn, setting: Setting, f: impl FnOnce() -> T) -> T {
+    let Setting::Environment(environment, seed) = setting else {
+        return f();
+    };
+    let scheduler = Scheduler::new(db, environment, seed);
+    SCHEDULERS.with(|s| s.borrow_mut().push(scheduler));
+    let result = f();
+    let scheduler = SCHEDULERS.with(|s| s.borrow_mut().pop().unwrap());
+    drop(scheduler);
+    result
+}
+
+/// Runs a cell of [`KNOWN_SUPER_LINEAR`] in a plain run, also in an environment. Its work
+/// already grows faster than its class in a plain run, and the work and the pauses grow
+/// as fast in an environment. The other connections run at each pause, so the test would
+/// take long. The environment tests do not check such a cell, and a fix that removes it
+/// from the list makes the tests run it in its environment.
+fn known_cell_plain<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    if known_reason(name).is_none() {
+        return f();
+    }
+    // An other connection can hold the exclusive lock in the middle of a statement.
+    settle_others();
+    without_environment(f)
+}
+
+/// Runs `f` with no environment, as in a plain run.
+fn without_environment<T>(f: impl FnOnce() -> T) -> T {
+    let schedulers = SCHEDULERS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let result = f();
+    SCHEDULERS.with(|s| *s.borrow_mut() = schedulers);
+    result
+}
+
+/// The pauses of the current environment, if a test runs in one.
+fn current_pauses() -> Option<Pauses> {
+    SCHEDULERS.with(|s| s.borrow().last().map(|s| s.environment.pauses))
+}
+
+/// Tells the scheduler of the current environment that a measured statement starts.
+fn statement_started() {
+    SCHEDULERS.with(|s| {
+        if let Some(scheduler) = s.borrow_mut().last_mut() {
+            scheduler.statement_started();
+        }
+    });
+}
+
+/// The number of pauses of the measured statements so far in the current environment.
+fn pause_count() -> u64 {
+    SCHEDULERS.with(|s| s.borrow().last().map_or(0, |s| s.pauses))
+}
+
+fn at_pause() {
+    SCHEDULERS.with(|s| s.borrow_mut().last_mut().unwrap().at_pause());
+}
+
+/// Starts the measured write transaction of a replay or a pull. In an environment, the
+/// statements of the other connections end first, and the transaction takes the write lock
+/// at once, as the sync engine does with `BEGIN IMMEDIATE`. A deferred transaction that
+/// first reads cannot take the write lock after another connection commits, and a pull
+/// first reads.
+fn begin_write(conn: &Arc<Connection>) {
+    if current_pauses().is_some() {
+        settle_others();
+        run(conn, "BEGIN IMMEDIATE");
+    } else {
+        run(conn, "BEGIN");
+    }
+}
+
+/// Lets the statements of the other connections end. A measured transaction that writes
+/// with `BEGIN` takes the exclusive lock, and an autocommit insert of another connection
+/// that stopped in its commit holds it.
+fn settle_others() {
+    SCHEDULERS.with(|s| {
+        if let Some(scheduler) = s.borrow_mut().last_mut() {
+            scheduler.settle();
+        }
+    });
+}
+
+/// The state of the other connections, for a failure message.
+fn describe_others() -> String {
+    SCHEDULERS.with(|s| {
+        s.borrow()
+            .last()
+            .map(|s| {
+                s.others
+                    .iter()
+                    .map(|o| format!("({:?}, in transaction {})", o.current, o.in_transaction()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Runs `stmt` to its end with pauses, and runs the other connections at each pause.
+fn run_paused(stmt: &mut Statement, sql: &str, rows: &mut Vec<Vec<Value>>) {
+    let mut busy = 0;
+    loop {
+        match stmt
+            .step()
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"))
+        {
+            StepResult::Row => rows.push(stmt.row().unwrap().get_values().cloned().collect()),
+            StepResult::Done => break,
+            // The pause runs the IO request of the statement.
+            StepResult::IO => {
+                at_pause();
+                stmt._io().step().unwrap();
+            }
+            StepResult::Yield => at_pause(),
+            // An autocommit statement of another connection holds the exclusive lock that
+            // a write of a `BEGIN` transaction needs. As a busy handler waits, the test
+            // lets the other statements end, and the step runs again.
+            StepResult::Busy => {
+                busy += 1;
+                assert!(busy < 1000, "`{sql}` stays busy: {}", describe_others());
+                settle_others();
+            }
+            other => panic!("`{sql}`: unexpected {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -290,13 +875,20 @@ fn in_list(keys: &[i64]) -> String {
 /// A database in a state: the reader connection has an open transaction that sees the
 /// state. The writer connection may hold uncommitted rows.
 struct State {
-    _db: MvccTestDbNoConn,
     reader: Arc<Connection>,
     _writer: Arc<Connection>,
+    // The database is dropped after the connections.
+    db: MvccTestDbNoConn,
 }
 
-fn build_state(shape: Shape, placement: Placement, source: ProbeSource, n: usize) -> State {
-    let db = MvccTestDbNoConn::new_with_random_db();
+fn build_state(
+    shape: Shape,
+    placement: Placement,
+    source: ProbeSource,
+    n: usize,
+    setting: Setting,
+) -> State {
+    let db = open_db(setting);
     let reader = db.connect();
     let writer = db.connect();
     for conn in [&reader, &writer] {
@@ -314,6 +906,7 @@ fn build_state(shape: Shape, placement: Placement, source: ProbeSource, n: usize
     run(&reader, "CREATE INDEX t_kd ON t(kd DESC, u)");
     run(&reader, "CREATE INDEX t_nk ON t(nk, k)");
     run(&reader, "CREATE TABLE p(id INTEGER PRIMARY KEY, x INTEGER)");
+    create_other_table(&reader, setting);
     let probe_values = (0..PROBES)
         .map(|i| format!("({i}, {})", probe_k(i)))
         .collect::<Vec<_>>();
@@ -375,9 +968,9 @@ fn build_state(shape: Shape, placement: Placement, source: ProbeSource, n: usize
         run(&writer, &state_rows_sql(&keys));
     }
     State {
-        _db: db,
         reader,
         _writer: writer,
+        db,
     }
 }
 
@@ -509,9 +1102,17 @@ fn probe_ks() -> Vec<i64> {
     (0..PROBES).map(probe_k).collect()
 }
 
-/// Runs `query` on the reader and returns its cursor work. Checks the rows that the query
-/// returns where they do not depend on the state.
-fn run_query(state: &State, query: Query) -> CursorWork {
+/// The result of one query of a query cell.
+struct QueryRun {
+    rows: Vec<Vec<Value>>,
+    work: CursorWork,
+    /// The number of pauses in an environment.
+    pauses: u64,
+}
+
+/// Runs `query` on the reader and returns its rows and cursor work. Checks the rows that
+/// the query returns where they do not depend on the state.
+fn run_query(state: &State, query: Query) -> QueryRun {
     let conn = &state.reader;
     let one_param = |keys: Vec<i64>| keys.into_iter().map(|k| vec![int(k)]).collect::<Vec<_>>();
     let range = format!("BETWEEN {} AND {}", SENTINEL_LOW + 1, SENTINEL_HIGH - 1);
@@ -657,14 +1258,16 @@ fn run_query(state: &State, query: Query) -> CursorWork {
     if let Some(index) = query_index(query) {
         assert_plan_uses(conn, &sql, index);
     }
+    let pauses = pause_count();
     let (rows, work) = run_measured(conn, &sql, &params);
+    let pauses = pause_count() - pauses;
     if let Some(expected) = expected_rows {
         assert_eq!(rows.len(), expected, "{query:?}: `{sql}` returned {rows:?}");
     }
     if query == Query::IntegrityCheck {
         assert_eq!(rows[0][0].to_string(), "ok");
     }
-    work
+    QueryRun { rows, work, pauses }
 }
 
 /// The index that a query must use, so that the cell measures the access path that its name
@@ -705,17 +1308,26 @@ fn assert_plan_uses(conn: &Arc<Connection>, sql: &str, index: &str) {
     assert!(uses, "`{sql}` must search index {index}, plan:\n{plan}");
 }
 
-/// The cursor work of each query on one state.
+/// The rows and the cursor work of each query on one state.
 fn measure_state(
     shape: Shape,
     placement: Placement,
     source: ProbeSource,
     n: usize,
-) -> Vec<CursorWork> {
-    let state = build_state(shape, placement, source, n);
-    let work = QUERIES.iter().map(|&q| run_query(&state, q)).collect();
+    setting: Setting,
+) -> Vec<QueryRun> {
+    let state = build_state(shape, placement, source, n, setting);
+    let runs = in_environment(&state.db, setting, || {
+        QUERIES
+            .iter()
+            .map(|&q| {
+                let name = query_cell_name(shape, placement, source, q);
+                known_cell_plain(&name, || run_query(&state, q))
+            })
+            .collect()
+    });
     run(&state.reader, "ROLLBACK");
-    work
+    runs
 }
 
 // ---------------------------------------------------------------------------------------
@@ -839,10 +1451,12 @@ fn build_replay_base(
     table: ReplayTable,
     index: SecondaryIndex,
     n: usize,
+    setting: Setting,
 ) -> (MvccTestDbNoConn, Arc<Connection>) {
-    let db = MvccTestDbNoConn::new_with_random_db();
+    let db = open_db(setting);
     let conn = db.connect();
     run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    create_other_table(&conn, setting);
     match table {
         ReplayTable::Rowid => run(
             &conn,
@@ -951,7 +1565,7 @@ fn measure_replay(
         values
     };
     let predicate = pk_predicate(table);
-    run(conn, "BEGIN");
+    begin_write(conn);
     let mut work = CursorWork::default();
     let mut replay = |sql: &str, params: Vec<Vec<Value>>| {
         let (_, w) = run_measured(conn, sql, &params);
@@ -1144,10 +1758,15 @@ const PULL_COLUMNS: [&str; 10] = [
     "id", "payload", "version", "c0", "c1", "c2", "c3", "c4", "c5", "c6",
 ];
 
-fn build_pull_base(table: PullTable, n: usize) -> (MvccTestDbNoConn, Arc<Connection>) {
-    let db = MvccTestDbNoConn::new_with_random_db();
+fn build_pull_base(
+    table: PullTable,
+    n: usize,
+    setting: Setting,
+) -> (MvccTestDbNoConn, Arc<Connection>) {
+    let db = open_db(setting);
     let conn = db.connect();
     run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    create_other_table(&conn, setting);
     let mut columns = vec![
         "id INTEGER PRIMARY KEY".to_string(),
         "payload TEXT".to_string(),
@@ -1293,7 +1912,8 @@ fn recorded_pull(conn: &Arc<Connection>, keys: &[i64], pulls: i64) -> CursorWork
 }
 
 /// Measures a pull of `n` changes in `order`, after `prior`. A cell with an earlier pull
-/// builds its own database; the others share `base`, built for `n`, and roll back.
+/// builds its own database in `setting`; the others share `base`, built for `n`, and roll
+/// back.
 fn measure_pull(
     base: &Arc<Connection>,
     table: PullTable,
@@ -1301,6 +1921,7 @@ fn measure_pull(
     order: Order,
     prior: PriorPull,
     n: usize,
+    setting: Setting,
 ) -> CursorWork {
     let mut keys = (1..=n as i64).collect::<Vec<_>>();
     if order == Order::Random {
@@ -1310,22 +1931,30 @@ fn measure_pull(
         keys.truncate(n);
     }
     if prior == PriorPull::None {
-        run(base, "BEGIN");
+        begin_write(base);
         let work = replay_pull(base, change, &keys, 1);
         run(base, "ROLLBACK");
         return work;
     }
-    let (_db, conn) = build_pull_base(table, n);
-    run(&conn, "BEGIN");
-    replay_pull(&conn, change, &keys, 1);
-    run(&conn, "COMMIT");
-    if prior == PriorPull::Checkpointed {
-        run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
-    }
-    run(&conn, "BEGIN");
-    let work = replay_pull(&conn, change, &keys, 2);
-    run(&conn, "ROLLBACK");
-    work
+    // The earlier pull runs as in a plain run. The other connections of the current
+    // environment use the database of `base`, and a checkpoint cannot run while their
+    // transactions are open.
+    let (db, conn) = without_environment(|| {
+        let (db, conn) = build_pull_base(table, n, setting);
+        run(&conn, "BEGIN");
+        replay_pull(&conn, change, &keys, 1);
+        run(&conn, "COMMIT");
+        if prior == PriorPull::Checkpointed {
+            run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+        (db, conn)
+    });
+    in_environment(&db, setting, || {
+        begin_write(&conn);
+        let work = replay_pull(&conn, change, &keys, 2);
+        run(&conn, "ROLLBACK");
+        work
+    })
 }
 
 fn pull_cell_name(table: PullTable, change: PullChange, order: Order, prior: PriorPull) -> String {
@@ -1341,382 +1970,243 @@ fn pull_cell_name(table: PullTable, change: PullChange, order: Order, prior: Pri
 /// another cell fail must not be merged. So each fix of the cursor shows what it fixes, and
 /// no fix can bring back a cost that an earlier fix removed. The names are the text of
 /// [`query_cell_name`], [`replay_cell_name`] and [`pull_cell_name`].
-const KNOWN_SUPER_LINEAR: &[(&str, &[&str])] = &[
+const KNOWN_SUPER_LINEAR: &[(&str, &[&str])] = &[];
+
+/// Cells whose work is linear in the hidden entries of the state, by design. To find the
+/// first visible entry from one end of a table or index (max(), min(), ORDER BY .. LIMIT
+/// 1, and the first rowid allocation of a table, which reads the largest visible rowid), a
+/// cursor must step over all the hidden entries at that end. No cursor can skip them
+/// without a visibility check:
+///
+/// - Uncommitted rows and rows committed after the snapshot are hidden only from this
+///   snapshot. They end when the other transaction ends or the snapshot ends.
+/// - Deleted rows (Tombstones, DeletedMvRows, the old keys of UpdatedIndexKeys) stay until
+///   a checkpoint or GC removes them.
+///
+/// These cells use [`Class::Linear`]. A cell that grows within its own class must be
+/// removed from this list.
+const HIDDEN_AT_EDGE: &[&str] = &[
+    "Tombstones/Before/probes-in-Btree/MinRowid",
+    "Tombstones/Before/probes-in-Btree/MinIndex",
+    "Tombstones/Before/probes-in-Btree/LimitIndexAsc",
+    "Tombstones/Before/probes-in-MvStore/MinRowid",
+    "Tombstones/Before/probes-in-MvStore/MinIndex",
+    "Tombstones/Before/probes-in-MvStore/LimitIndexAsc",
+    "Tombstones/After/probes-in-Btree/MaxRowid",
+    "Tombstones/After/probes-in-Btree/MaxIndex",
+    "Tombstones/After/probes-in-Btree/LimitRowidDesc",
+    "Tombstones/After/probes-in-Btree/LimitIndexDesc",
+    "Tombstones/After/probes-in-MvStore/MaxRowid",
+    "Tombstones/After/probes-in-MvStore/MaxIndex",
+    "Tombstones/After/probes-in-MvStore/LimitRowidDesc",
+    "Tombstones/After/probes-in-MvStore/LimitIndexDesc",
+    "Tombstones/Around/probes-in-Btree/MaxRowid",
+    "Tombstones/Around/probes-in-Btree/MinRowid",
+    "Tombstones/Around/probes-in-Btree/MaxIndex",
+    "Tombstones/Around/probes-in-Btree/MinIndex",
+    "Tombstones/Around/probes-in-Btree/LimitRowidDesc",
+    "Tombstones/Around/probes-in-Btree/LimitIndexAsc",
+    "Tombstones/Around/probes-in-Btree/LimitIndexDesc",
+    "Tombstones/Around/probes-in-MvStore/MaxRowid",
+    "Tombstones/Around/probes-in-MvStore/MinRowid",
+    "Tombstones/Around/probes-in-MvStore/MaxIndex",
+    "Tombstones/Around/probes-in-MvStore/MinIndex",
+    "Tombstones/Around/probes-in-MvStore/LimitRowidDesc",
+    "Tombstones/Around/probes-in-MvStore/LimitIndexAsc",
+    "Tombstones/Around/probes-in-MvStore/LimitIndexDesc",
+    "DeletedMvRows/Before/probes-in-Btree/MinRowid",
+    "DeletedMvRows/Before/probes-in-Btree/MinIndex",
+    "DeletedMvRows/Before/probes-in-Btree/LimitIndexAsc",
+    "DeletedMvRows/Before/probes-in-MvStore/MinRowid",
+    "DeletedMvRows/Before/probes-in-MvStore/MinIndex",
+    "DeletedMvRows/Before/probes-in-MvStore/LimitIndexAsc",
+    "DeletedMvRows/After/probes-in-Btree/MaxRowid",
+    "DeletedMvRows/After/probes-in-Btree/MaxIndex",
+    "DeletedMvRows/After/probes-in-Btree/LimitRowidDesc",
+    "DeletedMvRows/After/probes-in-Btree/LimitIndexDesc",
+    "DeletedMvRows/After/probes-in-MvStore/MaxRowid",
+    "DeletedMvRows/After/probes-in-MvStore/MaxIndex",
+    "DeletedMvRows/After/probes-in-MvStore/LimitRowidDesc",
+    "DeletedMvRows/After/probes-in-MvStore/LimitIndexDesc",
+    "DeletedMvRows/Around/probes-in-Btree/MaxRowid",
+    "DeletedMvRows/Around/probes-in-Btree/MinRowid",
+    "DeletedMvRows/Around/probes-in-Btree/MaxIndex",
+    "DeletedMvRows/Around/probes-in-Btree/MinIndex",
+    "DeletedMvRows/Around/probes-in-Btree/LimitRowidDesc",
+    "DeletedMvRows/Around/probes-in-Btree/LimitIndexAsc",
+    "DeletedMvRows/Around/probes-in-Btree/LimitIndexDesc",
+    "DeletedMvRows/Around/probes-in-MvStore/MaxRowid",
+    "DeletedMvRows/Around/probes-in-MvStore/MinRowid",
+    "DeletedMvRows/Around/probes-in-MvStore/MaxIndex",
+    "DeletedMvRows/Around/probes-in-MvStore/MinIndex",
+    "DeletedMvRows/Around/probes-in-MvStore/LimitRowidDesc",
+    "DeletedMvRows/Around/probes-in-MvStore/LimitIndexAsc",
+    "DeletedMvRows/Around/probes-in-MvStore/LimitIndexDesc",
+    "UpdatedIndexKeys/Before/probes-in-Btree/MinIndex",
+    "UpdatedIndexKeys/Before/probes-in-Btree/LimitIndexAsc",
+    "UpdatedIndexKeys/Before/probes-in-MvStore/MinIndex",
+    "UpdatedIndexKeys/Before/probes-in-MvStore/LimitIndexAsc",
+    "UpdatedIndexKeys/Around/probes-in-Btree/MinIndex",
+    "UpdatedIndexKeys/Around/probes-in-Btree/LimitIndexAsc",
+    "UpdatedIndexKeys/Around/probes-in-MvStore/MinIndex",
+    "UpdatedIndexKeys/Around/probes-in-MvStore/LimitIndexAsc",
+    "Uncommitted/Before/probes-in-Btree/MinRowid",
+    "Uncommitted/Before/probes-in-Btree/MinIndex",
+    "Uncommitted/Before/probes-in-Btree/LimitIndexAsc",
+    "Uncommitted/Before/probes-in-MvStore/MinRowid",
+    "Uncommitted/Before/probes-in-MvStore/MinIndex",
+    "Uncommitted/Before/probes-in-MvStore/LimitIndexAsc",
+    "Uncommitted/After/probes-in-Btree/MaxRowid",
+    "Uncommitted/After/probes-in-Btree/MaxIndex",
+    "Uncommitted/After/probes-in-Btree/LimitRowidDesc",
+    "Uncommitted/After/probes-in-Btree/LimitIndexDesc",
+    "Uncommitted/After/probes-in-MvStore/MaxRowid",
+    "Uncommitted/After/probes-in-MvStore/MaxIndex",
+    "Uncommitted/After/probes-in-MvStore/LimitRowidDesc",
+    "Uncommitted/After/probes-in-MvStore/LimitIndexDesc",
+    "Uncommitted/Around/probes-in-Btree/MaxRowid",
+    "Uncommitted/Around/probes-in-Btree/MinRowid",
+    "Uncommitted/Around/probes-in-Btree/MaxIndex",
+    "Uncommitted/Around/probes-in-Btree/MinIndex",
+    "Uncommitted/Around/probes-in-Btree/LimitRowidDesc",
+    "Uncommitted/Around/probes-in-Btree/LimitIndexAsc",
+    "Uncommitted/Around/probes-in-Btree/LimitIndexDesc",
+    "Uncommitted/Around/probes-in-MvStore/MaxRowid",
+    "Uncommitted/Around/probes-in-MvStore/MinRowid",
+    "Uncommitted/Around/probes-in-MvStore/MaxIndex",
+    "Uncommitted/Around/probes-in-MvStore/MinIndex",
+    "Uncommitted/Around/probes-in-MvStore/LimitRowidDesc",
+    "Uncommitted/Around/probes-in-MvStore/LimitIndexAsc",
+    "Uncommitted/Around/probes-in-MvStore/LimitIndexDesc",
+    "CommittedAfterSnapshot/Before/probes-in-Btree/MinRowid",
+    "CommittedAfterSnapshot/Before/probes-in-Btree/MinIndex",
+    "CommittedAfterSnapshot/Before/probes-in-Btree/LimitIndexAsc",
+    "CommittedAfterSnapshot/Before/probes-in-MvStore/MinRowid",
+    "CommittedAfterSnapshot/Before/probes-in-MvStore/MinIndex",
+    "CommittedAfterSnapshot/Before/probes-in-MvStore/LimitIndexAsc",
+    "CommittedAfterSnapshot/After/probes-in-Btree/MaxRowid",
+    "CommittedAfterSnapshot/After/probes-in-Btree/MaxIndex",
+    "CommittedAfterSnapshot/After/probes-in-Btree/LimitRowidDesc",
+    "CommittedAfterSnapshot/After/probes-in-Btree/LimitIndexDesc",
+    "CommittedAfterSnapshot/After/probes-in-MvStore/MaxRowid",
+    "CommittedAfterSnapshot/After/probes-in-MvStore/MaxIndex",
+    "CommittedAfterSnapshot/After/probes-in-MvStore/LimitRowidDesc",
+    "CommittedAfterSnapshot/After/probes-in-MvStore/LimitIndexDesc",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/MaxRowid",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/MinRowid",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/MaxIndex",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/MinIndex",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/LimitRowidDesc",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/LimitIndexAsc",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/LimitIndexDesc",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/MaxRowid",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/MinRowid",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/MaxIndex",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/MinIndex",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/LimitRowidDesc",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/LimitIndexAsc",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/LimitIndexDesc",
+    "Tombstones/After/probes-in-Btree/InsertAutoRowid",
+    "Tombstones/After/probes-in-MvStore/InsertAutoRowid",
+    "Tombstones/Around/probes-in-Btree/InsertAutoRowid",
+    "Tombstones/Around/probes-in-MvStore/InsertAutoRowid",
+    "DeletedMvRows/After/probes-in-Btree/InsertAutoRowid",
+    "DeletedMvRows/After/probes-in-MvStore/InsertAutoRowid",
+    "DeletedMvRows/Around/probes-in-Btree/InsertAutoRowid",
+    "DeletedMvRows/Around/probes-in-MvStore/InsertAutoRowid",
+    "Uncommitted/After/probes-in-Btree/InsertAutoRowid",
+    "Uncommitted/After/probes-in-MvStore/InsertAutoRowid",
+    "Uncommitted/Around/probes-in-Btree/InsertAutoRowid",
+    "Uncommitted/Around/probes-in-MvStore/InsertAutoRowid",
+    "CommittedAfterSnapshot/After/probes-in-Btree/InsertAutoRowid",
+    "CommittedAfterSnapshot/After/probes-in-MvStore/InsertAutoRowid",
+    "CommittedAfterSnapshot/Around/probes-in-Btree/InsertAutoRowid",
+    "CommittedAfterSnapshot/Around/probes-in-MvStore/InsertAutoRowid",
+];
+
+/// The work of each query, replay change and pull change, summed over all its cells at
+/// size N, in the order of [`counters`]. A change to the cursor must not raise a total above
+/// its ceiling: the growth classes do not see a cost that grows by a constant factor, such
+/// as one more seek for each probe. When a change lowers a total, the ceiling can stay. Run
+/// with `MVCC_COST_REPORT=1` to print the current totals. The ceilings cover the first five
+/// counters. Main did not count MvStore point lookups, so they have only a growth class.
+const WORK_CEILINGS: &[(&str, [u64; 5])] = &[
+    ("CountAll", [12025, 4314, 72, 42, 13428]),
+    ("DeleteThroughIndex", [4695, 0, 4704, 0, 4032]),
+    ("EqualityLoop", [1392, 1104, 1008, 672, 2016]),
+    ("FullIndexScanAsc", [12025, 4314, 72, 42, 13428]),
+    ("FullIndexScanDesc", [9114, 4314, 42, 42, 13428]),
+    ("FullScanAsc", [7914, 4314, 42, 42, 11028]),
+    ("FullScanDesc", [7914, 4314, 42, 42, 11028]),
+    ("InsertAutoRowid", [2442, 629, 4074, 4074, 3042]),
+    ("InsertUnique", [0, 0, 4704, 4704, 672]),
+    ("IntegrityCheck", [87891, 37704, 20752, 8076, 110453]),
+    ("JoinNonUnique", [903, 1680, 1050, 714, 2016]),
+    ("JoinRowid", [375, 1008, 714, 378, 1344]),
+    ("JoinUnique", [711, 1680, 1386, 714, 2016]),
+    ("LimitIndexAsc", [4247, 1228, 67, 42, 4242]),
+    ("LimitIndexDesc", [2435, 629, 42, 42, 3042]),
+    ("LimitRowidDesc", [2435, 629, 42, 42, 3042]),
+    ("MaxIndex", [2435, 629, 42, 42, 3042]),
+    ("MaxRowid", [2435, 629, 42, 42, 3042]),
+    ("MinIndex", [4247, 1228, 67, 42, 4242]),
+    ("MinRowid", [2435, 629, 42, 42, 3042]),
+    ("PointDescIndex", [864, 1008, 1008, 672, 1344]),
+    ("PointNocase", [864, 1008, 1008, 672, 1344]),
+    ("PointNonUnique", [864, 1008, 1008, 672, 1344]),
+    ("PointNullPrefix", [864, 1008, 1008, 672, 1344]),
+    ("PointRowid", [336, 336, 672, 336, 672]),
+    ("PointUnique", [672, 1008, 1344, 672, 1344]),
+    ("RangeDescIndexAsc", [705, 699, 42, 42, 1386]),
+    ("RangeDescIndexDesc", [717, 699, 63, 42, 1386]),
+    ("RangeIndexAsc", [717, 699, 63, 42, 1386]),
+    ("RangeIndexDesc", [705, 699, 42, 42, 1386]),
+    ("RangeRowidAsc", [705, 699, 42, 42, 1386]),
+    ("RangeRowidDesc", [705, 699, 42, 42, 1386]),
+    ("UpdateIndexKey", [3351, 0, 4704, 1344, 2688]),
+    ("UpdateThroughIndex", [672, 1008, 1344, 672, 1344]),
+    ("pull/FullRowUpsert", [13935, 14000, 19200, 16800, 38735]),
+    ("pull/RecordedPull", [13949, 13752, 19248, 15240, 29299]),
+    ("pull/UpdateChangedColumns", [3200, 1600, 3600, 2800, 4800]),
+    ("replay/Delete", [5577, 7200, 7200, 6000, 12189]),
     (
-        "A step of the cursor finds the next visible row of each source on its own. It \
-         walks all the hidden entries after the current key in one source, even when the \
-         other source has the next row close by. A range read walks them after its last \
-         row, and an equality loop or an index write walks them at each probe. The merge \
-         walk of PR #12556 fixes all these cells.",
-        &[
-            "Tombstones/Before/probes-in-Btree/RangeRowidDesc",
-            "Tombstones/Before/probes-in-Btree/RangeIndexDesc",
-            "Tombstones/Before/probes-in-Btree/RangeDescIndexDesc",
-            "Tombstones/Before/probes-in-Btree/MaxRowid",
-            "Tombstones/Before/probes-in-Btree/MaxIndex",
-            "Tombstones/Before/probes-in-Btree/LimitRowidDesc",
-            "Tombstones/Before/probes-in-Btree/LimitIndexDesc",
-            "Tombstones/Before/probes-in-MvStore/RangeRowidDesc",
-            "Tombstones/Before/probes-in-MvStore/RangeIndexDesc",
-            "Tombstones/Before/probes-in-MvStore/RangeDescIndexDesc",
-            "Tombstones/Before/probes-in-MvStore/MaxRowid",
-            "Tombstones/Before/probes-in-MvStore/MaxIndex",
-            "Tombstones/Before/probes-in-MvStore/LimitRowidDesc",
-            "Tombstones/Before/probes-in-MvStore/LimitIndexDesc",
-            "Tombstones/Before/probes-in-MvStore/InsertAutoRowid",
-            "Tombstones/After/probes-in-Btree/EqualityLoop",
-            "Tombstones/After/probes-in-Btree/RangeRowidAsc",
-            "Tombstones/After/probes-in-Btree/RangeIndexAsc",
-            "Tombstones/After/probes-in-Btree/RangeDescIndexAsc",
-            "Tombstones/After/probes-in-Btree/MinRowid",
-            "Tombstones/After/probes-in-Btree/MinIndex",
-            "Tombstones/After/probes-in-Btree/LimitIndexAsc",
-            "Tombstones/After/probes-in-Btree/UpdateIndexKey",
-            "Tombstones/After/probes-in-Btree/DeleteThroughIndex",
-            "Tombstones/After/probes-in-MvStore/EqualityLoop",
-            "Tombstones/After/probes-in-MvStore/RangeRowidAsc",
-            "Tombstones/After/probes-in-MvStore/RangeIndexAsc",
-            "Tombstones/After/probes-in-MvStore/RangeDescIndexAsc",
-            "Tombstones/After/probes-in-MvStore/MinRowid",
-            "Tombstones/After/probes-in-MvStore/MinIndex",
-            "Tombstones/After/probes-in-MvStore/LimitIndexAsc",
-            "Tombstones/Around/probes-in-Btree/EqualityLoop",
-            "Tombstones/Around/probes-in-Btree/RangeRowidAsc",
-            "Tombstones/Around/probes-in-Btree/RangeRowidDesc",
-            "Tombstones/Around/probes-in-Btree/RangeIndexAsc",
-            "Tombstones/Around/probes-in-Btree/RangeIndexDesc",
-            "Tombstones/Around/probes-in-Btree/RangeDescIndexAsc",
-            "Tombstones/Around/probes-in-Btree/RangeDescIndexDesc",
-            "Tombstones/Around/probes-in-Btree/UpdateIndexKey",
-            "Tombstones/Around/probes-in-Btree/DeleteThroughIndex",
-            "Tombstones/Around/probes-in-MvStore/EqualityLoop",
-            "Tombstones/Around/probes-in-MvStore/RangeRowidAsc",
-            "Tombstones/Around/probes-in-MvStore/RangeRowidDesc",
-            "Tombstones/Around/probes-in-MvStore/RangeIndexAsc",
-            "Tombstones/Around/probes-in-MvStore/RangeIndexDesc",
-            "Tombstones/Around/probes-in-MvStore/RangeDescIndexAsc",
-            "Tombstones/Around/probes-in-MvStore/RangeDescIndexDesc",
-            "DeletedMvRows/Before/probes-in-Btree/RangeRowidDesc",
-            "DeletedMvRows/Before/probes-in-Btree/RangeIndexDesc",
-            "DeletedMvRows/Before/probes-in-Btree/RangeDescIndexDesc",
-            "DeletedMvRows/Before/probes-in-Btree/MaxRowid",
-            "DeletedMvRows/Before/probes-in-Btree/MaxIndex",
-            "DeletedMvRows/Before/probes-in-Btree/LimitRowidDesc",
-            "DeletedMvRows/Before/probes-in-Btree/LimitIndexDesc",
-            "DeletedMvRows/After/probes-in-Btree/EqualityLoop",
-            "DeletedMvRows/After/probes-in-Btree/RangeRowidAsc",
-            "DeletedMvRows/After/probes-in-Btree/RangeIndexAsc",
-            "DeletedMvRows/After/probes-in-Btree/RangeDescIndexAsc",
-            "DeletedMvRows/After/probes-in-Btree/MinRowid",
-            "DeletedMvRows/After/probes-in-Btree/MinIndex",
-            "DeletedMvRows/After/probes-in-Btree/LimitIndexAsc",
-            "DeletedMvRows/After/probes-in-Btree/UpdateIndexKey",
-            "DeletedMvRows/After/probes-in-Btree/DeleteThroughIndex",
-            "DeletedMvRows/Around/probes-in-Btree/EqualityLoop",
-            "DeletedMvRows/Around/probes-in-Btree/RangeRowidAsc",
-            "DeletedMvRows/Around/probes-in-Btree/RangeRowidDesc",
-            "DeletedMvRows/Around/probes-in-Btree/RangeIndexAsc",
-            "DeletedMvRows/Around/probes-in-Btree/RangeIndexDesc",
-            "DeletedMvRows/Around/probes-in-Btree/RangeDescIndexAsc",
-            "DeletedMvRows/Around/probes-in-Btree/RangeDescIndexDesc",
-            "DeletedMvRows/Around/probes-in-Btree/UpdateIndexKey",
-            "DeletedMvRows/Around/probes-in-Btree/DeleteThroughIndex",
-            "UpdatedIndexKeys/Before/probes-in-Btree/MinRowid",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/RangeRowidDesc",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/RangeIndexDesc",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/RangeDescIndexDesc",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/MaxRowid",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/MinRowid",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/MaxIndex",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/LimitRowidDesc",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/LimitIndexDesc",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/InsertAutoRowid",
-            "UpdatedIndexKeys/After/probes-in-Btree/EqualityLoop",
-            "UpdatedIndexKeys/After/probes-in-Btree/RangeIndexAsc",
-            "UpdatedIndexKeys/After/probes-in-Btree/RangeDescIndexAsc",
-            "UpdatedIndexKeys/After/probes-in-Btree/MaxRowid",
-            "UpdatedIndexKeys/After/probes-in-Btree/MaxIndex",
-            "UpdatedIndexKeys/After/probes-in-Btree/MinIndex",
-            "UpdatedIndexKeys/After/probes-in-Btree/LimitRowidDesc",
-            "UpdatedIndexKeys/After/probes-in-Btree/LimitIndexAsc",
-            "UpdatedIndexKeys/After/probes-in-Btree/LimitIndexDesc",
-            "UpdatedIndexKeys/After/probes-in-Btree/UpdateIndexKey",
-            "UpdatedIndexKeys/After/probes-in-Btree/DeleteThroughIndex",
-            "UpdatedIndexKeys/After/probes-in-Btree/InsertAutoRowid",
-            "UpdatedIndexKeys/After/probes-in-MvStore/EqualityLoop",
-            "UpdatedIndexKeys/After/probes-in-MvStore/RangeRowidAsc",
-            "UpdatedIndexKeys/After/probes-in-MvStore/RangeIndexAsc",
-            "UpdatedIndexKeys/After/probes-in-MvStore/RangeDescIndexAsc",
-            "UpdatedIndexKeys/After/probes-in-MvStore/MaxRowid",
-            "UpdatedIndexKeys/After/probes-in-MvStore/MinRowid",
-            "UpdatedIndexKeys/After/probes-in-MvStore/MaxIndex",
-            "UpdatedIndexKeys/After/probes-in-MvStore/MinIndex",
-            "UpdatedIndexKeys/After/probes-in-MvStore/LimitRowidDesc",
-            "UpdatedIndexKeys/After/probes-in-MvStore/LimitIndexAsc",
-            "UpdatedIndexKeys/After/probes-in-MvStore/LimitIndexDesc",
-            "UpdatedIndexKeys/After/probes-in-MvStore/InsertAutoRowid",
-            "UpdatedIndexKeys/Around/probes-in-Btree/EqualityLoop",
-            "UpdatedIndexKeys/Around/probes-in-Btree/RangeIndexAsc",
-            "UpdatedIndexKeys/Around/probes-in-Btree/RangeDescIndexAsc",
-            "UpdatedIndexKeys/Around/probes-in-Btree/MaxRowid",
-            "UpdatedIndexKeys/Around/probes-in-Btree/MinRowid",
-            "UpdatedIndexKeys/Around/probes-in-Btree/MaxIndex",
-            "UpdatedIndexKeys/Around/probes-in-Btree/LimitRowidDesc",
-            "UpdatedIndexKeys/Around/probes-in-Btree/LimitIndexDesc",
-            "UpdatedIndexKeys/Around/probes-in-Btree/UpdateIndexKey",
-            "UpdatedIndexKeys/Around/probes-in-Btree/DeleteThroughIndex",
-            "UpdatedIndexKeys/Around/probes-in-Btree/InsertAutoRowid",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/EqualityLoop",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/RangeRowidAsc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/RangeRowidDesc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/RangeIndexAsc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/RangeIndexDesc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/RangeDescIndexAsc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/RangeDescIndexDesc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/MaxRowid",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/MinRowid",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/MaxIndex",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/LimitRowidDesc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/LimitIndexDesc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/InsertAutoRowid",
-            "Uncommitted/Before/probes-in-Btree/RangeRowidDesc",
-            "Uncommitted/Before/probes-in-Btree/RangeIndexDesc",
-            "Uncommitted/Before/probes-in-Btree/RangeDescIndexDesc",
-            "Uncommitted/Before/probes-in-Btree/MaxRowid",
-            "Uncommitted/Before/probes-in-Btree/MaxIndex",
-            "Uncommitted/Before/probes-in-Btree/LimitRowidDesc",
-            "Uncommitted/Before/probes-in-Btree/LimitIndexDesc",
-            "Uncommitted/After/probes-in-Btree/EqualityLoop",
-            "Uncommitted/After/probes-in-Btree/RangeRowidAsc",
-            "Uncommitted/After/probes-in-Btree/RangeIndexAsc",
-            "Uncommitted/After/probes-in-Btree/RangeDescIndexAsc",
-            "Uncommitted/After/probes-in-Btree/MinRowid",
-            "Uncommitted/After/probes-in-Btree/MinIndex",
-            "Uncommitted/After/probes-in-Btree/LimitIndexAsc",
-            "Uncommitted/After/probes-in-Btree/UpdateIndexKey",
-            "Uncommitted/After/probes-in-Btree/DeleteThroughIndex",
-            "Uncommitted/Around/probes-in-Btree/EqualityLoop",
-            "Uncommitted/Around/probes-in-Btree/RangeRowidAsc",
-            "Uncommitted/Around/probes-in-Btree/RangeRowidDesc",
-            "Uncommitted/Around/probes-in-Btree/RangeIndexAsc",
-            "Uncommitted/Around/probes-in-Btree/RangeIndexDesc",
-            "Uncommitted/Around/probes-in-Btree/RangeDescIndexAsc",
-            "Uncommitted/Around/probes-in-Btree/RangeDescIndexDesc",
-            "Uncommitted/Around/probes-in-Btree/UpdateIndexKey",
-            "Uncommitted/Around/probes-in-Btree/DeleteThroughIndex",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/RangeRowidDesc",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/RangeIndexDesc",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/RangeDescIndexDesc",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/MaxRowid",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/MaxIndex",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/LimitRowidDesc",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/LimitIndexDesc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/EqualityLoop",
-            "CommittedAfterSnapshot/After/probes-in-Btree/RangeRowidAsc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/RangeIndexAsc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/RangeDescIndexAsc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/MinRowid",
-            "CommittedAfterSnapshot/After/probes-in-Btree/MinIndex",
-            "CommittedAfterSnapshot/After/probes-in-Btree/LimitIndexAsc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/UpdateIndexKey",
-            "CommittedAfterSnapshot/After/probes-in-Btree/DeleteThroughIndex",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/EqualityLoop",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/RangeRowidAsc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/RangeRowidDesc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/RangeIndexAsc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/RangeIndexDesc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/RangeDescIndexAsc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/RangeDescIndexDesc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/UpdateIndexKey",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/DeleteThroughIndex",
-            "replay/CompositePk/NonUnique/Delete/Random",
-            "replay/CompositePk/NonUnique/DeleteThenInsert/Random",
-            "replay/CompositePk/NonUnique/UpdateSameIndexValue/KeyOrder",
-            "replay/CompositePk/NonUnique/UpdateSameIndexValue/Random",
-            "replay/CompositePk/Unique/Delete/Random",
-            "replay/CompositePk/Unique/DeleteThenInsert/Random",
-            "replay/CompositePk/Unique/UpdateSameIndexValue/KeyOrder",
-            "replay/CompositePk/Unique/UpdateSameIndexValue/Random",
-            "replay/CompositePk/NullableUnique/Delete/Random",
-            "replay/CompositePk/NullableUnique/DeleteThenInsert/Random",
-            "replay/CompositePk/NullableUnique/UpdateSameIndexValue/KeyOrder",
-            "replay/CompositePk/NullableUnique/UpdateSameIndexValue/Random",
-        ],
+        "replay/DeleteThenInsert",
+        [12645, 10788, 14388, 11988, 23247],
     ),
+    ("replay/InsertOrReplace", [10881, 6206, 13188, 13188, 22093]),
+    ("replay/UpdateIndexed", [3688, 7612, 10788, 9588, 10512]),
     (
-        "An exact (GE eq_only) seek on a full index key, as IdxInsert does, finds no \
-         visible MvStore entry and finds a B-tree entry at the key that MVCC hides. The \
-         cursor then steps the B-tree past the key until it finds a visible entry: for an \
-         index key it does not stop at the end of the key (only exact rowid seeks do). A \
-         replay that deletes and inserts the same index key does this at each change, and \
-         walks all the hidden B-tree entries after the key: the entries of the rows that \
-         it deleted before (DeleteThenInsert), or the entries of the rows that an earlier \
-         pull rewrote and no checkpoint moved to the B-tree yet (pull prior-Committed, in \
-         the four indexes whose values do not change). A real sync pull replays updates \
-         as all the deletes, then all the inserts (RecordedPull), so it does this in all \
-         the indexes at each change.",
-        &[
-            "replay/Rowid/NonUnique/DeleteThenInsert/KeyOrder",
-            "replay/Rowid/Unique/DeleteThenInsert/KeyOrder",
-            "replay/Rowid/NullableUnique/DeleteThenInsert/KeyOrder",
-            "replay/CompositePk/NonUnique/DeleteThenInsert/KeyOrder",
-            "replay/CompositePk/Unique/DeleteThenInsert/KeyOrder",
-            "replay/CompositePk/NullableUnique/DeleteThenInsert/KeyOrder",
-            "pull/Indexed/FullRowUpsert/KeyOrder/prior-Committed",
-            "pull/Indexed/RecordedPull/KeyOrder/prior-None",
-            "pull/Indexed/RecordedPull/KeyOrder/prior-Committed",
-            "pull/Indexed/RecordedPull/KeyOrder/prior-Checkpointed",
-            "pull/IndexedGenerated/RecordedPull/KeyOrder/prior-None",
-        ],
+        "replay/UpdateSameIndexValue",
+        [14547, 9600, 9600, 8400, 23544],
     ),
+    ("replay/UpdateUnindexed", [378, 4800, 3600, 3600, 3978]),
+    ("replay/Upsert", [13188, 7612, 11988, 11988, 29612]),
     (
-        "To find the first visible entry from one end of a table or index (max(), min(), \
-         ORDER BY .. LIMIT 1, and the first rowid allocation of a statement, which reads \
-         the largest rowid), the cursor steps over all the hidden entries at that end. A \
-         change to the merge of the two sources does not remove this cost: a checkpoint or \
-         garbage collection removes tombstones and deleted rows, and the end of the other \
-         transaction removes its rows. For example, a queue table that deletes its oldest \
-         rows and reads min() pays it at each read until a checkpoint.",
-        &[
-            "Tombstones/Before/probes-in-Btree/MinRowid",
-            "Tombstones/Before/probes-in-Btree/MinIndex",
-            "Tombstones/Before/probes-in-Btree/LimitIndexAsc",
-            "Tombstones/Before/probes-in-MvStore/MinRowid",
-            "Tombstones/Before/probes-in-MvStore/MinIndex",
-            "Tombstones/Before/probes-in-MvStore/LimitIndexAsc",
-            "Tombstones/After/probes-in-Btree/MaxRowid",
-            "Tombstones/After/probes-in-Btree/MaxIndex",
-            "Tombstones/After/probes-in-Btree/LimitRowidDesc",
-            "Tombstones/After/probes-in-Btree/LimitIndexDesc",
-            "Tombstones/After/probes-in-Btree/InsertAutoRowid",
-            "Tombstones/After/probes-in-MvStore/MaxRowid",
-            "Tombstones/After/probes-in-MvStore/MaxIndex",
-            "Tombstones/After/probes-in-MvStore/LimitRowidDesc",
-            "Tombstones/After/probes-in-MvStore/LimitIndexDesc",
-            "Tombstones/After/probes-in-MvStore/InsertAutoRowid",
-            "Tombstones/Around/probes-in-Btree/MaxRowid",
-            "Tombstones/Around/probes-in-Btree/MinRowid",
-            "Tombstones/Around/probes-in-Btree/MaxIndex",
-            "Tombstones/Around/probes-in-Btree/MinIndex",
-            "Tombstones/Around/probes-in-Btree/LimitRowidDesc",
-            "Tombstones/Around/probes-in-Btree/LimitIndexAsc",
-            "Tombstones/Around/probes-in-Btree/LimitIndexDesc",
-            "Tombstones/Around/probes-in-Btree/InsertAutoRowid",
-            "Tombstones/Around/probes-in-MvStore/MaxRowid",
-            "Tombstones/Around/probes-in-MvStore/MinRowid",
-            "Tombstones/Around/probes-in-MvStore/MaxIndex",
-            "Tombstones/Around/probes-in-MvStore/MinIndex",
-            "Tombstones/Around/probes-in-MvStore/LimitRowidDesc",
-            "Tombstones/Around/probes-in-MvStore/LimitIndexAsc",
-            "Tombstones/Around/probes-in-MvStore/LimitIndexDesc",
-            "Tombstones/Around/probes-in-MvStore/InsertAutoRowid",
-            "DeletedMvRows/Before/probes-in-Btree/MinRowid",
-            "DeletedMvRows/Before/probes-in-Btree/MinIndex",
-            "DeletedMvRows/Before/probes-in-Btree/LimitIndexAsc",
-            "DeletedMvRows/Before/probes-in-MvStore/MinRowid",
-            "DeletedMvRows/Before/probes-in-MvStore/MinIndex",
-            "DeletedMvRows/Before/probes-in-MvStore/LimitIndexAsc",
-            "DeletedMvRows/After/probes-in-Btree/MaxRowid",
-            "DeletedMvRows/After/probes-in-Btree/MaxIndex",
-            "DeletedMvRows/After/probes-in-Btree/LimitRowidDesc",
-            "DeletedMvRows/After/probes-in-Btree/LimitIndexDesc",
-            "DeletedMvRows/After/probes-in-Btree/InsertAutoRowid",
-            "DeletedMvRows/After/probes-in-MvStore/MaxRowid",
-            "DeletedMvRows/After/probes-in-MvStore/MaxIndex",
-            "DeletedMvRows/After/probes-in-MvStore/LimitRowidDesc",
-            "DeletedMvRows/After/probes-in-MvStore/LimitIndexDesc",
-            "DeletedMvRows/After/probes-in-MvStore/InsertAutoRowid",
-            "DeletedMvRows/Around/probes-in-Btree/MaxRowid",
-            "DeletedMvRows/Around/probes-in-Btree/MinRowid",
-            "DeletedMvRows/Around/probes-in-Btree/MaxIndex",
-            "DeletedMvRows/Around/probes-in-Btree/MinIndex",
-            "DeletedMvRows/Around/probes-in-Btree/LimitRowidDesc",
-            "DeletedMvRows/Around/probes-in-Btree/LimitIndexAsc",
-            "DeletedMvRows/Around/probes-in-Btree/LimitIndexDesc",
-            "DeletedMvRows/Around/probes-in-Btree/InsertAutoRowid",
-            "DeletedMvRows/Around/probes-in-MvStore/MaxRowid",
-            "DeletedMvRows/Around/probes-in-MvStore/MinRowid",
-            "DeletedMvRows/Around/probes-in-MvStore/MaxIndex",
-            "DeletedMvRows/Around/probes-in-MvStore/MinIndex",
-            "DeletedMvRows/Around/probes-in-MvStore/LimitRowidDesc",
-            "DeletedMvRows/Around/probes-in-MvStore/LimitIndexAsc",
-            "DeletedMvRows/Around/probes-in-MvStore/LimitIndexDesc",
-            "DeletedMvRows/Around/probes-in-MvStore/InsertAutoRowid",
-            "UpdatedIndexKeys/Before/probes-in-Btree/MinIndex",
-            "UpdatedIndexKeys/Before/probes-in-Btree/LimitIndexAsc",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/MinIndex",
-            "UpdatedIndexKeys/Before/probes-in-MvStore/LimitIndexAsc",
-            "UpdatedIndexKeys/Around/probes-in-Btree/MinIndex",
-            "UpdatedIndexKeys/Around/probes-in-Btree/LimitIndexAsc",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/MinIndex",
-            "UpdatedIndexKeys/Around/probes-in-MvStore/LimitIndexAsc",
-            "Uncommitted/Before/probes-in-Btree/MinRowid",
-            "Uncommitted/Before/probes-in-Btree/MinIndex",
-            "Uncommitted/Before/probes-in-Btree/LimitIndexAsc",
-            "Uncommitted/Before/probes-in-MvStore/MinRowid",
-            "Uncommitted/Before/probes-in-MvStore/MinIndex",
-            "Uncommitted/Before/probes-in-MvStore/LimitIndexAsc",
-            "Uncommitted/After/probes-in-Btree/MaxRowid",
-            "Uncommitted/After/probes-in-Btree/MaxIndex",
-            "Uncommitted/After/probes-in-Btree/LimitRowidDesc",
-            "Uncommitted/After/probes-in-Btree/LimitIndexDesc",
-            "Uncommitted/After/probes-in-Btree/InsertAutoRowid",
-            "Uncommitted/After/probes-in-MvStore/MaxRowid",
-            "Uncommitted/After/probes-in-MvStore/MaxIndex",
-            "Uncommitted/After/probes-in-MvStore/LimitRowidDesc",
-            "Uncommitted/After/probes-in-MvStore/LimitIndexDesc",
-            "Uncommitted/After/probes-in-MvStore/InsertAutoRowid",
-            "Uncommitted/Around/probes-in-Btree/MaxRowid",
-            "Uncommitted/Around/probes-in-Btree/MinRowid",
-            "Uncommitted/Around/probes-in-Btree/MaxIndex",
-            "Uncommitted/Around/probes-in-Btree/MinIndex",
-            "Uncommitted/Around/probes-in-Btree/LimitRowidDesc",
-            "Uncommitted/Around/probes-in-Btree/LimitIndexAsc",
-            "Uncommitted/Around/probes-in-Btree/LimitIndexDesc",
-            "Uncommitted/Around/probes-in-Btree/InsertAutoRowid",
-            "Uncommitted/Around/probes-in-MvStore/MaxRowid",
-            "Uncommitted/Around/probes-in-MvStore/MinRowid",
-            "Uncommitted/Around/probes-in-MvStore/MaxIndex",
-            "Uncommitted/Around/probes-in-MvStore/MinIndex",
-            "Uncommitted/Around/probes-in-MvStore/LimitRowidDesc",
-            "Uncommitted/Around/probes-in-MvStore/LimitIndexAsc",
-            "Uncommitted/Around/probes-in-MvStore/LimitIndexDesc",
-            "Uncommitted/Around/probes-in-MvStore/InsertAutoRowid",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/MinRowid",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/MinIndex",
-            "CommittedAfterSnapshot/Before/probes-in-Btree/LimitIndexAsc",
-            "CommittedAfterSnapshot/Before/probes-in-MvStore/MinRowid",
-            "CommittedAfterSnapshot/Before/probes-in-MvStore/MinIndex",
-            "CommittedAfterSnapshot/Before/probes-in-MvStore/LimitIndexAsc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/MaxRowid",
-            "CommittedAfterSnapshot/After/probes-in-Btree/MaxIndex",
-            "CommittedAfterSnapshot/After/probes-in-Btree/LimitRowidDesc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/LimitIndexDesc",
-            "CommittedAfterSnapshot/After/probes-in-Btree/InsertAutoRowid",
-            "CommittedAfterSnapshot/After/probes-in-MvStore/MaxRowid",
-            "CommittedAfterSnapshot/After/probes-in-MvStore/MaxIndex",
-            "CommittedAfterSnapshot/After/probes-in-MvStore/LimitRowidDesc",
-            "CommittedAfterSnapshot/After/probes-in-MvStore/LimitIndexDesc",
-            "CommittedAfterSnapshot/After/probes-in-MvStore/InsertAutoRowid",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/MaxRowid",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/MinRowid",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/MaxIndex",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/MinIndex",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/LimitRowidDesc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/LimitIndexAsc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/LimitIndexDesc",
-            "CommittedAfterSnapshot/Around/probes-in-Btree/InsertAutoRowid",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/MaxRowid",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/MinRowid",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/MaxIndex",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/MinIndex",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/LimitRowidDesc",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/LimitIndexAsc",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/LimitIndexDesc",
-            "CommittedAfterSnapshot/Around/probes-in-MvStore/InsertAutoRowid",
-        ],
+        "replay/UpsertSameIndexValue",
+        [12594, 9600, 10800, 10800, 33588],
     ),
 ];
+
+/// Cells that grow faster than their class only in their environment with the default
+/// seed, grouped by cause, with the same rules as [`KNOWN_SUPER_LINEAR`].
+const KNOWN_ENVIRONMENT_SUPER_LINEAR: &[(&str, &[&str])] = &[];
+
+fn known_environment_reason(name: &str) -> Option<&'static str> {
+    KNOWN_ENVIRONMENT_SUPER_LINEAR
+        .iter()
+        .find(|(_, cells)| cells.contains(&name))
+        .map(|(reason, _)| *reason)
+}
+
+/// The [`WORK_CEILINGS`] entry of a cell: its query, replay change or pull change.
+fn ceiling_group(name: &str) -> String {
+    let parts = name.split('/').collect::<Vec<_>>();
+    match parts[0] {
+        "replay" => format!("replay/{}", parts[3]),
+        "pull" => format!("pull/{}", parts[2]),
+        _ => parts[parts.len() - 1].to_string(),
+    }
+}
 
 fn known_reason(name: &str) -> Option<&'static str> {
     KNOWN_SUPER_LINEAR
@@ -1752,7 +2242,19 @@ fn check_cell(
     large: &CursorWork,
     failures: &mut Vec<String>,
     report: &mut String,
+    totals: &mut BTreeMap<String, CursorWork>,
 ) {
+    totals.entry(ceiling_group(name)).or_default().merge(small);
+    let class = if HIDDEN_AT_EDGE.contains(&name) {
+        if violations(class, small, large).is_empty() {
+            failures.push(format!(
+                "{name}: listed in HIDDEN_AT_EDGE but grows within {class:?}; remove it"
+            ));
+        }
+        Class::Linear
+    } else {
+        class
+    };
     let bad = violations(class, small, large);
     let known = known_reason(name);
     let status = match (bad.is_empty(), known) {
@@ -1789,103 +2291,340 @@ fn check_cell(
     );
 }
 
-/// Prints the report if `MVCC_COST_REPORT` is set, and fails with the failures.
-fn finish(report: &str, failures: &[String]) {
+/// Prints the report if `MVCC_COST_REPORT` is set, and fails with the failures. The
+/// environment tests give no `totals`, because [`WORK_CEILINGS`] is for the plain runs.
+fn finish(report: &str, failures: &[String], totals: &BTreeMap<String, CursorWork>) {
     if std::env::var_os("MVCC_COST_REPORT").is_some() {
         eprintln!("{report}");
     }
+    let mut failures = failures.to_vec();
+    let mut table = String::new();
+    for (group, work) in totals {
+        let counts = counters(work).map(|(_, count)| count);
+        let _ = writeln!(table, "    (\"{group}\", {counts:?}),");
+        match WORK_CEILINGS.iter().find(|(name, _)| name == group) {
+            Some((_, ceiling)) => {
+                for ((name, count), max) in counters(work).into_iter().zip(ceiling) {
+                    if count > *max {
+                        failures.push(format!(
+                            "{group}: {name} is {count} in total, above its ceiling {max}"
+                        ));
+                    }
+                }
+            }
+            None => failures.push(format!("{group}: no entry in WORK_CEILINGS")),
+        }
+    }
+    if std::env::var_os("MVCC_COST_REPORT").is_some() || !failures.is_empty() {
+        eprintln!("Current totals for WORK_CEILINGS:\n{table}");
+    }
     assert!(
         failures.is_empty(),
-        "{} cells do not match the table:\n{}",
+        "{} checks failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Checks one cell that ran in an environment against the plain run of the same cell: the
+/// work must stay in the class of the cell. A cell of [`KNOWN_SUPER_LINEAR`] ran without
+/// the environment ([`known_cell_plain`]), so it is not checked.
+///
+/// The other connections can make the work at N smaller than in the plain run: a garbage
+/// collection removes versions, and a checkpoint moves them to the B-tree. So the work at
+/// 4N is compared with the larger of the work at N in the environment and in the plain
+/// run.
+fn check_environment_cell(
+    name: &str,
+    setting: Setting,
+    class: Class,
+    plain: [&CursorWork; 2],
+    work: [&CursorWork; 2],
+    failures: &mut Vec<String>,
+    report: &mut String,
+) {
+    let [small, large] = work;
+    // The plain test checks that a cell of HIDDEN_AT_EDGE grows faster than its class.
+    let class = if HIDDEN_AT_EDGE.contains(&name) {
+        Class::Linear
+    } else {
+        class
+    };
+    let bad = counters(small)
+        .into_iter()
+        .zip(counters(plain[0]))
+        .zip(counters(large))
+        .filter(|&(((_, s), (_, p)), (_, l))| !class.allows(s.max(p), l))
+        .map(|(((counter, s), (_, p)), (_, l))| format!("{counter} {} -> {l}", s.max(p)))
+        .collect::<Vec<_>>();
+    let status = match (bad.is_empty(), known_environment_reason(name)) {
+        _ if known_reason(name).is_some() => "plain",
+        (true, None) => "ok",
+        (false, Some(_)) => "known",
+        (false, None) => {
+            failures.push(format!(
+                "{name}: grows faster than {class:?} in {setting:?}: {}",
+                bad.join(", ")
+            ));
+            "FAIL"
+        }
+        // The known failures are for the default seed. Another seed runs the cell in
+        // another environment.
+        (true, Some(_)) if seed() != DEFAULT_SEED => "known",
+        (true, Some(_)) => {
+            failures.push(format!(
+                "{name}: listed in KNOWN_ENVIRONMENT_SUPER_LINEAR but grows within \
+                 {class:?}; remove it"
+            ));
+            "FIXED"
+        }
+    };
+    let _ = writeln!(
+        report,
+        "{status:5} {name} ({class:?}) entries {}+{} -> {}+{} (plain {}+{} -> {}+{}), \
+         seeks {}+{} -> {}+{}, checks {} -> {} {} in {setting:?}",
+        small.mvcc_entries_examined,
+        small.btree_rows_examined,
+        large.mvcc_entries_examined,
+        large.btree_rows_examined,
+        plain[0].mvcc_entries_examined,
+        plain[0].btree_rows_examined,
+        plain[1].mvcc_entries_examined,
+        plain[1].btree_rows_examined,
+        small.mvcc_seeks,
+        small.btree_seeks,
+        large.mvcc_seeks,
+        large.btree_seeks,
+        small.visibility_checks,
+        large.visibility_checks,
+        bad.join(", "),
+    );
+}
+
+/// Runs `measure` on one thread for each item. The databases of the items are separate,
+/// and the counts of a statement do not depend on other threads, so the results are the
+/// same as on one thread.
+fn on_threads<I: Copy + Send, T: Send>(
+    items: &[I],
+    measure: impl Fn(usize, I) -> T + Sync,
+) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let threads = items
+            .iter()
+            .enumerate()
+            .map(|(i, &item)| {
+                let measure = &measure;
+                scope.spawn(move || measure(i, item))
+            })
+            .collect::<Vec<_>>();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    })
+}
+
+/// Runs `measure` at N and at 4N, each on its own thread.
+fn at_both_sizes<T: Send>(measure: impl Fn(usize) -> T + Sync) -> [T; 2] {
+    std::thread::scope(|scope| {
+        let measure = &measure;
+        let small = scope.spawn(move || measure(N));
+        let large = scope.spawn(move || measure(4 * N));
+        [small.join().unwrap(), large.join().unwrap()]
+    })
+}
+
+/// The query states, in the order of their environments.
+fn query_states() -> Vec<(Shape, Placement, ProbeSource)> {
+    let mut states = Vec::new();
+    for shape in SHAPES {
+        for placement in PLACEMENTS {
+            for source in PROBE_SOURCES {
+                states.push((shape, placement, source));
+            }
+        }
+    }
+    states
+}
+
+/// The bases of the replay cells, in the order of their environments.
+fn replay_bases() -> Vec<(ReplayTable, SecondaryIndex)> {
+    let mut bases = Vec::new();
+    for table in REPLAY_TABLES {
+        for index in SECONDARY_INDEXES {
+            bases.push((table, index));
+        }
+    }
+    bases
+}
+
+const PULL_TABLES: [PullTable; 2] = [PullTable::Indexed, PullTable::IndexedGenerated];
+
+fn pull_cells(table: PullTable) -> Vec<(PullChange, Order, PriorPull)> {
+    PULL_CELLS
+        .iter()
+        .filter(|(cell_table, _, _)| *cell_table == table)
+        .flat_map(|&(_, change, prior)| ORDERS.map(|order| (change, order, prior)))
+        .collect()
+}
+
+/// The runs of the queries on a state of size N and 4N.
+fn measure_query_state(
+    (shape, placement, source): (Shape, Placement, ProbeSource),
+    setting: Setting,
+) -> [Vec<QueryRun>; 2] {
+    at_both_sizes(|n| measure_state(shape, placement, source, n, setting))
+}
+
+/// The work of the replay cells of a base table of size N and 4N.
+fn measure_replay_base(
+    (table, index): (ReplayTable, SecondaryIndex),
+    setting: Setting,
+) -> [Vec<CursorWork>; 2] {
+    at_both_sizes(|n| {
+        let (db, conn) = build_replay_base(table, index, n, setting);
+        in_environment(&db, setting, || {
+            let mut work = Vec::new();
+            for &(change, _) in REPLAY_CELLS {
+                for order in ORDERS {
+                    let name = replay_cell_name(table, index, change, order);
+                    work.push(known_cell_plain(&name, || {
+                        measure_replay(&conn, table, index, change, order, n)
+                    }));
+                }
+            }
+            work
+        })
+    })
+}
+
+/// The work of the pull cells of a table of size N and 4N.
+fn measure_pull_table(table: PullTable, setting: Setting) -> [Vec<CursorWork>; 2] {
+    at_both_sizes(|n| {
+        let (db, base) = build_pull_base(table, n, setting);
+        in_environment(&db, setting, || {
+            pull_cells(table)
+                .into_iter()
+                .map(|(change, order, prior)| {
+                    known_cell_plain(&pull_cell_name(table, change, order, prior), || {
+                        measure_pull(&base, table, change, order, prior, n, setting)
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+// The plain runs. The plain tests and the environment tests share them, so each one runs
+// once in a process.
+
+fn plain_query_runs() -> &'static [[Vec<QueryRun>; 2]] {
+    static RUNS: OnceLock<Vec<[Vec<QueryRun>; 2]>> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        on_threads(&query_states(), |_, state| {
+            measure_query_state(state, Setting::Disk)
+        })
+    })
+}
+
+fn plain_replay_runs() -> &'static [[Vec<CursorWork>; 2]] {
+    static RUNS: OnceLock<Vec<[Vec<CursorWork>; 2]>> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        on_threads(&replay_bases(), |_, base| {
+            measure_replay_base(base, Setting::Disk)
+        })
+    })
+}
+
+fn plain_pull_runs() -> &'static [[Vec<CursorWork>; 2]] {
+    static RUNS: OnceLock<Vec<[Vec<CursorWork>; 2]>> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        on_threads(&PULL_TABLES, |_, table| {
+            measure_pull_table(table, Setting::Disk)
+        })
+    })
 }
 
 #[test]
 fn test_mvcc_query_cost_scaling() {
     let mut failures = Vec::new();
     let mut report = String::new();
-    for shape in SHAPES {
-        for placement in PLACEMENTS {
-            for source in PROBE_SOURCES {
-                let small = measure_state(shape, placement, source, N);
-                let large = measure_state(shape, placement, source, 4 * N);
-                for (i, &query) in QUERIES.iter().enumerate() {
-                    let name = query_cell_name(shape, placement, source, query);
-                    check_cell(
-                        &name,
-                        query_class(query),
-                        &small[i],
-                        &large[i],
-                        &mut failures,
-                        &mut report,
-                    );
+    let mut totals = BTreeMap::new();
+    for (&(shape, placement, source), [small, large]) in
+        query_states().iter().zip(plain_query_runs())
+    {
+        for (i, &query) in QUERIES.iter().enumerate() {
+            let name = query_cell_name(shape, placement, source, query);
+            check_cell(
+                &name,
+                query_class(query),
+                &small[i].work,
+                &large[i].work,
+                &mut failures,
+                &mut report,
+                &mut totals,
+            );
+            if source == ProbeSource::MvStore && READS_ONE_MVSTORE_ROW.contains(&query) {
+                for run in [&small[i], &large[i]] {
+                    // A join may rewind its outer table once.
+                    if run.work.btree_seeks > 1 {
+                        failures.push(format!(
+                            "{name}: seeks the B-tree {} times, but the MvStore holds the \
+                             only row of each probe",
+                            run.work.btree_seeks
+                        ));
+                    }
                 }
             }
         }
     }
-    finish(&report, &failures);
+    finish(&report, &failures, &totals);
 }
+
+/// Queries whose probes each match at most one row (a rowid or a UNIQUE key). When the
+/// MvStore holds a visible row with that key, the B-tree cannot hold another visible match,
+/// so the probe must not seek the B-tree. The `Next` of a UNIQUE index loop does not seek it
+/// either: the loop keeps the bound of its seek.
+const READS_ONE_MVSTORE_ROW: [Query; 4] = [
+    Query::PointRowid,
+    Query::PointUnique,
+    Query::JoinRowid,
+    Query::JoinUnique,
+];
 
 #[test]
 fn test_mvcc_replay_cost_scaling() {
     let mut failures = Vec::new();
     let mut report = String::new();
-    for table in REPLAY_TABLES {
-        for index in SECONDARY_INDEXES {
-            let measure = |n: usize| {
-                let (_db, conn) = build_replay_base(table, index, n);
-                let mut work = Vec::new();
-                for &(change, _) in REPLAY_CELLS {
-                    for order in ORDERS {
-                        work.push(measure_replay(&conn, table, index, change, order, n));
-                    }
-                }
-                work
-            };
-            let small = measure(N);
-            let large = measure(4 * N);
-            let mut i = 0;
-            for &(change, class) in REPLAY_CELLS {
-                for order in ORDERS {
-                    let name = replay_cell_name(table, index, change, order);
-                    check_cell(
-                        &name,
-                        class,
-                        &small[i],
-                        &large[i],
-                        &mut failures,
-                        &mut report,
-                    );
-                    i += 1;
-                }
+    let mut totals = BTreeMap::new();
+    for (&(table, index), [small, large]) in replay_bases().iter().zip(plain_replay_runs()) {
+        let mut i = 0;
+        for &(change, class) in REPLAY_CELLS {
+            for order in ORDERS {
+                let name = replay_cell_name(table, index, change, order);
+                check_cell(
+                    &name,
+                    class,
+                    &small[i],
+                    &large[i],
+                    &mut failures,
+                    &mut report,
+                    &mut totals,
+                );
+                i += 1;
             }
         }
     }
-    finish(&report, &failures);
+    finish(&report, &failures, &totals);
 }
 
 #[test]
 fn test_mvcc_pull_cost_scaling() {
     let mut failures = Vec::new();
     let mut report = String::new();
-    for table in [PullTable::Indexed, PullTable::IndexedGenerated] {
-        let cells = PULL_CELLS
-            .iter()
-            .filter(|(cell_table, _, _)| *cell_table == table)
-            .flat_map(|&(_, change, prior)| ORDERS.map(|order| (change, order, prior)))
-            .collect::<Vec<_>>();
-        let measure = |n: usize| {
-            let (_db, base) = build_pull_base(table, n);
-            cells
-                .iter()
-                .map(|&(change, order, prior)| measure_pull(&base, table, change, order, prior, n))
-                .collect::<Vec<_>>()
-        };
-        let small = measure(N);
-        let large = measure(4 * N);
-        for (i, &(change, order, prior)) in cells.iter().enumerate() {
+    let mut totals = BTreeMap::new();
+    for (&table, [small, large]) in PULL_TABLES.iter().zip(plain_pull_runs()) {
+        for (i, (change, order, prior)) in pull_cells(table).into_iter().enumerate() {
             let name = pull_cell_name(table, change, order, prior);
             check_cell(
                 &name,
@@ -1894,10 +2633,135 @@ fn test_mvcc_pull_cost_scaling() {
                 &large[i],
                 &mut failures,
                 &mut report,
+                &mut totals,
             );
         }
     }
-    finish(&report, &failures);
+    finish(&report, &failures, &totals);
+}
+
+/// Prints the seed of an environment test. The test harness shows it when the test fails.
+fn print_seed() -> u64 {
+    let seed = seed();
+    eprintln!("MVCC cost environments: seed {seed} (set MVCC_COST_SEED to change it)");
+    seed
+}
+
+/// The query cells, each state in an environment.
+#[test]
+fn test_mvcc_query_cost_scaling_in_environments() {
+    let seed = print_seed();
+    let states = query_states();
+    let runs = on_threads(&states, |i, state| {
+        let setting = environment_setting(seed, i);
+        (setting, measure_query_state(state, setting))
+    });
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for ((&(shape, placement, source), (setting, environment)), plain) in
+        states.iter().zip(runs).zip(plain_query_runs())
+    {
+        // A state without a pause does not test its environment. A statement can have no
+        // pause: a point read in the MvStore can reach no cursor yield point and read no
+        // page.
+        for runs in &environment {
+            if runs.iter().all(|run| run.pauses == 0) {
+                failures.push(format!(
+                    "{shape:?}/{placement:?}/probes-in-{source:?}: no statement paused in \
+                     {setting:?}"
+                ));
+            }
+        }
+        for (i, &query) in QUERIES.iter().enumerate() {
+            let name = query_cell_name(shape, placement, source, query);
+            for (p, e) in plain.iter().zip(&environment) {
+                if known_reason(&name).is_some() {
+                    break;
+                }
+                // The other connections change only rows that the reader cannot see.
+                if p[i].rows != e[i].rows {
+                    failures.push(format!(
+                        "{name}: the rows in {setting:?} are not the rows of the plain run: \
+                         {:?} != {:?}",
+                        e[i].rows, p[i].rows
+                    ));
+                }
+            }
+            check_environment_cell(
+                &name,
+                setting,
+                query_class(query),
+                [&plain[0][i].work, &plain[1][i].work],
+                [&environment[0][i].work, &environment[1][i].work],
+                &mut failures,
+                &mut report,
+            );
+        }
+    }
+    finish(&report, &failures, &BTreeMap::new());
+}
+
+/// The replay cells, each base table in an environment.
+#[test]
+fn test_mvcc_replay_cost_scaling_in_environments() {
+    let seed = print_seed();
+    let bases = replay_bases();
+    let runs = on_threads(&bases, |i, base| {
+        let setting = environment_setting(seed, i);
+        (setting, measure_replay_base(base, setting))
+    });
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for ((&(table, index), (setting, environment)), plain) in
+        bases.iter().zip(runs).zip(plain_replay_runs())
+    {
+        let mut i = 0;
+        for &(change, class) in REPLAY_CELLS {
+            for order in ORDERS {
+                check_environment_cell(
+                    &replay_cell_name(table, index, change, order),
+                    setting,
+                    class,
+                    [&plain[0][i], &plain[1][i]],
+                    [&environment[0][i], &environment[1][i]],
+                    &mut failures,
+                    &mut report,
+                );
+                i += 1;
+            }
+        }
+    }
+    finish(&report, &failures, &BTreeMap::new());
+}
+
+/// The pull cells, each table in an environment.
+#[test]
+fn test_mvcc_pull_cost_scaling_in_environments() {
+    let seed = print_seed();
+    // The environments of the pull tables follow the environments of the replay bases.
+    let first = replay_bases().len();
+    let runs = on_threads(&PULL_TABLES, |i, table| {
+        let setting = environment_setting(seed, first + i);
+        (setting, measure_pull_table(table, setting))
+    });
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for ((&table, (setting, environment)), plain) in
+        PULL_TABLES.iter().zip(runs).zip(plain_pull_runs())
+    {
+        for (i, (change, order, prior)) in pull_cells(table).into_iter().enumerate() {
+            check_environment_cell(
+                &pull_cell_name(table, change, order, prior),
+                setting,
+                Class::Linear,
+                [&plain[0][i], &plain[1][i]],
+                [&environment[0][i], &environment[1][i]],
+                &mut failures,
+                &mut report,
+            );
+        }
+    }
+    finish(&report, &failures, &BTreeMap::new());
 }
 
 /// The counters count each MvStore iterator once when it is made and each entry that it
@@ -1927,4 +2791,211 @@ fn test_cursor_work_counts_mvstore_iterators_exactly() {
             "`{sql}`: {work:?}"
         );
     }
+}
+
+/// Runs `sql` at state size N and 4N with `build`, and returns the work of each run.
+fn work_at_n_and_4n(
+    build: impl Fn(usize) -> (MvccTestDbNoConn, Arc<Connection>),
+    sql: &str,
+) -> (CursorWork, CursorWork) {
+    let mut works = [N, 4 * N].map(|n| {
+        let (_db, conn) = build(n);
+        run_measured(&conn, sql, &[]).1
+    });
+    let large = std::mem::take(&mut works[1]);
+    let small = std::mem::take(&mut works[0]);
+    (small, large)
+}
+
+/// An index seek that walks B-tree entries whose MvStore chains hide them must decide each
+/// one from the chain that the MvStore head holds. A skiplist lookup for each entry made a
+/// job queue query (`WHERE status = 'pending'` after the jobs moved to 'done') 4.5 times
+/// slower than main.
+#[test]
+fn test_index_seek_over_hidden_btree_entries_does_no_point_lookups() {
+    let moved_keys = |n: usize| {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        run(
+            &conn,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT)",
+        );
+        run(&conn, "CREATE INDEX t_k ON t(k)");
+        run(
+            &conn,
+            &format!("INSERT INTO t SELECT value, 7, 'a' FROM generate_series(1, {n})"),
+        );
+        run(
+            &conn,
+            &format!(
+                "INSERT INTO t SELECT value + {n}, value % 50 + 100, 'b' \
+                 FROM generate_series(1, 100)"
+            ),
+        );
+        run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        run(&conn, &format!("UPDATE t SET k = 8 WHERE id < {n}"));
+        (db, conn)
+    };
+    let deleted_rows = |n: usize| {
+        let (db, conn) = moved_keys(n);
+        run(&conn, &format!("DELETE FROM t WHERE id <= {n}"));
+        (db, conn)
+    };
+    let eq_seek = "SELECT count(*) FROM t INDEXED BY t_k WHERE k = 7";
+    let range_seek = "SELECT k FROM t INDEXED BY t_k WHERE k > 0 ORDER BY k LIMIT 1";
+    for (sql, (small, large)) in [
+        (eq_seek, work_at_n_and_4n(moved_keys, eq_seek)),
+        (range_seek, work_at_n_and_4n(deleted_rows, range_seek)),
+    ] {
+        assert!(
+            Class::Constant.allows(small.mvcc_point_lookups, large.mvcc_point_lookups),
+            "`{sql}`: MvStore point lookups grow with the hidden entries: {small:?} -> {large:?}"
+        );
+    }
+}
+
+/// A loop that probes a UNIQUE index in key order finds each row on the B-tree head that
+/// the `Next` of the probe before it left. A seek of both sources for each probe made a
+/// join on a UNIQUE column 2 times slower than main.
+#[test]
+fn test_unique_index_probes_in_key_order_do_not_seek_again() {
+    let build = |n: usize| {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        run(
+            &conn,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, v TEXT)",
+        );
+        run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY, x INT)");
+        run(
+            &conn,
+            &format!("INSERT INTO t SELECT value, value, 'b' FROM generate_series(1, {n})"),
+        );
+        run(
+            &conn,
+            &format!("INSERT INTO p SELECT value, value FROM generate_series(1, {n})"),
+        );
+        run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        (db, conn)
+    };
+    let sql = "SELECT count(*), count(t.u) FROM p LEFT JOIN t ON t.u = p.x";
+    for n in [N, 4 * N] {
+        let (_db, conn) = build(n);
+        let (rows, _) = run_measured(&conn, sql, &[]);
+        assert_eq!(rows, vec![vec![int(n as i64), int(n as i64)]]);
+    }
+    let (small, large) = work_at_n_and_4n(build, sql);
+    assert!(
+        Class::Constant.allows(small.seeks(), large.seeks()),
+        "`{sql}`: each probe seeks again: {small:?} -> {large:?}"
+    );
+}
+
+/// When every row of a table is hidden, the first rowid allocation in a process reads the
+/// last row (there is none) and then steps forward. The step must not walk all the hidden
+/// rows again from the other end.
+#[test]
+fn test_first_rowid_allocation_reads_hidden_rows_once() {
+    for n in [N, 4 * N] {
+        let mut db = MvccTestDbNoConn::new_with_random_db();
+        {
+            let conn = db.connect();
+            run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+            run(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, a)");
+            run(
+                &conn,
+                &format!("INSERT INTO t SELECT value, value FROM generate_series(1, {n})"),
+            );
+            run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+            run(&conn, "DELETE FROM t");
+        }
+        // A new process allocates the first rowid of the table from the table itself.
+        db.restart();
+        let conn = db.connect();
+        let (_, work) = run_measured(&conn, "INSERT INTO t(a) VALUES ('n1')", &[]);
+        let n = n as u64;
+        assert!(
+            work.btree_rows_examined >= n,
+            "the deleted rows are not hidden B-tree rows: {work:?}"
+        );
+        assert!(
+            work.btree_rows_examined <= n + 1 && work.mvcc_entries_examined <= n + 1,
+            "the allocation reads the hidden rows more than once: {work:?}"
+        );
+    }
+}
+
+/// Yields at each step of the B-tree head, as a page read that misses the page cache does.
+#[derive(Debug)]
+struct YieldAtBtreeSteps;
+
+impl YieldInjector for YieldAtBtreeSteps {
+    fn should_yield(&self, _instance: u64, _key: u64, point: YieldPoint) -> bool {
+        point == CursorYieldPoint::AdvanceBtreeForwardProgress.point()
+            || point == CursorYieldPoint::AdvanceBtreeBackwardProgress.point()
+    }
+}
+
+/// Runs `sql` on `conn`, and makes `writer` commit an insert into table `other` at each
+/// yield. Returns the rows, the cursor work and the number of yields.
+fn run_with_writer_at_yields(
+    conn: &Arc<Connection>,
+    writer: &Arc<Connection>,
+    sql: &str,
+) -> (Vec<Vec<Value>>, CursorWork, usize) {
+    conn.set_yield_injector(Some(Arc::new(YieldAtBtreeSteps)));
+    let mut stmt = conn
+        .prepare(sql)
+        .unwrap_or_else(|e| panic!("prepare `{sql}` failed: {e}"));
+    let (mut rows, mut yields) = (Vec::new(), 0);
+    loop {
+        match stmt.step().unwrap() {
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Yield => {
+                yields += 1;
+                run(writer, "INSERT INTO other(v) VALUES (0)");
+            }
+            StepResult::Row => rows.push(stmt.row().unwrap().get_values().cloned().collect()),
+            StepResult::Done => break,
+            other => panic!("`{sql}`: unexpected {other:?}"),
+        }
+    }
+    conn.set_yield_injector(None);
+    let work = stmt.metrics().cursor_work;
+    (rows, work, yields)
+}
+
+/// The first rowid allocation over a table whose rows are all hidden must read them once,
+/// also when another transaction writes while the allocation waits on IO.
+#[test]
+fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
+    let n = 4 * N;
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    {
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        run(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, a)");
+        run(&conn, "CREATE TABLE other(id INTEGER PRIMARY KEY, v INT)");
+        run(
+            &conn,
+            &format!("INSERT INTO t SELECT value, value FROM generate_series(1, {n})"),
+        );
+        run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        run(&conn, "DELETE FROM t");
+    }
+    db.restart();
+    let conn = db.connect();
+    let writer = db.connect();
+    run(&conn, "BEGIN CONCURRENT");
+    let (_, work, yields) =
+        run_with_writer_at_yields(&conn, &writer, "INSERT INTO t(a) VALUES ('n1')");
+    run(&conn, "COMMIT");
+    let n = n as u64;
+    assert!(yields > 0, "the allocation did not yield");
+    assert!(
+        work.btree_rows_examined <= n + 1 && work.mvcc_entries_examined <= n + 1,
+        "the allocation reads the hidden rows more than once: {work:?}"
+    );
 }

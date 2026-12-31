@@ -10,15 +10,15 @@ use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::translate::collate::{first_collation, CollationSeq};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{expr_contains_nondeterministic_scalar_function, WalkControl};
+use crate::translate::expr::{expr_is_nondeterministic, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
-use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
+use crate::translate::optimizer::unnest::{rewrite_correlated_subqueries, UnnestMode};
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
+use crate::translate::planner::add_aggregate;
 use crate::translate::select::prepare_select_plan;
 use crate::util::walk_expr_with_subqueries;
 use crate::vdbe::affinity::Affinity;
@@ -93,7 +93,7 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Variable(_) => {
+            ast::Expr::Parameter(_) => {
                 return Err(LimboError::ParseError(
                     "materialized views with bound parameters are not supported".to_string(),
                 ));
@@ -131,7 +131,7 @@ fn validate_stream_expr(
 /// Reject collected aggregates the maintenance codegen cannot invert.
 ///
 /// Aggregate recognition and deduplication use the planner's own collector
-/// ([`resolve_window_and_aggregate_functions`]); this is only the IVM gate on
+/// ([`add_aggregate`]); this is only the IVM gate on
 /// top of it.
 fn validate_supported_aggregate(agg: &Aggregate) -> Result<()> {
     if !agg.order_by().is_empty() {
@@ -222,6 +222,7 @@ fn synthesized_derived_table(
     columns: crate::alloc::Vec<crate::schema::Column>,
 ) -> BTreeTable {
     BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -278,7 +279,7 @@ fn build_select_plan_dag(
         let input = match &joined.table {
             crate::schema::Table::BTree(table) => builder.push(dag::OpNode::Scan {
                 table: table.clone(),
-                identifier: joined.identifier.clone(),
+                identifier: joined.identifier.to_string(),
                 logical_id: joined.internal_id,
             })?,
             crate::schema::Table::FromClauseSubquery(subquery) => {
@@ -290,7 +291,7 @@ fn build_select_plan_dag(
                 builder.push(dag::OpNode::Alias {
                     input,
                     table,
-                    identifier: joined.identifier.clone(),
+                    identifier: joined.identifier.to_string(),
                     logical_id: joined.internal_id,
                 })?
             }
@@ -623,9 +624,10 @@ fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
     let mut aggregates = Vec::new();
-    resolve_window_and_aggregate_functions(&count_star, resolver, &mut aggregates, None, &mut [])?;
+    add_aggregate(&mut aggregates, &count_star, resolver)?;
     Ok(aggregates)
 }
 
@@ -637,9 +639,10 @@ fn key_column(
 ) -> Result<dag::KeyColumn> {
     let collation =
         supported_key_collation(ExprContext::new(Some(tables), resolver).expr_collation(expr)?)?;
+    let ambiguous = collation != CollationSeq::BINARY || stored_affinity(expr, tables).is_none();
     Ok(dag::KeyColumn {
         collation,
-        ambiguous: collation != CollationSeq::BINARY || stored_affinity(expr, tables).is_none(),
+        ambiguous,
     })
 }
 
@@ -664,11 +667,11 @@ fn set_op_key_column(
         .collect::<Vec<_>>();
     let mixes_integers_and_reals =
         affinities.contains(&Some(Affinity::Integer)) && affinities.contains(&Some(Affinity::Real));
+    let ambiguous =
+        collation != CollationSeq::BINARY || affinities.contains(&None) || mixes_integers_and_reals;
     Ok(dag::KeyColumn {
         collation,
-        ambiguous: collation != CollationSeq::BINARY
-            || affinities.contains(&None)
-            || mixes_integers_and_reals,
+        ambiguous,
     })
 }
 
@@ -677,6 +680,9 @@ fn set_op_key_column(
 fn supported_key_collation(collation: CollationSeq) -> Result<CollationSeq> {
     if collation.is_custom() {
         return unsupported("custom collations on grouping or dedup keys");
+    }
+    if matches!(collation, CollationSeq::Dialect(_)) {
+        return unsupported("grouping or dedup keys that only the dialect can compare");
     }
     Ok(collation)
 }
@@ -742,7 +748,7 @@ struct AuxiliaryTableDef {
 pub(super) struct OperatorStateDef {
     pub(super) node_id: dag::NodeId,
     pub(super) output: NodeOutputContract,
-    pub(super) state_table: Option<HiddenTableDef>,
+    state_table: Option<HiddenTableDef>,
     auxiliary_tables: Vec<AuxiliaryTableDef>,
     pub(super) arrangement_table: Option<HiddenTableDef>,
 }
@@ -875,7 +881,7 @@ impl MaintenancePlan {
     /// that pass the value on unchanged. A value computed from a chosen
     /// value is not reported.
     #[cfg(feature = "test_helper")]
-    pub(crate) fn chosen_value_collations(&self) -> Vec<Option<CollationSeq>> {
+    pub(super) fn chosen_value_collations(&self) -> Vec<Option<CollationSeq>> {
         let dag = &self.dag;
         let mut chosen: Vec<Vec<Option<CollationSeq>>> = Vec::with_capacity(dag.nodes.len());
         // The collation of input column `expr` when it passes on a chosen
@@ -889,7 +895,7 @@ impl MaintenancePlan {
                         .as_ref()
                         .is_some_and(|column| crate::util::exprs_are_equivalent(column, expr))
                 })
-                .and_then(|position| chosen[input][position])
+                .and_then(|position| chosen[input][position].clone())
         };
         for (node_id, node) in dag.nodes.iter().enumerate() {
             let width = dag.output_schema(node_id).len();
@@ -909,7 +915,7 @@ impl MaintenancePlan {
                 } => [&chosen[inputs[0]], &chosen[inputs[1]]]
                     .into_iter()
                     .flatten()
-                    .copied()
+                    .cloned()
                     .collect(),
                 dag::OpNode::Join { inputs, .. } => chosen[inputs[0]].clone(),
                 dag::OpNode::Pad {
@@ -917,7 +923,7 @@ impl MaintenancePlan {
                     before,
                     after,
                 } => std::iter::repeat_n(None, before.len())
-                    .chain(chosen[*input].iter().copied())
+                    .chain(chosen[*input].iter().cloned())
                     .chain(std::iter::repeat_n(None, after.len()))
                     .collect(),
                 dag::OpNode::Aggregate {
@@ -931,9 +937,9 @@ impl MaintenancePlan {
                     // A key or MIN/MAX value is chosen here when its class can
                     // hold several exact values, and otherwise stays chosen
                     // when its input column was.
-                    let chosen_value = |expr, key: dag::KeyColumn| {
+                    let chosen_value = |expr, key: &dag::KeyColumn| {
                         if key.ambiguous {
-                            Some(key.collation)
+                            Some(key.collation.clone())
                         } else {
                             passed_on(&chosen, *input, expr)
                         }
@@ -941,7 +947,7 @@ impl MaintenancePlan {
                     group_exprs
                         .iter()
                         .zip(group_keys)
-                        .map(|(expr, key)| chosen_value(expr, *key))
+                        .map(|(expr, key)| chosen_value(expr, key))
                         .chain(
                             aggregates
                                 .iter()
@@ -952,7 +958,7 @@ impl MaintenancePlan {
                                             AggFunc::Min | AggFunc::Max,
                                             Some(key),
                                             Some(argument),
-                                        ) => chosen_value(argument, *key),
+                                        ) => chosen_value(argument, key),
                                         _ => None,
                                     }
                                 }),
@@ -968,8 +974,12 @@ impl MaintenancePlan {
                         key_columns
                             .get(index)
                             .filter(|key| key.ambiguous)
-                            .map(|key| key.collation)
-                            .or_else(|| inputs.iter().find_map(|input| chosen[*input][index]))
+                            .map(|key| key.collation.clone())
+                            .or_else(|| {
+                                inputs
+                                    .iter()
+                                    .find_map(|input| chosen[*input][index].clone())
+                            })
                     })
                     .collect(),
             };
@@ -990,6 +1000,7 @@ pub(crate) fn plan_view(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                resolver.schema().ident_rules(),
                 None,
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),
@@ -1000,7 +1011,6 @@ pub(crate) fn plan_view(
         select.clone(),
         resolver,
         &mut planner_program,
-        &[],
         QueryDestination::ResultRows,
         connection,
     )?;
@@ -1026,16 +1036,17 @@ pub(crate) fn plan_view(
     })
 }
 
-/// Turn every correlated subquery the regular planner can rewrite into a join
-/// (EXISTS and IN into semi joins, NOT EXISTS into anti joins, scalar
+/// Turn every correlated subquery that view maintenance can rewrite into a
+/// join (EXISTS and IN into semi joins, NOT EXISTS into anti joins, scalar
 /// aggregates into LEFT JOINs), in this plan and in every FROM-clause
-/// subquery.
+/// subquery. Fail when a correlated subquery is left.
 ///
 /// The regular optimizer chooses between a correlated subquery and its
 /// rewrite by cost. Maintenance cannot run a correlated subquery, and the
 /// view's plan is rebuilt whenever the schema changes, so the choice must not
 /// depend on cost: a new index could otherwise make an accepted view
-/// impossible to maintain.
+/// impossible to maintain. The view is refused here, before `optimize_plan`
+/// can make that choice.
 fn unnest_correlated_subqueries(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
     match plan {
         Plan::Select(select) => unnest_select_subqueries(select, resolver),
@@ -1067,7 +1078,18 @@ fn unnest_select_subqueries(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
             unnest_correlated_subqueries(&mut Arc::make_mut(subquery).plan, resolver)?;
         }
     }
-    rewrite_correlated_subqueries(plan, resolver)?;
+    // Incremental maintenance supports joins but not correlated subqueries, so
+    // it asks for every rewrite that view maintenance allows.
+    rewrite_correlated_subqueries(plan, resolver, UnnestMode::ViewMaintenance)?;
+    // `optimize_plan` must not see a correlated subquery. See
+    // [unnest_correlated_subqueries].
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.correlated)
+    {
+        return unsupported("subqueries");
+    }
     Ok(())
 }
 
@@ -1278,24 +1300,17 @@ fn validate_planned_node(
 }
 
 /// Whether `expr` can give a different value in a later statement than it gave
-/// when a row was added to the view: a non-deterministic function, or
-/// `CURRENT_DATE`, `CURRENT_TIME` or `CURRENT_TIMESTAMP`. Those literals are
-/// fixed within one statement, so the shared helper treats them as
-/// deterministic, but a view keeps its rows across statements.
+/// when a row was added to the view: a non-deterministic function,
+/// `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` or a keyword of the dialect.
+/// Those literals are fixed within one statement, so the shared helper
+/// treats them as deterministic, but a view keeps its rows across statements.
 fn changes_between_statements(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
-    if expr_contains_nondeterministic_scalar_function(expr, resolver)? {
+    if expr_is_nondeterministic(expr, resolver)? {
         return Ok(true);
     }
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |node| -> Result<WalkControl> {
-        if matches!(
-            node,
-            ast::Expr::Literal(
-                ast::Literal::CurrentDate
-                    | ast::Literal::CurrentTime
-                    | ast::Literal::CurrentTimestamp
-            )
-        ) {
+        if matches!(node, ast::Expr::Literal(literal) if literal.varies_between_statements()) {
             found = true;
         }
         Ok(WalkControl::Continue)
@@ -1641,7 +1656,7 @@ fn plan_auxiliary_tables(
                 .iter()
                 .enumerate()
                 .filter_map(|(aggregate_index, value_key)| {
-                    value_key.map(|value_key| {
+                    value_key.clone().map(|value_key| {
                         let table_name = table_name(&format!("__a{aggregate_index}"));
                         let create_sql =
                             aggregate_multiset_table_sql(&table_name, group_keys, value_key);
@@ -1781,7 +1796,7 @@ fn state_table_sql(state_table_name: &str, node: &dag::OpNode) -> Result<String>
         } => {
             let mut columns = Vec::new();
             for (i, key) in group_keys.iter().enumerate() {
-                columns.push(format!("g{i}{}", collate_clause(key.collation)));
+                columns.push(format!("g{i}{}", collate_clause(key.collation.clone())));
             }
             for i in 0..aggregates.len() {
                 columns.push(format!("v{i}"));
@@ -1812,7 +1827,7 @@ fn state_table_sql(state_table_name: &str, node: &dag::OpNode) -> Result<String>
                 ));
             }
             let mut columns: Vec<String> = (0..*arity)
-                .map(|i| format!("c{i}{}", collate_clause(key_columns[i].collation)))
+                .map(|i| format!("c{i}{}", collate_clause(key_columns[i].collation.clone())))
                 .collect();
             for i in 0..*prefix_len {
                 columns.push(format!("cnt{i}"));
@@ -1855,7 +1870,10 @@ fn aggregate_multiset_table_sql(
     let mut key = Vec::with_capacity(group_keys.len() + 4);
     let mut columns = Vec::with_capacity(group_keys.len() + 5);
     for (i, group_key) in group_keys.iter().enumerate() {
-        columns.push(format!("g{i}{}", collate_clause(group_key.collation)));
+        columns.push(format!(
+            "g{i}{}",
+            collate_clause(group_key.collation.clone())
+        ));
         key.push(format!("g{i}"));
     }
     columns.push(format!("val{}", collate_clause(value_key.collation)));
@@ -1885,7 +1903,7 @@ fn class_members_table_sql(table_name: &str, keys: &[dag::KeyColumn]) -> String 
     let mut columns = keys
         .iter()
         .enumerate()
-        .map(|(i, column)| format!("c{i}{}", collate_clause(column.collation)))
+        .map(|(i, column)| format!("c{i}{}", collate_clause(column.collation.clone())))
         .collect::<Vec<_>>();
     let members = member_column_names(keys.len());
     columns.extend(members.iter().cloned());
@@ -1949,6 +1967,7 @@ mod tests {
 
     fn test_table() -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             "t".to_string(),
             crate::alloc::vec![],
@@ -1977,6 +1996,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -1996,6 +2016,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 

@@ -157,7 +157,7 @@ fn test_rolled_back_schema_change_reprepares_statement(tmp_db: TempDatabase) -> 
 
 #[test]
 fn test_prepared_schema_pragmas_reprepare_after_ddl() -> Result<()> {
-    let cases: [(&[&str], &str, &[&str]); 7] = [
+    let cases: [(&[&str], &str, &[&str]); 11] = [
         (
             &["CREATE TABLE t1(a)"],
             "PRAGMA table_info(t1)",
@@ -195,6 +195,26 @@ fn test_prepared_schema_pragmas_reprepare_after_ddl() -> Result<()> {
             ],
             "PRAGMA foreign_key_list(t2)",
             &["DROP TABLE t2", "CREATE TABLE t2(b)"],
+        ),
+        (
+            &["CREATE TABLE t1(a)"],
+            "PRAGMA index_list(t2)",
+            &["CREATE TABLE t2(b)", "CREATE INDEX i1 ON t2(b)"],
+        ),
+        (
+            &["CREATE TABLE t1(a)"],
+            "PRAGMA index_info(i1)",
+            &["CREATE INDEX i1 ON t1(a)"],
+        ),
+        (
+            &["CREATE TABLE t1(a)"],
+            "PRAGMA index_xinfo(i1)",
+            &["CREATE INDEX i1 ON t1(a)"],
+        ),
+        (
+            &["CREATE TABLE t1(a PRIMARY KEY)", "CREATE TABLE t2(b)"],
+            "PRAGMA foreign_key_list(t2)",
+            &["DROP TABLE t2", "CREATE TABLE t2(b REFERENCES t1(a))"],
         ),
     ];
     for (setup, pragma, ddl) in cases {
@@ -427,6 +447,82 @@ fn test_stale_statement_keeps_the_snapshot_of_a_running_select(tmp_db: TempDatab
     Ok(())
 }
 
+/// A transaction keeps the schema of its snapshot after another connection
+/// changes the schema. A statement that goes stale in the transaction, and a
+/// new statement after it, must compile against that schema.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_keeps_the_schema_of_its_transaction(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a)")?;
+    conn.execute("INSERT INTO t VALUES (0)")?;
+    let mut select = conn.prepare("SELECT * FROM t")?;
+
+    for (make_stale, new_column, in_transaction, after_commit) in [
+        (
+            "PRAGMA busy_timeout = 100",
+            "b DEFAULT 1",
+            row![0],
+            row![0, 1],
+        ),
+        (
+            "PRAGMA cache_size = 100",
+            "c DEFAULT 2",
+            row![0, 1],
+            row![0, 1, 2],
+        ),
+        (
+            "SAVEPOINT s; ROLLBACK TO s",
+            "d DEFAULT 3",
+            row![0, 1, 2],
+            row![0, 1, 2, 3],
+        ),
+    ] {
+        conn.execute("BEGIN")?;
+        assert_that!(run_again(&mut select)?).is_equal_to(vec![in_transaction.clone()]);
+
+        other.execute(format!("ALTER TABLE t ADD COLUMN {new_column}"))?;
+        conn.prepare_execute_batch(make_stale)?;
+        let reprepares = select.stmt_status(StatementStatusCounter::Reprepare);
+        assert_that!(run_again(&mut select)?)
+            .named(make_stale)
+            .is_equal_to(vec![in_transaction.clone()]);
+        assert_that!(select.stmt_status(StatementStatusCounter::Reprepare))
+            .named(make_stale)
+            .is_equal_to(reprepares + 1);
+        assert_that!(conn.prepare("SELECT * FROM t")?.run_collect_rows()?)
+            .named(make_stale)
+            .is_equal_to(vec![in_transaction]);
+
+        conn.execute("COMMIT")?;
+        assert_that!(run_again(&mut select)?)
+            .named(make_stale)
+            .is_equal_to(vec![after_commit]);
+    }
+    Ok(())
+}
+
+/// A stale statement reads the snapshot of a SELECT that is part-way through
+/// its rows, so it must also compile against the schema of that snapshot.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_uses_the_schema_of_a_running_select(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2)")?;
+    let mut stale = conn.prepare("SELECT * FROM t ORDER BY a")?;
+    let mut select = conn.prepare("SELECT a FROM t ORDER BY a")?;
+    assert_that!(step_to_first_row(&mut select)?).is_equal_to(row![1]);
+
+    other.execute("ALTER TABLE t ADD COLUMN b DEFAULT 7")?;
+    conn.execute("PRAGMA foreign_keys = ON")?;
+
+    assert_that!(run_again(&mut stale)?).is_equal_to(vec![row![1], row![2]]);
+    assert_that!(select.run_collect_rows()?).is_equal_to(vec![row![2]]);
+    assert_that!(run_again(&mut stale)?).is_equal_to(vec![row![1, 7], row![2, 7]]);
+    Ok(())
+}
+
 /// With no other statement running, a stale statement is prepared again and
 /// runs with the new setting.
 #[turso_macros::test(mvcc)]
@@ -449,6 +545,42 @@ fn test_stale_statement_uses_the_new_setting(tmp_db: TempDatabase) -> Result<()>
     assert_eq!(count_rows(&conn, "parent")?, Value::from_i64(1));
     assert_eq!(count_rows(&conn, "child")?, Value::from_i64(0));
     Ok(())
+}
+
+/// A statement prepared before `PRAGMA defer_foreign_keys` changes is prepared
+/// again, also when COMMIT turns the pragma off.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_uses_defer_foreign_keys(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")?;
+    conn.execute("CREATE TABLE child (parent_id INTEGER REFERENCES parent(id))")?;
+    let mut insert = conn.prepare("INSERT INTO child VALUES (1)")?;
+
+    conn.execute("BEGIN")?;
+    conn.execute("PRAGMA defer_foreign_keys = ON")?;
+    insert.run_ignore_rows()?;
+    conn.execute("INSERT INTO parent VALUES (1)")?;
+    conn.execute("COMMIT")?;
+    assert_eq!(count_rows(&conn, "child")?, Value::from_i64(1));
+
+    conn.execute("DELETE FROM child")?;
+    conn.execute("DELETE FROM parent")?;
+    conn.execute("BEGIN")?;
+    insert.reset()?;
+    let err = insert.run_ignore_rows().unwrap_err();
+    assert!(
+        matches!(err, LimboError::ForeignKeyConstraint(_)),
+        "unexpected error: {err:?}"
+    );
+    conn.execute("ROLLBACK")?;
+    assert_eq!(count_rows(&conn, "child")?, Value::from_i64(0));
+    Ok(())
+}
+
+fn run_again(stmt: &mut turso_core::Statement) -> Result<Vec<Vec<Value>>> {
+    stmt.reset()?;
+    stmt.run_collect_rows()
 }
 
 fn step_to_first_row(stmt: &mut turso_core::Statement) -> Result<Vec<Value>> {

@@ -1,0 +1,1509 @@
+# A table where each value column has a raw column, a computed column and two virtual
+# generated columns that read one of them. A last generated column `pick` reads one of the
+# virtual columns. The server drops, adds and changes the virtual columns in many orders,
+# and the client pull must give the same schema and rows as the server.
+
+test mvcc-gencol-churn-single-create {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+}
+
+test mvcc-gencol-churn-single-drop-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2
+    }
+}
+
+test mvcc-gencol-churn-single-redefine-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1|B1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|B2|bc2
+    }
+}
+
+test mvcc-gencol-churn-single-move {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v2);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v2))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2
+    }
+}
+
+test mvcc-gencol-churn-single-drop-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-single-redefine-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a_calc);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), a_v1 TEXT GENERATED ALWAYS AS (a_calc), a_v2 TEXT GENERATED ALWAYS AS (upper (a)), pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|ac1|A1|ac1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|ac2|A2|ac2
+    }
+}
+
+test mvcc-gencol-churn-single-restore-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2
+    }
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1|bc1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-single-restore-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1|a1|a1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2|a2|a2
+    }
+}
+
+test mvcc-gencol-churn-txn-create {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+}
+
+test mvcc-gencol-churn-txn-drop-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2
+    }
+}
+
+test mvcc-gencol-churn-txn-redefine-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1|B1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|B2|bc2
+    }
+}
+
+test mvcc-gencol-churn-txn-move {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v2);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v2))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2
+    }
+}
+
+test mvcc-gencol-churn-txn-drop-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-txn-redefine-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a_calc);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), a_v1 TEXT GENERATED ALWAYS AS (a_calc), a_v2 TEXT GENERATED ALWAYS AS (upper (a)), pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|ac1|A1|ac1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|ac2|A2|ac2
+    }
+}
+
+test mvcc-gencol-churn-txn-restore-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1|bc1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-txn-restore-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1|a1|a1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2|a2|a2
+    }
+}
+
+test mvcc-gencol-churn-seq-sep {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1|||||B1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|||||B2|bc2
+    }
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v2);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v2))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|||||B1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|||||B2|bc2|a2
+    }
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), pick TEXT GENERATED ALWAYS AS (a_v2))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|||||a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|||||a2
+    }
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), pick TEXT GENERATED ALWAYS AS (a_v2), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|||||a1|bc1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|||||a2|bc2|bc2
+    }
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|bc2
+    }
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|bc1|a1|a1
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|bc2|a2|a2
+    }
+    server exec ALTER TABLE t ADD COLUMN d varchar;
+    server exec ALTER TABLE t ADD COLUMN d_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|bc1|a1|a1||||
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|bc2|a2|a2||||
+    }
+}
+
+test mvcc-gencol-churn-seq-txns {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1|||||B1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|||||B2|bc2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v2);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v2))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|||||B1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|||||B2|bc2|a2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), pick TEXT GENERATED ALWAYS AS (a_v2))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|||||a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|||||a2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), pick TEXT GENERATED ALWAYS AS (a_v2), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|||||a1|bc1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|||||a2|bc2|bc2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|bc2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|bc1|a1|a1
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|bc2|a2|a2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN d varchar;
+    server exec ALTER TABLE t ADD COLUMN d_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|bc1|a1|a1||||
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|bc2|a2|a2||||
+    }
+}
+
+test mvcc-gencol-churn-drop-a-restore-b-one-txn {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-drop-a-restore-d-one-txn {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t ADD COLUMN d varchar;
+    server exec ALTER TABLE t ADD COLUMN d_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+    server exec ALTER TABLE t DROP COLUMN d_v1;
+    server exec ALTER TABLE t DROP COLUMN d_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), d varchar, d_calc varchar)
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (d_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d), pick TEXT GENERATED ALWAYS AS (d_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|||||
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|||||
+    }
+}
+
+test mvcc-gencol-churn-drop-a-restore-d-one-txn-swap-order {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t ADD COLUMN d varchar;
+    server exec ALTER TABLE t ADD COLUMN d_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+    server exec ALTER TABLE t DROP COLUMN d_v1;
+    server exec ALTER TABLE t DROP COLUMN d_v2;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), d varchar, d_calc varchar)
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|bc1|bc1|a1||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (d_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d), pick TEXT GENERATED ALWAYS AS (d_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|||||
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|||||
+    }
+}
+
+test mvcc-gencol-churn-pick-chain {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a_calc);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), a_v1 TEXT GENERATED ALWAYS AS (a_calc), a_v2 TEXT GENERATED ALWAYS AS (upper (a)), pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|ac1|A1|ac1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|ac2|A2|ac2
+    }
+}
+
+test mvcc-gencol-churn-offline-many {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v2);
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN d varchar;
+    server exec ALTER TABLE t ADD COLUMN d_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a_calc);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d), a_v1 TEXT GENERATED ALWAYS AS (a_calc), a_v2 TEXT GENERATED ALWAYS AS (upper (a)), pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|||||ac1|A1|ac1
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|||||ac2|A2|ac2
+    }
+}
+
+test mvcc-gencol-churn-offline-many-txns {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v2);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN d varchar;
+    server exec ALTER TABLE t ADD COLUMN d_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN d_v1 TEXT GENERATED ALWAYS AS (d);
+    server exec ALTER TABLE t ADD COLUMN d_v2 TEXT GENERATED ALWAYS AS (d);
+    server exec COMMIT;
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a_calc);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), d varchar, d_calc varchar, d_v1 TEXT GENERATED ALWAYS AS (d), d_v2 TEXT GENERATED ALWAYS AS (d), a_v1 TEXT GENERATED ALWAYS AS (a_calc), a_v2 TEXT GENERATED ALWAYS AS (upper (a)), pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|||||bc1|bc1|||||ac1|A1|ac1
+        r2|0|20|a2|ac2|b2|bc2|||||bc2|bc2|||||ac2|A2|ac2
+    }
+}
+
+test mvcc-gencol-churn-local-drop {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    a exec UPDATE t SET a = 'ua' WHERE id = 'r1';
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        l1|0|99|la||lb||||
+        r1|0|10|ua|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-local-drop-b {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    a exec UPDATE t SET a = 'ua' WHERE id = 'r1';
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        l1|0|99|la||la|la|lb||la
+        r1|0|10|ua|ac1|ua|ua|b1|bc1|ua
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2
+    }
+}
+
+test mvcc-gencol-churn-local-redefine {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    a exec UPDATE t SET a = 'ua' WHERE id = 'r1';
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc))
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        l1|0|99|la||la|la|lb||la|LB|
+        r1|0|10|ua|ac1|ua|ua|b1|bc1|ua|B1|bc1
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|a2|B2|bc2
+    }
+}
+
+test mvcc-gencol-churn-local-redefine-a {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    a exec UPDATE t SET a = 'ua' WHERE id = 'r1';
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a_calc);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (a_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), a_v1 TEXT GENERATED ALWAYS AS (a_calc), a_v2 TEXT GENERATED ALWAYS AS (upper (a)), pick TEXT GENERATED ALWAYS AS (a_v1))
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        l1|0|99|la||lb|||||LA|
+        r1|0|10|ua|ac1|b1|bc1|bc1|bc1|ac1|UA|ac1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|ac2|A2|ac2
+    }
+}
+
+test mvcc-gencol-churn-local-create {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    a exec UPDATE t SET a = 'ua' WHERE id = 'r1';
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        l1|0|99|la||la|la|lb||||la||||
+        r1|0|10|ua|ac1|ua|ua|b1|bc1|bc1|bc1|ua||||
+        r2|0|20|a2|ac2|a2|a2|b2|bc2|bc2|bc2|a2||||
+    }
+}
+
+test mvcc-gencol-churn-local-many {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    a exec UPDATE t SET a = 'ua' WHERE id = 'r1';
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        l1|0|99|la||lb||||||LB||LB|la|la
+        r1|0|10|ua|ac1|b1|bc1|||||B1|bc1|B1|ua|ua
+        r2|0|20|a2|ac2|b2|bc2|||||B2|bc2|B2|a2|a2
+    }
+}
+
+test mvcc-gencol-churn-two-clients {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    b init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    b exec INSERT INTO t (id, ts, a) VALUES ('b1', 77, 'bx');
+    b exec UPDATE t SET b = 'bb' WHERE id = 'r2';
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a push
+    b pull
+    expect {
+        true
+    }
+    b exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c), b_v1 TEXT GENERATED ALWAYS AS (upper (b)), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    b push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        b1|0|77|bx|||||||||||bx|bx
+        l1|0|99|la||lb||||||LB||LB|la|la
+        r1|0|10|a1|ac1|b1|bc1|||||B1|bc1|B1|a1|a1
+        r2|0|20|a2|ac2|bb|bc2|||||BB|bc2|BB|a2|a2
+    }
+}
+
+test mvcc-gencol-churn-two-clients-txn {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    b init
+    a exec INSERT INTO t (id, ts, a, b) VALUES ('l1', 99, 'la', 'lb');
+    b exec INSERT INTO t (id, ts, a) VALUES ('b1', 77, 'bx');
+    b exec UPDATE t SET b = 'bb' WHERE id = 'r2';
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN c varchar;
+    server exec ALTER TABLE t ADD COLUMN c_calc varchar;
+    server exec ALTER TABLE t ADD COLUMN c_v1 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t ADD COLUMN c_v2 TEXT GENERATED ALWAYS AS (c);
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec ALTER TABLE t ADD COLUMN b_v1 TEXT GENERATED ALWAYS AS (upper(b));
+    server exec ALTER TABLE t ADD COLUMN b_v2 TEXT GENERATED ALWAYS AS (b_calc);
+    server exec ALTER TABLE t DROP COLUMN b_v1;
+    server exec ALTER TABLE t DROP COLUMN b_v2;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    a push
+    b pull
+    expect {
+        true
+    }
+    b exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, pick TEXT GENERATED ALWAYS AS (a_v1), c varchar, c_calc varchar, c_v1 TEXT GENERATED ALWAYS AS (c), c_v2 TEXT GENERATED ALWAYS AS (c))
+    }
+    b push
+    server exec SELECT * FROM t ORDER BY id;
+    expect {
+        b1|0|77|bx||bx|bx|||bx||||
+        l1|0|99|la||la|la|lb||la||||
+        r1|0|10|a1|ac1|a1|a1|b1|bc1|a1||||
+        r2|0|20|a2|ac2|a2|a2|bb|bc2|a2||||
+    }
+}
+
+test mvcc-gencol-churn-idx-drop {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec CREATE INDEX t_a_v2_idx ON t(a_v2);
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec DROP INDEX t_a_v2_idx;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-idx-drop-restore {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec CREATE INDEX t_a_v2_idx ON t(a_v2);
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec DROP INDEX t_a_v2_idx;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    server exec CREATE INDEX t_a_v2_idx ON t(a_v2);
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1|a1|a1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2|a2|a2
+    }
+}
+
+test mvcc-gencol-churn-idx-drop-txn {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec CREATE INDEX t_a_v2_idx ON t(a_v2);
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX t_a_v2_idx;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+}
+
+test mvcc-gencol-churn-idx-drop-restore-txn {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a), b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (a_v1));
+    server exec CREATE INDEX t_a_v2_idx ON t(a_v2);
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r1', 10, 'a1', 'ac1', 'b1', 'bc1');
+    server exec INSERT INTO t (id, ts, a, a_calc, b, b_calc) VALUES ('r2', 20, 'a2', 'ac2', 'b2', 'bc2');
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX t_a_v2_idx;
+    server exec ALTER TABLE t DROP COLUMN pick;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a_v2;
+    server exec ALTER TABLE t ADD COLUMN pick TEXT GENERATED ALWAYS AS (b_v1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (a);
+    server exec ALTER TABLE t ADD COLUMN a_v2 TEXT GENERATED ALWAYS AS (a);
+    server exec CREATE INDEX t_a_v2_idx ON t(a_v2);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT replace(sql, char(10), ' ') FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL, a varchar, a_calc varchar, b varchar, b_calc varchar, b_v1 TEXT GENERATED ALWAYS AS (b_calc), b_v2 TEXT GENERATED ALWAYS AS (b_calc), pick TEXT GENERATED ALWAYS AS (b_v1), a_v1 TEXT GENERATED ALWAYS AS (a), a_v2 TEXT GENERATED ALWAYS AS (a))
+    }
+    a exec SELECT * FROM t ORDER BY id;
+    expect {
+        r1|0|10|a1|ac1|b1|bc1|bc1|bc1|bc1|a1|a1
+        r2|0|20|a2|ac2|b2|bc2|bc2|bc2|bc2|a2|a2
+    }
+}

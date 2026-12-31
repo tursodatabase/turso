@@ -17,28 +17,18 @@ expect {
     2024-01-01
 }
 
-@compat-gap "type:interval"
 test interval-cast {
     SELECT '1 day 2 hours'::interval;
 }
 expect {
     1 day 02:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
-}
 
-@compat-gap "type:timetz"
 test timetz-typed-literal {
     SELECT time with time zone '10:00:00+05';
 }
 expect {
     10:00:00+05
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "timetz" is not supported
 }
 
 test domain-over-date {
@@ -49,28 +39,18 @@ expect {
     2024-01-01
 }
 
-@compat-gap "type:time"
 test localtime-returns-time {
     SELECT localtime IS NOT NULL;
 }
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:timetz"
 test current-time-returns-timetz {
     SELECT current_time IS NOT NULL;
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "timetz" is not supported
 }
 
 test current-timestamp-returns-timestamptz {
@@ -87,19 +67,13 @@ expect {
     ok
 }
 
-@compat-gap "function:make_date"
 test make-date-returns-date {
     SELECT make_date(2024, 1, 1);
 }
 expect {
     2024-01-01
 }
-@sqlstate 0A000
-expect @tursopg error {
-    make_date\(\) is not supported
-}
 
-@compat-gap "type:_timestamp"
 test timestamp-array-column {
     CREATE TABLE t (a timestamp[]);
     INSERT INTO t VALUES ('{"2024-01-01 08:00:00"}');
@@ -108,24 +82,14 @@ test timestamp-array-column {
 expect {
     {"2024-01-01 08:00:00"}
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "timestamp\[\]" is not supported
-}
 
-@compat-gap "type:_timestamptz"
 test timestamptz-array-cast {
     SELECT '{"2024-01-01 08:00:00+00"}'::timestamptz[];
 }
 expect {
     {"2024-01-01 08:00:00+00"}
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "timestamptz\[\]" is not supported
-}
 
-@compat-gap "type:_timestamptz"
 test timestamptz-array-column-by-internal-name {
     CREATE TABLE t (a _timestamptz);
     INSERT INTO t VALUES ('{"2024-01-01 08:00:00+00"}');
@@ -133,8 +97,4 @@ test timestamptz-array-column-by-internal-name {
 }
 expect {
     {"2024-01-01 08:00:00+00"}
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "_timestamptz" is not supported
 }

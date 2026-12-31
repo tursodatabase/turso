@@ -76,10 +76,16 @@ impl Rows {
     }
 }
 
+/// The number of values that a [Row] keeps inline. A row with more columns
+/// keeps its values in a heap allocation.
+const ROW_INLINE_VALUES: usize = 4;
+
 /// Query result row.
 #[derive(Debug, PartialEq)]
 pub struct Row {
-    pub(crate) values: Vec<turso_sdk_kit::rsapi::Value>,
+    /// Most rows have few columns, so a row keeps up to [ROW_INLINE_VALUES]
+    /// values inline and needs no allocation for them.
+    pub(crate) values: smallvec::SmallVec<[turso_sdk_kit::rsapi::Value; ROW_INLINE_VALUES]>,
 }
 
 impl Row {

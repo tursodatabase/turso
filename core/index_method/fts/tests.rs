@@ -1,5 +1,5 @@
 use super::*;
-use crate::ast::{Expr, Literal, Name, UnaryOperator, Variable};
+use crate::ast::{Expr, Literal, Name, Parameter, UnaryOperator};
 use crate::{
     alloc::TursoVecInExt,
     index_method::{
@@ -76,7 +76,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
     let args: Vec<Box<Expr>> = vec![
         Box::new(Expr::Id(Name::exact("title".to_string()))),
         Box::new(Expr::Id(Name::exact("body".to_string()))),
-        Box::new(Expr::Variable(Variable::indexed(NonZeroU32::MIN))),
+        Box::new(Expr::Parameter(Parameter::indexed(NonZeroU32::MIN))),
     ];
     let score = Expr::FunctionCall {
         name: Name::exact("fts_score".to_string()),
@@ -88,6 +88,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
 
     for (fields, expected_columns) in [("1", &[1][..]), ("0", &[0][..]), ("0,1", &[0, 1][..])] {
@@ -116,7 +117,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
 #[test]
 fn indexed_text_is_not_duplicated_in_tantivy_document_store() {
     let attachment = test_attachment();
-    for (_, field) in attachment.indexed_fields {
+    for &(_, field) in &attachment.shared.fields.indexed {
         assert!(
             !attachment.schema.get_field_entry(field).is_stored(),
             "FTS projections come from the base table, so storing indexed text duplicates data"
@@ -190,7 +191,7 @@ fn fts_cost_estimate_applies_literal_limit_to_output_rows() {
 
     let dynamic = estimate_cost(
         FTS_PATTERN_MATCH_LIMIT,
-        Some(Expr::Variable(Variable::indexed(NonZeroU32::MIN))),
+        Some(Expr::Parameter(Parameter::indexed(NonZeroU32::MIN))),
     );
     assert_eq!(dynamic.estimated_rows, unlimited.estimated_rows);
 }
@@ -292,7 +293,7 @@ fn build_and_load_segment(
     for (rowid, text) in docs {
         let mut doc = TantivyDocument::default();
         doc.add_i64(attachment.rowid_field, *rowid);
-        doc.add_text(attachment.indexed_fields[0].1, *text);
+        doc.add_text(attachment.shared.fields.indexed[0].1, *text);
         cursor_docs.push(BufferedDoc { rowid: *rowid, doc });
     }
     let mut cursor = FtsCursor::new(attachment);
@@ -308,7 +309,7 @@ fn segment_build_round_trips_through_synthesized_snapshot() {
         &attachment,
         &[(1, "hello turso"), (2, "hello world"), (3, "goodbye")],
     );
-    assert_eq!(segment.descriptor.max_doc, 3);
+    assert_eq!(segment.max_doc, 3);
     // Rows: chunks for every captured file plus one descriptor row.
     let descriptor_rows = rows
         .iter()
@@ -360,7 +361,7 @@ fn merged_segment_files_can_be_rekeyed_to_a_minted_id() {
     // bytes never embed the segment id.
     let (rekeyed, _) = segment_rows_from_files(
         minted,
-        segment.descriptor.max_doc,
+        segment.max_doc,
         renamed,
         segment.data.identities.clone(),
     )
@@ -456,7 +457,7 @@ fn rowid_lookup_uses_current_deletes_with_reordered_segments() {
 }
 
 fn identities_of(segment: &LoadedSegment) -> Vec<DocumentIdentity> {
-    (0..segment.descriptor.max_doc)
+    (0..segment.max_doc)
         .map(|position| segment.data.identities.identity_of(position).unwrap())
         .collect()
 }
@@ -491,7 +492,7 @@ fn segment_load_reads_the_identities_the_build_wrote() {
         &scratch,
         &attachment.schema,
         segment.id(),
-        segment.descriptor.max_doc,
+        segment.max_doc,
         files,
         &DynAllocator::default(),
     )
@@ -589,9 +590,12 @@ fn segment_files_do_not_depend_on_the_writer_memory_budget() {
         for rowid in 0..1000i64 {
             let mut document = TantivyDocument::default();
             document.add_i64(attachment.rowid_field, rowid);
-            document.add_text(attachment.indexed_fields[0].1, format!("title {rowid}"));
             document.add_text(
-                attachment.indexed_fields[1].1,
+                attachment.shared.fields.indexed[0].1,
+                format!("title {rowid}"),
+            );
+            document.add_text(
+                attachment.shared.fields.indexed[1].1,
                 format!("body word{rowid} shared text{}", rowid % 7),
             );
             document.add_u64(attachment.identity_hi_field, 1);
@@ -645,7 +649,7 @@ fn merge_keeps_document_identities_and_retires_only_dropped_tombstones() {
     };
     assert_eq!(merged.len(), 1);
     let merged = merged.into_iter().next().unwrap();
-    assert_eq!(merged.descriptor.max_doc, 2);
+    assert_eq!(merged.max_doc, 2);
     assert_eq!(
         identities_of(&merged).into_iter().collect::<BTreeSet<_>>(),
         kept.into_iter().collect::<BTreeSet<_>>(),

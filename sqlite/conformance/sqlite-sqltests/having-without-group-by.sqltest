@@ -304,3 +304,22 @@ test result-column-with-max-and-indexed-expression {
 expect {
     2222
 }
+
+# A query is an aggregate query when it has a GROUP BY or an aggregate in its
+# result columns (resolve.c, resolveSelectStep). An aggregate in HAVING does
+# not make it one.
+@setup tables
+test having-aggregate-in-a-non-aggregate-query {
+    SELECT 1 FROM t HAVING count(*) > 0;
+}
+expect error {
+    HAVING clause on a non-aggregate query
+}
+
+@setup tables
+test having-without-aggregate-in-a-non-aggregate-query {
+    SELECT 1 FROM t HAVING 1;
+}
+expect error {
+    HAVING clause on a non-aggregate query
+}

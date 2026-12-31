@@ -1,9 +1,10 @@
 use super::{BackendError, QueryResult};
 use std::time::Duration;
 use turso_pg_client::{BackendEvent, ConnParams, PgConn, error_message};
+use turso_pg_parser::pg_query;
 
 /// One connection to a server that speaks the PostgreSQL wire protocol.
-pub struct PgConnection {
+pub(super) struct PgConnection {
     /// Taken while a query runs on the blocking pool and put back afterwards;
     /// left empty after a timeout
     conn: Option<PgConn>,
@@ -11,7 +12,7 @@ pub struct PgConnection {
 }
 
 impl PgConnection {
-    pub async fn connect(
+    pub(super) async fn connect(
         params: &ConnParams,
         timeout: Duration,
     ) -> Result<Self, turso_pg_client::Error> {
@@ -28,7 +29,7 @@ impl PgConnection {
         })
     }
 
-    pub async fn execute(&mut self, sql: &str) -> Result<QueryResult, BackendError> {
+    pub(super) async fn execute(&mut self, sql: &str) -> Result<QueryResult, BackendError> {
         // If we don't split statements, Postgres runs all statements in one big implicit transaction.
         //
         //     When a simple Query message contains more than one SQL statement
@@ -102,7 +103,7 @@ impl PgConnection {
 
 /// The columns of one row in COPY's text format, as they are written: the
 /// escapes and `\N` for NULL are kept.
-pub(super) fn copy_text_columns(line: Vec<u8>) -> Result<Vec<String>, BackendError> {
+pub fn copy_text_columns(line: Vec<u8>) -> Result<Vec<String>, BackendError> {
     let text = String::from_utf8(line).map_err(|e| BackendError::Execute(e.to_string()))?;
     let row = text
         .strip_suffix('\n')
@@ -110,7 +111,7 @@ pub(super) fn copy_text_columns(line: Vec<u8>) -> Result<Vec<String>, BackendErr
     Ok(row.split('\t').map(str::to_owned).collect())
 }
 
-pub(super) fn split_statements(sql: &str) -> Vec<String> {
+pub fn split_statements(sql: &str) -> Vec<String> {
     match pg_query::split_with_parser(sql) {
         // splitting statements removes their trailing semicolon, so we add it back
         Ok(statements) if !statements.is_empty() => statements

@@ -6,8 +6,7 @@ use std::{
 
 use turso_core::{
     io::{FileId, FileSyncType},
-    Buffer, Clock, Completion, CompletionError, File, MonotonicInstant, OpenFlags,
-    WallClockInstant, IO,
+    Buffer, Clock, Completion, CompletionError, File, OpenFlags, IO,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +25,7 @@ pub(crate) enum QueuedIoOpKind {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct QueuedIoRequestId {
     pub(crate) owner: String,
-    pub(crate) ordinal: u32,
+    ordinal: u32,
 }
 
 impl std::fmt::Display for QueuedIoRequestId {
@@ -49,10 +48,10 @@ pub(crate) struct QueuedIoEvent {
 #[derive(Clone, Debug)]
 pub(crate) struct QueuedIoRecord {
     pub(crate) event: QueuedIoEvent,
-    pub(crate) injected_error: bool,
+    injected_error: bool,
     /// The completion was aborted before the request ran. The underlying action
     /// still runs in that case; see `QueuedIo::cancel`.
-    pub(crate) aborted_before_dispatch: bool,
+    aborted_before_dispatch: bool,
     completion: Completion,
 }
 
@@ -281,15 +280,8 @@ impl QueuedIo {
     }
 }
 
-impl Clock for QueuedIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for QueuedIo {}
 
 impl IO for QueuedIo {
     fn open_file(

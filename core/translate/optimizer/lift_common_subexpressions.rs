@@ -3,7 +3,7 @@ use crate::{turso_assert, turso_assert_greater_than};
 
 use crate::{
     translate::{
-        expr::{unwrap_parens, unwrap_parens_owned},
+        expr::{as_comparison, unwrap_parens, unwrap_parens_owned},
         plan::WhereTerm,
     },
     util::exprs_are_equivalent,
@@ -17,7 +17,7 @@ use super::AvailableIndexes;
 /// For `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)`, the planner
 /// can use `a.x IN (1, 2)` and `b.y IN (1, 2)` to search each table.
 /// The original `OR` remains because the new filters also accept `(1, 1)`.
-pub(crate) fn rewrite_or_terms(
+pub(super) fn rewrite_or_terms(
     where_clause: &mut Vec<WhereTerm>,
     available_indexes: &AvailableIndexes,
 ) -> Result<()> {
@@ -175,6 +175,8 @@ fn in_filters_implied_by_or_branches(
                 (
                     table,
                     column_pos,
+                    // A typed statement has no untyped `=`, so `column_literal_equality` finds nothing in it.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     Expr::InList {
                         lhs: Box::new(column),
                         not: false,
@@ -238,19 +240,31 @@ fn sole_indexed_column(
 /// The column can be on either side of `=`.
 /// The value must be a numeric, text, BLOB, or Boolean literal.
 fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Binary(lhs, Operator::Equals, rhs) = unwrap_parens(expr).ok()? else {
+    let (lhs, Operator::Equals, rhs) = as_comparison(unwrap_parens(expr).ok()?)? else {
         return None;
     };
 
     let lhs_expr = unwrap_parens(lhs).ok()?;
     let rhs_expr = unwrap_parens(rhs).ok()?;
     match (lhs_expr, rhs_expr) {
-        (column @ Expr::Column { .. }, value) if literal_expr_can_be_copied(value) => {
-            Some((column, rhs))
-        }
-        (value, column @ Expr::Column { .. }) if literal_expr_can_be_copied(value) => {
-            Some((column, lhs))
-        }
+        (
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+            value,
+        ) if literal_expr_can_be_copied(value) => Some((column, rhs)),
+        (
+            value,
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+        ) if literal_expr_can_be_copied(value) => Some((column, lhs)),
         _ => None,
     }
 }
@@ -308,6 +322,8 @@ fn flatten_and_expr_owned(expr: Expr) -> Result<Vec<Expr>> {
 
 fn restore_parentheses(mut expr: Expr, mut count: usize) -> Expr {
     while count > 0 {
+        // A typed statement has no `Expr::Parenthesized`, so `count` is 0.
+        // ast-grep-ignore: no-untyped-node-after-typing
         expr = Expr::Parenthesized(vec![expr.into()]);
         count -= 1;
     }

@@ -11,34 +11,37 @@
 //! statements that change them into an [`AccessStatement`] for the dialect to
 //! record.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::ast;
+use crate::ast::{self, TableInternalId};
 
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     dialect::{AccessStatement, CmdContext},
-    function::Func,
     namespace::{NamespaceId, NamespaceRef},
-    schema::{collect_column_dependencies_of_expr, BTreeTable, Column, Schema, Table},
+    schema::{BTreeTable, Column, Schema, Table},
     security::permission::{Action, Object, PermissionDenied},
     security::policy::{Command, Policy, RowPolicy},
     security::roles::RoleId,
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_and_rewrite_expr, translate_expr, translate_expr_no_constant_opt, walk_expr,
-            walk_expr_mut, BindingBehavior, NoConstantOptReason, WalkControl,
+            bind_policy_subquery_value, bind_self_reference, translate_expr_no_constant_opt,
+            walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
         },
+        expression_index::single_table_column_usage,
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
         roles,
         schema::emit_schema_cookie,
+        stored_names::statement_with_call_schemas,
     },
     util::normalize_ident,
+    util::single_value_of,
     vdbe::{builder::ProgramBuilder, insn::Insn},
     vtab::{VirtualTable, VirtualTableType},
-    Connection, Dialect, HashSet, LimboError, Result, MAIN_DB_ID,
+    Connection, Dialect, LimboError, Result, MAIN_DB_ID,
 };
 
 /// Limits the rows of the tables in `table_references` that the statement
@@ -53,20 +56,11 @@ use crate::{
 /// role may not access. On the right side of a LEFT JOIN a row that fails it
 /// reads as NULLs, like a row that does not exist.
 ///
-/// The parts of the condition are also added to `where_clause` so that the
-/// optimizer can use them, for example to seek an index on the column a
-/// policy compares with the role. Rows that fail them were already skipped.
-/// They are not added for a table that a RIGHT or FULL JOIN can extend with
-/// NULLs, because there they would also remove the NULL-extended rows that the
-/// join keeps.
-pub(crate) fn filter_rows(
+pub(super) fn filter_rows(
     commands: &[Command],
     table_references: &mut TableReferences,
-    where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let mut terms = Vec::new();
     for index in 0..table_references.joined_tables().len() {
         let table = &table_references.joined_tables()[index];
         let Table::BTree(btree) = &table.table else {
@@ -74,7 +68,7 @@ pub(crate) fn filter_rows(
         };
         let mut conditions = Vec::new();
         for command in commands {
-            match policy(resolver, table.namespace, &btree.declared_name, *command) {
+            match policy(resolver, table.namespace, btree.name.as_str(), *command) {
                 Policy::Allow => break,
                 Policy::Apply(policies) => {
                     conditions.extend(conditions_of(&policies, using_condition));
@@ -88,7 +82,39 @@ pub(crate) fn filter_rows(
         else {
             continue;
         };
-        let filter = bind_policy_expr(&filter, table, btree, resolver, program)?;
+        let filter = bind_policy_expr(&filter, table, resolver)?;
+        let used_columns = columns_of_table(&filter, table.internal_id)?;
+        let table = &mut table_references.joined_tables_mut()[index];
+        for column in used_columns {
+            table.mark_column_used(column);
+        }
+        table.row_filter = Some(Box::new(filter));
+    }
+    Ok(())
+}
+
+/// The parts of the condition are also added to `where_clause` so that the
+/// optimizer can use them, for example to seek an index on the column a
+/// policy compares with the role. Rows that fail them were already skipped.
+/// They are not added for a table that a RIGHT or FULL JOIN can extend with
+/// NULLs, because there they would also remove the NULL-extended rows that the
+/// join keeps.
+pub(super) fn plan_filters(
+    program: &mut ProgramBuilder,
+    table_references: &mut TableReferences,
+    where_clause: &mut Vec<WhereTerm>,
+    resolver: &Resolver,
+) -> Result<()> {
+    let mut terms = Vec::new();
+    for index in 0..table_references.joined_tables().len() {
+        let table = &mut table_references.joined_tables_mut()[index];
+        let Some(filter) = table.row_filter.as_deref_mut() else {
+            continue;
+        };
+        // The scan and the index predicate share the same scalar results.
+        compute_scalar_selects_once(filter, program, resolver)?;
+        let table = &table_references.joined_tables()[index];
+        let filter = table.row_filter.as_deref().unwrap();
         let join_info = table.join_info.as_ref();
         let extended_with_nulls_by_right_join = join_info.is_some_and(JoinInfo::keeps_right_rows)
             || table_references.is_left_of_right_or_full_join(table.internal_id);
@@ -106,12 +132,6 @@ pub(crate) fn filter_rows(
                 consumed: false,
             }));
         }
-        let used_columns = columns_of_table(&filter, table.internal_id)?;
-        let table = &mut table_references.joined_tables_mut()[index];
-        for column in used_columns {
-            table.mark_column_used(column);
-        }
-        table.row_filter = Some(Box::new(filter));
     }
     where_clause.splice(0..0, terms);
     Ok(())
@@ -120,7 +140,7 @@ pub(crate) fn filter_rows(
 /// A check that each row a statement writes must pass, or the statement
 /// fails.
 #[derive(Debug, Clone)]
-pub(crate) struct RowCheck {
+pub(super) struct RowCheck {
     condition: Condition,
     /// The condition is a USING condition checked on the existing row.
     using_condition: bool,
@@ -132,7 +152,7 @@ pub(crate) struct RowCheck {
 /// they have none, and the USING conditions of the SELECT policies when the
 /// statement reads the table's columns, so that a role never writes a row it
 /// could not read back that way.
-pub(crate) fn new_row_checks(
+pub(super) fn new_row_checks(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
@@ -163,20 +183,20 @@ pub(crate) fn new_row_checks(
 /// The checks of row-level security for `INSERT ... ON CONFLICT DO UPDATE`
 /// into `table_name` of `namespace`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct UpsertRowChecks {
+pub(super) struct UpsertRowChecks {
     /// The checks of the existing row that conflicts, before it is updated:
     /// the USING conditions of the UPDATE and SELECT policies. Unlike a
     /// plain UPDATE, a row that fails them is an error, not skipped, so that
     /// the row the role proposed is never dropped without a word.
-    pub(crate) conflicting_row: Vec<RowCheck>,
+    pub(super) conflicting_row: Vec<RowCheck>,
     /// The checks of the row the update writes, as for a plain UPDATE that
     /// reads the table's columns.
-    pub(crate) updated_row: Vec<RowCheck>,
+    pub(super) updated_row: Vec<RowCheck>,
 }
 
 /// The checks of `INSERT ... ON CONFLICT DO UPDATE` into `table_name` of
 /// `namespace` for the role, as in PostgreSQL.
-pub(crate) fn upsert_row_checks(
+pub(super) fn upsert_row_checks(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
@@ -203,12 +223,24 @@ pub(crate) fn upsert_row_checks(
     }
 }
 
+/// Each check sees the target alone, including for an ON CONFLICT arm.
+pub(super) fn bind_checks<'a>(
+    checks: impl IntoIterator<Item = &'a mut RowCheck>,
+    table: &JoinedTable,
+    resolver: &Resolver,
+) -> Result<()> {
+    for check in checks {
+        check.condition.expr = bind_policy_expr(&check.condition.expr, table, resolver)?;
+    }
+    Ok(())
+}
+
 /// Emits `checks` on a row that the statement writes to the first table of
 /// `table_references`, whose rowid is in `rowid_reg` and whose columns are in
 /// the registers `columns` gives. The statement fails at the first check that
 /// the row does not pass; a condition that is NULL fails too, as in
 /// PostgreSQL.
-pub(crate) fn emit_row_checks<'a>(
+pub(super) fn emit_row_checks<'a>(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     checks: &[RowCheck],
@@ -223,25 +255,16 @@ pub(crate) fn emit_row_checks<'a>(
     let btree = table
         .btree()
         .expect("row-level security checks rows of B-tree tables");
-    let mut read_columns = HashSet::default();
-    for check in checks {
-        read_columns.extend(collect_column_dependencies_of_expr(
-            &check.condition.expr,
-            &[],
-        ));
-    }
     with_columns_in_registers(
         program,
         resolver,
-        &btree,
         rowid_reg,
         columns,
-        Some(table_references),
-        |name| read_columns.contains(&normalize_ident(name)),
+        table,
         |program, resolver, _| {
             for check in checks {
-                let expr =
-                    bind_policy_expr(&check.condition.expr, table, &btree, resolver, program)?;
+                let mut expr = check.condition.expr.clone();
+                compute_scalar_selects_once(&mut expr, program, resolver)?;
                 let result = program.alloc_register();
                 translate_expr_no_constant_opt(
                     program,
@@ -259,7 +282,7 @@ pub(crate) fn emit_row_checks<'a>(
                 });
                 program.emit_insn(Insn::RowSecurityViolation {
                     denial: Box::new(PermissionDenied::policy(
-                        Object::Table(btree.declared_name.clone()),
+                        Object::Table(btree.name.as_str().to_string()),
                         check.condition.policy.clone(),
                         check.using_condition,
                     )),
@@ -274,7 +297,7 @@ pub(crate) fn emit_row_checks<'a>(
 /// Checks that the role may read the virtual table. A virtual table that
 /// shows the database file would show the rows that row-level security
 /// hides, so only a superuser may read it, like a PRAGMA.
-pub(crate) fn check_virtual_table(table: &VirtualTable, resolver: &Resolver) -> Result<()> {
+pub(super) fn check_virtual_table(table: &VirtualTable, resolver: &Resolver) -> Result<()> {
     let superuser_only = matches!(
         &table.vtab_type,
         VirtualTableType::Internal(internal) if internal.read().superuser_only()
@@ -319,6 +342,21 @@ pub(crate) fn check_blob_open(
             PermissionDenied::privilege(action, Object::Table(table_name.to_string())),
         ))),
     }
+}
+
+/// Whether row-level security limits the rows that `command` reads or
+/// writes in the table `table_name` of `namespace`. When it does not, the
+/// policies of the command add no filter and no check.
+pub(super) fn limits_rows(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    command: Command,
+) -> bool {
+    matches!(
+        policy(resolver, namespace, table_name, command),
+        Policy::Apply(_)
+    )
 }
 
 /// Which rows of table `table_name` of `namespace` the role may access for
@@ -376,7 +414,7 @@ fn policy_for(
     table_name: &str,
     command: Command,
 ) -> Policy {
-    let table_name = normalize_ident(table_name);
+    let table_name = schema.ident_rules().key(table_name);
     if bypass_rls
         || !dialect.table_rls_enabled(schema, namespace, &table_name)
         || dialect
@@ -473,68 +511,133 @@ fn combine(left: Option<ast::Expr>, operator: ast::Operator, right: ast::Expr) -
 }
 
 /// Binds a policy condition to `table`, the table it protects. The condition
-/// sees only that table, whatever the statement around it has in scope.
+/// sees only that table, whatever the statement around it has in scope. As
+/// in PostgreSQL, which keeps the objects that a policy names, the condition
+/// needs no USAGE on the namespaces of those objects.
 fn bind_policy_expr(
     expr: &ast::Expr,
     table: &JoinedTable,
-    btree: &BTreeTable,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
-    let mut policy_table = table.clone();
-    policy_table.identifier = normalize_ident(&btree.declared_name);
-    policy_table.has_alias = false;
-    policy_table.join_info = None;
-    let mut table_references = TableReferences::new(vec![policy_table], Vec::new());
     let mut expr = expr.clone();
-    compute_scalar_selects_once(&mut expr, &mut table_references, resolver, program)?;
-    bind_and_rewrite_expr(
-        &mut expr,
-        Some(&mut table_references),
-        None,
-        resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
-    )?;
+    resolver.in_stored_expression(|| {
+        let mut typed_selects = Vec::new();
+        bind_scalar_selects(&mut expr, table, resolver, &mut typed_selects)?;
+        bind_self_reference(
+            &mut expr,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )?;
+        restore_scalar_subqueries(&mut expr, typed_selects, 0)
+    })?;
     Ok(expr)
+}
+
+/// Binds each `(SELECT value)` in `expr`, part of a policy condition of `table`. In a typed
+/// dialect, a typed [ast::Typed::ExecParam] placeholder replaces each subquery until
+/// [restore_scalar_subqueries] puts it back.
+fn bind_scalar_selects(
+    expr: &mut ast::Expr,
+    table: &JoinedTable,
+    resolver: &Resolver,
+    typed_selects: &mut Vec<ast::Expr>,
+) -> Result<()> {
+    walk_expr_mut(expr, &mut |node| {
+        let ast::Expr::Subquery(select) = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let value = single_value_of_mut(select).expect("CREATE POLICY stores only scalar SELECTs");
+        let first_nested = typed_selects.len();
+        bind_scalar_selects(value, table, resolver, typed_selects)?;
+        let value_type = bind_policy_subquery_value(
+            value,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            resolver,
+        )?;
+        if reads_a_column(value)? {
+            // The placeholders stay until the surrounding expression is bound.
+            *node = parenthesized(value.clone());
+            return Ok(WalkControl::SkipChildren);
+        }
+        let nested = typed_selects.split_off(first_nested);
+        restore_scalar_subqueries(value, nested, first_nested)?;
+        if let Some(value_type) = value_type {
+            let stand_in = ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
+                register: typed_selects.len(),
+                ty: value_type.ty,
+                collation: value_type.collation,
+            }));
+            typed_selects.push(std::mem::replace(node, stand_in));
+        }
+        Ok(WalkControl::SkipChildren)
+    })?;
+    Ok(())
+}
+
+/// Puts each subquery of `typed_selects` back in place of its placeholders in `expr`.
+/// The placeholder of subquery `i` has register `first + i`. The typer can copy an operand,
+/// so a subquery can have more than one placeholder.
+fn restore_scalar_subqueries(
+    expr: &mut ast::Expr,
+    typed_selects: Vec<ast::Expr>,
+    first: usize,
+) -> Result<()> {
+    if typed_selects.is_empty() {
+        return Ok(());
+    }
+    walk_expr_mut(expr, &mut |node| {
+        let ast::Expr::Typed(typed) = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let ast::Typed::ExecParam { register, .. } = &**typed else {
+            return Ok(WalkControl::Continue);
+        };
+        let select = register
+            .checked_sub(first)
+            .and_then(|position| typed_selects.get(position))
+            .expect("a bound policy condition has no register of the statement");
+        *node = select.clone();
+        Ok(WalkControl::SkipChildren)
+    })?;
+    Ok(())
 }
 
 /// Replaces each `(SELECT <expr>)` of a policy condition by the register that
 /// holds its value, computed once when the statement starts, as PostgreSQL
-/// computes such a subquery once per query. `auth.uid()` is then called once
-/// instead of for every row. A `<expr>` that reads a column of the row is
+/// computes such a subquery once per query. A function in `<expr>` is then
+/// called once instead of for every row. A `<expr>` that reads a column of the row is
 /// computed for every row, as in PostgreSQL.
 fn compute_scalar_selects_once(
     expr: &mut ast::Expr,
-    table_references: &mut TableReferences,
-    resolver: &Resolver,
     program: &mut ProgramBuilder,
+    resolver: &Resolver,
 ) -> Result<()> {
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
+    walk_expr_mut(expr, &mut |expr| {
         let ast::Expr::Subquery(select) = expr else {
             return Ok(WalkControl::Continue);
         };
-        let mut value = single_value_of(select)
-            .expect("CREATE POLICY stores no other subqueries")
-            .clone();
-        compute_scalar_selects_once(&mut value, table_references, resolver, program)?;
-        if reads_a_column(&value)? {
-            *expr = parenthesized(value);
-            return Ok(WalkControl::SkipChildren);
-        }
-        bind_and_rewrite_expr(
-            &mut value,
-            Some(table_references),
-            None,
-            resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
-        )?;
+        let value = single_value_of_mut(select).expect("bound policy scalar SELECT");
+        compute_scalar_selects_once(value, program, resolver)?;
+        let value_type = resolver.typing.bound_value_type(value, None, || None)?;
         let register = program.alloc_register();
-        program.emit_once_per_statement(|program| {
-            translate_expr(program, Some(table_references), &value, register, resolver)
+        resolver.in_stored_expression(|| {
+            program.emit_once_per_statement(|program| {
+                super::expr::translate_expr(program, None, value, register, resolver)
+            })
         })?;
-        *expr = ast::Expr::Register {
-            register,
-            custom_type: None,
+        // In a typed dialect, a typed node keeps the value's type.
+        *expr = match value_type {
+            Some(value_type) => ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
+                register,
+                ty: value_type.ty,
+                collation: value_type.collation,
+            })),
+            None => ast::Expr::Register { register },
         };
         Ok(WalkControl::SkipChildren)
     })?;
@@ -575,7 +678,7 @@ fn columns_of_table(expr: &ast::Expr, internal_id: ast::TableInternalId) -> Resu
 
 /// A condition that no row passes.
 fn no_rows() -> ast::Expr {
-    ast::Expr::Literal(ast::Literal::Numeric("0".to_string()))
+    ast::Expr::Literal(ast::Literal::False)
 }
 
 /// ALTER TABLE ... ENABLE ROW LEVEL SECURITY, or DISABLE when `enabled` is
@@ -583,7 +686,7 @@ fn no_rows() -> ast::Expr {
 /// when the table is renamed and goes away when the table is dropped.
 /// [`crate::translate::roles::check_statement_privileges`] lets the table's
 /// owner and superusers run it.
-pub(crate) fn translate_set_row_security(
+pub(super) fn translate_set_row_security(
     qualified_name: &ast::QualifiedName,
     enabled: bool,
     resolver: &Resolver,
@@ -594,7 +697,7 @@ pub(crate) fn translate_set_row_security(
     translate_access_statement(
         &AccessStatement::SetRowSecurity {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.key(),
             enabled,
         },
         resolver,
@@ -614,8 +717,9 @@ pub(crate) fn translate_set_row_security(
 /// unqualified column names.
 /// [`crate::translate::roles::check_statement_privileges`] lets the table's
 /// owner and superusers run it.
-pub(crate) fn translate_create_policy(
+pub(super) fn translate_create_policy(
     policy: &ast::CreatePolicy,
+    input: &str,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
@@ -641,10 +745,40 @@ pub(crate) fn translate_create_policy(
     {
         prepare_policy_expr(expr, namespace, &table, resolver)?;
     }
+    // As PostgreSQL: analyze the condition at CREATE POLICY, so its errors are
+    // CREATE POLICY errors. The stored text keeps the chosen functions.
+    resolver.typing.keep_written_calls();
+    let self_table = Table::BTree(table.clone());
+    for expr in [&stored.using_expr, &stored.check_expr]
+        .into_iter()
+        .flatten()
+    {
+        let mut expr = expr.clone();
+        replace_scalar_selects(&mut expr);
+        bind_self_reference(
+            &mut expr,
+            &self_table,
+            TableInternalId::SELF_TABLE,
+            namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )?;
+    }
+    // Later statements read the condition with their own search path, so the text
+    // qualifies each user function with its schema.
+    if let Cow::Owned(statement) = statement_with_call_schemas(input, resolver)? {
+        let (Some(ast::Cmd::Stmt(ast::Stmt::CreatePolicy(named))), _) =
+            resolver.catalog.dialect.parse(&statement)?
+        else {
+            unreachable!("a CREATE POLICY statement with a schema before a name is one");
+        };
+        stored.using_sql = named.using_sql;
+        stored.check_sql = named.check_sql;
+    }
     translate_access_statement(
         &AccessStatement::CreatePolicy {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.key(),
             policy: &stored,
         },
         resolver,
@@ -655,7 +789,7 @@ pub(crate) fn translate_create_policy(
 
 /// DROP POLICY. With IF EXISTS, a missing table or policy is not an error,
 /// as in PostgreSQL.
-pub(crate) fn translate_drop_policy(
+pub(super) fn translate_drop_policy(
     policy_name: &ast::Name,
     tbl_name: &ast::QualifiedName,
     if_exists: bool,
@@ -679,7 +813,7 @@ pub(crate) fn translate_drop_policy(
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.key(),
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -690,8 +824,8 @@ pub(crate) fn translate_drop_policy(
 }
 
 /// Policies refer to the columns of their table by name, so a column that a
-/// policy uses cannot be renamed, dropped or redefined.
-pub(crate) fn reject_change_of_policy_column(
+/// policy uses cannot be renamed or redefined.
+pub(super) fn reject_change_of_policy_column(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
@@ -700,32 +834,45 @@ pub(crate) fn reject_change_of_policy_column(
     if namespace.database_id != MAIN_DB_ID {
         return Ok(());
     }
-    let table_name = normalize_ident(table_name);
-    let column_name = normalize_ident(column_name);
-    let used_by = resolver
-        .catalog
-        .dialect
-        .row_security_policies(resolver.schema(), namespace.id, &table_name)
-        .iter()
-        .find(|policy| policy_uses_column(policy, &column_name))
-        .map(|policy| policy.name.clone());
-    if let Some(policy_name) = used_by {
-        bail_parse_error!(
-            "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{policy_name}\" uses it"
-        );
-    }
-    Ok(())
-}
-
-fn policy_uses_column(policy: &RowPolicy, column_name: &str) -> bool {
-    [&policy.using_expr, &policy.check_expr]
-        .into_iter()
-        .flatten()
-        .any(|expr| {
+    let table_name = normalize_ident(resolver.schema().ident_rules(), table_name);
+    let column_name = normalize_ident(resolver.schema().ident_rules(), column_name);
+    let schema = resolver.schema();
+    let Some(table) = schema.get_btree_table(namespace.id, &table_name) else {
+        return Ok(());
+    };
+    let Some((column, _)) = table.get_column(&column_name) else {
+        return Ok(());
+    };
+    let table = Table::BTree(table);
+    let dialect = &resolver.catalog.dialect;
+    for policy in dialect.row_security_policies(schema, namespace.id, &table_name) {
+        for expr in [&policy.using_expr, &policy.check_expr]
+            .into_iter()
+            .flatten()
+        {
             let mut expr = expr.clone();
             replace_scalar_selects(&mut expr);
-            collect_column_dependencies_of_expr(&expr, &[]).contains(column_name)
-        })
+            // The analysis of a definition keeps the policy as written. The bind that a
+            // statement runs can remove a part of it, and the columns in that part.
+            // Example: `true OR owner = current_user` uses `owner`.
+            crate::translate::expr::analyze_stored_expression(
+                &mut expr,
+                crate::AnalyzedExpression::Policy(&table),
+                namespace,
+                resolver,
+            )?;
+            if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
+                // FIXME(pg-policy-expressions): PostgreSQL stores a policy as an expression
+                // tree, in which a column is a number, so it renames the column. Core stores
+                // the text of the policy, in which the column is a name.
+                return Err(LimboError::NotSupported(format!(
+                    "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
+                    policy.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The table of the main database that row-level security statements name.
@@ -736,7 +883,10 @@ fn row_security_table(
     resolver: &Resolver,
 ) -> Result<(NamespaceRef, Arc<BTreeTable>)> {
     let namespace = resolver.resolve_existing_table(qualified_name)?;
-    let table_name = normalize_ident(qualified_name.name.as_str());
+    let table_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     if namespace.database_id != MAIN_DB_ID {
         bail_parse_error!("row-level security is only supported for tables in the main database");
     }
@@ -753,7 +903,8 @@ fn row_security_table(
         None if schema.get_table(namespace.id, &table_name).is_some() => {
             bail_parse_error!("\"{table_name}\" is not a table")
         }
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
         ),
@@ -763,14 +914,13 @@ fn row_security_table(
 /// Has the dialect's catalog store what `statement` changes, in a write
 /// transaction that bumps the schema cookie so that other connections load
 /// what it stored.
-pub(crate) fn translate_access_statement(
+pub(super) fn translate_access_statement(
     statement: &AccessStatement<'_>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let schema = resolver.schema();
-    program.begin_write_on_database(MAIN_DB_ID, schema.schema_version)?;
+    program.begin_write_on_database(MAIN_DB_ID, resolver)?;
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver
         .catalog
@@ -793,48 +943,61 @@ fn prepare_policy_expr(
     table: &BTreeTable,
     resolver: &Resolver,
 ) -> Result<()> {
-    let table_name = normalize_ident(&table.declared_name);
+    let table_name = table.name.key();
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    bail_parse_error!("subqueries in policies are not supported")
+                    bail_error!(NotSupported, "subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
+            }
+            ast::Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_)) => {
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
-                if normalize_ident(qualifier.as_str()) != table_name {
+                if !crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    qualifier.as_str(),
+                    &table_name,
+                ) {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
                 }
-                *expr = policy_column(name, table)?;
+                *expr = policy_column(name, table, name.as_str() == "*")?;
             }
             ast::Expr::DoublyQualified(schema, qualifier, name) => {
-                if resolver.namespace_named(&normalize_ident(schema.as_str())) != Some(namespace)
-                    || normalize_ident(qualifier.as_str()) != table_name
+                if resolver.namespace_named(&normalize_ident(
+                    resolver.schema().ident_rules(),
+                    schema.as_str(),
+                )) != Some(namespace)
+                    || !crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        qualifier.as_str(),
+                        &table_name,
+                    )
                 {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
                 }
-                *expr = policy_column(name, table)?;
+                *expr = policy_column(name, table, name.as_str() == "*")?;
             }
             ast::Expr::Id(name) => {
-                *expr = policy_column(name, table)?;
+                let names_table = crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    &table_name,
+                );
+                *expr = policy_column(name, table, names_table)?;
             }
-            ast::Expr::Variable(_) => {
-                bail_parse_error!("there is no parameter $1")
-            }
-            ast::Expr::FunctionCall { name, args, .. } => {
-                check_policy_function(name.as_str(), args.len(), resolver)?;
-            }
-            ast::Expr::FunctionCallStar { name, .. } => {
-                check_policy_function(name.as_str(), 0, resolver)?;
+            ast::Expr::Parameter(_) => {
+                return Err(LimboError::UndefinedParameter(1));
             }
             _ => {}
         }
@@ -843,10 +1006,21 @@ fn prepare_policy_expr(
     Ok(())
 }
 
-/// Column `name` of `table` as a policy stores it: unqualified and quoted.
-fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
+/// Column `name` of `table` as a policy stores it: unqualified and quoted. When no column has
+/// the name and `names_row`, it is the row of the table, which a policy cannot store.
+fn policy_column(name: &ast::Name, table: &BTreeTable, names_row: bool) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
-        bail_parse_error!("column \"{}\" does not exist", name.as_str());
+        if names_row {
+            return Err(LimboError::NotSupported(format!(
+                "a reference to the row of table \"{}\" in a stored expression is not supported",
+                table.name.key()
+            )));
+        }
+        bail_error!(
+            UndefinedColumn,
+            "column \"{}\" does not exist",
+            name.as_str()
+        );
     };
     if column.is_virtual_generated() {
         bail_parse_error!("policies cannot use generated column \"{}\"", name.as_str());
@@ -855,21 +1029,6 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
         "\"{}\"",
         name.as_str().replace('"', "\"\"")
     ))))
-}
-
-/// A policy condition is checked on one row at a time, so it can only call
-/// scalar functions, as in PostgreSQL.
-fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
-    match resolver.resolve_function(name, arg_count)? {
-        None => bail_parse_error!("function {name} does not exist"),
-        Some(func) if func.is_aggregate() => {
-            bail_parse_error!("aggregate functions are not allowed in policy expressions")
-        }
-        Some(Func::Window(_)) => {
-            bail_parse_error!("window functions are not allowed in policy expressions")
-        }
-        Some(_) => Ok(()),
-    }
 }
 
 /// Replaces each `(SELECT <expr>)` without FROM or any other clause by
@@ -888,31 +1047,6 @@ fn replace_scalar_selects(expr: &mut ast::Expr) {
 
 fn parenthesized(expr: ast::Expr) -> ast::Expr {
     ast::Expr::Parenthesized(vec![Box::new(expr)])
-}
-
-/// The expression of `SELECT <expr>` without FROM or any other clause.
-fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
-    if select.with.is_some()
-        || !select.body.compounds.is_empty()
-        || !select.order_by.is_empty()
-        || select.limit.is_some()
-    {
-        return None;
-    }
-    match &select.body.select {
-        ast::OneSelect::Select {
-            distinctness: None,
-            columns,
-            from: None,
-            where_clause: None,
-            group_by: None,
-            window_clause,
-        } if window_clause.is_empty() => match columns.as_slice() {
-            [ast::ResultColumn::Expr(expr, _)] => Some(expr),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// [`single_value_of`], to change the expression.
@@ -962,32 +1096,10 @@ mod tests {
         }]
     });
 
+    #[turso_macros::delegate(to = DialectThatCannotParse)]
     impl Dialect for RowSecurityInSchemasWithState {
         fn name(&self) -> &'static str {
             "row-security-in-schemas-with-state"
-        }
-
-        fn parse(&self, sql: &str) -> crate::Result<(Option<ast::Cmd>, usize)> {
-            DialectThatCannotParse.parse(sql)
-        }
-
-        fn parse_internal(&self, sql: &str) -> crate::Result<(Option<ast::Cmd>, usize)> {
-            DialectThatCannotParse.parse_internal(sql)
-        }
-
-        fn parse_internal_column_definition(
-            &self,
-            sql: &str,
-        ) -> crate::Result<ast::ColumnDefinition> {
-            DialectThatCannotParse.parse_internal_column_definition(sql)
-        }
-
-        fn parameter_marker_ranges(&self, sql: &str) -> crate::Result<Vec<std::ops::Range<usize>>> {
-            DialectThatCannotParse.parameter_marker_ranges(sql)
-        }
-
-        fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-            Arc::new(DialectThatCannotParse)
         }
 
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
@@ -1044,14 +1156,14 @@ mod tests {
             row_policy("r", false, Some(equals("r", 1)), None),
         ];
 
-        assert_eq!(
-            texts(&conditions_of(&policies, using_condition)),
-            vec![(None, "0".to_string())]
-        );
-        assert_eq!(
-            texts(&conditions_of(&[], with_check_condition)),
-            vec![(None, "0".to_string())]
-        );
+        for conditions in [
+            conditions_of(&policies, using_condition),
+            conditions_of(&[], with_check_condition),
+        ] {
+            assert_eq!(conditions.len(), 1);
+            assert_eq!(conditions[0].policy, None);
+            assert_eq!(conditions[0].expr, ast::Expr::Literal(ast::Literal::False));
+        }
     }
 
     fn row_policy(
@@ -1158,11 +1270,11 @@ mod tests {
             &attached_databases,
             &qualifiers,
             &syms,
-            true,
             DoubleQuotedDml::Enabled,
             Arc::new(RowSecurityInSchemasWithState),
             None,
             role,
+            crate::statement::StatementOrigin::InternalHelper,
         );
         f(&mut resolver)
     }

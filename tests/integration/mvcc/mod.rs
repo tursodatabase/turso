@@ -1,8 +1,10 @@
+mod busy_log_storage;
 mod checkpoint;
 mod concurrent_inserts;
 // The cursor work counters exist in debug builds only.
 #[cfg(debug_assertions)]
 mod cost_scaling;
+mod cursor_yield_sweep;
 mod database;
 mod group_commit;
 mod hermitage;
@@ -21,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use turso_core::{
     mvcc::persistent_storage::logical_log::LogTxFrameInfo, Clock, Completion, ConnectOpts,
-    Database, DatabaseOpts, EncryptionKey, EncryptionOpts, File, MonotonicInstant, OpenFlags,
-    OpenOptions, SessionRole, StepResult, WallClockInstant, IO,
+    Database, DatabaseOpts, EncryptionKey, EncryptionOpts, File, OpenFlags, OpenOptions,
+    SessionRole, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -66,26 +68,8 @@ impl RecordingDurableStorage {
     }
 }
 
+#[turso_macros::delegate(to = *self.inner)]
 impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableStorage {
-    fn serialize_row_version(
-        &self,
-        log_record: &mut turso_core::mvcc::database::LogRecord,
-        row_id: &turso_core::mvcc::database::RowID,
-        row_version: &turso_core::mvcc::database::RowVersion,
-        portable_extension: Option<&[u8]>,
-    ) -> turso_core::Result<()> {
-        self.inner
-            .serialize_row_version(log_record, row_id, row_version, portable_extension)
-    }
-
-    fn serialize_database_header(
-        &self,
-        log_record: &mut turso_core::mvcc::database::LogRecord,
-        header: &turso_core::storage::sqlite3_ondisk::DatabaseHeader,
-    ) -> turso_core::Result<()> {
-        self.inner.serialize_database_header(log_record, header)
-    }
-
     fn log_tx(
         &self,
         m: turso_core::mvcc::database::LogRecord,
@@ -96,79 +80,6 @@ impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableSt
         self.used_log_tx
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.inner.log_tx(m, on_serialization_complete)
-    }
-
-    fn sync(
-        &self,
-        sync_type: turso_core::io::FileSyncType,
-    ) -> turso_core::Result<turso_core::Completion> {
-        self.inner.sync(sync_type)
-    }
-
-    fn update_header(&self) -> turso_core::Result<turso_core::Completion> {
-        self.inner.update_header()
-    }
-
-    fn truncate(
-        &self,
-        checkpointed_through_ts: u64,
-    ) -> turso_core::Result<(
-        turso_core::Completion,
-        turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-    )> {
-        self.inner.truncate(checkpointed_through_ts)
-    }
-
-    fn finish_truncate(&self) {
-        self.inner.finish_truncate()
-    }
-
-    fn reset_to_fresh_header(&self) -> turso_core::Result<turso_core::Completion> {
-        self.inner.reset_to_fresh_header()
-    }
-
-    fn get_logical_log_file(&self) -> Arc<dyn turso_core::File> {
-        self.inner.get_logical_log_file()
-    }
-
-    fn logical_log_offset(&self) -> u64 {
-        self.inner.logical_log_offset()
-    }
-
-    fn should_checkpoint(&self) -> bool {
-        self.inner.should_checkpoint()
-    }
-
-    fn set_checkpoint_threshold(&self, threshold: i64) {
-        self.inner.set_checkpoint_threshold(threshold)
-    }
-
-    fn checkpoint_threshold(&self) -> i64 {
-        self.inner.checkpoint_threshold()
-    }
-
-    fn upgrade_header_for_log_tx(
-        &self,
-        m: &turso_core::mvcc::database::LogRecord,
-    ) -> turso_core::Result<Option<turso_core::Completion>> {
-        self.inner.upgrade_header_for_log_tx(m)
-    }
-
-    fn advance_logical_log_offset_after_success(&self, bytes: u64) -> turso_core::Result<()> {
-        self.inner.advance_logical_log_offset_after_success(bytes)
-    }
-
-    fn discard_pending_log_write(&self) -> turso_core::Result<()> {
-        self.inner.discard_pending_log_write()
-    }
-
-    fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        self.inner
-            .restore_logical_log_state_after_recovery(offset, running_crc)
-    }
-
-    fn set_header(&self, header: turso_core::mvcc::persistent_storage::logical_log::LogHeader) {
-        self.inner.set_header(header)
     }
 }
 
@@ -1201,6 +1112,88 @@ fn test_create_drop_index_same_tx_recover(db: TempDatabase) -> anyhow::Result<()
     Ok(())
 }
 
+/// The transactions of the log change the order of the keys of an index and the table that
+/// has it, between writes to the index. Replay reads the keys of each write in the order
+/// that the index had at that time. The first rows are written before a checkpoint, so
+/// the log also deletes entries that only the database file has.
+#[turso_macros::test]
+fn test_recover_index_whose_definition_changes_in_the_log(db: TempDatabase) -> anyhow::Result<()> {
+    const LOG: &[&str] = &[
+        "insert into t values (3, 'c', 3), (4, 'D', 4)",
+        "drop index i",
+        "create index i on t(v collate nocase desc, n)",
+        "insert into t values (5, 'b', 5), (6, 'E', 6)",
+        "delete from t where v = 'a'",
+        // Another table with an index, which the log drops and creates again below.
+        "create table other(v text unique, n)",
+        "insert into other values ('x', 1), ('Y', 2)",
+        "alter table t rename to u",
+        "update u set v = v || 'z' where n = 3",
+        "alter table u rename column v to w",
+        "update u set w = 'F' where n = 4",
+        // The entries that this transaction deletes are in the old order, and the entries
+        // that it inserts are in the new order.
+        "begin",
+        "delete from u where n = 5",
+        // The transaction writes to the old index and then drops it, so this entry is in no
+        // index after the transaction.
+        "insert into u values (9, 'old', 9)",
+        "drop index i",
+        "create index i on u(n desc, w)",
+        "insert into u values (7, 'g', 7), (8, 'H', 8)",
+        "delete from u where n = 9",
+        "commit",
+        "drop table other",
+        "create table other(n, v text collate nocase unique)",
+        "insert into other values (1, 'x'), (2, 'Y')",
+        "delete from u where n = 8",
+    ];
+    let path = db.path.clone();
+    let io = db.io.clone();
+    let check = |conn: &Arc<turso_core::Connection>, when: &str| {
+        let by_index: Vec<(i64, String)> =
+            conn.exec_rows("select n, w from u indexed by i where n > 0 order by n desc");
+        let expected = [(7, "g"), (6, "E"), (4, "F"), (3, "cz"), (2, "B")];
+        assert_eq!(
+            by_index,
+            expected.map(|(n, w)| (n, w.to_string())).to_vec(),
+            "{when}"
+        );
+        let other: Vec<(i64,)> = conn.exec_rows("select n from other where v = 'y'");
+        assert_eq!(other, vec![(2,)], "{when}");
+        let integrity: Vec<(String,)> = conn.exec_rows("pragma integrity_check");
+        assert_eq!(integrity, vec![("ok".to_string(),)], "{when}");
+    };
+
+    {
+        let conn = db.connect_limbo();
+        conn.execute("pragma journal_mode = 'mvcc'")?;
+        conn.execute("create table t(id integer primary key, v text, n)")?;
+        conn.execute("create index i on t(v)")?;
+        conn.execute("insert into t values (1, 'a', 1), (2, 'B', 2)")?;
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")?;
+        for sql in LOG {
+            conn.execute(sql)?;
+        }
+        check(&conn, "before the reopen");
+    }
+    drop(db);
+
+    {
+        let db = Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect))?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        check(&conn, "after the replay");
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        check(&conn, "after the checkpoint");
+    }
+    let db = Database::open_file(io, path.to_str().unwrap(), Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    check(&conn, "after the second open");
+
+    Ok(())
+}
+
 /// CREATE TABLE followed by RENAME in the same transaction creates and deletes
 /// a schema row for a B-tree id that still survives under a new schema row.
 /// Rows for the surviving table must remain durable after recovery.
@@ -1954,15 +1947,8 @@ impl CheckpointYieldIo {
     }
 }
 
-impl Clock for CheckpointYieldIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for CheckpointYieldIo {}
 
 impl IO for CheckpointYieldIo {
     fn open_file(

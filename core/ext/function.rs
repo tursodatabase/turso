@@ -6,12 +6,30 @@ use crate::native_ext::{
 use crate::sync::Arc;
 use crate::types::{AggContext, ExternalAggState, IOResultOr};
 use crate::{dialect::ScalarFuncContext, IOResult, OpenOptions, Register, Result, Value};
+use smallvec::SmallVec;
 use turso_ext::ValueDestructor;
+
+/// The arguments of a C callback. Most functions have few arguments, so a call usually needs no
+/// allocation for the list.
+type CallbackArgs = SmallVec<[turso_ext::Value; 4]>;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
-        function.name = crate::util::normalize_ident(&function.name);
+        function.name = crate::util::fold_ascii_case(&function.name).into_owned();
         self.native_extensions.functions.push(Arc::new(function));
+        self
+    }
+
+    /// Registers `function` under the dialect's function id `id`, for the
+    /// typed calls of that id. A call by name does not find it.
+    pub fn extension_function_by_id(
+        mut self,
+        id: crate::ast::FunctionId,
+        function: ExternalFunc,
+    ) -> Self {
+        self.native_extensions
+            .functions_by_id
+            .push((id, Arc::new(function)));
         self
     }
 }
@@ -30,80 +48,9 @@ impl ExternalFunc {
                 arity,
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
-                receives_argument_types: false,
-                check_argument_types: None,
-                returns_argument_type: None,
                 function: Arc::new(function),
             },
         })
-    }
-
-    /// Makes each call also get the type name of each argument, such as
-    /// `boolean[]` or `integer`, as one more text argument per argument, after
-    /// them. A function that writes values whose stored form doesn't tell
-    /// their type, such as a boolean stored as 1, uses this.
-    pub fn receiving_argument_types(mut self) -> Self {
-        let ExtFunc::NativeScalar {
-            receives_argument_types,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can receive its argument types");
-        };
-        *receives_argument_types = true;
-        self
-    }
-
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval and date_trunc in
-    /// postgres/frontend/functions.rs. It stands in for PostgreSQL choosing an
-    /// operator or function by its argument types from pg_operator or pg_proc
-    /// when it plans the statement, which tursopg cannot do yet. A pg_proc and
-    /// pg_operator lookup replaces it; remove it then.
-    ///
-    /// Sets a function that is called at compile time with the type name of
-    /// each argument, with a domain replaced by its base type, the same names
-    /// `receiving_argument_types` passes; an error refuses the statement. Needs
-    /// `receiving_argument_types`.
-    pub fn checking_argument_types(mut self, check: crate::function::ArgumentTypeCheck) -> Self {
-        let ExtFunc::NativeScalar {
-            receives_argument_types,
-            check_argument_types,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can check its argument types");
-        };
-        assert!(
-            *receives_argument_types,
-            "checking argument types needs receiving_argument_types"
-        );
-        *check_argument_types = Some(check);
-        self
-    }
-
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval (index 0) and
-    /// date_trunc (index 1) in postgres/frontend/functions.rs. PostgreSQL takes
-    /// a result type from prorettype in pg_proc or oprresult in pg_operator,
-    /// not from an argument. A pg_proc and pg_operator lookup replaces it;
-    /// remove it then.
-    ///
-    /// Gives the function's result the type of the argument at `index`. The
-    /// function returns `Value`, which declares no type of its own.
-    pub fn returning_argument_type(mut self, index: usize) -> Self {
-        let ExtFunc::NativeScalar {
-            return_type,
-            returns_argument_type,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can return an argument's type");
-        };
-        assert!(
-            return_type.is_none(),
-            "a function that returns an argument's type declares no return type"
-        );
-        *returns_argument_type = Some(index);
-        self
     }
 
     pub fn new_native_aggregate<F: AggregateFunction + 'static>(
@@ -140,7 +87,7 @@ impl ExtFunc {
                 value_destructor,
                 ..
             } => {
-                let args: Vec<_> = args.iter().map(|arg| arg.get_value().to_ffi()).collect();
+                let args: CallbackArgs = args.iter().map(|arg| arg.get_value().to_ffi()).collect();
                 let argv = if args.is_empty() {
                     std::ptr::null()
                 } else {
@@ -165,7 +112,7 @@ impl ExtFunc {
 
     pub(crate) fn step_aggregate(
         &self,
-        registers: &mut [Register],
+        registers: &mut crate::vdbe::registers::Registers,
         acc_reg: usize,
         start_reg: usize,
     ) -> IOResultOr<()> {
@@ -175,11 +122,15 @@ impl ExtFunc {
                     .iter()
                     .map(|arg| arg.get_value().try_clone())
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::native_ext::step_aggregate(&mut registers[acc_reg], function.as_ref(), &args)
+                crate::native_ext::step_aggregate(
+                    &mut registers.write(acc_reg),
+                    function.as_ref(),
+                    &args,
+                )
             }
             Self::Aggregate { .. } => {
-                let aggregate = self.c_aggregate(&mut registers[acc_reg]).clone();
-                let args: Vec<_> = registers[start_reg..start_reg + aggregate.argc]
+                let aggregate = self.c_aggregate(&mut registers.write(acc_reg)).clone();
+                let args: CallbackArgs = registers[start_reg..start_reg + aggregate.argc]
                     .iter()
                     .map(|arg| arg.get_value().to_ffi())
                     .collect();
@@ -200,7 +151,7 @@ impl ExtFunc {
                     if let Some(destructor) = aggregate.aggregate_destructor {
                         unsafe { destructor(aggregate.state as usize) };
                     }
-                    registers[acc_reg].set_null();
+                    registers.set_null(acc_reg);
                     return Err(err.into());
                 }
                 Ok(IOResult::Done(()))
@@ -218,7 +169,7 @@ impl ExtFunc {
                 let aggregate = self.c_aggregate(accumulator).clone();
                 accumulator.set_null();
                 let result = unsafe { (aggregate.finalize_fn)(aggregate.context, aggregate.state) };
-                let value = finish_call(result, aggregate.value_destructor, Vec::new());
+                let value = finish_call(result, aggregate.value_destructor, CallbackArgs::new());
                 if let Some(destructor) = aggregate.aggregate_destructor {
                     unsafe { destructor(aggregate.state as usize) };
                 }
@@ -243,7 +194,7 @@ impl ExtFunc {
             else {
                 unreachable!("C aggregate requires C callbacks");
             };
-            *accumulator = Register::Aggregate(AggContext::External(ExternalAggState {
+            *accumulator = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
                 context: *context,
                 state: unsafe { init(*context) },
                 argc: (*argc).max(0) as usize,
@@ -251,7 +202,7 @@ impl ExtFunc {
                 finalize_fn: *finalize,
                 aggregate_destructor: *aggregate_destructor,
                 value_destructor: *value_destructor,
-            }));
+            })));
         }
         let Register::Aggregate(AggContext::External(aggregate)) = accumulator else {
             unreachable!("C aggregate requires C accumulator state");
@@ -263,7 +214,7 @@ impl ExtFunc {
 fn finish_call(
     mut result: turso_ext::Value,
     value_destructor: Option<ValueDestructor>,
-    args: Vec<turso_ext::Value>,
+    args: CallbackArgs,
 ) -> Result<Value> {
     let value = Value::from_ffi_ref(&result);
     if let Some(destructor) = value_destructor {

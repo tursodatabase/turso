@@ -1,0 +1,31 @@
+@database :memory:
+
+# An aggregate in HAVING cannot reference a result column alias that is itself
+# an aggregate. SQLite checks the FILTER clause and the ORDER BY expressions of
+# the aggregate too, not only its arguments, and reports
+# "misuse of aliased aggregate". Turso used to check only the arguments and
+# reported a different error.
+
+test aliased-aggregate-in-count-star-filter-is-an-error {
+    CREATE TABLE t(x, y);
+    SELECT x, count(*) AS c FROM t GROUP BY x HAVING count(*) FILTER (WHERE c > 0) > 0;
+}
+expect error {
+    misuse of aliased aggregate c
+}
+
+test aliased-aggregate-in-aggregate-filter-is-an-error {
+    CREATE TABLE t(x, y);
+    SELECT x, count(*) AS c FROM t GROUP BY x HAVING sum(y) FILTER (WHERE c > 0) > 0;
+}
+expect error {
+    misuse of aliased aggregate c
+}
+
+test aliased-aggregate-in-aggregate-order-by-is-an-error {
+    CREATE TABLE t(x, y);
+    SELECT x, count(*) AS c FROM t GROUP BY x HAVING group_concat(y ORDER BY c) IS NOT NULL;
+}
+expect error {
+    misuse of aliased aggregate c
+}

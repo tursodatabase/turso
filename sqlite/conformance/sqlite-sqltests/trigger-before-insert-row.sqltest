@@ -1,0 +1,75 @@
+@database :memory:
+
+# BEFORE INSERT triggers read NEW from the row that the statement inserts.
+# SQLite converts that row to the column types before the triggers run, and
+# checks NOT NULL after them. These tests keep that order. strict.sqltest has
+# the type error that comes before NOT NULL.
+
+test strict-new-is-converted {
+    CREATE TABLE t(a INT, b INT) STRICT;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (typeof(NEW.b)); END;
+    INSERT INTO t VALUES (1, '5');
+    SELECT (SELECT x FROM log), b, typeof(b) FROM t;
+}
+expect {
+    integer|5|integer
+}
+
+test trigger-fires-before-not-null {
+    CREATE TABLE t(a INT NOT NULL, b INT) STRICT;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('fired'); END;
+    INSERT OR IGNORE INTO t VALUES (NULL, 1);
+    SELECT (SELECT group_concat(x) FROM log), (SELECT count(*) FROM t);
+}
+expect {
+    fired|0
+}
+
+# OR REPLACE writes the default after the triggers, so the trigger sees NULL,
+# and the default is converted to the column type.
+test strict-or-replace-default-is-converted {
+    CREATE TABLE t(a INT NOT NULL DEFAULT '7', b INT) STRICT;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (quote(NEW.a)); END;
+    INSERT OR REPLACE INTO t VALUES (NULL, '5');
+    SELECT (SELECT x FROM log), a, typeof(a), b, typeof(b) FROM t;
+}
+expect {
+    NULL|7|integer|5|integer
+}
+
+test check-reads-the-converted-value {
+    CREATE TABLE t(a INTEGER CHECK (typeof(a) = 'text'), b);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END;
+    INSERT INTO t VALUES ('5', 1);
+}
+expect error {
+    CHECK constraint failed
+}
+
+# Before the rowid exists, NEW.id is -1, and a generated column of NEW reads
+# that value.
+test generated-column-reads-the-rowid-of-new {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b, g AS (id * 10));
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (quote(NEW.g)); END;
+    INSERT INTO t(b) VALUES (1);
+    INSERT INTO t(id, b) VALUES (5, 2);
+    SELECT group_concat(x, ',') FROM log;
+}
+expect {
+    -10,50
+}
+
+# NEW gets its rowid before the row is converted, as in SQLite, so a bad rowid
+# is reported before a bad value in another column.
+test bad-rowid-comes-before-a-bad-type {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b INT) STRICT;
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END;
+    INSERT INTO t VALUES ('abc', 'x');
+}
+expect error {
+    datatype mismatch
+}

@@ -32,7 +32,7 @@ impl From<FtsAllocationSite> for AllocationSite {
 /// [DatabaseAllocators](crate::DatabaseAllocators).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StatementAllocationSite {
-    /// The program builder of a nested trigger program.
+    /// The program builder of a nested trigger or foreign key action program.
     TriggerProgramBuilder,
     /// The statement that executes a nested trigger or foreign key action
     /// program.
@@ -81,7 +81,6 @@ pub enum ValueBlobAllocationSite {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MvStoreAllocationSite {
     RootpageMappingInsert,
-    TxInsert,
     FinalizedTxStateInsert,
     TableRowsEntry,
     IndexRowsEntry,
@@ -153,6 +152,9 @@ impl From<ValueBlobAllocationSite> for AllocationSite {
     }
 }
 
+// The allocation site of the call that runs on this thread now. The guard
+// puts the previous site back when the call ends.
+// ast-grep-ignore: no-thread-local
 thread_local! {
     static CURRENT_ALLOCATION_SITE: Cell<Option<AllocationSite>> = const { Cell::new(None) };
 }

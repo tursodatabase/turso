@@ -1,0 +1,15 @@
+@database :memory:
+
+test void-has-a-row-in-pg-type {
+    SELECT typname, typtype, typcategory, typlen FROM pg_type WHERE oid = 2278;
+}
+expect {
+    void|p|P|4
+}
+
+test void-is-a-type-name {
+    SELECT 'void'::regtype, 'void'::regtype::oid, 2278::oid::regtype, format_type(2278, NULL);
+}
+expect {
+    void|2278|void|void
+}

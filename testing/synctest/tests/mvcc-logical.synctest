@@ -1,0 +1,228 @@
+# Sync with an MVCC server database. Bootstrap sends pages; later pulls send the
+# logical log of the server (`protocol: MvccLogical`). The client bootstraps into MVCC too.
+#
+# Behavior on main: a pull on MVCC holds the SDK busy gate. While the pull runs, a statement
+# on another connection of the client fails with `database is locked`.
+
+# A pull applies remote rows from the logical log. A second pull finds no changes.
+test bootstrap-pull-and-push {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'remote');
+    a init
+    a exec PRAGMA journal_mode;
+    expect {
+        mvcc
+    }
+    server exec INSERT INTO t VALUES (2, 'remote');
+    a pull
+    expect {
+        true
+    }
+    a pull
+    expect {
+        false
+    }
+    a exec INSERT INTO t VALUES (3, 'local');
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|remote
+        3|local
+    }
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|remote
+        3|local
+    }
+}
+
+# A pull applies the remote changes, then replays the local changes that are not pushed.
+# A local update of a remote row wins over the remote value.
+test local-changes-replay-after-pull {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'old');
+    a init
+    a exec INSERT INTO t VALUES (2, 'local');
+    a exec UPDATE t SET y = 'local' WHERE x = 1;
+    server exec INSERT INTO t VALUES (3, 'remote');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|local
+        3|remote
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|local
+        3|remote
+    }
+}
+
+# A table that the server creates after the bootstrap is visible on a new connection.
+test remote-ddl-reaches-client {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY);
+    a init
+    server exec CREATE TABLE u(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO u VALUES (1, 'remote');
+    a pull
+    expect {
+        true
+    }
+    a.fresh exec SELECT * FROM u;
+    expect {
+        1|remote
+    }
+}
+
+# Two clients push different rows. After pulls, both clients and the server have all rows.
+test two-clients-converge {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    b init
+    a exec INSERT INTO t VALUES (1, 'a');
+    b exec INSERT INTO t VALUES (2, 'b');
+    a push
+    b sync
+    expect {
+        true
+    }
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|a
+        2|b
+    }
+    b exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|a
+        2|b
+    }
+}
+
+# A client opened again from its files stays in MVCC mode and keeps its unpushed changes.
+test reopen-keeps-mvcc-and-data {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'remote');
+    a init
+    a exec INSERT INTO t VALUES (2, 'local');
+    a reopen
+    a exec PRAGMA journal_mode;
+    expect {
+        mvcc
+    }
+    server exec INSERT INTO t VALUES (3, 'remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+        3|remote
+    }
+}
+
+# A pull and a local insert on another connection. No change is lost in any order.
+#
+# The insert can fail with `database is locked` when it runs during the pull (the SDK gate).
+#
+# Fails on main: in some orders the pull fails with `Commit dependency aborted`. The insert
+# starts its transaction before the pull, the gate then fails the insert, and the pull's
+# commit depended on the transaction of the insert. The error is not busy, so an app cannot
+# know that a retry is safe. Only the shuttle orders show this bug; no `step` order found it.
+@skip [rust] "fails on main: the pull fails with Commit dependency aborted"
+test pull-and-local-insert {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec SELECT 1;
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec INSERT INTO t VALUES (2, 'local'); &insert
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait insert
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    a pull
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'local');
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+}
+
+# A read transaction during a pull sees all of the pull or none of it.
+#
+# Behavior on main: the read fails with `database is locked` when a statement runs during the
+# pull (the SDK gate).
+test read-transaction-sees-all-or-none-of-a-pull {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'old');
+    a init
+    a.r exec SELECT 1;
+    server exec INSERT INTO t VALUES (2, 'new');
+    server exec UPDATE t SET y = 'changed' WHERE x = 1;
+    interleave {
+        a pull &pull
+        a.r exec BEGIN;
+            SELECT count(*), group_concat(y) FROM t;
+            SELECT count(*), group_concat(y) FROM t;
+            COMMIT; &read
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait read
+    expect {
+        1|old
+        1|old
+    }
+    or {
+        2|changed,new
+        2|changed,new
+    }
+    or error {
+        busy|locked
+    }
+}

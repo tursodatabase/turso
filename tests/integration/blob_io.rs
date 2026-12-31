@@ -68,7 +68,12 @@ fn run_blob_program(
     let table = conn
         .with_schema_mut(|s| s.get_btree_table(NamespaceId::ROOT, "t").unwrap())
         .unwrap();
-    let mut b = ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 64, 8));
+    let mut b = ProgramBuilder::new(
+        QueryMode::Normal,
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        None,
+        ProgramBuilderOpts::new(1, 64, 8),
+    );
     b.prologue();
     b.begin_write_operation().unwrap();
     let cursor = b.alloc_cursor_id(CursorType::BTreeTable(table));
@@ -92,7 +97,7 @@ fn run_blob_program(
     let l_end = b.allocate_label();
     b.emit_insn(Insn::Goto { target_pc: l_end });
     b.preassign_label_to_next_insn(l_notfound);
-    b.emit_halt_err(1, "row not found".to_string());
+    b.emit_halt_err(1, "row not found".into());
     b.preassign_label_to_next_insn(l_end);
     conn.with_schema_mut(|schema| b.epilogue(schema)).unwrap();
     let program = b.build(conn, false, "blob io test").unwrap();
@@ -870,41 +875,13 @@ fn blob_boundary_read_write_sweep() {
 /// Every other table may be read by every role, as with the default dialect.
 struct SecretTableDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for SecretTableDialect {
     fn name(&self) -> &'static str {
         "secret-table-test"
     }
 
-    fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse(sql)
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,

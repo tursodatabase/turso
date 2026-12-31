@@ -2,6 +2,13 @@
 //!
 //! [`crate::grammar`] reads the commands of the file. This module puts the
 //! rows of each catalog together.
+//!
+//! `postgres.bki` has the rows that the bootstrap of `initdb` inserts.
+//! `initdb` then runs SQL that adds and changes rows: it creates the system
+//! views and `information_schema`, grants privileges and imports the
+//! collations. `initdb.bki` has the rows of each catalog after all of that,
+//! as `insert` lines between an `open` and a `close` line.
+//! [`replace_rows`] gives each catalog those rows.
 
 use chumsky::Parser;
 
@@ -14,6 +21,8 @@ pub(crate) struct Catalog {
     pub(crate) oid: u32,
     pub(crate) columns: Vec<Column>,
     pub(crate) rows: Vec<Vec<Token>>,
+    /// Whether `initdb.bki` has the rows of the catalog.
+    pub(crate) dumped: bool,
     /// The indexes of the catalog, in the order of the file.
     pub(crate) indexes: Vec<Index>,
 }
@@ -94,6 +103,7 @@ pub(crate) fn parse(bki: &str) -> Result<Vec<Catalog>, String> {
                     oid,
                     columns,
                     rows: Vec::new(),
+                    dumped: false,
                     indexes: Vec::new(),
                 });
                 // A bootstrap catalog has no `open` line.
@@ -134,9 +144,103 @@ pub(crate) fn parse(bki: &str) -> Result<Vec<Catalog>, String> {
     Ok(catalogs)
 }
 
+/// Gives each catalog its rows in `initdb`, the text of `initdb.bki`, in
+/// place of its rows in `postgres.bki`. A catalog that `initdb` does not
+/// open has no rows and is not `dumped`.
+pub(crate) fn replace_rows(catalogs: &mut [Catalog], initdb: &str) -> Result<(), String> {
+    let line_of = |offset: usize| initdb[..offset].matches('\n').count() + 1;
+    let statements = file_parser()
+        .parse(initdb)
+        .into_result()
+        .map_err(|errors| {
+            let error = errors.first().expect("a failed parse has an error");
+            format!("line {}: {error}", line_of(error.span().start))
+        })?;
+    for catalog in catalogs.iter_mut() {
+        catalog.rows.clear();
+    }
+    let mut open: Option<usize> = None;
+    for (statement, span) in statements {
+        let at = |message: String| format!("line {}: {message}", line_of(span.start));
+        match statement {
+            Statement::Open(name) => {
+                let position = catalogs
+                    .iter()
+                    .position(|catalog| catalog.name == name)
+                    .ok_or_else(|| {
+                        at(format!("open of {name}, which postgres.bki does not have"))
+                    })?;
+                if catalogs[position].dumped {
+                    return Err(at(format!("{name} is opened twice")));
+                }
+                catalogs[position].dumped = true;
+                open = Some(position);
+            }
+            Statement::Close => open = None,
+            Statement::Insert(row) => {
+                let position = open.ok_or_else(|| at("insert outside of a catalog".to_string()))?;
+                let catalog = &mut catalogs[position];
+                if row.len() != catalog.columns.len() {
+                    return Err(at(format!(
+                        "{} has {} columns and the row has {} values",
+                        catalog.name,
+                        catalog.columns.len(),
+                        row.len()
+                    )));
+                }
+                catalog.rows.push(row);
+            }
+            Statement::Create { .. } | Statement::Index { .. } | Statement::Other => {
+                return Err(at("a command that is not open, insert or close".to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PG_AM: &str =
+        "create pg_am 2601\n (\n oid = oid\n )\nopen pg_am\ninsert ( 2 )\nclose pg_am\n";
+
+    #[test]
+    fn the_rows_of_initdb_replace_the_rows_of_the_bootstrap() {
+        let mut catalogs = parse(PG_AM).unwrap();
+        replace_rows(
+            &mut catalogs,
+            "open pg_am\ninsert ( '2' )\ninsert ( '403' )\nclose pg_am\n",
+        )
+        .unwrap();
+        let oids: Vec<&str> = catalogs[0].rows.iter().map(|row| row[0].text()).collect();
+        assert_eq!(oids, ["2", "403"]);
+        assert!(catalogs[0].dumped);
+    }
+
+    #[test]
+    fn a_catalog_that_initdb_does_not_open_has_no_rows() {
+        let mut catalogs = parse(PG_AM).unwrap();
+        replace_rows(&mut catalogs, "").unwrap();
+        assert!(catalogs[0].rows.is_empty());
+        assert!(!catalogs[0].dumped);
+    }
+
+    #[test]
+    fn initdb_has_only_rows_of_the_catalogs_of_the_bootstrap() {
+        let mut catalogs = parse(PG_AM).unwrap();
+        let error = replace_rows(&mut catalogs, "open pg_new\nclose pg_new\n")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "line 1: open of pg_new, which postgres.bki does not have"
+        );
+        let error = replace_rows(&mut catalogs, "create pg_am 2601\n (\n oid = oid\n )\n")
+            .err()
+            .unwrap();
+        assert_eq!(error, "line 1: a command that is not open, insert or close");
+    }
 
     #[test]
     fn a_bootstrap_catalog_has_rows_without_an_open_line() {

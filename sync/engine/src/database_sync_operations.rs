@@ -19,7 +19,7 @@ use crate::{
     client_proto::{
         LogicalOp, LogicalOpType, LogicalSchemaAction, LogicalSchemaKind, LogicalTxnData,
     },
-    database_replay_generator::DatabaseReplayGenerator,
+    database_replay_generator::{quote_ident, DatabaseReplayGenerator},
     database_sync_engine::{DataStats, DatabaseSyncEngineOpts},
     database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo},
     database_tape::{
@@ -30,8 +30,8 @@ use crate::{
     errors::Error,
     io_operations::IoOperations,
     server_proto::{
-        self, Batch, BatchCond, BatchStep, BatchStreamReq, PageData, PageUpdatesEncodingReq,
-        PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
+        self, Batch, BatchCond, BatchCondList, BatchStep, BatchStreamReq, PageData,
+        PageUpdatesEncodingReq, PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
         PullUpdatesRespProtoBody, PullUpdatesStreamKind, Stmt, StmtResult, StreamRequest,
     },
     sync_cipher::ChangeKind,
@@ -46,10 +46,10 @@ use crate::{
     Result,
 };
 
-pub const WAL_HEADER: usize = 32;
-pub const WAL_FRAME_HEADER: usize = 24;
+const WAL_HEADER: usize = 32;
+pub(crate) const WAL_FRAME_HEADER: usize = 24;
 pub const PAGE_SIZE: usize = 4096;
-pub const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER + PAGE_SIZE;
+pub(crate) const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER + PAGE_SIZE;
 const MVCC_LOG_MAGIC: u32 = 0x4C4D4C32;
 const MVCC_LOG_VERSION: u8 = 3;
 const MVCC_LOG_HEADER_SIZE: usize = 56;
@@ -140,7 +140,7 @@ fn pull_updates_apply_mode(header: &PullUpdatesRespProtoBody) -> Result<PullUpda
 /// Servers deploy before SDK releases, so a response without the field (or
 /// with an unknown future value) comes from a page-protocol server by
 /// definition — MVCC databases only exist behind servers that advertise it.
-pub(crate) fn detect_remote_pull_protocol(header: &PullUpdatesRespProtoBody) -> RemotePullProtocol {
+fn detect_remote_pull_protocol(header: &PullUpdatesRespProtoBody) -> RemotePullProtocol {
     match PullUpdatesProtocol::try_from(header.protocol) {
         Ok(PullUpdatesProtocol::MvccLogical) => RemotePullProtocol::MvccLogical,
         Ok(PullUpdatesProtocol::Pages | PullUpdatesProtocol::Unspecified) | Err(_) => {
@@ -506,15 +506,15 @@ impl LogicalReplayTableMap {
 
 pub fn logical_txn_to_tape_operations(txn: &LogicalTxnData) -> Result<Vec<DatabaseTapeOperation>> {
     let mut table_map = LogicalReplayTableMap::default();
-    logical_txn_to_tape_operations_with_table_map(txn, &mut table_map)
+    logical_txn_to_tape_operations_with_table_map(txn.clone(), &mut table_map)
 }
 
 fn logical_txn_to_tape_operations_with_table_map(
-    txn: &LogicalTxnData,
+    txn: LogicalTxnData,
     table_map: &mut LogicalReplayTableMap,
 ) -> Result<Vec<DatabaseTapeOperation>> {
-    let mut operations = Vec::new();
-    for op in txn.ops.iter().cloned() {
+    let mut operations = Vec::with_capacity(txn.ops.len());
+    for op in txn.ops {
         let op_type = LogicalOpType::try_from(op.op_type).map_err(|_| {
             Error::DatabaseSyncEngineError(format!("unknown logical op type: {}", op.op_type))
         })?;
@@ -572,23 +572,7 @@ fn logical_txn_to_tape_operations_with_table_map(
 
 #[derive(Debug, Default)]
 pub struct LogicalReplayApplyStats {
-    pub touched_rows: std::collections::BTreeSet<(String, i64)>,
-}
-
-fn logical_operations_touched_rows(
-    operations: &[DatabaseTapeOperation],
-) -> std::collections::BTreeSet<(String, i64)> {
-    operations
-        .iter()
-        .filter_map(|operation| match operation {
-            DatabaseTapeOperation::RowChange(change)
-                if is_logically_replayable_table(&change.table_name) =>
-            {
-                Some((change.table_name.clone(), change.id))
-            }
-            _ => None,
-        })
-        .collect()
+    pub(crate) row_changes: usize,
 }
 
 fn logical_txn_acknowledges_client(txn: &LogicalTxnData, client_id: &str) -> Result<bool> {
@@ -674,7 +658,7 @@ async fn replay_logical_transactions_from_file<Ctx>(
             replay_logical_transaction(
                 coro,
                 replay,
-                &txn,
+                txn,
                 excluded_client_id,
                 &mut table_map,
                 &mut stats,
@@ -698,22 +682,24 @@ async fn replay_logical_transactions_from_file<Ctx>(
 async fn replay_logical_transaction<Ctx>(
     coro: &Coro<Ctx>,
     replay: &mut DatabaseReplaySession,
-    txn: &LogicalTxnData,
+    txn: LogicalTxnData,
     excluded_client_id: Option<&str>,
     table_map: &mut LogicalReplayTableMap,
     stats: &mut LogicalReplayApplyStats,
 ) -> Result<()> {
+    let is_excluded = excluded_client_id
+        .map(|client_id| logical_txn_acknowledges_client(&txn, client_id))
+        .unwrap_or(Ok(false));
+    // This frees the transaction, which has a second copy of its rows, before the replay.
     let mut decoded_table_map = table_map.clone();
     let operations = logical_txn_to_tape_operations_with_table_map(txn, &mut decoded_table_map)?;
-    if let Some(excluded_client_id) = excluded_client_id {
-        if logical_txn_acknowledges_client(txn, excluded_client_id)? {
-            return Ok(());
-        }
+    if is_excluded? {
+        return Ok(());
     }
     *table_map = decoded_table_map;
     for operation in operations {
-        for row in logical_operations_touched_rows(std::slice::from_ref(&operation)) {
-            stats.touched_rows.insert(row);
+        if matches!(operation, DatabaseTapeOperation::RowChange(_)) {
+            stats.row_changes += 1;
         }
         replay.replay(coro, operation).await?;
     }
@@ -732,7 +718,8 @@ pub(crate) async fn apply_logical_transactions_staging_without_commit<Ctx>(
     let mut table_map =
         LogicalReplayTableMap::from_persisted(std::mem::take(table_names_by_stable_id));
     while let Some(record) = reader.next_record(coro).await? {
-        let mut bytes = record.as_slice();
+        // The decoded rows are slices of the record.
+        let mut bytes = Bytes::from(record);
         let txn = LogicalTxnData::decode(&mut bytes).map_err(|error| {
             Error::DatabaseSyncEngineError(format!("invalid staged logical transaction: {error}"))
         })?;
@@ -744,7 +731,7 @@ pub(crate) async fn apply_logical_transactions_staging_without_commit<Ctx>(
         replay_logical_transaction(
             coro,
             replay,
-            &txn,
+            txn,
             Some(excluded_client_id),
             &mut table_map,
             &mut stats,
@@ -776,11 +763,11 @@ pub async fn apply_logical_transactions_file_without_commit_excluding_client_txn
 
 pub struct MutexSlot<T> {
     pub value: Option<T>,
-    pub slot: Arc<Mutex<Option<T>>>,
+    pub(crate) slot: Arc<Mutex<Option<T>>>,
 }
 
 impl<T> MutexSlot<T> {
-    pub fn value_mut(&mut self) -> &mut T {
+    pub(crate) fn value_mut(&mut self) -> &mut T {
         self.value.as_mut().expect("acquired slot has a value")
     }
 }
@@ -805,7 +792,7 @@ pub(crate) fn acquire_slot<T>(slot: &Arc<Mutex<Option<T>>>) -> Result<MutexSlot<
 
 pub struct SyncEngineIoStats<IO: SyncEngineIo> {
     pub io: Arc<IO>,
-    pub network_stats: Arc<DataStats>,
+    pub(crate) network_stats: Arc<DataStats>,
 }
 
 impl<IO: SyncEngineIo> SyncEngineIoStats<IO> {
@@ -850,7 +837,7 @@ pub enum PullUpdatesV1Result {
     Logical { txns: usize, ops: usize },
 }
 
-pub fn connect_untracked(tape: &DatabaseTape) -> Result<Arc<turso_core::Connection>> {
+pub(crate) fn connect_untracked(tape: &DatabaseTape) -> Result<Arc<turso_core::Connection>> {
     let conn = tape.connect_untracked()?;
     assert_eq!(
         conn.wal_auto_actions(),
@@ -861,14 +848,14 @@ pub fn connect_untracked(tape: &DatabaseTape) -> Result<Arc<turso_core::Connecti
 }
 
 /// HTTP header key for the encryption key, for the encrypted Turso Cloud databases
-pub const ENCRYPTION_KEY_HEADER: &str = "x-turso-encryption-key";
-pub const ENCRYPTION_CIPHER_HEADER: &str = "x-turso-encryption-cipher";
+const ENCRYPTION_KEY_HEADER: &str = "x-turso-encryption-key";
+const ENCRYPTION_CIPHER_HEADER: &str = "x-turso-encryption-cipher";
 
 pub struct SyncOperationCtx<'a, IO: SyncEngineIo, Ctx> {
-    pub coro: &'a Coro<Ctx>,
+    pub(crate) coro: &'a Coro<Ctx>,
     pub io: &'a SyncEngineIoStats<IO>,
     // optional remote url set in the saved configuration section of metadata file
-    pub remote_url: Option<String>,
+    remote_url: Option<String>,
     // optional remote encryption key for the encrypted Turso Cloud databases, base64 encoded
     remote_encryption_key: Option<Secret>,
     encryption_cipher: Option<turso_core::CipherMode>,
@@ -890,7 +877,7 @@ impl<'a, IO: SyncEngineIo, Ctx> SyncOperationCtx<'a, IO, Ctx> {
             encryption_cipher: encryption.map(|config| config.cipher()),
         }
     }
-    pub fn http(
+    fn http(
         &self,
         method: &str,
         path: &str,
@@ -1358,7 +1345,8 @@ fn decode_recovery_ops_to_logical_txn(
     let origin_client_id = portable_origin_client_id(&portable_txn)?;
     let mut cursor = 0usize;
     let mut schema_deltas = BTreeMap::<i64, SchemaRowDelta>::new();
-    let mut row_ops = Vec::new();
+    let mut row_deletes = Vec::new();
+    let mut row_upserts = Vec::new();
     let mut header_ops = Vec::new();
 
     for _ in 0..op_count {
@@ -1422,7 +1410,7 @@ fn decode_recovery_ops_to_logical_txn(
                 if table_id == MVCC_SQLITE_SCHEMA_TABLE_ID {
                     schema_deltas.entry(rowid).or_default().new = Some(decode_schema_row(record)?);
                 } else if let Some(table_name) = object_names.get(&table_id) {
-                    row_ops.push(LogicalOp {
+                    row_upserts.push(LogicalOp {
                         op_type: LogicalOpType::UpsertRow as i32,
                         table_name: table_name.clone(),
                         rowid,
@@ -1458,7 +1446,7 @@ fn decode_recovery_ops_to_logical_txn(
                         portable_extension,
                         MVCC_DELETE_EXT_PK_RECORD_FIELD,
                     )?;
-                    row_ops.push(LogicalOp {
+                    row_deletes.push(LogicalOp {
                         op_type: LogicalOpType::DeleteRow as i32,
                         table_name: table_name.clone(),
                         rowid,
@@ -1492,7 +1480,7 @@ fn decode_recovery_ops_to_logical_txn(
 
     let mut ops = header_ops;
     append_schema_ops(schema_deltas, &mut ops)?;
-    // Sort row_ops so that deletes appear before upserts.
+    // Put the row deletes before the row upserts.
     //
     // We do this because we replay upserts using the PK as the conflict target, but the logical log
     // emits upserts using rowid as the conflict target. Replaying ops in order could therefore
@@ -1526,11 +1514,14 @@ fn decode_recovery_ops_to_logical_txn(
     //   2. delete a = 2    -- []
     //   3. upsert (2, 1)   -- [(2, 1)]
     //   4. upsert (3, 2)   -- [(2, 1), (3, 2)]
-    let (row_deletes, row_upserts): (Vec<_>, Vec<_>) = row_ops
-        .into_iter()
-        .partition(|op| op.op_type == LogicalOpType::DeleteRow as i32);
-    ops.extend(row_deletes);
-    ops.extend(row_upserts);
+    for row_ops in [row_deletes, row_upserts] {
+        if ops.is_empty() {
+            // Most transactions have only one kind of operation, so do not copy the list.
+            ops = row_ops;
+        } else {
+            ops.extend(row_ops);
+        }
+    }
 
     Ok(LogicalTxnData {
         end_offset: portable_txn.end_offset,
@@ -1598,7 +1589,7 @@ pub async fn decode_raw_mvcc_logical_log_to_file<Ctx>(
     decode_raw_mvcc_logical_log_to_staging(coro, &mut staging, body, header, source_cipher).await
 }
 
-pub(crate) async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
+async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
     coro: &Coro<Ctx>,
     txns_file: &mut ChangesFile,
     body: &[u8],
@@ -1814,7 +1805,7 @@ pub(crate) async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
 }
 
 /// Bootstrap multiple DB files from latest generation from remote
-pub async fn db_bootstrap<IO: SyncEngineIo, Ctx>(
+async fn db_bootstrap<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     db: Arc<dyn turso_core::File>,
 ) -> Result<DbSyncInfo> {
@@ -1859,7 +1850,7 @@ pub async fn db_bootstrap<IO: SyncEngineIo, Ctx>(
     Ok(db_info)
 }
 
-pub async fn wal_apply_from_file<Ctx>(
+pub(crate) async fn wal_apply_from_file<Ctx>(
     coro: &Coro<Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     session: &mut DatabaseWalSession,
@@ -1949,7 +1940,7 @@ pub(crate) async fn wal_pull_to_staging<IO: SyncEngineIo, Ctx>(
     }
 }
 
-pub async fn wal_pull_to_file<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     revision: &Option<DatabasePullRevision>,
@@ -2033,44 +2024,21 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
         long_poll_timeout.map(|x| x.as_millis()).unwrap_or(0)
     );
     let mut bytes = BytesMut::new();
-
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: if logical_updates {
-            PullUpdatesStreamKind::MvccLogicalLog as i32
-        } else {
-            PullUpdatesStreamKind::Pages as i32
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: if logical_updates {
+                PullUpdatesStreamKind::MvccLogicalLog as i32
+            } else {
+                PullUpdatesStreamKind::Pages as i32
+            },
+            client_revision: revision.to_string(),
+            long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
+            ..Default::default()
         },
-        server_revision: String::new(),
-        client_revision: revision.to_string(),
-        long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
-        server_pages_selector: BytesMut::new().into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
     )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
-            "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
     tracing::info!(
         "pull_updates_v1: got header: remote_url={:?} server_revision={} stream_kind={} apply_mode={} db_size={} raw_encoding={:?} zstd_encoding={:?} mvcc_log={:?}",
         ctx.remote_url,
@@ -2091,41 +2059,7 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
     match pull_updates_stream_kind(&header)? {
         PullUpdatesStreamKind::Pages => {
             let replace_base = matches!(apply_mode, PullUpdatesApplyMode::ReplaceBase);
-            frames_file.reset(ctx.coro, ChangeKind::Pages).await?;
-
-            #[allow(clippy::arc_with_non_send_sync)]
-            let buffer = Arc::new(Buffer::new_temporary(WAL_FRAME_SIZE));
-
-            let mut page_data_opt = wait_proto_message::<Ctx, PageData>(
-                ctx.coro,
-                &completion,
-                &ctx.io.network_stats,
-                &mut bytes,
-            )
-            .await?;
-            while let Some(page_data) = page_data_opt.take() {
-                let page_id = page_data.page_id;
-                tracing::debug!("received page {}", page_id);
-                let page = decode_page(&header, page_data)?;
-                if page.len() != PAGE_SIZE {
-                    return Err(Error::DatabaseSyncEngineError(format!(
-                        "page has unexpected size: {} != {}",
-                        page.len(),
-                        PAGE_SIZE
-                    )));
-                }
-                buffer.as_mut_slice()[WAL_FRAME_HEADER..].copy_from_slice(&page);
-                page_data_opt =
-                    wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes)
-                        .await?;
-                let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), &header)?;
-                tracing::debug!("page_data_opt: {}", page_data_opt.is_some());
-                frame_info.put_to_frame_header(buffer.as_mut_slice());
-
-                frames_file.append_page(ctx.coro, buffer.clone()).await?;
-            }
-
-            frames_file.finish(ctx.coro).await?;
+            stage_pulled_page_frames(ctx, &completion, &mut bytes, &header, frames_file).await?;
 
             tracing::info!(
                 "pull_updates_v1: completed page stream: remote_url={:?} next_revision={:?} replace_base={}",
@@ -2181,7 +2115,7 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
 }
 
 /// Pull updates from remote to the separate file
-pub async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     revision: &str,
@@ -2191,7 +2125,7 @@ pub async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
     wal_pull_to_staging_v1(ctx, &mut staging, revision, long_poll_timeout).await
 }
 
-pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &mut ChangesFile,
     revision: &str,
@@ -2199,20 +2133,35 @@ pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
 ) -> Result<DatabasePullRevision> {
     tracing::info!("wal_pull: revision={revision}");
     let mut bytes = BytesMut::new();
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            client_revision: revision.to_string(),
+            long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
+            ..Default::default()
+        },
+    )?;
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
+    tracing::info!("wal_pull_to_file: got header={:?}", header);
+    ensure_incremental_page_stream(&header, "wal_pull_to_file_v1")?;
 
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: String::new(),
-        client_revision: revision.to_string(),
-        long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
-        server_pages_selector: BytesMut::new().into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
+    stage_pulled_page_frames(ctx, &completion, &mut bytes, &header, frames_file).await?;
+
+    Ok(DatabasePullRevision::V1 {
+        revision: header.server_revision,
+    })
+}
+
+/// Sends `request` to the `/pull-updates` endpoint of the remote.
+fn send_pull_updates_request<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    request: PullUpdatesReqProtoBody,
+) -> Result<IO::DataCompletionBytes> {
     let request = request.encode_to_vec();
     ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
+    ctx.http(
         "POST",
         "/pull-updates",
         Some(request),
@@ -2220,48 +2169,54 @@ pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
             ("content-type", "application/protobuf"),
             ("accept-encoding", "application/protobuf"),
         ],
-    )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
+    )
+}
+
+/// Reads the header of a `/pull-updates` response, which is its first message.
+async fn wait_pull_updates_header<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    completion: &IO::DataCompletionBytes,
+    bytes: &mut BytesMut,
+) -> Result<PullUpdatesRespProtoBody> {
+    wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
         ctx.coro,
-        &completion,
+        completion,
         &ctx.io.network_stats,
-        &mut bytes,
+        bytes,
     )
     .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
+    .ok_or_else(|| {
+        Error::DatabaseSyncEngineError(
             "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
-    tracing::info!("wal_pull_to_file: got header={:?}", header);
-    ensure_incremental_page_stream(&header, "wal_pull_to_file_v1")?;
+        )
+    })
+}
 
+/// Reads the pages that follow `header` in a `/pull-updates` response and
+/// writes them to `frames_file` as WAL frames. The frame of the last page is
+/// the commit frame.
+async fn stage_pulled_page_frames<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    completion: &IO::DataCompletionBytes,
+    bytes: &mut BytesMut,
+    header: &PullUpdatesRespProtoBody,
+    frames_file: &mut ChangesFile,
+) -> Result<()> {
     frames_file.reset(ctx.coro, ChangeKind::Pages).await?;
     #[allow(clippy::arc_with_non_send_sync)]
     let buffer = Arc::new(Buffer::new_temporary(WAL_FRAME_SIZE));
 
-    let mut page_data_opt = wait_proto_message::<Ctx, PageData>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?;
+    let mut page_data_opt =
+        wait_proto_message::<Ctx, PageData>(ctx.coro, completion, &ctx.io.network_stats, bytes)
+            .await?;
     while let Some(page_data) = page_data_opt.take() {
         let page_id = page_data.page_id;
         tracing::debug!("received page {}", page_id);
-        let page = decode_page(&header, page_data)?;
-        if page.len() != PAGE_SIZE {
-            return Err(Error::DatabaseSyncEngineError(format!(
-                "page has unexpected size: {} != {}",
-                page.len(),
-                PAGE_SIZE
-            )));
-        }
+        let page = decode_page(header, page_data)?;
         buffer.as_mut_slice()[WAL_FRAME_HEADER..].copy_from_slice(&page);
         page_data_opt =
-            wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes).await?;
-        let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), &header)?;
+            wait_proto_message(ctx.coro, completion, &ctx.io.network_stats, bytes).await?;
+        let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), header)?;
         tracing::debug!("page_data_opt: {}", page_data_opt.is_some());
         frame_info.put_to_frame_header(buffer.as_mut_slice());
 
@@ -2269,10 +2224,7 @@ pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
     }
 
     frames_file.finish(ctx.coro).await?;
-
-    Ok(DatabasePullRevision::V1 {
-        revision: header.server_revision,
-    })
+    Ok(())
 }
 
 /// Builds the WAL frame header for a pulled page with zero-based id `page_id`.
@@ -2303,18 +2255,18 @@ fn pulled_page_frame_info(
 
 #[derive(Debug)]
 pub struct PulledPage {
-    pub page_id: u64,
+    pub(crate) page_id: u64,
     pub page: Vec<u8>,
 }
 
 #[derive(Debug)]
-pub struct PulledPages {
-    pub db_pages: u64,
-    pub pages: Vec<PulledPage>,
+pub(crate) struct PulledPages {
+    pub(crate) db_pages: u64,
+    pub(crate) pages: Vec<PulledPage>,
 }
 
 /// Pull pages from remote, pages slice must be non-empty
-pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     server_revision: &str,
     pages: &[u32],
@@ -2333,39 +2285,17 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
         Error::DatabaseSyncEngineError(format!("unable to serialize pull page request: {e}"))
     })?;
 
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: server_revision.to_string(),
-        client_revision: String::new(),
-        long_poll_timeout_ms: 0,
-        server_pages_selector: bitmap_bytes.into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            server_revision: server_revision.to_string(),
+            server_pages_selector: bitmap_bytes.into(),
+            ..Default::default()
+        },
     )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
-            "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
     tracing::info!("pull_pages_v1: got header={:?}", header);
     ensure_page_stream(&header, "pull_pages_v1")?;
 
@@ -2382,13 +2312,6 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
         let page_id = page_data.page_id;
         tracing::debug!("received page {}", page_id);
         let page = decode_page(&header, page_data)?;
-        if page.len() != PAGE_SIZE {
-            return Err(Error::DatabaseSyncEngineError(format!(
-                "page has unexpected size: {} != {}",
-                page.len(),
-                PAGE_SIZE
-            )));
-        }
         pages.push(PulledPage { page_id, page });
         page_data_opt =
             wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes).await?;
@@ -2402,7 +2325,7 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
 }
 
 /// Pull updates from remote to the separate file
-pub async fn wal_pull_to_file_legacy<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_file_legacy<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     mut generation: u64,
@@ -2563,14 +2486,14 @@ pub async fn wal_push<IO: SyncEngineIo, Ctx>(
     }
 }
 
-pub const TURSO_SYNC_TABLE_NAME: &str = "turso_sync_last_change_id";
-pub const TURSO_SYNC_CREATE_TABLE: &str =
+const TURSO_SYNC_TABLE_NAME: &str = "turso_sync_last_change_id";
+const TURSO_SYNC_CREATE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS turso_sync_last_change_id (client_id TEXT PRIMARY KEY, pull_gen INTEGER, change_id INTEGER)";
-pub const TURSO_SYNC_INSERT_LAST_CHANGE_ID: &str =
+const TURSO_SYNC_INSERT_LAST_CHANGE_ID: &str =
     "INSERT INTO turso_sync_last_change_id(client_id, pull_gen, change_id) VALUES (?, ?, ?)";
-pub const TURSO_SYNC_UPSERT_LAST_CHANGE_ID: &str =
+const TURSO_SYNC_UPSERT_LAST_CHANGE_ID: &str =
     "INSERT INTO turso_sync_last_change_id(client_id, pull_gen, change_id) VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET pull_gen=excluded.pull_gen, change_id=excluded.change_id";
-pub const TURSO_SYNC_UPDATE_LAST_CHANGE_ID: &str =
+const TURSO_SYNC_UPDATE_LAST_CHANGE_ID: &str =
     "UPDATE turso_sync_last_change_id SET pull_gen = ?, change_id = ? WHERE client_id = ?";
 const TURSO_SYNC_SELECT_LAST_CHANGE_ID: &str =
     "SELECT pull_gen, change_id FROM turso_sync_last_change_id WHERE client_id = ?";
@@ -2589,10 +2512,10 @@ fn convert_to_args(
                 value: f64::from(value),
             },
             Value::Text(value) => server_proto::Value::Text {
-                value: value.as_str().to_string(),
+                value: value.value.into_owned(),
             },
             Value::Blob(value) => server_proto::Value::Blob {
-                value: Bytes::copy_from_slice(&value),
+                value: Bytes::from_owner(value),
             },
         })
         .collect()
@@ -2601,7 +2524,7 @@ fn convert_to_args(
 /// Lists user-created tables (i.e. anything beyond sqlite/turso internals).
 /// Used to decide whether local data exists that a replace-base apply would
 /// need to preserve.
-pub async fn list_user_tables<Ctx>(
+pub(crate) async fn list_user_tables<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
 ) -> Result<Vec<String>> {
@@ -2620,7 +2543,7 @@ pub async fn list_user_tables<Ctx>(
     Ok(names)
 }
 
-pub async fn has_table<Ctx>(
+pub(crate) async fn has_table<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     table_name: &str,
@@ -2650,7 +2573,7 @@ pub async fn has_table<Ctx>(
 /// records that store a NULL change type. `sqlite_schema` rows are always counted even
 /// though push drops the ones which describe internal objects: telling those apart needs
 /// the row payload decoded, so this can overcount DDL on internal tables.
-pub async fn count_local_changes<Ctx>(
+pub(crate) async fn count_local_changes<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     opts: &DatabaseSyncEngineOpts,
@@ -2690,7 +2613,7 @@ pub async fn count_local_changes<Ctx>(
 /// local schema. This is used after page-based apply paths, where no logical
 /// schema identity operations are decoded but future logical pulls may depend
 /// on an existing map.
-pub async fn read_logical_replay_table_map<Ctx>(
+pub(crate) async fn read_logical_replay_table_map<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
 ) -> Result<BTreeMap<u64, String>> {
@@ -2720,13 +2643,13 @@ pub async fn read_logical_replay_table_map<Ctx>(
     Ok(map)
 }
 
-pub async fn max_local_change_id<Ctx>(
+pub(crate) async fn max_local_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
 ) -> Result<Option<i64>> {
     let mut stmt = match conn.prepare("SELECT MAX(change_id) FROM turso_cdc") {
         Ok(stmt) => stmt,
-        Err(LimboError::ParseError(err)) if err.contains("no such table") => return Ok(None),
+        Err(LimboError::UndefinedTable(_)) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
 
@@ -2745,7 +2668,7 @@ pub async fn max_local_change_id<Ctx>(
 
 /// Read the CDC change-id sequence watermark: the first change id that is NOT
 /// yet safe for the push loop to consume.
-pub async fn read_cdc_sequence_watermark<Ctx>(
+pub(crate) async fn read_cdc_sequence_watermark<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     cdc_table: &str,
@@ -2770,20 +2693,24 @@ pub async fn read_cdc_sequence_watermark<Ctx>(
     }
 }
 
-pub async fn update_last_change_id<Ctx>(
+/// Writes the last synced change id. Creates the sync table if it is missing, but does not
+/// publish it to the schema cache shared by all connections: when the caller is inside a
+/// transaction, the table is not committed yet and other connections must not compile statements
+/// against it.
+pub(crate) async fn update_last_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     client_id: &str,
     pull_gen: i64,
     change_id: i64,
 ) -> Result<()> {
+    if !has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await? {
+        create_sync_last_change_id_table(conn)?;
+        tracing::info!("update_last_change_id(client_id={client_id}): initialized table");
+    }
     tracing::info!(
         "update_last_change_id(client_id={client_id}): pull_gen={pull_gen}, change_id={change_id}"
     );
-    if !has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await? {
-        ensure_sync_last_change_id_table(coro, conn, client_id).await?;
-        tracing::info!("update_last_change_id(client_id={client_id}): initialized table");
-    }
     let mut select_stmt = conn.prepare(TURSO_SYNC_SELECT_LAST_CHANGE_ID)?;
     select_stmt.bind_at(
         1.try_into().unwrap(),
@@ -2826,75 +2753,20 @@ pub async fn update_last_change_id<Ctx>(
 }
 
 /// Ensures the local high-water mark table exists and publishes schema changes.
-pub async fn ensure_sync_last_change_id_table<Ctx>(
-    coro: &Coro<Ctx>,
-    conn: &Arc<turso_core::Connection>,
-    client_id: &str,
-) -> Result<()> {
-    for attempt in 0..=2 {
-        match conn.execute(TURSO_SYNC_CREATE_TABLE) {
-            Ok(()) => {
-                conn.publish_schema_if_newer();
-                return Ok(());
-            }
-            Err(LimboError::ParseError(err)) if err.contains("already exists") => {
-                tracing::debug!(
-                    "update_last_change_id(client_id={client_id}): sync table already exists while initializing; refreshing schema"
-                );
-                conn.publish_schema_if_newer();
-                return Ok(());
-            }
-            Err(LimboError::SchemaUpdated) => {
-                tracing::debug!(
-                    "update_last_change_id(client_id={client_id}): schema updated while initializing sync table; refreshing schema"
-                );
-                force_reparse_schema_with_retry(conn)?;
-                publish_schema_after_external_restore(
-                    conn,
-                    "sync high-water mark table initialization",
-                )?;
-                if attempt == 2 {
-                    return Ok(());
-                }
-                match has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => continue,
-                    Err(Error::TursoError(LimboError::SchemaUpdated)) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Err(Error::DatabaseSyncEngineError(format!(
-        "failed to initialize sync high-water mark table after schema refresh: client_id={client_id}"
-    )))
-}
-
-fn force_reparse_schema_with_retry(conn: &Arc<turso_core::Connection>) -> Result<()> {
-    for attempt in 0..=2 {
-        match conn.force_reparse_schema() {
-            Ok(()) => return Ok(()),
-            Err(LimboError::SchemaUpdated) if attempt < 2 => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+pub(crate) fn ensure_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+    create_sync_last_change_id_table(conn)?;
+    conn.publish_schema_if_newer();
     Ok(())
 }
 
-fn publish_schema_after_external_restore(
-    conn: &Arc<turso_core::Connection>,
-    context: &str,
-) -> Result<()> {
-    conn.publish_schema_after_external_restore()
-        .map_err(|error| {
-            Error::DatabaseSyncEngineError(format!(
-                "failed to publish schema after {context}: {error}",
-            ))
-        })
+/// Creates the local high-water mark table if it is missing. Does not publish the schema to the
+/// cache shared by all connections. A schema error is returned to the caller.
+fn create_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+    conn.execute(TURSO_SYNC_CREATE_TABLE)?;
+    Ok(())
 }
 
-pub async fn read_last_change_id<Ctx>(
+pub(crate) async fn read_last_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     client_id: &str,
@@ -2904,7 +2776,7 @@ pub async fn read_last_change_id<Ctx>(
     // fetch last_change_id from the target DB in order to guarantee atomic replay of changes and avoid conflicts in case of failure
     let mut select_last_change_id_stmt = match conn.prepare(TURSO_SYNC_SELECT_LAST_CHANGE_ID) {
         Ok(stmt) => stmt,
-        Err(LimboError::ParseError(..)) => return Ok((0, None)),
+        Err(err) if err.is_parse_error() => return Ok((0, None)),
         Err(err) => return Err(err.into()),
     };
 
@@ -2930,7 +2802,7 @@ pub async fn read_last_change_id<Ctx>(
     }
 }
 
-pub async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
+async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     source_conn: &Arc<turso_core::Connection>,
     client_id: &str,
@@ -2972,7 +2844,8 @@ pub async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     };
 
     let no_ignored_steps = std::collections::HashSet::new();
-    let response = match sql_execute_http(ctx, init_hrana_request, &no_ignored_steps).await {
+    let body = serde_json::to_vec(&init_hrana_request)?;
+    let response = match sql_execute_http(ctx, body, &no_ignored_steps).await {
         Ok(response) => response,
         Err(Error::DatabaseSyncEngineError(err)) if err.contains("no such table") => {
             return Ok((source_pull_gen, None));
@@ -3017,7 +2890,7 @@ pub async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     Ok((source_pull_gen, last_change_id))
 }
 
-pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     source: &DatabaseTape,
     client_id: &str,
@@ -3097,7 +2970,7 @@ pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                     ctx,
                     &generator,
                     opts,
-                    &batch,
+                    std::mem::take(&mut batch),
                     client_id,
                     source_pull_gen,
                     last_change_id,
@@ -3105,7 +2978,6 @@ pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                 .await?;
                 total_rows_changed += rows_changed;
                 last_change_id = Some(next_change_id);
-                batch.clear();
             }
         }
     }
@@ -3137,13 +3009,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     generator: &DatabaseReplayGenerator,
     opts: &DatabaseSyncEngineOpts,
-    batch_changes: &[DatabaseTapeRowChange],
+    batch_changes: Vec<DatabaseTapeRowChange>,
     client_id: &str,
     source_pull_gen: i64,
     mut last_change_id: Option<i64>,
 ) -> Result<(i64, i64)> {
     let mut transformed = if opts.use_transform {
-        Some(apply_transformation(ctx, batch_changes, generator).await?)
+        Some(apply_transformation(ctx, &batch_changes, generator).await?)
     } else {
         None
     };
@@ -3157,12 +3029,11 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
             want_rows: Some(false),
             replication_index: None,
         },
-        condition: Some(BatchCond::Not {
-            cond: Box::new(BatchCond::IsAutocommit {}),
-        }),
+        // set below, once all steps are known
+        condition: None,
     };
 
-    let mut add_column_step_indices = std::collections::HashSet::new();
+    let mut add_column_probe_indices = std::collections::HashSet::new();
     let mut sql_over_http_requests = vec![
         BatchStep {
             stmt: Stmt {
@@ -3177,9 +3048,12 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         },
         step(TURSO_SYNC_CREATE_TABLE.to_string(), Vec::new()),
     ];
+    // Usually one step for each change, and up to three steps that end the transaction.
+    sql_over_http_requests.reserve_exact(batch_changes.len() + 3);
 
+    let mut replay_infos = Default::default();
     let mut rows_changed: i64 = 0;
-    for (i, change) in batch_changes.iter().enumerate() {
+    for (i, change) in batch_changes.into_iter().enumerate() {
         let change_id = change.change_id;
         let transform_result = if let Some(transformed) = transformed.as_mut() {
             std::mem::replace(&mut transformed[i], DatabaseRowTransformResult::Skip)
@@ -3214,12 +3088,19 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                 sql_over_http_requests.push(step(replay.sql, convert_to_args(replay.values)))
             }
             DatabaseRowTransformResult::Keep => {
-                let mut replay_info = generator.replay_info(ctx.coro, change).await?;
+                let mut replay_info = generator
+                    .cached_replay_info(ctx.coro, &change, &mut replay_infos)
+                    .await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
-                // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
-                let is_alter_add_column =
-                    replay_info.is_ddl_replay && is_alter_table_add_column(&replay_info.query);
+                // as ALTER TABLE has no such syntax - we send a probe step before it which
+                // fails only if the remote table has no such column, and run ADD COLUMN
+                // only when the probe fails. The probe error is expected, but an error
+                // of ADD COLUMN itself must fail the push.
                 if replay_info.is_ddl_replay {
+                    if let Some(probe) = alter_table_add_column_probe(&replay_info.query) {
+                        sql_over_http_requests.push(step(probe, Vec::new()));
+                        add_column_probe_indices.insert(sql_over_http_requests.len() - 1);
+                    }
                     // the remote may already have this schema object because another
                     // client pushed its own version of the DDL first - replay CREATE
                     // statements with IF NOT EXISTS so the push stays idempotent.
@@ -3231,26 +3112,22 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // static batch of SQL that the remote executes in a single
                     // /v2/pipeline round trip - there is no way to inspect the
                     // remote schema before choosing what to send, so rewriting the
-                    // SQL text (or ignoring specific step errors, as done for ALTER
-                    // TABLE ADD COLUMN above) is the only available lever
+                    // SQL text (or a conditional step, as done for ALTER TABLE ADD
+                    // COLUMN above) is the only available lever
                     if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
                     {
-                        replay_info.query = rewritten;
+                        Arc::make_mut(&mut replay_info).query = rewritten;
                     }
                 }
-                match &change.change {
+                match change.change {
                     DatabaseTapeRowChangeType::Delete { before, key } => {
-                        let values = generator.replay_delete_values(
-                            &replay_info,
-                            change.id,
-                            before.clone(),
-                            key.clone(),
-                        )?;
+                        let values =
+                            generator.replay_delete_values(&replay_info, change.id, before, key)?;
                         sql_over_http_requests
                             .push(step(replay_info.query.clone(), convert_to_args(values)))
                     }
                     DatabaseTapeRowChangeType::Insert { after } => {
-                        if generator.upsert_needs_null_safe_predelete(&replay_info, after) {
+                        if generator.upsert_needs_null_safe_predelete(&replay_info, &after) {
                             // ON CONFLICT cannot resolve a key with a NULL
                             // component, so remove the remote row by its
                             // NULL-safe identity before inserting the new image.
@@ -3272,7 +3149,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
+                            after,
                             None,
                             None,
                         );
@@ -3288,9 +3165,9 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
-                            Some(updates.clone()),
-                            Some(before.clone()),
+                            after,
+                            Some(updates),
+                            Some(before),
                         );
                         sql_over_http_requests
                             .push(step(replay_info.query.clone(), convert_to_args(values)));
@@ -3304,16 +3181,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             &replay_info,
                             replay_info.change_type,
                             change.id,
-                            after.clone(),
+                            after,
                             None,
                             None,
                         );
                         sql_over_http_requests
                             .push(step(replay_info.query.clone(), convert_to_args(values)));
                     }
-                }
-                if is_alter_add_column {
-                    add_column_step_indices.insert(sql_over_http_requests.len() - 1);
                 }
             }
         }
@@ -3341,23 +3215,55 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     }
     sql_over_http_requests.push(step("COMMIT".to_string(), Vec::new()));
 
-    tracing::debug!("hrana request: {:?}", sql_over_http_requests);
-    let replay_hrana_request = server_proto::PipelineReqBody {
-        baton: None,
-        requests: vec![StreamRequest::Batch(BatchStreamReq {
-            batch: Batch {
-                steps: sql_over_http_requests.into(),
-                replication_index: None,
-            },
-        })]
-        .into(),
-    };
+    // A failed step does not end the transaction on the remote. Each step runs
+    // only if all steps before it succeeded, so that COMMIT does not run after an
+    // error and the final ROLLBACK discards the partial batch. Otherwise the
+    // remote would record the change id of a change that it did not apply, and
+    // the next push would skip this change.
+    let mut previous_steps_ok = BatchCond::Ok { step: 0 };
+    for (i, request) in sql_over_http_requests.iter_mut().enumerate().skip(1) {
+        let condition = if add_column_probe_indices.contains(&(i - 1)) {
+            // ADD COLUMN runs only when the probe fails, and after it the batch is
+            // ok if the probe or ADD COLUMN succeeded.
+            let probe = BatchCond::Ok {
+                step: (i - 1) as u32,
+            };
+            let condition = BatchCond::And(BatchCondList {
+                conds: vec![
+                    previous_steps_ok,
+                    BatchCond::Not {
+                        cond: Box::new(probe.clone()),
+                    },
+                ],
+            });
+            previous_steps_ok = BatchCond::Or(BatchCondList {
+                conds: vec![probe, BatchCond::Ok { step: i as u32 }],
+            });
+            condition
+        } else if add_column_probe_indices.contains(&i) {
+            // the probe can fail, so the ADD COLUMN step after it decides whether
+            // the batch is still ok
+            previous_steps_ok.clone()
+        } else {
+            std::mem::replace(&mut previous_steps_ok, BatchCond::Ok { step: i as u32 })
+        };
+        request.condition = Some(condition);
+    }
+    sql_over_http_requests.push(BatchStep {
+        condition: Some(BatchCond::Not {
+            cond: Box::new(BatchCond::IsAutocommit {}),
+        }),
+        ..step("ROLLBACK".to_string(), Vec::new())
+    });
 
-    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
+    tracing::debug!("hrana request: {:?}", sql_over_http_requests);
+    let replay_hrana_request = batch_request_body(sql_over_http_requests)?;
+
+    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_probe_indices).await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
 }
 
-pub async fn apply_transformation<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     changes: &[DatabaseTapeRowChange],
     generator: &DatabaseReplayGenerator,
@@ -3395,8 +3301,11 @@ pub async fn apply_transformation<IO: SyncEngineIo, Ctx>(
         Ok(())
     };
 
+    let mut replay_infos = Default::default();
     for change in changes {
-        let replay_info = generator.replay_info(ctx.coro, change).await?;
+        let replay_info = generator
+            .cached_replay_info(ctx.coro, change, &mut replay_infos)
+            .await?;
         if !replay_info.is_ddl_replay {
             mutations.push(generator.create_mutation(&replay_info, change)?);
         } else {
@@ -3417,7 +3326,7 @@ pub async fn apply_transformation<IO: SyncEngineIo, Ctx>(
     Ok(transformed)
 }
 
-pub async fn read_wal_salt<Ctx>(
+pub(crate) async fn read_wal_salt<Ctx>(
     coro: &Coro<Ctx>,
     wal: &Arc<dyn turso_core::File>,
 ) -> Result<Option<Vec<u32>>> {
@@ -3465,8 +3374,8 @@ pub async fn checkpoint_wal_file<Ctx>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
     main_db_path: &str,
@@ -3527,26 +3436,16 @@ fn send_pull_chunk_request<IO: SyncEngineIo, Ctx>(
     server_pages_selector: Vec<u8>,
     server_query_selector: String,
 ) -> Result<IO::DataCompletionBytes> {
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: server_revision.to_string(),
-        client_revision: String::new(),
-        long_poll_timeout_ms: 0,
-        server_pages_selector: server_pages_selector.into(),
-        server_query_selector,
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
+    send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            server_revision: server_revision.to_string(),
+            server_pages_selector: server_pages_selector.into(),
+            server_query_selector,
+            ..Default::default()
+        },
     )
 }
 
@@ -3571,13 +3470,6 @@ async fn write_bootstrap_page<Ctx>(
         .checked_mul(PAGE_SIZE as u64)
         .ok_or_else(|| Error::DatabaseSyncEngineError("bootstrap page offset overflow".into()))?;
     let mut page = decode_page(header, page_data)?;
-    if page.len() != PAGE_SIZE {
-        return Err(Error::DatabaseSyncEngineError(format!(
-            "page has unexpected size: {} != {}",
-            page.len(),
-            PAGE_SIZE
-        )));
-    }
     if let Some(crypto) = local_crypto {
         let reserved = usize::from(crypto.required_reserved_bytes());
         if page_id == 0
@@ -3764,7 +3656,7 @@ async fn pull_chunks_into_file<IO: SyncEngineIo, Ctx>(
     }
 }
 
-pub async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
+async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
     main_db_path: &str,
@@ -3884,6 +3776,7 @@ pub async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
     ))
 }
 
+/// Returns the bytes of a pulled page, which must be `PAGE_SIZE` long.
 fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result<Vec<u8>> {
     if header.raw_encoding.is_some() && header.zstd_encoding.is_some() {
         return Err(Error::DatabaseSyncEngineError(
@@ -3896,15 +3789,23 @@ fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result
         ));
     }
 
-    if header.raw_encoding.is_some() {
-        return Ok(page_data.encoded_page.to_vec());
+    if header.zstd_encoding.is_some() {
+        return Err(Error::DatabaseSyncEngineError(
+            "zstd encoding is not supported".to_string(),
+        ));
     }
-    Err(Error::DatabaseSyncEngineError(
-        "zstd encoding is not supported".to_string(),
-    ))
+    let page = page_data.encoded_page.to_vec();
+    if page.len() != PAGE_SIZE {
+        return Err(Error::DatabaseSyncEngineError(format!(
+            "page has unexpected size: {} != {}",
+            page.len(),
+            PAGE_SIZE
+        )));
+    }
+    Ok(page)
 }
 
-pub async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
+async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
     main_db_path: &str,
@@ -3941,7 +3842,10 @@ pub async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
 }
 
 /// fsync the given file, yielding on the coro until the sync completion finishes.
-pub async fn sync_file<Ctx>(coro: &Coro<Ctx>, file: &Arc<dyn turso_core::File>) -> Result<()> {
+pub(crate) async fn sync_file<Ctx>(
+    coro: &Coro<Ctx>,
+    file: &Arc<dyn turso_core::File>,
+) -> Result<()> {
     let c = file.sync(Completion::new_sync(|_| {}), FileSyncType::Fsync)?;
     wait_file_completion(coro, &c).await
 }
@@ -3959,7 +3863,7 @@ pub(crate) async fn wait_file_completion<Ctx>(
     Ok(())
 }
 
-pub async fn reset_wal_file<Ctx>(
+pub(crate) async fn reset_wal_file<Ctx>(
     coro: &Coro<Ctx>,
     wal: Arc<dyn turso_core::File>,
     frames_count: u64,
@@ -3986,13 +3890,41 @@ pub async fn reset_wal_file<Ctx>(
     Ok(())
 }
 
+/// Makes the body of a pipeline request that runs `steps` in one batch. Each step is freed when
+/// its text is complete, because the steps of a push have all the values of the changed rows.
+fn batch_request_body(steps: Vec<BatchStep>) -> Result<Vec<u8>> {
+    let request_without_steps = serde_json::to_string(&server_proto::PipelineReqBody {
+        baton: None,
+        requests: vec![StreamRequest::Batch(BatchStreamReq {
+            batch: Batch {
+                steps: Default::default(),
+                replication_index: None,
+            },
+        })]
+        .into(),
+    })?;
+    let (before_steps, after_steps) = request_without_steps
+        .split_once("[]")
+        .expect("the empty list of steps must be in the request");
+    let mut body = before_steps.as_bytes().to_vec();
+    body.push(b'[');
+    for (i, step) in steps.into_iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, &step)?;
+    }
+    body.push(b']');
+    body.extend_from_slice(after_steps.as_bytes());
+    Ok(body)
+}
+
+/// Sends `body`, the JSON text of a [server_proto::PipelineReqBody].
 async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
-    request: server_proto::PipelineReqBody,
+    body: Vec<u8>,
     ignored_step_indices: &std::collections::HashSet<usize>,
 ) -> Result<Vec<StmtResult>> {
-    let body = serde_json::to_vec(&request)?;
-
     ctx.io.network_stats.write(body.len());
     let completion = ctx.http(
         "POST",
@@ -4045,20 +3977,27 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     Ok(results)
 }
 
-fn is_alter_table_add_column(sql: &str) -> bool {
+/// For an `ALTER TABLE ... ADD COLUMN` statement, return a query that fails if
+/// the table has no column with this name. Returns None for other statements.
+fn alter_table_add_column_probe(sql: &str) -> Option<String> {
     let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let Some(Ok(ast)) = parser.next() else {
-        return false;
+    let Some(Ok(turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::AlterTable(alter)))) =
+        parser.next()
+    else {
+        return None;
     };
-    matches!(
-        ast,
-        turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::AlterTable(
-            turso_core::ast::AlterTable {
-                body: turso_core::ast::AlterTableBody::AddColumn(_),
-                ..
-            }
-        ))
-    )
+    let turso_core::ast::AlterTableBody::AddColumn(column) = &alter.body else {
+        return None;
+    };
+    let table = &alter.name;
+    // `SELECT *` gives only the declared columns, so a column named `rowid`
+    // does not match the implicit rowid. The column reference is qualified
+    // because an unqualified double-quoted name that matches no column is a
+    // string literal, and the probe would not fail.
+    Some(format!(
+        "SELECT \"probe\".{} FROM (SELECT * FROM {table}) AS \"probe\" LIMIT 0",
+        quote_ident(column.col_name.as_str())
+    ))
 }
 
 /// Rewrite a CREATE statement with `IF NOT EXISTS` so it can be replayed on a
@@ -4158,7 +4097,7 @@ async fn db_bootstrap_http<IO: SyncEngineIo, Ctx>(
     Ok(completion)
 }
 
-pub async fn wait_ok_status<Ctx>(
+async fn wait_ok_status<Ctx>(
     coro: &Coro<Ctx>,
     completion: &impl DataCompletion<u8>,
     operation: &'static str,
@@ -4178,10 +4117,7 @@ pub async fn wait_ok_status<Ctx>(
     }
 }
 
-pub async fn wait_status<Ctx, T>(
-    coro: &Coro<Ctx>,
-    completion: &impl DataCompletion<T>,
-) -> Result<u16> {
+async fn wait_status<Ctx, T>(coro: &Coro<Ctx>, completion: &impl DataCompletion<T>) -> Result<u16> {
     while completion.status()?.is_none() {
         coro.yield_(SyncEngineIoResult::IO).await?;
     }
@@ -4189,7 +4125,7 @@ pub async fn wait_status<Ctx, T>(
 }
 
 #[inline(always)]
-pub fn read_varint(buf: &[u8]) -> Result<Option<(usize, usize)>> {
+fn read_varint(buf: &[u8]) -> Result<Option<(usize, usize)>> {
     let mut v: u64 = 0;
     for i in 0..9 {
         match buf.get(i) {
@@ -4208,7 +4144,7 @@ pub fn read_varint(buf: &[u8]) -> Result<Option<(usize, usize)>> {
     )))
 }
 
-pub async fn wait_proto_message<Ctx, T: prost::Message + Default>(
+async fn wait_proto_message<Ctx, T: prost::Message + Default>(
     coro: &Coro<Ctx>,
     completion: &impl DataCompletion<u8>,
     network_stats: &DataStats,
@@ -4292,7 +4228,7 @@ fn poll_proto_message<T: prost::Message + Default>(
     }
 }
 
-pub async fn wait_all_results<Ctx, T: Clone>(
+pub(crate) async fn wait_all_results<Ctx, T: Clone>(
     coro: &Coro<Ctx>,
     completion: &impl DataCompletion<T>,
     stats: Option<&DataStats>,
@@ -4475,7 +4411,7 @@ mod tests {
     }
 
     #[test]
-    pub fn wait_proto_message_test() {
+    fn wait_proto_message_test() {
         let mut data = Vec::new();
         for i in 0..1024 {
             let page = PageData {
@@ -5891,6 +5827,76 @@ mod tests {
     }
 
     #[test]
+    fn wal_pull_to_file_v1_rejects_a_page_of_the_wrong_size() {
+        let header = PullUpdatesRespProtoBody {
+            protocol: 0,
+            server_revision: "g1:o80".to_string(),
+            db_size: 1,
+            raw_encoding: Some(PageSetRawEncodingProto {}),
+            zstd_encoding: None,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            apply_mode: PullUpdatesApplyMode::Incremental as i32,
+            mvcc_log: None,
+        };
+        let page_data = PageData {
+            page_id: 0,
+            encoded_page: vec![11u8; super::PAGE_SIZE - 1].into(),
+        };
+        let mut response = Vec::new();
+        response.extend_from_slice(&header.encode_length_delimited_to_vec());
+        response.extend_from_slice(&page_data.encode_length_delimited_to_vec());
+
+        let io = Arc::new(TestHttpIo {
+            response,
+            chunk: 13,
+            request: Mutex::new(None),
+            headers: Mutex::new(Vec::new()),
+        });
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path().to_owned();
+        let core_io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let file = core_io
+            .open_file(path.to_str().unwrap(), turso_core::OpenFlags::Create, false)
+            .unwrap();
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let io = io.clone();
+            let file = file.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stats = SyncEngineIoStats::new(io.clone());
+                let ctx = SyncOperationCtx::new(
+                    &coro,
+                    &stats,
+                    Some("https://example.com".to_string()),
+                    None,
+                );
+                let err = wal_pull_to_file_v1(&ctx, &file, "g1:o40", None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!(
+                        "page has unexpected size: {} != {}",
+                        super::PAGE_SIZE - 1,
+                        super::PAGE_SIZE
+                    )),
+                    "unexpected error: {err:?}"
+                );
+                Result::Ok(())
+            }
+        });
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => {}
+                genawaiter::GeneratorState::Complete(result) => {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pull_pages_v1_accepts_replace_base_page_stream_for_revision_pinned_reads() {
         let page = vec![11u8; super::PAGE_SIZE];
         let header = PullUpdatesRespProtoBody {
@@ -6213,10 +6219,10 @@ mod tests {
                 while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
                     rows.push(row.get_values().cloned().collect::<Vec<_>>());
                 }
-                (stats.touched_rows, table_names_by_stable_id, rows)
+                (stats.row_changes, table_names_by_stable_id, rows)
             }
         });
-        let (touched_rows, table_names_by_stable_id, rows) = loop {
+        let (row_changes, table_names_by_stable_id, rows) = loop {
             match gen.resume_with(Ok(())) {
                 genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
                 genawaiter::GeneratorState::Complete(result) => break result,
@@ -6225,8 +6231,7 @@ mod tests {
 
         assert_eq!(table_names_by_stable_id.get(&7).unwrap(), "items");
         assert!(!table_names_by_stable_id.contains_key(&99));
-        assert!(touched_rows.contains(&("items".to_string(), 2)));
-        assert!(!touched_rows.contains(&("items".to_string(), 1)));
+        assert_eq!(row_changes, 1);
         assert_eq!(
             rows,
             vec![vec![
@@ -6506,6 +6511,66 @@ mod tests {
         assert!(cdc_rows > after_second_high_water_mark);
     }
 
+    /// `ensure_sync_last_change_id_table` runs one `CREATE TABLE IF NOT EXISTS`. When another
+    /// connection has changed the schema since this connection last read it, core reprepares the
+    /// statement itself, so the caller needs no retry.
+    #[test]
+    fn ensure_sync_table_works_on_a_connection_with_a_stale_schema() {
+        let db_temp = NamedTempFile::new().unwrap();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = turso_core::Database::open_file(
+            io.clone(),
+            db_temp.path().to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let db = Arc::new(DatabaseTape::new(db));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db = db.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stale = db.connect(&coro).await.unwrap();
+                let other = db.connect(&coro).await.unwrap();
+
+                // The sync table is created by another connection after `stale` read its schema.
+                assert!(
+                    !super::has_table(&coro, &stale, super::TURSO_SYNC_TABLE_NAME)
+                        .await
+                        .unwrap()
+                );
+                other.execute(super::TURSO_SYNC_CREATE_TABLE).unwrap();
+                super::ensure_sync_last_change_id_table(&stale).unwrap();
+                update_last_change_id(&coro, &stale, "client-a", 1, 7)
+                    .await
+                    .unwrap();
+
+                // The sync table is dropped by another connection after `stale` read its schema.
+                stale
+                    .execute("SELECT COUNT(*) FROM turso_sync_last_change_id")
+                    .unwrap();
+                other
+                    .execute("DROP TABLE turso_sync_last_change_id")
+                    .unwrap();
+                super::ensure_sync_last_change_id_table(&stale).unwrap();
+                update_last_change_id(&coro, &stale, "client-a", 2, 9)
+                    .await
+                    .unwrap();
+
+                super::read_last_change_id(&coro, &other, "client-a")
+                    .await
+                    .unwrap()
+            }
+        });
+        let last_change_id = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(result) => break result,
+            }
+        };
+        assert_eq!(last_change_id, (2, Some(9)));
+    }
+
     #[test]
     fn sql_table_name_filter_agrees_with_is_logically_replayable_table() {
         let names = [
@@ -6563,6 +6628,56 @@ mod tests {
         assert_eq!(matched, expected);
     }
 
+    #[test]
+    fn batch_request_body_is_the_json_of_the_request() {
+        use super::batch_request_body;
+        use server_proto::{Batch, BatchCond, BatchStep, BatchStreamReq, Stmt, StreamRequest};
+
+        let step = |sql: &str, args, condition| BatchStep {
+            stmt: Stmt {
+                sql: Some(sql.to_string()),
+                sql_id: None,
+                args,
+                named_args: Vec::new(),
+                want_rows: Some(false),
+                replication_index: None,
+            },
+            condition,
+        };
+        let steps = [
+            step("BEGIN IMMEDIATE", Vec::new(), None),
+            step(
+                "INSERT INTO \"t[]\" VALUES (?,?,?)",
+                vec![
+                    server_proto::Value::Integer { value: 1 },
+                    server_proto::Value::Text {
+                        value: "\"steps\":[]".to_string(),
+                    },
+                    server_proto::Value::Blob {
+                        value: Bytes::from(vec![7; 1000]),
+                    },
+                ],
+                Some(BatchCond::IsAutocommit {}),
+            ),
+            step("COMMIT", Vec::new(), None),
+        ];
+        let body = batch_request_body(steps.to_vec()).unwrap();
+        let request = server_proto::PipelineReqBody {
+            baton: None,
+            requests: vec![StreamRequest::Batch(BatchStreamReq {
+                batch: Batch {
+                    steps: steps.into(),
+                    replication_index: None,
+                },
+            })]
+            .into(),
+        };
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            serde_json::to_string(&request).unwrap()
+        );
+    }
+
     fn push_test_opts() -> DatabaseSyncEngineOpts {
         DatabaseSyncEngineOpts {
             encryption: None,
@@ -6581,6 +6696,7 @@ mod tests {
             pull_bytes_threshold: None,
             pull_parallel_requests: None,
             logical_mvcc_pull: Some(true),
+            busy_timeout: crate::database_sync_engine::DEFAULT_SYNC_BUSY_TIMEOUT,
         }
     }
 
@@ -6994,7 +7110,7 @@ mod tests {
     /// first. CREATE statements must be rewritten with IF NOT EXISTS so the
     /// remote replay stays idempotent instead of failing with "already exists".
     #[test]
-    pub fn test_pushed_create_ddl_is_rewritten_as_if_not_exists() {
+    fn test_pushed_create_ddl_is_rewritten_as_if_not_exists() {
         let rewritten =
             super::rewrite_create_ddl_as_if_not_exists("CREATE TABLE q (x, y, z)").unwrap();
         assert!(
@@ -7010,7 +7126,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_non_create_ddl_is_not_rewritten() {
+    fn test_non_create_ddl_is_not_rewritten() {
         assert!(super::rewrite_create_ddl_as_if_not_exists("ALTER TABLE q ADD COLUMN w").is_none());
         assert!(super::rewrite_create_ddl_as_if_not_exists("DROP TABLE q").is_none());
         assert!(super::rewrite_create_ddl_as_if_not_exists("not valid sql").is_none());

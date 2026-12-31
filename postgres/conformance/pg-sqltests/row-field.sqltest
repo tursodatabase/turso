@@ -1,0 +1,248 @@
+# One column of the row of a table of the query: `(t).a`.
+#
+# PostgreSQL reads `(t).a` as the column `t.a` (ParseComplexProjection). tursopg refuses a field
+# of a row that is not the row of a table of the query, and `(t).f` for a function f.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, NULL);
+    CREATE TABLE u (a int, c int[]);
+    INSERT INTO u VALUES (1, '{5,6}'), (4, '{7}');
+}
+
+@setup rows
+test row-field-in-each-clause {
+    SELECT (t).a, count(*) FROM t WHERE (t).a > 0 GROUP BY (t).a HAVING (t).a < 9 ORDER BY (t).a DESC;
+    SELECT (t).a, count(*) FROM t GROUP BY a ORDER BY 1;
+    SELECT a, (SELECT (t).b) FROM t ORDER BY a;
+    SELECT (t.*).a, ((t)).b FROM t ORDER BY 1;
+}
+expect {
+    2|1
+    1|1
+    1|1
+    2|1
+    1|x
+    2|
+    1|x
+    2|
+}
+
+@setup rows
+test row-field-in-insert-update-and-delete {
+    INSERT INTO t VALUES (5, 'y') RETURNING (t).b;
+    UPDATE t SET a = (t).a + 10 WHERE (t).b = 'y' RETURNING (t).a;
+    DELETE FROM t WHERE (t).a = 15 RETURNING (t).b;
+}
+expect {
+    y
+    15
+    y
+}
+
+@setup rows
+test row-field-of-each-table-of-a-join {
+    SELECT (t).a, (u).a FROM t FULL JOIN u USING (a) ORDER BY 1, 2;
+    SELECT (x).a, (u).c FROM t x LEFT JOIN u ON (u).a = (x).a ORDER BY 1;
+}
+expect {
+    1|1
+    2|
+    |4
+    1|{5,6}
+    2|
+}
+
+test row-field-of-a-subquery-that-an-outer-join-left-out {
+    SELECT x.k, (s).a FROM (VALUES (1), (2)) x(k) LEFT JOIN (SELECT 2 AS a) s ON s.a = x.k ORDER BY 1;
+}
+expect {
+    1|
+    2|2
+}
+
+test row-field-of-a-cte-values-function-and-catalog {
+    WITH c AS (SELECT 1 AS a) SELECT (c).a FROM c;
+    SELECT (v).column1, (v).column2 FROM (VALUES (1, 'z')) v;
+    SELECT (v).x FROM (VALUES (3)) v(x);
+    SELECT (e).key FROM json_each('{"k":1}') e;
+    SELECT (c).relname FROM pg_class c WHERE (c).oid = 1259;
+}
+expect {
+    1
+    1|z
+    3
+    k
+    pg_class
+}
+
+@setup rows
+test row-field-with-a-subscript {
+    SELECT (u).c[1], ((u).c)[2] FROM u ORDER BY a;
+}
+expect {
+    5|6
+    7|
+}
+
+@setup rows
+test row-field-in-a-prepared-statement-that-runs-twice {
+    PREPARE p AS SELECT (t).a FROM t WHERE (t).a = $1;
+    EXECUTE p(1);
+    EXECUTE p(2);
+}
+expect {
+    1
+    2
+}
+
+test row-field-names-a-quoted-column-exactly {
+    CREATE TABLE q (a int, "B" text);
+    INSERT INTO q VALUES (1, 'x');
+    SELECT (q)."B" FROM q;
+}
+expect {
+    x
+}
+
+@setup rows
+test row-field-with-other-letter-case-errors {
+    SELECT (t)."A" FROM t;
+}
+@sqlstate 42703
+expect error {
+    column t\.A does not exist
+}
+
+# The engine stores the text of these expressions, where a rename of the table does not change
+# the name in `(k).a`.
+@compat-gap "syntax:row-field"
+test row-field-in-a-check-constraint {
+    CREATE TABLE k (a int CHECK ((k).a > 0));
+    ALTER TABLE k RENAME TO k2;
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'k2'::regclass;
+}
+expect {
+    CHECK ((a > 0))
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "k" in a stored expression is not supported
+}
+
+@compat-gap "syntax:row-field"
+test row-field-in-a-generated-column-and-an-index {
+    CREATE TABLE k (a int, b int GENERATED ALWAYS AS ((k).a + 1) STORED);
+    CREATE INDEX i ON k (((k).a * 2));
+    INSERT INTO k VALUES (1);
+    SELECT a, b FROM k;
+    SELECT pg_get_indexdef('i'::regclass);
+}
+expect {
+    1|2
+    CREATE INDEX i ON public.k USING btree (((a * 2)))
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "k" in a stored expression is not supported
+}
+
+# A column with the name of the table hides the row of the table.
+test row-field-of-a-column-with-the-name-of-the-table-errors {
+    CREATE TABLE n (a int, n int);
+    SELECT (n).a FROM n;
+}
+@sqlstate 42809
+expect error {
+    column notation \.a applied to type integer, which is not a composite type
+}
+
+test row-field-of-a-table-with-an-alias-reads-the-column-with-the-name-of-the-table {
+    CREATE TABLE n (a int, n int);
+    INSERT INTO n VALUES (1, 5);
+    SELECT (x).a, (x).n FROM n x;
+}
+expect {
+    1|5
+}
+
+@setup rows
+test row-field-that-is-no-column-errors {
+    SELECT (t).zz FROM t;
+}
+@sqlstate 42703
+expect error {
+    column t\.zz does not exist
+}
+
+test row-field-that-is-no-column-of-a-subquery-errors {
+    SELECT (s).zz FROM (SELECT 1 AS a) s;
+}
+@sqlstate 42703
+expect error {
+    column s\.zz does not exist
+}
+
+test row-field-that-two-columns-have-errors {
+    SELECT (s).a FROM (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+# The name of a function that returns one value is the value, not a row.
+test row-field-of-the-value-of-a-function-errors {
+    SELECT (g).n FROM generate_series(1, 2) g(n);
+}
+@sqlstate 42809
+expect error {
+    column notation \.n applied to type integer, which is not a composite type
+}
+
+test row-field-of-a-value-that-is-no-row-errors {
+    SELECT ('a'::text).a;
+}
+@sqlstate 42809
+expect error {
+    column notation \.a applied to type text, which is not a composite type
+}
+
+@setup rows
+@compat-gap "syntax:row-field"
+test row-field-that-is-a-function {
+    SELECT (t).row_to_json FROM t WHERE a = 1;
+}
+expect {
+    {"a":1,"b":"x"}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the function row_to_json that is written as the field of a value is not supported
+}
+
+@compat-gap "syntax:row-field"
+test row-field-of-a-row-constructor {
+    SELECT (ROW(1, 2)).f1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:row-field"
+test row-field-that-is-a-system-column {
+    SELECT (t).ctid IS NOT NULL FROM t;
+}
+expect {
+    t
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the selection of the field ctid of a row is not supported
+}

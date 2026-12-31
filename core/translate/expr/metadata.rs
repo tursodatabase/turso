@@ -1,12 +1,25 @@
 use super::*;
-use crate::translate::expression_index::normalize_expr_for_index_matching;
 
 #[derive(Debug, Clone, Copy)]
-pub struct ConditionMetadata {
-    pub jump_if_condition_is_true: bool,
-    pub jump_target_when_true: BranchOffset,
-    pub jump_target_when_false: BranchOffset,
-    pub jump_target_when_null: BranchOffset,
+pub(super) struct ConditionMetadata {
+    pub(super) jump_if_condition_is_true: bool,
+    pub(super) jump_target_when_true: BranchOffset,
+    pub(super) jump_target_when_false: BranchOffset,
+    pub(super) jump_target_when_null: BranchOffset,
+}
+
+impl ConditionMetadata {
+    /// Whether a NULL result takes the jump of the condition. It does when the
+    /// NULL target is the jump target, as with SQLite's SQLITE_JUMPIFNULL.
+    /// Otherwise a NULL result goes to the next instruction.
+    pub(super) fn null_jumps(&self) -> bool {
+        let jump_target = if self.jump_if_condition_is_true {
+            self.jump_target_when_true
+        } else {
+            self.jump_target_when_false
+        };
+        self.jump_target_when_null == jump_target
+    }
 }
 
 #[inline(never)]
@@ -17,34 +30,8 @@ pub(super) fn translate_between_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let mut between_expr = between_expr.clone();
-    let ast::Expr::Between {
-        ref mut lhs,
-        not,
-        ref mut start,
-        ref mut end,
-    } = between_expr
-    else {
-        unreachable!("translate_between_expr expects Expr::Between");
-    };
-
-    let lhs_len = expr_vector_size(lhs)?;
-    let lhs_reg = program.alloc_registers(lhs_len);
-    translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
-
-    let mut between_resolver = resolver.fork_with_expr_cache();
-    between_resolver.enable_expr_to_reg_cache();
-    for idx in 0..lhs_len {
-        let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx, false);
-    }
-
-    let (lower_expr, upper_expr, combine_op) = build_between_terms(
-        std::mem::take(lhs),
-        not,
-        std::mem::take(start),
-        std::mem::take(end),
-    );
+    let (lower_expr, upper_expr, combine_op, between_resolver) =
+        translate_between_operand(program, referenced_tables, between_expr, resolver)?;
     let lower_reg = program.alloc_register();
     translate_expr(
         program,
@@ -79,7 +66,73 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
+/// [translate_between_expr] for a condition: the two comparisons jump directly,
+/// as in SQLite's exprCodeBetween(). Returns the register of the left operand, or `None` if it is
+/// a row value.
+#[inline(never)]
+pub(super) fn translate_between_condition(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    between_expr: &ast::Expr,
+    kind: ConditionKind,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<Option<usize>> {
+    let (lower_expr, upper_expr, combine_op, between_resolver) =
+        translate_between_operand(program, Some(referenced_tables), between_expr, resolver)?;
+    let comparisons = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));
+    let operand = translate_condition(
+        program,
+        referenced_tables,
+        &comparisons,
+        kind,
+        condition_metadata,
+        &between_resolver,
+    )?;
+    Ok(operand.map(|operand| operand.reg))
+}
+
+/// Computes the left operand of `between_expr` one time. Returns the two
+/// comparisons of BETWEEN, the operator between them, and a resolver that has
+/// the registers of the left operand.
+fn translate_between_operand<'a>(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    between_expr: &ast::Expr,
+    resolver: &Resolver<'a>,
+) -> Result<(ast::Expr, ast::Expr, ast::Operator, Resolver<'a>)> {
+    let mut between_expr = between_expr.clone();
+    let ast::Expr::Between {
+        ref mut lhs,
+        not,
+        ref mut start,
+        ref mut end,
+    } = between_expr
+    else {
+        unreachable!("translate_between_operand expects Expr::Between");
+    };
+
+    let lhs_len = expr_vector_size(lhs)?;
+    let lhs_reg = program.alloc_registers(lhs_len);
+    translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
+
+    let mut between_resolver = resolver.fork_with_expr_cache();
+    between_resolver.enable_expr_to_reg_cache();
+    for idx in 0..lhs_len {
+        let component = row_value_component_expr(lhs, idx)?.into_owned();
+        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
+    }
+
+    let (lower_expr, upper_expr, combine_op) = build_between_terms(
+        std::mem::take(lhs),
+        not,
+        std::mem::take(start),
+        std::mem::take(end),
+    );
+    Ok((lower_expr, upper_expr, combine_op, between_resolver))
+}
+
+fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,
@@ -113,13 +166,13 @@ pub(super) fn emit_cond_jump(
         program.emit_insn(Insn::If {
             reg,
             target_pc: cond_meta.jump_target_when_true,
-            jump_if_null: false,
+            jump_if_null: cond_meta.null_jumps(),
         });
     } else {
         program.emit_insn(Insn::IfNot {
             reg,
             target_pc: cond_meta.jump_target_when_false,
-            jump_if_null: true,
+            jump_if_null: cond_meta.null_jumps(),
         });
     }
 }
@@ -186,47 +239,6 @@ macro_rules! expect_arguments_max {
     }};
 }
 
-/// Translate a function that is desugared into a dedicated variadic-argument instruction.
-/// Evaluates all args into consecutive registers, then emits the instruction.
-/// The instruction must have fields `start_reg`, `count`, and `dest`.
-///
-/// Used by: Array (MakeArray), struct_pack (also MakeArray).
-macro_rules! translate_variadic_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     $Insn:ident) => {{
-        let start_reg = $program.alloc_registers($args.len());
-        for (i, arg) in $args.iter().enumerate() {
-            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
-        }
-        $program.emit_insn(Insn::$Insn {
-            start_reg,
-            count: $args.len(),
-            dest: $dest,
-        });
-        Ok($dest)
-    }};
-}
-
-/// Translate a function that is desugared into a dedicated fixed-argument instruction.
-/// Evaluates each arg into its own register, then emits the instruction using a
-/// caller-provided expression that can reference the allocated registers by index.
-///
-/// `$reg_names` is a comma-separated list of identifiers bound to allocated
-/// registers for the corresponding arg indices.
-///
-/// Used by: ArrayElement, ArraySetElement, UnionTag, UnionExtract, UnionValue.
-macro_rules! translate_fixed_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     [$($reg_name:ident <- $idx:expr),+], $insn_expr:expr) => {{
-        $(
-            let $reg_name = $program.alloc_register();
-            translate_expr($program, $referenced_tables, &$args[$idx], $reg_name, $resolver)?;
-        )+
-        $program.emit_insn($insn_expr);
-        Ok($dest)
-    }};
-}
-
 #[inline]
 /// For expression indexes, try to emit code that directly reads the value from the index
 /// under the following conditions:
@@ -260,11 +272,15 @@ pub(super) fn try_emit_expression_index_value(
     else {
         return Ok(false);
     };
-    let normalized = normalize_expr_for_index_matching(expr, table, referenced_tables);
+    // A table cursor override identifies a row from a separate table read, which
+    // the index cursor is not positioned on, so compute the expression from that row.
+    if program.has_table_cursor_override(table.internal_id) {
+        return Ok(false);
+    }
     if !table
         .expression_index_usages
         .iter()
-        .any(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized))
+        .any(|usage| exprs_are_equivalent(&usage.expr, expr))
     {
         return Ok(false);
     }

@@ -1,0 +1,520 @@
+# varchar and bpchar (char(n)) hold text with a length. varchar(n) refuses a
+# longer text, bpchar(n) pads a shorter one with spaces. Both take a longer
+# text when only spaces are cut.
+
+@database :memory:
+
+test varchar-column-has-the-length-in-its-modifier {
+    CREATE TABLE t (v varchar(5), w varchar, c char(3), b bpchar);
+    SELECT a.attname, a.atttypid, a.atttypmod FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 't' AND a.attnum > 0 ORDER BY a.attnum;
+}
+expect {
+    v|1043|9
+    w|1043|-1
+    c|1042|7
+    b|1042|-1
+}
+
+test varchar-refuses-a-longer-text {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test varchar-cuts-spaces-after-the-length {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('ab    ');
+    SELECT v, length(v) FROM t;
+}
+expect {
+    ab |3
+}
+
+test varchar-counts-characters-not-bytes {
+    CREATE TABLE t (v varchar(2));
+    INSERT INTO t VALUES ('éé');
+    INSERT INTO t VALUES ('ééé');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(2\)
+}
+
+test varchar-without-a-length-has-no-limit {
+    CREATE TABLE t (v varchar);
+    INSERT INTO t VALUES (repeat('a', 1000));
+    SELECT length(v) FROM t;
+}
+expect {
+    1000
+}
+
+test varchar-update-refuses-a-longer-text {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('abc');
+    UPDATE t SET v = 'abcd';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test cast-to-varchar-without-a-length-keeps-the-text {
+    SELECT 'abc'::varchar, 12::varchar, true::varchar;
+}
+expect {
+    abc|12|true
+}
+
+test varchar-takes-the-operators-of-text {
+    SELECT 'a'::varchar = 'a'::text, 'a'::text < 'b'::varchar, 'a'::varchar || 'b'::text, 'a'::varchar || 'b'::varchar;
+}
+expect {
+    t|t|ab|ab
+}
+
+test varchar-orders-as-text {
+    CREATE TABLE t (v varchar(5));
+    INSERT INTO t VALUES ('b'), ('a'), ('c');
+    SELECT v FROM t ORDER BY v;
+}
+expect {
+    a
+    b
+    c
+}
+
+test bpchar-pads-to-the-length {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('ab');
+    SELECT octet_length(c), c::text, length(c::text) FROM t;
+}
+expect {
+    3|ab|2
+}
+
+test bpchar-refuses-a-longer-text {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(3\)
+}
+
+test bpchar-cuts-spaces-after-the-length {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('abc   ');
+    SELECT octet_length(c), c::text FROM t;
+}
+expect {
+    3|abc
+}
+
+test char-without-a-length-is-one-character {
+    CREATE TABLE t (c char);
+    INSERT INTO t VALUES ('a');
+    INSERT INTO t VALUES ('ab');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(1\)
+}
+
+test bpchar-without-a-length-keeps-the-spaces {
+    CREATE TABLE t (b bpchar);
+    INSERT INTO t VALUES ('ab  ');
+    SELECT octet_length(b) FROM t;
+}
+expect {
+    4
+}
+
+test bpchar-casts-to-text-without-the-trailing-spaces {
+    CREATE TABLE t (c char(4));
+    INSERT INTO t VALUES ('ab');
+    SELECT c::text, length(c::text), c::varchar = 'ab' FROM t;
+}
+expect {
+    ab|2|t
+}
+
+test bpchar-takes-the-operators-of-text {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('b'), ('a');
+    SELECT c::text FROM t WHERE c = 'a  ' OR c > 'a  ' ORDER BY c;
+}
+expect {
+    a
+    b
+}
+
+test pg-cast-has-the-rows-between-text-varchar-and-bpchar {
+    SELECT castsource, casttarget, castcontext FROM pg_cast
+    WHERE castsource IN (25, 1042, 1043) AND casttarget IN (25, 1042, 1043) AND castsource <> casttarget
+    ORDER BY castsource, casttarget;
+}
+expect {
+    25|1042|i
+    25|1043|i
+    1042|25|i
+    1042|1043|i
+    1043|25|i
+    1043|1042|i
+}
+
+test varchar-and-bpchar-cast-to-name-and-back {
+    CREATE TABLE t (v varchar(5), c char(5));
+    INSERT INTO t VALUES ('abc', 'abc');
+    SELECT v::name, v::name::varchar, c::name, c::name::bpchar::text FROM t;
+}
+expect {
+    abc|abc|abc|abc
+}
+
+test bpchar-comparison-ignores-the-trailing-spaces {
+    CREATE TABLE t (c char(4), d char(2));
+    INSERT INTO t VALUES ('ab', 'ab');
+    SELECT c = 'ab', c = d, c <> 'ab', c < 'abc', c > 'aa', c = 'ab'::text, c = 'abc' FROM t;
+}
+expect {
+    t|t|f|t|t|t|f
+}
+
+test bpchar-groups-and-counts-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (b bpchar);
+    INSERT INTO t VALUES ('ab'), ('ab '), ('ab  '), ('cd');
+    SELECT count(DISTINCT b), (SELECT count(*) FROM (SELECT b FROM t GROUP BY b) g) FROM t;
+}
+expect {
+    2|2
+}
+
+test bpchar-orders-by-the-text-without-trailing-spaces {
+    CREATE TABLE t (b bpchar, n int);
+    INSERT INTO t VALUES ('b', 1), ('a   ', 2), ('ab', 3), ('a', 4);
+    SELECT n FROM t ORDER BY b, n;
+}
+expect {
+    2
+    4
+    3
+    1
+}
+
+test bpchar-min-and-max {
+    CREATE TABLE t (b bpchar);
+    INSERT INTO t VALUES ('b '), ('a   '), ('ab');
+    SELECT min(b)::text, max(b)::text FROM t;
+}
+expect {
+    a|b
+}
+
+test bpchar-index-finds-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (b bpchar, n int);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES ('ab', 1), ('ab ', 2), ('ab  ', 3), ('cd', 4);
+    SELECT count(*) FROM t WHERE b = 'ab';
+    SELECT count(*) FROM t WHERE b IN ('ab', 'cd');
+}
+expect {
+    3
+    4
+}
+
+test bpchar-unique-refuses-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (b bpchar UNIQUE);
+    INSERT INTO t VALUES ('ab');
+    INSERT INTO t VALUES ('ab  ');
+}
+@sqlstate 23505
+expect error {
+}
+
+test bpchar-joins-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (c char(4));
+    CREATE TABLE u (d char(2));
+    INSERT INTO t VALUES ('ab'), ('cd');
+    INSERT INTO u VALUES ('ab'), ('xy');
+    SELECT count(*) FROM t JOIN u ON t.c = u.d;
+}
+expect {
+    1
+}
+
+test length-of-a-bpchar-ignores-the-trailing-spaces {
+    CREATE TABLE t (c char(4), b bpchar);
+    INSERT INTO t VALUES ('ab', 'ab  ');
+    SELECT length(c), char_length(c), character_length(c), octet_length(c), length(b) FROM t;
+}
+expect {
+    2|2|2|4|2
+}
+
+test format-type-tells-a-modifier-that-is-not-given-from-minus-one {
+    SELECT format_type(1042, -1), format_type(1042, NULL), format_type(1042, 7), format_type(1043, -1), format_type(1043, 9);
+}
+expect {
+    bpchar|character|character(3)|character varying|character varying(5)
+}
+
+test cast-to-varchar-with-a-length-cuts-the-text {
+    SELECT 'abcdef'::varchar(3), CAST('abcdef' AS varchar(3)), 12345::varchar(2), 'ab'::varchar(5), length('ab'::varchar(5));
+}
+expect {
+    abc|abc|12|ab|2
+}
+
+test cast-to-varchar-with-a-length-counts-characters {
+    SELECT 'ééé'::varchar(2), length('ééé'::varchar(2));
+}
+expect {
+    éé|2
+}
+
+test cast-to-bpchar-with-a-length-pads-and-cuts {
+    SELECT octet_length('ab'::char(5)), octet_length('abcdef'::char(3)), 'abcdef'::char(3)::text, 'abc'::char, 'ab'::bpchar(4)::text;
+}
+expect {
+    5|3|abc|a|ab
+}
+
+test cast-to-varchar-with-a-length-keeps-null {
+    SELECT 'x'::varchar(3) IS NOT NULL, NULL::varchar(3) IS NULL, NULL::char(3) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test cast-to-a-type-with-a-length-then-insert-into-a-column {
+    CREATE TABLE t (v varchar(5));
+    INSERT INTO t VALUES ('abcdef'::varchar(5)), ('xy'::char(3));
+    SELECT v, length(v) FROM t ORDER BY v;
+}
+expect {
+    abcde|5
+    xy|2
+}
+
+test bpchar-goes-to-a-text-function-without-its-trailing-spaces {
+    CREATE TABLE t (c char(4), b bpchar);
+    INSERT INTO t VALUES ('ab', 'ab  ');
+    SELECT '[' || upper(c) || ']', '[' || lower(c) || ']', '[' || replace(c, 'b', 'x') || ']', '[' || substr(c, 1, 4) || ']',
+           '[' || reverse(c) || ']', '[' || upper(b) || ']', strpos(c, 'b')
+    FROM t;
+}
+expect {
+    [AB]|[ab]|[ax]|[ab]|[ba]|[AB]|2
+}
+
+test bpchar-joined-with-text-or-a-bpchar-loses-its-trailing-spaces {
+    CREATE TABLE t (c char(3), d char(3));
+    INSERT INTO t VALUES ('ab', 'cd');
+    SELECT '[' || (c || d) || ']', '[' || (c || 'x') || ']', '[' || ('x' || c) || ']', '[' || (c || 'x'::text) || ']' FROM t;
+}
+expect {
+    [abcd]|[abx]|[xab]|[abx]
+}
+
+test bpchar-next-to-a-text-compares-as-text {
+    CREATE TABLE t (c char(4), s text, v varchar(4));
+    INSERT INTO t VALUES ('ab', 'ab ', 'ab');
+    SELECT c = s, s = c, c = v, c = 'ab ', c = 'ab '::text, c <> s, c < s FROM t;
+}
+expect {
+    f|f|t|t|f|t|t
+}
+
+test bpchar-keeps-its-trailing-spaces-where-a-function-takes-any-type {
+    CREATE TABLE t (c char(4));
+    INSERT INTO t VALUES ('ab');
+    SELECT '[' || concat(c, 'x') || ']', '[' || format('%s', c) || ']', octet_length(c), length(c) FROM t;
+}
+expect {
+    [ab  x]|[ab  ]|4|2
+}
+
+test bpchar-aggregates {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('ab'), ('cd');
+    SELECT '[' || string_agg(c, ',') || ']', min(c)::text, max(c)::text, count(c) FROM t;
+}
+expect {
+    [ab,cd]|ab|cd|2
+}
+
+test text-joined-with-a-value-of-another-type-writes-the-value-as-text {
+    CREATE TABLE t (s text, b boolean, n numeric, u uuid, i int, c char(3), v varchar(5));
+    INSERT INTO t VALUES ('a', true, 1.5, '11111111-2222-3333-4444-555555555555', 7, 'xy', 'z');
+    SELECT s || b, s || n, s || u, s || i, i || s, b || s, n || s FROM t;
+    SELECT c || v, v || c, '[' || (c || c) || ']', '[' || (c || 'q') || ']', '[' || ('q' || c) || ']' FROM t;
+}
+expect {
+    atrue|a1.5|a11111111-2222-3333-4444-555555555555|a7|7a|truea|1.5a
+    xyz|zxy|[xyxy]|[xyq]|[qxy]
+}
+
+test varchar-next-to-bpchar-compares-as-bpchar {
+    CREATE TABLE t (v varchar(5), c char(3), s text);
+    INSERT INTO t VALUES ('xy  ', 'xy', 'xy ');
+    SELECT v = c, c = v, v = s, c = s, s = c, v < c, c < s FROM t;
+}
+expect {
+    t|t|f|f|f|f|t
+}
+
+test pg-cast-names-the-length-coercion-functions {
+    SELECT castsource, casttarget, castfunc, castcontext, castmethod FROM pg_cast
+    WHERE castsource = casttarget AND castsource IN (1042, 1043, 1700) ORDER BY castsource;
+}
+expect {
+    1042|1042|668|i|f
+    1043|1043|669|i|f
+    1700|1700|1703|i|f
+}
+
+test length-coercion-functions-cut-in-an-explicit-cast {
+    SELECT "varchar"('abcdef', 7, true), "varchar"('abc   ', 7, false), "varchar"('ab', 7, false), "varchar"('abcdef', -1, false);
+    SELECT octet_length(bpchar('ab', 7, true)), octet_length(bpchar('abcdef', 7, true)), octet_length(bpchar('abc   ', 7, false)), octet_length(bpchar('abcdef', -1, true));
+}
+expect {
+    abc|abc|ab|abcdef
+    3|3|3|6
+}
+
+test varchar-length-coercion-function-refuses-a-longer-text-when-not-explicit {
+    SELECT "varchar"('abcdef', 7, false);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test bpchar-length-coercion-function-refuses-a-longer-text-when-not-explicit {
+    SELECT bpchar('abcdef', 7, false);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(3\)
+}
+
+setup lengths {
+    CREATE TABLE t (id int PRIMARY KEY, v varchar(3), d varchar(3) DEFAULT 'abcdef', a varchar(3)[], m varchar(3)[][]);
+}
+
+@setup lengths
+test varchar-length-is-checked-by-insert {
+    INSERT INTO t (id, v) VALUES (1, 'abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-by-update {
+    INSERT INTO t (id, v, d) VALUES (1, 'ab', 'xy');
+    UPDATE t SET v = 'abcd' WHERE id = 1;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-by-upsert {
+    INSERT INTO t (id, v, d) VALUES (1, 'ab', 'xy');
+    INSERT INTO t (id, v, d) VALUES (1, 'ab', 'xy') ON CONFLICT (id) DO UPDATE SET v = 'abcd';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-on-a-default {
+    INSERT INTO t (id) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-by-insert-select {
+    CREATE TABLE s (x text);
+    INSERT INTO s VALUES ('abcdef');
+    INSERT INTO t (id, v, d) SELECT 1, x, 'xy' FROM s;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-on-the-default-of-a-new-column {
+    INSERT INTO t (id, d) VALUES (1, 'xy');
+    ALTER TABLE t ADD COLUMN z varchar(3) DEFAULT 'abcdef';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-in-each-element-of-an-array {
+    INSERT INTO t (id, d, a) VALUES (1, 'xy', ARRAY['ab', 'abcdef']);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-in-an-array-written-as-text {
+    INSERT INTO t (id, d, a) VALUES (1, 'xy', '{12345}');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-in-an-array-of-two-dimensions {
+    INSERT INTO t (id, d, m) VALUES (1, 'xy', ARRAY[['ab', 'cdefg']]);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-when-an-update-sets-an-array {
+    INSERT INTO t (id, d) VALUES (1, 'xy');
+    UPDATE t SET a = ARRAY['abcdef'] WHERE id = 1;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-array-takes-elements-that-fit-and-null {
+    INSERT INTO t (id, d, a) VALUES (1, 'xy', ARRAY['ab', NULL, 'abc']);
+    SELECT array_to_string(a, ','), array_length(a, 1) FROM t;
+}
+expect {
+    ab,abc|3
+}
+
+test ilike-of-a-bpchar-keeps-its-trailing-spaces {
+    SELECT 'a  '::bpchar ILIKE 'A  ', 'a  '::bpchar ILIKE 'A', 'a  '::bpchar NOT ILIKE 'A  ', 'a  '::bpchar LIKE 'a  ', 'Ab'::char(4) ILIKE 'a%';
+}
+expect {
+    t|f|f|t|t
+}

@@ -28,27 +28,36 @@ jobs:
         id: release-tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
         run: |
           TAG=""
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG_FROM_RUN="${{ github.event.workflow_run.head_branch }}"
-
-            if echo "$TAG_FROM_RUN" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'; then
-              TAG="$TAG_FROM_RUN"
+            if printf '%s\n' "$RUN_HEAD_BRANCH" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+              TAG="$RUN_HEAD_BRANCH"
             fi
 
             if [ -z "$TAG" ]; then
-              TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
-                --jq '.[] | select(.target_commitish == "${{ github.event.workflow_run.head_sha }}") | .tag_name' | head -n 1)
+              TAG=$(gh api "repos/$REPO/releases?per_page=100" \
+                --jq '.[] | select(.target_commitish == env.RUN_HEAD_SHA) | .tag_name' | head -n 1)
             fi
 
             if [ -z "$TAG" ]; then
-              echo "Unable to resolve release tag for workflow run ${{ github.event.workflow_run.id }} (sha=${{ github.event.workflow_run.head_sha }})"
+              echo "Unable to resolve release tag for workflow run $RUN_ID (sha=$RUN_HEAD_SHA)"
               exit 1
             fi
+          fi
+
+          if ! printf '%s\n' "$TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?'; then
+            echo "Invalid release tag: $TAG"
+            exit 1
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -65,8 +74,8 @@ jobs:
       - name: Download and extract release binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
-          TAG="${{ steps.release-tag.outputs.tag }}"
           TMPDIR=$(mktemp -d)
 
           # Download all platform archives
@@ -106,8 +115,9 @@ jobs:
 
       - name: Determine npm tag
         id: npm-tag
+        env:
+          TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
-          TAG="${{ steps.release-tag.outputs.tag }}"
           if echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "tag=latest" >> "$GITHUB_OUTPUT"
           else
@@ -117,6 +127,7 @@ jobs:
       - name: Publish platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TAG: ${{ steps.npm-tag.outputs.tag }}
         run: |
           for dir in \
             ./packages/turso-cli/npm/darwin-arm64 \
@@ -125,11 +136,12 @@ jobs:
             ./packages/turso-cli/npm/linux-x64-gnu \
             ./packages/turso-cli/npm/win32-arm64-msvc \
             ./packages/turso-cli/npm/win32-x64-msvc; do
-            npm publish "$dir" --access public --provenance --tag ${{ steps.npm-tag.outputs.tag }}
+            npm publish "$dir" --access public --provenance --tag "$NPM_TAG"
           done
 
       - name: Publish main turso package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TAG: ${{ steps.npm-tag.outputs.tag }}
         run: |
-          npm publish ./packages/turso-cli --access public --provenance --tag ${{ steps.npm-tag.outputs.tag }}
+          npm publish ./packages/turso-cli --access public --provenance --tag "$NPM_TAG"

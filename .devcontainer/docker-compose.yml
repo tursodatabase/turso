@@ -38,7 +38,12 @@ services:
       HTTP_PROXY: "http://proxy:3128"
       HTTPS_PROXY: "http://proxy:3128"
       ALL_PROXY: "http://proxy:3128"
-      NO_PROXY: "localhost,127.0.0.1"
+      NO_PROXY: "localhost,127.0.0.1,postgres"
+      # The URL of the postgres service. It is not in PG_DSN: some tests run
+      # random differential sweeps when PG_DSN is set, so `cargo test` would
+      # run them too. Set PG_DSN=$DEVCONTAINER_PG_DSN for a command that needs
+      # PostgreSQL, such as `make -C postgres/conformance run-postgres`.
+      DEVCONTAINER_PG_DSN: "postgres://postgres@postgres:5432/postgres"
     networks: [sandbox]
     volumes:
       - ..:/workspace:delegated
@@ -52,6 +57,34 @@ services:
 
     init: true
     tty: true
+  # The PostgreSQL server that the tests compare tursopg with. It has the
+  # version in postgres/version and the settings of
+  # postgres/conformance/with-postgres.sh, which cannot start its own server in
+  # this container because the container has no Docker. tursodb does not wait
+  # for it, so a problem with this server does not stop the dev container.
+  postgres:
+    image: mirror.gcr.io/library/postgres:${POSTGRES_VERSION:?run .devcontainer/init-env.sh to generate .devcontainer/.env}
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGDATA: /pgdata/data
+    tmpfs:
+      - /pgdata
+    command: [
+        "-c", "fsync=off",
+        "-c", "synchronous_commit=off",
+        "-c", "full_page_writes=off",
+        "-c", "wal_level=minimal",
+        "-c", "max_wal_senders=0",
+        "-c", "autovacuum=off",
+        "-c", "jit=off",
+        "-c", "max_connections=500"
+      ]
+    networks: [sandbox]
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "postgres"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
 
 volumes:
   claude-code-bashhistory:

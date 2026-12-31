@@ -31,13 +31,13 @@ addr  opcode            p1  p2  p3  p4              p5  comment
   11    Column           0   2   8                   0  r[8]=products.price
   12    RealAffinity     8   0   0                   0
   13    Multiply         8   9   5                   0  r[5]=r[8]*r[9]
-  14    HaltIfNull    1299   0   5  products.price   0
+  14    HaltIfNull    1299   0   5  products.price   0  ABORT
   15    Column           0   3  10  0                0  r[10]=products.quantity
   16    Subtract        10  11   6                   0  r[6]=r[10]-r[11]
   17    Column           1   0   7                   0  r[7]=idx_products_category.category
   18    Affinity         3   5   0                   0  r[3..8] = D, B, E, D, B
   19    MakeRecord       3   5  12                   0  r[12]=mkrec(r[3..7])
-  20    Insert           0  12   2  products         8  intkey=r[2] data=r[12]
+  20    Insert           0  12   2  products         0  intkey=r[2] data=r[12]
   21  Next               1   5   0                   0
   22  Halt               0   0   0                   0
   23  Transaction        0   2  10                   0  iDb=0 tx_mode=Write

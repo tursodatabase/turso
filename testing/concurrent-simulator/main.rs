@@ -35,7 +35,7 @@ struct Args {
     #[command(subcommand)]
     subcommand: Option<SubCmd>,
 
-    /// Simulation mode (fast, chaos, schema-clone-faults, btree-rebalance/btree-rekey, recovery-heavy, fts-merge, fts-snapshots, fts-recovery, ragnarök/ragnarok)
+    /// Simulation mode (fast, chaos, schema-clone-faults, btree-rebalance/btree-rekey, recovery-heavy, io-errors, fts-merge, fts-snapshots, fts-recovery, ragnarök/ragnarok)
     #[arg(long, default_value = "fast")]
     mode: String,
     /// Pick the workloads, the connection count and the fault probabilities from the seed
@@ -101,6 +101,16 @@ struct Args {
     /// Probability of failing a scoped Turso allocation while stepping a statement.
     #[arg(long, default_value_t = 0.05)]
     allocation_fault_probability: f64,
+    /// Probability that a file read fails. The io-errors mode sets a default.
+    #[arg(long)]
+    read_error_probability: Option<f64>,
+    /// Probability that a file write fails. The io-errors mode sets a default.
+    #[arg(long)]
+    write_error_probability: Option<f64>,
+    /// Probability that a failed file call returns the error when it is issued. Otherwise the
+    /// error comes in the completion.
+    #[arg(long)]
+    io_error_on_issue_probability: Option<f64>,
     /// Probability of probing a same-connection checkpoint while a statement
     /// is suspended (the checkpoint must be rejected).
     #[arg(long)]
@@ -267,6 +277,10 @@ fn run_multiprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyh
         FtsProfile::from_mode(&args.mode).is_none(),
         "FTS profiles require one process because multiprocess mode does not run their recovery and cache checks"
     );
+    anyhow::ensure!(
+        !io_error_flags_given(args),
+        "multiprocess mode does not inject I/O errors"
+    );
     if args.enable_mvcc {
         eprintln!("MVCC mode not yet supported with multiprocess mode");
         std::process::exit(1);
@@ -379,6 +393,15 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
             opts.allocation_fault_probability
         );
     }
+    let io_errors = &opts.io_errors;
+    if io_errors.read_error_probability > 0.0 || io_errors.write_error_probability > 0.0 {
+        println!(
+            "I/O error probability: read = {}, write = {}, on issue = {}",
+            io_errors.read_error_probability,
+            io_errors.write_error_probability,
+            io_errors.error_on_issue_probability
+        );
+    }
 
     let reopen_probability = args.reopen_probability.unwrap_or(opts.reopen_probability);
 
@@ -451,6 +474,11 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
     }
     prop_result?;
 
+    let io_errors = whopper.injected_io_error_count();
+    if io_errors > 0 {
+        println!("\n{io_errors} I/O errors injected");
+    }
+
     let allocation_faults = whopper.allocation_fault_count();
     if allocation_faults > 0 {
         println!("\n{allocation_faults} allocation faults injected");
@@ -460,6 +488,13 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         println!(
             "\n{} checkpoint probes fired against suspended statements (all rejected)",
             whopper.stats.checkpoint_probes
+        );
+    }
+
+    if whopper.stats.scan_checks > 0 {
+        println!(
+            "\n{} scan_sim access path comparisons",
+            whopper.stats.scan_checks
         );
     }
 
@@ -544,6 +579,39 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
         )];
 
         (w, p, vec![], chaotic)
+    } else if args.mode == "io-errors" {
+        // Many checkpoints and increments, so that a checkpoint fails part way, other
+        // connections commit, and the same connection checkpoints again.
+        let allow_passive_checkpoint =
+            !args.enable_mvcc || args.enable_experimental_mvcc_passive_checkpoint;
+        let w: Vec<(u32, Box<dyn Workload>)> = vec![
+            (40, Box::new(CounterIncrementWorkload)),
+            (15, Box::new(CounterReadWorkload)),
+            // Few explicit transactions: an open transaction makes FULL, RESTART and
+            // TRUNCATE checkpoints return Busy before they read a page.
+            (3, Box::new(BeginWorkload)),
+            (6, Box::new(CommitWorkload)),
+            (1, Box::new(RollbackWorkload)),
+            (
+                20,
+                Box::new(WalCheckpointWorkload {
+                    allow_passive: allow_passive_checkpoint,
+                }),
+            ),
+            (
+                20,
+                Box::new(WalCheckpointWorkload {
+                    allow_passive: false,
+                }),
+            ),
+            (3, Box::new(IntegrityCheckWorkload)),
+        ];
+        let p: Vec<Box<dyn Property>> = vec![
+            Box::new(IntegrityCheckProperty),
+            Box::new(CounterIncrementsNotLost::new()),
+        ];
+
+        (w, p, counter_sim_schema(), vec![])
     } else if is_schema_clone_fault_mode(&args.mode) {
         let w: Vec<(u32, Box<dyn Workload>)> = vec![
             (45, Box::new(SchemaChurnWorkload)),
@@ -595,6 +663,8 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (10, Box::new(CommitWorkload)),
             (10, Box::new(RollbackWorkload)),
             (10, Box::new(IntegrityCheckWorkload)),
+            (15, Box::new(ScanSimWriteWorkload)),
+            (8, Box::new(ScanSimCompareWorkload)),
         ];
         let w = match swarm {
             Some(swarm) => {
@@ -620,10 +690,12 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             Box::new(FtsResultComparisonProperty),
             Box::new(SnapshotStabilityProperty::new()),
             Box::new(RolledBackInsertsNotVisible::new()),
+            Box::new(ScanConsistencyProperty),
         ];
 
         let mut extra_schema = fts_sim_schema();
         extra_schema.extend(upsert_sim_schema());
+        extra_schema.extend(scan_sim_schema());
         (w, p, extra_schema, vec![])
     }
 }
@@ -647,6 +719,10 @@ fn build_inprocess_opts(
         anyhow::ensure!(
             !args.enable_encryption,
             "FTS profiles do not support encryption"
+        );
+        anyhow::ensure!(
+            !io_error_flags_given(args),
+            "FTS profiles do not inject I/O errors"
         );
         let mut opts = profile
             .options(args.enable_mvcc)
@@ -676,6 +752,7 @@ fn build_inprocess_opts(
         "btree-rebalance" | "btree-rekey" => WhopperOpts::btree_rebalance(),
         "ragnarök" | "ragnarok" => WhopperOpts::ragnarok(),
         "recovery-heavy" => WhopperOpts::recovery_heavy(),
+        "io-errors" => WhopperOpts::io_errors(),
         mode => return Err(anyhow::anyhow!("Unknown mode: {}", mode)),
     };
 
@@ -706,8 +783,25 @@ fn build_inprocess_opts(
         Some(probability) => opts.with_checkpoint_probe_probability(probability),
         None => opts,
     };
+    let mut io_errors = opts.io_errors.clone();
+    if let Some(probability) = args.read_error_probability {
+        io_errors.read_error_probability = probability;
+    }
+    if let Some(probability) = args.write_error_probability {
+        io_errors.write_error_probability = probability;
+    }
+    if let Some(probability) = args.io_error_on_issue_probability {
+        io_errors.error_on_issue_probability = probability;
+    }
 
-    Ok(opts)
+    Ok(opts.with_io_errors(io_errors))
+}
+
+/// True if a command-line flag sets an I/O error option.
+fn io_error_flags_given(args: &Args) -> bool {
+    args.read_error_probability.is_some()
+        || args.write_error_probability.is_some()
+        || args.io_error_on_issue_probability.is_some()
 }
 
 fn is_btree_rebalance_mode(mode: &str) -> bool {

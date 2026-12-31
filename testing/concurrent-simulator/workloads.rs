@@ -23,10 +23,10 @@ use crate::{FiberState, SimulatorState};
 /// Note: `rng` is passed separately to `Workload::generate` to avoid borrow conflicts
 /// when calling `Arbitrary::arbitrary(rng, ctx)` which needs both `&mut rng` and `&ctx`.
 pub struct WorkloadContext<'a> {
-    pub fiber_state: &'a FiberState,
-    pub sim_state: &'a SimulatorState,
-    pub opts: &'a Opts,
-    pub enable_mvcc: bool,
+    pub(crate) fiber_state: &'a FiberState,
+    pub(crate) sim_state: &'a SimulatorState,
+    pub(crate) opts: &'a Opts,
+    pub(crate) enable_mvcc: bool,
     /// Tables vec built from sim_state.tables for GenerationContext
     pub(crate) tables_vec: Vec<Table>,
 }
@@ -535,7 +535,7 @@ impl Workload for CreateElleTableWorkload {
 /// Append to a random key in an Elle table.
 pub struct ElleAppendWorkload {
     /// Counter for generating unique append values
-    pub value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl ElleAppendWorkload {
@@ -600,7 +600,7 @@ impl Workload for ElleReadWorkload {
 /// Write a single value to a random key in an Elle rw-register table.
 pub struct ElleRwWriteWorkload {
     /// Counter for generating unique write values
-    pub value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl ElleRwWriteWorkload {
@@ -870,8 +870,8 @@ impl Workload for AutoincDeleteWorkload {
 
 /// Only FTS workloads change this table.
 /// Other workloads use the generated tables.
-pub const FTS_SIM_TABLE: &str = "fts_docs";
-pub const FTS_SIM_INDEX: &str = "fts_docs_fts";
+pub(crate) const FTS_SIM_TABLE: &str = "fts_docs";
+pub(crate) const FTS_SIM_INDEX: &str = "fts_docs_fts";
 
 /// SQL statements that create the FTS table and its index.
 pub fn fts_sim_schema() -> Vec<(String, String)> {
@@ -980,7 +980,7 @@ impl Workload for FtsMatchWorkload {
     }
 }
 
-pub const UPSERT_SIM_TABLE: &str = "upsert_unique_sim";
+const UPSERT_SIM_TABLE: &str = "upsert_unique_sim";
 
 pub fn upsert_sim_schema() -> Vec<(String, String)> {
     vec![(
@@ -1006,6 +1006,162 @@ impl Workload for UpsertRowidWorkload {
              ON CONFLICT(v) DO UPDATE SET id = excluded.id"
         );
         Some(Operation::Execute { sql })
+    }
+}
+
+pub(crate) const SCAN_SIM_TABLE: &str = "scan_sim";
+pub(crate) const SCAN_SIM_INDEX: &str = "scan_sim_k";
+
+/// A row of `SCAN_SIM_TABLE` with ID `id` has `u = id + SCAN_SIM_UNIQUE_OFFSET`. So the
+/// UNIQUE index on `u` names one row for each ID, and an INSERT OR REPLACE never deletes a
+/// row with a different ID through it.
+pub(crate) const SCAN_SIM_UNIQUE_OFFSET: i64 = 1_000_000;
+
+/// A small range of IDs and keys makes connections change the same rows and index entries.
+const SCAN_SIM_MAX_ID: i64 = 300;
+const SCAN_SIM_MAX_KEY: i64 = 40;
+
+pub fn scan_sim_schema() -> Vec<(String, String)> {
+    vec![
+        (
+            SCAN_SIM_TABLE.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {SCAN_SIM_TABLE} \
+                 (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, u INTEGER UNIQUE)"
+            ),
+        ),
+        (
+            SCAN_SIM_INDEX.to_string(),
+            format!("CREATE INDEX IF NOT EXISTS {SCAN_SIM_INDEX} ON {SCAN_SIM_TABLE}(k)"),
+        ),
+    ]
+}
+
+fn scan_sim_key_range(rng: &mut ChaCha8Rng) -> (i64, i64) {
+    let lo = rng.random_range(-1..SCAN_SIM_MAX_KEY);
+    let hi = lo + rng.random_range(0..=SCAN_SIM_MAX_KEY / 2);
+    (lo, hi)
+}
+
+/// Write rows of `SCAN_SIM_TABLE`. Some writes read the table or its index in the same
+/// statement: an UPDATE that changes the index key that it scans, an UPDATE with a
+/// subquery that reads the rows that the statement writes, and a DELETE of a key range.
+pub struct ScanSimWriteWorkload;
+
+impl Workload for ScanSimWriteWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let (lo, hi) = scan_sim_key_range(rng);
+        let operation = match rng.random_range(0..10) {
+            0..=4 => {
+                let id = rng.random_range(0..SCAN_SIM_MAX_ID);
+                let k = if rng.random_bool(0.05) {
+                    "NULL".to_string()
+                } else {
+                    rng.random_range(0..SCAN_SIM_MAX_KEY).to_string()
+                };
+                let v = rng.random_range(0..1000);
+                let u = id + SCAN_SIM_UNIQUE_OFFSET;
+                Operation::Execute {
+                    sql: format!(
+                        "INSERT OR REPLACE INTO {SCAN_SIM_TABLE} VALUES ({id}, {k}, {v}, {u})"
+                    ),
+                }
+            }
+            5..=6 => {
+                let delta = *[-3, -1, 1, 2].choose(rng).expect("deltas are not empty");
+                Operation::WriteScanSim {
+                    sql: format!(
+                        "UPDATE {SCAN_SIM_TABLE} SET k = k + {delta} \
+                         WHERE k BETWEEN {lo} AND {hi} RETURNING id"
+                    ),
+                }
+            }
+            7..=8 => {
+                let first = rng.random_range(0..SCAN_SIM_MAX_ID);
+                let last = first + rng.random_range(0..SCAN_SIM_MAX_ID / 4);
+                Operation::WriteScanSim {
+                    sql: format!(
+                        "UPDATE {SCAN_SIM_TABLE} SET v = \
+                         (SELECT count(*) FROM {SCAN_SIM_TABLE} AS b WHERE b.k = {SCAN_SIM_TABLE}.k) \
+                         WHERE id BETWEEN {first} AND {last} RETURNING id"
+                    ),
+                }
+            }
+            _ => Operation::WriteScanSim {
+                sql: format!(
+                    "DELETE FROM {SCAN_SIM_TABLE} WHERE k BETWEEN {lo} AND {lo} + 1 RETURNING id"
+                ),
+            },
+        };
+        Some(operation)
+    }
+}
+
+/// A table of counters. Each row has a large `pad`, so the rows are on many pages and a
+/// checkpoint copies many pages.
+pub(crate) const COUNTER_SIM_TABLE: &str = "counter_sim";
+pub(crate) const COUNTER_SIM_ROWS: i64 = 64;
+const COUNTER_SIM_PAD_BYTES: usize = 1000;
+
+/// The schema and the rows of `COUNTER_SIM_TABLE`. All counters start at 0.
+pub fn counter_sim_schema() -> Vec<(String, String)> {
+    let rows: Vec<String> = (1..=COUNTER_SIM_ROWS)
+        .map(|k| format!("({k}, 0, zeroblob({COUNTER_SIM_PAD_BYTES}))"))
+        .collect();
+    vec![
+        (
+            COUNTER_SIM_TABLE.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {COUNTER_SIM_TABLE} \
+                 (k INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad BLOB)"
+            ),
+        ),
+        (
+            format!("{COUNTER_SIM_TABLE}_rows"),
+            format!(
+                "INSERT OR IGNORE INTO {COUNTER_SIM_TABLE} (k, n, pad) VALUES {}",
+                rows.join(", ")
+            ),
+        ),
+    ]
+}
+
+/// Add 1 to a random counter, in or out of a transaction.
+pub struct CounterIncrementWorkload;
+
+impl Workload for CounterIncrementWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::CounterIncrement {
+            key: rng.random_range(1..=COUNTER_SIM_ROWS),
+        })
+    }
+}
+
+/// Read all counters. `CounterIncrementsNotLost` checks the values.
+pub struct CounterReadWorkload;
+
+impl Workload for CounterReadWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, _rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::CounterRead)
+    }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
+}
+
+/// Compare the rows of `SCAN_SIM_TABLE` that several access paths return, using
+/// [`Operation::CompareScans`].
+pub struct ScanSimCompareWorkload;
+
+impl Workload for ScanSimCompareWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let (lo, hi) = scan_sim_key_range(rng);
+        Some(Operation::CompareScans { lo, hi })
+    }
+
+    fn checks_results(&self) -> bool {
+        true
     }
 }
 

@@ -217,7 +217,7 @@ mod savepoint_tests {
     // rowids after DELETE/ROLLBACK, diverging from SQLite's reuse behavior. This makes
     // differential rowid comparison invalid for auto-generated rowids.
     #[turso_macros::test]
-    pub fn named_savepoint_differential_fuzz(db: TempDatabase) {
+    fn named_savepoint_differential_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("named_savepoint_differential_fuzz");
 
         let limbo_conn = db.connect_limbo();

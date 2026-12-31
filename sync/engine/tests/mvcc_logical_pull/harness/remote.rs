@@ -11,6 +11,7 @@ use super::snapshot::Snapshot;
 use turso_core::SessionRole;
 
 pub struct Remote {
+    pub(super) mvcc: bool,
     conn: Arc<Connection>,
     pub(super) crypto: Option<turso_core::EncryptionContext>,
     db_path: PathBuf,
@@ -19,20 +20,30 @@ pub struct Remote {
 }
 
 impl Remote {
-    pub fn new(setup: &[&str]) -> Result<Arc<Self>> {
-        Self::create(setup, false, true)
+    pub(crate) fn new(setup: &[&str]) -> Result<Arc<Self>> {
+        Self::create(setup, true, false, true)
     }
 
-    pub fn new_encrypted(setup: &[&str]) -> Result<Arc<Self>> {
-        Self::create(setup, true, true)
+    pub(crate) fn new_encrypted(setup: &[&str]) -> Result<Arc<Self>> {
+        Self::create(setup, true, true, true)
     }
 
     /// A remote whose commits write plain frames with no portable changes.
-    pub fn without_portable_changes(setup: &[&str]) -> Result<Arc<Self>> {
-        Self::create(setup, false, false)
+    pub(crate) fn without_portable_changes(setup: &[&str]) -> Result<Arc<Self>> {
+        Self::create(setup, true, false, false)
     }
 
-    fn create(setup: &[&str], encrypted: bool, enabled: bool) -> Result<Arc<Self>> {
+    /// A remote in plain WAL mode, without MVCC.
+    pub(crate) fn new_wal(setup: &[&str]) -> Result<Arc<Self>> {
+        Self::create(setup, false, false, false)
+    }
+
+    fn create(
+        setup: &[&str],
+        mvcc: bool,
+        encrypted: bool,
+        portable_changes: bool,
+    ) -> Result<Arc<Self>> {
         let key = encrypted.then(|| turso_core::EncryptionKey::new_256([11; 32]));
         let crypto = key
             .as_ref()
@@ -53,12 +64,15 @@ impl Remote {
                 })),
         )?;
         let conn = db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
-        conn.execute("PRAGMA journal_mode = 'mvcc'")?;
-        conn.set_portable_logical_changes_enabled(enabled);
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = 'mvcc'")?;
+            conn.set_portable_logical_changes_enabled(portable_changes);
+        }
         for sql in setup {
             conn.execute(sql)?;
         }
         Ok(Arc::new(Self {
+            mvcc,
             conn,
             crypto,
             db_path,
@@ -67,11 +81,11 @@ impl Remote {
         }))
     }
 
-    pub fn bootstrap_replica(self: &Arc<Self>) -> Result<Replica> {
+    pub(crate) fn bootstrap_replica(self: &Arc<Self>) -> Result<Replica> {
         Replica::bootstrap(self.clone())
     }
 
-    pub fn execute_transaction(&self, statements: &[&str]) -> Result<()> {
+    pub(crate) fn execute_transaction(&self, statements: &[&str]) -> Result<()> {
         self.conn.execute("BEGIN")?;
         for sql in statements {
             self.conn.execute(sql)?;
@@ -80,7 +94,7 @@ impl Remote {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> Result<Snapshot> {
+    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         Snapshot::capture(&self.conn)
     }
 
@@ -107,8 +121,6 @@ impl Remote {
     }
 }
 
-/// Options for remotes and replicas. Custom types are on so that a test can
-/// use a schema that a replica opened with `DatabaseOpts::new()` cannot replay.
 pub fn database_opts() -> DatabaseOpts {
-    DatabaseOpts::new().with_custom_types(true)
+    DatabaseOpts::new()
 }

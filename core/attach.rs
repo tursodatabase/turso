@@ -10,7 +10,6 @@ use crate::storage::journal_mode;
 #[cfg(feature = "fs")]
 use crate::sync::atomic::Ordering;
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
 use crate::translate::{
     emitter::Resolver,
     expr::{sanitize_string, translate_expr},
@@ -26,7 +25,7 @@ use crate::{
 };
 
 /// Translate ATTACH statement
-pub fn translate_attach(
+pub(crate) fn translate_attach(
     expr: &Expr,
     resolver: &Resolver,
     db_name: &Expr,
@@ -34,6 +33,7 @@ pub fn translate_attach(
     program: &mut ProgramBuilder,
     connection: Arc<Connection>,
 ) -> Result<()> {
+    connection.dialect_ref().checks().validate_attach()?;
     if !connection.experimental_attach_enabled() {
         return Err(crate::LimboError::ParseError(
             "ATTACH is an experimental feature. Enable with --experimental-attach flag".to_string(),
@@ -67,7 +67,7 @@ pub fn translate_attach(
         Expr::Id(id) => {
             // For ATTACH, identifiers should be treated as filename strings
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
                 dest: arg_reg,
             });
         }
@@ -98,7 +98,7 @@ pub fn translate_attach(
             // For ATTACH, identifiers should be treated as name strings
             // Use normalize_ident to strip quotes from double-quoted identifiers
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
                 dest: arg_reg + 1,
             });
         }
@@ -120,25 +120,22 @@ pub fn translate_attach(
     // Call sqlite_attach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 3, // Result register (not used but required)
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(ScalarFunc::Attach),
-            arg_count: 3,
-            collation: CollationSeq::BINARY,
-        },
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 3), // Result register (not used but required)
+        func: crate::function::FuncCtx::new(Func::Scalar(ScalarFunc::Attach), 3),
     });
 
     Ok(())
 }
 
 /// Translate DETACH statement
-pub fn translate_detach(
+pub(crate) fn translate_detach(
     expr: &Expr,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: Arc<Connection>,
 ) -> Result<()> {
+    connection.dialect_ref().checks().validate_attach()?;
     if !connection.experimental_attach_enabled() {
         return Err(crate::LimboError::ParseError(
             "DETACH is an experimental feature. Enable with --experimental-attach flag".to_string(),
@@ -171,7 +168,7 @@ pub fn translate_detach(
             // For DETACH, identifiers should be treated as name strings
             // Use normalize_ident to strip quotes from double-quoted identifiers
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
                 dest: arg_reg,
             });
         }
@@ -183,13 +180,9 @@ pub fn translate_detach(
     // Call sqlite_detach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 1, // Result register (not used but required)
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(ScalarFunc::Detach),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 1), // Result register (not used but required)
+        func: crate::function::FuncCtx::new(Func::Scalar(ScalarFunc::Detach), 1),
     });
 
     Ok(())
@@ -446,6 +439,7 @@ impl Connection {
         reserved_space: Option<u8>,
         state: &mut AttachDatabaseState,
     ) -> IOResultOr<()> {
+        self.dialect_ref().checks().validate_attach()?;
         loop {
             match state {
                 AttachDatabaseState::Start => {
@@ -478,7 +472,6 @@ impl Connection {
 
                     let db_opts = DatabaseOpts::new()
                         .with_views(self.db.experimental_views_enabled())
-                        .with_custom_types(self.db.experimental_custom_types_enabled())
                         .with_index_method(self.db.experimental_index_method_enabled())
                         .with_vacuum(self.db.experimental_vacuum_enabled())
                         .with_without_rowid(self.db.experimental_without_rowid_enabled());
@@ -519,11 +512,11 @@ impl Connection {
                     }));
                 }
                 AttachDatabaseState::Init(init) => {
-                    let mut pager = Arc::new(crate::return_if_io!(init.db._init_nonblock(
+                    let mut pager = crate::return_if_io!(init.db._init_nonblock(
                         &mut init.init_st,
                         init.encryption_key.as_ref(),
                         None,
-                    )));
+                    ));
 
                     if !init.attached_is_fresh {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;
@@ -615,6 +608,15 @@ impl Connection {
                     };
                 }
                 AttachDatabaseState::Publish { alias, db, pager } => {
+                    // Another statement on this connection can attach the same
+                    // alias while this one waits for I/O after the check in
+                    // `Start`, so check again before publishing.
+                    if self.is_attached(alias) {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "database {alias} is already in use"
+                        ))
+                        .into());
+                    }
                     self.has_non_main_pagers.store(true, Ordering::Release);
                     let database_id = self
                         .attached_databases
@@ -636,6 +638,7 @@ impl Connection {
 
     // Detach a database by alias name
     pub(crate) fn detach_database(&self, alias: &str) -> Result<()> {
+        self.dialect_ref().checks().validate_attach()?;
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
@@ -651,9 +654,9 @@ impl Connection {
         // and get_pager_from_database_index read `attached_databases`, so we
         // must not hold the write lock during the rollback.
         let Some(database_id) = self.qualifiers.database_id(alias) else {
-            return Err(LimboError::InvalidArgument(format!(
-                "no such database: {alias}"
-            )));
+            return Err(LimboError::UndefinedDatabase {
+                name: alias.to_string(),
+            });
         };
         if database_id == MAIN_DB_ID || database_id == TEMP_DB_ID {
             return Err(LimboError::InvalidArgument(format!(

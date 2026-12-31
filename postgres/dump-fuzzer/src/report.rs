@@ -127,6 +127,8 @@ pub(crate) fn render(
         "grant",
         "revoke",
         "default_privileges",
+        "create_sequence",
+        "select",
         "set",
         "other",
     ]

@@ -1,0 +1,642 @@
+@database :memory:
+
+# Each schema expression is bound as SQLite's sqlite3ResolveSelfReference
+# binds it: the expression sees only its own table, and SQLite's rules for
+# CHECK constraints, generated columns, index expressions and partial index
+# WHERE clauses decide what it can contain. The tests check which table and
+# schema qualifiers, functions, parameters, subqueries, double-quoted strings
+# and rowid names each kind of expression accepts or refuses, and the error
+# that SQLite reports.
+
+test check-schema-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, CHECK(main.t.a>0));
+    INSERT INTO t VALUES(1,2);
+    SELECT a,b FROM t;
+}
+expect {
+    1|2
+}
+
+test check-temp-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, CHECK(temp.t.a>0));
+    INSERT INTO t VALUES(1,2);
+    SELECT a,b FROM t;
+}
+expect {
+    1|2
+}
+
+test virtual-column-aggregate {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (sum(a)>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+test virtual-column-count-star {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (count(*)>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+test virtual-column-window {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (row_number() OVER ()>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+test virtual-column-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (a>?));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    ^parameters prohibited in generated columns
+}
+
+test virtual-column-named-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (a>:p));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    ^parameters prohibited in generated columns
+}
+
+test virtual-column-other-tbl {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (u.x>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such column: u.x
+}
+
+test virtual-column-bad-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (zz.a>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such column: zz.a
+}
+
+test virtual-column-unknown-fn {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (nosuch(a)>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such function: nosuch
+}
+
+test virtual-column-temp-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (temp.t.a>0));
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such column: temp.t.a
+}
+
+test stored-column-aggregate {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (sum(a)>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+test stored-column-count-star {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (count(*)>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+test stored-column-window {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (row_number() OVER ()>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+test stored-column-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (a>?) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    ^parameters prohibited in generated columns
+}
+
+test stored-column-named-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (a>:p) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    ^parameters prohibited in generated columns
+}
+
+test stored-column-other-tbl {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (u.x>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such column: u.x
+}
+
+test stored-column-bad-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (zz.a>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such column: zz.a
+}
+
+test stored-column-unknown-fn {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (nosuch(a)>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such function: nosuch
+}
+
+test stored-column-temp-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT, c AS (temp.t.a>0) STORED);
+    INSERT INTO t(a,b) VALUES(1,2);
+    SELECT a,c FROM t;
+}
+expect error {
+    no such column: temp.t.a
+}
+
+test index-expression-rowid {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((rowid>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such column: rowid
+}
+
+test index-expression-oid-alias {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((_rowid_>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such column: _rowid_
+}
+
+test index-expression-subquery {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(((SELECT 1)>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    subqueries prohibited in index expressions
+}
+
+test index-expression-exists {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((EXISTS(SELECT 1)));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    subqueries prohibited in index expressions
+}
+
+test index-expression-in-select {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((a IN (SELECT 1)));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    subqueries prohibited in index expressions
+}
+
+test index-expression-aggregate {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((sum(a)>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+test index-expression-count-star {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((count(*)>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+test index-expression-window {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((row_number() OVER ()>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+test index-expression-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((a>?));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    parameters prohibited in index expressions
+}
+
+test index-expression-named-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((a>:p));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    parameters prohibited in index expressions
+}
+
+test index-expression-random {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((random()<>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    non-deterministic functions prohibited in index expressions
+}
+
+test index-expression-other-col {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((x>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such column: x
+}
+
+test index-expression-unknown-fn {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t((nosuch(a)>0));
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such function: nosuch
+}
+
+test partial-index-subquery {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE (SELECT 1)>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    subqueries prohibited in partial index WHERE clauses
+}
+
+test partial-index-exists {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE EXISTS(SELECT 1);
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    subqueries prohibited in partial index WHERE clauses
+}
+
+test partial-index-in-select {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE a IN (SELECT 1);
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    subqueries prohibited in partial index WHERE clauses
+}
+
+test partial-index-aggregate {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE sum(a)>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+test partial-index-count-star {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE count(*)>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+test partial-index-window {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE row_number() OVER ()>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+test partial-index-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE a>?;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    parameters prohibited in partial index WHERE clauses
+}
+
+test partial-index-named-param {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE a>:p;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    parameters prohibited in partial index WHERE clauses
+}
+
+test partial-index-random {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE random()<>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    non-deterministic functions prohibited in partial index WHERE clauses
+}
+
+test partial-index-date-const {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE date('2020-01-01')<>'';
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
+test partial-index-other-col {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE x>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such column: x
+}
+
+test partial-index-other-tbl {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE u.x>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such column: u.x
+}
+
+test partial-index-bad-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE zz.a>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such column: zz.a
+}
+
+test partial-index-unknown-fn {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE nosuch(a)>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect error {
+    no such function: nosuch
+}
+
+test partial-index-temp-qual {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    CREATE INDEX i ON t(b) WHERE temp.t.a>0;
+    INSERT INTO t VALUES(3,4);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
+# A partial index WHERE clause that names the rowid reads it from the row that
+# the statement writes.
+test partial-index-rowid-writes {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);
+    CREATE INDEX i ON t(a) WHERE main.t.rowid>1 AND id<100;
+    CREATE UNIQUE INDEX u ON t(b) WHERE t.oid>2;
+    CREATE TABLE s(x);
+    INSERT INTO s VALUES(1),(2);
+    INSERT INTO t VALUES(1,10,1),(2,20,2),(3,30,3);
+    UPDATE t SET a=a+s.x FROM s WHERE t.id=s.x;
+    UPDATE t SET id=id+200 WHERE id=2;
+    INSERT INTO t(a,b) VALUES(5,3) ON CONFLICT DO NOTHING;
+    INSERT INTO t VALUES(4,5,3) ON CONFLICT(b) WHERE oid>2 DO UPDATE SET b=excluded.b+10, id=50;
+    SELECT * FROM t ORDER BY id;
+    SELECT id,a FROM t INDEXED BY i WHERE a>0 AND rowid>1 AND id<100 ORDER BY a;
+    DELETE FROM t WHERE id=50;
+    PRAGMA integrity_check;
+}
+expect {
+    1|11|1
+    50|30|13
+    202|22|2
+    50|30
+    ok
+}
+
+# A double-quoted name that matches no column is a string in a schema
+# expression. SQLite does this for a stored schema whatever its DQS settings
+# are (resolve.c areDoubleQuotedStringsEnabled), and for a new one when DQS is
+# on for DDL, which is its library default. Turso has no DDL setting, so it
+# always does it.
+@skip-if sqlite "the sqlite3 CLI turns off double-quoted strings, which the SQLite library allows in DDL by default"
+test check-double-quoted-string {
+    CREATE TABLE t(a TEXT, CHECK(a != "x"));
+    INSERT INTO t VALUES(1);
+    SELECT * FROM t;
+    INSERT INTO t VALUES('x');
+}
+expect error {
+    CHECK constraint failed
+}
+
+@skip-if sqlite "the sqlite3 CLI turns off double-quoted strings, which the SQLite library allows in DDL by default"
+test partial-index-double-quoted-string {
+    CREATE TABLE p(a TEXT, b INT);
+    CREATE INDEX pi ON p(b) WHERE a != "z";
+    INSERT INTO p VALUES('y', 1), ('z', 2);
+    SELECT b FROM p INDEXED BY pi WHERE a != 'z' AND b > 0;
+    PRAGMA integrity_check;
+}
+expect {
+    1
+    ok
+}
+
+@skip-if sqlite "the sqlite3 CLI turns off double-quoted strings, which the SQLite library allows in DDL by default"
+test generated-column-double-quoted-string {
+    CREATE TABLE g(a TEXT, b TEXT AS (a || "s"));
+    INSERT INTO g(a) VALUES('x');
+    SELECT * FROM g;
+}
+expect {
+    x|xs
+}
+
+@skip-if sqlite "the sqlite3 CLI turns off double-quoted strings, which the SQLite library allows in DDL by default"
+test expression-index-double-quoted-string {
+    CREATE TABLE e(a TEXT);
+    CREATE INDEX ei ON e(a || "s");
+    INSERT INTO e VALUES('x');
+    SELECT a FROM e INDEXED BY ei WHERE a || 's' = 'xs';
+    PRAGMA integrity_check;
+}
+expect {
+    x
+    ok
+}
+
+# In a STRICT table, a column named rowid hides the rowid, so its CHECK
+# compares TEXT with TEXT.
+test strict-check-rowid-column {
+    CREATE TABLE t(a TEXT, rowid TEXT, CHECK(rowid > 'm')) STRICT;
+    INSERT INTO t VALUES('x','z');
+    SELECT * FROM t;
+}
+expect {
+    x|z
+}
+
+test strict-check-rowid-column-fails {
+    CREATE TABLE t(a TEXT, rowid TEXT, CHECK(rowid > 'm')) STRICT;
+    INSERT INTO t VALUES('x','a');
+}
+expect error {
+    CHECK constraint failed: rowid > 'm'
+}

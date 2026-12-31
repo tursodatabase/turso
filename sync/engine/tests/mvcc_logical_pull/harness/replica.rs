@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use genawaiter::GeneratorState;
 use tempfile::TempDir;
-use turso_core::{Database, DatabaseOpts, OpenOptions, PlatformIO, IO};
-use turso_sqlite::SqliteDialect;
+use turso_core::{Connection, DatabaseOpts, PlatformIO, IO};
 use turso_sync_engine::database_sync_engine::{DatabaseSyncEngine, DatabaseSyncEngineOpts};
 use turso_sync_engine::database_sync_operations::SyncEngineIoStats;
 use turso_sync_engine::types::{Coro, DatabaseSyncEngineProtocolVersion};
@@ -28,7 +27,7 @@ impl Replica {
         )
     }
 
-    pub fn open(
+    pub(crate) fn open(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         db_opts: DatabaseOpts,
@@ -36,7 +35,7 @@ impl Replica {
         Self::open_with_options(dir, server, replica_opts(db_opts))
     }
 
-    pub fn open_encrypted(
+    pub(crate) fn open_encrypted(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         local_key: Option<[u8; 32]>,
@@ -44,7 +43,7 @@ impl Replica {
         Self::open_encrypted_with_io(dir, server, local_key, Arc::new(PlatformIO::new()?))
     }
 
-    pub fn open_encrypted_with_io(
+    pub(crate) fn open_encrypted_with_io(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         local_key: Option<[u8; 32]>,
@@ -54,7 +53,7 @@ impl Replica {
         Self::open_encrypted_at_path(dir, server, local_key, io, &db_path)
     }
 
-    pub fn open_encrypted_at_path(
+    pub(crate) fn open_encrypted_at_path(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         local_key: Option<[u8; 32]>,
@@ -106,55 +105,53 @@ impl Replica {
         })
     }
 
-    pub fn open_existing(
-        dir: &Arc<TempDir>,
-        server: InProcessServer,
-        db_opts: DatabaseOpts,
-    ) -> Result<Self> {
-        let db_path = dir.path().join("replica.db").to_string_lossy().into_owned();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new()?);
-        let server = SyncEngineIoStats::new(Arc::new(server));
-        let main_db = Database::open(
-            io.clone(),
-            &db_path,
-            OpenOptions::new(Arc::new(SqliteDialect)).db_opts(db_opts),
-        )?;
-        let engine = drive(&io, async |coro| {
-            DatabaseSyncEngine::open_db(coro, io.clone(), server, main_db, replica_opts(db_opts))
-                .await
-        })?;
-        Ok(Self {
-            io,
-            engine,
-            _dir: dir.clone(),
-        })
-    }
-
-    pub fn pull(&self) -> Result<()> {
+    pub(crate) fn pull(&self) -> Result<()> {
         drive(&self.io, async |coro| {
             self.engine.pull_changes_from_remote(coro).await
         })
     }
 
-    pub fn is_mvcc(&self) -> bool {
+    /// Pulls, and calls `on_yield` each time the pull returns control to its caller, as the SDK
+    /// does when the pull waits for IO or for a lock. Returns how many times that happened.
+    pub(crate) fn pull_calling_on_yield(&self, mut on_yield: impl FnMut()) -> (usize, Result<()>) {
+        let mut generator = genawaiter::sync::Gen::new(|co| async move {
+            let coro: Coro<()> = co.into();
+            self.engine.pull_changes_from_remote(&coro).await
+        });
+        let mut yields = 0;
+        loop {
+            match generator.resume_with(Ok(())) {
+                GeneratorState::Yielded(_) => {
+                    yields += 1;
+                    on_yield();
+                    if let Err(error) = self.io.step() {
+                        return (yields, Err(error.into()));
+                    }
+                }
+                GeneratorState::Complete(result) => return (yields, result),
+            }
+        }
+    }
+
+    pub(crate) fn is_mvcc(&self) -> bool {
         drive(&self.io, async |coro| self.engine.connect_rw(coro).await)
             .unwrap()
             .mv_store()
             .is_some()
     }
 
-    pub fn execute(&self, sql: &str) -> Result<()> {
+    pub(crate) fn execute(&self, sql: &str) -> Result<()> {
         let conn = drive(&self.io, async |coro| self.engine.connect_rw(coro).await)?;
         conn.execute(sql)?;
         Ok(())
     }
 
-    pub fn pull_with_tampered_staging(&self) -> Result<()> {
+    pub(crate) fn pull_with_tampered_staging(&self) -> Result<()> {
         self.pull_with_tampered_staging_at(Some(40))
     }
 
     // None corrupts the final nonce byte, after all preceding records/chunks.
-    pub fn pull_with_tampered_staging_at(&self, offset: Option<usize>) -> Result<()> {
+    pub(crate) fn pull_with_tampered_staging_at(&self, offset: Option<usize>) -> Result<()> {
         drive(&self.io, async |coro| {
             let changes = self.engine.wait_changes_from_remote(coro).await?;
             let path = self._dir.path().join("replica.db-changes");
@@ -166,9 +163,21 @@ impl Replica {
         })
     }
 
-    pub fn snapshot(&self) -> Result<Snapshot> {
-        let conn = drive(&self.io, async |coro| self.engine.connect_rw(coro).await)?;
-        Snapshot::capture(&conn)
+    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
+        Snapshot::capture(&self.connect()?)
+    }
+
+    pub(crate) fn connect(&self) -> Result<Arc<Connection>> {
+        drive(&self.io, async |coro| self.engine.connect_rw(coro).await)
+    }
+
+    /// How many local changes are waiting to be pushed.
+    pub(crate) fn pending_local_changes(&self) -> Result<i64> {
+        drive(&self.io, async |coro| self.engine.stats(coro).await).map(|s| s.cdc_operations)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        drive(&self.io, async |coro| self.engine.checkpoint(coro).await)
     }
 }
 
@@ -190,6 +199,7 @@ fn replica_opts(db_opts: DatabaseOpts) -> DatabaseSyncEngineOpts {
         pull_bytes_threshold: None,
         pull_parallel_requests: None,
         logical_mvcc_pull: None,
+        busy_timeout: turso_sync_engine::database_sync_engine::DEFAULT_SYNC_BUSY_TIMEOUT,
     }
 }
 

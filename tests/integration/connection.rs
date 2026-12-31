@@ -155,10 +155,15 @@ fn test_search_path_decides_where_names_are_looked_up_and_created() {
     assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM aux.u"), 0);
 
     conn.set_search_path(Some(vec!["missing".to_string()]));
-    let Err(LimboError::ParseError(message)) = conn.execute("CREATE TABLE v(z INTEGER)") else {
-        panic!("CREATE without a namespace needs a database in the search path");
-    };
-    assert_eq!(message, "no schema has been selected to create in");
+    let error = conn.execute("CREATE TABLE v(z INTEGER)").unwrap_err();
+    assert!(
+        matches!(error, LimboError::NoSchemaToCreateIn),
+        "CREATE without a namespace needs a database in the search path: {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "no schema has been selected to create in"
+    );
     conn.execute("DROP TABLE IF EXISTS t").unwrap();
 
     conn.set_search_path(None);
@@ -297,6 +302,66 @@ fn test_prepared_insert_checks_constraints_after_ignore_check_constraints_off() 
 
     let err = stmt.run_ignore_rows().unwrap_err().to_string();
     assert!(err.contains("CHECK constraint failed"), "got: {err}");
+}
+
+/// SQLite expires the prepared statements after a flag PRAGMA. An INSERT
+/// prepared before `PRAGMA count_changes = ON` must return the number of
+/// inserted rows, as an INSERT prepared after the PRAGMA does.
+#[test]
+fn test_prepared_insert_returns_change_count_after_count_changes_on() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn = open_connection(&db_path);
+
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    let mut stmt = conn.prepare("INSERT INTO t1 VALUES (1)").unwrap();
+    conn.execute("PRAGMA count_changes = ON").unwrap();
+
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}
+
+/// SQLite expires the prepared statements when a flag PRAGMA runs, not when
+/// the PRAGMA is prepared. An INSERT prepared before `PRAGMA count_changes =
+/// ON` keeps its program while the PRAGMA is only prepared. After the PRAGMA
+/// runs, the INSERT prepares again and returns the count.
+#[test]
+fn test_prepared_insert_keeps_its_program_until_count_changes_pragma_runs() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn = open_connection(&db_path);
+
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    let mut insert = conn.prepare("INSERT INTO t1 VALUES (1)").unwrap();
+    let mut pragma = conn.prepare("PRAGMA count_changes = ON").unwrap();
+
+    assert!(insert.run_collect_rows().unwrap().is_empty());
+
+    pragma.run_ignore_rows().unwrap();
+    insert.reset().unwrap();
+    assert_eq!(
+        insert.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
+/// A DELETE without WHERE that was prepared before `PRAGMA require_where =
+/// ON` must fail as a DELETE prepared after the PRAGMA does, and it must not
+/// delete rows.
+#[test]
+fn test_prepared_delete_without_where_fails_after_require_where_on() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn = open_connection(&db_path);
+
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1)").unwrap();
+    let mut stmt = conn.prepare("DELETE FROM t1").unwrap();
+    conn.execute("PRAGMA require_where = ON").unwrap();
+
+    let err = stmt.run_ignore_rows().unwrap_err().to_string();
+    assert!(err.contains("DELETE without a WHERE clause"), "got: {err}");
+    assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM t1"), 1);
 }
 
 #[test]

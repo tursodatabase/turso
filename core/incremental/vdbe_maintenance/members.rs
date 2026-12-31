@@ -19,8 +19,8 @@
 //!
 //! [`dag::KeyColumn::ambiguous`]: crate::incremental::dag::KeyColumn::ambiguous
 
+use super::operator_table_and_index;
 use crate::function::{Func, FuncCtx, ScalarFunc};
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -38,7 +38,7 @@ pub(super) struct MemberTable {
     index_cursor_id: usize,
     index_name: String,
     /// Number of primary-key columns.
-    pub(super) key_width: usize,
+    key_width: usize,
 }
 
 impl MemberTable {
@@ -49,22 +49,8 @@ impl MemberTable {
         view_name: &str,
         table_name: &str,
     ) -> Result<Self> {
-        let table = schema
-            .get_btree_table(NamespaceId::ROOT, table_name)
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "member table {table_name} of materialized view {view_name} not found"
-                ))
-            })?;
-        let index = schema
-            .get_indices(NamespaceId::ROOT, table_name)
-            .next()
-            .cloned()
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "member table {table_name} of materialized view {view_name} has no index"
-                ))
-            })?;
+        let (table, index) =
+            operator_table_and_index(schema, "member table", table_name, view_name)?;
         let key_width = table.columns().len() - 1;
         if index.columns.len() != key_width {
             return Err(LimboError::InternalError(format!(
@@ -87,7 +73,7 @@ impl MemberTable {
             table_name: table_name.to_string(),
             table_cursor_id,
             index_cursor_id,
-            index_name: index.name.clone(),
+            index_name: index.name.as_str().to_string(),
             key_width,
         })
     }
@@ -140,13 +126,9 @@ pub(super) fn emit_member_columns(
     for column in 0..width {
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg: values_start + column,
-            dest: dest + width + column,
-            func: FuncCtx {
-                func: Func::Scalar(ScalarFunc::Typeof),
-                arg_count: 1,
-                collation: CollationSeq::BINARY,
-            },
+            start_reg: crate::vdbe::insn::to_u32(values_start + column),
+            dest: crate::vdbe::insn::to_u32(dest + width + column),
+            func: FuncCtx::new(Func::Scalar(ScalarFunc::Typeof), 1),
         });
     }
     emit_exact_value_record(program, values_start, width, dest + 2 * width);
@@ -273,7 +255,7 @@ pub(super) fn emit_add_to_member(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: table.table_cursor_id,
-        table_name: table.table_name.clone(),
+        table_name: table.table_name.as_str().into(),
         is_part_of_update: true,
     });
     program.emit_insn(Insn::Goto {
@@ -297,12 +279,8 @@ pub(super) fn emit_add_to_member(
         cursor: table.table_cursor_id,
         key_reg: rowid_reg,
         record_reg,
-        flag: InsertFlags(
-            InsertFlags::REQUIRE_SEEK
-                | InsertFlags::SKIP_LAST_ROWID
-                | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-        ),
-        table_name: table.table_name.clone(),
+        flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
+        table_name: table.table_name.as_str().into(),
     });
     // An existing row keeps its index entry.
     program.emit_insn(Insn::IfNot {
@@ -319,7 +297,7 @@ pub(super) fn emit_add_to_member(
         start_reg: to_u32(row_start),
         count: to_u32(key_width + 1),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.index_name.clone()),
+        index_name: Some(table.index_name.as_str().into()),
         affinity_str: None,
     });
     program.emit_insn(Insn::IdxInsert {
@@ -337,7 +315,7 @@ pub(super) fn emit_add_to_member(
 /// `first_column..first_column + count` into registers from `dest`. With a
 /// whole class as the prefix, that is the member the class shows: the
 /// smallest under BINARY. Jump to `none_label` when no member has the prefix.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_first_member(
     program: &mut ProgramBuilder,
     table: &MemberTable,

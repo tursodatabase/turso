@@ -1,0 +1,58 @@
+# Refuses untyped expression nodes in the optimizer and in code generation.
+#
+# These steps run after the typer. If a typed statement has an untyped node, code generation panics.
+#
+# AND, OR, NOT and NULL are allowed. Keep this rule the same as `is_untyped_node` in
+# core/translate/expr/typed.rs.
+#
+# The rule does not see nodes that a function in another directory builds. In a debug build,
+# `debug_assert_no_untyped_nodes` finds those in the optimized plan.
+#
+# If a typed statement never emits the node, write the reason above it, and then this line:
+#   // ast-grep-ignore: no-untyped-node-after-typing
+id: no-untyped-node-after-typing
+language: rust
+severity: error
+message: "Do not build an untyped node here. Code generation panics on it in a typed statement. Reuse a node that the typer made, or remove the term. See scripts/lint/rules/no-untyped-node-after-typing.yml."
+files:
+  - core/translate/optimizer/**/*.rs
+  - core/translate/emitter/**/*.rs
+  - core/translate/main_loop/**/*.rs
+  - core/translate/aggregation.rs
+  - core/translate/group_by.rs
+  - core/translate/order_by.rs
+  - core/translate/window.rs
+rule:
+  all:
+    # Patterns in a match are other kinds, so they are allowed.
+    - any:
+        - kind: call_expression
+          has:
+            field: function
+            regex: (^|::)Expr::[A-Z]\w*$
+        - kind: struct_expression
+          has:
+            field: name
+            regex: (^|::)Expr::[A-Z]\w*$
+    # Code generation accepts these nodes in a typed statement.
+    - not:
+        any:
+          - has:
+              field: function
+              regex: &accepted ::(Typed|Column|RowId|Register|SubqueryResult|AggregateOfEnclosingQuery|IsNull|NotNull)$
+          - has:
+              field: name
+              regex: *accepted
+    - not:
+        kind: call_expression
+        has:
+          field: arguments
+          has:
+            regex: ^(\w+::)*(Operator::(And|Or)|UnaryOperator::Not|Literal::Null)$
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests?$

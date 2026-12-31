@@ -33,6 +33,7 @@ unsafe impl Send for ArenaBuffer {}
 crate::assert::assert_send_sync!(ArenaBuffer);
 
 impl ArenaBuffer {
+    #[turso_macros::spec(requires: len <= arena.slot_size)]
     fn new(arena: Arc<Arena>, ptr: NonNull<u8>, len: usize, arena_id: u32, slot_idx: u32) -> Self {
         ArenaBuffer {
             arena,
@@ -56,7 +57,7 @@ impl ArenaBuffer {
 
     /// The requested size of the allocation, the actual size of the underlying buffer is rounded up to
     /// the arena's slot_size (and in practice is always `<= slot_size` for pooled buffers).
-    pub const fn logical_len(&self) -> usize {
+    pub(crate) const fn logical_len(&self) -> usize {
         self.len
     }
     pub fn as_slice(&self) -> &[u8] {
@@ -127,7 +128,7 @@ impl BufferPool {
     /// 3MB Default size for each `Arena`. Any higher and
     /// it will fail to register the second arena with io_uring due
     /// to `RL_MEMLOCK` limit for un-privileged processes being 8MB total.
-    pub const DEFAULT_ARENA_SIZE: usize = 3 * 1024 * 1024;
+    pub(crate) const DEFAULT_ARENA_SIZE: usize = 3 * 1024 * 1024;
     /// 1MB size For testing/CI
     pub const TEST_ARENA_SIZE: usize = 1024 * 1024;
     /// 4KB default page_size
@@ -166,12 +167,28 @@ impl BufferPool {
         inner.get_db_page_buffer()
     }
 
+    /// Request a `Buffer` the size of the `db_page_size`, as
+    /// [`BufferPool::get_page`] does, with all its bytes set to zero.
+    #[inline]
+    pub(super) fn get_zeroed_page(&self) -> Buffer {
+        let inner = self.inner_mut();
+        inner.get_zeroed_db_page_buffer()
+    }
+
     /// Request a `Buffer` for use with a WAL frame,
     /// `[Database::page_size] + `WAL_FRAME_HEADER_SIZE`
     #[inline]
     pub fn get_wal_frame(&self) -> Buffer {
         let inner = self.inner_mut();
         inner.get_wal_frame_buffer()
+    }
+
+    /// Request a `Buffer` for a WAL frame, as [`BufferPool::get_wal_frame`]
+    /// does, that holds `header` and then `page`.
+    #[inline]
+    pub(super) fn get_wal_frame_from(&self, header: &[u8], page: &[u8]) -> Buffer {
+        let inner = self.inner_mut();
+        inner.get_wal_frame_buffer_from(header, page)
     }
 
     #[inline]
@@ -231,7 +248,7 @@ impl BufferPool {
 
 impl PoolInner {
     #[inline]
-    pub fn get_db_page_size(&self) -> usize {
+    fn get_db_page_size(&self) -> usize {
         *(self
             .db_page_size
             .get()
@@ -269,12 +286,55 @@ impl PoolInner {
             .unwrap_or_else(|| Buffer::new_temporary(db_page_size))
     }
 
+    fn get_zeroed_db_page_buffer(&mut self) -> Buffer {
+        let db_page_size = self.get_db_page_size();
+        // A slot of the arena keeps the bytes of its last page, so it is set
+        // to zero here. When the arena is full, new_temporary_zeroed sets
+        // only a reused buffer to zero: a new one is zero when allocated.
+        match self
+            .page_arena
+            .as_ref()
+            .and_then(|arena| Arena::try_alloc(arena, db_page_size))
+        {
+            Some(buffer) => {
+                buffer.as_mut_slice().fill(0);
+                buffer
+            }
+            None => Buffer::new_temporary_zeroed(db_page_size),
+        }
+    }
+
     fn get_wal_frame_buffer(&mut self) -> Buffer {
         let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
         self.wal_frame_arena
             .as_ref()
             .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
             .unwrap_or_else(|| Buffer::new_temporary(len))
+    }
+
+    fn get_wal_frame_buffer_from(&mut self, header: &[u8], page: &[u8]) -> Buffer {
+        let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
+        turso_assert!(
+            header.len() + page.len() == len,
+            "WAL frame parts must fill the frame",
+            { "header_len": header.len(), "page_len": page.len(), "frame_len": len }
+        );
+        // A large transaction can use all the slots of the arena. A new
+        // temporary buffer is then built from the two parts instead of a
+        // buffer of zeros that the two copies write over.
+        match self
+            .wal_frame_arena
+            .as_ref()
+            .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
+        {
+            Some(buffer) => {
+                let (header_bytes, page_bytes) = buffer.as_mut_slice().split_at_mut(header.len());
+                header_bytes.copy_from_slice(header);
+                page_bytes.copy_from_slice(page);
+                buffer
+            }
+            None => Buffer::new_temporary_from(header, page),
+        }
     }
 
     /// Allocate a new arena for the pool to use
@@ -405,10 +465,19 @@ impl Arena {
     }
 
     /// Allocate a `Buffer` large enough for logical length `size`.
-    pub fn try_alloc(arena: &Arc<Arena>, size: usize) -> Option<Buffer> {
+    fn try_alloc(arena: &Arc<Arena>, size: usize) -> Option<Buffer> {
         if size > arena.slot_size {
             // The buffer pool only supports single-slot allocations. Larger requests fall back to
             // temporary heap buffers via the caller.
+            return None;
+        }
+        // When the cache holds more pages than the arena has slots, each page
+        // read asks a full arena for a slot. `alloc_one` then reads all the
+        // words of the bitmap before it fails, and the count of allocated
+        // slots gives the same result without the scan. While another thread
+        // frees a slot, the count can be one too high. The caller then uses a
+        // temporary buffer, as it does when the arena is full.
+        if arena.allocated_slots.load(Ordering::Acquire) >= arena.free_slots.n_slots() as usize {
             return None;
         }
         let first_idx = arena.free_slots.alloc_one()?;
@@ -425,7 +494,7 @@ impl Arena {
     }
 
     /// Mark all relevant slots that include `size` starting at `slot_idx` as free.
-    pub fn free(&self, slot_idx: u32, size: usize) {
+    fn free(&self, slot_idx: u32, size: usize) {
         turso_assert!(
             size <= self.slot_size,
             "pooled buffers must not exceed one slot"
@@ -480,7 +549,7 @@ mod arena {
     }
 
     #[cfg(target_os = "linux")]
-    pub unsafe fn advise_huge_pages(ptr: *mut c_void, len: usize) {
+    pub(super) unsafe fn advise_huge_pages(ptr: *mut c_void, len: usize) {
         libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
     }
 
@@ -1836,5 +1905,30 @@ mod tests {
             }
         }
         panic!("no mapping in /proc/self/smaps holds {addr:#x}");
+    }
+}
+
+#[cfg(test)]
+mod arena_slot_tests {
+    use super::*;
+    use crate::io::MemoryIO;
+
+    /// A full arena gives no slot, so the pool gives temporary buffers, and a
+    /// slot that is freed can be taken again.
+    #[test]
+    fn full_arena_gives_a_slot_again_after_a_free() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+        let slots = BufferPool::TEST_ARENA_SIZE / 4096;
+
+        let mut pages: Vec<Buffer> = (0..slots).map(|_| pool.get_page()).collect();
+        assert!(pages.iter().all(Buffer::is_pooled));
+        assert!(!pool.get_page().is_pooled());
+
+        pages.pop();
+        let page = pool.get_page();
+        assert!(page.is_pooled());
+        assert!(!pool.get_page().is_pooled());
     }
 }

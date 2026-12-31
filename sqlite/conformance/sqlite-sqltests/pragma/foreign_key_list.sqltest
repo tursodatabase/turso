@@ -26,6 +26,28 @@ expect {
 }
 
 @cross-check-integrity
+test pragma-foreign-key-list-implicit-parent-key-is-null {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE pair(a, b, PRIMARY KEY(a, b));
+    CREATE TABLE child(
+        x REFERENCES parent,
+        y REFERENCES parent(id),
+        a,
+        b,
+        FOREIGN KEY(a, b) REFERENCES pair
+    );
+    SELECT id, seq, "table", "from", quote("to")
+      FROM pragma_foreign_key_list('child')
+     ORDER BY id, seq;
+}
+expect {
+    0|0|pair|a|NULL
+    0|1|pair|b|NULL
+    1|0|parent|y|'id'
+    2|0|parent|x|NULL
+}
+
+@cross-check-integrity
 test pragma-foreign-key-list-equals-syntax {
     CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
     CREATE TABLE child(

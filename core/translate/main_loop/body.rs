@@ -22,7 +22,7 @@ enum LoopEmitTarget {
 }
 
 /// Emits the select-loop body.
-pub struct LoopBodyEmitter;
+pub(crate) struct LoopBodyEmitter;
 
 /// Internal state for loop-body emission.
 ///
@@ -37,7 +37,7 @@ struct LoopBody<'prog, 'ctx, 'plan> {
 }
 
 impl LoopBodyEmitter {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         plan: &'a SelectPlan,
@@ -141,7 +141,7 @@ fn emit_loop_source<'a>(
                 row_source,
                 registers,
                 ..
-            } = t_ctx.meta_group_by.as_ref().unwrap();
+            } = t_ctx.meta_group_by.as_deref().unwrap();
 
             let start_reg = registers.reg_group_by_source_cols_start;
             let mut cur_reg = start_reg;
@@ -243,18 +243,14 @@ fn emit_loop_source<'a>(
                 let loop_end = t_ctx
                     .label_main_loop_end
                     .expect("simple min/max requires the main-loop end label");
-                let label_on_null = if matches!(min_max.func, crate::function::AggFunc::Min) {
-                    // Ascending index order places NULLs first. Keep scanning until
-                    // the first non-NULL value, then jump straight to AggFinal.
-                    let label_on_null = program.allocate_label();
-                    program.emit_insn(Insn::IsNull {
-                        reg: expr_reg,
-                        target_pc: label_on_null,
-                    });
-                    Some(label_on_null)
-                } else {
-                    None
-                };
+                // MIN and MAX ignore NULLs, and the scan can reach NULLs before any value: where
+                // they are depends on the NULL order of the index and on the scan direction. Keep
+                // scanning until the first non-NULL value, then jump straight to AggFinal.
+                let label_on_null = program.allocate_label();
+                program.emit_insn(Insn::IsNull {
+                    reg: expr_reg,
+                    target_pc: label_on_null,
+                });
 
                 program.emit_insn(Insn::AggStep {
                     data: Box::new(AggStepData {
@@ -262,7 +258,7 @@ fn emit_loop_source<'a>(
                         col: expr_reg,
                         delimiter: 0,
                         func: crate::function::AccumulatorFunc::Agg(min_max.func.clone()),
-                        collation: min_max.collation,
+                        collation: min_max.collation.clone(),
                         minmax_keeps_best_reg: None,
                     }),
                 });
@@ -270,9 +266,7 @@ fn emit_loop_source<'a>(
                     target_pc: loop_end,
                 });
 
-                if let Some(label_on_null) = label_on_null {
-                    program.preassign_label_to_next_insn(label_on_null);
-                }
+                program.preassign_label_to_next_insn(label_on_null);
                 return Ok(());
             }
 
@@ -292,19 +286,14 @@ fn emit_loop_source<'a>(
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
                     let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
+                    translate_jump_if_not_true(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
-                        filter_reg,
+                        ConditionKind::Operand,
+                        label,
                         &t_ctx.resolver,
                     )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
                     Some(label)
                 } else {
                     None
@@ -380,7 +369,7 @@ fn emit_loop_source<'a>(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(Cow::Owned(column.clone()), *reg, false);
+                    .cache_expr_reg(Cow::Owned(column.clone()), *reg);
             }
 
             if let Some(label) = label_emit_nonagg_only_once {
@@ -479,6 +468,9 @@ fn condition_operands_are_available(
 ) -> Result<bool> {
     let mut ok = true;
     walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if e.is_aggregate_of_enclosing_query() {
+            return Ok(WalkControl::SkipChildren);
+        }
         if let Expr::SubqueryResult { .. } = e {
             if !allowed.contains_all_set_bits_of(&table_mask_from_expr(
                 e,
@@ -494,7 +486,7 @@ fn condition_operands_are_available(
         };
         if resolver
             .resolve_cached_expr_reg(e)
-            .is_some_and(|(reg, ..)| payload_regs.contains(&reg))
+            .is_some_and(|reg| payload_regs.contains(&reg))
         {
             return Ok(WalkControl::SkipChildren);
         }
@@ -519,7 +511,7 @@ fn condition_operands_are_available(
 /// Filters applicable WHERE terms (non-ON, non-consumed), optionally restricted to
 /// the ones whose columns are readable here when a Gosub wraps inner tables. Then
 /// either enters the inner-loop subroutine via Gosub or calls `emit_loop` directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
@@ -629,15 +621,14 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         }
         conditions.push(condition);
     }
-    for cond in conditions {
-        super::conditions::emit_where_term(
-            program,
-            &plan.table_references,
-            cond,
-            skip_label,
-            &t_ctx.resolver,
-        )?;
-    }
+    super::conditions::emit_where_terms(
+        program,
+        &plan.table_references,
+        conditions.into_iter(),
+        skip_label,
+        || true,
+        &t_ctx.resolver,
+    )?;
 
     if let Some((reg, label)) = gosub {
         program.emit_insn(Insn::Gosub {

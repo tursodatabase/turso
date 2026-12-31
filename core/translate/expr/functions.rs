@@ -1,14 +1,14 @@
 use super::*;
-use crate::namespace::NamespaceId;
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::translate::roles;
-use crate::translate::sequence::emit_sequence_descriptor_literals;
+use crate::translate::sequence::emit_backing_table_row_insert;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, InsertFlags, RegisterOrLiteral};
+use crate::vdbe::insn::RegisterOrLiteral;
 
 /// The base logic for translating LIKE and GLOB expressions.
 /// The logic for handling "NOT LIKE" is different depending on whether the expression
 /// is a conditional jump or not. This is why the caller handles the "NOT LIKE" behavior;
-/// see [translate_condition_expr] and [translate_expr] for implementations.
+/// see [translate_condition] and [translate_expr] for implementations.
 pub(super) fn translate_like_base(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -28,34 +28,30 @@ pub(super) fn translate_like_base(
     };
     match op {
         ast::LikeOperator::Like | ast::LikeOperator::Glob => {
-            let arg_count = if escape.is_some() { 3 } else { 2 };
-            let start_reg = program.alloc_registers(arg_count);
-            let mut constant_mask = 0;
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            if arg_count == 3 {
-                if let Some(escape) = escape {
-                    translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
-                }
-            }
-            if matches!(rhs.as_ref(), ast::Expr::Literal(_)) {
-                program.mark_last_insn_constant();
-                constant_mask = 1;
-            }
-            let func = match op {
-                ast::LikeOperator::Like => ScalarFunc::Like,
-                ast::LikeOperator::Glob => ScalarFunc::Glob,
+            let (func, name) = match op {
+                ast::LikeOperator::Like => (ScalarFunc::Like, "LIKE"),
+                ast::LikeOperator::Glob => (ScalarFunc::Glob, "GLOB"),
                 _ => unreachable!(),
             };
+            let arg_count = if escape.is_some() { 3 } else { 2 };
+            // As in SQLite, `x GLOB y ESCAPE z` is the call glob(y, x, z), so it has
+            // the same argument count check as the function.
+            if !func.arities().contains(&(arg_count as i32)) {
+                crate::bail_parse_error!("wrong number of arguments to function {name}()");
+            }
+            let start_reg = program.alloc_registers(arg_count);
+            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
+            // translate_expr moves a literal pattern to the init block itself.
+            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
+            if let Some(escape) = escape {
+                translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
+            }
+            let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
             program.emit_insn(Insn::Function {
                 constant_mask,
-                start_reg,
-                dest: target_register,
-                func: FuncCtx {
-                    func: Func::Scalar(func),
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(start_reg),
+                dest: crate::vdbe::insn::to_u32(target_register),
+                func: FuncCtx::new(Func::Scalar(func), arg_count),
             });
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -72,7 +68,7 @@ pub(super) fn translate_like_base(
             }
             let func = resolver.resolve_function("regexp", 2)?;
             let Some(func) = func else {
-                crate::bail_parse_error!("no such function: regexp");
+                crate::bail_error!(UndefinedFunction, "no such function: regexp");
             };
             let arg_count = 2;
             let start_reg = program.alloc_registers(arg_count);
@@ -81,13 +77,9 @@ pub(super) fn translate_like_base(
             translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg,
-                dest: target_register,
-                func: FuncCtx {
-                    func,
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(start_reg),
+                dest: crate::vdbe::insn::to_u32(target_register),
+                func: FuncCtx::new(func, arg_count),
             });
         }
     }
@@ -116,8 +108,8 @@ pub(super) fn translate_function(
 
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg,
-        dest: target_register,
+        start_reg: crate::vdbe::insn::to_u32(start_reg),
+        dest: crate::vdbe::insn::to_u32(target_register),
         func: func_ctx,
     });
 
@@ -163,7 +155,8 @@ pub(super) fn wrap_eval_jump_expr_zero_or_null(
     program.preassign_label_to_next_insn(if_true_label);
 }
 
-/// Translate nextval/setval with disk-only backing-table state.
+/// Translates nextval/setval for SQLite, which names the sequence in a string literal, with
+/// disk-only backing-table state.
 ///
 /// ## Persistence design
 ///
@@ -201,59 +194,155 @@ pub(super) fn translate_sequence_function(
     let seq_name_raw = extract_string_literal(&args[0])?;
     let (namespace, normalized_name) =
         crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver).ok_or_else(
-            || LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist")),
+            || LimboError::UndefinedSequence {
+                name: seq_name_raw.to_string(),
+            },
         )?;
     roles::check_sequence_change(resolver, namespace, &normalized_name, is_nextval)?;
-    let database_id = namespace.database_id;
-    let mangled_seq_name = resolver.mangle_name(namespace, &normalized_name);
     let runtime_args = qualify_sequence_argument(args, resolver);
     let args = runtime_args.as_deref().unwrap_or(args);
-
-    let backing_table_name =
-        crate::translate::sequence::sequence_backing_table_name(&mangled_seq_name);
-    let backing_table = resolver.with_schema(database_id, |s| {
-        s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
-    });
-    if backing_table.is_none() {
-        crate::bail_parse_error!("sequence \"{}\" does not exist", seq_name_raw);
-    }
-
-    // Fetch the immutable sequence descriptor — start/inc/min/max/cycle are
-    // baked into the bytecode as literal Integers since they never change
-    // for a given sequence object.
-    let seq_arc = resolver
-        .with_schema(database_id, |s| {
-            s.get_sequence(namespace.id, &normalized_name).cloned()
-        })
-        .ok_or_else(|| {
-            LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist"))
-        })?;
+    let sequence = SequenceTarget::find(resolver, namespace, normalized_name, &seq_name_raw)?;
 
     let start_reg = program.alloc_registers(args.len());
     for (i, arg) in args.iter().enumerate() {
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
     }
+    emit_sequence_function(
+        program,
+        resolver,
+        &sequence,
+        func_ctx,
+        start_reg,
+        false,
+        target_register,
+    )?;
+    Ok(target_register)
+}
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+/// The sequence that a nextval or setval call changes, with the schema parts its code reads.
+pub(crate) struct SequenceTarget {
+    namespace: NamespaceRef,
+    name: String,
+    /// Start, increment, bounds and cycle are baked into the bytecode, since they never change.
+    descriptor: Arc<crate::schema::Sequence>,
+    backing_table: Arc<crate::schema::BTreeTable>,
+}
+
+impl SequenceTarget {
+    /// Finds sequence `name` of `namespace`. `written` is the name as written, for the error.
+    pub(crate) fn find(
+        resolver: &Resolver,
+        namespace: NamespaceRef,
+        name: String,
+        written: &str,
+    ) -> Result<Self> {
+        let does_not_exist = || LimboError::UndefinedSequence {
+            name: written.to_string(),
+        };
+        let backing_table_name = crate::translate::sequence::sequence_backing_table_name(
+            &resolver.mangle_name(namespace, &name),
+        );
+        let backing_table = resolver
+            .with_schema(namespace.database_id, |s| {
+                s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
+            })
+            .ok_or_else(does_not_exist)?;
+        let descriptor = resolver
+            .with_schema(namespace.database_id, |s| {
+                s.get_sequence(namespace.id, &name).cloned()
+            })
+            .ok_or_else(does_not_exist)?;
+        Ok(Self {
+            namespace,
+            name,
+            descriptor,
+            backing_table,
+        })
+    }
+}
+
+/// Emits a nextval or setval call. The first argument register holds the sequence name
+/// ([Resolver::runtime_sequence_name]), which the setval handler reads at run time.
+/// - `postgres_setval`: setval as in PostgreSQL, outside the transaction.
+pub(super) fn emit_sequence_function(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    sequence: &SequenceTarget,
+    func_ctx: FuncCtx,
+    start_reg: usize,
+    postgres_setval: bool,
+    target_register: usize,
+) -> Result<()> {
+    let SequenceTarget {
+        namespace,
+        name: normalized_name,
+        descriptor: seq_arc,
+        backing_table,
+    } = sequence;
+    let namespace = *namespace;
+    let arg_count = func_ctx.arg_count as usize;
+    let is_nextval = matches!(&func_ctx.func, Func::Scalar(ScalarFunc::NextVal));
+    let database_id = namespace.database_id;
+    let mangled_seq_name = resolver.mangle_name(namespace, normalized_name);
+
+    program.begin_write_on_database(database_id, resolver)?;
+    program.mark_extra_write();
 
     if is_nextval {
+        // nextval() can fail at runtime with SequenceExhausted. It emits
+        // SequenceComputeNext instead of Insn::Function, so mark the program
+        // as may-abort here so multi-write statements open a statement journal.
+        program.mark_may_abort();
         crate::translate::sequence::emit_disk_read_nextval(
             program,
             resolver,
             namespace,
-            &normalized_name,
-            &seq_arc,
+            normalized_name,
+            seq_arc,
             target_register,
         )?;
+    } else if postgres_setval {
+        program.emit_insn(Insn::Function {
+            constant_mask: 0,
+            start_reg: crate::vdbe::insn::to_u32(start_reg),
+            dest: crate::vdbe::insn::to_u32(target_register),
+            func: func_ctx,
+        });
+        let is_called_reg = (arg_count > 2).then_some(start_reg + 2);
+        crate::translate::sequence::emit_autonomous_setval(
+            program,
+            resolver,
+            namespace,
+            normalized_name,
+            seq_arc,
+            start_reg + 1,
+            is_called_reg,
+        )?;
+        let after_currval = is_called_reg.map(|reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg,
+                target_pc: label,
+                jump_if_null: false,
+            });
+            label
+        });
+        program.emit_insn(Insn::SetSequenceCurrval {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: normalized_name.clone(),
+            value_reg: start_reg + 1,
+        });
+        if let Some(label) = after_currval {
+            program.preassign_label_to_next_insn(label);
+        }
     } else {
         // setval keeps its own cursor lifecycle: open the backing table,
         // validate the user-supplied value via the Function handler,
         // DELETE every existing row, then INSERT one at the requested
         // value with the descriptor suffix.
-        let backing_table = backing_table.unwrap();
         let root_page = backing_table.root_page;
-        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table));
+        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table.clone()));
         program.emit_insn(Insn::OpenWrite {
             cursor_id,
             root_page: RegisterOrLiteral::Literal(root_page),
@@ -265,8 +354,8 @@ pub(super) fn translate_sequence_function(
         // mutates any in-memory atomic.
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg,
-            dest: target_register,
+            start_reg: crate::vdbe::insn::to_u32(start_reg),
+            dest: crate::vdbe::insn::to_u32(target_register),
             func: func_ctx,
         });
 
@@ -279,7 +368,7 @@ pub(super) fn translate_sequence_function(
         program.preassign_label_to_next_insn(loop_label);
         program.emit_insn(Insn::Delete {
             cursor_id,
-            table_name: normalized_name.clone(),
+            table_name: normalized_name.as_str().into(),
             // Sequence storage is internal bookkeeping, not a SQL row change.
             is_part_of_update: true,
         });
@@ -297,7 +386,7 @@ pub(super) fn translate_sequence_function(
             dst_reg: col_base,
             extra_amount: 0,
         });
-        if args.len() > 2 {
+        if arg_count > 2 {
             program.emit_insn(Insn::Copy {
                 src_reg: start_reg + 2,
                 dst_reg: col_base + 1,
@@ -309,26 +398,14 @@ pub(super) fn translate_sequence_function(
                 value: 1,
             });
         }
-        emit_sequence_descriptor_literals(program, &seq_arc, col_base + 2);
-
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(col_base),
-            count: 7,
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: cursor_id,
-            key_reg: start_reg + 1,
-            record_reg,
-            flag: InsertFlags::new()
-                .require_seek()
-                .skip_last_rowid()
-                .skip_all_change_counts(),
-            table_name: normalized_name.clone(),
-        });
+        emit_backing_table_row_insert(
+            program,
+            cursor_id,
+            seq_arc,
+            col_base,
+            start_reg + 1,
+            normalized_name,
+        );
         program.emit_insn(Insn::SetSequenceCurrval {
             db: database_id,
             namespace: namespace.id,
@@ -347,10 +424,9 @@ pub(super) fn translate_sequence_function(
             database_id,
             &mangled_seq_name,
             start_reg + 1,
-        )?;
+        );
     }
-
-    Ok(target_register)
+    Ok(())
 }
 
 /// `args` of nextval, currval or setval with the sequence name in the first
@@ -361,7 +437,10 @@ pub(super) fn translate_sequence_function(
 /// order is empty.
 /// Whether the sequence argument of `args` is the mangled name of a
 /// sequence of a namespace, which names the namespace by its id.
-pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolver) -> bool {
+pub(in crate::translate) fn names_mangled_sequence(
+    args: &[Box<ast::Expr>],
+    resolver: &Resolver,
+) -> bool {
     let Some(name) = args
         .first()
         .and_then(|arg| extract_string_literal(arg).ok())
@@ -369,23 +448,23 @@ pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolve
         return false;
     };
     resolver.with_schema(crate::MAIN_DB_ID, |schema| {
-        !schema.demangle_name(&normalize_ident(&name)).0.is_root()
+        !schema
+            .demangle_name(&normalize_ident(resolver.schema().ident_rules(), &name))
+            .0
+            .is_root()
     })
 }
 
-pub(crate) fn qualify_sequence_argument(
+pub(in crate::translate) fn qualify_sequence_argument(
     args: &[Box<ast::Expr>],
     resolver: &Resolver,
 ) -> Option<Box<[Box<ast::Expr>]>> {
     let seq_name_raw = extract_string_literal(args.first()?).ok()?;
-    if seq_name_raw.contains('.') {
+    if seq_name_raw.contains('.') && !seq_name_raw.contains('"') {
         return None;
     }
-    let name = normalize_ident(&seq_name_raw);
-    let (namespace, name) = match resolver.sequence_of_mangled_name(&name) {
-        Some(sequence) => sequence,
-        None => (resolver.find_existing_sequence(&name)?, name),
-    };
+    let (namespace, name) =
+        crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver)?;
     let runtime_name = resolver.runtime_sequence_name(namespace, &name);
     let mut args = args.to_vec();
     args[0] = Box::new(ast::Expr::Literal(ast::Literal::String(format!(

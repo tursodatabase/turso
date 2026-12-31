@@ -53,12 +53,12 @@ cfg_block! {
 }
 
 mod memory;
-#[cfg(feature = "io_memory_yield")]
+#[cfg(any(test, feature = "io_memory_yield"))]
 mod memory_yield;
 #[cfg(feature = "fs")]
 mod vfs;
 pub use memory::MemoryIO;
-#[cfg(feature = "io_memory_yield")]
+#[cfg(any(test, feature = "io_memory_yield"))]
 pub use memory_yield::MemoryYieldIO;
 pub mod clock;
 mod common;
@@ -340,7 +340,7 @@ impl TempFile {
     /// When temp_store is Memory, uses in-memory storage.
     /// When temp_store is Default or File, uses file-based storage when
     /// available. In `no-fs` builds, temp storage always falls back to memory.
-    pub fn with_temp_store(io: &Arc<dyn IO>, temp_store: crate::TempStore) -> Result<Self> {
+    pub(crate) fn with_temp_store(io: &Arc<dyn IO>, temp_store: crate::TempStore) -> Result<Self> {
         #[cfg(not(target_family = "wasm"))]
         {
             #[cfg(not(feature = "fs"))]
@@ -393,9 +393,9 @@ struct DiskTempFile {
 #[cfg(not(target_family = "wasm"))]
 struct CreatedTempFile {
     file: Arc<dyn File>,
-    /// Removes the directory when dropped. Declared after `file` so the file
-    /// closes before Windows removes its directory.
-    #[cfg_attr(not(test), allow(dead_code, reason = "held for its Drop side effect"))]
+    path: String,
+    /// Removes the directory when dropped, which `DiskTempFile::drop` does
+    /// after it closes and removes the file.
     dir: tempfile::TempDir,
 }
 
@@ -418,10 +418,29 @@ impl DiskTempFile {
             crate::LimboError::InternalError("temp file path is not valid UTF-8".to_string())
         })?;
         let file = self.io.open_file(path, OpenFlags::Create, false)?;
+        let path = path.to_string();
         Ok(&self
             .created
-            .get_or_init(|| CreatedTempFile { file, dir })
+            .get_or_init(|| CreatedTempFile { file, path, dir })
             .file)
+    }
+}
+
+/// An IO that keeps its files by path, such as `MemoryIO`, frees the data of
+/// a file only on `remove_file`. Without this, each spill of a hash table or
+/// sorter on such an IO keeps its bytes until the IO is dropped.
+#[cfg(not(target_family = "wasm"))]
+impl Drop for DiskTempFile {
+    fn drop(&mut self) {
+        let Some(CreatedTempFile { file, path, dir }) = self.created.take() else {
+            return;
+        };
+        // Close the file first: Windows cannot remove an open file.
+        drop(file);
+        if let Err(e) = self.io.remove_file(&path) {
+            tracing::warn!("failed to remove temp file {path}: {e}");
+        }
+        drop(dir);
     }
 }
 
@@ -492,6 +511,23 @@ mod temp_file_tests {
 
         drop(temp_file);
         assert!(!temp_dir.exists());
+    }
+
+    #[test]
+    fn removes_the_file_from_an_in_memory_io_on_drop() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let temp_file = DiskTempFile::new(io.clone());
+        let buffer = Arc::new(Buffer::new(vec![7; 512]));
+        let c = temp_file.pwrite(0, buffer, Completion::new_write(|_| {}));
+        io.wait_for_completion(c.unwrap()).unwrap();
+        let path = temp_file.created.get().unwrap().path.clone();
+        assert!(io.open_file(&path, OpenFlags::None, false).is_ok());
+
+        drop(temp_file);
+        assert!(
+            io.open_file(&path, OpenFlags::None, false).is_err(),
+            "MemoryIO keeps the data of a file until remove_file"
+        );
     }
 }
 
@@ -569,10 +605,8 @@ pub trait IO: Clock + Send + Sync {
         while !c.finished() {
             self.step()?
         }
-        if let Some(inner) = &c.inner {
-            if let Some(Some(err)) = inner.result.get().copied() {
-                return Err(err.into());
-            }
+        if let Some(err) = c.get_error() {
+            return Err(err.into());
         }
         Ok(())
     }
@@ -640,7 +674,7 @@ impl<'a> WriteBatch<'a> {
     }
 
     #[inline]
-    pub fn writev(&mut self, pos: u64, bufs: &'a [Arc<Buffer>]) {
+    pub(crate) fn writev(&mut self, pos: u64, bufs: &'a [Arc<Buffer>]) {
         if !bufs.is_empty() {
             self.ops.push(WriteOp { pos, bufs });
         }
@@ -658,7 +692,7 @@ impl<'a> WriteBatch<'a> {
     /// Submit all writes. Returns completions caller must wait on. Each
     /// write is added to `group`, when given, before it is submitted.
     #[inline]
-    pub fn submit(self, mut group: Option<&mut CompletionGroup>) -> Result<Vec<Completion>> {
+    pub(crate) fn submit(self, mut group: Option<&mut CompletionGroup>) -> Result<Vec<Completion>> {
         let mut completions = Vec::with_capacity(self.ops.len());
         for WriteOp { pos, bufs } in self.ops {
             let total_len = bufs.iter().map(|b| b.len()).sum::<usize>() as i32;
@@ -685,7 +719,7 @@ impl<'a> WriteBatch<'a> {
     }
 }
 
-pub type BufferData = Pin<Box<[u8]>>;
+type BufferData = Pin<Box<[u8]>>;
 
 #[derive(Clone)]
 pub enum SharedBufferData {
@@ -731,7 +765,7 @@ impl SharedBufferData {
         Self::Full(data)
     }
 
-    pub fn new_view(data: Arc<DynBoxedSlice<u8>>, start: usize) -> Self {
+    pub(crate) fn new_view(data: Arc<DynBoxedSlice<u8>>, start: usize) -> Self {
         Self::View(SharedBufferView::new(data, start))
     }
 
@@ -819,7 +853,7 @@ impl Buffer {
         Self::Shared(SharedBufferData::new(data))
     }
 
-    pub fn new_shared_data(data: SharedBufferData) -> Self {
+    pub(crate) fn new_shared_data(data: SharedBufferData) -> Self {
         Self::Shared(data)
     }
 
@@ -849,7 +883,7 @@ impl Buffer {
         }
     }
 
-    pub fn new_pooled(buf: ArenaBuffer) -> Self {
+    pub(crate) fn new_pooled(buf: ArenaBuffer) -> Self {
         Self::Pooled(buf)
     }
 
@@ -859,6 +893,42 @@ impl Buffer {
                 Self::Heap(buffer)
             } else {
                 Self::Heap(Pin::new(vec![0; size].into_boxed_slice()))
+            }
+        })
+    }
+
+    /// Makes a temporary buffer of `size` bytes that are all zero. A buffer
+    /// from the cache keeps the bytes of its last use, so it is set to zero.
+    /// A new buffer is zero when it is allocated, so it is not set to zero
+    /// a second time.
+    pub(crate) fn new_temporary_zeroed(size: usize) -> Self {
+        TEMP_BUFFER_CACHE.with(|cache| {
+            if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
+                buffer.fill(0);
+                Self::Heap(buffer)
+            } else {
+                Self::Heap(Pin::new(vec![0; size].into_boxed_slice()))
+            }
+        })
+    }
+
+    /// Makes a temporary buffer that holds `head` and then `tail`, as
+    /// [`Buffer::new_temporary`] and two copies do. When the cache has no
+    /// buffer of this size, the new buffer is built from the two slices, so
+    /// its bytes are written once and are not set to zero first.
+    pub(crate) fn new_temporary_from(head: &[u8], tail: &[u8]) -> Self {
+        let size = head.len() + tail.len();
+        TEMP_BUFFER_CACHE.with(|cache| {
+            if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
+                let (head_bytes, tail_bytes) = buffer.split_at_mut(head.len());
+                head_bytes.copy_from_slice(head);
+                tail_bytes.copy_from_slice(tail);
+                Self::Heap(buffer)
+            } else {
+                let mut data = Vec::with_capacity(size);
+                data.extend_from_slice(head);
+                data.extend_from_slice(tail);
+                Self::Heap(Pin::new(data.into_boxed_slice()))
             }
         })
     }
@@ -928,9 +998,12 @@ impl Buffer {
     }
 }
 
+// A cache of plain memory, which no database owns. A buffer keeps the bytes
+// of its last use, so the caller overwrites them.
+// ast-grep-ignore: no-thread-local
 crate::thread::thread_local! {
     /// thread local cache to re-use temporary buffers to prevent churn when pool overflows
-    pub static TEMP_BUFFER_CACHE: RefCell<TempBufferCache> = RefCell::new(TempBufferCache::new());
+    pub(crate) static TEMP_BUFFER_CACHE: RefCell<TempBufferCache> = RefCell::new(TempBufferCache::new());
 }
 
 #[cfg(test)]
@@ -946,6 +1019,22 @@ mod buffer_tests {
             .expect("failed to allocate shared buffer test data");
         data.extend_from_slice(bytes);
         Arc::new(data.into_boxed_slice())
+    }
+
+    #[test]
+    fn new_temporary_zeroed_sets_a_reused_buffer_to_zero() {
+        let size = BufferPool::DEFAULT_PAGE_SIZE;
+        {
+            let buffer = Buffer::new_temporary(size);
+            buffer.as_mut_slice().fill(0xAB);
+            // The drop puts the buffer in the cache of this thread.
+        }
+        let buffer = Buffer::new_temporary_zeroed(size);
+        assert_eq!(buffer.len(), size);
+        assert!(buffer.as_slice().iter().all(|&byte| byte == 0));
+        // A new buffer, not from the cache, is zero too.
+        let other = Buffer::new_temporary_zeroed(size);
+        assert!(other.as_slice().iter().all(|&byte| byte == 0));
     }
 
     #[test]
@@ -972,6 +1061,27 @@ mod buffer_tests {
         assert_eq!(buffer.len(), 3);
         assert_eq!(buffer.as_slice(), &[2, 3, 4]);
         assert_eq!(buffer.as_ptr(), shared.as_ptr());
+    }
+
+    /// A temporary buffer made from two parts holds the parts, both when it
+    /// is new and when it comes from the cache with the bytes of its last use.
+    #[test]
+    fn temporary_buffer_from_parts_holds_the_parts() {
+        let size = BufferPool::DEFAULT_PAGE_SIZE + WAL_FRAME_HEADER_SIZE;
+        let head: Vec<u8> = (0..WAL_FRAME_HEADER_SIZE as u8).collect();
+        let tail: Vec<u8> = (0..size - head.len()).map(|i| (i % 251) as u8).collect();
+        let expected = [head.as_slice(), tail.as_slice()].concat();
+
+        let new = Buffer::new_temporary_from(&head, &tail);
+        assert_eq!(new.as_slice(), expected.as_slice());
+
+        // A dropped temporary buffer of this size goes into the cache.
+        let used = Buffer::new(vec![0xff; size]);
+        let used_ptr = used.as_ptr();
+        drop(used);
+        let cached = Buffer::new_temporary_from(&head, &tail);
+        assert_eq!(cached.as_ptr(), used_ptr);
+        assert_eq!(cached.as_slice(), expected.as_slice());
     }
 }
 
@@ -1003,7 +1113,7 @@ impl TempBufferCache {
 
     /// If the `[Database::page_size]` is set, any temporary buffers that might
     /// exist prior need to be cleared and new `page_size` needs to be saved.
-    pub fn reinit_cache(&mut self, page_size: usize) {
+    pub(crate) fn reinit_cache(&mut self, page_size: usize) {
         self.page_buffers.clear();
         self.wal_frame_buffers.clear();
         self.page_size = page_size;

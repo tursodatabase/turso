@@ -223,7 +223,6 @@ Experimental features may have incomplete implementations or known limitations. 
 | Flag | Description |
 |------|-------------|
 | `--experimental-views` | Enable views (`CREATE VIEW` / `CREATE MATERIALIZED VIEW`) |
-| `--experimental-custom-types` | Enable custom types (`CREATE TYPE` / `DROP TYPE` / `CREATE DOMAIN` / `DROP DOMAIN`) |
 | `--experimental-encryption` | Enable at-rest database encryption |
 | `--experimental-index-method` | Enable custom index methods. Necessary for FTS and sparse vector indexes |
 | `--experimental-autovacuum` | Enable automatic database vacuuming |
@@ -242,8 +241,8 @@ Generated columns (`GENERATED ALWAYS AS`) are no longer experimental and do not 
 </Info>
 
 ```bash
-# Enable views, custom types, and in-place VACUUM
-tursodb --experimental-views --experimental-custom-types --experimental-vacuum mydata.db
+# Enable views and in-place VACUUM
+tursodb --experimental-views --experimental-vacuum mydata.db
 ```
 
 ## Other Flags

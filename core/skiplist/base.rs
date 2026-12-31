@@ -347,12 +347,27 @@ impl<'a, K, V> NodeRef<'a, K, V> {
             >> HEIGHT_BITS
             == 1
         {
-            fence(Ordering::Acquire);
-            let guard = &pin();
-            parent.check_guard(guard);
-            let alloc = parent.alloc.clone();
-            unsafe { guard.defer_unchecked(move || Node::finalize(&alloc, self.ptr.as_ptr())) }
+            unsafe { self.destroy_with_pin(parent, pin) }
         }
+    }
+
+    /// Destroys the node after its last reference is gone. A scan releases one
+    /// reference for each entry, and almost never the last one. Thus this code
+    /// is not in the callers of [`Self::decrement_with_pin`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn destroy_with_pin<F, C, A: SkiplistAllocator>(
+        self,
+        parent: &SkipList<K, V, C, A>,
+        pin: F,
+    ) where
+        F: FnOnce() -> Guard,
+    {
+        fence(Ordering::Acquire);
+        let guard = &pin();
+        parent.check_guard(guard);
+        let alloc = parent.alloc.clone();
+        unsafe { guard.defer_unchecked(move || Node::finalize(&alloc, self.ptr.as_ptr())) }
     }
 
     /// Marks all pointers in the tower and returns `true` if the level 0 was not marked.
@@ -609,7 +624,7 @@ where
     /// Returns the entry with the largest key.
     pub fn back<'a: 'g, 'g>(&'a self, guard: &'g Guard) -> Option<Entry<'a, 'g, K, V, C, A>> {
         self.check_guard(guard);
-        let n = self.search_bound::<K>(Bound::Unbounded, true, guard)?;
+        let n = self.search_bound::<K, true>(Bound::Unbounded, guard)?;
         Some(Entry {
             parent: self,
             node: n,
@@ -637,7 +652,7 @@ where
         Q: ?Sized,
     {
         self.check_guard(guard);
-        let n = self.search_bound(Bound::Included(key), false, guard)?;
+        let n = self.search_bound::<_, false>(Bound::Included(key), guard)?;
         if !self.comparator.equivalent(&n.key, key) {
             return None;
         }
@@ -662,7 +677,7 @@ where
         Q: ?Sized,
     {
         self.check_guard(guard);
-        let n = self.search_bound(bound, false, guard)?;
+        let n = self.search_bound::<_, false>(bound, guard)?;
         Some(Entry {
             parent: self,
             node: n,
@@ -683,7 +698,7 @@ where
         Q: ?Sized,
     {
         self.check_guard(guard);
-        let n = self.search_bound(bound, true, guard)?;
+        let n = self.search_bound::<_, true>(bound, guard)?;
         Some(Entry {
             parent: self,
             node: n,
@@ -760,7 +775,7 @@ where
     }
 
     /// Returns an iterator over all entries in the skip list.
-    pub fn ref_iter(&self) -> RefIter<'_, K, V, C, A> {
+    pub(super) fn ref_iter(&self) -> RefIter<'_, K, V, C, A> {
         RefIter {
             parent: self,
             head: None,
@@ -792,7 +807,7 @@ where
 
     /// Returns an iterator over a subset of entries in the skip list.
     #[allow(clippy::needless_lifetimes)]
-    pub fn ref_range<'a, Q, R>(&'a self, range: R) -> RefRange<'a, Q, R, K, V, C, A>
+    pub(super) fn ref_range<'a, Q, R>(&'a self, range: R) -> RefRange<'a, Q, R, K, V, C, A>
     where
         C: Comparator<K, Q>,
         R: RangeBounds<Q>,
@@ -900,7 +915,7 @@ where
             // If `curr` is marked, that means `pred` is removed and we have to use
             // a key search.
             if curr.tag() == 1 {
-                return self.search_bound(lower_bound, false, guard);
+                return self.search_after_removed_node(lower_bound, guard);
             }
 
             while let Some(c) = NodeRef::from_shared(curr) {
@@ -914,7 +929,7 @@ where
                     } else {
                         // On failure, we cannot do anything reasonable to continue
                         // searching from the current position. Restart the search.
-                        return self.search_bound(lower_bound, false, guard);
+                        return self.search_after_removed_node(lower_bound, guard);
                     }
                 }
 
@@ -925,18 +940,36 @@ where
         }
     }
 
+    /// The key search of [Self::next_node] after it finds a removed node.
+    ///
+    /// A removal during a step is rare. A cold function keeps the search out of each inlined
+    /// copy of [Self::next_node], so that the steps stay small.
+    #[cold]
+    #[inline(never)]
+    fn search_after_removed_node<'a>(
+        &'a self,
+        lower_bound: Bound<&K>,
+        guard: &'a Guard,
+    ) -> Option<NodeRef<'a, K, V>> {
+        self.search_bound::<_, false>(lower_bound, guard)
+    }
+
     /// Searches for first/last node that is greater/less/equal to a key in the skip list.
     ///
-    /// If `upper_bound == true`: the last node less than (or equal to) the key.
+    /// If `UPPER_BOUND` is true: the last node less than (or equal to) the key.
     ///
-    /// If `upper_bound == false`: the first node greater than (or equal to) the key.
+    /// If `UPPER_BOUND` is false: the first node greater than (or equal to) the key.
     ///
     /// This is unsafe because the returned nodes are bound to the lifetime of
     /// the `SkipList`, not the `Guard`.
-    fn search_bound<'a, Q>(
+    ///
+    /// Always inlined, so that each caller has a copy for its bound and its direction. When
+    /// the compiler decides alone, the decision changes with the split of the crate into
+    /// codegen units, and a change in another module can make a search slower.
+    #[inline(always)]
+    fn search_bound<'a, Q, const UPPER_BOUND: bool>(
         &'a self,
         bound: Bound<&Q>,
-        upper_bound: bool,
         guard: &'a Guard,
     ) -> Option<NodeRef<'a, K, V>>
     where
@@ -1001,7 +1034,7 @@ where
                         // The condition determines whether we should stop the search. For the upper
                         // bound, we return the last node before the condition became true. For the
                         // lower bound, we return the first node after the condition became true.
-                        if upper_bound {
+                        if UPPER_BOUND {
                             if !below_upper_bound(&self.comparator, &bound, &c.key) {
                                 break;
                             }
@@ -1332,7 +1365,7 @@ where
             // level.
             // TODO(Amanieu): can we use relaxed ordering here?
             if n.get_level(height - 1).load(Ordering::SeqCst, guard).tag() == 1 {
-                self.search_bound(Bound::Included(&n.key), false, guard);
+                self.search_bound::<_, false>(Bound::Included(&n.key), guard);
             }
 
             // Finally, return the new entry.
@@ -1467,7 +1500,7 @@ where
                             n.decrement(&self.alloc, guard);
                         } else {
                             // Failed! Just repeat the search to completely unlink the node.
-                            self.search_bound(Bound::Included(key), false, guard);
+                            self.search_bound::<_, false>(Bound::Included(key), guard);
                             break;
                         }
                     }
@@ -1685,7 +1718,7 @@ where
 
             // Search for the key to unlink the node from the skip list.
             self.parent
-                .search_bound(Bound::Included(&self.node.key), false, self.guard);
+                .search_bound::<_, false>(Bound::Included(&self.node.key), self.guard);
 
             true
         } else {
@@ -1758,10 +1791,10 @@ where
     }
 
     /// Returns the previous entry in the skip list.
-    pub fn prev(&self) -> Option<Self> {
+    pub(super) fn prev(&self) -> Option<Self> {
         let n = self
             .parent
-            .search_bound(Bound::Excluded(&self.node.key), true, self.guard)?;
+            .search_bound::<_, true>(Bound::Excluded(&self.node.key), self.guard)?;
         Some(Entry {
             parent: self.parent,
             node: n,
@@ -1781,7 +1814,7 @@ pub struct RefEntry<'a, K, V, C = BasicComparator, A: SkiplistAllocator = TursoA
 
 impl<'a, K: 'a, V: 'a, C: 'a, A: SkiplistAllocator> RefEntry<'a, K, V, C, A> {
     /// Returns `true` if the entry is removed from the skip list.
-    pub fn is_removed(&self) -> bool {
+    pub(super) fn is_removed(&self) -> bool {
         self.node.is_removed()
     }
 
@@ -1801,14 +1834,14 @@ impl<'a, K: 'a, V: 'a, C: 'a, A: SkiplistAllocator> RefEntry<'a, K, V, C, A> {
     }
 
     /// Releases the reference on the entry.
-    pub fn release(self, guard: &Guard) {
+    pub(crate) fn release(self, guard: &Guard) {
         self.parent.check_guard(guard);
         unsafe { self.node.decrement(&self.parent.alloc, guard) }
     }
 
     /// Releases the reference of the entry, pinning the thread only when
     /// the reference count of the node becomes 0.
-    pub fn release_with_pin<F>(self, pin: F)
+    pub(super) fn release_with_pin<F>(self, pin: F)
     where
         F: FnOnce() -> Guard,
     {
@@ -1854,7 +1887,7 @@ where
 
             // Search for the key to unlink the node from the skip list.
             self.parent
-                .search_bound(Bound::Included(&self.node.key), false, guard);
+                .search_bound::<_, false>(Bound::Included(&self.node.key), guard);
 
             true
         } else {
@@ -1894,7 +1927,7 @@ where
     C: Comparator<K>,
 {
     /// Moves to the next entry in the skip list.
-    pub fn move_next(&mut self, guard: &Guard) -> bool {
+    pub(super) fn move_next(&mut self, guard: &Guard) -> bool {
         match self.next(guard) {
             None => false,
             Some(e) => {
@@ -1921,7 +1954,7 @@ where
     }
 
     /// Moves to the previous entry in the skip list.
-    pub fn move_prev(&mut self, guard: &Guard) -> bool {
+    pub(super) fn move_prev(&mut self, guard: &Guard) -> bool {
         match self.prev(guard) {
             None => false,
             Some(e) => {
@@ -1932,14 +1965,14 @@ where
     }
 
     /// Returns the previous entry in the skip list.
-    pub fn prev(&self, guard: &Guard) -> Option<Self> {
+    pub(super) fn prev(&self, guard: &Guard) -> Option<Self> {
         self.parent.check_guard(guard);
         unsafe {
             let mut n = self.node;
             loop {
                 n = self
                     .parent
-                    .search_bound(Bound::Excluded(&n.key), true, guard)?;
+                    .search_bound::<_, true>(Bound::Excluded(&n.key), guard)?;
                 if let Some(e) = RefEntry::try_acquire(self.parent, n) {
                     return Some(e);
                 }
@@ -1995,10 +2028,10 @@ where
         self.tail = match self.tail {
             Some(n) => self
                 .parent
-                .search_bound(Bound::Excluded(&n.key), true, self.guard),
+                .search_bound::<_, true>(Bound::Excluded(&n.key), self.guard),
             None => self
                 .parent
-                .search_bound::<K>(Bound::Unbounded, true, self.guard),
+                .search_bound::<K, true>(Bound::Unbounded, self.guard),
         };
         if let (Some(h), Some(t)) = (self.head, self.tail) {
             if self.parent.comparator.compare(&h.key, &t.key).is_ge() {
@@ -2087,7 +2120,7 @@ where
     }
 
     /// Removes and returns an element from the end of the iterator.
-    pub fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
+    pub(super) fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
         self.parent.check_guard(guard);
         let next_tail = match &self.tail {
             Some(e) => e.prev(guard),
@@ -2118,7 +2151,7 @@ where
 
 impl<'a, K: 'a, V: 'a, C, A: SkiplistAllocator> RefIter<'a, K, V, C, A> {
     /// Decrements the reference count of `RefEntry` owned by the iterator.
-    pub fn drop_impl(&mut self, guard: &Guard) {
+    pub(super) fn drop_impl(&mut self, guard: &Guard) {
         self.parent.check_guard(guard);
         if let Some(e) = self.head.take() {
             unsafe { e.node.decrement(&self.parent.alloc, guard) };
@@ -2160,7 +2193,7 @@ where
                 .next_node(n.as_tower(), Bound::Excluded(&n.key), self.guard),
             None => self
                 .parent
-                .search_bound(self.range.start_bound(), false, self.guard),
+                .search_bound::<_, false>(self.range.start_bound(), self.guard),
         };
         if let Some(h) = self.head {
             match self.tail {
@@ -2199,10 +2232,10 @@ where
         self.tail = match self.tail {
             Some(n) => self
                 .parent
-                .search_bound::<K>(Bound::Excluded(&n.key), true, self.guard),
+                .search_bound::<K, true>(Bound::Excluded(&n.key), self.guard),
             None => self
                 .parent
-                .search_bound(self.range.end_bound(), true, self.guard),
+                .search_bound::<_, true>(self.range.end_bound(), self.guard),
         };
         if let Some(t) = self.tail {
             match self.head {
@@ -2256,8 +2289,8 @@ where
 {
     parent: &'a SkipList<K, V, C, A>,
     pub(crate) head: Option<RefEntry<'a, K, V, C, A>>,
-    pub(crate) tail: Option<RefEntry<'a, K, V, C, A>>,
-    pub(crate) range: R,
+    pub(super) tail: Option<RefEntry<'a, K, V, C, A>>,
+    pub(super) range: R,
     _marker: PhantomData<fn() -> Q>, // covariant over `Q`
 }
 
@@ -2349,7 +2382,7 @@ where
     }
 
     /// Removes and returns an element from the end of the iterator.
-    pub fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
+    pub(crate) fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
         self.parent.check_guard(guard);
         let next_tail = match self.tail {
             Some(ref e) => e.prev(guard),
@@ -2397,7 +2430,7 @@ where
     }
 
     /// Decrements a reference count owned by this iterator.
-    pub fn drop_impl(&mut self, guard: &Guard) {
+    pub(super) fn drop_impl(&mut self, guard: &Guard) {
         self.parent.check_guard(guard);
         if let Some(e) = self.head.take() {
             unsafe { e.node.decrement(&self.parent.alloc, guard) };
@@ -2488,7 +2521,7 @@ impl<K, V, A: SkiplistAllocator> fmt::Debug for IntoIter<K, V, A> {
 
 /// Helper function to retry an operation until pinning succeeds or `None` is
 /// returned.
-pub(crate) fn try_pin_loop<'a: 'g, 'g, F, K, V, C, A: SkiplistAllocator>(
+pub(super) fn try_pin_loop<'a: 'g, 'g, F, K, V, C, A: SkiplistAllocator>(
     mut f: F,
 ) -> Option<RefEntry<'a, K, V, C, A>>
 where

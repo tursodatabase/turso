@@ -14,7 +14,6 @@ sql-reference/
 │   ├── insert.mdx
 │   ├── update.mdx
 │   ├── ...
-│   ├── create-type.mdx         # Turso-specific custom types
 │   └── transactions.mdx        # Includes BEGIN CONCURRENT (Turso MVCC)
 ├── functions/                  # Built-in functions
 │   ├── scalar.mdx

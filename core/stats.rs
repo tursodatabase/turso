@@ -2,14 +2,16 @@ use crate::namespace::NamespaceId;
 use crate::sync::Arc;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::{smallvec, SmallVec};
 
 use crate::alloc::TursoVecExt;
+use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
 use crate::schema::Schema;
 use crate::statement::StatementOrigin;
 use crate::types::IOResult;
 use crate::util::normalize_ident;
 use crate::{Connection, Result, Statement, TransactionState, Value};
-pub const STATS_TABLE: &str = "sqlite_stat1";
+pub(crate) const STATS_TABLE: &str = "sqlite_stat1";
 const STATS_QUERY: &str = "SELECT tbl, idx, stat FROM sqlite_stat1";
 
 /// Statistics produced by ANALYZE for a single index.
@@ -44,21 +46,49 @@ pub struct TableStat {
 }
 
 impl TableStat {
+    /// The statistics of the index named `index_name`. The case of ASCII
+    /// letters in the name does not count, and the lookup does not copy the
+    /// name.
+    pub(crate) fn index_stat(&self, index_name: &Ident) -> Option<&IndexStat> {
+        self.index_stats
+            .get(index_name.rules().key(index_name.as_str()).as_ref())
+    }
+
     /// Get or create the per-index statistics bucket for the given index name.
-    pub fn index_stats_mut(&mut self, index_name: &str) -> &mut IndexStat {
-        let index_name = normalize_ident(index_name);
+    fn index_stats_mut(&mut self, rules: &dyn IdentRules, index_name: &str) -> &mut IndexStat {
+        let index_name = normalize_ident(rules, index_name);
         self.index_stats.entry(index_name).or_default()
     }
 }
 
 /// Container for ANALYZE statistics across the schema.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct AnalyzeStats {
+    rules: &'static dyn IdentRules,
     /// Per-table statistics keyed by namespace and normalized table name.
     pub tables: HashMap<(NamespaceId, String), TableStat>,
 }
 
+impl Default for AnalyzeStats {
+    fn default() -> Self {
+        Self::new(SqliteIdentRules::get())
+    }
+}
+
+impl PartialEq for AnalyzeStats {
+    fn eq(&self, other: &Self) -> bool {
+        self.tables == other.tables
+    }
+}
+
 impl AnalyzeStats {
+    pub fn new(rules: &'static dyn IdentRules) -> Self {
+        Self {
+            rules,
+            tables: HashMap::default(),
+        }
+    }
+
     pub fn needs_refresh(&self) -> bool {
         self.tables.is_empty()
     }
@@ -69,26 +99,31 @@ impl AnalyzeStats {
         if self.tables.is_empty() {
             return None;
         }
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.rules, table_name);
         self.tables.get(&(namespace, table_name))
     }
 
     /// Get or create the statistics bucket for a table.
     pub fn table_stats_mut(&mut self, namespace: NamespaceId, table_name: &str) -> &mut TableStat {
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.rules, table_name);
         self.tables.entry((namespace, table_name)).or_default()
     }
 
     /// Remove all statistics for a table.
-    pub fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
-        let table_name = normalize_ident(table_name);
+    pub(crate) fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
+        let table_name = normalize_ident(self.rules, table_name);
         self.tables.remove(&(namespace, table_name));
     }
 
     /// Remove statistics for a specific index on a table.
-    pub fn remove_index(&mut self, namespace: NamespaceId, table_name: &str, index_name: &str) {
-        let table_name = normalize_ident(table_name);
-        let index_name = normalize_ident(index_name);
+    pub(crate) fn remove_index(
+        &mut self,
+        namespace: NamespaceId,
+        table_name: &str,
+        index_name: &str,
+    ) {
+        let table_name = normalize_ident(self.rules, table_name);
+        let index_name = normalize_ident(self.rules, index_name);
         if let Some(table_stats) = self.tables.get_mut(&(namespace, table_name)) {
             table_stats.index_stats.remove(&index_name);
         }
@@ -104,7 +139,7 @@ impl AnalyzeStats {
 /// cooperatively on one thread must drive the non-blocking variant itself,
 /// because an explicit yield is a request to run *other* connections, which
 /// `io.step()` never does; see `Database::connect_async`.
-pub fn refresh_analyze_stats(conn: &Arc<Connection>) {
+pub(crate) fn refresh_analyze_stats(conn: &Arc<Connection>) {
     let io = conn.db.io.clone();
     let mut state = RefreshAnalyzeStatsState::default();
     loop {
@@ -133,7 +168,7 @@ pub fn refresh_analyze_stats(conn: &Arc<Connection>) {
 /// Carries the in-progress `sqlite_stat1` scan across IO yields for
 /// [`refresh_analyze_stats_nonblock`].
 #[derive(Default)]
-pub enum RefreshAnalyzeStatsState {
+pub(crate) enum RefreshAnalyzeStatsState {
     #[default]
     Start,
     Running {
@@ -147,7 +182,7 @@ pub enum RefreshAnalyzeStatsState {
 /// the connection's in-memory ANALYZE stats from `sqlite_stat1`, yielding IO
 /// via the supplied state instead of pumping it. Errors are swallowed (matches
 /// the blocking variant's best-effort contract).
-pub fn refresh_analyze_stats_nonblock(
+pub(crate) fn refresh_analyze_stats_nonblock(
     conn: &Arc<Connection>,
     st: &mut RefreshAnalyzeStatsState,
 ) -> IOResultOr<()> {
@@ -200,7 +235,7 @@ fn refresh_analyze_stats_nonblock_inner(
                 *st = RefreshAnalyzeStatsState::Running {
                     stmt: Box::new(stmt),
                     schema_snapshot,
-                    stats: AnalyzeStats::default(),
+                    stats: AnalyzeStats::new(conn.ident_rules()),
                 };
             }
             RefreshAnalyzeStatsState::Running {
@@ -350,9 +385,7 @@ fn load_sqlite_stat1_row(
     }
     // Match SQLite's analysisLoader: if idx is NULL or does not name an index
     // on this table, record the first number as the table's row count.
-    let idx_name = idx_name
-        .map(|name| normalize_ident(&name))
-        .filter(|name| schema.get_index(namespace, table_name, name).is_some());
+    let idx_name = idx_name.filter(|name| schema.get_index(namespace, table_name, name).is_some());
     let Some(idx_name) = idx_name else {
         if let Some(total_rows) = numbers.first().copied() {
             stats.table_stats_mut(namespace, table_name).row_count = Some(total_rows);
@@ -364,7 +397,7 @@ fn load_sqlite_stat1_row(
     {
         let idx_stats = stats
             .table_stats_mut(namespace, table_name)
-            .index_stats_mut(&idx_name);
+            .index_stats_mut(schema.ident_rules(), &idx_name);
         idx_stats.total_rows = total_rows;
         idx_stats.avg_rows_per_distinct_prefix = numbers.iter().skip(1).copied().collect();
     }
@@ -389,12 +422,15 @@ fn parse_stat_numbers(stat: &str) -> Option<Vec<u64>> {
 #[derive(Debug, Clone)]
 pub struct StatAccum {
     /// Number of columns in the index (not including rowid)
-    pub n_col: usize,
+    n_col: usize,
     /// Total number of rows seen
-    pub n_row: u64,
+    n_row: u64,
     /// Distinct counts for each column prefix.
     /// distinct[i] = number of distinct values for columns 0..=i
-    pub distinct: Vec<u64>,
+    ///
+    /// ANALYZE reads the accumulator from its blob for each row of the index,
+    /// so the counts of most indexes stay on the stack.
+    distinct: SmallVec<[u64; 4]>,
 }
 
 impl StatAccum {
@@ -402,7 +438,7 @@ impl StatAccum {
         Self {
             n_col,
             n_row: 0,
-            distinct: vec![0; n_col],
+            distinct: smallvec![0; n_col],
         }
     }
 
@@ -424,7 +460,7 @@ impl StatAccum {
 
     /// Get the stat1 string: "total avg1 avg2 ..."
     /// where avgN = ceil(total / distinctN)
-    pub fn get_stat1(&self) -> String {
+    pub(crate) fn get_stat1(&self) -> String {
         if self.n_row == 0 {
             return String::new();
         }
@@ -442,7 +478,7 @@ impl StatAccum {
     }
 
     /// Serialize to bytes for storage in a blob register.
-    pub fn to_bytes(&self) -> crate::ValueBlob {
+    pub(crate) fn to_bytes(&self) -> crate::ValueBlob {
         let mut bytes =
             <crate::ValueBlob as TursoVecExt<u8>>::with_capacity(8 + 8 + 8 * self.n_col);
         bytes.extend_from_slice(&(self.n_col as u64).to_le_bytes());
@@ -454,7 +490,7 @@ impl StatAccum {
     }
 
     /// Deserialize from bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 {
             return None;
         }
@@ -464,7 +500,7 @@ impl StatAccum {
         if bytes.len() < 16 + 8 * n_col {
             return None;
         }
-        let mut distinct = Vec::with_capacity(n_col);
+        let mut distinct = SmallVec::with_capacity(n_col);
         for i in 0..n_col {
             let start = 16 + i * 8;
             let d = u64::from_le_bytes(bytes[start..start + 8].try_into().ok()?);

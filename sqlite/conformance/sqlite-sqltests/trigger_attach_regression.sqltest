@@ -215,6 +215,33 @@ expect error {
     trigger trg_join_cross cannot reference objects in database aux
 }
 
+# Cross-db table name on the right side of IN inside trigger body
+test trigger-cross-db-in-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.u (a);
+    CREATE TABLE t_in (x);
+    CREATE TRIGGER trg_in_cross AFTER INSERT ON t_in
+    BEGIN
+        SELECT 1 WHERE new.x IN aux.u;
+    END;
+}
+expect error {
+    trigger trg_in_cross cannot reference objects in database aux
+}
+
+# Cross-db table-valued function on the right side of IN inside trigger body
+test trigger-cross-db-in-table-function {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE t_infn (x);
+    CREATE TRIGGER trg_infn_cross AFTER INSERT ON t_infn
+    BEGIN
+        SELECT 1 WHERE new.x IN aux.json_each('[1]');
+    END;
+}
+expect error {
+    trigger trg_infn_cross cannot reference objects in database aux
+}
+
 # DoublyQualified expressions (aux.table.column) are column references, not table
 # references. SQLite allows CREATE TRIGGER but rejects at runtime as "no such column".
 test trigger-doubly-qualified-expr-runtime-error {

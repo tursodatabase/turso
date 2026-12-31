@@ -1,6 +1,6 @@
-pub mod exact;
-pub mod pattern;
-pub mod unordered;
+mod exact;
+mod pattern;
+mod unordered;
 
 use crate::backends::QueryResult;
 use crate::parser::ast::Expectation;
@@ -18,12 +18,12 @@ pub enum ComparisonResult {
 
 impl ComparisonResult {
     /// Check if comparison passed
-    pub fn is_match(&self) -> bool {
+    pub(crate) fn is_match(&self) -> bool {
         matches!(self, ComparisonResult::Match)
     }
 
     /// Create a mismatch result
-    pub fn mismatch(reason: impl Into<String>) -> Self {
+    fn mismatch(reason: impl Into<String>) -> Self {
         ComparisonResult::Mismatch {
             reason: reason.into(),
         }
@@ -116,7 +116,7 @@ fn compare_error(
 /// it cannot decide, it answers true: for an `expect pattern` block against
 /// an `expect unordered` or another `expect pattern` block, and for two error
 /// messages, because two regexes can match the same message.
-pub fn may_match_same_output(a: &Expectation, b: &Expectation) -> bool {
+pub(crate) fn may_match_same_output(a: &Expectation, b: &Expectation) -> bool {
     match (a, b) {
         (Expectation::Error { sqlstate: a, .. }, Expectation::Error { sqlstate: b, .. }) => {
             // compare_error checks a SQLSTATE only when the block names one.
@@ -174,7 +174,7 @@ fn exact_matches_unordered(exact: &[String], unordered: &[String]) -> bool {
 }
 
 /// Format rows for display (pipe-separated)
-pub fn format_rows(rows: &[Vec<String>]) -> String {
+fn format_rows(rows: &[Vec<String>]) -> String {
     rows.iter()
         .map(|row| row.join("|"))
         .collect::<Vec<_>>()
@@ -183,7 +183,7 @@ pub fn format_rows(rows: &[Vec<String>]) -> String {
 
 /// Parse expected rows from string lines
 /// Empty lines are preserved as rows with a single empty cell (representing NULL)
-pub fn parse_expected_rows(lines: &[String]) -> Vec<Vec<String>> {
+fn parse_expected_rows(lines: &[String]) -> Vec<Vec<String>> {
     lines
         .iter()
         .map(|line| {

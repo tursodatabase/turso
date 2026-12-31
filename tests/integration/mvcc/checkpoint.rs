@@ -30,7 +30,7 @@ use turso_core::sync::Mutex;
 use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
     CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
-    SessionRole, StatementStatusCounter, StepResult, Value,
+    SessionRole, Statement, StatementStatusCounter, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -907,6 +907,72 @@ fn test_prepared_index_lookup_reprepares_after_checkpoint_root_publish() {
     assert_eq!(rows[0][0].as_int().unwrap(), 2);
     assert_eq!(&rows[0][1].to_string(), "two");
     assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+}
+
+/// A passive checkpoint can give a table new root pages, with the same schema cookie, while a
+/// transaction reads the table. After DROP TABLE, it can also give these pages to a new table. A
+/// statement that goes stale in the transaction must still read the rows of its snapshot.
+#[test]
+fn test_stale_statement_reads_its_snapshot_after_passive_checkpoint_changes_roots() {
+    for checkpointed_before_begin in [false, true] {
+        let db = MvccTestDbNoConn::new_with_random_db_passive();
+        let writer = db.connect();
+        writer.execute("CREATE TABLE t(a)").unwrap();
+        writer.execute("CREATE INDEX t_a ON t(a)").unwrap();
+        writer.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        if checkpointed_before_begin {
+            writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        }
+
+        let reader = db.connect();
+        let mut selects = [
+            "SELECT a FROM t NOT INDEXED",
+            "SELECT a FROM t INDEXED BY t_a WHERE a > 0",
+        ]
+        .map(|sql| reader.prepare(sql).unwrap());
+        reader.execute("BEGIN").unwrap();
+        assert_stale_selects_read_the_snapshot(&reader, &mut selects);
+
+        writer.execute("INSERT INTO t VALUES (3)").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        let roots_of_t = root_pages(&writer, "t");
+        assert_stale_selects_read_the_snapshot(&reader, &mut selects);
+
+        writer.execute("DROP TABLE t").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        writer.execute("CREATE TABLE u(b)").unwrap();
+        writer.execute("CREATE INDEX u_b ON u(b)").unwrap();
+        writer.execute("INSERT INTO u VALUES (98), (99)").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(
+            root_pages(&writer, "u"),
+            roots_of_t,
+            "u must use the root pages of t again"
+        );
+        assert_stale_selects_read_the_snapshot(&reader, &mut selects);
+    }
+
+    fn assert_stale_selects_read_the_snapshot(reader: &Arc<Connection>, selects: &mut [Statement]) {
+        reader.execute("PRAGMA busy_timeout = 100").unwrap();
+        for select in selects {
+            let reprepares = select.stmt_status(StatementStatusCounter::Reprepare);
+            select.reset().unwrap();
+            assert_eq!(select.run_collect_rows().unwrap(), vec![row![1], row![2]]);
+            assert_eq!(
+                select.stmt_status(StatementStatusCounter::Reprepare),
+                reprepares + 1
+            );
+        }
+    }
+
+    fn root_pages(conn: &Arc<Connection>, table: &str) -> Vec<Vec<Value>> {
+        get_rows(
+            conn,
+            &format!(
+                "SELECT rootpage FROM sqlite_schema WHERE tbl_name = '{table}' ORDER BY rootpage"
+            ),
+        )
+    }
 }
 
 /// Concurrent checkpoint + WWC abort stress; oracle is `integrity_check` only.
@@ -4254,8 +4320,8 @@ fn test_schema_frame_recovery_rename_column_then_drop_index_checkpoints_after_re
 ///    enabled, making the index schema row durable after the delayed checkpoint's
 ///    schema snapshot.
 /// 3. A later INSERT writes a fresh index row version for that now-durable index.
-/// 4. The background connection observes the new schema through normal SQL, so
-///    the resumed checkpoint no longer fails early as a stale-schema write.
+/// 4. The background connection adopts the new schema, so the resumed
+///    checkpoint no longer fails early as a stale-schema write.
 /// 5. Resuming the delayed checkpoint refreshes its durable watermark, skips the
 ///    durable CREATE INDEX schema row, but still collects the fresh index row.
 ///    The checkpoint-local `index_id_to_index` map must have been refreshed
@@ -4308,11 +4374,9 @@ fn test_auto_checkpoint_refreshes_index_metadata_after_schema_change() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
         .unwrap();
     conn_a.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
-    let rows = get_rows(
-        &conn_b,
-        "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'idx'",
-    );
-    assert_eq!(rows.len(), 1);
+    // A statement of conn_b cannot run while conn_b's commit is unfinished,
+    // so conn_b adopts the new schema directly.
+    conn_b.maybe_update_schema();
 
     delayed_ckpt.run_ignore_rows().unwrap();
 
@@ -4378,6 +4442,191 @@ fn test_checkpoint_recovers_after_restart_drop_checkpointed_index() {
     let rows = get_rows(&conn, "PRAGMA integrity_check");
     assert_eq!(rows.len(), 1);
     assert_eq!(&rows[0][0].to_string(), "ok");
+}
+
+/// Regression test for https://github.com/tursodatabase/turso/issues/9284.
+///
+/// A trigger is checkpointed and dropped. After a restart, a new trigger gets the same
+/// sqlite_schema rowid and is dropped too. The checkpoint must delete the row of the first
+/// trigger from the database file.
+#[test]
+fn test_checkpoint_deletes_dropped_trigger_when_new_trigger_reuses_its_rowid() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let tr1_rowid = {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+            .unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("CREATE TABLE log(x)").unwrap();
+        conn.execute("CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN INSERT INTO log VALUES(1); END")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let rowid = sqlite_schema_rowid(&conn, "tr1");
+        conn.execute("DROP TRIGGER tr1").unwrap();
+        rowid
+    };
+    db.restart();
+
+    {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+            .unwrap();
+        conn.execute("CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES(2); END")
+            .unwrap();
+        assert_eq!(
+            sqlite_schema_rowid(&conn, "tr2"),
+            tr1_rowid,
+            "the test needs tr2 to reuse the sqlite_schema rowid of tr1"
+        );
+        conn.execute("DROP TRIGGER tr2").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_dropped_trigger_stays_dropped(&conn);
+    }
+    db.restart();
+
+    assert_dropped_trigger_stays_dropped(&db.connect());
+}
+
+/// Regression test for https://github.com/tursodatabase/turso/issues/9284.
+///
+/// A trigger is checkpointed and dropped. After a restart, a new table gets the same
+/// sqlite_schema rowid and is dropped before a checkpoint creates its B-tree. The checkpoint
+/// must delete the row of the trigger from the database file.
+#[test]
+fn test_checkpoint_deletes_dropped_trigger_when_new_table_reuses_its_rowid() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let tr_rowid = create_checkpoint_and_drop_trigger(&db);
+    db.restart();
+
+    {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+            .unwrap();
+        conn.execute("CREATE TABLE x(y)").unwrap();
+        assert_eq!(
+            sqlite_schema_rowid(&conn, "x"),
+            tr_rowid,
+            "the test needs x to reuse the sqlite_schema rowid of tr"
+        );
+        conn.execute("DROP TABLE x").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    db.restart();
+
+    assert_dropped_trigger_stays_dropped(&db.connect());
+}
+
+/// Regression test for https://github.com/tursodatabase/turso/issues/9284.
+///
+/// Like [test_checkpoint_deletes_dropped_trigger_when_new_table_reuses_its_rowid], but the
+/// new object that reuses the rowid is an index.
+#[test]
+fn test_checkpoint_deletes_dropped_trigger_when_new_index_reuses_its_rowid() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let tr_rowid = create_checkpoint_and_drop_trigger(&db);
+    db.restart();
+
+    {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+            .unwrap();
+        conn.execute("CREATE INDEX ix ON t(x)").unwrap();
+        assert_eq!(
+            sqlite_schema_rowid(&conn, "ix"),
+            tr_rowid,
+            "the test needs ix to reuse the sqlite_schema rowid of tr"
+        );
+        conn.execute("DROP INDEX ix").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    db.restart();
+
+    assert_dropped_trigger_stays_dropped(&db.connect());
+}
+
+/// A table is checkpointed and dropped. After a restart, a new trigger gets the same
+/// sqlite_schema rowid and is dropped too. The checkpoint deletes the row of the table when it
+/// destroys the table's B-tree, so it must not delete the same rowid again for the trigger.
+#[test]
+fn test_checkpoint_deletes_rowid_once_when_new_trigger_reuses_dropped_table_rowid() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let t_rowid = {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+            .unwrap();
+        conn.execute("CREATE TABLE base(a)").unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let rowid = sqlite_schema_rowid(&conn, "t");
+        conn.execute("DROP TABLE t").unwrap();
+        rowid
+    };
+    db.restart();
+
+    {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+            .unwrap();
+        conn.execute("CREATE TRIGGER tr AFTER INSERT ON base BEGIN SELECT 1; END")
+            .unwrap();
+        assert_eq!(
+            sqlite_schema_rowid(&conn, "tr"),
+            t_rowid,
+            "the test needs tr to reuse the sqlite_schema rowid of t"
+        );
+        conn.execute("DROP TRIGGER tr").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    db.restart();
+
+    let conn = db.connect();
+    let rows = get_rows(
+        &conn,
+        "SELECT name FROM sqlite_schema WHERE name NOT LIKE '__turso_internal_%' ORDER BY name",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_string(), "base");
+    let rows = get_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(rows[0][0].to_string(), "ok");
+}
+
+/// Creates tables `t` and `log` and a trigger `tr` on `t` that inserts into `log`. Then
+/// checkpoints, drops `tr` and returns the sqlite_schema rowid that `tr` had.
+fn create_checkpoint_and_drop_trigger(db: &MvccTestDbNoConn) -> i64 {
+    let conn = db.connect();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("CREATE TABLE log(x)").unwrap();
+    conn.execute("CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(1); END")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let rowid = sqlite_schema_rowid(&conn, "tr");
+    conn.execute("DROP TRIGGER tr").unwrap();
+    rowid
+}
+
+/// Checks that the schema has no trigger and that an insert into `t` does not write to `log`.
+fn assert_dropped_trigger_stays_dropped(conn: &Arc<Connection>) {
+    let rows = get_rows(
+        conn,
+        "SELECT name FROM sqlite_schema WHERE type = 'trigger'",
+    );
+    assert!(rows.is_empty(), "dropped trigger came back: {rows:?}");
+    conn.execute("INSERT INTO t VALUES(1)").unwrap();
+    let rows = get_rows(conn, "SELECT count(*) FROM log");
+    assert_eq!(rows[0][0].as_int().unwrap(), 0, "dropped trigger fired");
+    let rows = get_rows(conn, "PRAGMA integrity_check");
+    assert_eq!(rows[0][0].to_string(), "ok");
+}
+
+fn sqlite_schema_rowid(conn: &Arc<Connection>, name: &str) -> i64 {
+    let rows = get_rows(
+        conn,
+        &format!("SELECT rowid FROM sqlite_schema WHERE name = '{name}'"),
+    );
+    assert_eq!(rows.len(), 1, "expected one sqlite_schema row for {name}");
+    rows[0][0].as_int().unwrap()
 }
 
 #[test]
@@ -4753,6 +5002,257 @@ fn test_passive_checkpoint_preserves_late_dropped_root_tracking() {
         integrity_after_checkpoint, expected_integrity,
         "checkpoint lost the late DROP's still-allocated root {keep_root}"
     );
+}
+
+/// Runs `during` while an auto-checkpoint that materializes `t` is paused before its pager
+/// commit, then lets the checkpoint finish. `t` (and every table or index created with it)
+/// has a negative placeholder rootpage until that checkpoint publishes its real root.
+fn run_while_checkpoint_creating_t_is_paused(
+    db: &MvccTestDbNoConn,
+    create_sql: &[&str],
+    during: impl FnOnce(),
+) {
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE anchor(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO anchor VALUES (1, 'seed')")
+        .unwrap();
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    for sql in create_sql {
+        setup.execute(*sql).unwrap();
+    }
+    assert!(
+        get_rows(
+            &setup,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+        )[0][0]
+            .as_int()
+            .unwrap()
+            < 0,
+        "t must not have a B-tree before the paused checkpoint"
+    );
+
+    let checkpoint_conn = db.connect();
+    checkpoint_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+    checkpoint_conn.set_yield_injector(Some(injector.clone()));
+    let mut checkpoint = checkpoint_conn
+        .prepare("UPDATE anchor SET v = v WHERE id = 1")
+        .unwrap();
+    let pager_io = checkpoint_conn.get_pager().io.clone();
+    let mut paused = false;
+    for _ in 0..200_000 {
+        match checkpoint.step().unwrap() {
+            StepResult::IO | StepResult::Yield => {
+                if injector.is_empty() {
+                    paused = true;
+                    break;
+                }
+                pager_io.step().unwrap();
+            }
+            StepResult::Done => break,
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    assert!(paused, "the checkpoint must pause before its pager commit");
+
+    during();
+
+    checkpoint.run_ignore_rows().unwrap();
+    checkpoint_conn.set_yield_injector(None);
+    assert!(
+        get_rows(
+            &setup,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+        )[0][0]
+            .as_int()
+            .unwrap()
+            > 0,
+        "the paused checkpoint must publish a real rootpage for t"
+    );
+}
+
+/// Repro for https://github.com/tursodatabase/turso/issues/8077.
+///
+/// An ALTER TABLE that commits while the checkpoint that creates the table's B-tree is
+/// paused must not make the next checkpoint replace that B-tree with an empty one.
+#[test]
+fn test_followup_checkpoint_keeps_table_altered_during_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'before-alter')",
+        ],
+        || {
+            alter
+                .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'added'")
+                .unwrap();
+        },
+    );
+
+    let expected = vec![vec![
+        Value::from_i64(1),
+        Value::build_text("before-alter"),
+        Value::build_text("added"),
+    ]];
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    assert_eq!(get_rows(&observer, "SELECT id, v, extra FROM t"), expected);
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(get_rows(&observer, "SELECT id, v, extra FROM t"), expected);
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(get_rows(&reopened, "SELECT id, v, extra FROM t"), expected);
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+/// Same as `test_followup_checkpoint_keeps_table_altered_during_checkpoint`, for an index:
+/// RENAME COLUMN rewrites the sqlite_schema rows of the table and of its index.
+#[test]
+fn test_followup_checkpoint_keeps_index_rewritten_during_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE x(a)",
+            "DROP TABLE x",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE INDEX t_v ON t(v)",
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO u VALUES (7, 'uu')",
+        ],
+        || {
+            alter.execute("ALTER TABLE t RENAME COLUMN v TO w").unwrap();
+        },
+    );
+
+    let expected = vec![vec![Value::from_i64(2), Value::build_text("b")]];
+    let u_rows = vec![vec![Value::from_i64(7), Value::build_text("uu")]];
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(
+        get_rows(&observer, "SELECT id, w FROM t WHERE w = 'b'"),
+        expected
+    );
+    assert_eq!(get_rows(&observer, "SELECT id, v FROM u"), u_rows);
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(
+        get_rows(&reopened, "SELECT id, w FROM t WHERE w = 'b'"),
+        expected
+    );
+    assert_eq!(
+        get_rows(
+            &reopened,
+            "SELECT count(*) FROM t INDEXED BY t_v WHERE w > ''"
+        ),
+        vec![vec![Value::from_i64(2)]]
+    );
+    assert_eq!(get_rows(&reopened, "SELECT id, v FROM u"), u_rows);
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+/// An ALTER TABLE that has written its sqlite_schema row but not committed when the
+/// checkpoint publishes the real rootpage must keep the table's rows whether it commits
+/// or rolls back.
+#[test]
+fn test_followup_checkpoint_keeps_table_after_uncommitted_alter_during_checkpoint() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+        let alter = db.connect();
+        run_while_checkpoint_creating_t_is_paused(
+            &db,
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+                "INSERT INTO t VALUES (1, 'kept')",
+            ],
+            || {
+                alter.execute("BEGIN CONCURRENT").unwrap();
+                alter
+                    .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'added'")
+                    .unwrap();
+            },
+        );
+        alter.execute(end).unwrap();
+
+        let ok = vec![vec![Value::build_text("ok")]];
+        let observer = db.connect();
+        observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(
+            get_rows(&observer, "SELECT id, v FROM t"),
+            vec![vec![Value::from_i64(1), Value::build_text("kept")]],
+            "{end}"
+        );
+        assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok, "{end}");
+        drop(observer);
+        drop(alter);
+
+        db.restart();
+        let reopened = db.connect();
+        assert_eq!(
+            get_rows(&reopened, "SELECT id, v FROM t"),
+            vec![vec![Value::from_i64(1), Value::build_text("kept")]],
+            "{end}"
+        );
+        assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok, "{end}");
+    }
+}
+
+/// A table altered while the checkpoint that creates its B-tree is paused, and dropped
+/// after it, must have that B-tree freed by the next checkpoint.
+#[test]
+fn test_followup_checkpoint_frees_table_altered_during_checkpoint_then_dropped() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+        || {
+            alter
+                .execute("ALTER TABLE t ADD COLUMN extra TEXT")
+                .unwrap();
+        },
+    );
+    alter.execute("DROP TABLE t").unwrap();
+
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(
+        get_rows(&reopened, "SELECT name FROM sqlite_schema WHERE name = 't'"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
 }
 
 #[test]

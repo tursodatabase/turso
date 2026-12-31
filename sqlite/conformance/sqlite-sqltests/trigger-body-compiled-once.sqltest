@@ -1,0 +1,169 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# A statement compiles the body of each trigger one time, and calls this body
+# each time that it fires the trigger. A trigger does not fire while it runs,
+# also when a statement of its body fires it again, directly or through other
+# triggers.
+
+# a and b fire each other. c fires a, which fires b, and then c fires b, which
+# fires a. In each chain, each trigger fires one time.
+@cross-check-integrity
+test trigger-cycle-with-two-entries {
+    CREATE TABLE t(x);
+    CREATE TABLE u(x);
+    CREATE TABLE v(x);
+    CREATE TABLE log(name, x);
+    CREATE TRIGGER a AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES ('a', NEW.x);
+        INSERT INTO u VALUES (NEW.x + 1);
+    END;
+    CREATE TRIGGER b AFTER INSERT ON u BEGIN
+        INSERT INTO log VALUES ('b', NEW.x);
+        INSERT INTO t VALUES (NEW.x + 10);
+    END;
+    CREATE TRIGGER c AFTER INSERT ON v BEGIN
+        INSERT INTO t VALUES (NEW.x);
+        INSERT INTO u VALUES (NEW.x + 100);
+    END;
+    INSERT INTO v VALUES (1);
+    SELECT name, x FROM log ORDER BY rowid;
+}
+expect {
+    a|1
+    b|2
+    b|101
+    a|111
+}
+
+# z fires x and y while the bodies of x and y compile, so the body of z calls
+# them before their programs exist. Such a call runs only inside x and y. The
+# body of y calls the body of z, so the statement does not use the body of y
+# outside x either, and compiles y and z again for the INSERT into y of w.
+@cross-check-integrity
+test trigger-calls-an-outer-trigger-through-a-callee {
+    CREATE TABLE w(v);
+    CREATE TABLE x(v);
+    CREATE TABLE y(v);
+    CREATE TABLE z(v);
+    CREATE TABLE log(name);
+    CREATE TRIGGER tw AFTER INSERT ON w BEGIN
+        INSERT INTO x VALUES (NEW.v);
+        INSERT INTO y VALUES (NEW.v);
+    END;
+    CREATE TRIGGER tx AFTER INSERT ON x BEGIN
+        INSERT INTO log VALUES ('x');
+        INSERT INTO y VALUES (NEW.v);
+    END;
+    CREATE TRIGGER ty AFTER INSERT ON y BEGIN
+        INSERT INTO log VALUES ('y');
+        INSERT INTO z VALUES (NEW.v);
+    END;
+    CREATE TRIGGER tz AFTER INSERT ON z BEGIN
+        INSERT INTO log VALUES ('z');
+        INSERT INTO x VALUES (NEW.v);
+        INSERT INTO y VALUES (NEW.v);
+    END;
+    INSERT INTO w VALUES (1);
+    SELECT group_concat(name) FROM (SELECT name FROM log ORDER BY rowid);
+}
+expect {
+    x,y,z,y,z,x
+}
+
+# Each trigger changes the key of a row of t0, so the ON UPDATE CASCADE action
+# updates t1 and fires both triggers again. The body of the trigger that the
+# statement compiles for the action runs the same action again, before the
+# program of the action exists. Such a call is correct only inside the action,
+# so the statement compiles this trigger again for the UPDATE itself.
+@cross-check-integrity
+test trigger-compiled-inside-a-foreign-key-action {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t0(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE t1(a UNIQUE, b, p REFERENCES t0(a) ON UPDATE CASCADE);
+    CREATE TABLE log(x);
+    INSERT INTO t0 VALUES (1, 0), (2, 0), (3, 0);
+    INSERT INTO t1 VALUES (1, 0, 1), (2, 0, 2), (3, 0, 3);
+    CREATE TRIGGER g2 BEFORE UPDATE ON t1 BEGIN
+        INSERT INTO log VALUES ('g2:' || NEW.a);
+        UPDATE OR IGNORE t0 SET a = a + 10 WHERE a = NEW.a;
+    END;
+    CREATE TRIGGER g3 BEFORE UPDATE ON t1 BEGIN
+        INSERT INTO log VALUES ('g3:' || NEW.a);
+        UPDATE OR IGNORE t0 SET a = a + 2 WHERE a = NEW.a;
+    END;
+    UPDATE t1 SET b = b + 1;
+    SELECT a, b, p FROM t1 ORDER BY a;
+    SELECT group_concat(x) FROM (SELECT x FROM log ORDER BY rowid);
+}
+expect {
+    1|1|11
+    2|1|4
+    3|1|5
+    g3:1,g2:1,g3:1,g3:2,g2:2,g2:2,g3:3,g2:3,g2:3
+}
+
+# The UPDATE OR IGNORE fires tr0 with the conflict resolution IGNORE. Each
+# trigger updates the key of p, and the ON UPDATE CASCADE action fires tr0
+# again without IGNORE. tr0 does not fire while it runs, whatever the conflict
+# resolution of the call is, so each trigger fires one time.
+@cross-check-integrity
+test trigger-fired-again-with-another-conflict-resolution {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(k INTEGER PRIMARY KEY);
+    CREATE TABLE t0(x, k REFERENCES p(k) ON UPDATE CASCADE);
+    CREATE TABLE t1(x);
+    CREATE TABLE log(name, k);
+    INSERT INTO p VALUES (1);
+    INSERT INTO t0 VALUES (0, 1);
+    INSERT INTO t1 VALUES (0);
+    CREATE TRIGGER tr0 AFTER UPDATE ON t0 BEGIN
+        INSERT INTO log VALUES ('tr0', NEW.k);
+        UPDATE t1 SET x = NEW.x;
+        UPDATE p SET k = k + 1;
+    END;
+    CREATE TRIGGER tr1 AFTER UPDATE ON t1 BEGIN
+        INSERT INTO log VALUES ('tr1', (SELECT k FROM p));
+        UPDATE p SET k = k + 1;
+    END;
+    UPDATE OR IGNORE t0 SET x = 1;
+    SELECT name, k FROM log ORDER BY rowid;
+    SELECT x, k FROM t0;
+}
+expect {
+    tr0|1
+    tr1|1
+    1|3
+}
+
+# The UPDATE in the body of tr1 fires tr1, which does not fire while it runs,
+# and tr2, which writes b. After its BEFORE triggers, the UPDATE in the body
+# reads again the columns that it does not set, so it keeps the b of tr2.
+@cross-check-integrity
+test before-update-trigger-that-fires-itself-keeps-row-of-other-trigger {
+    CREATE TABLE t(a, b, c);
+    INSERT INTO t VALUES (0, 0, 0);
+    CREATE TRIGGER tr1 BEFORE UPDATE ON t WHEN NEW.a = 1 BEGIN
+        UPDATE t SET c = c + 1;
+    END;
+    CREATE TRIGGER tr2 BEFORE UPDATE ON t WHEN NEW.c = 1 BEGIN
+        UPDATE t SET b = 7;
+    END;
+    UPDATE t SET a = 1;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|7|1
+}
+
+# An UPDATE compiles the bodies of its BEFORE triggers before it plans the
+# statement, and keeps the error of a body that does not compile. Without an
+# error of its own, the statement gives this error.
+test error-of-before-update-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tb BEFORE UPDATE ON t BEGIN SELECT nosuchfunc(1); END;
+    UPDATE t SET a = 1;
+}
+expect error {
+    no such function: nosuchfunc
+}

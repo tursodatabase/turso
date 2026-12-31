@@ -4,13 +4,16 @@ use crate::translate::expr_context::ExprContext;
 
 use super::{
     emitter::TranslateCtx,
-    expr::{translate_condition_expr, translate_expr, ConditionMetadata},
+    expr::{
+        translate_expr, translate_jump_if_not_all_true, translate_jump_if_not_true, ConditionKind,
+    },
     plan::{Distinctness, GroupBy, SelectPlan, SubqueryEvalPhase, SubqueryOrigin},
     result_row::emit_select_result,
 };
 use crate::translate::{
     aggregation::{
-        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
+        contains_aggregate, emit_aggregate_final, emit_aggregate_step, AggArgumentSource,
+        BareColumnRowCheck,
     },
     expression_index::selected_expression_index,
     order_by::EmitOrderBy,
@@ -19,7 +22,7 @@ use crate::translate::{
 };
 use crate::translate::{
     emitter::Resolver,
-    expr::{walk_expr, WalkControl},
+    expr::{expr_contains, walk_expr, WalkControl},
     optimizer::Optimizable,
 };
 use crate::{
@@ -38,62 +41,67 @@ use crate::{translate::plan::ResultSetColumn, types::KeyInfo};
 
 /// Labels needed for various jumps in GROUP BY handling.
 #[derive(Debug)]
-pub struct GroupByLabels {
+struct GroupByLabels {
     /// Label for the subroutine that clears the accumulator registers (temporary storage for per-group aggregate calculations)
-    pub label_subrtn_acc_clear: BranchOffset,
+    label_subrtn_acc_clear: BranchOffset,
     /// Label for the subroutine that outputs the current group's data
-    pub label_subrtn_acc_output: BranchOffset,
+    label_subrtn_acc_output: BranchOffset,
     /// Label for the instruction that sets the accumulator indicator to true (indicating data exists in the accumulator for the current group)
-    pub label_acc_indicator_set_flag_true: BranchOffset,
+    label_acc_indicator_set_flag_true: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process without emitting a row
-    pub label_group_by_end_without_emitting_row: BranchOffset,
+    label_group_by_end_without_emitting_row: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process
-    pub label_agg_final: BranchOffset,
+    label_agg_final: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process
-    pub label_group_by_end: BranchOffset,
+    label_group_by_end: BranchOffset,
     /// Label for the instruction that jumps to the start of the loop that processed sorted data for GROUP BY.
     /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_start: BranchOffset,
+    label_sort_loop_start: BranchOffset,
     /// Label for the instruction that jumps to the end of the loop that processed sorted data for GROUP BY.
     /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_end: BranchOffset,
+    label_sort_loop_end: BranchOffset,
     /// Label for the instruction that jumps to the start of the aggregation step
-    pub label_grouping_agg_step: BranchOffset,
+    label_grouping_agg_step: BranchOffset,
 }
 
 /// Registers allocated for GROUP BY operations.
 #[derive(Debug)]
-pub struct GroupByRegisters {
-    pub reg_group_by_source_cols_start: usize,
+pub(crate) struct GroupByRegisters {
+    pub(super) reg_group_by_source_cols_start: usize,
     /// Register holding the return offset for the accumulator clear subroutine
-    pub reg_subrtn_acc_clear_return_offset: usize,
+    reg_subrtn_acc_clear_return_offset: usize,
     /// Register holding a flag to abort the grouping process if necessary
-    pub reg_abort_flag: usize,
+    reg_abort_flag: usize,
     /// Register holding the start of the non aggregate query members (all columns except aggregate arguments)
-    pub reg_non_aggregate_exprs_acc: usize,
+    reg_non_aggregate_exprs_acc: usize,
     /// Register holding the return offset for the accumulator output subroutine
-    pub reg_subrtn_acc_output_return_offset: usize,
+    reg_subrtn_acc_output_return_offset: usize,
     /// Register holding a flag to indicate if data exists in the accumulator for the current group
-    pub reg_data_in_acc_flag: usize,
+    reg_data_in_acc_flag: usize,
     /// Starting index of the register(s) that hold the comparison result between the current row and the previous row
     /// The comparison result is used to determine if the current row belongs to the same group as the previous row
     /// Each group by expression has a corresponding register
-    pub reg_group_exprs_cmp: usize,
+    reg_group_exprs_cmp: usize,
 }
 
 // Metadata for handling GROUP BY operations
 #[derive(Debug)]
 pub struct GroupByMetadata {
     // Source of rows for the GROUP BY operation - either a sorter or the main loop itself, incase the rows are already sorted in GROUP BY required order
-    pub row_source: GroupByRowSource,
-    pub labels: GroupByLabels,
+    pub(super) row_source: GroupByRowSource,
+    labels: GroupByLabels,
     pub registers: GroupByRegisters,
 }
 
-pub struct EmitGroupBy;
+pub(super) struct EmitGroupBy;
 impl EmitGroupBy {
     /// Initialize resources needed for GROUP BY processing
-    pub fn init<'a>(
+    #[turso_macros::spec(requires:
+        // The sorter key zips the GROUP BY terms with these orders.
+        group_by.sort_order.len() == group_by.exprs.len()
+            && group_by.nulls_order.len() == group_by.exprs.len()
+    )]
+    pub(super) fn init<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         group_by: &'a GroupBy,
@@ -235,7 +243,7 @@ impl EmitGroupBy {
             return_reg: reg_subrtn_acc_clear_return_offset,
         });
 
-        t_ctx.meta_group_by = Some(GroupByMetadata {
+        t_ctx.meta_group_by = Some(Box::new(GroupByMetadata {
             row_source,
             labels: GroupByLabels {
                 label_subrtn_acc_output,
@@ -257,7 +265,7 @@ impl EmitGroupBy {
                 reg_subrtn_acc_clear_return_offset,
                 reg_group_by_source_cols_start,
             },
-        });
+        }));
         Ok(())
     }
 }
@@ -275,7 +283,11 @@ impl EmitGroupBy {
 /// on the stability of the ORDER BY sorter to preserve the traversal order
 /// of groups established by GROUP BY iteration, and no extra tiebreak
 /// `Sequence` column is appended
-pub fn is_orderby_agg_or_const(resolver: &Resolver, e: &ast::Expr, aggs: &[Aggregate]) -> bool {
+pub(super) fn is_orderby_agg_or_const(
+    resolver: &Resolver,
+    e: &ast::Expr,
+    aggs: &[Aggregate],
+) -> bool {
     if aggs
         .iter()
         .any(|agg| exprs_are_equivalent(&agg.original_expr, e))
@@ -296,7 +308,7 @@ pub fn is_orderby_agg_or_const(resolver: &Resolver, e: &ast::Expr, aggs: &[Aggre
 /// Otherwise (mixed ORDER BY: at least one non-aggregate, non-constant term),
 /// we try to mirror explicit directions for any GROUP BY expression that
 /// appears in ORDER BY, and the remaining keys default to `ASC`.
-pub fn compute_group_by_sort_order(
+pub(super) fn compute_group_by_sort_order(
     group_by_exprs: &[ast::Expr],
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     aggs: &[Aggregate],
@@ -367,7 +379,12 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
                 }
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::SubqueryResult { subquery_id, .. } => {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let is_correlated = plan
                     .non_from_clause_subqueries
                     .iter()
@@ -397,6 +414,11 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
     Ok(leaf_columns)
 }
 
+#[turso_macros::spec(
+    requires: non_aggregate_expressions.is_empty(),
+    ensures: |out| out.is_err()
+        || group_by_exprs_come_first(non_aggregate_expressions, &group_by.exprs),
+)]
 fn collect_non_aggregate_expressions<'a>(
     non_aggregate_expressions: &mut Vec<(&'a ast::Expr, bool)>,
     group_by: &'a GroupBy,
@@ -417,7 +439,7 @@ fn collect_non_aggregate_expressions<'a>(
     {
         collect_result_columns(expr, plan, &mut result_columns)?;
     }
-    result_columns.extend(&group_by.columns_read_by_group_subqueries);
+    result_columns.extend(&group_by.exprs_saved_for_output);
 
     let distinct_on_keys: &[ast::Expr] = match &plan.distinctness {
         Distinctness::DistinctOnRowsInOrder { keys, .. } => keys,
@@ -448,14 +470,15 @@ fn collect_non_aggregate_expressions<'a>(
     Ok(())
 }
 
-fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {
-    let mut found = false;
-    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-        found |= exprs_are_equivalent(e, part);
-        Ok(WalkControl::Continue)
-    })
-    .expect("walking an expression cannot fail");
-    found
+/// Checks the order that [TranslateCtx::non_aggregate_expressions] has: the
+/// GROUP BY terms come first, in the order of the GROUP BY clause.
+#[cfg(anodized_panic)]
+fn group_by_exprs_come_first(exprs: &[(&ast::Expr, bool)], group_by_exprs: &[ast::Expr]) -> bool {
+    exprs.len() >= group_by_exprs.len()
+        && exprs
+            .iter()
+            .zip(group_by_exprs)
+            .all(|((expr, _), group_expr)| std::ptr::eq(*expr, group_expr))
 }
 
 /// Collects columns from different parts of a SELECT that are needed for
@@ -499,29 +522,21 @@ fn collect_result_columns<'a>(
             // unlike other expressions like function calls or direct column references,
             // so we must add it so that the subquery result gets collected to the GROUP BY
             // columns.
-            //
-            // However, if the subquery is of the form: 'aggregate_result IN (SELECT...)', we need to skip it because the aggregation
-            // is done later.
             ast::Expr::SubqueryResult {
-                subquery_id, lhs, ..
+                subquery_id,
+                lhs,
+                not_in: _not_in,
+                query_type: _query_type,
             } => {
-                // The subquery's value does not exist yet when the row is saved,
-                // but the left side of an IN still needs its columns saved.
-                if is_deferred_grouped_output_subquery(plan, *subquery_id) {
+                // The IN is computed when the group is output if its subquery
+                // runs then, or if its left side contains an aggregate. Only
+                // the values that its left side reads are saved with the row.
+                if is_deferred_grouped_output_subquery(plan, *subquery_id)
+                    || lhs
+                        .as_deref()
+                        .is_some_and(|lhs| contains_aggregate(lhs, &plan.aggregates))
+                {
                     return Ok(WalkControl::Continue);
-                }
-                if let Some(ref lhs) = lhs {
-                    let mut lhs_contains_agg = false;
-                    walk_expr(lhs, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-                        if plan.aggregates.iter().any(|a| a.original_expr == *expr) {
-                            lhs_contains_agg = true;
-                            return Ok(WalkControl::SkipChildren);
-                        }
-                        Ok(WalkControl::Continue)
-                    })?;
-                    if lhs_contains_agg {
-                        return Ok(WalkControl::SkipChildren);
-                    }
                 }
                 result_columns.push(expr);
             }
@@ -556,7 +571,15 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_return_subtype |= match expr {
             #[cfg(feature = "json")]
-            ast::Expr::FunctionCall { name, args, .. } => matches!(
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => matches!(
                 crate::function::Func::resolve_function(name.as_str(), args.len()),
                 Ok(Some(crate::function::Func::Json(_)))
             ),
@@ -576,7 +599,7 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
 /// In case sorting is needed for GROUP BY, creates a pseudo table that matches
 /// the number of columns in the GROUP BY sorter. Rows are individually read
 /// from the sorter into this pseudo table and processed.
-pub fn group_by_create_pseudo_table(
+pub(super) fn group_by_create_pseudo_table(
     program: &mut ProgramBuilder,
     sorter_column_count: usize,
 ) -> usize {
@@ -589,7 +612,7 @@ pub fn group_by_create_pseudo_table(
 
 /// In case sorting is needed for GROUP BY, sorts the rows in the GROUP BY sorter
 /// and opens a pseudo table from which the sorted rows are read.
-pub fn emit_group_by_sort_loop_start(
+fn emit_group_by_sort_loop_start(
     program: &mut ProgramBuilder,
     row_source: &GroupByRowSource,
     label_sort_loop_end: BranchOffset,
@@ -621,7 +644,7 @@ pub fn emit_group_by_sort_loop_start(
 
 /// In case sorting is needed for GROUP BY, advances to the next row
 /// in the GROUP BY sorter.
-pub fn emit_group_by_sort_loop_end(
+fn emit_group_by_sort_loop_end(
     program: &mut ProgramBuilder,
     sort_cursor: usize,
     label_sort_loop_start: BranchOffset,
@@ -645,7 +668,7 @@ pub fn emit_group_by_sort_loop_end(
 /// the rows are processed directly in the order they arrive from
 /// the main query loop.
 #[derive(Debug)]
-pub enum GroupByRowSource {
+pub(super) enum GroupByRowSource {
     Sorter {
         /// Cursor opened for the pseudo table that GROUP BY reads rows from.
         pseudo_cursor: usize,
@@ -673,7 +696,7 @@ pub enum GroupByRowSource {
 }
 
 /// Emits bytecode for processing a single GROUP BY group.
-pub fn group_by_process_single_group(
+fn group_by_process_single_group(
     program: &mut ProgramBuilder,
     group_by: &GroupBy,
     plan: &SelectPlan,
@@ -686,7 +709,7 @@ pub fn group_by_process_single_group(
         ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.preassign_label_to_next_insn(labels.label_sort_loop_start);
     let groups_start_reg = match &row_source {
@@ -800,11 +823,9 @@ pub fn group_by_process_single_group(
             let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
             let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
             for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(leaf_expr), leaf_regs + i);
             }
             t_ctx.resolver.enable_expr_to_reg_cache();
 
@@ -818,19 +839,14 @@ pub fn group_by_process_single_group(
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
                     let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
+                    translate_jump_if_not_true(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
-                        filter_reg,
+                        ConditionKind::Operand,
+                        label,
                         &t_ctx.resolver,
                     )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
                     Some(label)
                 } else {
                     None
@@ -874,19 +890,14 @@ pub fn group_by_process_single_group(
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
                     let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
+                    translate_jump_if_not_true(
                         program,
                         Some(&plan.table_references),
                         filter_expr,
-                        filter_reg,
+                        ConditionKind::Operand,
+                        label,
                         &t_ctx.resolver,
                     )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
                     Some(label)
                 } else {
                     None
@@ -949,11 +960,9 @@ pub fn group_by_process_single_group(
             {
                 if *expr_appears_in_result_columns {
                     program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
-                    t_ctx.resolver.cache_expr_reg(
-                        std::borrow::Cow::Borrowed(expr),
-                        next_reg,
-                        false,
-                    );
+                    t_ctx
+                        .resolver
+                        .cache_expr_reg(std::borrow::Cow::Borrowed(expr), next_reg);
                     next_reg += 1;
                 }
             }
@@ -978,7 +987,7 @@ pub fn group_by_process_single_group(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg, false);
+                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg);
             }
         }
     }
@@ -1000,14 +1009,14 @@ pub fn group_by_process_single_group(
 ///    and we now have data in the GROUP BY sorter.
 /// 2. the rows are already sorted in the order that the GROUP BY keys are defined,
 ///    and we can start aggregating inside the main loop.
-pub fn group_by_agg_phase(
+pub(super) fn group_by_agg_phase(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
     let GroupByMetadata {
         labels, row_source, ..
-    } = t_ctx.meta_group_by.as_mut().unwrap();
+    } = t_ctx.meta_group_by.as_deref_mut().unwrap();
     let group_by = plan.group_by.as_ref().unwrap();
 
     let label_sort_loop_start = labels.label_sort_loop_start;
@@ -1033,7 +1042,7 @@ pub fn group_by_agg_phase(
     Ok(())
 }
 
-pub fn group_by_emit_row_phase<'a>(
+pub(super) fn group_by_emit_row_phase<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
     plan: &SelectPlan,
@@ -1044,7 +1053,7 @@ pub fn group_by_emit_row_phase<'a>(
         labels, registers, ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.add_comment(program.offset(), "emit row for final group");
     program.emit_insn(Insn::Gosub {
@@ -1089,7 +1098,24 @@ pub fn group_by_emit_row_phase<'a>(
 
     // Resolve the label for the start of the group by output row subroutine
     program.preassign_label_to_next_insn(labels.label_agg_final);
-    // Finalize aggregate values for output
+    // Finalize aggregate values for output. An entry of the register cache is
+    // large, and the first push to a Vec makes room for 4 entries, so make
+    // room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
+    // Disable constant optimization within the GROUP BY output subroutine.
+    // Constants hoisted to the init section would cause the IfPos jump
+    // (targeting label_agg_final) to land in the init block, which ends
+    // with Goto back to the start of the program, creating an infinite loop.
+    // A constant that is a GROUP BY term is read from the group's saved value,
+    // which does not exist yet in the init section. Example: the direct argument
+    // in `SELECT 0.5, percentile_disc(0.5) WITHIN GROUP (ORDER BY x) ... GROUP BY 1`.
+    let span_idx = program.constants_in_place_start();
+
+    // The direct arguments of an aggregate read the saved GROUP BY values.
+    t_ctx.resolver.enable_expr_to_reg_cache();
     for (i, agg) in plan.aggregates.iter().enumerate() {
         let agg_start_reg = t_ctx
             .reg_agg_start
@@ -1102,20 +1128,11 @@ pub fn group_by_emit_row_phase<'a>(
             agg_result_reg,
             &t_ctx.resolver,
         )?;
-        t_ctx.resolver.cache_expr_reg(
+        t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Owned(agg.original_expr.clone()),
             agg_result_reg,
-            false,
         );
     }
-
-    t_ctx.resolver.enable_expr_to_reg_cache();
-
-    // Disable constant optimization within the GROUP BY output subroutine.
-    // Constants hoisted to the init section would cause the IfPos jump
-    // (targeting label_agg_final) to land in the init block, which ends
-    // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constants_in_place_start();
 
     if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(
@@ -1128,23 +1145,13 @@ pub fn group_by_emit_row_phase<'a>(
             |subquery| matches!(subquery.origin, SubqueryOrigin::SelectHaving),
         )?;
 
-        for expr in having.iter() {
-            let if_true_target = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &plan.table_references,
-                expr,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: labels.label_group_by_end_without_emitting_row,
-                    jump_target_when_true: if_true_target,
-                    // treat null result has false for now
-                    jump_target_when_null: labels.label_group_by_end_without_emitting_row,
-                },
-                &t_ctx.resolver,
-            )?;
-            program.preassign_label_to_next_insn(if_true_target);
-        }
+        translate_jump_if_not_all_true(
+            program,
+            &plan.table_references,
+            having,
+            labels.label_group_by_end_without_emitting_row,
+            &t_ctx.resolver,
+        )?;
     }
 
     emit_non_from_clause_subqueries_for_phase(

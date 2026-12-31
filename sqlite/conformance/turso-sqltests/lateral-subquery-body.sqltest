@@ -23,3 +23,120 @@ expect {
     2|7
     3|7
 }
+
+# In SQLite, the ORDER BY and GROUP BY of a subquery cannot name the queries
+# that enclose it. The tables on the left of a LATERAL subquery are not such a
+# query, but the query around their FROM clause is.
+@setup data
+test order-by-cannot-name-the-query-around-the-from-clause {
+    SELECT (SELECT s.c FROM t2, LATERAL (SELECT c FROM t3 ORDER BY c * t1.a LIMIT 1) AS s LIMIT 1) FROM t1;
+}
+expect error {
+    no such column: t1.a
+}
+
+# The outer read is in a subquery inside a recursive CTE.
+@setup data
+test outer-read-in-recursive-cte {
+    SELECT a, s FROM t1, LATERAL (WITH RECURSIVE c(n) AS (SELECT (SELECT t1.a) UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT sum(n) AS s FROM c) WHERE a <= 2;
+}
+expect {
+    1|6
+    2|5
+}
+
+@setup data
+test outer-read-in-where-of-recursive-arm {
+    SELECT a, s FROM t1, LATERAL (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < (SELECT t1.a)) SELECT sum(n) AS s FROM c) WHERE a <= 3;
+}
+expect {
+    1|1
+    2|3
+    3|6
+}
+
+@setup data
+test row-number-inside-lateral {
+    SELECT t1.a, s.c, s.rn FROM t1, LATERAL (SELECT c, row_number() OVER (ORDER BY c) AS rn FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
+}
+expect {
+    1|10|1
+    2|20|1
+    2|25|2
+    2|30|3
+    3|40|1
+    3|40|2
+}
+
+@setup data
+test rank-inside-lateral {
+    SELECT t1.a, s.c, s.r FROM t1, LATERAL (SELECT c, rank() OVER (ORDER BY c) AS r FROM t2 WHERE t2.a <= t1.a) AS s WHERE t1.a = 3 ORDER BY 2, 3;
+}
+expect {
+    3|10|1
+    3|20|2
+    3|25|3
+    3|30|4
+    3|40|5
+    3|40|5
+}
+
+@setup data
+test window-running-sum-inside-lateral {
+    SELECT t1.a, s.c, s.running FROM t1, LATERAL (SELECT c, sum(c) OVER (ORDER BY c ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
+}
+expect {
+    1|10|10
+    2|20|20
+    2|25|45
+    2|30|75
+    3|40|40
+    3|40|80
+}
+
+@setup data
+test window-reads-outer-column-in-argument {
+    SELECT t1.a, s.c, s.v FROM t1, LATERAL (SELECT c, max(c + t1.a) OVER () AS v FROM t2 WHERE t2.a = 2) AS s WHERE t1.a < 3 ORDER BY 1, 2;
+}
+expect {
+    1|20|31
+    1|25|31
+    1|30|31
+    2|20|32
+    2|25|32
+    2|30|32
+}
+
+@setup data
+test window-result-filtered-outside {
+    SELECT t1.a, s.c FROM t1, LATERAL (SELECT c, row_number() OVER (ORDER BY c DESC) AS rn FROM t2 WHERE t2.a = t1.a) AS s WHERE s.rn = 1 ORDER BY 1;
+}
+expect {
+    1|10
+    2|30
+    3|40
+}
+
+@setup data
+test window-partition-inside-lateral {
+    SELECT t1.a, s.a, s.c, s.total FROM t1, LATERAL (SELECT a, c, sum(c) OVER (PARTITION BY a) AS total FROM t2 WHERE t2.a <= t1.a) AS s WHERE t1.a = 2 ORDER BY 2, 3;
+}
+expect {
+    2|1|10|10
+    2|2|20|75
+    2|2|25|75
+    2|2|30|75
+}
+
+@setup data
+test window-lag-inside-lateral {
+    SELECT t1.a, s.c, s.prev FROM t1, LATERAL (SELECT c, lag(c) OVER (ORDER BY c) AS prev FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
+}
+expect {
+    1|10|
+    2|20|
+    2|25|20
+    2|30|25
+    3|40|
+    3|40|40
+}

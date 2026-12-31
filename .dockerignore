@@ -19,7 +19,7 @@ sqlite/conformance/database/integrity_*.db
 
 # Project-specific excludes
 turso-test-runner
-assets
+.github/assets
 perf/clickbench
 perf/tpc-h
 fuzz/corpus

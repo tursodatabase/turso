@@ -1,0 +1,352 @@
+@database :memory:
+
+test any-hit-char {
+    select 'r'::"char" = any('{r,p}')
+}
+expect {
+    t
+}
+
+test any-miss-char {
+    select 'r'::"char" = any('{p,q}')
+}
+expect {
+    f
+}
+
+test all-miss-char {
+    select 'r'::"char" <> all('{r,p}')
+}
+expect {
+    f
+}
+
+test all-hit-char {
+    select 'r'::"char" <> all('{p,q}')
+}
+expect {
+    t
+}
+
+test any-empty-char {
+    select 'r'::"char" = any('{}'), 'r'::"char" <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-bpchar {
+    select 'r'::bpchar = any('{r,p}')
+}
+expect {
+    t
+}
+
+test any-miss-bpchar {
+    select 'r'::bpchar = any('{p,q}')
+}
+expect {
+    f
+}
+
+test all-miss-bpchar {
+    select 'r'::bpchar <> all('{r,p}')
+}
+expect {
+    f
+}
+
+test all-hit-bpchar {
+    select 'r'::bpchar <> all('{p,q}')
+}
+expect {
+    t
+}
+
+test any-empty-bpchar {
+    select 'r'::bpchar = any('{}'), 'r'::bpchar <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-varchar {
+    select 'r'::varchar = any('{r,p}')
+}
+expect {
+    t
+}
+
+test any-miss-varchar {
+    select 'r'::varchar = any('{p,q}')
+}
+expect {
+    f
+}
+
+test all-miss-varchar {
+    select 'r'::varchar <> all('{r,p}')
+}
+expect {
+    f
+}
+
+test all-hit-varchar {
+    select 'r'::varchar <> all('{p,q}')
+}
+expect {
+    t
+}
+
+test any-empty-varchar {
+    select 'r'::varchar = any('{}'), 'r'::varchar <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-name {
+    select 'r'::name = any('{r,p}')
+}
+expect {
+    t
+}
+
+test any-miss-name {
+    select 'r'::name = any('{p,q}')
+}
+expect {
+    f
+}
+
+test all-miss-name {
+    select 'r'::name <> all('{r,p}')
+}
+expect {
+    f
+}
+
+test all-hit-name {
+    select 'r'::name <> all('{p,q}')
+}
+expect {
+    t
+}
+
+test any-empty-name {
+    select 'r'::name = any('{}'), 'r'::name <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-text {
+    select 'r'::text = any('{r,p}')
+}
+expect {
+    t
+}
+
+test any-miss-text {
+    select 'r'::text = any('{p,q}')
+}
+expect {
+    f
+}
+
+test all-miss-text {
+    select 'r'::text <> all('{r,p}')
+}
+expect {
+    f
+}
+
+test all-hit-text {
+    select 'r'::text <> all('{p,q}')
+}
+expect {
+    t
+}
+
+test any-empty-text {
+    select 'r'::text = any('{}'), 'r'::text <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-date {
+    select '2020-01-01'::date = any('{2020-01-01,2021-01-01}')
+}
+expect {
+    t
+}
+
+test any-miss-date {
+    select '2020-01-01'::date = any('{2021-01-01,2022-01-01}')
+}
+expect {
+    f
+}
+
+test all-miss-date {
+    select '2020-01-01'::date <> all('{2020-01-01,2021-01-01}')
+}
+expect {
+    f
+}
+
+test all-hit-date {
+    select '2020-01-01'::date <> all('{2021-01-01,2022-01-01}')
+}
+expect {
+    t
+}
+
+test any-empty-date {
+    select '2020-01-01'::date = any('{}'), '2020-01-01'::date <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-bool {
+    select true::bool = any('{t,f}')
+}
+expect {
+    t
+}
+
+test any-miss-bool {
+    select true::bool = any('{f,f}')
+}
+expect {
+    f
+}
+
+test all-miss-bool {
+    select true::bool <> all('{t,f}')
+}
+expect {
+    f
+}
+
+test all-hit-bool {
+    select true::bool <> all('{f,f}')
+}
+expect {
+    t
+}
+
+test any-empty-bool {
+    select true::bool = any('{}'), true::bool <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid = any('{00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002}')
+}
+expect {
+    t
+}
+
+test any-miss-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid = any('{00000000-0000-0000-0000-000000000002}')
+}
+expect {
+    f
+}
+
+test all-miss-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid <> all('{00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002}')
+}
+expect {
+    f
+}
+
+test all-hit-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid <> all('{00000000-0000-0000-0000-000000000002}')
+}
+expect {
+    t
+}
+
+test any-empty-uuid {
+    select '00000000-0000-0000-0000-000000000001'::uuid = any('{}'), '00000000-0000-0000-0000-000000000001'::uuid <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-hit-int4 {
+    select 1::int4 = any('{1,2}')
+}
+expect {
+    t
+}
+
+test any-miss-int4 {
+    select 1::int4 = any('{2,3}')
+}
+expect {
+    f
+}
+
+test all-miss-int4 {
+    select 1::int4 <> all('{1,2}')
+}
+expect {
+    f
+}
+
+test all-hit-int4 {
+    select 1::int4 <> all('{2,3}')
+}
+expect {
+    t
+}
+
+test any-empty-int4 {
+    select 1::int4 = any('{}'), 1::int4 <> all('{}')
+}
+expect {
+    f|t
+}
+
+test any-bad-element-char {
+    select 'r'::"char" = any('{\\101,p}')
+}
+expect {
+    f
+}
+
+test any-in-where {
+    create table t (k "char"); insert into t values ('r'),('p'),('x'); select k from t where k = any('{r,p}') order by k
+}
+expect {
+    p
+    r
+}
+
+test all-in-where {
+    create table t (k "char"); insert into t values ('r'),('p'),('x'); select k from t where k <> all('{r,p}') order by k
+}
+expect {
+    x
+}
+
+test any-catalog-relkind {
+    create table t (a int); select relname from pg_class where relname = 't' and relkind = any('{r,p}')
+}
+expect {
+    t
+}
+
+test all-catalog-relkind {
+    create table t (a int); select count(*) from pg_class where relname = 't' and relkind <> all('{r,p}')
+}
+expect {
+    0
+}

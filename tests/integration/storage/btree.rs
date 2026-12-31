@@ -41,7 +41,7 @@ fn get_database() -> (Arc<Database>, TempDir) {
 //   -page:4, ptr(right):0
 //   +cells:
 #[test]
-pub fn test_drop_page_in_balancing_issue_1203() {
+fn test_drop_page_in_balancing_issue_1203() {
     let (db, _temp_dir) = get_database();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -82,7 +82,7 @@ pub fn test_drop_page_in_balancing_issue_1203() {
 //   -page:3, ptr(right):0
 //   +cells:
 #[test]
-pub fn test_drop_page_in_balancing_issue_1203_2() {
+fn test_drop_page_in_balancing_issue_1203_2() {
     let (db, _temp_dir) = get_database();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -335,6 +335,35 @@ fn wal_overflowing_insert_resumes_after_yield_before_balance() {
         1
     );
     assert_eq!(query_single_text(&conn, "PRAGMA integrity_check"), "ok");
+}
+
+#[test]
+fn desc_scan_terminates_cleanly_after_table_cleared() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, "desc-scan-clear.db", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    conn.execute("CREATE TABLE t(x INT)").unwrap();
+    conn.execute("CREATE INDEX idx_t_x ON t(x)").unwrap();
+
+    for query in [
+        "SELECT x FROM t ORDER BY rowid DESC",
+        "SELECT x FROM t ORDER BY x DESC",
+    ] {
+        conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+        let mut stmt = conn.prepare(query).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Row));
+        assert_eq!(stmt.row().unwrap().get::<i64>(0).unwrap(), 3);
+
+        // Clearing the table invalidates peer cursor page stacks on this connection.
+        conn.execute("DELETE FROM t").unwrap();
+
+        // Resuming the open descending scan must end cleanly rather than panicking.
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+    }
 }
 
 #[derive(Debug)]

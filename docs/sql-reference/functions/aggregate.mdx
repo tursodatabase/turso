@@ -14,7 +14,6 @@ All standard aggregate functions ignore NULL values (except `count(*)`). If ever
 
 | Function | Return Type | Description |
 |----------|-------------|-------------|
-| `array_agg(X)` | BLOB (array) | Collects all values of X into an array (Turso extension) |
 | `avg(X)` | REAL | Average of all non-NULL values of X |
 | `count(X)` | INTEGER | Count of rows where X is not NULL |
 | `count(*)` | INTEGER | Count of all rows in the group |
@@ -401,6 +400,8 @@ The `ORDER BY` expression is the value being aggregated. For the percentile func
 
 Text values are compared with the collation of the `ORDER BY` expression. A custom collation registered by the application is not supported there and is an error.
 
+Through the PostgreSQL frontend, these three aggregates run PostgreSQL's functions, with PostgreSQL's types and errors: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with SQLSTATE 22003. There the fraction can also be an array, and the result is an array with one value for each fraction: `percentile_disc(ARRAY[0.5, 0.9]) WITHIN GROUP (ORDER BY x)`. These fail with SQLSTATE 0A000: a fraction that reads a column outside `GROUP BY`, a fraction with a subquery that reads a column of an outer query, `rank(...) WITHIN GROUP (...)` and the other hypothetical-set aggregates, and `ORDER BY ... USING`.
+
 ### mode()
 
 ```sql
@@ -483,47 +484,6 @@ Text values are ordered using the applicable collation — an explicit `COLLATE`
 - A subquery as the fraction argument is not currently supported.
 - These aggregates work with `GROUP BY`, `FILTER (WHERE ...)`, `HAVING`, subqueries, CTEs, joins, and attached databases.
 - The **percentile** extension also provides non-standard two-argument forms, `percentile_cont(Y, P)` and `percentile_disc(Y, P)` (see [Extension Aggregate Functions](#extension-aggregate-functions)). The `WITHIN GROUP` forms above are the SQL-standard versions and require no extension.
-
-## Turso Extension: array_agg(X)
-
-<Info>
-`array_agg(X)` is a Turso extension and is not part of standard SQLite. It is available by default in Turso without loading any additional extensions.
-</Info>
-
-```sql
-array_agg(X)
-```
-
-Collects all values of X (including NULLs) into an array. Returns NULL if the group is empty.
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| X | any | The expression whose values to collect into an array |
-
-**Return type:** BLOB (array)
-
-```sql
-SELECT array_agg(name) FROM users;
--- ["Alice","Bob","Charlie"]
-
-SELECT department, array_agg(name) FROM employees GROUP BY department;
-```
-
-| department | array_agg(name) |
-|------------|-----------------|
-| Engineering | ["Alice","Bob"] |
-| Sales | ["Charlie","Diana","Eve"] |
-
-```sql
--- Control ordering with a subquery
-SELECT array_agg(name) FROM (SELECT name FROM users ORDER BY name);
-
--- Combine with array_length
-SELECT array_length(array_agg(name)) FROM users;
--- 3
-```
-
-For more array functions, see [Array Functions](/docs/sql-reference/functions/array).
 
 ## Turso Extension: stddev(X)
 

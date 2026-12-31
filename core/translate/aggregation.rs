@@ -1,10 +1,11 @@
+use std::num::NonZeroUsize;
+
 use crate::alloc::TursoVecExt;
 use crate::ast;
 use crate::translate::expr_context::ExprContext;
 
 use crate::{
     function::{AccumulatorFunc, AggFunc},
-    schema::Table,
     sync::Arc,
     translate::collate::CollationSeq,
     util::exprs_are_equivalent,
@@ -18,10 +19,11 @@ use crate::{
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
     expr::{
-        resolve_expr, translate_condition_expr, translate_expr, translate_expr_no_constant_opt,
-        walk_expr, ConditionMetadata, NoConstantOptReason, WalkControl,
+        resolve_expr, translate_expr, translate_expr_no_constant_opt,
+        translate_jump_if_not_all_true, walk_expr, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
+    main_loop::emit_null_rows,
     plan::{
         Aggregate, Distinctness, EvalAt, NonFromClauseSubquery, SelectPlan, SubqueryEvalPhase,
         SubqueryOrigin, SubqueryState, TableReferences,
@@ -33,7 +35,7 @@ use super::{
 /// Emits the bytecode for processing an aggregate without a GROUP BY clause.
 /// This is called when the main query execution loop has finished processing,
 /// and we can now materialize the aggregate results.
-pub fn emit_ungrouped_aggregation<'a>(
+pub(super) fn emit_ungrouped_aggregation<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
     plan: &'a SelectPlan,
@@ -54,11 +56,16 @@ pub fn emit_ungrouped_aggregation<'a>(
     // we now have the agg results in (agg_start_reg..agg_start_reg + aggregates.len() - 1)
     // we need to call translate_expr on each result column, but replace the expr with a register copy in case any part of the
     // result column expression matches a) a group by column or b) an aggregation result.
+    // An entry of the cache is large, and the first push to a Vec makes room
+    // for 4 entries, so make room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
     for (i, agg) in plan.aggregates.iter().enumerate() {
-        t_ctx.resolver.cache_expr_reg(
+        t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Borrowed(&agg.original_expr),
             agg_start_reg + i,
-            false,
         );
     }
     t_ctx.resolver.enable_expr_to_reg_cache();
@@ -84,23 +91,13 @@ pub fn emit_ungrouped_aggregation<'a>(
     if let Some(group_by) = &plan.group_by {
         if group_by.exprs.is_empty() {
             if let Some(having) = &group_by.having {
-                for expr in having.iter() {
-                    let if_true_target = program.allocate_label();
-                    translate_condition_expr(
-                        program,
-                        &plan.table_references,
-                        expr,
-                        ConditionMetadata {
-                            jump_if_condition_is_true: false,
-                            jump_target_when_false: end_label,
-                            jump_target_when_true: if_true_target,
-                            // treat null result as false
-                            jump_target_when_null: end_label,
-                        },
-                        &t_ctx.resolver,
-                    )?;
-                    program.preassign_label_to_next_insn(if_true_target);
-                }
+                translate_jump_if_not_all_true(
+                    program,
+                    &plan.table_references,
+                    having,
+                    end_label,
+                    &t_ctx.resolver,
+                )?;
             }
         }
     }
@@ -136,28 +133,11 @@ pub fn emit_ungrouped_aggregation<'a>(
         // Set all table cursors to NullRow so that Column instructions return NULL
         // instead of leaking stale values from the last scanned (but non-matching) row.
         // Also null out coroutine output registers for CTEs/subqueries.
-        for table_ref in plan.table_references.joined_tables() {
-            let (table_cursor_id, index_cursor_id) =
-                table_ref.resolve_cursors(program, OperationMode::SELECT)?;
-            for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
-                program.emit_insn(Insn::NullRow { cursor_id });
-            }
-            if let Table::FromClauseSubquery(subquery) = &table_ref.table {
-                if let Some(start_reg) = subquery.result_columns_start_reg {
-                    let num_cols = subquery.columns.len();
-                    if num_cols > 0 {
-                        program.emit_insn(Insn::Null {
-                            dest: start_reg,
-                            dest_end: if num_cols > 1 {
-                                Some(start_reg + num_cols - 1)
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        emit_null_rows(
+            program,
+            plan.table_references.joined_tables(),
+            &OperationMode::SELECT,
+        )?;
         // A result column subquery that runs inside the loop last ran for a
         // row that never reached the aggregate. Run it again so that it reads
         // the NULL row too.
@@ -228,7 +208,9 @@ pub fn emit_ungrouped_aggregation<'a>(
 /// Columns of an outer query are left out: the outer row does not change while
 /// this loop runs, so they are read directly, also when no row reaches the
 /// aggregates.
-pub fn columns_read_after_ungrouped_aggregation(plan: &SelectPlan) -> Result<Vec<ast::Expr>> {
+pub(super) fn columns_read_after_ungrouped_aggregation(
+    plan: &SelectPlan,
+) -> Result<Vec<ast::Expr>> {
     let mut columns: Vec<ast::Expr> = Vec::new();
     let mut add_column = |column: &ast::Expr| {
         if !columns.iter().any(|c| exprs_are_equivalent(c, column)) {
@@ -279,6 +261,21 @@ pub fn columns_read_after_ungrouped_aggregation(plan: &SelectPlan) -> Result<Vec
     Ok(columns)
 }
 
+/// True when `expr` is or contains one of `aggregates`.
+pub(super) fn contains_aggregate(expr: &ast::Expr, aggregates: &[Aggregate]) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= aggregates.iter().any(|a| a.original_expr == *e);
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
 /// The register that an aggregate loop tests to decide whether it reads the
 /// bare columns, the columns used outside aggregate functions, from the
 /// current row. As in SQLite's updateAccumulator() (select.c), a query with a
@@ -319,7 +316,11 @@ impl BareColumnRowCheck {
 
     /// Emits what comes before the FILTER of `agg` and returns the register to
     /// pass to its step.
-    pub fn emit_before_step(&self, program: &mut ProgramBuilder, agg: &Aggregate) -> Option<usize> {
+    pub(super) fn emit_before_step(
+        &self,
+        program: &mut ProgramBuilder,
+        agg: &Aggregate,
+    ) -> Option<usize> {
         let reg = self
             .minmax_keeps_best_reg
             .filter(|_| matches!(agg.func, AggFunc::Min | AggFunc::Max))?;
@@ -334,7 +335,7 @@ impl BareColumnRowCheck {
     }
 
     /// The register that is not 0 when the current row is not read.
-    pub fn skip_reg(&self) -> usize {
+    pub(super) fn skip_reg(&self) -> usize {
         self.minmax_keeps_best_reg
             .unwrap_or(self.first_row_done_flag)
     }
@@ -343,11 +344,7 @@ impl BareColumnRowCheck {
 /// Emits the bytecode for handling duplicates in a distinct aggregate.
 /// This is used in both GROUP BY and non-GROUP BY aggregations to jump over
 /// the AggStep that would otherwise accumulate the same value multiple times.
-pub fn handle_distinct(
-    program: &mut ProgramBuilder,
-    distinctness: &Distinctness,
-    agg_arg_reg: usize,
-) {
+fn handle_distinct(program: &mut ProgramBuilder, distinctness: &Distinctness, agg_arg_reg: usize) {
     let Distinctness::Distinct { ctx, .. } = distinctness else {
         return;
     };
@@ -377,14 +374,14 @@ pub enum AggArgumentSource<'a> {
 }
 
 impl<'a> AggArgumentSource<'a> {
-    pub fn new_from_registers(src_reg_start: usize, aggregate: &'a Aggregate) -> Self {
+    pub(super) fn new_from_registers(src_reg_start: usize, aggregate: &'a Aggregate) -> Self {
         Self::Register {
             src_reg_start,
             aggregate,
         }
     }
 
-    pub fn new_from_expression(
+    pub(super) fn new_from_expression(
         func: &'a AggFunc,
         args: &'a Vec<ast::Expr>,
         distinctness: &'a Distinctness,
@@ -396,28 +393,28 @@ impl<'a> AggArgumentSource<'a> {
         }
     }
 
-    pub fn distinctness(&self) -> &Distinctness {
+    fn distinctness(&self) -> &Distinctness {
         match self {
             AggArgumentSource::Register { aggregate, .. } => &aggregate.distinctness,
             AggArgumentSource::Expression { distinctness, .. } => distinctness,
         }
     }
 
-    pub fn agg_func(&self) -> &AggFunc {
+    fn agg_func(&self) -> &AggFunc {
         match self {
             AggArgumentSource::Register { aggregate, .. } => &aggregate.func,
             AggArgumentSource::Expression { func, .. } => func,
         }
     }
 
-    pub fn arg_at(&self, idx: usize) -> &ast::Expr {
+    fn arg_at(&self, idx: usize) -> &ast::Expr {
         match self {
             AggArgumentSource::Register { aggregate, .. } => &aggregate.args[idx],
             AggArgumentSource::Expression { args, .. } => &args[idx],
         }
     }
 
-    pub fn num_args(&self) -> usize {
+    fn num_args(&self) -> usize {
         match self {
             AggArgumentSource::Register { aggregate, .. } => aggregate.args.len(),
             AggArgumentSource::Expression { args, .. } => args.len(),
@@ -444,7 +441,7 @@ impl<'a> AggArgumentSource<'a> {
     }
 }
 
-pub fn emit_aggregate_step(
+pub(super) fn emit_aggregate_step(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     aggregate: &Aggregate,
@@ -479,6 +476,9 @@ pub fn emit_aggregate_step(
     for i in 0..aggregate.args.len() {
         let src_reg = if aggregate.distinct_uses_order_key() {
             start
+        } else if aggregate.direct_arguments().is_some() {
+            // The WITHIN GROUP keys are the sorted arguments, and the row already computed them.
+            start + i
         } else {
             source.translate(program, tables, resolver, i)?
         };
@@ -503,7 +503,7 @@ pub fn emit_aggregate_step(
     Ok(target_register)
 }
 
-pub fn emit_aggregate_final(
+pub(super) fn emit_aggregate_final(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     aggregate: &Aggregate,
@@ -580,14 +580,39 @@ pub fn emit_aggregate_final(
         program.preassign_label_to_next_insn(end);
         open_aggregate_sorter(program, tables, resolver, aggregate)?;
     }
+    let collation = match aggregate.func {
+        AggFunc::Mode | AggFunc::PercentileCont | AggFunc::PercentileDisc => {
+            Some(ordered_set_collation(
+                &aggregate.func,
+                &aggregate.args[0],
+                &ExprContext::new(Some(tables), resolver),
+            )?)
+        }
+        _ => None,
+    };
+    // PostgreSQL computes the direct arguments once per group, after the last row, also for a
+    // group with no rows. Example: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with
+    // 22003 in `SELECT ... FROM t WHERE false` too.
+    let direct_args = aggregate.direct_arguments().unwrap_or_default();
+    let direct_args_reg = if direct_args.is_empty() {
+        None
+    } else {
+        let first = program.alloc_registers(direct_args.len());
+        for (i, arg) in direct_args.iter().enumerate() {
+            translate_expr(program, Some(tables), arg, first + i, resolver)?;
+        }
+        Some(NonZeroUsize::new(first).expect("the first register of a program is 1"))
+    };
     program.emit_insn(Insn::AggFinal {
         register: target_register,
         func: AccumulatorFunc::Agg(aggregate.func.clone()),
+        collation,
+        direct_args_reg,
     });
     Ok(())
 }
 
-pub(crate) fn open_aggregate_sorter(
+pub(super) fn open_aggregate_sorter(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     resolver: &Resolver,
@@ -607,8 +632,12 @@ pub(crate) fn open_aggregate_sorter(
         tables,
         resolver,
     )?;
+    // SQLite keeps the last row with equal DISTINCT keys. A dialect aggregate keeps the first, like
+    // PostgreSQL: `array_agg(DISTINCT x)` over 1.0 and 1.00 returns {1.0}.
+    let keeps_last_duplicate =
+        aggregate.distinct_uses_order_key() && !matches!(aggregate.func, AggFunc::Dialect(_));
     data.order_collations_nulls.try_push((
-        if aggregate.distinct_uses_order_key() {
+        if keeps_last_duplicate {
             ast::SortOrder::Desc
         } else {
             ast::SortOrder::Asc
@@ -634,7 +663,7 @@ pub(crate) fn open_aggregate_sorter(
 /// * In `SELECT SUM(price) FROM t`, `price` is evaluated for each row and added to the accumulator.
 /// * In `SELECT product_category, SUM(price) FROM t GROUP BY product_category`, `price` is evaluated for
 ///   each row in the group and added to that group’s accumulator.
-pub fn translate_aggregation_step(
+pub(super) fn translate_aggregation_step(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     agg_arg_source: AggArgumentSource,
@@ -648,271 +677,144 @@ pub fn translate_aggregation_step(
 ) -> Result<usize> {
     let num_args = agg_arg_source.num_args();
     let func = agg_arg_source.agg_func();
-    let dest = match func {
-        AggFunc::Avg => {
-            if num_args != 1 {
-                crate::bail_parse_error!("avg bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Avg),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+    let arg = |program: &mut ProgramBuilder, arg_idx: usize| {
+        agg_arg_source.translate(program, referenced_tables, resolver, arg_idx)
+    };
+    // The register of the one argument of the aggregate `name`, after the
+    // jump that skips a value a DISTINCT aggregate has already seen.
+    let distinct_single_arg = |program: &mut ProgramBuilder, name: &str| -> Result<usize> {
+        if num_args != 1 {
+            crate::bail_parse_error!("{name} bad number of arguments");
         }
+        let expr_reg = arg(program, 0)?;
+        handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+        Ok(expr_reg)
+    };
+    // The step of `func` for the value in `col`. The arms below set the
+    // fields that are different for their aggregate.
+    let step = |col: usize| AggStepData {
+        acc_reg: target_register,
+        col,
+        delimiter: 0,
+        func: AccumulatorFunc::Agg(func.clone()),
+        collation: CollationSeq::BINARY,
+        minmax_keeps_best_reg: None,
+    };
+    let data = match func {
+        AggFunc::Dialect(aggregate) => {
+            crate::turso_assert_eq!(
+                num_args,
+                aggregate.row_arguments(),
+                "the call site of an aggregate has the type of each argument"
+            );
+            let expr_reg = contiguous_arguments(
+                program,
+                referenced_tables,
+                &agg_arg_source,
+                resolver,
+                num_args,
+            )?;
+            // Name binding accepts DISTINCT only on one argument.
+            if num_args == 1 {
+                handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            }
+            step(expr_reg)
+        }
+        AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
+            // An aggregate in a typed statement uses `AggFunc::Dialect`.
+            // ast-grep-ignore: no-untyped-node-after-typing
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
             let expr_reg = translate_const_arg(program, referenced_tables, resolver, &expr)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Count0),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            step(expr_reg)
         }
-        AggFunc::Count => {
-            if num_args != 1 {
-                crate::bail_parse_error!("count bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Count),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
+        AggFunc::Count => step(distinct_single_arg(program, "count")?),
         AggFunc::GroupConcat => {
             if num_args != 1 && num_args != 2 {
                 crate::bail_parse_error!("group_concat bad number of arguments");
             }
 
-            let delimiter_reg = if num_args == 2 {
-                agg_arg_source.translate(program, referenced_tables, resolver, 1)?
+            let delimiter = if num_args == 2 {
+                arg(program, 1)?
             } else {
                 let delimiter_expr =
+                    // An aggregate in a typed statement uses `AggFunc::Dialect`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     ast::Expr::Literal(ast::Literal::String(String::from("\",\"")));
                 translate_const_arg(program, referenced_tables, resolver, &delimiter_expr)?
             };
 
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let expr_reg = arg(program, 0)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: delimiter_reg,
-                    func: AccumulatorFunc::Agg(AggFunc::GroupConcat),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-
-            target_register
-        }
-        AggFunc::Max => {
-            if num_args != 1 {
-                crate::bail_parse_error!("max bad number of arguments");
+            AggStepData {
+                delimiter,
+                ..step(expr_reg)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation =
-                ExprContext::new(Some(referenced_tables), resolver).expr_collation(expr)?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Max),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg,
-                }),
-            });
-            target_register
         }
-        AggFunc::Min => {
-            if num_args != 1 {
-                crate::bail_parse_error!("min bad number of arguments");
+        AggFunc::Max | AggFunc::Min => {
+            let name = if matches!(func, AggFunc::Max) {
+                "max"
+            } else {
+                "min"
+            };
+            let expr_reg = distinct_single_arg(program, name)?;
+            let collation = ExprContext::new(Some(referenced_tables), resolver)
+                .expr_collation(agg_arg_source.arg_at(0))?;
+            AggStepData {
+                collation,
+                minmax_keeps_best_reg,
+                ..step(expr_reg)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation =
-                ExprContext::new(Some(referenced_tables), resolver).expr_collation(expr)?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Min),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg,
-                }),
-            });
-            target_register
         }
         #[cfg(feature = "json")]
         AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => {
             if num_args != 2 {
                 crate::bail_parse_error!("max bad number of arguments");
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let expr_reg = arg(program, 0)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 1)?;
-
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: value_reg,
-                    func: AccumulatorFunc::Agg(AggFunc::JsonGroupObject),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            let value_reg = arg(program, 1)?;
+            AggStepData {
+                delimiter: value_reg,
+                func: AccumulatorFunc::Agg(AggFunc::JsonGroupObject),
+                ..step(expr_reg)
+            }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
-            if num_args != 1 {
-                crate::bail_parse_error!("max bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::JsonGroupArray),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
+        AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => AggStepData {
+            func: AccumulatorFunc::Agg(AggFunc::JsonGroupArray),
+            ..step(distinct_single_arg(program, "max")?)
+        },
         AggFunc::StringAgg => {
             if num_args != 2 {
                 crate::bail_parse_error!("string_agg bad number of arguments");
             }
-
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            let delimiter_reg =
-                agg_arg_source.translate(program, referenced_tables, resolver, 1)?;
-
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: delimiter_reg,
-                    func: AccumulatorFunc::Agg(AggFunc::StringAgg),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-
-            target_register
-        }
-        AggFunc::Sum => {
-            if num_args != 1 {
-                crate::bail_parse_error!("sum bad number of arguments");
+            let expr_reg = arg(program, 0)?;
+            let delimiter = arg(program, 1)?;
+            AggStepData {
+                delimiter,
+                ..step(expr_reg)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Sum),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
         }
-        AggFunc::Total => {
-            if num_args != 1 {
-                crate::bail_parse_error!("total bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Total),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
-        AggFunc::ArrayAgg => {
-            resolver.require_custom_types("Array features")?;
-            if num_args != 1 {
-                crate::bail_parse_error!("array_agg bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::ArrayAgg),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
+        AggFunc::Sum => step(distinct_single_arg(program, "sum")?),
+        AggFunc::Total => step(distinct_single_arg(program, "total")?),
         AggFunc::Mode => {
             // Planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to a single arg `[x]`.
             if num_args != 1 {
                 crate::bail_parse_error!("mode bad number of arguments");
             }
-            let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let value_reg = arg(program, 0)?;
             // Activate the value's collation so finalize can sort text correctly.
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation = ordered_set_collation(
+            let collation = ordered_set_collation(
                 func,
-                expr,
+                agg_arg_source.arg_at(0),
                 &ExprContext::new(Some(referenced_tables), resolver),
             )?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: value_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Mode),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            AggStepData {
+                collation,
+                ..step(value_reg)
+            }
         }
         AggFunc::PercentileCont | AggFunc::PercentileDisc => {
             // Planner rewrites `percentile_*(fraction) WITHIN GROUP (ORDER BY x)` to
@@ -922,29 +824,22 @@ pub fn translate_aggregation_step(
             if num_args != 2 {
                 crate::bail_parse_error!("percentile bad number of arguments");
             }
-            let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let value_reg = arg(program, 0)?;
             let fraction_reg =
                 fraction_reg.expect("percentile fraction register must be set by InitLoop::emit");
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation = ordered_set_collation(
+            let collation = ordered_set_collation(
                 func,
-                expr,
+                agg_arg_source.arg_at(0),
                 &ExprContext::new(Some(referenced_tables), resolver),
             )?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: value_reg,
-                    delimiter: fraction_reg,
-                    func: AccumulatorFunc::Agg(func.clone()),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            AggStepData {
+                delimiter: fraction_reg,
+                collation,
+                ..step(value_reg)
+            }
         }
-        AggFunc::External(ref func) => {
-            let registered_argc = func.agg_args().map_err(|_| {
+        AggFunc::External(external) => {
+            let registered_argc = external.agg_args().map_err(|_| {
                 LimboError::ExtensionError(
                     "External aggregate function called with wrong number of arguments".to_string(),
                 )
@@ -955,53 +850,58 @@ pub fn translate_aggregation_step(
                 );
             }
             let argc = num_args;
-            // AggStep reads the argc registers that start at expr_reg, but
-            // AggArgumentSource::translate can return the register of an equal constant
-            // that the statement loaded earlier, so each argument gets its own register.
-            let expr_reg = match &agg_arg_source {
-                _ if argc == 0 => 0,
-                AggArgumentSource::Register { src_reg_start, .. } => *src_reg_start,
-                AggArgumentSource::Expression { args, .. } => {
-                    let start_reg = program.alloc_registers(argc);
-                    for (i, arg) in args.iter().enumerate() {
-                        translate_expr(
-                            program,
-                            Some(referenced_tables),
-                            arg,
-                            start_reg + i,
-                            resolver,
-                        )?;
-                    }
-                    start_reg
-                }
-            };
+            let expr_reg =
+                contiguous_arguments(program, referenced_tables, &agg_arg_source, resolver, argc)?;
             // invariant: distinct aggregates are only supported for single-argument functions
             if argc == 1 {
                 handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
             }
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::External(if registered_argc < 0 {
-                        Arc::new(func.with_aggregate_arg_count(num_args))
-                    } else {
-                        func.clone()
-                    })),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            AggStepData {
+                func: AccumulatorFunc::Agg(AggFunc::External(if registered_argc < 0 {
+                    Arc::new(external.with_aggregate_arg_count(num_args))
+                } else {
+                    external.clone()
+                })),
+                ..step(expr_reg)
+            }
         }
     };
-    Ok(dest)
+    program.emit_insn(Insn::AggStep {
+        data: Box::new(data),
+    });
+    Ok(target_register)
+}
+
+/// Puts the `argc` aggregate arguments in consecutive registers for AggStep. The argument
+/// translation can reuse an earlier constant's register, so each argument gets its own register.
+fn contiguous_arguments(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    agg_arg_source: &AggArgumentSource,
+    resolver: &Resolver,
+    argc: usize,
+) -> Result<usize> {
+    Ok(match agg_arg_source {
+        _ if argc == 0 => 0,
+        AggArgumentSource::Register { src_reg_start, .. } => *src_reg_start,
+        AggArgumentSource::Expression { args, .. } => {
+            let start_reg = program.alloc_registers(argc);
+            for (i, arg) in args.iter().enumerate() {
+                translate_expr(
+                    program,
+                    Some(referenced_tables),
+                    arg,
+                    start_reg + i,
+                    resolver,
+                )?;
+            }
+            start_reg
+        }
+    })
 }
 
 /// The collation an ordered-set aggregate (mode, percentile) sorts its values
-/// with. The aggregate keeps it in its state as [CollationSeq::to_bits] until
-/// it sorts at finalize, and a custom collation has no bits.
+/// with.
 fn ordered_set_collation(
     func: &AggFunc,
     expr: &ast::Expr,

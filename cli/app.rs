@@ -5,7 +5,7 @@ use crate::{
         Command, CommandParser,
     },
     config::Config,
-    dot_command::tokenize_dot_command,
+    dot_command::{tokenize_dot_command, tokenize_dot_command_spans},
     helper::LimboHelper,
     input::{
         get_io, get_writer, open_flags, ApplyWriter, DbLocation, NoopProgress, OutputMode,
@@ -47,11 +47,11 @@ use turso_sync_engine::sync_encryption::SyncEncryption;
 #[command(author, version, about, long_about = None)]
 pub struct Opts {
     #[clap(index = 1, help = "SQLite database file", default_value = ":memory:")]
-    pub database: Option<PathBuf>,
+    pub(crate) database: Option<PathBuf>,
     #[clap(index = 2, help = "Optional SQL command to execute")]
-    pub sql: Option<String>,
+    sql: Option<String>,
     #[clap(short = 'm', long, default_value_t = OutputMode::Pretty)]
-    pub output_mode: OutputMode,
+    pub(crate) output_mode: OutputMode,
     #[clap(short, long, default_value = "")]
     pub output: String,
     #[clap(
@@ -60,51 +60,48 @@ pub struct Opts {
         help = "don't display program information on start",
         default_value_t = false
     )]
-    pub quiet: bool,
+    quiet: bool,
     #[clap(short, long, help = "Print commands before execution")]
-    pub echo: bool,
+    echo: bool,
     #[clap(
         short = 'v',
         long,
         help = "Select VFS. options are io_uring (if feature enabled), experimental_win_iocp (if feature enabled on windows), memory, and syscall"
     )]
-    pub vfs: Option<String>,
+    pub(crate) vfs: Option<String>,
     #[clap(long, help = "Open the database in read-only mode")]
-    pub readonly: bool,
+    pub(crate) readonly: bool,
     #[clap(long, help = "Enable experimental views feature")]
-    pub experimental_views: bool,
-    #[clap(
-        long,
-        help = "Enable experimental custom types (CREATE TYPE / DROP TYPE)"
-    )]
-    pub experimental_custom_types: bool,
+    experimental_views: bool,
+    #[clap(long, help = "Removed: custom types are not supported in SQLite mode")]
+    experimental_custom_types: bool,
     #[clap(short = 't', long, help = "specify output file for log traces")]
-    pub tracing_output: Option<String>,
+    tracing_output: Option<String>,
     #[clap(long, help = "Start MCP server instead of interactive shell")]
-    pub mcp: bool,
+    pub(crate) mcp: bool,
     #[clap(
         long,
         help = "Start sync server instead of interactive shell and listen at given address (e.g. 0.0.0.0:8080)"
     )]
-    pub sync_server: Option<String>,
+    pub(crate) sync_server: Option<String>,
     #[clap(long, requires_all = ["sync_server", "sync_encryption_key_file"], help = "Cipher for encrypted sync databases (e.g. aes256gcm)")]
-    pub sync_encryption_cipher: Option<String>,
+    sync_encryption_cipher: Option<String>,
     #[clap(long, requires_all = ["sync_server", "sync_encryption_cipher"], help = "File containing the hex-encoded cloud database key")]
-    pub sync_encryption_key_file: Option<PathBuf>,
+    sync_encryption_key_file: Option<PathBuf>,
     #[clap(
         long,
         requires = "sync_server",
         conflicts_with = "database",
         help = "Serve every database under PATH over the sync server, addressed as /db/{name}"
     )]
-    pub sync_dir: Option<PathBuf>,
+    pub(crate) sync_dir: Option<PathBuf>,
     #[clap(
         long,
         requires = "sync_dir",
         default_value_t = 256,
         help = "Most databases held open at once under --sync-dir, one connection each; more may exist on disk"
     )]
-    pub sync_max_databases: usize,
+    pub(crate) sync_max_databases: usize,
     #[clap(
         long,
         requires = "sync_server",
@@ -112,37 +109,37 @@ pub struct Opts {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_SYNC_WORKERS),
         help = "Threads handling sync server requests at once; requests to the same database still run one at a time"
     )]
-    pub sync_workers: usize,
+    pub(crate) sync_workers: usize,
     #[clap(long, help = "Enable experimental encryption feature")]
-    pub experimental_encryption: bool,
+    experimental_encryption: bool,
     #[clap(long, help = "Enable experimental index method feature")]
-    pub experimental_index_method: bool,
+    experimental_index_method: bool,
     #[clap(long, help = "Enable experimental autovacuum feature")]
-    pub experimental_autovacuum: bool,
+    experimental_autovacuum: bool,
     #[clap(long, help = "Enable experimental vacuum feature")]
-    pub experimental_vacuum: bool,
+    experimental_vacuum: bool,
     #[clap(long, help = "Enable experimental attach feature")]
-    pub experimental_attach: bool,
+    experimental_attach: bool,
     #[clap(long, help = "Enable experimental WITHOUT ROWID tables feature")]
-    pub experimental_without_rowid: bool,
+    experimental_without_rowid: bool,
     #[clap(
         long,
         help = "Enable experimental multiprocess WAL coordination (on Windows, use --vfs experimental_win_iocp)"
     )]
-    pub experimental_multiprocess_wal: bool,
+    experimental_multiprocess_wal: bool,
     #[clap(
         long,
         help = "Enable experimental passive MVCC checkpointing (requires journal_mode=mvcc)"
     )]
-    pub experimental_mvcc_passive_checkpoint: bool,
+    pub(crate) experimental_mvcc_passive_checkpoint: bool,
     #[cfg(feature = "mvcc_repl")]
     #[clap(long, help = "Start MVCC concurrent transaction harness")]
-    pub mvcc: bool,
+    pub(crate) mvcc: bool,
     #[clap(
         long,
         help = "Enable unsafe testing features (e.g. sqlite_dbpage writes)"
     )]
-    pub unsafe_testing: bool,
+    unsafe_testing: bool,
 }
 
 const MAX_SYNC_WORKERS: u64 = 1024;
@@ -158,17 +155,17 @@ fn default_sync_workers() -> usize {
 const PROMPT: &str = "turso> ";
 
 pub struct Limbo {
-    pub prompt: String,
+    prompt: String,
     io: Arc<dyn turso_core::IO>,
     writer: Option<Box<dyn Write>>,
     conn: Arc<turso_core::Connection>,
-    pub interrupt_count: Arc<AtomicUsize>,
+    pub(crate) interrupt_count: Arc<AtomicUsize>,
     input_buff: ManuallyDrop<String>,
     pub(crate) opts: Settings,
     pub(crate) db_opts: turso_core::DatabaseOpts,
     pub(crate) sync_encryption: Option<SyncEncryption>,
     read_state: CompletionScanner,
-    pub rl: Option<Editor<LimboHelper, DefaultHistory>>,
+    rl: Option<Editor<LimboHelper, DefaultHistory>>,
     config: Option<Config>,
     had_query_error: bool,
     parameter_bindings: Vec<ParameterBinding>,
@@ -373,12 +370,12 @@ impl Limbo {
         Ok((app, guard))
     }
 
-    pub fn with_config(mut self, config: Config) -> Self {
+    pub(crate) fn with_config(mut self, config: Config) -> Self {
         self.config = Some(config);
         self
     }
 
-    pub fn with_readline(mut self, mut rl: Editor<LimboHelper, DefaultHistory>) -> Self {
+    pub(crate) fn with_readline(mut self, mut rl: Editor<LimboHelper, DefaultHistory>) -> Self {
         let h = LimboHelper::new(
             self.conn.clone(),
             self.config.as_ref().map(|c| c.highlight.clone()),
@@ -487,25 +484,25 @@ impl Limbo {
         Ok(())
     }
 
-    pub fn reset_input(&mut self) {
+    pub(crate) fn reset_input(&mut self) {
         self.prompt = PROMPT.to_string();
         self.input_buff.clear();
         self.read_state = CompletionScanner::default();
     }
 
-    pub fn close_conn(&mut self) -> Result<(), LimboError> {
+    pub(crate) fn close_conn(&mut self) -> Result<(), LimboError> {
         self.conn.close()
     }
 
-    pub fn get_connection(&self) -> Arc<turso_core::Connection> {
+    pub(crate) fn get_connection(&self) -> Arc<turso_core::Connection> {
         self.conn.clone()
     }
 
-    pub fn is_mcp_mode(&self) -> bool {
+    pub(crate) fn is_mcp_mode(&self) -> bool {
         self.opts.mcp
     }
 
-    pub fn is_sync_server_mode(&self) -> bool {
+    pub(crate) fn is_sync_server_mode(&self) -> bool {
         self.opts.sync_server_address.is_some()
     }
 
@@ -513,11 +510,11 @@ impl Limbo {
         self.io.clone()
     }
 
-    pub fn get_interrupt_count(&self) -> Arc<AtomicUsize> {
+    pub(crate) fn get_interrupt_count(&self) -> Arc<AtomicUsize> {
         self.interrupt_count.clone()
     }
 
-    pub fn has_query_error(&self) -> bool {
+    pub(crate) fn has_query_error(&self) -> bool {
         self.had_query_error
     }
 
@@ -799,13 +796,11 @@ impl Limbo {
     }
 
     fn reset_line(&mut self) {
-        // Entry is auto added to history
-        // self.rl.add_history_entry(line.to_owned())?;
         self.interrupt_count.store(0, Ordering::Release);
     }
 
     // consume will consume `input_buff`
-    pub fn consume(&mut self, flush: bool) {
+    pub(crate) fn consume(&mut self, flush: bool) {
         if self.input_buff.trim().is_empty() {
             return;
         }
@@ -871,7 +866,7 @@ impl Limbo {
         }
     }
 
-    pub fn handle_dot_command(&mut self, line: &str) {
+    fn handle_dot_command(&mut self, line: &str) {
         let (args, unterminated_quote) = tokenize_dot_command(line);
         if let Some(quote) = unterminated_quote {
             let _ = self.writeln_fmt(format_args!("unterminated {quote} quote"));
@@ -1431,7 +1426,7 @@ impl Limbo {
         }
     }
 
-    pub fn init_tracing(opts: &Opts) -> Result<WorkerGuard, std::io::Error> {
+    fn init_tracing(opts: &Opts) -> Result<WorkerGuard, std::io::Error> {
         let ((non_blocking, guard), should_emit_ansi) = if let Some(file) = &opts.tracing_output {
             (
                 tracing_appender::non_blocking(
@@ -1521,7 +1516,7 @@ impl Limbo {
     /// Get column names for a view to generate the SQLite-compatible comment
     fn get_view_columns(&mut self, view_name: &str) -> anyhow::Result<String> {
         // Get column information using PRAGMA table_info
-        let pragma_sql = format!("PRAGMA table_info({view_name})");
+        let pragma_sql = format!("PRAGMA table_info({})", quote_ident(view_name));
 
         let mut columns = Vec::new();
         let handler = |row: &turso_core::Row| {
@@ -1561,8 +1556,9 @@ impl Limbo {
             }
             _ => {}
         }
+        let table_condition = schema_pattern_condition(table_name);
         let sql = format!(
-            "SELECT sql, type, name FROM {db_prefix}.sqlite_schema WHERE type IN ('table', 'index', 'view', 'trigger') AND (tbl_name = '{table_name}' OR name = '{table_name}') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'view' THEN 2 WHEN 'index' THEN 3 WHEN 'trigger' THEN 4 END, rowid"
+            "SELECT sql, type, name FROM {db_prefix}.sqlite_schema WHERE type IN ('table', 'index', 'view', 'trigger') AND {table_condition} AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'view' THEN 2 WHEN 'index' THEN 3 WHEN 'trigger' THEN 4 END, rowid"
         );
 
         let mut found = false;
@@ -1672,9 +1668,11 @@ impl Limbo {
 
         for name in self.database_names()? {
             let prefix = (name != "main").then_some(&name);
+            // Like sqlite3, match the table with LIKE, which ignores case.
             let sql = match maybe_table {
                 Some(ref tbl_name) => format!(
-                    "SELECT name FROM {name}.sqlite_schema WHERE type='index' AND tbl_name = '{tbl_name}' ORDER BY 1"
+                    "SELECT name FROM {name}.sqlite_schema WHERE type='index' AND tbl_name LIKE '{}' ORDER BY 1",
+                    tbl_name.replace('\'', "''")
                 ),
                 None => format!("SELECT name FROM {name}.sqlite_schema WHERE type='index' ORDER BY 1"),
             };
@@ -1838,13 +1836,15 @@ impl Limbo {
 
     // readline will read inputs from rustyline or stdin
     // and write it to input_buff.
-    pub fn readline(&mut self) -> Result<(), ReadlineError> {
+    pub(crate) fn readline(&mut self) -> Result<(), ReadlineError> {
         use std::fmt::Write;
 
         let prev_len = self.input_buff.len();
         if let Some(rl) = &mut self.rl {
             let result = rl.readline(&self.prompt)?;
             let _ = self.input_buff.write_str(result.as_str());
+            // The history is saved to a file, which must not keep a key.
+            let _ = rl.add_history_entry(line_without_keys(&self.input_buff, prev_len));
         } else {
             let mut reader = std::io::stdin().lock();
             if reader.read_line(&mut self.input_buff)? == 0 {
@@ -1861,7 +1861,7 @@ impl Limbo {
         Ok(())
     }
 
-    pub fn dump_database_from_conn<W: Write, P: ProgressSink>(
+    fn dump_database_from_conn<W: Write, P: ProgressSink>(
         fk: bool,
         conn: Arc<Connection>,
         out: &mut W,
@@ -1878,9 +1878,6 @@ impl Limbo {
         // FIXME: At this point, SQLite executes the following:
         // sqlite3_exec(p->db, "SAVEPOINT dump; PRAGMA writable_schema=ON", 0, 0, 0);
         // we don't have those yet, so don't.
-        // Emit CREATE TYPE statements from __turso_internal_types before table DDL,
-        // so that tables referencing custom types can be restored correctly.
-        Self::dump_custom_types(&conn, out)?;
         let q_tables = r#"
         SELECT name, sql
         FROM sqlite_schema
@@ -1964,36 +1961,6 @@ impl Limbo {
                     Self::write_sql_value_from_value(out, v).map_err(|e| io_error(e, "write"))?;
                 }
                 out.write_all(b");\n").map_err(|e| io_error(e, "write"))?;
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dump_custom_types<W: Write>(conn: &Arc<Connection>, out: &mut W) -> anyhow::Result<()> {
-        // Check if the internal types table exists before querying it.
-        let check = format!(
-            "SELECT 1 FROM sqlite_schema WHERE name='{}' AND type='table'",
-            turso_core::schema::TURSO_TYPES_TABLE_NAME
-        );
-        let mut has_types = false;
-        if let Some(mut rows) = conn.query(&check)? {
-            rows.run_with_row_callback(|_| {
-                has_types = true;
-                Ok(())
-            })?;
-        }
-        if !has_types {
-            return Ok(());
-        }
-        let q = format!(
-            "SELECT sql FROM {} ORDER BY rowid",
-            turso_core::schema::TURSO_TYPES_TABLE_NAME
-        );
-        if let Some(mut rows) = conn.query(&q)? {
-            rows.run_with_row_callback(|row| {
-                let sql: &str = row.get::<&str>(0)?;
-                writeln!(out, "{sql};").map_err(|e| io_error(e, "write"))?;
                 Ok(())
             })?;
         }
@@ -2431,6 +2398,211 @@ pub(crate) fn database_name_without_query(name: &str) -> &str {
     }
 }
 
+/// Returns `input[line_start..]`, the last line that the user typed, with
+/// `***` in place of each encryption key in it: the value of a `hexkey` URI
+/// parameter or of `PRAGMA hexkey`. `input` also holds the earlier lines of
+/// the same statement, because a key can be on a later line than `hexkey`.
+fn line_without_keys(input: &str, line_start: usize) -> String {
+    let mut keys = Vec::new();
+    // A URI can be outside of a string, for example on a dot command line
+    // that the user typed after an unfinished statement.
+    uri_key_ranges(input, 0, &mut keys);
+    // Limbo::consume finds a dot command in the same way.
+    if input.trim_start().starts_with('.') {
+        dot_command_key_ranges(input, &mut keys);
+    } else {
+        sql_key_ranges(input, &mut keys);
+    }
+    keys.sort_by_key(|key| key.start);
+    let mut line = String::new();
+    let mut copied = line_start;
+    for key in keys {
+        let start = key.start.max(copied);
+        if start < key.end {
+            line.push_str(&input[copied..start]);
+            line.push_str("***");
+            copied = key.end;
+        }
+    }
+    line.push_str(&input[copied..]);
+    line
+}
+
+/// Adds to `keys` the byte range of each argument of the dot command
+/// `line` that has a `hexkey` URI parameter only after its quotes are
+/// removed, such as `"c.db?hex"key=ab12`. The raw text does not show where
+/// the key is in such an argument, so all of the argument is a key.
+fn dot_command_key_ranges(line: &str, keys: &mut Vec<std::ops::Range<usize>>) {
+    let (args, _) = tokenize_dot_command_spans(line);
+    for (arg, span) in args {
+        let raw = &line[span.clone()];
+        let quoted_whole = ['\'', '"']
+            .iter()
+            .any(|&q| raw.strip_prefix(q).and_then(|r| r.strip_suffix(q)) == Some(&arg));
+        let mut arg_keys = Vec::new();
+        uri_key_ranges(&arg, 0, &mut arg_keys);
+        if raw != arg && !quoted_whole && !arg_keys.is_empty() {
+            keys.push(span);
+        }
+    }
+}
+
+/// Adds to `keys` the byte ranges of the encryption keys in the SQL text
+/// `sql`: the values of `PRAGMA hexkey`, the `KEY` of `ATTACH`, and the
+/// file name of `ATTACH` if it is more than one token. `sql` can end
+/// inside a statement or a string.
+fn sql_key_ranges(sql: &str, keys: &mut Vec<std::ops::Range<usize>>) {
+    use turso_parser::{lexer::Lexer, token::TokenType};
+    enum State {
+        None,
+        /// After `PRAGMA`, before `=` or `(`. `hexkey` tells if the last
+        /// name is `hexkey`.
+        PragmaName {
+            hexkey: bool,
+        },
+        /// After `ATTACH`, before the file name.
+        Attach,
+        /// After the `AS` of `ATTACH`.
+        AttachName,
+        /// An expression, from its first to its last token. It ends at `;`,
+        /// at a `)` that it did not open, or at `AS` if it is the file name
+        /// of `ATTACH`.
+        Value {
+            attach_file: bool,
+            depth: usize,
+            tokens: usize,
+            range: Option<std::ops::Range<usize>>,
+        },
+    }
+    let value = |attach_file| State::Value {
+        attach_file,
+        depth: 0,
+        tokens: 0,
+        range: None,
+    };
+    // The file name of ATTACH is an expression, so the key can be in any of
+    // its tokens, or come from a function such as printf(). A file name of
+    // one token is a string, which keeps all of its URI but the key.
+    let value_key = |attach_file: bool, tokens: usize, range| {
+        if attach_file && tokens == 1 {
+            None
+        } else {
+            range
+        }
+    };
+    let mut state = State::None;
+    let mut lexer = Lexer::new(sql.as_bytes());
+    let mut end = 0;
+    while let Some(token) = lexer.next() {
+        let start = end;
+        let token_type = match token {
+            Ok(token) => {
+                end = sql.len() - lexer.remaining().len();
+                token.token_type
+            }
+            Err(_) => {
+                // The lexer does not go past a token that it cannot read.
+                // A string that a later line closes goes to the end of `sql`.
+                end = if sql[start..].starts_with(['\'', '"', '`']) {
+                    sql.len()
+                } else {
+                    start + sql[start..].chars().next().map_or(1, char::len_utf8)
+                };
+                lexer = Lexer::new(&sql.as_bytes()[end..]);
+                TokenType::TK_ILLEGAL
+            }
+        };
+        let text = &sql[start..end];
+        if token_type == TokenType::TK_NONE {
+            // Spaces and comments.
+            continue;
+        }
+        if matches!(state, State::Attach) && token_type != TokenType::TK_DATABASE {
+            state = value(true);
+        }
+        if let State::Value {
+            attach_file,
+            depth,
+            tokens,
+            range,
+        } = &mut state
+        {
+            let ends = match token_type {
+                TokenType::TK_SEMI => true,
+                TokenType::TK_RP if *depth == 0 => true,
+                TokenType::TK_AS if *attach_file && *depth == 0 => true,
+                _ => false,
+            };
+            if !ends {
+                match token_type {
+                    TokenType::TK_LP => *depth += 1,
+                    TokenType::TK_RP => *depth -= 1,
+                    _ => {}
+                }
+                *tokens += 1;
+                *range = Some(range.as_ref().map_or(start, |range| range.start)..end);
+                continue;
+            }
+            keys.extend(value_key(*attach_file, *tokens, range.take()));
+            state = if *attach_file && token_type == TokenType::TK_AS {
+                State::AttachName
+            } else {
+                State::None
+            };
+            continue;
+        }
+        state = match (state, token_type) {
+            (_, TokenType::TK_SEMI) => State::None,
+            (State::PragmaName { hexkey: true }, TokenType::TK_EQ | TokenType::TK_LP) => {
+                value(false)
+            }
+            (State::PragmaName { .. }, TokenType::TK_EQ | TokenType::TK_LP) => State::None,
+            // `schema.name`.
+            (state @ State::PragmaName { .. }, TokenType::TK_DOT) => state,
+            (State::PragmaName { .. }, _) => State::PragmaName {
+                // The pragma name can be quoted, in any letter case.
+                hexkey: token_type != TokenType::TK_ILLEGAL
+                    && turso_core::ast::Name::from_string(text)
+                        .as_str()
+                        .eq_ignore_ascii_case("hexkey"),
+            },
+            (State::AttachName, TokenType::TK_KEY) => value(false),
+            (State::None, TokenType::TK_PRAGMA) => State::PragmaName { hexkey: false },
+            (State::None, TokenType::TK_ATTACH) => State::Attach,
+            (state, _) => state,
+        };
+    }
+    if let State::Value {
+        attach_file,
+        tokens,
+        range,
+        ..
+    } = state
+    {
+        keys.extend(value_key(attach_file, tokens, range));
+    }
+}
+
+/// Adds to `keys` the byte ranges of the values of the `hexkey` parameters
+/// of the URIs in `text`. `text` starts at byte `offset` of the input.
+fn uri_key_ranges(text: &str, offset: usize, keys: &mut Vec<std::ops::Range<usize>>) {
+    for (name, param) in text.match_indices("hexkey=") {
+        // parse_query_params in core/util.rs reads a parameter name exactly.
+        if !text[..name].ends_with(['?', '&']) {
+            continue;
+        }
+        let start = name + param.len();
+        // A key ends at the next parameter, at the fragment, or at the end
+        // of the dot command argument or SQL string that holds the URI.
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || "&#'\"`".contains(c))
+            .map_or(text.len(), |n| start + n);
+        if start < end {
+            keys.push(offset + start..offset + end);
+        }
+    }
+}
+
 /// Returns the `file:` URI that the database name `name` stands for, or
 /// `None` if `name` is a plain file name. The database argument of tursodb,
 /// `.open` and the `open_database` tool of the MCP server use this
@@ -2534,6 +2706,18 @@ impl EqpTreeEntry {
                 &format!("{children_prefix}{continuation}"),
             );
         }
+    }
+}
+
+/// The condition with which sqlite3 matches the PATTERN of `.schema` to the
+/// rows of `sqlite_schema`: `lower(tbl_name)` with LIKE, or with GLOB when
+/// the pattern has a GLOB wildcard. LIKE ignores case.
+fn schema_pattern_condition(pattern: &str) -> String {
+    let quoted = pattern.replace('\'', "''");
+    if pattern.contains(['*', '?', '[']) {
+        format!("lower(tbl_name) GLOB '{quoted}'")
+    } else {
+        format!("lower(tbl_name) LIKE '{quoted}' ESCAPE '\\'")
     }
 }
 
@@ -2739,6 +2923,102 @@ mod tests {
             ("file:x.db#fragment", "file:x.db"),
         ] {
             assert_eq!(database_name_without_query(name), shown, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_line_without_keys() {
+        for (input, line_start, line) in [
+            ("PRAGMA hexkey = 'ab12';", 0, "PRAGMA hexkey = ***;"),
+            ("pragma HEXKEY=ab12;", 0, "pragma HEXKEY=***;"),
+            (
+                "PRAGMA main.hexkey(\"ab12\");",
+                0,
+                "PRAGMA main.hexkey(***);",
+            ),
+            ("PRAGMA hexkey = x'ab12';", 0, "PRAGMA hexkey = ***;"),
+            ("PRAGMA hexkey = 12ab;", 0, "PRAGMA hexkey = ***;"),
+            ("PRAGMA \"hexkey\" = 'ab12';", 0, "PRAGMA \"hexkey\" = ***;"),
+            ("PRAGMA [HexKey] = 'ab12';", 0, "PRAGMA [HexKey] = ***;"),
+            ("PRAGMA `hexkey` = 'ab12';", 0, "PRAGMA `hexkey` = ***;"),
+            (
+                "PRAGMA \"main\".'hexkey' /* c */ = 'ab12';",
+                0,
+                "PRAGMA \"main\".'hexkey' /* c */ = ***;",
+            ),
+            ("PRAGMA hexkey -- c\n= 'ab12';", 19, "= ***;"),
+            ("PRAGMA hexkey = 'ab''12';", 0, "PRAGMA hexkey = ***;"),
+            (
+                "SELECT 1; PRAGMA hexkey = 'ab12'; SELECT 2;",
+                0,
+                "SELECT 1; PRAGMA hexkey = ***; SELECT 2;",
+            ),
+            (
+                "ATTACH 'file:b.db?cipher=aegis256&hexkey=ab12' AS b;",
+                0,
+                "ATTACH 'file:b.db?cipher=aegis256&hexkey=***' AS b;",
+            ),
+            (
+                "attach database 'file:b.db?cipher=aegis256&hexkey=' || 'ab12' as b;",
+                0,
+                "attach database *** as b;",
+            ),
+            (
+                "ATTACH printf('file:b.db?cipher=%s&hexkey=%s', 'aegis256', 'ab12') AS b;",
+                0,
+                "ATTACH *** AS b;",
+            ),
+            (
+                "ATTACH (CAST(x'6162' AS TEXT)) AS \"b\"; SELECT 'ab12';",
+                0,
+                "ATTACH *** AS \"b\"; SELECT 'ab12';",
+            ),
+            (
+                "ATTACH 'b.db' AS b KEY 'ab12';",
+                0,
+                "ATTACH 'b.db' AS b KEY ***;",
+            ),
+            ("ATTACH 'b.db' AS b;", 0, "ATTACH 'b.db' AS b;"),
+            (
+                "ATTACH 'file:b.db?hexkey=' ||\n'ab12' AS b;",
+                27,
+                "*** AS b;",
+            ),
+            (
+                ".open c.db?hexkey=ab12&cipher=aegis256",
+                0,
+                ".open c.db?hexkey=***&cipher=aegis256",
+            ),
+            (
+                ".clone 'file:d.db?cipher=aegis256&hexkey=ab12#x'",
+                0,
+                ".clone 'file:d.db?cipher=aegis256&hexkey=***#x'",
+            ),
+            (
+                ".open \"/p/e.db?cipher=aegis256&hex\"key=ab12 x",
+                0,
+                ".open *** x",
+            ),
+            (
+                "SELECT 1\n.open c.db?cipher=aegis256&hexkey=ab12",
+                9,
+                ".open c.db?cipher=aegis256&hexkey=***",
+            ),
+            ("PRAGMA hexkey =\n'ab12';", 16, "***;"),
+            ("PRAGMA hexkey = 'ab\n12';", 20, "***;"),
+            ("PRAGMA hexkey = 'ab12';\nSELECT 1;", 24, "SELECT 1;"),
+            ("PRAGMA hexkey = 'ab", 0, "PRAGMA hexkey = ***"),
+            ("PRAGMA hexkey;", 0, "PRAGMA hexkey;"),
+            ("PRAGMA hexkeys = 'ab12';", 0, "PRAGMA hexkeys = 'ab12';"),
+            (
+                "PRAGMA cipher = 'aegis256';",
+                0,
+                "PRAGMA cipher = 'aegis256';",
+            ),
+            ("SELECT 'hexkey=ab12';", 0, "SELECT 'hexkey=ab12';"),
+            ("SELECT 'hexkey';", 0, "SELECT 'hexkey';"),
+        ] {
+            assert_eq!(line_without_keys(input, line_start), line, "{input}");
         }
     }
 

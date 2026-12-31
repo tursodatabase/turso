@@ -26,4 +26,4 @@ QUERY PLAN
 |--SCAN customers AS c
 |--MATERIALIZE recent_orders
 |  `--SCAN orders
-`--SEARCH ro USING INDEX ephemeral_subquery_t6 (customer_id=?)
+`--SEARCH ro USING INDEX ephemeral_subquery_t4 (customer_id=?)

@@ -1,0 +1,61 @@
+# A call that no row of pg_proc takes fails with 42883, also for a type whose
+# only implicit cast is the one to itself. The expected errors are PostgreSQL 18's.
+
+@database :memory:
+
+test round-of-an-interval-is-refused {
+    SELECT round('1 day'::interval);
+}
+@sqlstate 42883
+expect error {}
+
+test abs-of-an-interval-is-refused {
+    SELECT abs('1 day'::interval);
+}
+@sqlstate 42883
+expect error {}
+
+test upper-of-a-timestamptz-is-refused {
+    SELECT upper('2020-01-01'::timestamptz);
+}
+@sqlstate 42883
+expect error {}
+
+test a-column-of-an-unsuitable-type-is-refused {
+    CREATE TABLE t (i interval);
+    SELECT abs(i) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test a-refused-call-inside-an-expression-is-refused {
+    SELECT 1 + length(abs('1 day'::interval));
+}
+@sqlstate 42883
+expect error {}
+
+test the-fixed-parameter-of-a-variadic-function-is-checked {
+    SELECT concat_ws('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 'x');
+}
+@sqlstate 42883
+expect error {}
+
+test format-of-a-jsonb-is-refused {
+    SELECT format('{}'::jsonb, 1);
+}
+@sqlstate 42883
+expect error {}
+
+test a-function-that-takes-an-interval-still-runs {
+    SELECT justify_days('40 days'::interval)::text;
+}
+expect {
+    1 mon 10 days
+}
+
+test a-variadic-function-takes-any-trailing-arguments {
+    SELECT concat_ws(',', 'a', 1, true);
+}
+expect {
+    a,1,t
+}
