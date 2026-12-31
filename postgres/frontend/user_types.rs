@@ -859,7 +859,10 @@ const RELATION_TYPE_NAME_HINT: &str = "A relation has an associated type of the 
 /// Every relation but an index or a sequence has a row type.
 fn has_row_type(kind: ClassKind) -> bool {
     match kind {
-        ClassKind::Table | ClassKind::View | ClassKind::MaterializedView => true,
+        ClassKind::Table
+        | ClassKind::View
+        | ClassKind::MaterializedView
+        | ClassKind::CompositeType => true,
         ClassKind::Index | ClassKind::Sequence => false,
     }
 }

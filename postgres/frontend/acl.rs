@@ -91,9 +91,11 @@ impl Privileges {
     fn all_on(kind: ClassKind) -> Self {
         match kind {
             ClassKind::Sequence => Self::SEQUENCE,
-            ClassKind::Table | ClassKind::View | ClassKind::MaterializedView | ClassKind::Index => {
-                Self::RELATION
-            }
+            ClassKind::Table
+            | ClassKind::View
+            | ClassKind::MaterializedView
+            | ClassKind::Index
+            | ClassKind::CompositeType => Self::RELATION,
         }
     }
 
