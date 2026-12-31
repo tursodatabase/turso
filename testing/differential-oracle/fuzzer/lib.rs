@@ -2,6 +2,7 @@
 //! the current database schema and generates statements based on it. It uses a
 //! differential oracle to compare Turso results with SQLite.
 
+mod divergence;
 pub mod engine_pair;
 pub mod fk_coverage;
 pub mod generate;
