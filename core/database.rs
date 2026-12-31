@@ -2165,10 +2165,7 @@ impl Database {
                         return_if_io!(self._init_nonblock(init, encryption_key, page_codec));
                     let is_readonly = self.open_flags.contains(OpenFlags::ReadOnly);
                     turso_assert!(pager.wal.is_none(), "Pager should have no WAL yet");
-                    *st = HeaderValidationState::Validate {
-                        pager,
-                        is_readonly,
-                    };
+                    *st = HeaderValidationState::Validate { pager, is_readonly };
                 }
                 HeaderValidationState::Validate { pager, is_readonly } => {
                     let is_readonly = *is_readonly;

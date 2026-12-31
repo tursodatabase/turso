@@ -60,12 +60,6 @@ impl From<Version> for JournalMode {
     }
 }
 
-pub(crate) fn logical_log_exists(db_path: impl AsRef<std::path::Path>) -> bool {
-    let db_path = db_path.as_ref();
-    let log_path = db_path.with_extension("db-log");
-    std::path::Path::exists(log_path.as_path()) && log_path.as_path().metadata().unwrap().len() > 0
-}
-
 pub(crate) fn open_mv_store(
     io: Arc<dyn IO>,
     log_path: &Path,
