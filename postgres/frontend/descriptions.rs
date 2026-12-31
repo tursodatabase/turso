@@ -241,7 +241,13 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
                 .ok_or_else(|| crate::sql_functions::undefined_function(conn, &schema, target))?;
-            crate::sql_functions::check_owner(conn, &schema, function.owner(), function.name())?;
+            crate::sql_functions::check_owner(
+                conn,
+                &schema,
+                function.owner(),
+                "function",
+                function.name(),
+            )?;
             Ok(DescribedObject {
                 objoid: function.oid(),
                 classoid: PG_PROC_OID,
@@ -388,20 +394,22 @@ fn check_owner(
     ))
 }
 
-/// What the running statement drops: a relation, a column of one, or a
-/// function.
+/// What the running statement drops: a relation, a column of one, a
+/// function, or an extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
     /// The relation itself: its comment and the comments of its columns go.
     Relation,
     /// A function: its comment goes.
     Function,
+    /// An extension: its comment goes.
+    Extension,
     /// The column with this number: its comment goes.
     Column(AttrNumber),
 }
 
 /// Deletes the comments that go with what the running statement drops from
-/// the relation or function with oid `oid`.
+/// the relation, function or extension with oid `oid`.
 pub(crate) fn emit_delete_comments(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -419,6 +427,7 @@ pub(crate) fn emit_delete_comments(
     let classoid = match dropped {
         Dropped::Relation | Dropped::Column(_) => PG_CLASS_OID,
         Dropped::Function => PG_PROC_OID,
+        Dropped::Extension => PG_EXTENSION_OID,
     };
     program.emit_int(classoid, classoid_reg);
 

@@ -3475,23 +3475,20 @@ fn drop_schema_commands(
     }
     let objects = schema_objects(conn, &name)?;
     let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
-    if let Some(extension) = crate::extension_catalog::extensions_in_schema(conn, namespace).first()
-    {
-        if stmt.cascade {
-            return Err(not_supported(format!(
-                "DROP SCHEMA \"{name}\" CASCADE when extension {} is in the schema",
-                extension.name
-            )));
+    if !stmt.cascade {
+        if let Some(extension) =
+            crate::extension_catalog::extensions_in_schema(conn, namespace).first()
+        {
+            return Err(crate::error::dialect_error(
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop schema {name} because other objects depend on it"),
+                Some(format!(
+                    "extension {} depends on schema {name}",
+                    extension.name
+                )),
+                Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
+            ));
         }
-        return Err(crate::error::dialect_error(
-            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot drop schema {name} because other objects depend on it"),
-            Some(format!(
-                "extension {} depends on schema {name}",
-                extension.name
-            )),
-            Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-        ));
     }
     let has_functions = sql_functions::schema_has_functions(conn, namespace);
     if !stmt.cascade && (!objects.is_empty() || has_functions) {
@@ -3536,6 +3533,20 @@ fn drop_schema_commands(
                 scope: RemovalScope::Namespace(namespace),
             },
         }));
+    commands.extend(
+        crate::extension_catalog::extensions_in_schema(conn, namespace)
+            .into_iter()
+            .map(|extension| DeferredStatement {
+                command: DeferredCommand::Postgres(format!(
+                    "DROP EXTENSION \"{}\"",
+                    extension.name.replace('"', "\"\"")
+                )),
+                context: CommandContext::DropSchema {
+                    schema: name.clone(),
+                    scope: RemovalScope::Namespace(namespace),
+                },
+            }),
+    );
     if let Some(namespace) = conn.qualifier(&name) {
         let delete_comment = crate::descriptions::delete_schema_comment_statements(
             &conn.current_schema(),

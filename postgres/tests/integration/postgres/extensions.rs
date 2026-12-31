@@ -366,3 +366,94 @@ fn an_extension_name_that_postgres_refuses_has_its_detail(db: TempDatabase) {
         }
     }
 }
+
+#[turso_macros::test(mvcc)]
+fn a_rollback_undoes_drop_extension(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP EXTENSION pgcrypto").unwrap();
+    assert!(installed(&conn).is_empty());
+    assert_eq!(sqlstate_of(&conn, "SELECT gen_random_bytes(4)"), "42883");
+    conn.execute("ROLLBACK").unwrap();
+
+    assert_eq!(installed(&conn), [[Value::build_text("pgcrypto")]]);
+    assert_eq!(
+        query(&conn, "SELECT length(gen_random_bytes(4))"),
+        [[Value::from_i64(4)]]
+    );
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT count(*) FROM pg_depend WHERE refclassid = 'pg_extension'::regclass \
+             AND objid >= 16384"
+        ),
+        [[Value::from_i64(2)]]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_dropped_extension_stays_dropped_after_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    conn.execute("CREATE EXTENSION \"uuid-ossp\"").unwrap();
+    conn.execute("DROP EXTENSION pgcrypto").unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(installed(&conn), [[Value::build_text("uuid-ossp")]]);
+    assert_eq!(sqlstate_of(&conn, "SELECT gen_random_bytes(4)"), "42883");
+    assert_eq!(
+        query(&conn, "SELECT uuid_nil()::text"),
+        [[Value::build_text("00000000-0000-0000-0000-000000000000")]]
+    );
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT length(gen_random_bytes(4))"),
+        [[Value::from_i64(4)]]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn another_connection_sees_a_dropped_extension_once_it_is_committed(db: TempDatabase) {
+    let writer = db.connect_postgres();
+    let reader = db.connect_postgres();
+    writer.execute("CREATE EXTENSION \"uuid-ossp\"").unwrap();
+
+    writer.execute("BEGIN").unwrap();
+    writer.execute("DROP EXTENSION \"uuid-ossp\"").unwrap();
+    assert_eq!(
+        query(&reader, "SELECT uuid_nil()::text"),
+        [[Value::build_text("00000000-0000-0000-0000-000000000000")]]
+    );
+    writer.execute("COMMIT").unwrap();
+
+    assert_eq!(sqlstate_of(&reader, "SELECT uuid_nil()"), "42883");
+    assert!(installed(&reader).is_empty());
+}
+
+#[turso_macros::test(mvcc)]
+fn drop_schema_cascade_drops_the_extension_of_the_schema(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA ext").unwrap();
+    conn.execute("CREATE EXTENSION pgcrypto SCHEMA ext")
+        .unwrap();
+    conn.execute("DROP SCHEMA ext CASCADE").unwrap();
+    assert!(installed(&conn).is_empty());
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT count(*) FROM pg_proc WHERE proname = 'gen_random_bytes'"
+        ),
+        [[Value::from_i64(0)]]
+    );
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert!(installed(&conn).is_empty());
+    conn.execute("CREATE SCHEMA ext").unwrap();
+    conn.execute("CREATE EXTENSION pgcrypto SCHEMA ext")
+        .unwrap();
+}

@@ -867,6 +867,7 @@ Upgrade is not supported.
 | Extension installation | 🟡 Partial | Only extensions that this build has, in their default version only. The function of an extension that this build has no port of is not made. A version that PostgreSQL installs and this build does not, such as pgcrypto 1.3, fails with 0A000 |
 | Trusted extensions | 🟡 Partial | Only a superuser installs an extension: tursodb has no privileges on a database |
 | Function of an extension in a domain | 🟡 Partial | A `CHECK` or `DEFAULT` of a domain that calls one without its schema fails with 0A000. The same call with the schema, `public.uuid_nil()`, works |
+| DROP EXTENSION | 🟡 Partial | RESTRICT. CASCADE fails with 0A000 when a stored default or CHECK calls a function of the extension. A default or CHECK that calls an SQL function whose body calls a function of the extension fails with 0A000, where PostgreSQL drops the extension. plpgsql cannot be dropped |
 | ALTER EXTENSION | ❌ Not supported | |
 | pg_available_extensions() | ✅ Yes | Lists the extensions that this build has: plpgsql, pgcrypto and uuid-ossp |
 

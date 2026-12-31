@@ -1,0 +1,142 @@
+@database :memory:
+
+test drop-extension-removes-the-extension-and-its-functions {
+    CREATE EXTENSION pgcrypto;
+    DROP EXTENSION pgcrypto;
+    SELECT (SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'),
+           (SELECT count(*) FROM pg_proc WHERE proname IN ('gen_random_bytes')),
+           (SELECT count(*) FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND objid >= 16384);
+}
+expect {
+    0|0|0
+}
+
+test a-function-of-a-dropped-extension-is-not-callable {
+    CREATE EXTENSION pgcrypto;
+    DROP EXTENSION pgcrypto;
+    SELECT gen_random_bytes(4);
+}
+@sqlstate 42883
+expect error {
+    function gen_random_bytes\(integer\) does not exist
+}
+
+test drop-extension-then-create-it-again {
+    CREATE EXTENSION pgcrypto;
+    DROP EXTENSION pgcrypto;
+    CREATE EXTENSION pgcrypto;
+    SELECT length(gen_random_bytes(2));
+}
+expect {
+    2
+}
+
+test drop-extension-that-does-not-exist {
+    DROP EXTENSION no_such_extension;
+}
+@sqlstate 42704
+expect error {
+    extension "no_such_extension" does not exist
+}
+
+test drop-extension-if-exists-that-does-not-exist {
+    DROP EXTENSION IF EXISTS no_such_extension;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-extension-restrict {
+    CREATE EXTENSION pgcrypto;
+    CREATE EXTENSION "uuid-ossp";
+    DROP EXTENSION pgcrypto, "uuid-ossp" RESTRICT;
+    SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto', 'uuid-ossp');
+}
+expect {
+    0
+}
+
+test drop-extension-used-by-a-default {
+    CREATE EXTENSION pgcrypto;
+    CREATE TABLE t (id int, token bytea DEFAULT gen_random_bytes(4));
+    DROP EXTENSION pgcrypto;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop extension pgcrypto because other objects depend on it
+}
+
+test drop-extension-used-by-a-check {
+    CREATE EXTENSION "uuid-ossp";
+    CREATE TABLE t (id uuid CHECK (id <> uuid_nil()));
+    DROP EXTENSION "uuid-ossp";
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop extension uuid-ossp because other objects depend on it
+}
+
+test drop-schema-cascade-drops-the-extension {
+    CREATE SCHEMA ext;
+    CREATE EXTENSION pgcrypto SCHEMA ext;
+    DROP SCHEMA ext CASCADE;
+    SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto';
+}
+expect {
+    0
+}
+
+@compat-gap "syntax:drop-extension-cascade"
+test drop-extension-cascade-drops-a-default {
+    CREATE EXTENSION pgcrypto;
+    CREATE TABLE t (id int, token bytea DEFAULT gen_random_bytes(4));
+    DROP EXTENSION pgcrypto CASCADE;
+    SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP EXTENSION ... CASCADE when an object depends on the extension
+}
+
+@compat-gap "syntax:drop-extension"
+test drop-extension-when-a-default-calls-a-function-that-calls-a-member {
+    CREATE EXTENSION pgcrypto;
+    CREATE FUNCTION token() RETURNS bytea LANGUAGE sql AS 'SELECT public.gen_random_bytes(4)';
+    CREATE TABLE t (id int, v bytea DEFAULT token());
+    DROP EXTENSION pgcrypto;
+    SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a change after which a stored expression of a table cannot be bound is not supported
+}
+
+@compat-gap "syntax:drop-extension"
+test drop-extension-plpgsql {
+    DROP EXTENSION plpgsql;
+    SELECT count(*) FROM pg_extension WHERE extname = 'plpgsql';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP EXTENSION plpgsql is not supported
+}
+
+test drop-extension-removes-its-comment {
+    CREATE EXTENSION "uuid-ossp";
+    DROP EXTENSION "uuid-ossp";
+    SELECT count(*) FROM pg_description
+    WHERE classoid = 'pg_extension'::regclass AND objoid >= 16384;
+}
+expect {
+    0
+}

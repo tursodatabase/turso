@@ -1,9 +1,10 @@
-//! Statements that install an extension. Core does not run them: the frontend
+//! Statements that install or remove an extension. Core does not run them: the frontend
 //! reparses the source text when it writes the catalog rows.
 //! Example: `CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions`.
 
 use crate::pg_query;
 use pg_query::protobuf::node::Node;
+use pg_query::protobuf::{DropBehavior, ObjectType};
 use pg_query::NodeRef;
 
 use crate::{ParseError, ParseResult};
@@ -17,6 +18,12 @@ pub enum PgExtensionStmt {
         if_not_exists: bool,
         options: Vec<CreateExtensionOption>,
     },
+    /// `DROP EXTENSION [IF EXISTS] names [CASCADE | RESTRICT]`.
+    Drop {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
 }
 
 /// An option of CREATE EXTENSION. The statement can repeat one.
@@ -27,7 +34,7 @@ pub enum CreateExtensionOption {
     Cascade(bool),
 }
 
-/// The source text of the statement if it is about an extension.
+/// The source text of the statement if it is CREATE EXTENSION or DROP EXTENSION.
 pub(crate) fn try_extract_extension_statement(
     sql: &str,
     parse_result: &ParseResult,
@@ -89,6 +96,24 @@ fn extension_statement(node: &NodeRef<'_>) -> Result<Option<PgExtensionStmt>, Pa
                 options,
             }
         }
+        NodeRef::DropStmt(drop)
+            if ObjectType::try_from(drop.remove_type) == Ok(ObjectType::ObjectExtension) =>
+        {
+            PgExtensionStmt::Drop {
+                names: drop
+                    .objects
+                    .iter()
+                    .map(|object| match &object.node {
+                        Some(Node::String(name)) => Ok(name.sval.clone()),
+                        _ => Err(ParseError::internal_error(
+                            "DROP EXTENSION names no extension",
+                        )),
+                    })
+                    .collect::<Result<_, _>>()?,
+                if_exists: drop.missing_ok,
+                cascade: DropBehavior::try_from(drop.behavior) == Ok(DropBehavior::DropCascade),
+            }
+        }
         _ => return Ok(None),
     }))
 }
@@ -121,6 +146,26 @@ mod tests {
                 name: "uuid-ossp".to_string(),
                 if_not_exists: false,
                 options: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn drop_extension_has_its_names() {
+        assert_eq!(
+            parsed("DROP EXTENSION IF EXISTS a, \"b-c\" CASCADE"),
+            Some(PgExtensionStmt::Drop {
+                names: vec!["a".to_string(), "b-c".to_string()],
+                if_exists: true,
+                cascade: true,
+            })
+        );
+        assert_eq!(
+            parsed("DROP EXTENSION a RESTRICT"),
+            Some(PgExtensionStmt::Drop {
+                names: vec!["a".to_string()],
+                if_exists: false,
+                cascade: false,
             })
         );
     }

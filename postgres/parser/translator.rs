@@ -8670,7 +8670,7 @@ pub enum FrontendStmt {
     /// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE. The frontend writes the
     /// pg_type rows itself.
     TypeCatalog(crate::type_stmt::PgTypeCatalogStmt),
-    /// CREATE EXTENSION. The frontend writes the catalog rows itself.
+    /// CREATE EXTENSION or DROP EXTENSION. The frontend writes the catalog rows itself.
     ExtensionCatalog(String),
 }
 
@@ -9864,6 +9864,7 @@ mod tests {
             ("DROP TYPE mood", "type catalog"),
             ("DROP DOMAIN other.d", "type catalog"),
             ("CREATE EXTENSION pgcrypto", "extension catalog"),
+            ("DROP EXTENSION pgcrypto", "extension catalog"),
             ("SET search_path TO app", "set"),
             ("RESET search_path", "set"),
             (

@@ -474,14 +474,28 @@ SELECT gen_random_bytes(8);
   `22023`. A name or a version that PostgreSQL refuses as invalid fails with `22023` and its detail.
 - Only a superuser installs an extension. PostgreSQL also lets a role with CREATE on the database
   install a trusted extension.
-- `DROP SCHEMA` fails for a schema that has an extension, also with `CASCADE`. `DROP FUNCTION`
-  fails for a function of an extension, and `CREATE OR REPLACE FUNCTION` fails with `0A000` for
-  one.
+- `DROP SCHEMA` fails for a schema that has an extension, unless it has `CASCADE`. `DROP
+  FUNCTION` fails for a function of an extension, and `CREATE OR REPLACE FUNCTION` fails with
+  `0A000` for one.
 - A `CHECK` or `DEFAULT` of a domain that calls a function of an extension without the schema of
   the function fails with `0A000`, because tursodb stores the text of a domain check. Write
   `public.uuid_nil()`. A table, a generated column, an index and a policy keep the schema. A
   default of a table fails the same way when an SQL function that it calls has a body with such
   a call.
+
+### `DROP EXTENSION` — remove an extension
+
+```sql
+DROP EXTENSION [ IF EXISTS ] name [, ...] [ CASCADE | RESTRICT ]
+```
+
+Removes the extension and the functions that it made. It fails with `2BP01` when a stored default
+or `CHECK` calls one of the functions, and the message names that object. `CASCADE` is accepted
+when nothing depends on the extension, and fails with `0A000` when something does: PostgreSQL
+drops the dependent default or `CHECK`, and tursodb does not. A default or `CHECK` that calls an
+SQL function whose body calls a function of the extension fails with `0A000` with or without
+`CASCADE`, where PostgreSQL drops the extension. `DROP EXTENSION plpgsql` fails with
+`0A000`. `DROP SCHEMA ... CASCADE` drops the extensions of the schema.
 
 ### `CREATE ROLE` — create a role
 

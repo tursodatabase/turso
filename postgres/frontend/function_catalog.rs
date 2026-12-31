@@ -752,7 +752,7 @@ pub(crate) fn emit_drop_schema_functions(
 }
 
 /// Deletes the rows of the functions with `oids`.
-fn emit_delete_functions(
+pub(crate) fn emit_delete_functions(
     program: &mut ProgramBuilder,
     schema: &Schema,
     oids: &[i64],

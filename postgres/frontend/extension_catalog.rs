@@ -20,6 +20,7 @@ use turso_pg_catalog::{
 use turso_pg_parser::errcodes::{
     ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_OBJECT,
 };
 use turso_pg_parser::extension_stmt::{
     parse_extension_statement, CreateExtensionOption, PgExtensionStmt,
@@ -28,18 +29,20 @@ use turso_pg_parser::extension_stmt::{
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_columns::{stored_values, PrintedRow};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{emit_stored_value, CatalogWriter};
-use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
-use crate::descriptions::emit_extension_comment;
+use crate::catalog_writer::{emit_int_new_reg, emit_stored_value, CatalogWriter};
+use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::descriptions::{emit_delete_comments, emit_extension_comment, Dropped};
 use crate::error::{dialect_error, not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::extensions::extension;
 use crate::function_catalog::{
-    check_signature_is_free, function_dependencies, Function, NativeFunction,
+    check_signature_is_free, emit_delete_functions, function_dependencies, Function, NativeFunction,
 };
 use crate::functions::Extension;
 use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
-use crate::schema_state::{change_schema_state, emit_function_catalog_apply, schema_state};
+use crate::schema_state::{
+    change_schema_state, emit_catalog_apply, emit_function_catalog_apply, schema_state,
+};
 use crate::sql_functions::{check_owner, creation_namespace, function_signature};
 
 const EXTNAME_COLUMN: usize = column_position(PgExtension::COLUMNS, "extname");
@@ -53,6 +56,7 @@ const EXTVERSION_COLUMN: usize = column_position(PgExtension::COLUMNS, "extversi
 pub(crate) struct InstalledExtension {
     oid: i64,
     pub(crate) name: String,
+    owner: RoleId,
     namespace: NamespaceId,
 }
 
@@ -121,15 +125,13 @@ fn extension_from_row(row: &[Value]) -> turso_core::Result<InstalledExtension> {
         || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgExtension::NAME));
     let values = stored_values(row).ok_or_else(corrupt)?;
     let stored = PgExtension::<String>::from_values(&values).ok_or_else(corrupt)?;
-    if i64::from(stored.oid) < FIRST_NORMAL_OBJECT_ID
-        || stored.extversion.is_empty()
-        || role_id_from_oid(i64::from(stored.extowner)).is_none()
-    {
+    if i64::from(stored.oid) < FIRST_NORMAL_OBJECT_ID || stored.extversion.is_empty() {
         return Err(corrupt());
     }
     Ok(InstalledExtension {
         oid: i64::from(stored.oid),
         name: stored.extname,
+        owner: role_id_from_oid(i64::from(stored.extowner)).ok_or_else(corrupt)?,
         namespace: namespace_of_oid(stored.extnamespace),
     })
 }
@@ -154,7 +156,7 @@ pub(crate) fn drop_of_member_error(
     schema: &Schema,
     member: &NativeFunction,
 ) -> LimboError {
-    check_owner(conn, schema, member.owner, &member.name)
+    check_owner(conn, schema, member.owner, "function", &member.name)
         .and_then(|()| member_is_required(conn, schema, member))
         .unwrap_or_else(|error| error)
 }
@@ -203,7 +205,7 @@ pub(crate) fn parse(sql: &str) -> turso_core::Result<Option<PgExtensionStmt>> {
     })
 }
 
-/// Emits the bytecode of CREATE EXTENSION.
+/// Emits the bytecode of CREATE EXTENSION and DROP EXTENSION.
 pub(crate) fn emit_extension_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -215,7 +217,110 @@ pub(crate) fn emit_extension_statement(
             if_not_exists,
             options,
         } => emit_create_extension(program, ctx, name, *if_not_exists, options),
+        PgExtensionStmt::Drop {
+            names,
+            if_exists,
+            cascade,
+        } => emit_drop_extension(program, ctx, names, *if_exists, *cascade),
     }
+}
+
+/// Emits the bytecode of DROP EXTENSION: the functions that each extension made, its row, and
+/// the rows of `pg_depend` that name them.
+fn emit_drop_extension(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    names: &[String],
+    if_exists: bool,
+    cascade: bool,
+) -> turso_core::Result<()> {
+    let state = schema_state(ctx.schema)
+        .ok_or_else(|| LimboError::InternalError("the schema state is not loaded".to_string()))?;
+    let mut dropped: Vec<Arc<InstalledExtension>> = Vec::new();
+    for name in names {
+        let Some(installed) = state.extensions.get(name) else {
+            if PG_EXTENSION.iter().any(|row| row.extname == name.as_str()) {
+                return Err(not_supported(format!("DROP EXTENSION {name}")));
+            }
+            if if_exists {
+                // FIXME(pg-notice): PostgreSQL sends the NOTICE `extension "x" does not exist,
+                // skipping`. The frontend sends no notices.
+                continue;
+            }
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_OBJECT,
+                format!("extension \"{name}\" does not exist"),
+                None,
+            ));
+        };
+        if dropped.iter().any(|other| other.oid == installed.oid) {
+            continue;
+        }
+        check_owner(
+            ctx.connection,
+            ctx.schema,
+            installed.owner,
+            "extension",
+            name,
+        )?;
+        dropped.push(Arc::clone(installed));
+    }
+    let members: Vec<i64> = state
+        .functions
+        .iter()
+        .filter(|function| {
+            state
+                .depends
+                .extension_of_function(function.oid())
+                .is_some_and(|oid| dropped.iter().any(|extension| extension.oid == oid))
+        })
+        .map(Function::oid)
+        .collect();
+    let targets: Vec<Address> = members
+        .iter()
+        .map(|oid| Address::whole(i64::from(PgProc::OID), *oid))
+        .collect();
+    let dependents = state.depends.dependents(&targets);
+    if let Some((object, referenced)) = dependents.normal.first() {
+        let connection = ctx.connection;
+        if cascade {
+            return Err(not_supported(format!(
+                "DROP EXTENSION ... CASCADE when an object depends on the extension ({} depends on {})",
+                depends::object_description(connection, state, *object)?,
+                depends::object_description(connection, state, *referenced)?
+            )));
+        }
+        let lines = depends::dependent_lines(connection, state, &dependents)?;
+        return Err(match dropped.as_slice() {
+            [extension] => {
+                LimboError::dependent_objects(format!("extension {}", extension.name), lines)
+            }
+            _ => crate::error::several_dropped_objects_have_dependents(
+                LimboError::dependent_objects(String::new(), lines),
+            ),
+        });
+    }
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    emit_delete_functions(program, ctx.schema, &members)?;
+    let oids: Vec<i64> = dropped.iter().map(|extension| extension.oid).collect();
+    for &oid in &oids {
+        emit_delete_comments(program, ctx.schema, oid, Dropped::Extension)?;
+    }
+    depends::emit_delete_dependencies_of(program, ctx.schema, i64::from(PgExtension::OID), &oids)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgExtension>())?;
+    for &oid in &oids {
+        let oid_reg = emit_int_new_reg(program, oid);
+        let row = writer.seek_row(
+            program,
+            oid_reg,
+            format!("{} has no extension with oid {oid}", PgExtension::NAME),
+        );
+        writer.delete(program, &row);
+    }
+    emit_catalog_apply(program, ExtensionsDropped { oids }, vec![]);
+    Ok(())
 }
 
 fn emit_create_extension(
@@ -480,6 +585,24 @@ fn member_row(
     })
 }
 
+/// The extensions that DROP EXTENSION dropped.
+#[derive(Debug)]
+struct ExtensionsDropped {
+    oids: Vec<i64>,
+}
+
+impl CatalogApply for ExtensionsDropped {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
+        change_schema_state(schema, |state| {
+            let extensions = Arc::make_mut(&mut state.extensions);
+            for oid in &self.oids {
+                extensions.by_oid.remove(oid);
+            }
+            Ok(())
+        })
+    }
+}
+
 /// An extension that CREATE EXTENSION installed. The values of the instruction are the oid of
 /// the extension and then the oid of each of its members.
 #[derive(Debug)]
@@ -515,6 +638,7 @@ impl CatalogApply for ExtensionInstalled {
             Arc::make_mut(&mut state.extensions).add(InstalledExtension {
                 oid: *extension_oid,
                 name: self.name.clone(),
+                owner: self.owner,
                 namespace: self.namespace,
             })?;
             let functions = Arc::make_mut(&mut state.functions);

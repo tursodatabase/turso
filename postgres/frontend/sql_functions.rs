@@ -140,7 +140,7 @@ pub(crate) fn create_statement(
         let existing_definition = &existing.definition;
         // As in PostgreSQL's ProcedureCreate, only an owner may replace the
         // function, and that comes before the checks of the new definition.
-        check_owner(conn, &schema, existing.owner, &existing.name)?;
+        check_owner(conn, &schema, existing.owner, "function", &existing.name)?;
         if existing_definition.return_type != definition.return_type {
             return Err(crate::error::sqlstate_error_with_hint(
                 ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -428,7 +428,7 @@ pub(crate) fn drop_statement(
             Some(Function::Sql(function)) => {
                 // PostgreSQL checks the owner of each function when it has
                 // found the function, before it looks for dependent objects.
-                check_owner(conn, &schema, function.owner, &function.name)?;
+                check_owner(conn, &schema, function.owner, "function", &function.name)?;
                 dropped.push(function);
             }
             None if stmt.if_exists => {}
@@ -484,12 +484,13 @@ pub(crate) fn drop_statement(
     }))
 }
 
-/// Fails when the current role is not an owner of the function `name`, as DROP FUNCTION and
-/// COMMENT ON FUNCTION need.
+/// Fails when the current role is not an owner of the object `name` of `kind`, as DROP and
+/// COMMENT ON need.
 pub(crate) fn check_owner(
     conn: &Connection,
     schema: &Schema,
     owner: RoleId,
+    kind: &str,
     name: &str,
 ) -> turso_core::Result<()> {
     if conn.current_role_is_superuser()
@@ -499,7 +500,7 @@ pub(crate) fn check_owner(
     }
     Err(sqlstate_error(
         ERRCODE_INSUFFICIENT_PRIVILEGE,
-        format!("must be owner of function {name}"),
+        format!("must be owner of {kind} {name}"),
         None,
     ))
 }
