@@ -2379,7 +2379,13 @@ expect {
     0
 }
 
-test alter-table-rename-column-temp-trigger-exists-result-expr-error {
+# The rename changes an EXISTS subquery of a result column as any other
+# subquery. The first ORDER BY term is a bare name of a column of the `*`.
+# SQLite does not change such a term, so it refuses the rename. Turso gives
+# the term the new name when no column has the old name after the rename, so
+# that the term still sorts by the same column.
+@skip-if sqlite "sqlite refuses to rename a bare ORDER BY term that names a column of a star"
+test alter-table-rename-column-temp-trigger-exists-result-expr {
     CREATE TEMP TABLE temp_exists_driver (n);
     CREATE TABLE src_temp_exists (c1, c2, b);
     CREATE TRIGGER trig_temp_exists AFTER INSERT ON temp.temp_exists_driver BEGIN
@@ -2393,9 +2399,29 @@ test alter-table-rename-column-temp-trigger-exists-result-expr-error {
         );
     END;
     ALTER TABLE src_temp_exists RENAME COLUMN b TO bb;
+    INSERT INTO temp_exists_driver VALUES (1);
+    SELECT name FROM pragma_table_info('src_temp_exists');
 }
-expect error {
-    error in trigger trig_temp_exists after rename: no such column: b
+expect {
+    c1
+    c2
+    bb
+}
+
+test alter-table-rename-column-renames-exists-subquery-of-a-trigger-result-column {
+    CREATE TABLE t (a);
+    CREATE TABLE u (c);
+    CREATE TABLE log (x);
+    INSERT INTO t VALUES (2);
+    CREATE TRIGGER tr AFTER INSERT ON u BEGIN
+        INSERT INTO log SELECT EXISTS (SELECT 1 FROM t WHERE a = 2);
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
 }
 
 test alter-table-rename-column-temp-trigger-result-scalar-subquery {
@@ -2723,6 +2749,111 @@ expect error {
     error in trigger trig_invalid_temp_drop: no such table: missing_main_tbl_drop
 }
 
+# SQLite reads `x IN t` as `x IN (SELECT * FROM t)`. So a trigger that reads a
+# dropped table after IN stops ALTER TABLE too, as one that reads it in FROM
+# does.
+test alter-table-refuses-temp-trigger-that-reads-a-dropped-table-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 IN q; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such table: q
+}
+
+# As in SQLite, DROP COLUMN checks the upsert of an INSERT of a trigger: its
+# conflict target and the SET and WHERE of its DO UPDATE. They read the
+# columns of the table of the INSERT, of the row `excluded`, and NEW and OLD.
+test drop-column-refuses-trigger-whose-upsert-reads-the-column-through-new {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1) ON CONFLICT(q) DO UPDATE SET n = new.c; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.c
+}
+
+test drop-column-refuses-trigger-whose-upsert-reads-the-column-through-excluded {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) DO UPDATE SET n = excluded.m; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: excluded.m
+}
+
+test drop-column-refuses-trigger-whose-upsert-reads-the-column-of-its-table {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) DO UPDATE SET n = log.m; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: log.m
+}
+
+test drop-column-refuses-trigger-whose-upsert-where-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) DO UPDATE SET n = 1 WHERE m > 0; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: m
+}
+
+test drop-column-refuses-trigger-whose-conflict-target-where-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) WHERE m > 0 DO NOTHING; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: m
+}
+
+test drop-column-refuses-trigger-whose-upsert-subquery-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1) ON CONFLICT(q) DO UPDATE SET n = (SELECT max(c) FROM t); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: c
+}
+
+test drop-column-keeps-trigger-whose-upsert-reads-other-columns {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1) ON CONFLICT(q) DO UPDATE SET n = excluded.n + log.n + new.a WHERE log.q = new.a; END;
+    ALTER TABLE t DROP COLUMN c;
+    INSERT INTO t VALUES (5);
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5|7
+}
+
+# Turso checks each ON CONFLICT clause of an upsert. SQLite's rename test
+# checks only the first one, so sqlite3 drops the column, and each INSERT into
+# t then fails with "no such column: new.c".
+@skip-if sqlite "sqlite3 checks only the first ON CONFLICT clause"
+test drop-column-refuses-trigger-whose-second-upsert-clause-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, r UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, new.a, 1) ON CONFLICT(q) DO NOTHING ON CONFLICT(r) DO UPDATE SET n = new.c; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.c
+}
+
 test alter-table-drop-column-trigger-bare-owning-column-in-when-invalid {
     CREATE TABLE trigger_when_src (x, y);
     CREATE TABLE trigger_when_alter (a, b);
@@ -2798,6 +2929,43 @@ test alter-table-drop-column-trigger-uses-rowid-names-of-other-table {
 expect {
     1|1
     5
+}
+
+# As SQLite's lookupName, a name of a row id names a row id only when no FROM
+# item has a column of that name. So a column `oid` of one table wins over the
+# row id names of the other tables, and the name is ambiguous only when two
+# tables have such a column, or when no table has it and two have a row id.
+test alter-table-drop-column-keeps-trigger-that-reads-a-column-named-like-the-row-id-in-a-join {
+    CREATE TABLE t(id, oid, z);
+    CREATE TABLE u(d, tid);
+    CREATE TABLE f(x);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 77, 0);
+    INSERT INTO u VALUES (5, 1);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN
+        INSERT INTO log SELECT oid FROM u JOIN t ON t.id = u.tid;
+        UPDATE u SET d = oid FROM t;
+    END;
+    ALTER TABLE t DROP COLUMN z;
+    INSERT INTO f VALUES (1);
+    SELECT x FROM log;
+    SELECT d FROM u;
+}
+expect {
+    77
+    77
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-a-row-id-name-of-two-tables {
+    CREATE TABLE t(id, oid, z);
+    CREATE TABLE u(d, tid);
+    CREATE TABLE f(x);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT rowid FROM u JOIN t ON 1; END;
+    ALTER TABLE t DROP COLUMN z;
+}
+expect error {
+    error in trigger g
 }
 
 test fail-drop-column-without-rowid-trigger-uses-old-rowid {
@@ -3913,4 +4081,1127 @@ test alter-table-rename-column-changes-only-case {
 expect {
     A
     b
+}
+
+# DROP COLUMN reads the columns of a view that a trigger reads, as in SQLite.
+# So a name of a column of the view resolves, and a name of no column of the
+# view stops the drop.
+test alter-table-drop-column-keeps-trigger-that-reads-a-column-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM u;
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT c FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-no-column-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM u;
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT v.d FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: v.d
+}
+
+# The check reads a view with the columns of the table after the drop, also
+# through another view, a subquery or a TEMP view, as in SQLite. So a name of
+# the dropped column through a `*` stops the drop, and a name of another
+# column does not.
+test alter-table-drop-column-refuses-trigger-that-reads-the-column-through-a-star-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT b FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-the-column-through-a-view-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM (SELECT * FROM v);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT b FROM w; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-refuses-temp-trigger-that-reads-the-column-through-a-temp-view {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW tv AS SELECT * FROM main.t;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT b FROM tv; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# A statement reads the body of each view that it reads, as SQLite's
+# sqlite3ViewGetColumnNames does. So a trigger that reads a view that the drop
+# breaks stops the drop, also when it reads no column of the dropped name.
+# SQLite names the view in the error.
+test alter-table-drop-column-refuses-temp-trigger-that-reads-a-temp-view-that-the-drop-breaks {
+    CREATE TABLE w(a, c);
+    CREATE TABLE t(x);
+    CREATE TABLE lg(y);
+    CREATE TEMP VIEW v AS SELECT c FROM w;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO lg SELECT count(*) FROM v; END;
+    ALTER TABLE w DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+test alter-table-drop-column-refuses-temp-trigger-that-reads-a-view-of-a-temp-view-that-the-drop-breaks {
+    CREATE TABLE w(a, c);
+    CREATE TABLE t(x, y);
+    CREATE TEMP VIEW v1 AS SELECT a, c FROM w;
+    CREATE TEMP VIEW v2 AS SELECT a FROM v1;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET y = 5 FROM v2 WHERE t.x = 99; END;
+    ALTER TABLE w DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+test alter-table-drop-column-keeps-temp-trigger-that-reads-a-temp-view-that-the-drop-does-not-break {
+    CREATE TABLE w(a, c);
+    CREATE TABLE t(x);
+    CREATE TABLE lg(y);
+    INSERT INTO w VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT a FROM w;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO lg SELECT a FROM v; END;
+    ALTER TABLE w DROP COLUMN c;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    1
+}
+
+test alter-table-drop-column-keeps-trigger-that-reads-another-column-through-a-star-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT a FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+# A view of VALUES has the columns column1, column2 and so on, which its
+# column list renames, as in SQLite.
+test alter-table-drop-column-keeps-trigger-that-reads-a-column-of-a-view-of-values {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v(p) AS VALUES (7);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT v.p FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# A view column that reads the rowid has the name of the INTEGER PRIMARY KEY,
+# as in SQLite, so a trigger can read it by that name.
+test alter-table-drop-column-keeps-trigger-that-reads-a-rowid-column-of-a-view {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x);
+    INSERT INTO k VALUES (5, 1);
+    CREATE VIEW v AS SELECT rowid FROM k;
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT v.id FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+# A table-valued function such as json_each gives all its columns to a
+# trigger, also the hidden ones, as in SQLite. So a name of one of them
+# resolves, also through a CTE, and a name of no column of it stops the drop.
+test alter-table-drop-column-keeps-trigger-that-reads-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT value FROM json_each(new.a);
+        INSERT INTO log SELECT j.json IS j.json FROM json_each(new.a) AS j;
+        INSERT INTO log WITH k AS (SELECT * FROM json_each(new.a)) SELECT key FROM k;
+    END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES ('[7]');
+    SELECT * FROM log;
+}
+expect {
+    7
+    1
+    0
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-no-column-of-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT nocol FROM json_each(new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: nocol
+}
+
+# As in SQLite, a FROM item that reads a CTE with a column list needs as many
+# result columns in the CTE as names in the list, and the SELECTs of a
+# compound need the same number of result columns. A `*` that reads a table
+# that lost a column can break both, also in a SELECT of a compound in a CTE,
+# so the drop stops.
+test alter-table-drop-column-refuses-trigger-with-a-cte-column-list-longer-than-its-select {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM (WITH k(x, y, z) AS (SELECT * FROM u) SELECT x FROM k); END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: table k has 2 values for 3 columns
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-column-list-longer-than-its-first-select {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM log WHERE x IN (WITH k(x, y, z) AS (SELECT * FROM u UNION ALL SELECT 1, 2, 3) SELECT x FROM k); END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: table k has 2 values for 3 columns
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-compound-of-other-column-counts {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x, y, z);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT * FROM u UNION ALL SELECT 7, 8, 9; END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: SELECTs to the left and right of UNION ALL do not have the same number of result columns
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-compound-of-other-column-counts {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM (WITH k(x, y, z) AS (SELECT 1, 2, 3 UNION ALL SELECT * FROM u) SELECT x FROM k); END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: SELECTs to the left and right of UNION ALL do not have the same number of result columns
+}
+
+# A CTE that no FROM item reads has no such check in SQLite, and a CTE or a
+# compound that does not read the dropped column keeps its counts.
+test alter-table-drop-column-keeps-trigger-with-cte-column-lists-that-still-fit {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT x FROM (WITH k(x, y) AS (SELECT c, d FROM u) SELECT x FROM k);
+        INSERT INTO log SELECT c FROM u UNION ALL SELECT 9;
+        INSERT INTO log SELECT 4 FROM (WITH k(x, y, z) AS (SELECT * FROM u) SELECT 1);
+    END;
+    INSERT INTO u VALUES (1, 2, 3);
+    ALTER TABLE u DROP COLUMN e;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+    1
+    9
+    4
+}
+
+# As SQLite's name resolution does, the check of a trigger reads a name in
+# WHERE, GROUP BY, HAVING or ORDER BY that no FROM item has as an alias of a
+# result column, also in a subquery there. A term of a compound ORDER BY can
+# name an alias of a SELECT of the compound.
+test alter-table-drop-column-keeps-trigger-that-reads-result-aliases {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT k + 1 AS m FROM u ORDER BY m LIMIT 1;
+        INSERT INTO log SELECT k + 1 AS m FROM u ORDER BY m * -1 LIMIT 1;
+        INSERT INTO log SELECT k % 2 AS m FROM u GROUP BY m ORDER BY m;
+        INSERT INTO log SELECT count(*) AS n FROM u HAVING n > 0;
+        INSERT INTO log SELECT k + 1 AS m FROM u WHERE m > 2;
+        INSERT INTO log SELECT k + 1 AS m FROM u WHERE EXISTS (SELECT 1 FROM u AS w WHERE w.k = m - 1);
+        INSERT INTO log SELECT k AS m FROM u UNION SELECT 0 ORDER BY m DESC LIMIT 1;
+        INSERT INTO log SELECT a AS c FROM t ORDER BY c LIMIT 1;
+    END;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t RENAME COLUMN b TO d;
+    INSERT INTO t VALUES (5, 6);
+    SELECT * FROM log;
+}
+expect {
+    2
+    3
+    0
+    1
+    2
+    3
+    2
+    3
+    2
+    5
+}
+
+# As in SQLite, a subquery in FROM sees the columns of the query around its
+# SELECT, and the arguments of a table-valued function see the FROM items of
+# their SELECT.
+test alter-table-drop-column-keeps-trigger-that-reads-outer-columns-in-from {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT j.value FROM u, json_each(k) AS j;
+        INSERT INTO log SELECT (SELECT y FROM (SELECT k AS y)) FROM u;
+    END;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t RENAME COLUMN b TO d;
+    INSERT INTO t VALUES (5, 6);
+    SELECT * FROM log;
+}
+expect {
+    1
+    2
+    1
+    2
+}
+
+# An alias does not hide a name of the dropped column, and a name in a result
+# column is no alias.
+test alter-table-drop-column-refuses-trigger-with-an-alias-of-the-dropped-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT c AS m FROM t ORDER BY m; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: c
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-the-dropped-column-beside-an-alias {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT a AS m FROM t WHERE m > 0 AND c > 0; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: c
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-an-alias-in-a-result-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT k + 1 AS m, m FROM u; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g: no such column: m
+}
+
+# As in SQLite, an ON term is a part of the WHERE clause, so it can name a
+# result alias too.
+test alter-table-drop-column-keeps-trigger-with-an-alias-in-an-on-term {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k);
+    CREATE TABLE w(k);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (1), (2);
+    INSERT INTO w VALUES (2);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT u.k AS m FROM u JOIN w ON m = w.k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
+# An ON term can also name each FROM item of its list, also an item after its
+# join, and also from a group in parentheses that starts the list.
+test alter-table-drop-column-keeps-trigger-whose-on-term-names-a-later-item {
+    CREATE TABLE t(a);
+    CREATE TABLE w(e);
+    CREATE TABLE z(m, n);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT x.e FROM w x JOIN w y ON a = y.e, t; END;
+    ALTER TABLE z DROP COLUMN n;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    m
+}
+
+test alter-table-drop-column-keeps-trigger-whose-on-term-in-a-group-that-starts-the-list-names-a-later-item {
+    CREATE TABLE t(a);
+    CREATE TABLE w(e);
+    CREATE TABLE z(m, n);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT y.e FROM (w x JOIN w y ON a = y.e), t; END;
+    ALTER TABLE z DROP COLUMN n;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    m
+}
+
+test alter-table-drop-column-refuses-trigger-whose-on-term-names-the-column-of-a-later-item {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE w(e);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 FROM u JOIN w ON b = w.e, t; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# As in SQLite, a group of one FROM item in parentheses is that item with the
+# alias of the group, so `(t) AS k` is `t AS k`. A group of more items keeps
+# the names of its items, and its alias also names its columns.
+test alter-table-drop-column-refuses-trigger-that-names-the-column-through-the-alias-of-a-group-of-one-item {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT k.b FROM (t) AS k; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: k.b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-the-column-through-the-alias-of-a-group-of-more-items {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(e);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT k.b FROM (t JOIN w) AS k; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: k.b
+}
+
+test alter-table-drop-column-keeps-trigger-that-names-other-columns-through-the-alias-of-a-group {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(e);
+    CREATE TABLE f(c);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO w VALUES (3);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT k.a + 10 FROM (t) AS k; INSERT INTO log SELECT k.e FROM (t JOIN w) AS k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    3
+    11
+}
+
+# As in SQLite, only the result columns and ORDER BY can name the alias of a
+# window function. So when a name of the dropped column then names such an
+# alias in another clause, also in a subquery there, the drop fails.
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-where {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT row_number() OVER () AS b FROM t WHERE EXISTS (SELECT 1 FROM log WHERE v = b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-a-window-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT row_number() OVER win AS b FROM t WINDOW win AS (ORDER BY b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-an-on-term {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT row_number() OVER () AS b FROM t JOIN log ON b = v; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-having {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT sum(a) OVER () AS b, count(*) FROM t GROUP BY a HAVING b > 0; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+# As in SQLite, a GROUP BY term that is the alias of an aggregate fails. SQLite
+# drops the parentheses around the term, but not a COLLATE.
+test alter-table-drop-column-refuses-trigger-that-groups-by-an-aggregate-alias {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT x FROM u WHERE x IN (SELECT sum(a) AS b FROM t GROUP BY (b)); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: aggregate functions are not allowed in the GROUP BY clause
+}
+
+test alter-table-drop-column-keeps-trigger-that-names-an-alias-where-sqlite-allows-it {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN
+        SELECT row_number() OVER () AS b FROM t ORDER BY b;
+        SELECT sum(a) AS b FROM t GROUP BY a HAVING b > 0;
+        SELECT sum(a) AS b FROM t GROUP BY b COLLATE nocase;
+        SELECT sum(a) AS b FROM t GROUP BY b + 1;
+        SELECT (SELECT row_number() OVER () FROM u) AS b FROM t WHERE b > 0;
+    END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM t;
+}
+expect {
+    1
+}
+
+# As SQLite's sqlite3ProcessJoin finds it, each side of a USING clause must
+# have each column of the clause. So a drop of a column that a USING clause of
+# a trigger names fails, as in SQLite. In SQLite's check, the table of an
+# UPDATE is on the left of its FROM items, so its column can be the left side
+# of the USING clause.
+test alter-table-drop-column-refuses-trigger-with-a-using-clause-of-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT m FROM k JOIN t USING (a); END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: cannot join using column a - column not present in both tables
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-using-clause-of-another-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT m FROM k JOIN t USING (a); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-keeps-trigger-whose-update-table-has-the-using-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN UPDATE k SET m = 1 FROM t JOIN k AS k2 USING (a); END;
+    ALTER TABLE t DROP COLUMN a;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    b
+}
+
+# As in SQLite's rename test (sqlite3TriggerStepSrc), the table of an UPDATE is
+# on the left of its FROM items. So an ON term can name its columns, and a
+# subquery in FROM, which sees only the SELECTs around its SELECT, cannot.
+test alter-table-drop-column-refuses-trigger-with-an-update-from-subquery-that-reads-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(a, e);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN UPDATE w SET e = 77 FROM (SELECT a FROM t) AS s; END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: no such column: a
+}
+
+test alter-table-drop-column-keeps-trigger-with-an-update-from-on-term-that-names-the-updated-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(a, e);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN UPDATE w SET e = 77 FROM t JOIN t AS t2 ON t2.b = e; END;
+    ALTER TABLE t DROP COLUMN a;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    b
+}
+
+# SQLite resolves the names of a CTE only when a SELECT reads it, also
+# through another CTE. So a CTE that no SELECT reads does not stop the drop
+# of a column that it names, in the body or in the WHEN clause of a trigger.
+# A CTE with the same name in a subquery hides the CTE around it.
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT 1; END;
+    CREATE TRIGGER h AFTER INSERT ON u WHEN (WITH c AS (SELECT b FROM t) SELECT 1) = 1 BEGIN INSERT INTO log VALUES (2); END;
+    CREATE TEMP TRIGGER i AFTER INSERT ON u WHEN (WITH c AS (SELECT b FROM t) SELECT 1) = 1 BEGIN INSERT INTO log VALUES (3); END;
+    CREATE TRIGGER j AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT * FROM (WITH c AS (SELECT 4) SELECT * FROM c); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO u VALUES (1);
+    SELECT name FROM pragma_table_info('t');
+    SELECT y FROM log ORDER BY y;
+}
+expect {
+    a
+    1
+    2
+    3
+    4
+}
+
+# The same holds for a USING clause of the column, and for the compound
+# SELECTs of such a CTE that then differ in their numbers of columns.
+test alter-table-drop-column-keeps-trigger-with-a-using-clause-or-a-compound-of-a-cte-that-no-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    CREATE TABLE f(x);
+    CREATE TABLE l(x);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO l WITH k AS (SELECT 1 FROM t JOIN u USING (a)) SELECT 1; END;
+    CREATE TRIGGER h AFTER INSERT ON f BEGIN INSERT INTO l WITH k AS (SELECT * FROM t UNION SELECT 1, 2) SELECT 2; END;
+    ALTER TABLE t DROP COLUMN a;
+    INSERT INTO f VALUES (1);
+    SELECT x FROM l ORDER BY x;
+}
+expect {
+    1
+    2
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-using-clause-of-a-cte-that-a-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    CREATE TABLE f(x);
+    CREATE TABLE l(x);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO l WITH k AS (SELECT 1 FROM t JOIN u USING (a)) SELECT * FROM k; END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: cannot join using column a - column not present in both tables
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-a-cte-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t), d AS (SELECT * FROM c) SELECT 1 FROM d; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# As in SQLite, `x IN c` reads the CTE `c`. A CTE with the same name in a
+# subquery hides the CTE around it.
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-an-in-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN WITH c AS (SELECT b FROM t) SELECT 2 IN c; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-keeps-trigger-with-an-in-of-a-cte-of-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN WITH c AS (SELECT b FROM t) SELECT (WITH c AS (SELECT 5) SELECT 2 IN c); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM t;
+}
+expect {
+    1
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-a-subquery-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT (SELECT count(*) FROM c); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# In the same way, a table that only a CTE that no SELECT reads names does not
+# stop ALTER TABLE when it does not exist, also after IN and in the WITH clause
+# of a CTE. A CTE that a SELECT reads still stops it, also through `x IN c`.
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-no-select-reads-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT 1 IN q) SELECT 1; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-no-select-reads-in-from {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT * FROM q) SELECT 1; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-cte-of-a-cte-that-no-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (WITH d AS (SELECT * FROM q) SELECT 1 AS x) SELECT x FROM c; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-rename-to-keeps-trigger-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT 1 IN q) SELECT 1; END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME TO t2;
+    SELECT name FROM sqlite_schema WHERE name = 't2';
+}
+expect {
+    t2
+}
+
+test alter-table-drop-column-refuses-temp-trigger-with-a-cte-that-reads-a-dropped-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT * FROM q) SELECT * FROM c; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such table: q
+}
+
+test alter-table-drop-column-refuses-temp-trigger-with-a-cte-that-an-in-reads-and-a-dropped-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT * FROM q) SELECT 1 IN c; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such table: q
+}
+
+# As in SQLite, the SELECT of a CTE that no SELECT reads reads no CTE, also
+# when that CTE is in a subquery, in a FROM clause, in another CTE or in the
+# WHEN clause. So such a CTE does not make the CTE that it names read.
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-only-an-unread-cte-in-a-subquery-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT (WITH d AS (SELECT * FROM c) SELECT 1); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-only-an-unread-cte-in-a-cte-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT b FROM t), d AS (SELECT (WITH e AS (SELECT * FROM c) SELECT 1)) SELECT * FROM d; END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-only-an-unread-cte-in-from-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT b FROM t) SELECT 1 FROM (WITH d AS (SELECT * FROM c) SELECT 1); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-only-an-unread-cte-in-when-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f WHEN (WITH c AS (SELECT b FROM t) SELECT (WITH d AS (SELECT * FROM c) SELECT 1)) BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-a-read-cte-in-a-subquery-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT b FROM t) SELECT (WITH d AS (SELECT * FROM c) SELECT * FROM d); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-a-cte-of-the-same-name-hides {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT b FROM t) SELECT (WITH c AS (SELECT 1) SELECT * FROM c); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-rename-to-keeps-trigger-with-a-dropped-table-that-only-an-unread-cte-in-a-subquery-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT 1 IN q) SELECT (WITH d AS (SELECT * FROM c) SELECT 1); END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME TO t2;
+    SELECT name FROM sqlite_schema WHERE name = 't2';
+}
+expect {
+    t2
+}
+
+test alter-table-rename-to-refuses-trigger-with-a-dropped-table-that-a-read-cte-in-a-subquery-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c AS (SELECT 1 IN q) SELECT (WITH d AS (SELECT * FROM c) SELECT * FROM d); END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME TO t2;
+}
+expect error {
+    error in trigger g: no such table: (main\.)?q
+}
+
+# The check walks each part of a trigger once, so that it stays fast with
+# many levels of WITH clauses inside each other.
+test alter-table-drop-column-keeps-trigger-with-24-levels-of-ctes-that-no-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN WITH c1 AS (SELECT b FROM t) SELECT (WITH c2 AS (SELECT * FROM c1) SELECT (WITH c3 AS (SELECT * FROM c2) SELECT (WITH c4 AS (SELECT * FROM c3) SELECT (WITH c5 AS (SELECT * FROM c4) SELECT (WITH c6 AS (SELECT * FROM c5) SELECT (WITH c7 AS (SELECT * FROM c6) SELECT (WITH c8 AS (SELECT * FROM c7) SELECT (WITH c9 AS (SELECT * FROM c8) SELECT (WITH c10 AS (SELECT * FROM c9) SELECT (WITH c11 AS (SELECT * FROM c10) SELECT (WITH c12 AS (SELECT * FROM c11) SELECT (WITH c13 AS (SELECT * FROM c12) SELECT (WITH c14 AS (SELECT * FROM c13) SELECT (WITH c15 AS (SELECT * FROM c14) SELECT (WITH c16 AS (SELECT * FROM c15) SELECT (WITH c17 AS (SELECT * FROM c16) SELECT (WITH c18 AS (SELECT * FROM c17) SELECT (WITH c19 AS (SELECT * FROM c18) SELECT (WITH c20 AS (SELECT * FROM c19) SELECT (WITH c21 AS (SELECT * FROM c20) SELECT (WITH c22 AS (SELECT * FROM c21) SELECT (WITH c23 AS (SELECT * FROM c22) SELECT (WITH c24 AS (SELECT * FROM c23) SELECT 1))))))))))))))))))))))); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+# As in SQLite's lookupName, a name without a table name that two FROM items
+# of a SELECT have is ambiguous there, also in a subquery that does not have
+# it. So after the drop, `c` in the subquery is ambiguous, and the drop fails,
+# as in SQLite and main. A column that a USING clause merges is not.
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-an-outer-select {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT (SELECT max(c) FROM u) FROM vx p, vx q; END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-keeps-trigger-name-of-a-using-column-in-an-outer-select {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE TABLE y(c, e);
+    CREATE TABLE l(k);
+    CREATE TABLE log(m);
+    INSERT INTO u VALUES (9, 8);
+    INSERT INTO z VALUES (1, 2);
+    INSERT INTO y VALUES (2, 3);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT (SELECT c FROM u) FROM z JOIN y USING (c); END;
+    ALTER TABLE u DROP COLUMN c;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    2
+}
+
+# The name is ambiguous in each clause of the SELECT, as ORDER BY and an ON
+# term, also when a result alias of the SELECT has it. In an UPDATE with a
+# FROM clause, the table of the UPDATE is one of the FROM items too.
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-order-by {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM vx p, vx q ORDER BY (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-an-on-term {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM vx p JOIN vx q ON (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-with-a-result-alias {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 5 AS c FROM vx p, vx q WHERE (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-in-update-from {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TABLE w(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE w SET k = (SELECT max(c) FROM u) FROM vx p, vx q; END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-then-ambiguous-with-the-table-of-an-update {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE z SET b = (SELECT max(c) FROM u) FROM vx p; END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    column(?: name)?: c
+}
+
+# As in SQLite, LIMIT and OFFSET name no column, also in a subquery. So after
+# the drop, `c` in the subquery names no column, also when a FROM item of the
+# SELECT has it.
+test alter-table-drop-column-refuses-trigger-name-in-a-subquery-of-limit {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM z LIMIT (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+test alter-table-drop-column-refuses-trigger-name-in-a-subquery-of-offset {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT 1 FROM z LIMIT 1 OFFSET (SELECT max(c) FROM u); END;
+    ALTER TABLE u DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+# As in SQLite's resolveAsName, an ORDER BY term that is a bare name of an
+# alias or of a column of a `*` names that output column, also when two FROM
+# items have the name.
+test alter-table-drop-column-keeps-trigger-order-by-of-an-output-column-that-two-items-have {
+    CREATE TABLE u(c, d);
+    CREATE TABLE z(b, c);
+    CREATE VIEW vx(b, c) AS SELECT b, c FROM z;
+    CREATE TABLE l(k);
+    CREATE TABLE log(m);
+    CREATE TABLE log4(a, b, c, d);
+    INSERT INTO z VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT 5 AS c FROM vx p, vx q WHERE (SELECT max(d) FROM u) IS NULL ORDER BY (c); INSERT INTO log4 SELECT * FROM vx p, vx q WHERE (SELECT max(d) FROM u) IS NULL ORDER BY c COLLATE nocase; END;
+    ALTER TABLE u DROP COLUMN c;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+    SELECT * FROM log4;
+}
+expect {
+    5
+    1|2|1|2
+}
+
+# As in SQLite's resolveSelectStep, ORDER BY and GROUP BY name no column of a
+# SELECT around them. So after the drop, `a` of the subquery names no column,
+# also when the table of the UPDATE has a column `a`.
+test alter-table-drop-column-refuses-trigger-order-by-name-of-an-outer-table {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE y(k, a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT k FROM y ORDER BY a LIMIT 1); END;
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    no such column: a
+}
+
+test alter-table-drop-column-refuses-trigger-group-by-name-of-an-outer-table {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE y(k, a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT k FROM y GROUP BY a LIMIT 1); END;
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    no such column: a
+}
+
+test alter-table-drop-column-refuses-trigger-order-by-name-of-an-outer-view {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE y(k, a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT (SELECT k FROM y ORDER BY a LIMIT 1) FROM v; END;
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    no such column: a
+}
+
+# HAVING, unlike GROUP BY, can name a column of a SELECT around it, and an
+# ORDER BY term can name an alias of its SELECT.
+test alter-table-drop-column-keeps-trigger-having-and-order-by-alias-after-the-drop {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE y(k, a);
+    INSERT INTO t VALUES (1, 0, 0);
+    INSERT INTO y VALUES (7, 0);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT k FROM y GROUP BY k HAVING a > 0 LIMIT 1), c = (SELECT k AS a FROM y ORDER BY a LIMIT 1); END;
+    ALTER TABLE y DROP COLUMN a;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    1|7|7
+}
+
+# A column name can have a dot. The name `[t.a]` of such a column is not the
+# name `t.a` of the column `a` of the table `t`. Turso writes the name of the
+# error with its quotes, and SQLite without them.
+test alter-table-drop-column-refuses-trigger-name-of-a-column-with-a-dot {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a);
+    CREATE TABLE q(z, [t.a]);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT (SELECT z + [t.a] FROM q) FROM t; END;
+    ALTER TABLE q DROP COLUMN [t.a];
+}
+expect error {
+    no such column: \[?t\.a\]?
+}
+
+test alter-table-drop-column-refuses-trigger-name-of-a-column-with-a-dot-that-a-table-has {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE u([t.b], d);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT [t.b] FROM t, u; END;
+    ALTER TABLE u DROP COLUMN [t.b];
+}
+expect error {
+    no such column: \[?t\.b\]?
+}
+
+test alter-table-drop-column-keeps-trigger-name-of-a-column-with-a-dot {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a);
+    CREATE TABLE q(z, [t.a], y);
+    CREATE TABLE log(m);
+    INSERT INTO t VALUES (1);
+    INSERT INTO q VALUES (2, 3, 4);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT (SELECT z + [t.a] + t.a FROM q) FROM t; END;
+    ALTER TABLE q DROP COLUMN y;
+    INSERT INTO l VALUES (1);
+    SELECT m FROM log;
+}
+expect {
+    6
 }

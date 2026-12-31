@@ -391,6 +391,29 @@ expect {
     2|1
 }
 
+# As in SQLite, the columns of VALUES are named column1, column2 and so on,
+# also through a subquery or another view, and the first row gives their
+# types.
+@cross-check-integrity
+test view-of-values-names-the-columns-as-sqlite-does {
+    CREATE VIEW v_val AS VALUES (1, 'x');
+    CREATE VIEW v_val_sub AS SELECT * FROM (VALUES (2, 'y'));
+    CREATE VIEW v_val_view AS SELECT * FROM v_val;
+    CREATE VIEW v_val_type AS VALUES (CAST(1 AS INTEGER), 'a');
+    SELECT group_concat(name) FROM pragma_table_info('v_val');
+    SELECT group_concat(name) FROM pragma_table_info('v_val_sub');
+    SELECT group_concat(name) FROM pragma_table_info('v_val_view');
+    SELECT group_concat(type) FROM pragma_table_info('v_val_type');
+    SELECT column2 FROM v_val_view;
+}
+expect {
+    column1,column2
+    column1,column2
+    column1,column2
+    INT,
+    x
+}
+
 @cross-check-integrity
 test view-column-list-renames-compound {
     CREATE TABLE t_vc(x INTEGER);
@@ -468,6 +491,20 @@ expect {
     x
     y
     z
+}
+
+# As in SQLite, the SELECT of a CTE reads each CTE of its WITH clause, also a
+# later one. So `t` in the SELECT of `u` names the CTE `t`, and the view has
+# its column `b`.
+test view-columns-of-a-cte-that-reads-a-later-cte {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS WITH u AS (SELECT * FROM t), t AS (SELECT 1 AS b) SELECT * FROM u;
+    SELECT name FROM pragma_table_info('v');
+    SELECT * FROM v;
+}
+expect {
+    b
+    1
 }
 
 test drop-view-finds-temp-view-with-unqualified-name {
@@ -560,4 +597,62 @@ test view-window-without-aggregate-order-by {
 expect {
     1|1
     2|3
+}
+
+# A group in parentheses without an alias that starts the FROM list is a part
+# of the list, so a column of the view that names a table of the group has
+# the type of the column of that table.
+test view-column-of-a-leading-from-group-has-the-type-of-its-table-column {
+    CREATE TABLE view_group_left(x INTEGER, y TEXT);
+    CREATE TABLE view_group_right(z REAL);
+    CREATE VIEW view_group AS
+        SELECT view_group_left.x, z FROM (view_group_left JOIN view_group_right);
+    SELECT name, type FROM pragma_table_info('view_group') ORDER BY cid;
+}
+expect {
+    x|INTEGER
+    z|REAL
+}
+
+# As sqlite3ColumnsFromExprList names it, a view column that reads the rowid
+# has the name of the INTEGER PRIMARY KEY of the table, else `rowid`, and the
+# type INTEGER. A column with the name of the rowid is that column.
+test view-names-a-rowid-column-as-sqlite-does {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x);
+    CREATE TABLE r(x);
+    CREATE TABLE c(rowid TEXT, z);
+    INSERT INTO k VALUES (5, 'a');
+    INSERT INTO r VALUES ('b');
+    CREATE VIEW v1 AS SELECT rowid FROM k;
+    CREATE VIEW v2 AS SELECT rowid, r.oid FROM r;
+    CREATE VIEW v3 AS SELECT k.rowid, r._rowid_ FROM k, r;
+    CREATE VIEW v4 AS SELECT rowid FROM c;
+    SELECT name, type FROM pragma_table_info('v1');
+    SELECT name, type FROM pragma_table_info('v2');
+    SELECT name, type FROM pragma_table_info('v3');
+    SELECT name, type FROM pragma_table_info('v4');
+    SELECT * FROM v3;
+}
+expect {
+    id|INTEGER
+    rowid|INTEGER
+    rowid:1|INTEGER
+    id|INTEGER
+    rowid|INTEGER
+    rowid|TEXT
+    5|1
+}
+
+# RENAME COLUMN of the INTEGER PRIMARY KEY renames such a view column too.
+test view-rowid-column-takes-the-new-name-of-the-integer-primary-key {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x);
+    INSERT INTO k VALUES (5, 'a');
+    CREATE VIEW v AS SELECT rowid FROM k;
+    ALTER TABLE k RENAME COLUMN id TO kid;
+    SELECT name, type FROM pragma_table_info('v');
+    SELECT * FROM v;
+}
+expect {
+    kid|INTEGER
+    5
 }

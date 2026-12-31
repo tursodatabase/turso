@@ -23,8 +23,11 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
-        rewrite_view_sql_for_column_rename,
+        check_merged_name, check_name_of_new_column, check_renamed_name, find_from_item,
+        is_error_after_rename, item_qualifier, names_column_merged_in_group, normalized_names,
+        order_by_term_looks_up_names, rename_identifiers, result_alias_item,
+        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
+        FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -36,8 +39,8 @@ use crate::{
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
             bind_generated_column, bind_self_reference, emit_stored_column,
-            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-            SelfReference, WalkControl,
+            skip_parens_and_collate, translate_expr_no_constant_opt, unwrap_parens, walk_expr,
+            walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         fkeys::{emit_fk_restrict_halt, fk_constraint_info},
@@ -854,30 +857,30 @@ pub(super) fn translate_alter_table(
                         trigger_entry.trigger.name, missing_table
                     )));
                 }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
+                if let Some(error) = validate_trigger_columns_after_drop(
                     &trigger_entry.trigger,
-                    &table_name_norm,
+                    &original_btree,
                     &btree,
                     resolver,
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
                     return Err(LimboError::UndefinedColumn(format!(
-                        "error in trigger {}: no such column: {}",
-                        trigger_entry.trigger.name, bad_col
+                        "error in trigger {}: {error}",
+                        trigger_entry.trigger.name
                     )));
                 }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
+                if let Some(error) = validate_trigger_columns_after_drop(
                     &trigger_entry.trigger,
-                    &table_name_norm,
+                    &original_btree,
                     &post_drop_btree,
                     resolver,
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
                     return Err(LimboError::UndefinedColumn(format!(
-                        "error in trigger {} after drop column: no such column: {}",
-                        trigger_entry.trigger.name, bad_col
+                        "error in trigger {} after drop column: {error}",
+                        trigger_entry.trigger.name
                     )));
                 }
             }
@@ -1705,18 +1708,17 @@ pub(super) fn translate_alter_table(
                             }
                         }
                         Err(LimboError::UndefinedColumn(message)) => {
-                            let error =
-                                if let Some(column) = message.strip_prefix("no such column: ") {
-                                    format!(
-                                        "error in trigger {} after rename: no such column: {}",
-                                        trigger_entry.trigger.name, column
-                                    )
-                                } else {
-                                    format!(
-                                        "error in trigger {} after rename column: {}",
-                                        trigger_entry.trigger.name, message
-                                    )
-                                };
+                            let error = if is_error_after_rename(&message) {
+                                format!(
+                                    "error in trigger {} after rename: {message}",
+                                    trigger_entry.trigger.name
+                                )
+                            } else {
+                                format!(
+                                    "error in trigger {} after rename column: {}",
+                                    trigger_entry.trigger.name, message
+                                )
+                            };
                             return Err(LimboError::UndefinedColumn(error));
                         }
                         Err(LimboError::UndefinedTable(message)) => {
@@ -1739,55 +1741,41 @@ pub(super) fn translate_alter_table(
                         "unknown database id {database_id} during ALTER TABLE"
                     ))
                 })?;
-                views_to_rewrite = resolver.with_schema(database_id, |s| -> Result<_> {
-                    let mut rewrites = Vec::new();
-                    for (view_name, view) in s.views(namespace.id) {
-                        if let Some(rewritten) = rewrite_view_sql_for_column_rename(
-                            connection.dialect().as_ref(),
-                            &view.sql,
-                            s,
-                            namespace.id,
-                            table_name,
-                            &target_db_name,
-                            from,
-                            col_name,
-                        )? {
-                            rewrites.push(RewrittenView {
-                                namespace,
-                                name: view_name.to_string(),
+                // The views of `view_namespace`, a namespace of the database
+                // `view_database`, that the rename changes.
+                let rewrite_views_of = |view_namespace: NamespaceRef, view_database: &str| {
+                    with_source_schemas(
+                        resolver,
+                        view_namespace.database_id,
+                        |schemas| -> Result<Vec<RewrittenView>> {
+                            Ok(rewrite_views_in_schemas(
+                                connection.dialect().as_ref(),
+                                schemas,
+                                view_namespace.id,
+                                view_database,
+                                table_name,
+                                &target_db_name,
+                                from,
+                                col_name,
+                            )?
+                            .into_iter()
+                            .map(|(name, rewritten)| RewrittenView {
+                                namespace: view_namespace,
+                                name,
                                 sql: rewritten.sql,
-                            });
-                        }
-                    }
-                    Ok(rewrites)
-                })?;
-                // Also search temp schema for views referencing the renamed column
-                // (temp views can reference main/attached tables).
+                            })
+                            .collect())
+                        },
+                    )
+                };
+                views_to_rewrite = rewrite_views_of(namespace, &target_db_name)?;
+                // The TEMP views too, since a TEMP view can read a table of
+                // any database.
                 if database_id != crate::TEMP_DB_ID {
-                    let temp_rewrites =
-                        resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
-                            let mut rewrites = Vec::new();
-                            for (view_name, view) in s.views(NamespaceId::ROOT) {
-                                if let Some(rewritten) = rewrite_view_sql_for_column_rename(
-                                    connection.dialect().as_ref(),
-                                    &view.sql,
-                                    s,
-                                    NamespaceId::ROOT,
-                                    table_name,
-                                    &target_db_name,
-                                    from,
-                                    col_name,
-                                )? {
-                                    rewrites.push(RewrittenView {
-                                        namespace: NamespaceRef::root_of(crate::TEMP_DB_ID),
-                                        name: view_name.to_string(),
-                                        sql: rewritten.sql,
-                                    });
-                                }
-                            }
-                            Ok(rewrites)
-                        })?;
-                    views_to_rewrite.extend(temp_rewrites);
+                    views_to_rewrite.extend(rewrite_views_of(
+                        NamespaceRef::root_of(crate::TEMP_DB_ID),
+                        "temp",
+                    )?);
                 }
             }
             let has_temp_rewrites = triggers_to_rewrite
@@ -3376,55 +3364,23 @@ fn rewrite_trigger_sql_for_column_rename(
         event
     };
 
-    // Rewrite WHEN clause column references if present.
-    // In WHEN clauses, only NEW.col / OLD.col qualified references are valid;
-    // bare column names are not valid in trigger WHEN clauses per SQLite semantics,
-    // so we only rewrite qualified NEW/OLD references here.
-    let new_when_clause = when_clause
-        .map(|e| {
-            let mut expr = *e;
-            walk_expr_mut(
-                &mut expr,
-                &mut |ex: &mut ast::Expr| -> Result<WalkControl> {
-                    if let ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) =
-                        ex
-                    {
-                        let rules = resolver.schema().ident_rules();
-                        if (crate::schema::ident::same(rules, ns.as_str(), "new")
-                            || crate::schema::ident::same(rules, ns.as_str(), "old"))
-                            && crate::schema::ident::same(rules, col.as_str(), &old_col_norm)
-                            && is_renaming_trigger_table
-                            && trigger_table.get_column(col.as_str()).is_some()
-                        {
-                            *col = ast::Name::from_string(&*new_col_norm);
-                        }
-                    }
-                    Ok(WalkControl::Continue)
-                },
-            )?;
-            Ok::<Box<ast::Expr>, LimboError>(Box::new(expr))
-        })
-        .transpose()?;
-
-    // Validate: if the WHEN clause still contains a bare reference to the old column,
-    // SQLite would error with "no such column". We must do the same.
-    if let Some(ref when_expr) = new_when_clause {
+    // As in SQLite, a name outside the subqueries of a WHEN clause needs the
+    // qualifier NEW or OLD. A bare name of the old column names no column,
+    // so the rename fails.
+    if let Some(when_expr) = &when_clause {
         let mut has_bare_old_col = false;
-        let _ = walk_expr_mut(
-            &mut when_expr.clone(),
-            &mut |ex: &mut ast::Expr| -> Result<WalkControl> {
-                if let ast::Expr::Id(ref name) | ast::Expr::Name(ref name) = ex {
-                    if crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        name.as_str(),
-                        &old_col_norm,
-                    ) {
-                        has_bare_old_col = true;
-                    }
+        walk_expr(when_expr, &mut |ex: &ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::Id(name) | ast::Expr::Name(name) = ex {
+                if crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    &old_col_norm,
+                ) {
+                    has_bare_old_col = true;
                 }
-                Ok(WalkControl::Continue)
-            },
-        );
+            }
+            Ok(WalkControl::Continue)
+        })?;
         if has_bare_old_col {
             return Err(LimboError::UndefinedColumn(format!(
                 "error in trigger {}: no such column: {}",
@@ -3434,6 +3390,7 @@ fn rewrite_trigger_sql_for_column_rename(
         }
     }
 
+    let new_name_checks = NewNameChecks::default();
     let rename = TriggerColumnRename {
         mode: ColumnRenameMode::Rewrite {
             new_col_norm: &new_col_norm,
@@ -3441,16 +3398,35 @@ fn rewrite_trigger_sql_for_column_rename(
         trigger_table: &trigger_table,
         trigger_table_name: trigger_table_name_raw,
         is_renaming_trigger_table,
+        names_without_item_read_trigger_table: true,
         target_table_name: &target_table_name,
+        target_database_id,
         old_col_norm: &old_col_norm,
         database_id: trigger_database_id,
         resolver,
+        new_name_checks: &new_name_checks,
+        checks_new_names: true,
     };
+    // The rename changes `NEW.a` and `OLD.a` in the WHEN clause, also in
+    // its subqueries, and the names of the FROM items of its subqueries.
+    // Another name of the column names no column, so the rename keeps it, and
+    // validate_trigger refuses it, as SQLite refuses the rename.
+    let when_rename = TriggerColumnRename {
+        names_without_item_read_trigger_table: false,
+        ..rename
+    };
+    let new_when_clause = when_clause
+        .map(|mut when_expr| {
+            when_rename.expr(&mut when_expr, None, &TargetQualifiers::default())?;
+            Ok::<_, LimboError>(when_expr)
+        })
+        .transpose()?;
     let mut new_commands = Vec::new();
     for mut cmd in commands {
         rename.trigger_cmd(&mut cmd)?;
         new_commands.push(cmd);
     }
+    new_name_checks.check()?;
 
     rename.validate_trigger(&new_event, new_when_clause.as_deref(), &new_commands)?;
 
@@ -3467,7 +3443,7 @@ fn rewrite_trigger_sql_for_column_rename(
         &new_commands,
     );
 
-    // Validate the rewritten trigger against the dropped column.
+    // Validate the rewritten trigger against the renamed table.
     //
     // For temp-schema triggers the `UPDATE sqlite_schema` recompile
     // backstop never runs (temp rows are rewritten in-place), so we
@@ -3499,18 +3475,40 @@ fn rewrite_trigger_sql_for_column_rename(
             temporary,
             Some(target_database_id),
         );
-        if let Some(bad_column) = validate_trigger_columns_after_drop(
+        // The rewritten trigger reads the table with the new name of the
+        // column, so a reference that the rename changed resolves. But when
+        // the renamed table is a TEMP table, SQLite rewrites the triggers of
+        // temp a second time, with the table from before the rename. So
+        // SQLite refuses the rename when such a trigger reads the column, and
+        // the check reads the table from before the rename too.
+        let renamed_table;
+        let checked_table = if target_database_id == crate::TEMP_DB_ID {
+            trigger_table.as_ref()
+        } else {
+            let mut table = trigger_table.as_ref().clone();
+            for column in table.columns_mut().iter_mut() {
+                if crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    &column.name,
+                    &old_col_norm,
+                ) {
+                    column.name = new_column_name.to_string();
+                }
+            }
+            renamed_table = table;
+            &renamed_table
+        };
+        if let Some(error) = validate_trigger_columns_after_drop(
             &rewritten_trigger,
-            &target_table_name,
-            trigger_table.as_ref(),
+            &trigger_table,
+            checked_table,
             resolver,
             trigger_database_id,
             target_database_id,
         )? {
             return Err(LimboError::UndefinedColumn(format!(
-                "error in trigger {}: no such column: {}",
-                trigger_name.name.as_str(),
-                bad_column
+                "error in trigger {}: {error}",
+                trigger_name.name.as_str()
             )));
         }
     }
@@ -3535,129 +3533,116 @@ impl<'a> ColumnRenameMode<'a> {
 
 #[derive(Clone, Default)]
 struct TargetQualifiers {
-    names: Vec<String>,
-    unqualified_column_is_from_other_table: bool,
+    /// The FROM items in scope: those of each SELECT around the expressions,
+    /// the outer SELECT first. The table of an UPDATE or DELETE, and
+    /// `excluded` of an upsert, come before the SELECTs inside the
+    /// statement, as SQLite finds them after the FROM items of those
+    /// SELECTs.
+    scopes: Vec<Vec<RenameFromItem>>,
     ctes: rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
 }
 
 impl TargetQualifiers {
-    fn with_from_tables<'a>(
+    /// [Self::with_from_items] with the FROM items that `from`, with only its
+    /// first `joins` joins, puts in scope.
+    fn with_from_clause(
         &self,
-        from_tables: impl IntoIterator<Item = &'a ast::SelectTable>,
+        from: &ast::FromClause,
+        joins: usize,
         rename: &TriggerColumnRename,
     ) -> Result<Self> {
-        let TriggerColumnRename {
-            target_table_name,
-            old_col_norm,
-            database_id,
-            resolver,
-            ..
-        } = *rename;
-        let mut names = self.names.clone();
-        let mut from_has_target_table = false;
-        let mut other_table_has_column = false;
-        for select_table in from_tables {
-            let is_cte = matches!(
-                select_table,
-                ast::SelectTable::Table(name, _, _)
-                    if name.namespace.is_none()
-                        && self.ctes.contains_key(&normalize_ident(
-                            resolver.schema().ident_rules(),
-                            name.name.as_str()
-                        ))
-            );
-            match select_table {
-                ast::SelectTable::Table(name, alias, _)
-                    if !is_cte
-                        && crate::schema::ident::same(
-                            resolver.schema().ident_rules(),
-                            name.name.as_str(),
-                            target_table_name,
-                        ) =>
-                {
-                    from_has_target_table = true;
-                    let alias = alias.as_ref().map(|alias| {
-                        normalize_ident(resolver.schema().ident_rules(), alias.name().as_str())
-                    });
-                    for qualifier in std::iter::once(target_table_name.to_string()).chain(alias) {
-                        if !names.contains(&qualifier) {
-                            names.push(qualifier);
-                        }
-                    }
-                }
-                ast::SelectTable::Table(name, _, _)
-                | ast::SelectTable::TableCall(name, _, _, _)
-                    if !is_cte =>
-                {
-                    other_table_has_column |=
-                        trigger_from_table_has_column(resolver, database_id, name, old_col_norm);
-                }
-                _ => {
-                    other_table_has_column |= resolver
-                        .with_schema(database_id, |schema| {
-                            crate::schema::view::select_table_column_names(
-                                NamespaceId::ROOT,
-                                select_table,
-                                schema,
-                                &self.ctes,
-                            )
-                        })?
-                        .iter()
-                        .any(|column| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                column,
-                                old_col_norm,
-                            )
-                        });
-                }
-            }
-        }
-        Ok(Self {
-            names,
-            unqualified_column_is_from_other_table: !from_has_target_table
-                && (other_table_has_column || self.unqualified_column_is_from_other_table),
+        let items = rename.items_in_scope(&[], from, joins, &self.ctes)?;
+        Ok(self.with_from_items(&items))
+    }
+
+    /// These qualifiers with the result aliases of a SELECT with the result
+    /// columns `columns` as the innermost scope, see [result_alias_item]. For
+    /// a clause of the SELECT where a name can name an alias, the FROM items
+    /// of the SELECT come before them.
+    fn with_result_aliases(&self, rules: &dyn IdentRules, columns: &[ast::ResultColumn]) -> Self {
+        let mut qualifiers = self.clone();
+        qualifiers
+            .scopes
+            .extend(result_alias_item(rules, columns).map(|item| vec![item]));
+        qualifiers
+    }
+
+    /// The qualifiers of a SELECT with the FROM items `items`, inside the
+    /// SELECTs that these qualifiers are of.
+    fn with_from_items(&self, items: &[RenameFromItem]) -> Self {
+        let mut scopes = self.scopes.clone();
+        scopes.push(items.to_vec());
+        Self {
+            scopes,
             ctes: self.ctes.clone(),
-        })
+        }
+    }
+
+    /// What a name of the column `column`, with the table qualifier
+    /// `qualifier` and the database qualifier `database`, names among the
+    /// FROM items in scope, see [find_from_item].
+    fn find(
+        &self,
+        rules: &dyn IdentRules,
+        database: Option<&str>,
+        qualifier: Option<&str>,
+        column: &str,
+    ) -> FoundFromItem<'_> {
+        find_from_item(rules, self.lookup_scopes(), database, qualifier, column)
+    }
+
+    /// The FROM items in scope in the order of a lookup: the items of the
+    /// innermost SELECT first.
+    fn lookup_scopes(&self) -> Vec<&[RenameFromItem]> {
+        self.scopes.iter().rev().map(Vec::as_slice).collect()
+    }
+
+    /// Whether `qualifier`, with the database qualifier `database`, names a
+    /// FROM item in scope that the rename knows has no column `column`.
+    fn names_item_without_column(
+        &self,
+        database: Option<&str>,
+        qualifier: &str,
+        column: &str,
+    ) -> bool {
+        self.scopes
+            .iter()
+            .flatten()
+            .any(|item| item.is_named_without_column(database, qualifier, column))
     }
 }
 
-fn trigger_from_table_has_column(
+/// The table or view `table_name`, with the database qualifier
+/// `written_db`, that a statement of a trigger of the database
+/// `trigger_database_id` reads: its namespace and the names of its columns.
+/// None when there is no such table or view.
+fn trigger_from_table(
     resolver: &Resolver,
     trigger_database_id: usize,
-    table_name: &ast::QualifiedName,
-    col_norm: &str,
-) -> bool {
-    let Some(namespace) = trigger_table_namespace(
-        resolver,
-        trigger_database_id,
-        table_name.name.as_str(),
-        table_name.namespace.as_ref().map(|db| db.as_str()),
-    ) else {
-        return false;
+    table_name: &str,
+    written_db: Option<&str>,
+) -> Option<(NamespaceRef, Vec<String>)> {
+    let namespace = trigger_table_namespace(resolver, trigger_database_id, table_name, written_db)?;
+    let names = |columns: &[crate::schema::Column]| {
+        columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<String>>()
     };
-    resolver.with_schema(namespace.database_id, |schema| {
-        if let Some(table) = schema.get_table(namespace.id, table_name.name.as_str()) {
-            return table.get_column_by_name(col_norm).is_some();
+    let columns = with_source_schemas(resolver, namespace.database_id, |schemas| {
+        let schema = schemas.schema();
+        if let Some(table) = schema.get_table(namespace.id, table_name) {
+            return Some(names(table.columns()));
         }
-        schema
-            .get_view(namespace.id, table_name.name.as_str())
-            .is_some_and(|view| {
-                view.columns.iter().any(|column| {
-                    crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        &column.name,
-                        col_norm,
-                    )
-                })
-            })
-    })
-}
-
-#[derive(Clone, Copy)]
-enum ColumnRenameExprTraversal {
-    Normal,
-    RewriteResultExpr,
+        schema.get_view(namespace.id, table_name).map(|view| {
+            // The body of the view gives its columns, also for a TEMP view
+            // that reads a table of main, which has none of them in
+            // `view.columns`. A view whose body has no columns keeps those.
+            crate::schema::view::columns_of_view(namespace.id, &view, schemas)
+                .map_or_else(|_| names(&view.columns), |columns| names(&columns))
+        })
+    })?;
+    Some((namespace, columns))
 }
 
 fn no_such_column_error(column_ref: &str) -> LimboError {
@@ -3672,10 +3657,23 @@ struct TriggerColumnRename<'a> {
     trigger_table: &'a BTreeTable,
     trigger_table_name: &'a str,
     is_renaming_trigger_table: bool,
+    /// Whether a name that no FROM item has names a column of the table of
+    /// the trigger: `a`, or `t.a` for the table `t` of the trigger. The
+    /// rename reads the statements of a trigger so, as main does. In a WHEN
+    /// clause only `NEW.a` and `OLD.a` name such a column, as in SQLite.
+    names_without_item_read_trigger_table: bool,
     target_table_name: &'a str,
+    /// The database of the table whose column the rename changes.
+    target_database_id: usize,
     old_col_norm: &'a str,
     database_id: usize,
     resolver: &'a Resolver<'a>,
+    /// The checks of the names of the trigger.
+    new_name_checks: &'a NewNameChecks,
+    /// Whether a name of the new name is checked, see
+    /// [check_name_of_new_column]. SQLite does not look up the name of some
+    /// ORDER BY terms, see [order_by_term_looks_up_names].
+    checks_new_names: bool,
 }
 
 impl TriggerColumnRename<'_> {
@@ -3687,6 +3685,12 @@ impl TriggerColumnRename<'_> {
         when_clause: Option<&ast::Expr>,
         commands: &[ast::TriggerCmd],
     ) -> Result<()> {
+        // A rename that changes only the case of the name, as `a` to `A`,
+        // keeps the normalized name, so a reference to it is a reference to
+        // the renamed column.
+        if self.mode.rewritten_name() == Some(self.old_col_norm) {
+            return Ok(());
+        }
         let validate = Self {
             mode: ColumnRenameMode::Validate,
             ..*self
@@ -3709,12 +3713,7 @@ impl TriggerColumnRename<'_> {
 
         if let Some(when_expr) = when_clause {
             let mut when_expr = when_expr.clone();
-            validate.expr(
-                &mut when_expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                &TargetQualifiers::default(),
-            )?;
+            validate.expr(&mut when_expr, None, &TargetQualifiers::default())?;
         }
 
         for cmd in commands {
@@ -3726,7 +3725,6 @@ impl TriggerColumnRename<'_> {
 
     fn trigger_cmd(&self, cmd: &mut ast::TriggerCmd) -> Result<()> {
         let mode = self.mode;
-        let target_table_name = self.target_table_name;
         let old_col_norm = self.old_col_norm;
         match cmd {
             ast::TriggerCmd::Update {
@@ -3736,13 +3734,34 @@ impl TriggerColumnRename<'_> {
                 where_clause,
                 ..
             } => {
-                let is_renaming_update_table = crate::schema::ident::same(
-                    self.resolver.schema().ident_rules(),
-                    tbl_name.as_str(),
-                    target_table_name,
-                );
-                let from_target_qualifiers =
-                    TargetQualifiers::default().with_from_tables(from_clause_tables(from), self)?;
+                // The table of a statement of the trigger has no database
+                // qualifier, so a TEMP trigger finds it in temp before main.
+                let is_renaming_update_table =
+                    self.names_renamed_table(self.database_id, tbl_name.as_str(), None);
+                let changed_table_qualifiers = self.changed_table_qualifiers(tbl_name.as_str());
+                // As in SQLite (sqlite3TriggerStepSrc), the table of an UPDATE
+                // with a FROM clause is the first item of the FROM list of that
+                // clause. So a name can name a column of the table or of a FROM
+                // item, and the rename looks its names up among all of them:
+                // a name is ambiguous when two of them have its column.
+                let (from_target_qualifiers, context_table) = match from {
+                    Some(from) => (
+                        TargetQualifiers {
+                            scopes: vec![self.items_in_scope(
+                                &changed_table_qualifiers.scopes[0],
+                                from,
+                                from.joins.len(),
+                                &changed_table_qualifiers.ctes,
+                            )?],
+                            ..changed_table_qualifiers
+                        },
+                        None,
+                    ),
+                    None => (
+                        changed_table_qualifiers.with_from_items(&[]),
+                        Some(tbl_name.as_str()),
+                    ),
+                };
 
                 if is_renaming_update_table {
                     for set in sets.iter_mut() {
@@ -3763,25 +3782,19 @@ impl TriggerColumnRename<'_> {
                 }
 
                 for set in sets.iter_mut() {
-                    self.expr(
-                        &mut set.expr,
-                        ColumnRenameExprTraversal::Normal,
-                        Some(tbl_name.as_str()),
-                        &from_target_qualifiers,
-                    )?;
+                    self.expr(&mut set.expr, context_table, &from_target_qualifiers)?;
                 }
 
                 if let Some(where_expr) = where_clause {
-                    self.expr(
-                        where_expr,
-                        ColumnRenameExprTraversal::Normal,
-                        Some(tbl_name.as_str()),
-                        &from_target_qualifiers,
-                    )?;
+                    self.expr(where_expr, context_table, &from_target_qualifiers)?;
                 }
 
                 if let Some(from_clause) = from {
-                    self.joined_tables(from_clause, &TargetQualifiers::default())?;
+                    self.joined_tables(
+                        from_clause,
+                        &TargetQualifiers::default(),
+                        &TargetQualifiers::default(),
+                    )?;
                 }
             }
             ast::TriggerCmd::Insert {
@@ -3791,11 +3804,7 @@ impl TriggerColumnRename<'_> {
                 upsert,
                 ..
             } => {
-                if crate::schema::ident::same(
-                    self.resolver.schema().ident_rules(),
-                    tbl_name.as_str(),
-                    target_table_name,
-                ) {
+                if self.names_renamed_table(self.database_id, tbl_name.as_str(), None) {
                     for col_name in col_names.iter_mut() {
                         if crate::schema::ident::same(
                             self.resolver.schema().ident_rules(),
@@ -3824,9 +3833,8 @@ impl TriggerColumnRename<'_> {
                 if let Some(where_expr) = where_clause {
                     self.expr(
                         where_expr,
-                        ColumnRenameExprTraversal::Normal,
                         Some(tbl_name.as_str()),
-                        &TargetQualifiers::default(),
+                        &self.changed_table_qualifiers(tbl_name.as_str()),
                     )?;
                 }
             }
@@ -3841,17 +3849,31 @@ impl TriggerColumnRename<'_> {
     fn upsert(&self, upsert: &mut ast::Upsert, insert_table_name: &str) -> Result<()> {
         let mode = self.mode;
         let old_col_norm = self.old_col_norm;
-        let insert_targets_renamed_table = crate::schema::ident::same(
-            self.resolver.schema().ident_rules(),
-            insert_table_name,
-            self.target_table_name,
-        );
+        let insert_targets_renamed_table =
+            self.names_renamed_table(self.database_id, insert_table_name, None);
+        // The DO UPDATE is an UPDATE of the table of the INSERT, so a
+        // subquery in it can name a column of that table as an outer column,
+        // and `excluded` names a row of that table too.
+        let mut update_qualifiers = self.changed_table_qualifiers(insert_table_name);
+        // SQLite finds `excluded` only by its name and after the table, so it
+        // is a FROM item around the table.
+        if let Some(table) = update_qualifiers
+            .scopes
+            .first()
+            .map(|scope| scope[0].clone())
+        {
+            let excluded = RenameFromItem {
+                qualifier: Some("excluded".to_string()),
+                databases: Vec::new(),
+                ..table
+            };
+            update_qualifiers.scopes.insert(0, vec![excluded]);
+        }
 
         if let Some(index) = &mut upsert.index {
             for target in &mut index.targets {
                 self.expr(
                     &mut target.expr,
-                    ColumnRenameExprTraversal::Normal,
                     Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
@@ -3869,7 +3891,6 @@ impl TriggerColumnRename<'_> {
             if let Some(where_clause) = &mut index.where_clause {
                 self.expr(
                     where_clause,
-                    ColumnRenameExprTraversal::Normal,
                     Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
@@ -3903,40 +3924,10 @@ impl TriggerColumnRename<'_> {
                         }
                     }
                 }
-                self.expr(
-                    &mut set.expr,
-                    ColumnRenameExprTraversal::Normal,
-                    Some(insert_table_name),
-                    &TargetQualifiers::default(),
-                )?;
-                if insert_targets_renamed_table {
-                    if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(
-                            self.trigger_table.name.rules(),
-                            &mut set.expr,
-                            old_col_norm,
-                            new_col_norm,
-                        )?;
-                    }
-                }
+                self.expr(&mut set.expr, Some(insert_table_name), &update_qualifiers)?;
             }
             if let Some(expr) = where_clause {
-                self.expr(
-                    expr,
-                    ColumnRenameExprTraversal::Normal,
-                    Some(insert_table_name),
-                    &TargetQualifiers::default(),
-                )?;
-                if insert_targets_renamed_table {
-                    if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(
-                            self.trigger_table.name.rules(),
-                            expr,
-                            old_col_norm,
-                            new_col_norm,
-                        )?;
-                    }
-                }
+                self.expr(expr, Some(insert_table_name), &update_qualifiers)?;
             }
         }
 
@@ -3947,87 +3938,462 @@ impl TriggerColumnRename<'_> {
         Ok(())
     }
 
+    /// The qualifiers that the expressions of an UPDATE or DELETE of the
+    /// table `tbl_name`, or of the DO UPDATE of an upsert into it, start
+    /// with. A subquery in them can name a column of that table as an outer
+    /// column. Such a reference takes the new name when it is the renamed
+    /// table, and else keeps its name, also when the table of the trigger
+    /// has a column with that name.
+    fn changed_table_qualifiers(&self, tbl_name: &str) -> TargetQualifiers {
+        let found = trigger_from_table(self.resolver, self.database_id, tbl_name, None);
+        let renames_column = self.names_renamed_table(self.database_id, tbl_name, None);
+        let table = RenameFromItem {
+            qualifier: Some(self.normalize(tbl_name)),
+            databases: self.database_names(found.as_ref().map(|(namespace, _)| *namespace)),
+            columns: found.map(|(_, columns)| {
+                normalized_names(self.resolver.schema().ident_rules(), &columns)
+            }),
+            renames_column,
+            gains_new_name: renames_column,
+            renames_through_query: false,
+            natural: false,
+            join_info: None,
+            nested: Vec::new(),
+            star: false,
+        };
+        TargetQualifiers {
+            scopes: vec![vec![table]],
+            ..TargetQualifiers::default()
+        }
+    }
+
     fn select(
         &self,
         select: &mut ast::Select,
         outer_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         let outer_target_qualifiers = &TargetQualifiers {
-            ctes: self.resolver.with_schema(self.database_id, |schema| {
+            ctes: with_source_schemas(self.resolver, self.database_id, |schemas| {
                 crate::schema::view::extract_cte_columns(
                     NamespaceId::ROOT,
                     &select.with,
-                    schema,
+                    schemas,
                     &outer_target_qualifiers.ctes,
                 )
             })?,
             ..outer_target_qualifiers.clone()
         };
+        // The FROM items of each SELECT of the compound, in order, from before
+        // the rename below changes the subqueries in them. None for a VALUES.
+        let select_items = crate::schema::alter_table::one_selects(&select.body)
+            .map(|one_select| match one_select {
+                ast::OneSelect::Select {
+                    from: Some(from), ..
+                } => self
+                    .items_in_scope(&[], from, from.joins.len(), &outer_target_qualifiers.ctes)
+                    .map(Some),
+                ast::OneSelect::Select { from: None, .. } => Ok(Some(Vec::new())),
+                ast::OneSelect::Values(_) => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The ORDER BY terms resolve with the result columns from before the
+        // rename below changes them.
+        let order_by_terms: Vec<Option<crate::schema::alter_table::OrderByTerm>> =
+            if select.order_by.iter().any(|sorted_col| {
+                crate::util::check_expr_references_column(&sorted_col.expr, self.old_col_norm)
+            }) {
+                select
+                    .order_by
+                    .iter()
+                    .map(|sorted_col| {
+                        crate::schema::alter_table::resolve_order_by_term(
+                            self.trigger_table.name.rules(),
+                            &select.body,
+                            &select_items,
+                            &sorted_col.expr,
+                            self.old_col_norm,
+                        )
+                    })
+                    .collect()
+            } else {
+                select.order_by.iter().map(|_| None).collect()
+            };
+
+        // The qualifiers of the expressions of each SELECT of the compound.
+        let select_target_qualifiers: Vec<TargetQualifiers> = select_items
+            .iter()
+            .map(|items| match items {
+                Some(items) => outer_target_qualifiers.with_from_items(items),
+                None => outer_target_qualifiers.clone(),
+            })
+            .collect();
+        let body_target_qualifiers = &select_target_qualifiers[0];
+        // The qualifiers of each SELECT of the compound with its result
+        // aliases, without its FROM items, see [result_alias_item].
+        let rules = self.resolver.schema().ident_rules();
+        let select_alias_qualifiers: Vec<TargetQualifiers> =
+            crate::schema::alter_table::one_selects(&select.body)
+                .map(|one_select| match one_select {
+                    ast::OneSelect::Select { columns, .. } => {
+                        outer_target_qualifiers.with_result_aliases(rules, columns)
+                    }
+                    ast::OneSelect::Values(_) => outer_target_qualifiers.clone(),
+                })
+                .collect();
+        // The qualifiers of the clauses of each SELECT of the compound after
+        // its result columns, where a name can also name a result alias.
+        let select_clause_qualifiers: Vec<TargetQualifiers> = select_items
+            .iter()
+            .zip(&select_alias_qualifiers)
+            .map(|(items, alias_qualifiers)| match items {
+                Some(items) => alias_qualifiers.with_from_items(items),
+                None => outer_target_qualifiers.clone(),
+            })
+            .collect();
+
         if let Some(ref mut with_clause) = select.with {
             for cte in &mut with_clause.ctes {
                 self.select(&mut cte.select, outer_target_qualifiers)?;
             }
         }
 
-        self.one_select(&mut select.body.select, outer_target_qualifiers)?;
-
-        for compound in &mut select.body.compounds {
-            self.one_select(&mut compound.select, outer_target_qualifiers)?;
+        for (index, one_select) in
+            crate::schema::alter_table::one_selects_mut(&mut select.body).enumerate()
+        {
+            self.one_select(
+                one_select,
+                outer_target_qualifiers,
+                &select_alias_qualifiers[index],
+                &select_target_qualifiers[index],
+                &select_clause_qualifiers[index],
+            )?;
         }
 
-        let body_target_qualifiers = match &select.body.select {
-            ast::OneSelect::Select { from, .. } => {
-                outer_target_qualifiers.with_from_tables(from_clause_tables(from), self)?
-            }
-            ast::OneSelect::Values(_) => outer_target_qualifiers.clone(),
-        };
-
-        // Per SQLite's ORDER BY resolution rules, a bare identifier that matches
-        // an output column alias refers to that alias, not to a column in the
-        // FROM clause. Such a reference must not be rewritten — its identity is
-        // the alias label, which is independent of the renamed table column.
-        let body = &select.body;
-        for sorted_col in &mut select.order_by {
-            if crate::schema::alter_table::is_order_by_alias_ref(
-                self.trigger_table.name.rules(),
-                body,
-                &sorted_col.expr,
-                self.old_col_norm,
-            ) {
-                continue;
-            }
-            self.expr(
-                &mut sorted_col.expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                &body_target_qualifiers,
-            )?;
+        for (sorted_col, term) in select.order_by.iter_mut().zip(order_by_terms) {
+            let index = match term {
+                Some(crate::schema::alter_table::OrderByTerm::Kept) => continue,
+                Some(crate::schema::alter_table::OrderByTerm::NewName) => {
+                    let Some(new_col_norm) = self.mode.rewritten_name() else {
+                        return Err(no_such_column_error(self.old_col_norm));
+                    };
+                    let written = crate::schema::alter_table::rename_order_by_name(
+                        &mut sorted_col.expr,
+                        ast::Name::from_string(new_col_norm),
+                    );
+                    // SQLite keeps such a term, see [NewNameChecks::check].
+                    self.new_name_checks
+                        .note_name_sqlite_keeps(written.as_str());
+                    continue;
+                }
+                Some(crate::schema::alter_table::OrderByTerm::Select(index)) => index,
+                None => 0,
+            };
+            let rename = Self {
+                checks_new_names: self.checks_new_names
+                    && self.mode.rewritten_name().is_none_or(|new_col_norm| {
+                        order_by_term_looks_up_names(
+                            rules,
+                            &select.body,
+                            select_items[index].as_deref().unwrap_or_default(),
+                            &sorted_col.expr,
+                            self.old_col_norm,
+                            new_col_norm,
+                            self.new_name_checks,
+                        )
+                    }),
+                ..*self
+            };
+            // As in SQLite, a name of the term can name a result alias of its
+            // SELECT.
+            rename.expr(&mut sorted_col.expr, None, &select_clause_qualifiers[index])?;
         }
 
         if let Some(ref mut limit) = select.limit {
-            self.expr(
-                &mut limit.expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                &body_target_qualifiers,
-            )?;
+            self.expr(&mut limit.expr, None, body_target_qualifiers)?;
             if let Some(ref mut offset) = limit.offset {
-                self.expr(
-                    offset,
-                    ColumnRenameExprTraversal::Normal,
-                    None,
-                    &body_target_qualifiers,
-                )?;
+                self.expr(offset, None, body_target_qualifiers)?;
             }
         }
 
         Ok(())
     }
 
+    /// The FROM items that `from`, the FROM clause of a SELECT where the CTEs
+    /// `ctes` are visible, with only its first `joins` joins, puts in scope,
+    /// after the items `left`, which its joins have on their left, as the
+    /// table of an UPDATE.
+    fn items_in_scope(
+        &self,
+        left: &[RenameFromItem],
+        from: &ast::FromClause,
+        joins: usize,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+    ) -> Result<Vec<RenameFromItem>> {
+        let rules = self.resolver.schema().ident_rules();
+        let mut items: Vec<RenameFromItem> = left.to_vec();
+        for (select_table, join) in super::expand::from_scope_items(from, joins) {
+            let select_table: &ast::SelectTable = &select_table;
+            let (databases, columns) =
+                match (select_table, schema_table_of(select_table, ctes, rules)) {
+                    (_, Some(name)) => {
+                        let written_db = name.namespace.as_ref().map(|db| db.as_str());
+                        match trigger_from_table(
+                            self.resolver,
+                            self.database_id,
+                            name.name.as_str(),
+                            written_db,
+                        ) {
+                            Some((namespace, columns)) => {
+                                (self.database_names(Some(namespace)), Some(columns))
+                            }
+                            None => (
+                                written_db
+                                    .map(|db| self.normalize(db))
+                                    .into_iter()
+                                    .collect(),
+                                None,
+                            ),
+                        }
+                    }
+                    // A table-valued function has the columns of its table
+                    // in the schema, as `value` of json_each.
+                    (ast::SelectTable::TableCall(name, _, _, _), None) => (
+                        Vec::new(),
+                        trigger_from_table(
+                            self.resolver,
+                            self.database_id,
+                            name.name.as_str(),
+                            name.namespace.as_ref().map(|db| db.as_str()),
+                        )
+                        .map(|(_, columns)| columns),
+                    ),
+                    _ => (
+                        Vec::new(),
+                        Some(with_source_schemas(
+                            self.resolver,
+                            self.database_id,
+                            |schemas| {
+                                crate::schema::view::select_table_column_names(
+                                    NamespaceId::ROOT,
+                                    select_table,
+                                    schemas,
+                                    ctes,
+                                )
+                            },
+                        )?),
+                    ),
+                };
+            let (name, alias) = match select_table {
+                ast::SelectTable::Table(name, alias, _)
+                | ast::SelectTable::TableCall(name, _, alias, _) => (Some(name), alias),
+                ast::SelectTable::Select { alias, .. } | ast::SelectTable::Sub(_, alias) => {
+                    (None, alias)
+                }
+            };
+            let renames_column = self.renames_column_of(select_table, ctes)?;
+            let gains_new_name = match self.mode.rewritten_name() {
+                Some(new_col_norm) => {
+                    renames_column || self.gains_new_name_of(select_table, ctes, new_col_norm)?
+                }
+                None => false,
+            };
+            // Whether the item is the renamed table itself, and not a view, a
+            // subquery or a CTE that reads it.
+            let reads_renamed_table = schema_table_of(select_table, ctes, rules)
+                .is_some_and(|name| self.is_renamed_table(name));
+            // The items of a group in parentheses that the list reads as one
+            // item, which a name with a table qualifier can name.
+            let nested = match select_table {
+                ast::SelectTable::Sub(group, _) => {
+                    self.items_in_scope(&[], group, group.joins.len(), ctes)?
+                }
+                _ => Vec::new(),
+            };
+            let mut item = RenameFromItem {
+                qualifier: item_qualifier(
+                    rules,
+                    alias,
+                    name.map(|name| self.normalize(name.name.as_str()))
+                        .as_deref(),
+                ),
+                databases,
+                columns: columns.map(|columns| {
+                    normalized_names(self.resolver.schema().ident_rules(), &columns)
+                }),
+                renames_column,
+                gains_new_name,
+                renames_through_query: renames_column && !reads_renamed_table,
+                natural: false,
+                join_info: None,
+                nested,
+                star: false,
+            };
+            if let Some(join) = join {
+                item.set_join(rules, join, &items);
+            }
+            items.push(item);
+        }
+        if let Some(new_col_norm) = self.mode.rewritten_name() {
+            crate::schema::alter_table::note_join_changes(
+                rules,
+                &items,
+                self.old_col_norm,
+                new_col_norm,
+                self.new_name_checks,
+            )?;
+        }
+        Ok(items)
+    }
+
+    /// The names that a database qualifier gives to the database of
+    /// `namespace`, as [RenameFromItem::databases] has them. None has no
+    /// name.
+    fn database_names(&self, namespace: Option<NamespaceRef>) -> Vec<String> {
+        namespace
+            .and_then(|namespace| self.resolver.name_of_namespace(namespace))
+            .map(|name| self.normalize(&name))
+            .into_iter()
+            .collect()
+    }
+
+    fn normalize(&self, name: &str) -> String {
+        normalize_ident(self.resolver.schema().ident_rules(), name)
+    }
+
+    /// Whether the column of `select_table`, a FROM item of a SELECT where
+    /// the CTEs `ctes` are visible, that has the name of the renamed column
+    /// takes the new name: the renamed column itself, or a column of a view or
+    /// subquery that reads it.
+    fn renames_column_of(
+        &self,
+        select_table: &ast::SelectTable,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+    ) -> Result<bool> {
+        let rules = self.resolver.schema().ident_rules();
+        if schema_table_of(select_table, ctes, rules)
+            .is_some_and(|name| self.is_renamed_table(name))
+        {
+            return Ok(true);
+        }
+        self.in_item_schemas(select_table, ctes, |namespace, schemas, is_target| {
+            crate::schema::view::select_table_takes_renamed_column(
+                namespace,
+                select_table,
+                schemas,
+                ctes,
+                self.old_col_norm,
+                is_target,
+            )
+        })
+    }
+
+    /// Whether the rename gives `select_table`, a FROM item of a SELECT where
+    /// the CTEs `ctes` are visible, a column with the new name `new_col_norm`
+    /// that it did not have, see [RenameFromItem::gains_new_name].
+    fn gains_new_name_of(
+        &self,
+        select_table: &ast::SelectTable,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+        new_col_norm: &str,
+    ) -> Result<bool> {
+        self.in_item_schemas(select_table, ctes, |namespace, schemas, is_target| {
+            crate::schema::view::select_table_gains_new_name(
+                namespace,
+                select_table,
+                schemas,
+                ctes,
+                self.old_col_norm,
+                new_col_norm,
+                is_target,
+            )
+        })
+    }
+
+    /// `f` of the namespace and the schemas where the trigger finds the table
+    /// or view of `select_table`, a FROM item of a SELECT where the CTEs
+    /// `ctes` are visible, or of those of the trigger for another item, and
+    /// of a function that tells whether a table that the item reads there is
+    /// the renamed table. False for a table that the trigger does not find.
+    fn in_item_schemas(
+        &self,
+        select_table: &ast::SelectTable,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+        f: impl FnOnce(
+            NamespaceId,
+            crate::schema::view::SourceSchemas,
+            &dyn Fn(&crate::schema::view::ViewTable) -> bool,
+        ) -> Result<bool>,
+    ) -> Result<bool> {
+        let rules = self.resolver.schema().ident_rules();
+        // A table or view is in the database where the trigger finds it, such
+        // as main for a TEMP trigger that reads a view of main.
+        let namespace = match schema_table_of(select_table, ctes, rules) {
+            Some(name) => trigger_table_namespace(
+                self.resolver,
+                self.database_id,
+                name.name.as_str(),
+                name.namespace.as_ref().map(|db| db.as_str()),
+            ),
+            None => Some(NamespaceRef::root_of(self.database_id)),
+        };
+        let Some(namespace) = namespace else {
+            return Ok(false);
+        };
+        with_source_schemas(self.resolver, namespace.database_id, |schemas| {
+            f(namespace.id, schemas, &|table| {
+                self.names_renamed_table(
+                    namespace.database_id,
+                    &table.name,
+                    table.db_name.as_deref(),
+                )
+            })
+        })
+    }
+
+    /// Whether `name`, a table that a FROM clause of the trigger reads, is
+    /// the table whose column the rename changes.
+    fn is_renamed_table(&self, name: &ast::QualifiedName) -> bool {
+        self.names_renamed_table(
+            self.database_id,
+            name.name.as_str(),
+            name.namespace.as_ref().map(|db| db.as_str()),
+        )
+    }
+
+    /// Whether the table `table_name`, with the database qualifier `db_name`,
+    /// that an object of the database `database_id` reads, is the table whose
+    /// column the rename changes: the name is the same, and the object finds
+    /// the table in the database of that table. A TEMP trigger or view finds
+    /// a table without a qualifier in temp before main.
+    fn names_renamed_table(
+        &self,
+        database_id: usize,
+        table_name: &str,
+        db_name: Option<&str>,
+    ) -> bool {
+        crate::schema::ident::same(
+            self.resolver.schema().ident_rules(),
+            table_name,
+            self.target_table_name,
+        ) && trigger_table_namespace(self.resolver, database_id, table_name, db_name)
+            .is_some_and(|namespace| namespace.database_id == self.target_database_id)
+    }
+
+    /// Renames the references in `one_select`, a SELECT inside the SELECTs
+    /// with the qualifiers `outer_target_qualifiers`.
+    /// `alias_target_qualifiers` has these with its result aliases, for its
+    /// ON terms and the arguments of its table-valued functions.
+    /// `visible_target_qualifiers` has the qualifiers of its result columns,
+    /// with its FROM items too, and `clause_target_qualifiers` those of the
+    /// clauses after them, where a name can also name a result alias, as in
+    /// SQLite's lookupName, see [result_alias_item].
     fn one_select(
         &self,
         one_select: &mut ast::OneSelect,
         outer_target_qualifiers: &TargetQualifiers,
+        alias_target_qualifiers: &TargetQualifiers,
+        visible_target_qualifiers: &TargetQualifiers,
+        clause_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         match one_select {
             ast::OneSelect::Select {
@@ -4038,72 +4404,48 @@ impl TriggerColumnRename<'_> {
                 window_clause,
                 distinctness,
             } => {
-                let visible_target_qualifiers =
-                    outer_target_qualifiers.with_from_tables(from_clause_tables(from), self)?;
-
                 for col in columns {
                     if let ast::ResultColumn::Expr(expr, _) = col {
-                        self.result_expr(expr, &visible_target_qualifiers)?;
+                        self.expr(expr, None, visible_target_qualifiers)?;
                     }
                 }
 
                 if let Some(ref mut from_clause) = from {
-                    self.joined_tables(from_clause, outer_target_qualifiers)?;
+                    self.joined_tables(
+                        from_clause,
+                        outer_target_qualifiers,
+                        alias_target_qualifiers,
+                    )?;
                 }
 
                 if let Some(ref mut where_expr) = where_clause {
-                    self.expr(
-                        where_expr,
-                        ColumnRenameExprTraversal::Normal,
-                        None,
-                        &visible_target_qualifiers,
-                    )?;
+                    self.expr(where_expr, None, clause_target_qualifiers)?;
                 }
 
                 for expr in distinctness
                     .iter_mut()
                     .flat_map(|distinctness| distinctness.exprs_mut())
                 {
-                    self.expr(
-                        expr,
-                        ColumnRenameExprTraversal::Normal,
-                        None,
-                        &visible_target_qualifiers,
-                    )?;
+                    self.expr(expr, None, visible_target_qualifiers)?;
                 }
 
                 if let Some(ref mut group_by) = group_by {
                     for expr in &mut group_by.exprs {
-                        self.expr(
-                            expr,
-                            ColumnRenameExprTraversal::Normal,
-                            None,
-                            &visible_target_qualifiers,
-                        )?;
+                        self.expr(expr, None, clause_target_qualifiers)?;
                     }
                     if let Some(ref mut having_expr) = group_by.having {
-                        self.expr(
-                            having_expr,
-                            ColumnRenameExprTraversal::Normal,
-                            None,
-                            &visible_target_qualifiers,
-                        )?;
+                        self.expr(having_expr, None, clause_target_qualifiers)?;
                     }
                 }
 
                 for window_def in window_clause {
-                    self.window(&mut window_def.window, &visible_target_qualifiers)?;
+                    self.window(&mut window_def.window, clause_target_qualifiers)?;
                 }
             }
             ast::OneSelect::Values(values) => {
                 for row in values {
                     for expr in row {
-                        self.expr(
-                            expr,
-                            ColumnRenameExprTraversal::Normal,
-                            None,
-                            outer_target_qualifiers,
-                        )?;
+                        self.expr(expr, None, outer_target_qualifiers)?;
                     }
                 }
             }
@@ -4111,48 +4453,141 @@ impl TriggerColumnRename<'_> {
         Ok(())
     }
 
+    /// Renames the references in `from_clause`, a FROM clause of a SELECT
+    /// inside the SELECTs with the qualifiers `visible_target_qualifiers`.
+    /// Its ON terms and the arguments of its table-valued functions read
+    /// `alias_target_qualifiers`, which can also have the result aliases of
+    /// the SELECT, as in SQLite, which reads an ON term as a part of the
+    /// WHERE clause. So an ON term can also name each item of the list, also
+    /// an item after its join.
     fn joined_tables(
         &self,
         from_clause: &mut ast::FromClause,
         visible_target_qualifiers: &TargetQualifiers,
+        alias_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
-        self.select_table(&mut from_clause.select, visible_target_qualifiers)?;
-        for join_index in 0..from_clause.joins.len() {
-            let lateral_target_qualifiers;
-            let table_target_qualifiers = if matches!(
-                from_clause.joins[join_index].table.as_ref(),
-                ast::SelectTable::Select { lateral: true, .. } | ast::SelectTable::TableCall(..)
-            ) {
-                let left_tables = std::iter::once(from_clause.select.as_ref()).chain(
-                    from_clause.joins[..join_index]
-                        .iter()
-                        .map(|join| join.table.as_ref()),
-                );
-                lateral_target_qualifiers =
-                    visible_target_qualifiers.with_from_tables(left_tables, self)?;
-                &lateral_target_qualifiers
-            } else {
-                visible_target_qualifiers
+        // The names of each ON term resolve with the FROM items from before
+        // the rename below changes the subqueries in them, as the result
+        // columns of the SELECT do. So in `FROM (SELECT a FROM t) AS k JOIN u
+        // ON k.a < u.c`, `k.a` takes the new name with the column of `k`.
+        let on_target_qualifiers =
+            alias_target_qualifiers.with_from_clause(from_clause, from_clause.joins.len(), self)?;
+        self.list_items(
+            from_clause,
+            visible_target_qualifiers,
+            alias_target_qualifiers,
+            &on_target_qualifiers,
+        )
+    }
+
+    /// [Self::joined_tables] for `from_clause`, a FROM list, or a group in
+    /// parentheses that is a part of one ([FromGroup::PartOfList]). The ON
+    /// terms read `on_target_qualifiers`, the qualifiers of that list.
+    fn list_items(
+        &self,
+        from_clause: &mut ast::FromClause,
+        visible_target_qualifiers: &TargetQualifiers,
+        alias_target_qualifiers: &TargetQualifiers,
+        on_target_qualifiers: &TargetQualifiers,
+    ) -> Result<()> {
+        // The names of each LATERAL subquery or table-valued function resolve
+        // with the FROM items on its left from before the rename, as the ON
+        // terms do.
+        let mut join_target_qualifiers = Vec::with_capacity(from_clause.joins.len());
+        for (join_index, join) in from_clause.joins.iter().enumerate() {
+            self.check_using_columns(from_clause, join_index, visible_target_qualifiers)?;
+            let table_target_qualifiers = match join.table.as_ref() {
+                ast::SelectTable::Select { lateral: true, .. } => Some(
+                    visible_target_qualifiers.with_from_clause(from_clause, join_index, self)?,
+                ),
+                ast::SelectTable::TableCall(..) => {
+                    Some(alias_target_qualifiers.with_from_clause(from_clause, join_index, self)?)
+                }
+                _ => None,
             };
-            let on_tables = std::iter::once(from_clause.select.as_ref()).chain(
-                from_clause.joins[..=join_index]
-                    .iter()
-                    .map(|join| join.table.as_ref()),
-            );
-            let on_target_qualifiers =
-                visible_target_qualifiers.with_from_tables(on_tables, self)?;
-            let join = &mut from_clause.joins[join_index];
-            self.select_table(&mut join.table, table_target_qualifiers)?;
-            if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
-                self.expr(
-                    expr,
-                    ColumnRenameExprTraversal::Normal,
-                    None,
-                    &on_target_qualifiers,
+            join_target_qualifiers.push(table_target_qualifiers);
+        }
+        match (
+            super::expand::from_group(&from_clause.select, true),
+            from_clause.select.as_mut(),
+        ) {
+            (Some(super::expand::FromGroup::PartOfList), ast::SelectTable::Sub(group, _)) => {
+                self.list_items(
+                    group,
+                    visible_target_qualifiers,
+                    alias_target_qualifiers,
+                    on_target_qualifiers,
                 )?;
             }
+            (_, first @ ast::SelectTable::TableCall(..)) => {
+                self.select_table(first, alias_target_qualifiers)?;
+            }
+            (_, first) => self.select_table(first, visible_target_qualifiers)?,
+        }
+        for (join, table_target_qualifiers) in
+            from_clause.joins.iter_mut().zip(join_target_qualifiers)
+        {
+            self.select_table(
+                &mut join.table,
+                table_target_qualifiers
+                    .as_ref()
+                    .unwrap_or(visible_target_qualifiers),
+            )?;
+            if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
+                self.expr(expr, None, on_target_qualifiers)?;
+            }
+        }
+        if let Some(new_col_norm) = self.mode.rewritten_name() {
+            let items = self.items_in_scope(
+                &[],
+                from_clause,
+                from_clause.joins.len(),
+                &visible_target_qualifiers.ctes,
+            )?;
+            crate::schema::alter_table::check_using_columns_of_groups(
+                self.resolver.schema().ident_rules(),
+                &items,
+                self.old_col_norm,
+                new_col_norm,
+            )?;
         }
         Ok(())
+    }
+
+    /// Refuses the rename when the USING clause of the join of `from_clause`
+    /// at `join_index` names the renamed column of a FROM item on one of its
+    /// sides. The rename keeps the names of a USING clause, so after it, that
+    /// side would not have the column. SQLite refuses such a rename too.
+    fn check_using_columns(
+        &self,
+        from_clause: &ast::FromClause,
+        join_index: usize,
+        visible_target_qualifiers: &TargetQualifiers,
+    ) -> Result<()> {
+        let rules = self.resolver.schema().ident_rules();
+        let Some(ast::JoinConstraint::Using(names)) = &from_clause.joins[join_index].constraint
+        else {
+            return Ok(());
+        };
+        if !names
+            .iter()
+            .any(|name| crate::schema::ident::same(rules, name.as_str(), self.old_col_norm))
+        {
+            return Ok(());
+        }
+        let items = self.items_in_scope(
+            &[],
+            from_clause,
+            join_index + 1,
+            &visible_target_qualifiers.ctes,
+        )?;
+        crate::schema::alter_table::check_using_columns(
+            rules,
+            names,
+            &items,
+            self.old_col_norm,
+            self.mode.rewritten_name(),
+        )
     }
 
     fn select_table(
@@ -4164,17 +4599,18 @@ impl TriggerColumnRename<'_> {
             ast::SelectTable::Select { select, .. } => {
                 self.select(select, outer_target_qualifiers)?;
             }
+            // A group in parentheses is a SELECT of its own, which does not
+            // see the result aliases of the SELECT around it.
             ast::SelectTable::Sub(from_clause, _) => {
-                self.joined_tables(from_clause, outer_target_qualifiers)?;
+                self.joined_tables(
+                    from_clause,
+                    outer_target_qualifiers,
+                    outer_target_qualifiers,
+                )?;
             }
             ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
-                    self.expr(
-                        arg,
-                        ColumnRenameExprTraversal::Normal,
-                        None,
-                        outer_target_qualifiers,
-                    )?;
+                    self.expr(arg, None, outer_target_qualifiers)?;
                 }
             }
             ast::SelectTable::Table(_, _, _) => {}
@@ -4189,49 +4625,26 @@ impl TriggerColumnRename<'_> {
         visible_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         for expr in &mut window.partition_by {
-            self.expr(
-                expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                visible_target_qualifiers,
-            )?;
+            self.expr(expr, None, visible_target_qualifiers)?;
         }
 
         for sorted_col in &mut window.order_by {
-            self.expr(
-                &mut sorted_col.expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                visible_target_qualifiers,
-            )?;
+            self.expr(&mut sorted_col.expr, None, visible_target_qualifiers)?;
         }
 
         Ok(())
     }
 
-    fn result_expr(
-        &self,
-        expr: &mut ast::Expr,
-        visible_target_qualifiers: &TargetQualifiers,
-    ) -> Result<()> {
-        let traversal = match self.mode {
-            ColumnRenameMode::Validate => ColumnRenameExprTraversal::Normal,
-            ColumnRenameMode::Rewrite { .. } => ColumnRenameExprTraversal::RewriteResultExpr,
-        };
-        self.expr(expr, traversal, None, visible_target_qualifiers)
-    }
-
     fn expr(
         &self,
         expr: &mut ast::Expr,
-        traversal: ColumnRenameExprTraversal,
         context_table_name: Option<&str>,
         from_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         let context_table_info: Option<(Arc<BTreeTable>, String, bool)> =
             if let Some(ctx_name) = context_table_name {
                 let ctx_name_norm = normalize_ident(self.resolver.schema().ident_rules(), ctx_name);
-                let is_renaming = ctx_name_norm == *self.target_table_name;
+                let is_renaming = self.names_renamed_table(self.database_id, ctx_name, None);
                 let table = resolve_trigger_command_table_for_alter(
                     self.resolver,
                     self.database_id,
@@ -4247,13 +4660,7 @@ impl TriggerColumnRename<'_> {
 
         walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
             match e {
-                ast::Expr::Exists(select) => {
-                    if matches!(traversal, ColumnRenameExprTraversal::RewriteResultExpr) {
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    self.select(select, from_target_qualifiers)?;
-                }
-                ast::Expr::Subquery(select) => {
+                ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
                     self.select(select, from_target_qualifiers)?;
                 }
                 ast::Expr::InSelect {
@@ -4292,9 +4699,11 @@ impl TriggerColumnRename<'_> {
             trigger_table,
             trigger_table_name,
             is_renaming_trigger_table,
+            names_without_item_read_trigger_table,
             old_col_norm,
             ..
         } = *self;
+        let rules = self.resolver.schema().ident_rules();
         match e {
             ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
                 let (db, ns, col) = match e {
@@ -4302,12 +4711,10 @@ impl TriggerColumnRename<'_> {
                     ast::Expr::DoublyQualified(db, ns, col) => (Some(&*db), &*ns, col),
                     _ => unreachable!("outer match arm only admits (Doubly)Qualified"),
                 };
-                let rules = self.resolver.schema().ident_rules();
-                let ns_norm = normalize_ident(rules, ns.as_str());
-
                 if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
-                    return Ok(());
+                    return self.check_new_column_name(db, Some(ns), col, from_target_qualifiers);
                 }
+                let ns_norm = normalize_ident(rules, ns.as_str());
 
                 // SQLite reports unresolvable references as written in the
                 // original expression (e.g. "no such column: t.b"), so keep
@@ -4317,15 +4724,6 @@ impl TriggerColumnRename<'_> {
                     None => format!("{}.{}", ns.as_str(), col.as_str()),
                 };
 
-                // These branches are mutually exclusive — a qualifier can
-                // match at most one of: NEW/OLD (the trigger table), the
-                // rewrite context table, the bare trigger table name, or
-                // a target qualifier from the FROM clause. Using an
-                // `else if` chain makes the mutual exclusion explicit;
-                // the previous sequence of independent `if`s could
-                // double-rewrite if the context table and the trigger
-                // table shared a name, because two branches both issued
-                // a rewrite on the same `col` node.
                 if crate::schema::ident::same(rules, &ns_norm, "new")
                     || crate::schema::ident::same(rules, &ns_norm, "old")
                 {
@@ -4338,19 +4736,78 @@ impl TriggerColumnRename<'_> {
                         }
                     }
                     return Ok(());
-                } else if let Some((_, ctx_name_norm, is_renaming_ctx)) = context_table
-                    .as_ref()
-                    .filter(|(_, ctx_name_norm, is_renaming_ctx)| {
-                        *is_renaming_ctx && ns_norm == **ctx_name_norm
-                    })
-                {
-                    let _ = (ctx_name_norm, is_renaming_ctx);
+                }
+
+                // A FROM item that the name can name decides, as SQLite's
+                // lookupName finds a name. So with `FROM u AS t`, `t.a` names
+                // a column of `u`, and not of the table of the trigger or of
+                // an UPDATE or DELETE.
+                let database = db.map(|db| normalize_ident(rules, db.as_str()));
+                match from_target_qualifiers.find(
+                    rules,
+                    database.as_deref(),
+                    Some(&ns_norm),
+                    old_col_norm,
+                ) {
+                    FoundFromItem::Item(item) => {
+                        if item.renames_column {
+                            if let Some(new_col_norm) = mode.rewritten_name() {
+                                if check_renamed_name(
+                                    rules,
+                                    &from_target_qualifiers.lookup_scopes(),
+                                    item,
+                                    &RenamedName {
+                                        database: database.as_deref(),
+                                        qualifier: Some(&ns_norm),
+                                        written: &error_column_ref,
+                                    },
+                                    old_col_norm,
+                                    new_col_norm,
+                                    self.new_name_checks,
+                                )? {
+                                    *col = ast::Name::from_string(new_col_norm);
+                                }
+                            } else {
+                                return Err(no_such_column_error(&error_column_ref));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    FoundFromItem::Ambiguous => {
+                        if let Some(new_col_norm) = mode.rewritten_name() {
+                            check_merged_name(
+                                rules,
+                                &from_target_qualifiers.lookup_scopes(),
+                                &RenamedName {
+                                    database: database.as_deref(),
+                                    qualifier: Some(&ns_norm),
+                                    written: &error_column_ref,
+                                },
+                                old_col_norm,
+                                new_col_norm,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    FoundFromItem::NotFound => {}
+                }
+
+                // These branches are mutually exclusive: a qualifier that no
+                // FROM item has can name the rewrite context table or the
+                // bare trigger table name. An `else if` chain makes the
+                // mutual exclusion explicit, so that a context table and a
+                // trigger table with the same name do not rewrite `col`
+                // twice.
+                if context_table.is_some_and(|(_, ctx_name_norm, is_renaming_ctx)| {
+                    is_renaming_ctx && ns_norm == ctx_name_norm
+                }) {
                     if let Some(new_col_norm) = mode.rewritten_name() {
                         *col = ast::Name::from_string(new_col_norm);
                     } else {
                         return Err(no_such_column_error(&error_column_ref));
                     }
-                } else if is_renaming_trigger_table
+                } else if names_without_item_read_trigger_table
+                    && is_renaming_trigger_table
                     && crate::schema::ident::same(rules, &ns_norm, trigger_table_name)
                     && trigger_table.get_column(col.as_str()).is_some()
                 {
@@ -4366,21 +4823,24 @@ impl TriggerColumnRename<'_> {
                     } else {
                         return Err(no_such_column_error(&error_column_ref));
                     }
-                } else if from_target_qualifiers.names.contains(&ns_norm) {
-                    if let Some(new_col_norm) = mode.rewritten_name() {
-                        *col = ast::Name::from_string(new_col_norm);
-                    } else {
-                        return Err(no_such_column_error(&error_column_ref));
-                    }
+                } else if mode.rewritten_name().is_none()
+                    && from_target_qualifiers.names_item_without_column(
+                        database.as_deref(),
+                        &ns_norm,
+                        old_col_norm,
+                    )
+                {
+                    // A column of a FROM subquery can take its name from a
+                    // name that the rename changed, as `new.a` in
+                    // `(SELECT new.a) AS s`. Then a name of the old column
+                    // through that subquery, as `s.a`, names no column in
+                    // the rewritten trigger, and SQLite refuses the rename.
+                    return Err(no_such_column_error(&error_column_ref));
                 }
             }
             ast::Expr::Id(col) => {
-                if !crate::schema::ident::same(
-                    self.resolver.schema().ident_rules(),
-                    col.as_str(),
-                    old_col_norm,
-                ) {
-                    return Ok(());
+                if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
+                    return self.check_new_column_name(None, None, col, from_target_qualifiers);
                 }
 
                 if let Some((ctx_table, _, is_renaming_ctx)) = context_table {
@@ -4396,21 +4856,57 @@ impl TriggerColumnRename<'_> {
                     }
                 }
 
-                // TODO: ambiguous-join correctness. A bare `old_col`
-                // reference inside a trigger body that contains e.g.
-                // `JOIN other USING (old_col)` can legitimately bind
-                // to `other.old_col` rather than the trigger table's
-                // column. SQLite rewrites the post-resolution bound AST,
-                // so it never has to guess. We walk the unresolved AST,
-                // so "in a FROM that mentions a rename target" is the
-                // best proxy we have — which mis-rewrites a USING-joined
-                // reference when both sides happen to use the same
-                // pre-rename column name.
-                if !from_target_qualifiers.unqualified_column_is_from_other_table
-                    && ((is_renaming_trigger_table
-                        && trigger_table.get_column(col.as_str()).is_some())
-                        || !from_target_qualifiers.names.is_empty())
-                {
+                // A FROM item that has the column decides, as SQLite's
+                // lookupName finds a name. A name that two FROM items of one
+                // SELECT have names neither, so it keeps its name, unless a
+                // USING clause or a NATURAL join merges the two columns. A
+                // name that no FROM item has can name a column of the table
+                // of the trigger, see names_without_item_read_trigger_table.
+                let renames = match from_target_qualifiers.find(rules, None, None, old_col_norm) {
+                    FoundFromItem::Item(item) => match mode.rewritten_name() {
+                        Some(new_col_norm) => check_renamed_name(
+                            rules,
+                            &from_target_qualifiers.lookup_scopes(),
+                            item,
+                            &RenamedName {
+                                database: None,
+                                qualifier: None,
+                                written: col.as_str(),
+                            },
+                            old_col_norm,
+                            new_col_norm,
+                            self.new_name_checks,
+                        )?,
+                        // The rewrite kept a name of a column that a group in
+                        // parentheses merges, see check_renamed_name.
+                        None => {
+                            item.renames_column
+                                && !names_column_merged_in_group(rules, item, old_col_norm)
+                        }
+                    },
+                    FoundFromItem::Ambiguous => {
+                        if let Some(new_col_norm) = mode.rewritten_name() {
+                            check_merged_name(
+                                rules,
+                                &from_target_qualifiers.lookup_scopes(),
+                                &RenamedName {
+                                    database: None,
+                                    qualifier: None,
+                                    written: col.as_str(),
+                                },
+                                old_col_norm,
+                                new_col_norm,
+                            )?;
+                        }
+                        false
+                    }
+                    FoundFromItem::NotFound => {
+                        names_without_item_read_trigger_table
+                            && is_renaming_trigger_table
+                            && trigger_table.get_column(col.as_str()).is_some()
+                    }
+                };
+                if renames {
                     if let Some(new_col_norm) = mode.rewritten_name() {
                         *e = ast::Expr::Id(ast::Name::from_string(new_col_norm));
                     } else {
@@ -4423,13 +4919,89 @@ impl TriggerColumnRename<'_> {
 
         Ok(())
     }
+
+    /// Checks the name `col`, with the database qualifier `db` and the table
+    /// qualifier `ns`, when it is a name of the new name, see
+    /// [check_name_of_new_column].
+    fn check_new_column_name(
+        &self,
+        db: Option<&ast::Name>,
+        ns: Option<&ast::Name>,
+        col: &ast::Name,
+        from_target_qualifiers: &TargetQualifiers,
+    ) -> Result<()> {
+        let rules = self.resolver.schema().ident_rules();
+        let Some(new_col_norm) = self.mode.rewritten_name() else {
+            return Ok(());
+        };
+        if !self.checks_new_names || !crate::schema::ident::same(rules, col.as_str(), new_col_norm)
+        {
+            return Ok(());
+        }
+        let database = db.map(|db| normalize_ident(rules, db.as_str()));
+        let qualifier = ns.map(|ns| normalize_ident(rules, ns.as_str()));
+        let written = [db, ns, Some(col)]
+            .into_iter()
+            .flatten()
+            .map(ast::Name::as_str)
+            .collect::<Vec<_>>()
+            .join(".");
+        check_name_of_new_column(
+            rules,
+            &from_target_qualifiers.lookup_scopes(),
+            &RenamedName {
+                database: database.as_deref(),
+                qualifier: qualifier.as_deref(),
+                written: &written,
+            },
+            self.old_col_norm,
+            new_col_norm,
+            self.new_name_checks,
+        )
+    }
 }
 
-fn from_clause_tables(from: &Option<ast::FromClause>) -> impl Iterator<Item = &ast::SelectTable> {
-    from.iter().flat_map(|from| {
-        std::iter::once(from.select.as_ref())
-            .chain(from.joins.iter().map(|join| join.table.as_ref()))
+/// Calls `f` with the schemas where a SELECT of a view or trigger of the
+/// database `database_id` finds the tables and views that it reads. As in
+/// SQLite, a TEMP view or trigger finds them in temp, then in main.
+fn with_source_schemas<T>(
+    resolver: &Resolver,
+    database_id: usize,
+    f: impl FnOnce(crate::schema::view::SourceSchemas) -> T,
+) -> T {
+    resolver.with_schema(database_id, |schema| {
+        if database_id == crate::TEMP_DB_ID {
+            resolver.with_schema(crate::MAIN_DB_ID, |main| {
+                let temp_views = crate::schema::view::ViewBodyColumns::default();
+                f(crate::schema::view::SourceSchemas::temp_then_main(
+                    schema,
+                    main,
+                    &temp_views,
+                ))
+            })
+        } else {
+            f(crate::schema::view::SourceSchemas::of(schema))
+        }
     })
+}
+
+/// The table or view of the schema that the FROM item `select_table` reads:
+/// a table name that names no CTE of `ctes`. None for a CTE, a subquery or a
+/// table-valued function.
+fn schema_table_of<'a>(
+    select_table: &'a ast::SelectTable,
+    ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+    rules: &dyn crate::schema::ident::IdentRules,
+) -> Option<&'a ast::QualifiedName> {
+    match select_table {
+        ast::SelectTable::Table(name, _, _)
+            if name.namespace.is_some()
+                || !ctes.contains_key(&normalize_ident(rules, name.name.as_str())) =>
+        {
+            Some(name)
+        }
+        _ => None,
+    }
 }
 
 fn rename_excluded_column_refs(
@@ -4455,15 +5027,22 @@ fn rename_excluded_column_refs(
 /// Like SQLite, this re-validates the entire trigger — any unresolvable column
 /// reference (whether related to the drop or pre-existing) causes the drop to fail.
 ///
-/// Returns `Some(column_name)` if a bad column reference is found, `None` if all OK.
+/// Returns the error after `error in trigger ...: `, such as `no such column:
+/// b`, if a bad column reference is found, `None` if all OK.
+///
+/// `table_in_schema` is the altered table as the schema has it. The check
+/// reads it, also in the bodies of views, with the columns of
+/// `post_drop_table`.
 fn validate_trigger_columns_after_drop(
     trigger: &crate::schema::Trigger,
-    altered_table_norm: &str,
+    table_in_schema: &BTreeTable,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> Result<Option<String>> {
+    let altered_table_norm =
+        &normalize_ident(table_in_schema.name.rules(), table_in_schema.name.as_str());
     let allow_bare_owning_columns = trigger_database_id == altered_database_id
         && crate::schema::ident::same(
             resolver.schema().ident_rules(),
@@ -4480,14 +5059,18 @@ fn validate_trigger_columns_after_drop(
                 .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
         })
     };
+    let view_read_errors = std::cell::RefCell::default();
     let check = DropColumnCheck {
         owning_table_columns,
+        ctes: std::cell::RefCell::new(Vec::new()),
         allow_bare_owning_columns,
         altered_table_norm,
+        table_in_schema,
         post_drop_table,
         resolver,
         trigger_database_id,
         altered_database_id,
+        view_read_errors: &view_read_errors,
     };
 
     // Validate WHEN clause — NEW/OLD refs resolve against the trigger's owning table
@@ -4508,16 +5091,28 @@ fn validate_trigger_columns_after_drop(
                 where_clause,
                 ..
             } => {
-                let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
-                let mut visible_columns = cmd_table_cols.clone().unwrap_or_default();
+                let mut visible_columns = check.command_table_visible_columns(tbl_name);
                 if let Some(from_clause) = from {
-                    if let Some(bad) = check.joined_tables(from_clause, &visible_columns)? {
+                    let rowid_names = check.table_rowid_names(tbl_name.as_str(), None);
+                    // As in SQLite's rename test (sqlite3TriggerStepSrc), the
+                    // table of the UPDATE is on the left of the FROM items,
+                    // also for a USING clause and for a name that two items
+                    // have. So a subquery in FROM, which sees only the SELECTs
+                    // around its SELECT, does not see it.
+                    let from_visible_columns = check
+                        .clause_scope(&[], &visible_columns, &rowid_names, Some(from_clause))
+                        .names;
+                    if let Some(bad) = check.joined_tables(
+                        from_clause,
+                        &[],
+                        None,
+                        &from_visible_columns,
+                        &visible_columns,
+                        &rowid_names,
+                    )? {
                         return Ok(Some(bad));
                     }
-                    visible_columns = merge_column_lists(
-                        &visible_columns,
-                        &check.columns_visible_in_from(from_clause),
-                    );
+                    visible_columns = from_visible_columns;
                 }
                 // Check expressions in SET values and WHERE. They can use the
                 // table being updated, tables named by FROM, and NEW/OLD.
@@ -4536,10 +5131,27 @@ fn validate_trigger_columns_after_drop(
             }
             // Note: INSERT column lists are NOT checked — SQLite defers that
             // validation to trigger execution time. But expressions in
-            // INSERT ... VALUES and INSERT ... SELECT are checked.
-            ast::TriggerCmd::Insert { select, .. } => {
+            // INSERT ... VALUES and INSERT ... SELECT are checked, and those of
+            // the upserts.
+            ast::TriggerCmd::Insert {
+                tbl_name,
+                select,
+                upsert,
+                ..
+            } => {
                 if let Some(bad) = check.select(select, &[])? {
                     return Ok(Some(bad));
+                }
+                // SQLite's rename test checks only the first ON CONFLICT
+                // clause, so it drops a column that only a later clause
+                // reads, and the trigger then fails each time it runs. This
+                // check reads each clause, and refuses such a drop.
+                let mut upsert = upsert.as_deref();
+                while let Some(clause) = upsert {
+                    if let Some(bad) = check.upsert(clause, tbl_name.as_str())? {
+                        return Ok(Some(bad));
+                    }
+                    upsert = clause.next.as_deref();
                 }
             }
             ast::TriggerCmd::Delete {
@@ -4547,10 +5159,9 @@ fn validate_trigger_columns_after_drop(
                 where_clause,
                 ..
             } => {
-                let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
                 if let Some(ref where_expr) = where_clause {
                     if let Some(bad) =
-                        check.expr(where_expr, cmd_table_cols.as_deref().unwrap_or(&[]))?
+                        check.expr(where_expr, &check.command_table_visible_columns(tbl_name))?
                     {
                         return Ok(Some(bad));
                     }
@@ -4579,6 +5190,7 @@ fn validate_trigger_table_refs_after_rename(
         resolver,
         trigger_database_id,
         altered_database_id,
+        ctes_in_scope: Vec::new(),
         missing: None,
     };
     crate::util::visit_trigger(trigger, &mut check)?;
@@ -4595,6 +5207,8 @@ struct RenameTableRefCheck<'a> {
     resolver: &'a Resolver<'a>,
     trigger_database_id: usize,
     altered_database_id: usize,
+    /// The names of the CTEs of each WITH clause around the walk.
+    ctes_in_scope: Vec<Vec<String>>,
     missing: Option<String>,
 }
 
@@ -4603,8 +5217,30 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
         Ok(WalkControl::Continue)
     }
 
+    // As in SQLite, a CTE that no SELECT reads does not stop ALTER TABLE,
+    // also when it names a table that does not exist.
+    fn ctes_to_visit(&mut self, select: &ast::Select, with: &ast::With) -> Option<Vec<bool>> {
+        Some(crate::schema::view::read_ctes(
+            self.resolver.schema().ident_rules(),
+            select,
+            with,
+        ))
+    }
+
     fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
         if self.missing.is_some() {
+            return Ok(());
+        }
+        // As in SQLite, a name without a database name can name a CTE of a
+        // WITH clause around it, which is not a table of the schema.
+        let rules = self.resolver.schema().ident_rules();
+        if name.namespace.is_none()
+            && self
+                .ctes_in_scope
+                .iter()
+                .flatten()
+                .any(|cte| crate::schema::ident::same(rules, cte, name.name.as_str()))
+        {
             return Ok(());
         }
         let exists = table_reference_exists_after_rename(
@@ -4619,6 +5255,19 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
             self.missing = Some(name.name.as_str().to_string());
         }
         Ok(())
+    }
+
+    fn enter_with(&mut self, with: &ast::With) {
+        self.ctes_in_scope.push(
+            with.ctes
+                .iter()
+                .map(|cte| cte.tbl_name.as_str().to_string())
+                .collect(),
+        );
+    }
+
+    fn leave_with(&mut self) {
+        self.ctes_in_scope.pop();
     }
 
     fn resolve_from_before_columns(&self) -> bool {
@@ -4699,20 +5348,71 @@ fn table_reference_exists_after_rename(
     })
 }
 
+/// The CTEs of one WITH clause around a check of a trigger.
+struct CteScope {
+    /// The names of the CTEs of the clause, normalized.
+    names: Vec<String>,
+    /// The CTEs of the clause and of the clauses around it, as the view code
+    /// reads them. None when it cannot read the CTEs of the clause.
+    columns: Option<rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>>,
+    /// For each CTE of `names`, the error of a FROM item that reads it, if
+    /// any: a CTE with a column list has as many result columns as names,
+    /// as SQLite's resolveFromTermToCte requires.
+    read_errors: Vec<Option<String>>,
+}
+
+/// The result aliases of a SELECT, for a check of its clauses after the
+/// result columns: the names that the SELECT gives after AS, also without
+/// the AS, to which SQLite gives ENAME_NAME.
+#[derive(Default)]
+struct ClauseAliases<'a> {
+    /// The aliases that WHERE, GROUP BY, HAVING, a WINDOW clause and an ON
+    /// term can name, normalized.
+    names: Vec<String>,
+    /// The aliases of window functions, normalized and as written. As in
+    /// SQLite, of the clauses after the result columns, only ORDER BY can
+    /// name them.
+    windows: Vec<(String, &'a ast::Name)>,
+}
+
+impl ClauseAliases<'_> {
+    /// The aliases that ORDER BY can name: all of them, normalized.
+    fn all_names(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .chain(self.windows.iter().map(|(name, _)| name))
+            .cloned()
+            .collect()
+    }
+}
+
 /// The trigger and the altered table that a check of a trigger's column
 /// references after DROP COLUMN reads.
 struct DropColumnCheck<'a> {
     owning_table_columns: Option<Vec<String>>,
+    /// The CTEs of each WITH clause around the check, from the outer clause
+    /// in.
+    ctes: std::cell::RefCell<Vec<CteScope>>,
     allow_bare_owning_columns: bool,
     altered_table_norm: &'a str,
+    /// The altered table as the schema has it, which the check reads with
+    /// the columns of `post_drop_table`.
+    table_in_schema: &'a BTreeTable,
     post_drop_table: &'a BTreeTable,
     resolver: &'a Resolver<'a>,
     trigger_database_id: usize,
     altered_database_id: usize,
+    /// The read error of each view that the check read, by the database and
+    /// the name of the view, see [Self::read_error_of_view]. So the check
+    /// reads each view one time. While the check reads a view, the view has
+    /// no error here, so a view that reads itself through other views does
+    /// not make the check loop.
+    view_read_errors:
+        &'a std::cell::RefCell<rustc_hash::FxHashMap<(usize, String), Option<String>>>,
 }
 
 impl DropColumnCheck<'_> {
-    fn expr(&self, expr: &ast::Expr, visible_columns: &[String]) -> Result<Option<String>> {
+    fn expr(&self, expr: &ast::Expr, visible_columns: &[VisibleColumn]) -> Result<Option<String>> {
         let mut bad = None;
         walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
             if bad.is_some() {
@@ -4735,7 +5435,9 @@ impl DropColumnCheck<'_> {
                     Ok(WalkControl::SkipChildren)
                 }
                 _ => {
-                    bad = self.column_ref(e, visible_columns);
+                    bad = self
+                        .column_ref(e, visible_columns)
+                        .map(|name| format!("no such column: {name}"));
                     if bad.is_some() {
                         Ok(WalkControl::SkipChildren)
                     } else {
@@ -4750,16 +5452,212 @@ impl DropColumnCheck<'_> {
     fn select(
         &self,
         select: &ast::Select,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
     ) -> Result<Option<String>> {
-        if let Some(with_clause) = &select.with {
-            for cte in &with_clause.ctes {
-                if let Some(bad) = self.select(&cte.select, &[])? {
+        let Some(with_clause) = &select.with else {
+            return self.select_body(select, outer_visible_columns);
+        };
+        // As in SQLite, a name in the SELECT or in its CTEs can name a CTE of
+        // the WITH clause. The SELECT of a CTE also reads the FROM items of
+        // the SELECTs around the SELECT of the WITH clause, as a subquery in
+        // a FROM clause does.
+        self.push_ctes(&select.with);
+        // As SQLite's selectExpander, the FROM items of a SELECT read their
+        // CTEs and views before the names resolve, so the error of a CTE or
+        // view that a FROM item reads comes before an error of the SELECT of
+        // a CTE.
+        let read = crate::schema::view::read_ctes(
+            self.resolver.schema().ident_rules(),
+            select,
+            with_clause,
+        );
+        let bad = self
+            .read_error_in_from_items(&select.body)
+            .and_then(|bad| match bad {
+                Some(bad) => Ok(Some(bad)),
+                None => with_clause
+                    .ctes
+                    .iter()
+                    .zip(read)
+                    .filter(|(_, read)| *read)
+                    .try_fold(None, |bad, (cte, _)| match bad {
+                        Some(bad) => Ok(Some(bad)),
+                        None => self.select(&cte.select, outer_visible_columns),
+                    })
+                    .and_then(|bad| match bad {
+                        Some(bad) => Ok(Some(bad)),
+                        None => self.select_body(select, outer_visible_columns),
+                    }),
+            });
+        self.ctes.borrow_mut().pop();
+        bad
+    }
+
+    /// The error of a FROM item of `body`, or of a subquery or a group in
+    /// parentheses among its FROM items, that reads a CTE or a view, see
+    /// [Self::read_error_of_table]. A subquery with a WITH clause of its own
+    /// is left to [Self::select].
+    fn read_error_in_from_items(&self, body: &ast::SelectBody) -> Result<Option<String>> {
+        for one_select in crate::schema::alter_table::one_selects(body) {
+            if let ast::OneSelect::Select {
+                from: Some(from), ..
+            } = one_select
+            {
+                if let Some(bad) = self.read_error_in_from(from)? {
                     return Ok(Some(bad));
                 }
             }
         }
+        Ok(None)
+    }
 
+    /// [Self::read_error_in_from_items] for the FROM items of `from`.
+    fn read_error_in_from(&self, from: &ast::FromClause) -> Result<Option<String>> {
+        for item in std::iter::once(from.select.as_ref())
+            .chain(from.joins.iter().map(|join| join.table.as_ref()))
+        {
+            let bad = match item {
+                ast::SelectTable::Table(name, ..) => self.read_error_of_table(name)?,
+                ast::SelectTable::Select { select, .. } if select.with.is_none() => {
+                    self.read_error_in_from_items(&select.body)?
+                }
+                ast::SelectTable::Sub(from, _) => self.read_error_in_from(from)?,
+                ast::SelectTable::Select { .. } | ast::SelectTable::TableCall(..) => None,
+            };
+            if bad.is_some() {
+                return Ok(bad);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Makes the CTEs of `with`, a WITH clause, the innermost scope of CTEs.
+    /// Their columns are the columns that the view code finds for them, where
+    /// the altered table has its columns after the drop. So a CTE has the
+    /// columns that a view with its SELECT has, also for VALUES, for a `*`,
+    /// and for a later CTE that its SELECT reads.
+    fn push_ctes(&self, with: &Option<ast::With>) {
+        let Some(with_clause) = with else {
+            return;
+        };
+        let rules = self.resolver.schema().ident_rules();
+        let outer = self.cte_map();
+        let columns = self
+            .with_altered_schemas(|schemas| {
+                crate::schema::view::extract_cte_columns(NamespaceId::ROOT, with, schemas, &outer)
+            })
+            .ok();
+        let names = with_clause
+            .ctes
+            .iter()
+            .map(|cte| normalize_ident(rules, cte.tbl_name.as_str()))
+            .collect();
+        let read_errors = with_clause
+            .ctes
+            .iter()
+            .map(|cte| self.cte_read_error(cte, columns.as_ref().unwrap_or(&outer)))
+            .collect();
+        self.ctes.borrow_mut().push(CteScope {
+            names,
+            columns,
+            read_errors,
+        });
+    }
+
+    /// The error of a FROM item that reads `cte`, where its SELECT reads the
+    /// CTEs `ctes`: SQLite refuses a CTE with a column list whose SELECT has
+    /// another number of result columns, as `k(x, y, z)` when a `*` of its
+    /// SELECT reads a table that lost a column. None when the check does not
+    /// know the number of result columns.
+    fn cte_read_error(
+        &self,
+        cte: &ast::CommonTableExpr,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+    ) -> Option<String> {
+        if cte.columns.is_empty() {
+            return None;
+        }
+        let counts = self
+            .with_altered_schemas(|schemas| {
+                crate::schema::view::result_column_counts(
+                    NamespaceId::ROOT,
+                    &cte.select,
+                    schemas,
+                    ctes,
+                )
+            })
+            .ok()
+            .flatten()?;
+        let values = *counts.first()?;
+        (values != cte.columns.len()).then(|| {
+            format!(
+                "table {} has {values} values for {} columns",
+                cte.tbl_name.as_str(),
+                cte.columns.len()
+            )
+        })
+    }
+
+    /// The CTEs of the innermost scope that the view code could read, with
+    /// the CTEs of the scopes around it.
+    fn cte_map(&self) -> rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema> {
+        self.ctes
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|scope| scope.columns.clone())
+            .unwrap_or_default()
+    }
+
+    /// Runs `f` with the schemas of the trigger, where the altered table has
+    /// its columns after the drop.
+    fn with_altered_schemas<T>(
+        &self,
+        f: impl FnOnce(crate::schema::view::SourceSchemas) -> T,
+    ) -> T {
+        let views = crate::schema::view::ViewBodyColumns::default();
+        with_source_schemas(self.resolver, self.trigger_database_id, |schemas| {
+            f(schemas.with_altered_table(
+                self.table_in_schema,
+                self.post_drop_table.columns(),
+                &views,
+            ))
+        })
+    }
+
+    /// The columns of the FROM item `select_table`, normalized, as the view
+    /// code finds them. None when it cannot read them.
+    fn select_table_column_names(&self, select_table: &ast::SelectTable) -> Option<Vec<String>> {
+        let rules = self.resolver.schema().ident_rules();
+        let ctes = self.cte_map();
+        self.with_altered_schemas(|schemas| {
+            crate::schema::view::select_table_column_names(
+                NamespaceId::ROOT,
+                select_table,
+                schemas,
+                &ctes,
+            )
+        })
+        .ok()
+        // A `*` that finds no table, as a table of an attached database
+        // that the schemas of a TEMP trigger do not have, gives the column
+        // `*`. The check then does not know the columns of the item, as on
+        // main.
+        .filter(|names| !names.iter().any(|name| name == "*"))
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| normalize_ident(rules, name))
+                .collect()
+        })
+    }
+
+    /// [Self::select] without the CTEs of the WITH clause of `select`.
+    fn select_body(
+        &self,
+        select: &ast::Select,
+        outer_visible_columns: &[VisibleColumn],
+    ) -> Result<Option<String>> {
         if let Some(bad) = self.one_select(&select.body.select, outer_visible_columns)? {
             return Ok(Some(bad));
         }
@@ -4769,30 +5667,66 @@ impl DropColumnCheck<'_> {
                 return Ok(Some(bad));
             }
         }
+        if let Some(bad) = self.compound_column_count_error(select) {
+            return Ok(Some(bad));
+        }
 
-        let body_visible_columns = match &select.body.select {
-            ast::OneSelect::Select { from, .. } => merge_column_lists(
-                outer_visible_columns,
-                &from
-                    .as_ref()
-                    .map(|from| self.columns_visible_in_from(from))
-                    .unwrap_or_default(),
-            ),
-            ast::OneSelect::Values(_) => outer_visible_columns.to_vec(),
+        // As in SQLite, an ORDER BY term can name an alias of a result
+        // column, and no column of a SELECT around it: resolveSelectStep
+        // resolves ORDER BY and GROUP BY without the outer queries. A term
+        // of a compound SELECT can match a result column of each SELECT of
+        // the compound, so it can use the names of each one. SQLite tries the
+        // term in each SELECT, and a lookup that fails only makes the term
+        // match no column of that SELECT (resolveCompoundOrderBy), so a name
+        // that two FROM items of a SELECT have does not stop the term.
+        let order_by_visible_columns = match &select.body.select {
+            ast::OneSelect::Select { columns, from, .. } if select.body.compounds.is_empty() => {
+                self.clause_scope(&[], &[], &[], from.as_ref())
+                    .with_aliases(&self.clause_aliases(columns)?.all_names())
+            }
+            _ => {
+                let mut visible_columns = Vec::new();
+                for one_select in crate::schema::alter_table::one_selects(&select.body) {
+                    let ast::OneSelect::Select { columns, from, .. } = one_select else {
+                        continue;
+                    };
+                    let from_columns = from
+                        .as_ref()
+                        .map(|from| self.columns_visible_in_from(from))
+                        .unwrap_or_default();
+                    let aliases: Vec<VisibleColumn> = self
+                        .clause_aliases(columns)?
+                        .all_names()
+                        .into_iter()
+                        .map(VisibleColumn::bare)
+                        .collect();
+                    visible_columns = merge_column_lists(
+                        &merge_column_lists(&visible_columns, &from_columns),
+                        &aliases,
+                    );
+                }
+                visible_columns
+            }
         };
 
         for sorted_col in &select.order_by {
-            if let Some(bad) = self.expr(&sorted_col.expr, &body_visible_columns)? {
+            if self.names_output_column(&select.body, &sorted_col.expr) {
+                continue;
+            }
+            if let Some(bad) = self.expr(&sorted_col.expr, &order_by_visible_columns)? {
                 return Ok(Some(bad));
             }
         }
 
+        // As in SQLite, LIMIT and OFFSET name no column, also in a subquery:
+        // resolveSelectStep resolves them with an empty NameContext. NEW and
+        // OLD stay visible.
         if let Some(limit) = &select.limit {
-            if let Some(bad) = self.expr(&limit.expr, &body_visible_columns)? {
+            if let Some(bad) = self.expr(&limit.expr, &[])? {
                 return Ok(Some(bad));
             }
             if let Some(offset) = &limit.offset {
-                if let Some(bad) = self.expr(offset, &body_visible_columns)? {
+                if let Some(bad) = self.expr(offset, &[])? {
                     return Ok(Some(bad));
                 }
             }
@@ -4801,10 +5735,113 @@ impl DropColumnCheck<'_> {
         Ok(None)
     }
 
+    /// The error of `select` when the SELECTs of its compound have different
+    /// numbers of result columns, as when a `*` of one of them reads a table
+    /// that lost a column. As SQLite's resolveSelectStep, the check compares
+    /// each SELECT with the SELECT on its right, from the right, and the error
+    /// names the operator between them. None when the check does not know
+    /// the number of result columns.
+    fn compound_column_count_error(&self, select: &ast::Select) -> Option<String> {
+        if select.body.compounds.is_empty() {
+            return None;
+        }
+        let ctes = self.cte_map();
+        let counts = self
+            .with_altered_schemas(|schemas| {
+                crate::schema::view::result_column_counts(NamespaceId::ROOT, select, schemas, &ctes)
+            })
+            .ok()
+            .flatten()?;
+        let right = (1..counts.len())
+            .rev()
+            .find(|&right| counts[right - 1] != counts[right])?;
+        Some(format!(
+            "SELECTs to the left and right of {} do not have the same number of result columns",
+            select.body.compounds[right - 1].operator
+        ))
+    }
+
+    /// Whether `term`, a term of the ORDER BY of a SELECT that is no compound
+    /// with the body `body`, is the name of an output column, which SQLite's
+    /// resolveOrderGroupBy reads before it looks the name up among the FROM
+    /// items (resolveAsName): a bare name, also in parentheses or with a
+    /// COLLATE, of an alias of a result column, or of a column of a `*` or of
+    /// a `t.*`. The term then names that column, also when two FROM items
+    /// have the name.
+    fn names_output_column(&self, body: &ast::SelectBody, term: &ast::Expr) -> bool {
+        let (
+            true,
+            ast::OneSelect::Select { columns, from, .. },
+            ast::Expr::Id(name) | ast::Expr::Name(name),
+        ) = (
+            body.compounds.is_empty(),
+            &body.select,
+            skip_parens_and_collate(term),
+        )
+        else {
+            return false;
+        };
+        let rules = self.resolver.schema().ident_rules();
+        let name = normalize_ident(rules, name.as_str());
+        let from_columns = from
+            .as_ref()
+            .map(|from| self.columns_visible_in_from(from))
+            .unwrap_or_default();
+        columns.iter().any(|column| match column {
+            ast::ResultColumn::Expr(_, Some(alias)) => {
+                alias.is_explicit() && normalize_ident(rules, alias.name().as_str()) == name
+            }
+            ast::ResultColumn::Expr(_, None) => false,
+            ast::ResultColumn::Star => from_columns.contains(&VisibleColumn::bare(name.clone())),
+            ast::ResultColumn::TableStar(qualifier) => from_columns.contains(
+                &VisibleColumn::qualified(&normalize_ident(rules, qualifier.as_str()), &name),
+            ),
+        })
+    }
+
+    /// The first name of `upsert`, an upsert of an INSERT into the table
+    /// `table_name`, that names no column after the drop. As in SQLite, its
+    /// conflict target and the SET and WHERE of its DO UPDATE read the
+    /// columns of that table, the row `excluded`, which has these columns
+    /// too, and NEW and OLD.
+    fn upsert(&self, upsert: &ast::Upsert, table_name: &str) -> Result<Option<String>> {
+        let rules = self.resolver.schema().ident_rules();
+        let table_columns = self.table_columns(table_name, None).unwrap_or_default();
+        let mut visible_columns: Vec<VisibleColumn> = table_columns
+            .iter()
+            .map(|column| VisibleColumn::qualified("excluded", column))
+            .collect();
+        visible_columns.extend(with_qualified_names(
+            table_columns,
+            &normalize_ident(rules, table_name),
+        ));
+        let target_exprs = upsert.index.iter().flat_map(|index| {
+            index
+                .targets
+                .iter()
+                .map(|target| target.expr.as_ref())
+                .chain(index.where_clause.as_deref())
+        });
+        let update_exprs = match &upsert.do_clause {
+            ast::UpsertDo::Set { sets, where_clause } => sets
+                .iter()
+                .map(|set| set.expr.as_ref())
+                .chain(where_clause.as_deref())
+                .collect(),
+            ast::UpsertDo::Nothing => Vec::new(),
+        };
+        for expr in target_exprs.chain(update_exprs) {
+            if let Some(bad) = self.expr(expr, &visible_columns)? {
+                return Ok(Some(bad));
+            }
+        }
+        Ok(None)
+    }
+
     fn one_select(
         &self,
         one_select: &ast::OneSelect,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
     ) -> Result<Option<String>> {
         match one_select {
             ast::OneSelect::Select {
@@ -4815,16 +5852,28 @@ impl DropColumnCheck<'_> {
                 window_clause,
                 distinctness,
             } => {
-                let local_visible_columns = merge_column_lists(
-                    outer_visible_columns,
-                    &from
-                        .as_ref()
-                        .map(|from| self.columns_visible_in_from(from))
-                        .unwrap_or_default(),
-                );
+                let scope = self.clause_scope(outer_visible_columns, &[], &[], from.as_ref());
+                // As in SQLite's lookupName, a name in the clauses after the
+                // result columns that no FROM item has can name an alias of a
+                // result column. A name in a result column cannot.
+                let aliases = self.clause_aliases(columns)?;
+                let alias_visible_columns = scope.with_aliases(&aliases.names);
+                let local_visible_columns = scope.names;
+                // As in SQLite's resolveSelectStep, a GROUP BY term names no
+                // column of a SELECT around it.
+                let group_by_visible_columns = self
+                    .clause_scope(&[], &[], &[], from.as_ref())
+                    .with_aliases(&aliases.names);
 
                 if let Some(from_clause) = from {
-                    if let Some(bad) = self.joined_tables(from_clause, outer_visible_columns)? {
+                    if let Some(bad) = self.joined_tables(
+                        from_clause,
+                        outer_visible_columns,
+                        Some(&aliases),
+                        &alias_visible_columns,
+                        &[],
+                        &[],
+                    )? {
                         return Ok(Some(bad));
                     }
                 }
@@ -4838,7 +5887,9 @@ impl DropColumnCheck<'_> {
                 }
 
                 if let Some(where_clause) = where_clause {
-                    if let Some(bad) = self.expr(where_clause, &local_visible_columns)? {
+                    if let Some(bad) =
+                        self.clause_expr(where_clause, &alias_visible_columns, &aliases)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -4854,12 +5905,16 @@ impl DropColumnCheck<'_> {
 
                 if let Some(group_by) = group_by {
                     for expr in &group_by.exprs {
-                        if let Some(bad) = self.expr(expr, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(expr, &group_by_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
                     if let Some(having) = &group_by.having {
-                        if let Some(bad) = self.expr(having, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(having, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
@@ -4867,15 +5922,23 @@ impl DropColumnCheck<'_> {
 
                 for window in window_clause {
                     for partition in &window.window.partition_by {
-                        if let Some(bad) = self.expr(partition, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(partition, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
                     for order in &window.window.order_by {
-                        if let Some(bad) = self.expr(&order.expr, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(&order.expr, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
+                }
+
+                if let Some(bad) = self.aggregate_alias_in_group_by(one_select)? {
+                    return Ok(Some(bad));
                 }
             }
             ast::OneSelect::Values(rows) => {
@@ -4892,80 +5955,625 @@ impl DropColumnCheck<'_> {
         Ok(None)
     }
 
+    /// The result aliases of a SELECT with the result columns `columns`, for
+    /// a check of its clauses after the result columns, see [ClauseAliases].
+    fn clause_aliases<'c>(&self, columns: &'c [ast::ResultColumn]) -> Result<ClauseAliases<'c>> {
+        let rules = self.resolver.schema().ident_rules();
+        let mut aliases = ClauseAliases::default();
+        for column in columns {
+            let ast::ResultColumn::Expr(expr, Some(alias)) = column else {
+                continue;
+            };
+            if !alias.is_explicit() {
+                continue;
+            }
+            let name = normalize_ident(rules, alias.name().as_str());
+            if has_window_function(expr)? {
+                aliases.windows.push((name, alias.name()));
+            } else {
+                aliases.names.push(name);
+            }
+        }
+        Ok(aliases)
+    }
+
+    /// [Self::expr] for a clause of a SELECT after its result columns, which
+    /// can name the aliases `aliases.names` of the SELECT. As SQLite's
+    /// lookupName finds a name that no FROM item of the SELECT has among its
+    /// aliases, a name of an alias of a window function there, also in a
+    /// subquery of the clause, is a misuse of the alias.
+    fn clause_expr(
+        &self,
+        expr: &ast::Expr,
+        visible_columns: &[VisibleColumn],
+        aliases: &ClauseAliases,
+    ) -> Result<Option<String>> {
+        let rules = self.resolver.schema().ident_rules();
+        let bad = self.expr(expr, visible_columns)?;
+        let window = bad
+            .as_deref()
+            .and_then(|bad| bad.strip_prefix("no such column: "))
+            .and_then(|name| {
+                let name = normalize_ident(rules, name);
+                aliases.windows.iter().find(|(window, _)| *window == name)
+            });
+        Ok(match window {
+            Some((_, alias)) => Some(format!(
+                "misuse of aliased window function {}",
+                alias.as_str()
+            )),
+            None => bad,
+        })
+    }
+
+    /// The error of a GROUP BY term of `one_select` that names the alias of
+    /// an aggregate, as SQLite finds it: after it reads the alias, it
+    /// refuses a term with an aggregate. A FROM item of the SELECT comes
+    /// before the aliases, so the term names an alias only when no FROM item
+    /// has the column. SQLite's parser drops the parentheses around the
+    /// name, but not a COLLATE.
+    fn aggregate_alias_in_group_by(&self, one_select: &ast::OneSelect) -> Result<Option<String>> {
+        let ast::OneSelect::Select {
+            columns,
+            from,
+            group_by: Some(group_by),
+            ..
+        } = one_select
+        else {
+            return Ok(None);
+        };
+        let rules = self.resolver.schema().ident_rules();
+        let from_columns = from
+            .as_ref()
+            .map(|from| self.columns_visible_in_from(from))
+            .unwrap_or_default();
+        for term in &group_by.exprs {
+            let (ast::Expr::Id(name) | ast::Expr::Name(name)) = unwrap_parens(term)? else {
+                continue;
+            };
+            let name = normalize_ident(rules, name.as_str());
+            if from_columns.contains(&VisibleColumn::bare(name.clone())) {
+                continue;
+            }
+            // SQLite reads the first alias with the name.
+            let aliased = columns.iter().find_map(|column| match column {
+                ast::ResultColumn::Expr(expr, Some(alias))
+                    if alias.is_explicit()
+                        && crate::schema::ident::same(rules, alias.name().as_str(), &name) =>
+                {
+                    Some(expr)
+                }
+                _ => None,
+            });
+            if let Some(expr) = aliased {
+                if self.has_aggregate(expr)? {
+                    return Ok(Some(
+                        "aggregate functions are not allowed in the GROUP BY clause".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `expr` calls an aggregate function outside its subqueries
+    /// and window functions, so that SQLite gives it EP_Agg.
+    fn has_aggregate(&self, expr: &ast::Expr) -> Result<bool> {
+        let mut found = false;
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            let (name, arg_count, filter_over) = match e {
+                ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {
+                    return Ok(WalkControl::SkipChildren)
+                }
+                ast::Expr::FunctionCall {
+                    name,
+                    distinctness: _distinctness,
+                    args,
+                    order_by: _order_by,
+                    within_group: _within_group,
+                    filter_over,
+                    schema_expr: _schema_expr,
+                } => (name, args.len(), filter_over),
+                ast::Expr::FunctionCallStar {
+                    name,
+                    filter_over,
+                    schema_expr: _schema_expr,
+                } => (name, 0, filter_over),
+                _ => return Ok(WalkControl::Continue),
+            };
+            if filter_over.over_clause.is_none()
+                && self
+                    .resolver
+                    .resolve_function(name.as_str(), arg_count)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|func| func.is_aggregate())
+            {
+                found = true;
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(found)
+    }
+
+    /// Checks the FROM items of `from_clause`. Its subqueries and ON clauses
+    /// see `outer_visible_columns`, the columns of the query around the
+    /// SELECT of the clause. As SQLite reads an ON term as a part of the
+    /// WHERE clause, the ON clauses also see the columns of each item of the
+    /// list, also of an item after their join, without a name that two items
+    /// have (see [Self::clause_scope]), and the result aliases `aliases` of the
+    /// SELECT, if any. The arguments of its table-valued functions see
+    /// `table_call_visible_columns`. The ON clauses and the USING clauses
+    /// also read `left_of_first`, the columns of the items before the clause,
+    /// as the table of an UPDATE, which its subqueries do not see.
+    /// `left_rowid_names` are the names of `left_of_first` that name only a
+    /// row id, see [Self::table_rowid_names].
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
-        outer_visible_columns: &[String],
+        outer_visible_columns: &[VisibleColumn],
+        aliases: Option<&ClauseAliases>,
+        table_call_visible_columns: &[VisibleColumn],
+        left_of_first: &[VisibleColumn],
+        left_rowid_names: &[&str],
     ) -> Result<Option<String>> {
-        let mut visible_columns = outer_visible_columns.to_vec();
+        let on_scope = self.clause_scope(
+            outer_visible_columns,
+            left_of_first,
+            left_rowid_names,
+            Some(from_clause),
+        );
+        self.list_items(
+            from_clause,
+            outer_visible_columns,
+            aliases,
+            table_call_visible_columns,
+            left_of_first,
+            &on_scope,
+        )
+    }
 
-        if let Some(bad) = self.select_table(&from_clause.select)? {
+    /// [Self::joined_tables] for `from_clause`, a FROM list, or a group in
+    /// parentheses that is a part of one ([FromGroup::PartOfList]). The ON
+    /// clauses see the names of `on_scope`, the scope of that list.
+    fn list_items(
+        &self,
+        from_clause: &ast::FromClause,
+        outer_visible_columns: &[VisibleColumn],
+        aliases: Option<&ClauseAliases>,
+        table_call_visible_columns: &[VisibleColumn],
+        left_of_first: &[VisibleColumn],
+        on_scope: &FromScope,
+    ) -> Result<Option<String>> {
+        let bad = match (
+            super::expand::from_group(&from_clause.select, true),
+            from_clause.select.as_ref(),
+        ) {
+            (Some(super::expand::FromGroup::PartOfList), ast::SelectTable::Sub(group, _)) => self
+                .list_items(
+                group,
+                outer_visible_columns,
+                aliases,
+                table_call_visible_columns,
+                left_of_first,
+                on_scope,
+            )?,
+            (_, first) => {
+                self.select_table(first, outer_visible_columns, table_call_visible_columns)?
+            }
+        };
+        if let Some(bad) = bad {
             return Ok(Some(bad));
         }
-        visible_columns = merge_column_lists(
-            &visible_columns,
-            &self.select_table_visible_columns(&from_clause.select),
-        );
+        let first_columns = self.select_table_visible_columns(&from_clause.select);
+        // The columns of the items on the left of each join, for its USING
+        // clause. None when the check does not know the columns of one of
+        // them: an item has at least one column.
+        let mut left_columns =
+            (!first_columns.is_empty()).then(|| merge_column_lists(left_of_first, &first_columns));
 
         for join in &from_clause.joins {
-            if let Some(bad) = self.select_table(&join.table)? {
+            if let Some(bad) = self.select_table(
+                &join.table,
+                outer_visible_columns,
+                table_call_visible_columns,
+            )? {
                 return Ok(Some(bad));
             }
             let join_visible_columns = self.select_table_visible_columns(&join.table);
-            let on_visible_columns = merge_column_lists(&visible_columns, &join_visible_columns);
-            if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                if let Some(bad) = self.expr(expr, &on_visible_columns)? {
+            if let (Some(ast::JoinConstraint::Using(names)), Some(left), false) = (
+                &join.constraint,
+                &left_columns,
+                join_visible_columns.is_empty(),
+            ) {
+                if let Some(bad) = self.using_column_error(names, left, &join_visible_columns) {
                     return Ok(Some(bad));
                 }
             }
-            visible_columns = on_visible_columns;
+            if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
+                let bad = match aliases {
+                    Some(aliases) => {
+                        self.clause_expr(expr, &on_scope.with_aliases(&aliases.names), aliases)?
+                    }
+                    None => self.expr(expr, &on_scope.names)?,
+                };
+                if let Some(bad) = bad {
+                    return Ok(Some(bad));
+                }
+            }
+            left_columns = left_columns
+                .filter(|_| !join_visible_columns.is_empty())
+                .map(|left| merge_column_lists(&left, &join_visible_columns));
         }
 
         Ok(None)
     }
 
-    fn select_table(&self, select_table: &ast::SelectTable) -> Result<Option<String>> {
+    /// The error of a USING clause with the names `names` when the items on
+    /// the left of the join, with the columns `left`, or the joined item,
+    /// with the columns `right`, have no column of one of these names, as
+    /// SQLite's sqlite3ProcessJoin finds it.
+    fn using_column_error(
+        &self,
+        names: &[ast::Name],
+        left: &[VisibleColumn],
+        right: &[VisibleColumn],
+    ) -> Option<String> {
+        let rules = self.resolver.schema().ident_rules();
+        names
+            .iter()
+            .find(|name| {
+                let name = VisibleColumn::bare(normalize_ident(rules, name.as_str()));
+                !left.contains(&name) || !right.contains(&name)
+            })
+            .map(|name| {
+                format!(
+                    "cannot join using column {} - column not present in both tables",
+                    name.as_str()
+                )
+            })
+    }
+
+    fn select_table(
+        &self,
+        select_table: &ast::SelectTable,
+        outer_visible_columns: &[VisibleColumn],
+        table_call_visible_columns: &[VisibleColumn],
+    ) -> Result<Option<String>> {
         match select_table {
-            ast::SelectTable::Select { select, .. } => self.select(select, &[]),
-            ast::SelectTable::Sub(from_clause, _) => self.joined_tables(from_clause, &[]),
+            // As in SQLite, a subquery in FROM sees the columns of the query
+            // around its SELECT, but not the other FROM items of that SELECT.
+            ast::SelectTable::Select { select, .. } => self.select(select, outer_visible_columns),
+            // A group in parentheses is a SELECT of its own, whose ON terms
+            // do not see the result aliases of the SELECT around it.
+            ast::SelectTable::Sub(from_clause, _) => self.joined_tables(
+                from_clause,
+                outer_visible_columns,
+                None,
+                table_call_visible_columns,
+                &[],
+                &[],
+            ),
+            // As in SQLite, the arguments of a table-valued function see the
+            // FROM items of its SELECT and the aliases of its result columns.
             ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
-                    if let Some(bad) = self.expr(arg, &[])? {
+                    if let Some(bad) = self.expr(arg, table_call_visible_columns)? {
                         return Ok(Some(bad));
                     }
                 }
                 Ok(None)
             }
-            ast::SelectTable::Table(..) => Ok(None),
+            ast::SelectTable::Table(name, ..) => self.read_error_of_table(name),
         }
     }
 
-    fn columns_visible_in_from(&self, from_clause: &ast::FromClause) -> Vec<String> {
-        let mut visible_columns = self.select_table_visible_columns(&from_clause.select);
-        for join in &from_clause.joins {
-            visible_columns = merge_column_lists(
-                &visible_columns,
-                &self.select_table_visible_columns(&join.table),
-            );
+    /// The error of a FROM item with the name `name`: the error of the CTE
+    /// that it reads, see [Self::read_error_of_cte], else the error of the
+    /// view that it reads, see [Self::read_error_of_view].
+    fn read_error_of_table(&self, name: &ast::QualifiedName) -> Result<Option<String>> {
+        match self.read_error_of_cte(name) {
+            Some(bad) => Ok(Some(bad)),
+            None => self.read_error_of_view(name),
         }
-        visible_columns
     }
 
-    fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<String> {
+    /// The error of a FROM item with the name `name` when it reads a CTE of a
+    /// WITH clause around the check, see [CteScope::read_errors].
+    fn read_error_of_cte(&self, name: &ast::QualifiedName) -> Option<String> {
+        if name.namespace.is_some() {
+            return None;
+        }
+        let name = normalize_ident(self.resolver.schema().ident_rules(), name.name.as_str());
+        let ctes = self.ctes.borrow();
+        let scope = ctes
+            .iter()
+            .rev()
+            .find(|scope| scope.names.contains(&name))?;
+        let index = scope.names.iter().position(|cte| *cte == name)?;
+        scope.read_errors[index].clone()
+    }
+
+    /// The error of a FROM item with the name `name` when it reads a view
+    /// whose body names a column that does not exist after the drop. As
+    /// SQLite's sqlite3ViewGetColumnNames, a statement reads the body of each
+    /// view that it reads, so it fails with the error of that body. So a
+    /// TEMP trigger that reads a TEMP view that the drop breaks stops the
+    /// drop, as on main. A CTE with the name hides the view.
+    fn read_error_of_view(&self, name: &ast::QualifiedName) -> Result<Option<String>> {
+        let table_name = name.name.as_str();
+        let name_norm = normalize_ident(self.resolver.schema().ident_rules(), table_name);
+        if name.namespace.is_none()
+            && self
+                .ctes
+                .borrow()
+                .iter()
+                .any(|scope| scope.names.contains(&name_norm))
+        {
+            return Ok(None);
+        }
+        let Some(namespace) = trigger_table_namespace(
+            self.resolver,
+            self.trigger_database_id,
+            table_name,
+            name.namespace.as_ref().map(|db_name| db_name.as_str()),
+        ) else {
+            return Ok(None);
+        };
+        let Some(view) = self.resolver.with_schema(namespace.database_id, |schema| {
+            schema.get_view(namespace.id, table_name)
+        }) else {
+            return Ok(None);
+        };
+        let key = (namespace.database_id, name_norm);
+        if let Some(bad) = self.view_read_errors.borrow().get(&key) {
+            return Ok(bad.clone());
+        }
+        self.view_read_errors.borrow_mut().insert(key.clone(), None);
+        // The body of the view has no NEW or OLD, and finds the tables of
+        // its names from the database of the view, as a trigger of that
+        // database does.
+        let body_check = DropColumnCheck {
+            owning_table_columns: None,
+            ctes: std::cell::RefCell::new(Vec::new()),
+            allow_bare_owning_columns: false,
+            altered_table_norm: self.altered_table_norm,
+            table_in_schema: self.table_in_schema,
+            post_drop_table: self.post_drop_table,
+            resolver: self.resolver,
+            trigger_database_id: namespace.database_id,
+            altered_database_id: self.altered_database_id,
+            view_read_errors: self.view_read_errors,
+        };
+        let bad = body_check.select(&view.select_stmt, &[])?;
+        self.view_read_errors.borrow_mut().insert(key, bad.clone());
+        Ok(bad)
+    }
+
+    /// The names that the clauses of a SELECT with the FROM clause `from`
+    /// see, where the queries around it see `outer_visible_columns`.
+    /// `left_of_first` are the names of an item on the left of the FROM
+    /// items, as the table of an UPDATE, which is one of the FROM items here.
+    /// `left_rowid_names` are those of its names that name only a row id,
+    /// see [Self::table_rowid_names].
+    fn clause_scope(
+        &self,
+        outer_visible_columns: &[VisibleColumn],
+        left_of_first: &[VisibleColumn],
+        left_rowid_names: &[&str],
+        from: Option<&ast::FromClause>,
+    ) -> FromScope {
+        let ambiguous = from
+            .map(|from| self.ambiguous_columns_in_from(from, left_of_first, left_rowid_names))
+            .unwrap_or_default();
+        let names = merge_column_lists(
+            &merge_column_lists(outer_visible_columns, left_of_first),
+            &from
+                .map(|from| self.columns_visible_in_from(from))
+                .unwrap_or_default(),
+        )
+        .into_iter()
+        .filter(|name| {
+            !name
+                .bare_column()
+                .is_some_and(|column| ambiguous.iter().any(|ambiguous| ambiguous == column))
+        })
+        .collect();
+        FromScope { names, ambiguous }
+    }
+
+    /// The names that read the columns of the FROM items of `from_clause`,
+    /// as the planner reads the groups in parentheses among them
+    /// ([super::expand::from_scope_items]). So in `FROM x, (t) AS k`, `k.a`
+    /// names the column `a` of `t`, and `t.a` names no column, as in SQLite.
+    fn columns_visible_in_from(&self, from_clause: &ast::FromClause) -> Vec<VisibleColumn> {
+        super::expand::from_scope_items(from_clause, from_clause.joins.len())
+            .iter()
+            .fold(Vec::new(), |visible, (item, _)| {
+                merge_column_lists(&visible, &self.select_table_visible_columns(item))
+            })
+    }
+
+    /// The names without a table name that two FROM items of `from_clause`
+    /// have, as the planner reads the groups in parentheses among them, or
+    /// an item and `left_of_first`, the names of an item on the left of the
+    /// list. As in SQLite's lookupName, such a name is ambiguous in the
+    /// SELECT of the clause, unless a USING clause or a NATURAL join merges
+    /// the columns. A name of a row id (`left_rowid_names` for
+    /// `left_of_first`, see [Self::table_rowid_names]) names a row id only
+    /// when no item has a column of the name, as SQLite's lookupName finds a
+    /// row id. So it is ambiguous only when two items have a row id and no
+    /// item has such a column.
+    fn ambiguous_columns_in_from(
+        &self,
+        from_clause: &ast::FromClause,
+        left_of_first: &[VisibleColumn],
+        left_rowid_names: &[&str],
+    ) -> Vec<String> {
+        let rules = self.resolver.schema().ident_rules();
+        // A name with a table name, as `t.a`, is no name without one.
+        let mut seen: Vec<String> = left_of_first
+            .iter()
+            .filter_map(VisibleColumn::bare_column)
+            .filter(|column| !left_rowid_names.contains(column))
+            .map(str::to_string)
+            .collect();
+        // The names of the row id of each item that has one.
+        let mut rowid_names: Vec<&str> = left_rowid_names.to_vec();
+        let mut ambiguous: Vec<String> = Vec::new();
+        for (item, join) in super::expand::from_scope_items(from_clause, from_clause.joins.len()) {
+            let item_rowid_names = self.item_rowid_names(&item);
+            // The names of the columns of the item, without the names with a
+            // table name that the check adds, as `t.a`.
+            let columns: Vec<String> = self
+                .select_table_visible_columns(&item)
+                .iter()
+                .filter_map(VisibleColumn::bare_column)
+                .filter(|column| !item_rowid_names.contains(column))
+                .map(str::to_string)
+                .collect();
+            rowid_names.extend(item_rowid_names);
+            let natural = join.is_some_and(|join| {
+                matches!(
+                    join.operator,
+                    ast::JoinOperator::TypedJoin(Some(join_type))
+                        if join_type.contains(ast::JoinType::NATURAL)
+                )
+            });
+            let using: Vec<String> = match join.and_then(|join| join.constraint.as_ref()) {
+                Some(ast::JoinConstraint::Using(names)) => names
+                    .iter()
+                    .map(|name| normalize_ident(rules, name.as_str()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for column in columns {
+                if !seen.contains(&column) {
+                    seen.push(column);
+                } else if !natural && !using.contains(&column) && !ambiguous.contains(&column) {
+                    ambiguous.push(column);
+                }
+            }
+        }
+        for name in ROWID_STRS {
+            if !seen.iter().any(|column| column == name)
+                && rowid_names
+                    .iter()
+                    .filter(|rowid_name| **rowid_name == name)
+                    .count()
+                    > 1
+            {
+                ambiguous.push(name.to_string());
+            }
+        }
+        ambiguous
+    }
+
+    /// The names of the row id of the table that `item`, a FROM item, reads,
+    /// see [Self::table_rowid_names]. Empty for a CTE, a subquery, a group in
+    /// parentheses or a table-valued function.
+    fn item_rowid_names(&self, item: &ast::SelectTable) -> Vec<&'static str> {
+        match item {
+            ast::SelectTable::Table(name, ..) if self.cte_columns(name).is_none() => self
+                .table_rowid_names(
+                    name.name.as_str(),
+                    name.namespace.as_ref().map(|name| name.as_str()),
+                ),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The names of the row id of the table `table_name`, as
+    /// [Self::table_columns] finds it, that name no column of it: rowid, oid
+    /// and _rowid_ (see [implicit_rowid_names]). Empty for a table without a
+    /// row id, a virtual table or a view.
+    fn table_rowid_names(
+        &self,
+        table_name: &str,
+        explicit_db_name: Option<&str>,
+    ) -> Vec<&'static str> {
+        let Some(namespace) = trigger_table_namespace(
+            self.resolver,
+            self.trigger_database_id,
+            table_name,
+            explicit_db_name,
+        ) else {
+            return Vec::new();
+        };
+        if namespace.database_id == self.altered_database_id
+            && crate::schema::ident::same(
+                self.resolver.schema().ident_rules(),
+                table_name,
+                self.altered_table_norm,
+            )
+        {
+            return implicit_rowid_names(self.post_drop_table).collect();
+        }
+        self.resolver
+            .with_schema(namespace.database_id, |schema| {
+                schema
+                    .get_table(namespace.id, table_name)
+                    .and_then(|table| table.btree())
+                    .map(|table| implicit_rowid_names(&table).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<VisibleColumn> {
         match select_table {
             ast::SelectTable::Table(qualified_name, alias, _) => {
-                self.qualified_table_visible_columns(qualified_name, alias.as_ref())
+                match self.cte_columns(qualified_name) {
+                    Some(columns) => {
+                        let rules = self.resolver.schema().ident_rules();
+                        let qualifier = alias.as_ref().map_or_else(
+                            || normalize_ident(rules, qualified_name.name.as_str()),
+                            |alias| normalize_ident(rules, alias.name().as_str()),
+                        );
+                        with_qualified_names(columns, &qualifier)
+                    }
+                    None => self.qualified_table_visible_columns(qualified_name, alias.as_ref()),
+                }
             }
             ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::Select { select, .. } => {
-                collect_select_output_columns(self.resolver.schema().ident_rules(), select)
+            // As in SQLite, the alias of a subquery names its columns, also
+            // when the alias is the name of a table, as `t` in `SELECT t.c
+            // FROM (SELECT c FROM u) AS t`.
+            ast::SelectTable::Select { alias, .. } => {
+                let columns = self
+                    .select_table_column_names(select_table)
+                    .unwrap_or_default();
+                match alias {
+                    Some(alias) => with_qualified_names(
+                        columns,
+                        &normalize_ident(
+                            self.resolver.schema().ident_rules(),
+                            alias.name().as_str(),
+                        ),
+                    ),
+                    None => columns.into_iter().map(VisibleColumn::bare).collect(),
+                }
             }
-            ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(
-                self.resolver.schema().ident_rules(),
-                from_clause,
-            ),
+            // A group of more items in parentheses keeps the names of its
+            // items. As in SQLite, its alias also names its columns: in `(t
+            // JOIN w) AS k`, `t.a` and `k.a` name the column `a` of `t`.
+            ast::SelectTable::Sub(from_clause, alias) => {
+                let columns = self.columns_visible_in_from(from_clause);
+                match alias {
+                    Some(alias) => {
+                        let names = self
+                            .select_table_column_names(select_table)
+                            .unwrap_or_default();
+                        let qualifier = normalize_ident(
+                            self.resolver.schema().ident_rules(),
+                            alias.name().as_str(),
+                        );
+                        merge_column_lists(&columns, &with_qualified_names(names, &qualifier))
+                    }
+                    None => columns,
+                }
+            }
         }
     }
 
@@ -4973,7 +6581,7 @@ impl DropColumnCheck<'_> {
         &self,
         qualified_name: &ast::QualifiedName,
         alias: Option<&ast::As>,
-    ) -> Vec<String> {
+    ) -> Vec<VisibleColumn> {
         let columns = self
             .table_columns(
                 qualified_name.name.as_str(),
@@ -4989,32 +6597,55 @@ impl DropColumnCheck<'_> {
             },
             |alias| normalize_ident(self.resolver.schema().ident_rules(), alias.name().as_str()),
         );
-        let mut visible = columns.clone();
-        visible.extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
+        let mut visible = with_qualified_names(columns.clone(), &qualifier);
         if alias.is_none() {
             if let Some(db_name) = &qualified_name.namespace {
                 let database =
                     normalize_ident(self.resolver.schema().ident_rules(), db_name.as_str());
                 // Without an alias, the qualifier is the name of the table.
                 visible.extend(
-                    columns
-                        .iter()
-                        .map(|column| format!("{database}.{qualifier}.{column}")),
+                    columns.iter().map(|column| {
+                        VisibleColumn::doubly_qualified(&database, &qualifier, column)
+                    }),
                 );
             }
         }
         visible
     }
 
+    /// The columns of the CTE that `name` names, when a WITH clause around
+    /// the check has a CTE with that name and `name` has no database name.
+    /// None for a CTE whose columns the view code cannot read. The check then
+    /// reads the name as the name of a table, as main did for each CTE.
+    fn cte_columns(&self, name: &ast::QualifiedName) -> Option<Vec<String>> {
+        if name.namespace.is_some() {
+            return None;
+        }
+        let rules = self.resolver.schema().ident_rules();
+        let name = normalize_ident(rules, name.name.as_str());
+        let ctes = self.ctes.borrow();
+        let scope = ctes
+            .iter()
+            .rev()
+            .find(|scope| scope.names.contains(&name))?;
+        let cte = scope.columns.as_ref()?.get(&name)?;
+        Some(
+            cte.columns
+                .iter()
+                .map(|column| normalize_ident(rules, &column.column.name))
+                .collect(),
+        )
+    }
+
     /// Checks one expression node for a column reference that does not resolve
     /// after the DROP COLUMN, and returns that reference as written.
-    fn column_ref(&self, e: &ast::Expr, valid_columns: &[String]) -> Option<String> {
+    fn column_ref(&self, e: &ast::Expr, valid_columns: &[VisibleColumn]) -> Option<String> {
         let owning_table_columns = &self.owning_table_columns;
         let allow_bare_owning_columns = self.allow_bare_owning_columns;
         match e {
             ast::Expr::Id(col) | ast::Expr::Name(col) => {
                 let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
-                let is_visible = valid_columns.contains(&col_norm)
+                let is_visible = valid_columns.contains(&VisibleColumn::bare(col_norm.clone()))
                     || (allow_bare_owning_columns
                         && owning_table_columns
                             .as_ref()
@@ -5040,14 +6671,12 @@ impl DropColumnCheck<'_> {
                         }
                     }
                 } else {
-                    let qualified_col = format!("{ns_norm}.{col_norm}");
-                    if valid_columns.contains(&qualified_col) {
+                    if valid_columns.contains(&VisibleColumn::qualified(&ns_norm, &col_norm)) {
                         return None;
                     }
-                    let qualifier_prefix = format!("{ns_norm}.");
                     if valid_columns
                         .iter()
-                        .any(|valid| valid.starts_with(&qualifier_prefix))
+                        .any(|valid| valid.has_qualifier(None, &ns_norm))
                     {
                         return Some(format!("{ns}.{col}"));
                     }
@@ -5066,14 +6695,16 @@ impl DropColumnCheck<'_> {
                 let table_norm =
                     normalize_ident(self.resolver.schema().ident_rules(), table_name.as_str());
                 let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
-                let qualifier_prefix = format!("{database_norm}.{table_norm}.");
-                let qualified_col = format!("{qualifier_prefix}{col_norm}");
-                if valid_columns.contains(&qualified_col) {
+                if valid_columns.contains(&VisibleColumn::doubly_qualified(
+                    &database_norm,
+                    &table_norm,
+                    &col_norm,
+                )) {
                     return None;
                 }
                 if valid_columns
                     .iter()
-                    .any(|valid| valid.starts_with(&qualifier_prefix))
+                    .any(|valid| valid.has_qualifier(Some(&database_norm), &table_norm))
                 {
                     return Some(format!("{db_name}.{table_name}.{col}"));
                 }
@@ -5089,8 +6720,24 @@ impl DropColumnCheck<'_> {
         None
     }
 
-    /// Gets the column names of a table, from the post-drop table if it is the
-    /// altered table.
+    /// The names that read the columns of `tbl_name`, the table of an UPDATE
+    /// or DELETE of the trigger, as `a` and `t.a`. As in SQLite's
+    /// lookupName, a name such as `t.a` in a subquery names the column of
+    /// the table also when a FROM item of the subquery is named `t` and has
+    /// no column `a`.
+    fn command_table_visible_columns(&self, tbl_name: &ast::Name) -> Vec<VisibleColumn> {
+        self.table_columns(tbl_name.as_str(), None)
+            .map(|columns| {
+                with_qualified_names(
+                    columns,
+                    &normalize_ident(self.resolver.schema().ident_rules(), tbl_name.as_str()),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// Gets the column names of a table or view, from the post-drop table if
+    /// it is the altered table, also in the bodies of views.
     fn table_columns(
         &self,
         table_name: &str,
@@ -5098,6 +6745,7 @@ impl DropColumnCheck<'_> {
     ) -> Option<Vec<String>> {
         let DropColumnCheck {
             altered_table_norm,
+            table_in_schema,
             post_drop_table,
             resolver,
             trigger_database_id,
@@ -5114,45 +6762,141 @@ impl DropColumnCheck<'_> {
                 altered_table_norm,
             )
         {
-            Some(referenceable_column_names(post_drop_table))
-        } else {
-            resolver.with_schema(lookup_namespace.database_id, |s| {
-                s.get_table(lookup_namespace.id, table_name)
-                    .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+            return Some(referenceable_column_names(post_drop_table));
+        }
+        let table_columns = resolver.with_schema(lookup_namespace.database_id, |s| {
+            s.get_table(lookup_namespace.id, table_name)
+                .map(|t| match t.btree() {
+                    Some(bt) => referenceable_column_names(&bt),
+                    // A virtual table, also a table-valued function such as
+                    // json_each, gives all its columns, also the hidden ones,
+                    // as in SQLite.
+                    None => t
+                        .columns()
+                        .iter()
+                        .map(|column| normalize_ident(s.ident_rules(), &column.name))
+                        .collect(),
+                })
+        });
+        // A view gives the columns of its body, where the altered table has
+        // the columns after the drop, also through other views.
+        table_columns.or_else(|| {
+            let views = crate::schema::view::ViewBodyColumns::default();
+            with_source_schemas(resolver, lookup_namespace.database_id, |schemas| {
+                let schemas =
+                    schemas.with_altered_table(table_in_schema, post_drop_table.columns(), &views);
+                let view = schemas.schema().get_view(lookup_namespace.id, table_name)?;
+                let names = |columns: &[crate::schema::Column]| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            normalize_ident(resolver.schema().ident_rules(), &column.name)
+                        })
+                        .collect()
+                };
+                // When the code cannot read the columns of the body, the
+                // view keeps the columns that it has.
+                Some(
+                    crate::schema::view::columns_of_view(lookup_namespace.id, &view, schemas)
+                        .map_or_else(|_| names(&view.columns), |columns| names(&columns)),
+                )
             })
-        }
+        })
     }
 }
 
-fn collect_select_output_columns(rules: &dyn IdentRules, select: &ast::Select) -> Vec<String> {
-    collect_one_select_output_columns(rules, &select.body.select)
+/// The names that the clauses of a SELECT, or of an UPDATE with a FROM
+/// clause, see, as [DropColumnCheck::clause_scope] finds them.
+struct FromScope {
+    /// The names of the FROM items and of the queries around, without the
+    /// names in `ambiguous`.
+    names: Vec<VisibleColumn>,
+    /// The names without a table name that two FROM items have. As in
+    /// SQLite's lookupName, such a name is ambiguous in the SELECT and in its
+    /// subqueries that do not have it, also when a query around them has it.
+    /// So it names no column there.
+    ambiguous: Vec<String>,
 }
 
-fn collect_from_clause_output_columns(
-    rules: &dyn IdentRules,
-    from_clause: &ast::FromClause,
-) -> Vec<String> {
-    collect_select_table_visible_columns_from_output(rules, &from_clause.select)
-}
-
-fn collect_select_table_visible_columns_from_output(
-    rules: &dyn IdentRules,
-    select_table: &ast::SelectTable,
-) -> Vec<String> {
-    match select_table {
-        ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
-        ast::SelectTable::Select { select, .. } => collect_select_output_columns(rules, select),
-        ast::SelectTable::Sub(from_clause, _) => {
-            collect_from_clause_output_columns(rules, from_clause)
-        }
+impl FromScope {
+    /// The names that a clause that can name the result aliases `aliases`
+    /// sees, as WHERE or an ON term. SQLite's lookupName reads an alias only
+    /// for a name that no FROM item has, so an alias does not make an
+    /// ambiguous name visible.
+    fn with_aliases(&self, aliases: &[String]) -> Vec<VisibleColumn> {
+        let aliases: Vec<VisibleColumn> = aliases
+            .iter()
+            .filter(|alias| !self.ambiguous.contains(alias))
+            .cloned()
+            .map(VisibleColumn::bare)
+            .collect();
+        merge_column_lists(&self.names, &aliases)
     }
 }
 
-fn collect_one_select_output_columns(
-    rules: &dyn IdentRules,
-    one_select: &ast::OneSelect,
-) -> Vec<String> {
-    crate::schema::alter_table::output_column_aliases(rules, one_select)
+/// A name that reads a column in the DROP COLUMN check of a trigger, with
+/// its parts normalized: `a`, `t.a` or `main.t.a`. The parts stay apart, so
+/// the name `[t.a]` of a column named `t.a` is not the name `t.a` of the
+/// column `a` of the table `t`.
+#[derive(Clone, PartialEq, Eq)]
+struct VisibleColumn {
+    /// The database name of a name such as `main.t.a`. Only a name with a
+    /// table qualifier has one.
+    database: Option<String>,
+    /// The table qualifier of a name such as `t.a` or `main.t.a`.
+    table: Option<String>,
+    column: String,
+}
+
+impl VisibleColumn {
+    fn bare(column: String) -> Self {
+        Self {
+            database: None,
+            table: None,
+            column,
+        }
+    }
+
+    fn qualified(table: &str, column: &str) -> Self {
+        Self {
+            database: None,
+            table: Some(table.to_string()),
+            column: column.to_string(),
+        }
+    }
+
+    fn doubly_qualified(database: &str, table: &str, column: &str) -> Self {
+        Self {
+            database: Some(database.to_string()),
+            table: Some(table.to_string()),
+            column: column.to_string(),
+        }
+    }
+
+    /// The column name of a name without a table qualifier.
+    fn bare_column(&self) -> Option<&str> {
+        self.table.is_none().then_some(self.column.as_str())
+    }
+
+    /// Whether the name has the table qualifier `table`, and the database
+    /// name `database`.
+    fn has_qualifier(&self, database: Option<&str>, table: &str) -> bool {
+        self.table.as_deref() == Some(table) && self.database.as_deref() == database
+    }
+}
+
+/// `columns`, the names of the columns of a FROM item, and each of them with
+/// the qualifier `qualifier`, as `t.a`: the names that read these columns.
+fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<VisibleColumn> {
+    let qualified: Vec<VisibleColumn> = columns
+        .iter()
+        .map(|column| VisibleColumn::qualified(qualifier, column))
+        .collect();
+    columns
+        .into_iter()
+        .map(VisibleColumn::bare)
+        .chain(qualified)
+        .collect()
 }
 
 fn trigger_table_namespace(
@@ -5169,8 +6913,11 @@ fn trigger_table_namespace(
             ))
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
+        // As in SQLite, a TEMP table or view hides a table or view of main
+        // with the same name.
         if resolver.with_schema(crate::TEMP_DB_ID, |s| {
             s.get_table(NamespaceId::ROOT, table_name).is_some()
+                || s.get_view(NamespaceId::ROOT, table_name).is_some()
         }) {
             Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
         } else {
@@ -5189,14 +6936,20 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
         .iter()
         .map(|c| normalize_ident(table.name.rules(), &c.name))
         .collect();
-    if table.has_rowid {
-        for rowid_name in ROWID_STRS {
-            if !names.iter().any(|name| name == rowid_name) {
-                names.push(rowid_name.to_string());
-            }
-        }
-    }
+    names.extend(implicit_rowid_names(table).map(str::to_string));
     names
+}
+
+/// The implicit names of the row id of `table`, when it has one: rowid, oid
+/// and _rowid_, without the names of its columns.
+fn implicit_rowid_names(table: &BTreeTable) -> impl Iterator<Item = &'static str> + '_ {
+    ROWID_STRS.into_iter().filter(move |rowid_name| {
+        table.has_rowid
+            && !table
+                .columns()
+                .iter()
+                .any(|column| normalize_ident(table.name.rules(), &column.name) == *rowid_name)
+    })
 }
 
 fn resolve_trigger_command_table_for_alter(
@@ -5221,7 +6974,34 @@ fn resolve_trigger_command_table_for_alter(
     }
 }
 
-fn merge_column_lists(left: &[String], right: &[String]) -> Vec<String> {
+/// Whether `expr` calls a window function outside its subqueries, so that
+/// SQLite gives it EP_Win.
+fn has_window_function(expr: &ast::Expr) -> Result<bool> {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        match e {
+            ast::Expr::Exists(_) | ast::Expr::Subquery(_) => Ok(WalkControl::SkipChildren),
+            ast::Expr::InSelect {
+                lhs,
+                not: _not,
+                rhs: _rhs,
+            } => {
+                // The left side of IN is outside the subquery.
+                found |= has_window_function(lhs)?;
+                Ok(WalkControl::SkipChildren)
+            }
+            ast::Expr::FunctionCall { filter_over, .. }
+            | ast::Expr::FunctionCallStar { filter_over, .. } => {
+                found |= filter_over.over_clause.is_some();
+                Ok(WalkControl::Continue)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(found)
+}
+
+fn merge_column_lists(left: &[VisibleColumn], right: &[VisibleColumn]) -> Vec<VisibleColumn> {
     let mut result = left.to_vec();
     for col in right {
         if !result.contains(col) {
