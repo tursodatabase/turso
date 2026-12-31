@@ -1234,11 +1234,7 @@ fn build_order_by_key_info(
 }
 
 /// Evaluate a frame-offset expression into `reg`, then emit the runtime
-/// non-negative check. A non-constant offset (a per-row column
-/// reference, say) is loaded as NULL rather than evaluated, mirroring
-/// SQLite's substitution at `window.c:1166-1171`: the check then rejects
-/// it, but only once a partition is actually processed — a statement
-/// over an empty table never evaluates the offset and never errors.
+/// non-negative check.
 ///
 /// `computed` is the register that already holds the offset when the dialect computed and
 /// checked it before the first row ([emit_computed_frame_offsets]). It is copied from there.
@@ -1259,22 +1255,14 @@ fn emit_frame_offset(
         });
         return Ok(());
     }
-    let is_constant = is_constant_frame_offset(expr, resolver)?;
-    if is_constant {
-        translate_expr_no_constant_opt(
-            program,
-            Some(&plan.table_references),
-            expr,
-            reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
-    } else {
-        program.emit_insn(Insn::Null {
-            dest: reg,
-            dest_end: None,
-        });
-    }
+    translate_expr_no_constant_opt(
+        program,
+        Some(&plan.table_references),
+        expr,
+        reg,
+        resolver,
+        NoConstantOptReason::RegisterReuse,
+    )?;
     let window = plan.window.as_ref().expect("missing window");
     let integer_only = match window.frame.mode {
         crate::ast::FrameMode::Range => false,
@@ -1282,32 +1270,6 @@ fn emit_frame_offset(
     };
     emit_window_check_offset(program, reg, integer_only, pos);
     Ok(())
-}
-
-/// SQLite uses a stricter constant-expression rule for frame offsets than it
-/// uses for normal constant folding. In particular, function calls and the
-/// current-time keywords are rejected even when they are deterministic or sit
-/// in a CASE branch that cannot run.
-fn is_constant_frame_offset(expr: &Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    use crate::translate::optimizer::Optimizable;
-
-    if !expr.is_constant(resolver) {
-        return Ok(false);
-    }
-
-    let mut allowed = true;
-    walk_expr(expr, &mut |node| {
-        if matches!(
-            node,
-            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
-        ) || matches!(node, Expr::Literal(literal) if literal.varies_between_statements())
-        {
-            allowed = false;
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(allowed)
 }
 
 /// Emit a runtime check that the frame-offset register holds a

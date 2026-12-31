@@ -326,3 +326,22 @@ matrix nested-json-through-moving-frames {
     WINDOW w AS (ORDER BY k $mode BETWEEN $frame $exclude)
     ORDER BY id;
 }
+
+# Which offsets are constants. SQLite replaces the others with NULL before it
+# looks up names. The NULL is an error only when the table has rows.
+setup offsets {
+    CREATE TABLE rows3(a);
+    INSERT INTO rows3 VALUES (1), (2), (3);
+    CREATE TABLE no_rows(a);
+}
+
+@setup offsets
+@var mode { ROWS | RANGE | GROUPS }
+@var table { rows3 | no_rows }
+@var offset { 1 | +1 | -1 | (1 + 1) | ~(-2) | (NOT 0) | 1.0 | '1' | x'31' | NULL | TRUE | (1 BETWEEN 0 AND 2) | CASE WHEN 1 THEN 1 END | CAST('1' AS INTEGER) | (1 COLLATE NOCASE) | (1 IN (1, 2)) | (1 IS NOT NULL) | (1 ISNULL) | ((1, 2) = (1, 2)) | a | "1" | nosuch | t.a | abs(1) | nosuch(1) | sum(a) | CURRENT_TIME | ('a' LIKE 'a') | ('a' GLOB 'a') | ('a' REGEXP 'a') | ('a' MATCH 'a') | ('[1]' -> 0) | ('[1]' ->> 0) | (1 + ('a' LIKE 'a')) | RAISE(IGNORE) | (SELECT 1) | (SELECT t.a) | (SELECT nosuch) | EXISTS (SELECT 1) | (1 IN (SELECT 1)) }
+matrix frame-offset-constant {
+    SELECT a, sum(a) OVER (ORDER BY a $mode $offset PRECEDING), count(*) OVER w
+    FROM $table AS t
+    WINDOW w AS (ORDER BY a $mode BETWEEN CURRENT ROW AND $offset FOLLOWING)
+    ORDER BY a;
+}
