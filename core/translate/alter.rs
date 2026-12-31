@@ -2093,9 +2093,13 @@ fn translate_add_constraint(
             )?);
             // As for CREATE TABLE, the dialect decides what to do with a
             // foreign key if its parent table or columns cannot be its key.
-            dialect.checks().check_foreign_key_target(&|| {
-                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
-            })?;
+            dialect.checks().check_foreign_key_target(
+                resolver.schema(),
+                &fk,
+                &btree,
+                false,
+                namespace.id,
+            )?;
             schema::check_references_privilege(&fk, database_id, resolver, connection)?;
             // PostgreSQL checks the privilege before the types.
             resolver.with_schema(database_id, |s| {

@@ -1,8 +1,8 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
 use super::Refusal;
-use crate::namespace::NamespaceRef;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index};
+use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::{BTreeTable, ForeignKey, Index, Schema};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
@@ -47,18 +47,20 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Refuses a foreign key of a new table whose target cannot be its
-    /// parent key. `problem` finds what is wrong with the table or columns
-    /// that the foreign key references, or None when nothing is. It looks
-    /// the target up in the schema, so a dialect that accepts every target
-    /// does not call it.
+    /// Refuses the foreign key `key` of `table`, of `namespace`, when the table or the columns
+    /// that it references cannot be its parent key. If `table_is_new` is true, the statement
+    /// makes `table`, and `key` can reference it before `schema` has it.
     ///
     /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
     /// "foreign key mismatch" when a statement that writes the table runs
     /// with foreign keys on.
-    fn check_foreign_key_target<'a>(
+    fn check_foreign_key_target(
         &self,
-        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        schema: &Schema,
+        key: &ForeignKey,
+        table: &BTreeTable,
+        table_is_new: bool,
+        namespace: NamespaceId,
     ) -> Result<()>;
 
     /// Checks a statement that names `table`.

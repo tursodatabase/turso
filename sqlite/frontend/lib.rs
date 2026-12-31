@@ -15,7 +15,7 @@ use turso_core::dialect::{
     DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext, SqliteCatalog,
     Visibility, SQLITE_FACTS,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SqliteTriggerData, Trigger};
+use turso_core::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::{
@@ -348,9 +348,13 @@ impl DialectChecks for SqliteDialect {
 
     /// SQLite accepts every foreign key target, without looking it up. A
     /// write with foreign keys on then fails with "foreign key mismatch".
-    fn check_foreign_key_target<'a>(
+    fn check_foreign_key_target(
         &self,
-        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        _schema: &Schema,
+        _key: &ForeignKey,
+        _table: &BTreeTable,
+        _table_is_new: bool,
+        _namespace: NamespaceId,
     ) -> Result<()> {
         Ok(())
     }

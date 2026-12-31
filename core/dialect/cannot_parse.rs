@@ -13,7 +13,7 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SqliteTriggerData, Trigger};
+use crate::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::TriggerBodyBuilder;
@@ -325,9 +325,13 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_foreign_key_target<'a>(
+    fn check_foreign_key_target(
         &self,
-        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        _schema: &Schema,
+        _key: &ForeignKey,
+        _table: &BTreeTable,
+        _table_is_new: bool,
+        _namespace: NamespaceId,
     ) -> Result<()> {
         Ok(())
     }
