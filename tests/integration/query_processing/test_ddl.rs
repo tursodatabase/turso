@@ -1140,6 +1140,49 @@ fn view_before_the_rows_that_it_reads_gets_their_columns_at_open() {
     assert!(conn.execute("SELECT * FROM c1").is_err());
 }
 
+/// Views that read views with `*` can multiply the number of columns at each
+/// view. As in SQLite, a SELECT has at most 2000 result columns, so the load
+/// does not build a longer list of columns for a view: it keeps such a view
+/// as a view that cannot be read, and only a statement that reads it fails.
+/// The rows of the views come before the row of the table, so the load builds
+/// them after all rows.
+#[test]
+fn view_with_too_many_columns_does_not_stop_the_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_with_too_many_columns.db");
+    let star_of_16 = |view: &str, from: &str| {
+        let items: Vec<String> = (0..16).map(|i| format!("{from} x{i}")).collect();
+        format!("CREATE VIEW {view} AS SELECT * FROM {}", items.join(", "))
+    };
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            star_of_16("v3", "v2"),
+            star_of_16("v2", "v1"),
+            star_of_16("v1", "t"),
+            "CREATE TABLE t(a)".to_string(),
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM pragma_table_info('v2')");
+    assert_eq!(rows, vec![(256,)]);
+    let columns: Vec<(String,)> = conn.exec_rows("SELECT name FROM pragma_table_info('v3')");
+    assert_eq!(columns, vec![("*".into(),)]);
+    let Err(error) = conn.execute("SELECT * FROM v3") else {
+        panic!("SELECT * FROM v3 must fail");
+    };
+    assert!(
+        error.to_string().contains("too many columns in result set"),
+        "{error}"
+    );
+}
+
 /// As in SQLite, a view that cannot be read does not stop the open: only a
 /// statement that reads the view fails. After `t2` is made, the NATURAL join
 /// of `v` finds two columns named `a`. After `t4` is made again without `a`,

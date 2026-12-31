@@ -960,6 +960,12 @@ pub(super) fn extract_view_columns_with_source_names(
         }
     }
 
+    // As SQLite's selectExpander, a SELECT has at most MAX_COLUMN result
+    // columns. Views that read views with `*` can multiply the number of
+    // columns at each view, and such a view gets no list of columns.
+    if columns.len() > crate::types::MAX_COLUMN {
+        crate::bail_parse_error!("too many columns in result set");
+    }
     Ok(ViewColumnSchema { tables, columns })
 }
 
