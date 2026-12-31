@@ -846,6 +846,28 @@ expect error {
     cannot use subquery in trigger WHEN condition
 }
 
+test when-condition-with-exists {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (EXISTS (SELECT 1 FROM u)) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in trigger WHEN condition
+}
+
+test when-condition-with-in-subquery {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a IN (SELECT a FROM u)) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in trigger WHEN condition
+}
+
 # PostgreSQL types the condition before it checks the rows, so the error of
 # the type comes first.
 test when-condition-type-error-comes-before-row-check {
@@ -875,6 +897,16 @@ test when-condition-reads-column-named-new {
     CREATE TABLE t (new int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (new IS NOT NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42702
+expect error {
+    column reference "new" is ambiguous
+}
+
+test when-condition-reads-field-of-column-named-new {
+    CREATE TABLE t (a int, new int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN ((NEW).a > 0) EXECUTE FUNCTION keep_row();
 }
 @sqlstate 42702
 expect error {
@@ -936,6 +968,27 @@ expect error {
     missing FROM-clause entry for table "u"
 }
 
+test when-condition-reads-table-in-missing-schema {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (nosuch.t.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+# The names of the rows are lowercase, so the quoted name "NEW" names no row.
+test when-condition-reads-quoted-uppercase-row-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN ("NEW".a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "NEW"
+}
+
 # The rows have no schema.
 test when-condition-reads-row-with-schema {
     CREATE TABLE t (a int);
@@ -971,6 +1024,16 @@ test when-condition-with-window-function {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (row_number() OVER () > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in trigger WHEN conditions
+}
+
+test when-condition-with-window-function-of-star {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (count(*) OVER () > 0) EXECUTE FUNCTION keep_row();
 }
 @sqlstate 42P20
 expect error {
@@ -1024,6 +1087,58 @@ test when-condition-reads-whole-new-row-of-table-with-generated-column {
 @sqlstate 42P17
 expect error {
     BEFORE trigger's WHEN condition cannot reference NEW generated columns
+}
+
+test when-condition-compares-whole-rows-of-table-with-generated-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    BEFORE trigger's WHEN condition cannot reference NEW generated columns
+}
+
+# An INSERT has no OLD row and a DELETE has no NEW row. This error comes before
+# the errors for a whole row and for a system column.
+test when-condition-of-insert-trigger-reads-whole-old-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD IS NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
+}
+
+test when-condition-of-delete-trigger-reads-whole-new-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE DELETE ON t FOR EACH ROW WHEN (NEW IS NULL) EXECUTE FUNCTION keep_old();
+}
+@sqlstate 42P17
+expect error {
+    DELETE trigger's WHEN condition cannot reference NEW values
+}
+
+test when-condition-of-insert-trigger-reads-old-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD.ctid IS NOT NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
+}
+
+test when-condition-of-delete-trigger-reads-new-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE DELETE ON t FOR EACH ROW WHEN (NEW.ctid IS NOT NULL) EXECUTE FUNCTION keep_old();
+}
+@sqlstate 42P17
+expect error {
+    DELETE trigger's WHEN condition cannot reference NEW values
 }
 
 test when-condition-reads-old-generated-column {
@@ -1254,6 +1369,28 @@ test when-condition-with-in-list-that-reads-a-row {
 }
 expect {
     2
+}
+
+test when-condition-with-not-in-list-that-reads-a-row {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a NOT IN (1, NEW.b)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 0), (2, 2), (3, 0);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+
+test when-condition-of-insert-trigger-with-in-list-that-reads-old {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a IN (1, OLD.a)) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
 }
 
 # The UPDATE of ON CONFLICT fires the trigger, and its condition reads the
