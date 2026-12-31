@@ -79,6 +79,21 @@ expect {
     3|none
 }
 
+test value-with-array-subquery-that-reads-new {
+    CREATE TABLE t (tags text[]);
+    CREATE FUNCTION sort_tags() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.tags := ARRAY(SELECT DISTINCT unnest(NEW.tags) ORDER BY 1);
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER t_sort BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION sort_tags();
+    INSERT INTO t VALUES ('{b,a,b}');
+    SELECT tags FROM t;
+}
+expect {
+    {a,b}
+}
+
 # The DEFAULT is in NEW before the trigger runs, and the assignment for a
 # row does not change the DEFAULT of the next rows.
 test default-for-each-row {
