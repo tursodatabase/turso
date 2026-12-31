@@ -93,7 +93,7 @@ impl ExtensionCatalog {
             .find(|extension| extension.name == name)
     }
 
-    fn by_oid(&self, oid: i64) -> Option<&Arc<InstalledExtension>> {
+    pub(crate) fn by_oid(&self, oid: i64) -> Option<&Arc<InstalledExtension>> {
         self.by_oid.get(&oid)
     }
 
