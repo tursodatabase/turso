@@ -391,11 +391,15 @@ CREATE [ OR REPLACE ] FUNCTION name () RETURNS trigger
 
 Defines a trigger function in PL/pgSQL. When the function is created,
 tursopg compiles its body with the PL/pgSQL compiler of PostgreSQL. A body
-that does not compile gets `0A000`, because the compiler gives the message
-of its error, but not its SQLSTATE. PostgreSQL gives the error of its
-compiler, such as `42601` for a syntax error. With `check_function_bodies`
-off, PostgreSQL does not compile the body and accepts the function. tursopg
-needs the compiled body, so it compiles the body also then.
+that does not compile gets the error of the compiler, with the SQLSTATE and
+the HINT of PostgreSQL, such as `42601` for a syntax error. A body that has
+the word `DECLARE` and does not compile gets `0A000`: the compiler in tursopg
+has no catalog, so it can refuse a body that PostgreSQL compiles, such as one
+with a variable of a domain type. A body that nests too deeply for the parser
+of tursopg, such as 700 blocks in each other, also gets `0A000`. With
+`check_function_bodies` off, PostgreSQL does not compile the body and accepts
+the function. tursopg needs the compiled body, so it compiles the body also
+then, and a body that does not compile gets `0A000`.
 
 The body can only return `NEW`, `OLD` or `NULL`, and a trigger runs it (see
 `CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
@@ -405,8 +409,9 @@ a call that does not run.
 
 These are errors with SQLSTATE `0A000`:
 
-- A function in `plpgsql` that does not return `trigger`, and
-  `RETURNS SETOF trigger`.
+- A function in `plpgsql` that does not return `trigger` or that has
+  parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
+  such a function.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
   statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
 - A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`

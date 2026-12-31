@@ -4092,6 +4092,11 @@ fn parse_errors_have_the_hint_of_postgres() {
             "22025",
             r"Unicode escapes must be \uXXXX or \UXXXXXXXX.",
         ),
+        (
+            r"CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM U&'\zz'; RETURN NEW; END $$",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
     ] {
         let error = exec_err(&conn, sql);
         assert_eq!(

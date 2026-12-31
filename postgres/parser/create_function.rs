@@ -14,10 +14,11 @@ use crate::errcodes::{
 };
 use crate::names::extract_key_columns;
 use crate::pg_query;
+use crate::translator::FunctionBody;
 use crate::ParseError;
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
-    PLpgSqlFunction, VariableSetKind,
+    VariableSetKind,
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
@@ -29,11 +30,11 @@ const FUNC_MAX_ARGS: usize = 100;
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when
 /// tursopg can define the function of `stmt`, whose text is `sql`, with the
-/// tree that the PL/pgSQL compiler gives for a function in PL/pgSQL.
+/// body that the PL/pgSQL compiler gives for a function in PL/pgSQL.
 pub(crate) fn check_create_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
-) -> Result<Option<PLpgSqlFunction>, ParseError> {
+) -> Result<Option<FunctionBody>, ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
@@ -65,7 +66,7 @@ pub(crate) fn check_create_function(
     }
     let body = function_body(&options, stmt, &language)?;
     if language == "plpgsql" {
-        return check_plpgsql_function(stmt, sql, &options).map(Some);
+        return check_plpgsql_function(stmt, sql, body, &options).map(Some);
     }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
@@ -99,17 +100,22 @@ pub(crate) fn check_create_function(
 
 /// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
 /// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
-/// the text of the statement, which the PL/pgSQL compiler reads. This
-/// function refuses a body that does not compile, checks the parts of the
-/// statement around the body, and gives the tree of the compiler. The
+/// the text of the statement, which the PL/pgSQL compiler reads, and `body`
+/// is the body in it. This function checks the parts of the statement around
+/// the body, and gives the tree or the error of the compiler. The
 /// frontend checks the statements of the body when it defines the function,
 /// and checks with the typer that the function returns trigger.
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
+    body: Option<&str>,
     options: &HashMap<&str, &DefElem>,
-) -> Result<PLpgSqlFunction, ParseError> {
-    let function = crate::plpgsql::compile(sql)?;
+) -> Result<FunctionBody, ParseError> {
+    // The checks before the compiler refuse each function that tursopg cannot
+    // define whatever its body is. So the error of the compiler is always about
+    // the body: PostgreSQL makes other checks on the parameters, the result
+    // type and the options before it compiles the body.
+    //
     // The frontend checks the type itself with the typer. This check of the
     // written name comes first, so that the error names what tursopg does not
     // support before the checks of the body.
@@ -121,10 +127,43 @@ fn check_plpgsql_function(
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
+    if !stmt.parameters.is_empty() {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function with parameters",
+        ));
+    }
+    let Some(body) = body else {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function with an inline SQL body",
+        ));
+    };
     check_transform_and_window(options)?;
-    // The compiler refuses a trigger function with parameters.
     check_option_features(&stmt.options, false)?;
-    Ok(function)
+    match crate::plpgsql::compile(sql) {
+        Ok(function) => Ok(FunctionBody::Plpgsql(Box::new(function))),
+        // FIXME(pg-catalog): the compiler of libpg_query has no catalog. It takes the type of
+        // a variable that it does not find, such as a domain or an enum, for record, and a
+        // %TYPE or %ROWTYPE type for a scalar without a type. Then it can refuse a body that
+        // PostgreSQL compiles, such as `SELECT 1, 2 INTO x, y` when x has a domain type.
+        // tursopg cannot run a body with a DECLARE section. The word can also be in a comment
+        // or a string, and then the error is only less exact. A compiler that finds the types
+        // in the catalog of tursopg would give the errors of PostgreSQL.
+        Err(error) if body.to_ascii_lowercase().contains("declare") => {
+            Err(ParseError::not_supported(format!(
+                "a PL/pgSQL function with DECLARE that does not compile ({error})"
+            )))
+        }
+        Err(ParseError::Sqlstate {
+            sqlstate,
+            message,
+            hint,
+        }) => Ok(FunctionBody::PlpgsqlDoesNotCompile {
+            sqlstate,
+            message,
+            hint,
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether `stmt` writes the type trigger as its result type, as `trigger` or

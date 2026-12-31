@@ -13,18 +13,8 @@ use crate::ParseError;
 
 /// The parse tree that the PL/pgSQL compiler of PostgreSQL gives for the
 /// function of the CREATE FUNCTION statement `sql`.
-// FIXME(pg-sqlstate): a function that does not compile gets feature_not_supported.
-// The SQLSTATE of the error of libpg_query would give the error of PostgreSQL.
 pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
-    let result = pg_query::parse_plpgsql_protobuf(sql).map_err(|error| {
-        let message = match error {
-            pg_query::Error::Parse { message, .. } => message,
-            other => other.to_string(),
-        };
-        ParseError::not_supported(format!(
-            "a PL/pgSQL function that does not compile ({message})"
-        ))
-    })?;
+    let result = pg_query::parse_plpgsql_protobuf(sql).map_err(crate::parse_error)?;
     let mut functions = result.functions.into_iter();
     let (Some(function), None) = (functions.next(), functions.next()) else {
         return Err(ParseError::internal_error(
