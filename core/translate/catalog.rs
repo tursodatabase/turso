@@ -459,19 +459,6 @@ impl<'a> CatalogContext<'a> {
         self.relation(qualified_name, kinds)
     }
 
-    pub(super) fn namespace_has_table_like_object(
-        schema: &Schema,
-        namespace: NamespaceId,
-        table_name: &str,
-    ) -> bool {
-        schema.get_table(namespace, table_name).is_some()
-            || schema.get_view(namespace, table_name).is_some()
-            || schema
-                .get_materialized_view(namespace, table_name)
-                .is_some()
-            || schema.get_sequence(namespace, table_name).is_some()
-    }
-
     pub(super) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,

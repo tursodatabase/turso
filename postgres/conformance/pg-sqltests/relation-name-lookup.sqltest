@@ -52,3 +52,439 @@ test alter-table-owner-checks-the-owner-of-the-index-that-comes-first {
 @sqlstate 42501
 expect error {
 }
+
+test delete-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_del_a;
+    CREATE SCHEMA rn_del_b;
+    CREATE TABLE rn_del_a.rn_del_t (i int);
+    CREATE INDEX rn_del_x ON rn_del_a.rn_del_t (i);
+    CREATE TABLE rn_del_b.rn_del_x (i int);
+    INSERT INTO rn_del_b.rn_del_x VALUES (1);
+    SET search_path TO rn_del_a, rn_del_b;
+    DELETE FROM rn_del_x;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_del_x"
+}
+
+test update-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_upd_a;
+    CREATE SCHEMA rn_upd_b;
+    CREATE TABLE rn_upd_a.rn_upd_t (i int);
+    CREATE INDEX rn_upd_x ON rn_upd_a.rn_upd_t (i);
+    CREATE TABLE rn_upd_b.rn_upd_x (i int);
+    INSERT INTO rn_upd_b.rn_upd_x VALUES (1);
+    SET search_path TO rn_upd_a, rn_upd_b;
+    UPDATE rn_upd_x SET i = 2;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_upd_x"
+}
+
+test insert-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_ins_a;
+    CREATE SCHEMA rn_ins_b;
+    CREATE TABLE rn_ins_a.rn_ins_t (i int);
+    CREATE INDEX rn_ins_x ON rn_ins_a.rn_ins_t (i);
+    CREATE TABLE rn_ins_b.rn_ins_x (i int);
+    INSERT INTO rn_ins_b.rn_ins_x VALUES (1);
+    SET search_path TO rn_ins_a, rn_ins_b;
+    INSERT INTO rn_ins_x VALUES (2);
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_ins_x"
+}
+
+test select-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_sel_a;
+    CREATE SCHEMA rn_sel_b;
+    CREATE TABLE rn_sel_a.rn_sel_t (i int);
+    CREATE INDEX rn_sel_x ON rn_sel_a.rn_sel_t (i);
+    CREATE TABLE rn_sel_b.rn_sel_x (i int);
+    INSERT INTO rn_sel_b.rn_sel_x VALUES (1);
+    SET search_path TO rn_sel_a, rn_sel_b;
+    SELECT * FROM rn_sel_x;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_sel_x"
+}
+
+test join-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_join_a;
+    CREATE SCHEMA rn_join_b;
+    CREATE TABLE rn_join_a.rn_join_t (i int);
+    CREATE INDEX rn_join_x ON rn_join_a.rn_join_t (i);
+    CREATE TABLE rn_join_b.rn_join_x (i int);
+    INSERT INTO rn_join_b.rn_join_x VALUES (1);
+    SET search_path TO rn_join_a, rn_join_b;
+    SELECT * FROM rn_join_t JOIN rn_join_x ON true;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_join_x"
+}
+
+test subquery-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_sub_a;
+    CREATE SCHEMA rn_sub_b;
+    CREATE TABLE rn_sub_a.rn_sub_t (i int);
+    CREATE INDEX rn_sub_x ON rn_sub_a.rn_sub_t (i);
+    CREATE TABLE rn_sub_b.rn_sub_x (i int);
+    INSERT INTO rn_sub_b.rn_sub_x VALUES (1);
+    SET search_path TO rn_sub_a, rn_sub_b;
+    SELECT (SELECT count(*) FROM rn_sub_x);
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_sub_x"
+}
+
+test create-index-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_cix_a;
+    CREATE SCHEMA rn_cix_b;
+    CREATE TABLE rn_cix_a.rn_cix_t (i int);
+    CREATE INDEX rn_cix_x ON rn_cix_a.rn_cix_t (i);
+    CREATE TABLE rn_cix_b.rn_cix_x (i int);
+    INSERT INTO rn_cix_b.rn_cix_x VALUES (1);
+    SET search_path TO rn_cix_a, rn_cix_b;
+    CREATE INDEX rn_cix_y ON rn_cix_x (i);
+}
+@sqlstate 42809
+expect error {
+}
+
+test create-policy-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_pol_a;
+    CREATE SCHEMA rn_pol_b;
+    CREATE TABLE rn_pol_a.rn_pol_t (i int);
+    CREATE INDEX rn_pol_x ON rn_pol_a.rn_pol_t (i);
+    CREATE TABLE rn_pol_b.rn_pol_x (i int);
+    INSERT INTO rn_pol_b.rn_pol_x VALUES (1);
+    SET search_path TO rn_pol_a, rn_pol_b;
+    CREATE POLICY rn_pol_p ON rn_pol_x USING (true);
+}
+@sqlstate 42809
+expect error {
+}
+
+test alter-table-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_alt_a;
+    CREATE SCHEMA rn_alt_b;
+    CREATE TABLE rn_alt_a.rn_alt_t (i int);
+    CREATE INDEX rn_alt_x ON rn_alt_a.rn_alt_t (i);
+    CREATE TABLE rn_alt_b.rn_alt_x (i int);
+    INSERT INTO rn_alt_b.rn_alt_x VALUES (1);
+    SET search_path TO rn_alt_a, rn_alt_b;
+    ALTER TABLE rn_alt_x ADD COLUMN j int;
+}
+@sqlstate 42809
+expect error {
+}
+
+test truncate-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_trunc_a;
+    CREATE SCHEMA rn_trunc_b;
+    CREATE TABLE rn_trunc_a.rn_trunc_t (i int);
+    CREATE INDEX rn_trunc_x ON rn_trunc_a.rn_trunc_t (i);
+    CREATE TABLE rn_trunc_b.rn_trunc_x (i int);
+    INSERT INTO rn_trunc_b.rn_trunc_x VALUES (1);
+    SET search_path TO rn_trunc_a, rn_trunc_b;
+    TRUNCATE rn_trunc_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test drop-table-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_drop_a;
+    CREATE SCHEMA rn_drop_b;
+    CREATE TABLE rn_drop_a.rn_drop_t (i int);
+    CREATE INDEX rn_drop_x ON rn_drop_a.rn_drop_t (i);
+    CREATE TABLE rn_drop_b.rn_drop_x (i int);
+    INSERT INTO rn_drop_b.rn_drop_x VALUES (1);
+    SET search_path TO rn_drop_a, rn_drop_b;
+    DROP TABLE rn_drop_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test select-from-an-index-is-rejected {
+    CREATE TABLE rn_only_t (i int);
+    CREATE INDEX rn_only_x ON rn_only_t (i);
+    SELECT * FROM rn_only_x;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_only_x"
+}
+
+test drop-index-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_dix_a;
+    CREATE SCHEMA rn_dix_b;
+    CREATE TABLE rn_dix_a.rn_dix_x (i int);
+    CREATE TABLE rn_dix_b.rn_dix_t (i int);
+    CREATE INDEX rn_dix_x ON rn_dix_b.rn_dix_t (i);
+    SET search_path TO rn_dix_a, rn_dix_b;
+    DROP INDEX rn_dix_x;
+}
+@sqlstate 42809
+expect error {
+    "rn_dix_x" is not an index
+}
+
+test drop-sequence-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_dseq_a;
+    CREATE SCHEMA rn_dseq_b;
+    CREATE TABLE rn_dseq_a.rn_dseq_x (i int);
+    CREATE SEQUENCE rn_dseq_b.rn_dseq_x;
+    SET search_path TO rn_dseq_a, rn_dseq_b;
+    DROP SEQUENCE rn_dseq_x;
+}
+@sqlstate 42809
+expect error {
+    "rn_dseq_x" is not a sequence
+}
+
+test a-table-behind-a-schema-without-the-name-is-found {
+    CREATE SCHEMA rn_behind_a;
+    CREATE SCHEMA rn_behind_b;
+    CREATE TABLE rn_behind_a.rn_behind_other (i int);
+    CREATE TABLE rn_behind_b.rn_behind_x (i int);
+    INSERT INTO rn_behind_b.rn_behind_x VALUES (1);
+    SET search_path TO rn_behind_a, rn_behind_b;
+    DELETE FROM rn_behind_x;
+    SELECT count(*) FROM rn_behind_b.rn_behind_x;
+}
+expect {
+    0
+}
+
+test a-table-before-an-index-of-the-same-name-is-found {
+    CREATE SCHEMA rn_tfirst_a;
+    CREATE SCHEMA rn_tfirst_b;
+    CREATE TABLE rn_tfirst_a.rn_tfirst_x (i int);
+    INSERT INTO rn_tfirst_a.rn_tfirst_x VALUES (1);
+    CREATE TABLE rn_tfirst_b.rn_tfirst_t (i int);
+    CREATE INDEX rn_tfirst_x ON rn_tfirst_b.rn_tfirst_t (i);
+    SET search_path TO rn_tfirst_a, rn_tfirst_b;
+    DELETE FROM rn_tfirst_x;
+    SELECT count(*) FROM rn_tfirst_a.rn_tfirst_x;
+}
+expect {
+    0
+}
+
+test a-qualified-name-is-not-looked-up-on-the-search-path {
+    CREATE SCHEMA rn_qual_a;
+    CREATE SCHEMA rn_qual_b;
+    CREATE TABLE rn_qual_a.rn_qual_t (i int);
+    CREATE INDEX rn_qual_x ON rn_qual_a.rn_qual_t (i);
+    CREATE TABLE rn_qual_b.rn_qual_x (i int);
+    INSERT INTO rn_qual_b.rn_qual_x VALUES (1);
+    SET search_path TO rn_qual_a, rn_qual_b;
+    DELETE FROM rn_qual_b.rn_qual_x;
+    SELECT count(*) FROM rn_qual_b.rn_qual_x;
+}
+expect {
+    0
+}
+
+# A name with a schema means the relation of that schema, of any kind.
+test select-from-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qsel_a;
+    CREATE TABLE rn_qsel_a.rn_qsel_t (i int);
+    CREATE INDEX rn_qsel_x ON rn_qsel_a.rn_qsel_t (i);
+    SELECT * FROM rn_qsel_a.rn_qsel_x;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_qsel_x"
+}
+
+test delete-from-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qdel_a;
+    CREATE TABLE rn_qdel_a.rn_qdel_t (i int);
+    CREATE INDEX rn_qdel_x ON rn_qdel_a.rn_qdel_t (i);
+    DELETE FROM rn_qdel_a.rn_qdel_x;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_qdel_x"
+}
+
+test drop-index-if-exists-of-a-table-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qdi_a;
+    CREATE TABLE rn_qdi_a.rn_qdi_t (i int);
+    DROP INDEX IF EXISTS rn_qdi_a.rn_qdi_t;
+}
+@sqlstate 42809
+expect error {
+    "rn_qdi_t" is not an index
+}
+
+test drop-policy-if-exists-on-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qdp_a;
+    CREATE TABLE rn_qdp_a.rn_qdp_t (i int);
+    CREATE INDEX rn_qdp_x ON rn_qdp_a.rn_qdp_t (i);
+    DROP POLICY IF EXISTS rn_qdp_p ON rn_qdp_a.rn_qdp_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test drop-sequence-if-exists-of-a-table-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qds_a;
+    CREATE TABLE rn_qds_a.rn_qds_t (i int);
+    DROP SEQUENCE IF EXISTS rn_qds_a.rn_qds_t;
+}
+@sqlstate 42809
+expect error {
+    "rn_qds_t" is not a sequence
+}
+
+test create-index-on-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qci_a;
+    CREATE TABLE rn_qci_a.rn_qci_t (i int);
+    CREATE INDEX rn_qci_x ON rn_qci_a.rn_qci_t (i);
+    CREATE INDEX rn_qci_y ON rn_qci_a.rn_qci_x (i);
+}
+@sqlstate 42809
+expect error {
+}
+
+# A sequence can be in FROM, so it is the relation that the name means. PostgreSQL reads
+# its state row. This frontend cannot, and does not read the table in the later schema.
+@skip-if postgres "PostgreSQL reads the state row of the sequence"
+test a-sequence-before-a-table-of-the-same-name-is-the-relation-in-from {
+    CREATE SCHEMA rn_seqfrom_a;
+    CREATE SCHEMA rn_seqfrom_b;
+    CREATE SEQUENCE rn_seqfrom_a.rn_seqfrom_x;
+    CREATE TABLE rn_seqfrom_b.rn_seqfrom_x (i int);
+    SET search_path TO rn_seqfrom_a, rn_seqfrom_b;
+    SELECT * FROM rn_seqfrom_x;
+}
+@sqlstate 0A000
+expect error {
+    reading a sequence as a relation is not supported
+}
+
+# IF EXISTS is for a table that does not exist. An index with the name is not a
+# missing table.
+test drop-policy-if-exists-on-an-index-is-rejected {
+    CREATE TABLE rn_polix_t (i int);
+    CREATE INDEX rn_polix_x ON rn_polix_t (i);
+    DROP POLICY IF EXISTS rn_polix_p ON rn_polix_x;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_polix_x"
+}
+
+test drop-policy-if-exists-on-a-missing-table-does-nothing {
+    DROP POLICY IF EXISTS rn_polmiss_p ON rn_polmiss_t;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+# For ALTER TABLE, CREATE INDEX and CREATE POLICY, PostgreSQL checks the owner of the
+# relation before its kind. PostgreSQL names the index in the message, and this frontend
+# calls it a table.
+test alter-table-of-an-index-of-another-role-checks-the-owner {
+    CREATE TABLE rn_oalt_t (i int);
+    CREATE INDEX rn_oalt_x ON rn_oalt_t (i);
+    CREATE ROLE rn_oalt_role;
+    SET ROLE rn_oalt_role;
+    ALTER TABLE rn_oalt_x ADD COLUMN j int;
+}
+@sqlstate 42501
+expect error {
+}
+
+test create-index-on-an-index-of-another-role-checks-the-owner {
+    CREATE TABLE rn_oix_t (i int);
+    CREATE INDEX rn_oix_x ON rn_oix_t (i);
+    CREATE ROLE rn_oix_role;
+    GRANT CREATE ON SCHEMA public TO rn_oix_role;
+    SET ROLE rn_oix_role;
+    CREATE INDEX rn_oix_y ON rn_oix_x (i);
+}
+@sqlstate 42501
+expect error {
+}
+
+test create-policy-on-an-index-of-another-role-checks-the-owner {
+    CREATE TABLE rn_opol_t (i int);
+    CREATE INDEX rn_opol_x ON rn_opol_t (i);
+    CREATE ROLE rn_opol_role;
+    SET ROLE rn_opol_role;
+    CREATE POLICY rn_opol_p ON rn_opol_x;
+}
+@sqlstate 42501
+expect error {
+}
+
+# For DROP TABLE and DROP POLICY, PostgreSQL checks the kind of the relation first.
+test drop-table-of-an-index-of-another-role-checks-the-kind {
+    CREATE TABLE rn_odt_t (i int);
+    CREATE INDEX rn_odt_x ON rn_odt_t (i);
+    CREATE ROLE rn_odt_role;
+    SET ROLE rn_odt_role;
+    DROP TABLE rn_odt_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test drop-policy-on-an-index-of-another-role-checks-the-kind {
+    CREATE TABLE rn_odp_t (i int);
+    CREATE INDEX rn_odp_x ON rn_odp_t (i);
+    CREATE ROLE rn_odp_role;
+    SET ROLE rn_odp_role;
+    DROP POLICY rn_odp_p ON rn_odp_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+# The lookup of COPY, LOCK TABLE and DROP TABLE finds a relation of any kind for a name
+# with a schema too.
+test drop-table-if-exists-of-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qdt_a;
+    CREATE TABLE rn_qdt_a.rn_qdt_t (i int);
+    CREATE INDEX rn_qdt_x ON rn_qdt_a.rn_qdt_t (i);
+    DROP TABLE IF EXISTS rn_qdt_a.rn_qdt_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test lock-table-of-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qlock_a;
+    CREATE TABLE rn_qlock_a.rn_qlock_t (i int);
+    CREATE INDEX rn_qlock_x ON rn_qlock_a.rn_qlock_t (i);
+    BEGIN;
+    LOCK TABLE rn_qlock_a.rn_qlock_x IN ACCESS SHARE MODE;
+}
+@sqlstate 42809
+expect error {
+}
+
+test select-takes-the-index-of-a-unique-constraint-that-comes-first {
+    CREATE SCHEMA rn_uq_a;
+    CREATE SCHEMA rn_uq_b;
+    CREATE TABLE rn_uq_a.rn_uq_t (i int UNIQUE);
+    CREATE TABLE rn_uq_b.rn_uq_t_i_key (i int);
+    SET search_path TO rn_uq_a, rn_uq_b;
+    SELECT * FROM rn_uq_t_i_key;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_uq_t_i_key"
+}

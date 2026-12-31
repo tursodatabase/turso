@@ -61,6 +61,7 @@ pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::DependentObjects(..)
         | LimboError::UndefinedObject { .. }
         | LimboError::WrongObjectType(_)
+        | LimboError::WrongRelationKind(_)
         | LimboError::TxError(..)
         | LimboError::UndefinedSavepoint { .. }
         | LimboError::TransactionAlreadyActive

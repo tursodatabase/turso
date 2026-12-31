@@ -385,11 +385,7 @@ impl Dialect for PostgresDialect {
         name: &str,
         kinds: RelationKinds,
     ) -> Result<Option<Relation>> {
-        // FIXME(pg-catalog): PostgreSQL's RangeVarGetRelid takes the first relation with
-        // the name in pg_class, of any kind, and the statement then fails if it does not
-        // accept that kind. This is the lookup of SQLite, which goes past a relation of
-        // a kind that the statement does not accept.
-        Ok(scope.first_relation(name, kinds))
+        crate::classes::resolve_relation(scope, name, kinds)
     }
 
     fn relation_owner(

@@ -202,6 +202,17 @@ pub struct WrongObjectType {
     pub expected: &'static str,
 }
 
+/// A statement names a relation of a kind that it does not accept.
+#[derive(Debug, Clone)]
+pub struct WrongRelationKind {
+    /// The name of the relation.
+    pub name: String,
+    /// The kind of the relation.
+    pub kind: crate::schema::RelationKind,
+    /// The kinds of relation that the statement accepts.
+    pub accepted: crate::schema::RelationKinds,
+}
+
 /// A clause of a function call that only an aggregate or a window function
 /// takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +463,11 @@ pub enum LimboError {
     /// another kind, such as `type`.
     #[error("{} is a {}, not a {}. Use DROP {} instead", .0.name, .0.kind, .0.expected, .0.kind.to_ascii_uppercase())]
     WrongObjectType(Box<WrongObjectType>),
+    /// A statement that accepts a relation of some kinds, such as a table, names a
+    /// relation of another kind, such as an index. The dialect says which relation the
+    /// name means ([crate::dialect::Dialect::resolve_relation]).
+    #[error("\"{}\" is {}, which the statement does not accept", .0.name, .0.kind.with_article())]
+    WrongRelationKind(Box<WrongRelationKind>),
 }
 
 impl LimboError {
@@ -906,7 +922,8 @@ impl LimboError {
             | Self::Dialect(..)
             | Self::DependentObjects(..)
             | Self::UndefinedObject { .. }
-            | Self::WrongObjectType(..) => false,
+            | Self::WrongObjectType(..)
+            | Self::WrongRelationKind(..) => false,
         }
     }
 
@@ -1008,7 +1025,8 @@ impl LimboError {
             | Self::OutOfMemory
             | Self::DependentObjects(..)
             | Self::UndefinedObject { .. }
-            | Self::WrongObjectType(..) => false,
+            | Self::WrongObjectType(..)
+            | Self::WrongRelationKind(..) => false,
         }
     }
 }

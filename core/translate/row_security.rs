@@ -787,9 +787,12 @@ pub(super) fn translate_drop_policy(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let table_exists = resolver
-        .relation(tbl_name, RelationKinds::TABLE_LIKE)
-        .is_ok_and(|lookup| lookup.found().and_then(Relation::into_table).is_some());
+    let table_exists = match resolver.relation(tbl_name, RelationKinds::TABLE_LIKE) {
+        Ok(lookup) => lookup.found().and_then(Relation::into_table).is_some(),
+        // A relation of another kind has the name, so the table is not missing.
+        Err(error @ LimboError::WrongRelationKind(_)) => return Err(error),
+        Err(_) => false,
+    };
     if if_exists && !table_exists {
         return Ok(());
     }

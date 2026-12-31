@@ -1,7 +1,8 @@
-use turso_core::schema::RelationKind;
+use turso_core::schema::{RelationKind, RelationKinds};
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
     ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
+    WrongRelationKind,
 };
 use turso_pg_parser::errcodes::*;
 use turso_pg_parser::SqlState;
@@ -195,18 +196,8 @@ pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -
 /// PostgreSQL's error when a function that opens a relation of one kind, such as
 /// `table_open` or `sequence_open`, gets `name`, a relation of `kind`.
 pub(crate) fn cannot_open_relation(name: &str, kind: RelationKind) -> LimboError {
-    let kinds = match kind {
-        RelationKind::Table => "tables",
-        RelationKind::View => "views",
-        RelationKind::MaterializedView => "materialized views",
-        RelationKind::Sequence => "sequences",
-        RelationKind::Index => "indexes",
-    };
-    sqlstate_error(
-        ERRCODE_WRONG_OBJECT_TYPE,
-        format!("cannot open relation \"{name}\""),
-        Some(format!("This operation is not supported for {kinds}.")),
-    )
+    let (message, detail) = cannot_open_relation_text(name, kind);
+    sqlstate_error(ERRCODE_WRONG_OBJECT_TYPE, message, Some(detail))
 }
 
 /// The engine error for SQL that `turso_pg_parser` refuses, which keeps the
@@ -307,6 +298,9 @@ impl From<&LimboError> for ErrorReport {
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
+        }
+        if let LimboError::WrongRelationKind(wrong) = error {
+            report.report_wrong_relation_kind(wrong);
         }
         if let LimboError::Interrupt = error {
             // A cancel request. A timeout gets `Error::statement_timeout` instead.
@@ -432,6 +426,40 @@ impl ErrorReport {
         self.table_name = Some(child.to_string());
         self.constraint_name = Some(constraint);
     }
+
+    /// A statement names a relation of a kind that it does not accept.
+    fn report_wrong_relation_kind(&mut self, wrong: &WrongRelationKind) {
+        // FIXME(pg-catalog): each statement of PostgreSQL has its own message for a
+        // relation of a kind that it does not accept. The engine tells only which kinds
+        // the statement accepts, so these are the messages of the functions that open a
+        // relation: table_open, index_open and init_sequence. An error that names the
+        // statement replaces this.
+        let name = &wrong.name;
+        if wrong.accepted == RelationKinds::INDEX {
+            self.message = format!("\"{name}\" is not an index");
+        } else if wrong.accepted == RelationKinds::SEQUENCE {
+            self.message = format!("\"{name}\" is not a sequence");
+        } else {
+            let (message, detail) = cannot_open_relation_text(name, wrong.kind);
+            self.message = message;
+            self.detail = Some(detail);
+        }
+    }
+}
+
+/// The message and the DETAIL of [cannot_open_relation].
+fn cannot_open_relation_text(name: &str, kind: RelationKind) -> (String, String) {
+    let kinds = match kind {
+        RelationKind::Table => "tables",
+        RelationKind::View => "views",
+        RelationKind::MaterializedView => "materialized views",
+        RelationKind::Sequence => "sequences",
+        RelationKind::Index => "indexes",
+    };
+    (
+        format!("cannot open relation \"{name}\""),
+        format!("This operation is not supported for {kinds}."),
+    )
 }
 
 /// The pg_constraint name of the constraint that `violation` breaks.
@@ -608,9 +636,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
         LimboError::UndefinedObject { .. } | LimboError::UndefinedIndex { .. } => {
             ERRCODE_UNDEFINED_OBJECT
         }
-        LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
-            ERRCODE_WRONG_OBJECT_TYPE
-        }
+        LimboError::WrongObjectType(_)
+        | LimboError::WrongRelationKind(_)
+        | LimboError::InvalidFunctionType { .. } => ERRCODE_WRONG_OBJECT_TYPE,
         // FIXME(pg-engine-errors): unnamed variants get XX000. One arm per variant, with no
         // default, replaces this.
         _ => ERRCODE_INTERNAL_ERROR,

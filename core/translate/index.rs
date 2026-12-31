@@ -137,15 +137,14 @@ pub(super) fn translate_create_index(
             original_tbl_name = bare_tbl_name;
             namespace
         }
-        None if original_idx_name.namespace.is_some() => {
-            resolver.resolve_namespace(&original_idx_name)?
+        None => {
+            // The table is in the namespace that the name of the index is written with.
+            let mut table = ast::QualifiedName::single(original_tbl_name.clone());
+            table.namespace.clone_from(&original_idx_name.namespace);
+            resolver
+                .relation(&table, RelationKinds::TABLE_LIKE)?
+                .namespace_for(original_tbl_name.as_str())?
         }
-        None => resolver
-            .relation(
-                &ast::QualifiedName::single(original_tbl_name.clone()),
-                RelationKinds::TABLE_LIKE,
-            )?
-            .namespace_for(original_tbl_name.as_str())?,
     };
     let database_id = namespace.database_id;
     let idx_name = normalize_ident(
