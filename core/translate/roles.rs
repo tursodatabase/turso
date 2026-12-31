@@ -13,7 +13,7 @@
 
 use crate::ast;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::RelationKinds;
+use crate::schema::{Relation, RelationKinds};
 use crate::sync::Arc;
 use crate::Connection;
 
@@ -128,7 +128,18 @@ pub(super) fn check_statement_privileges(
             Object::Table(tbl_name.name.as_str().to_string()),
         ),
         ast::Stmt::AlterTable(alter) => {
-            let owner = may_act_as_owner_of_table(resolver, connection, &alter.name);
+            let owner = match &alter.body {
+                // ALTER ... OWNER TO accepts a relation of any kind, and translation
+                // finds it the same way.
+                ast::AlterTableBody::OwnerTo { .. } => {
+                    // A name that the lookup refuses is let through: translation
+                    // reports it.
+                    let relation = crate::translate::alter::owned_relation(resolver, &alter.name);
+                    let namespace = relation.ok().flatten().map(|relation| relation.namespace);
+                    may_act_as_owner(resolver, connection, namespace, alter.name.name.as_str())
+                }
+                _ => may_act_as_owner_of_table(resolver, connection, &alter.name),
+            };
             let owner_denial = || {
                 PermissionDenied::owner(
                     Action::Alter,
@@ -1147,13 +1158,9 @@ pub(super) fn translate_grant(
             resolver.schema().ident_rules(),
             qualified_name.name.as_str(),
         );
-        // A schema that does not exist is reported as such, not as a
-        // missing relation.
-        if qualified_name.namespace.is_some() {
-            resolver.resolve_namespace(qualified_name)?;
-        }
-        let Some((namespace, kind)) =
-            crate::translate::alter::owned_relation(resolver, qualified_name, &normalized_name)
+        let Some(Relation {
+            namespace, kind, ..
+        }) = crate::translate::alter::owned_relation(resolver, qualified_name)?
         else {
             bail_error!(
                 UndefinedTable,

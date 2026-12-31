@@ -2534,8 +2534,17 @@ fn translate_alter_owner(
         resolver.schema().ident_rules(),
         qualified_name.name.as_str(),
     );
-    let Some((namespace, existing_kind)) =
-        owned_relation(resolver, qualified_name, &normalized_name)
+    // IF EXISTS passes a relation of a schema that does not exist too.
+    let has_namespace =
+        qualified_name.namespace.is_none() || resolver.resolve_namespace(qualified_name).is_ok();
+    if if_exists && !has_namespace {
+        return Ok(());
+    }
+    let Some(Relation {
+        namespace,
+        kind: existing_kind,
+        ..
+    }) = owned_relation(resolver, qualified_name)?
     else {
         if if_exists {
             return Ok(());
@@ -2573,29 +2582,15 @@ fn translate_alter_owner(
     Ok(())
 }
 
-/// The namespace and kind of the relation `qualified_name` names: a table,
-/// view, materialized view, sequence or index, whichever exists. None when
-/// none does.
+/// The relation that `qualified_name` means for ALTER ... OWNER TO and GRANT, which
+/// accept a relation of any kind: a table, a view, a materialized view, a sequence or an
+/// index. None when no relation has the name.
 pub(super) fn owned_relation(
     resolver: &Resolver,
     qualified_name: &ast::QualifiedName,
-    normalized_name: &str,
-) -> Option<(NamespaceRef, RelationKind)> {
-    let namespace = if qualified_name.namespace.is_some() {
-        resolver.resolve_namespace(qualified_name).ok()?
-    } else {
-        // The lookup of a table gives the first namespace of the lookup order
-        // when no namespace has a table with the name, so that an index or a
-        // sequence of a later namespace is not found. The lookup of an index
-        // is for a name that the lookup of a table refuses.
-        let namespace_of = |kinds| resolver.relation(qualified_name, kinds).ok()?.namespace();
-        namespace_of(RelationKinds::TABLE_LIKE).or_else(|| namespace_of(RelationKinds::INDEX))?
-    };
-    resolver
-        .with_schema(namespace.database_id, |schema| {
-            schema.relation_kind(namespace.id, normalized_name)
-        })
-        .map(|kind| (namespace, kind))
+) -> Result<Option<Relation>> {
+    let lookup = resolver.relation(qualified_name, RelationKinds::all())?;
+    Ok(lookup.found())
 }
 
 /// The declaration order of the foreign key that ALTER TABLE ADD CONSTRAINT

@@ -1,0 +1,54 @@
+# An unqualified relation name means the first relation of any kind with that name on
+# the search path, as in PostgreSQL. A statement that needs another kind of relation
+# fails, and does not take a relation of the right kind in a later schema.
+
+@database :memory:
+
+# ALTER ... OWNER TO and GRANT take a relation of any kind. PostgreSQL warns that it
+# cannot change the owner of an index, and changes nothing.
+test alter-table-owner-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_own_a;
+    CREATE SCHEMA rn_own_b;
+    CREATE TABLE rn_own_a.rn_own_t (i int);
+    CREATE INDEX rn_own_x ON rn_own_a.rn_own_t (i);
+    CREATE TABLE rn_own_b.rn_own_x (i int);
+    CREATE ROLE rn_own_role;
+    SET search_path TO rn_own_a, rn_own_b;
+    ALTER TABLE rn_own_x OWNER TO rn_own_role;
+    SELECT count(*) FROM pg_class WHERE pg_get_userbyid(relowner) = 'rn_own_role';
+}
+expect {
+    0
+}
+
+test grant-on-sequence-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_grant_a;
+    CREATE SCHEMA rn_grant_b;
+    CREATE TABLE rn_grant_a.rn_grant_t (i int);
+    CREATE INDEX rn_grant_x ON rn_grant_a.rn_grant_t (i);
+    CREATE SEQUENCE rn_grant_b.rn_grant_x;
+    CREATE ROLE rn_grant_role;
+    SET search_path TO rn_grant_a, rn_grant_b;
+    GRANT SELECT ON SEQUENCE rn_grant_x TO rn_grant_role;
+}
+@sqlstate 42809
+expect error {
+    "rn_grant_x" is an index
+}
+
+test alter-table-owner-checks-the-owner-of-the-index-that-comes-first {
+    CREATE SCHEMA rn_chk_a;
+    CREATE SCHEMA rn_chk_b;
+    CREATE TABLE rn_chk_a.rn_chk_t (i int);
+    CREATE INDEX rn_chk_x ON rn_chk_a.rn_chk_t (i);
+    CREATE TABLE rn_chk_b.rn_chk_x (i int);
+    CREATE ROLE rn_chk_role;
+    GRANT USAGE ON SCHEMA rn_chk_a, rn_chk_b TO rn_chk_role;
+    ALTER TABLE rn_chk_b.rn_chk_x OWNER TO rn_chk_role;
+    SET search_path TO rn_chk_a, rn_chk_b;
+    SET ROLE rn_chk_role;
+    ALTER TABLE rn_chk_x OWNER TO rn_chk_role;
+}
+@sqlstate 42501
+expect error {
+}
