@@ -69,7 +69,7 @@ use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{Schema, Trigger},
+    schema::{BTreeTable, Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
     trigger_body::{FiringEvent, TriggerBodyBuilder},
     vdbe::Register,
@@ -555,6 +555,30 @@ pub trait Dialect: Send + Sync + 'static {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
+
+    /// The WHEN condition of `trigger`, a trigger on `table` of `namespace`,
+    /// or None for a trigger without one. Core calls this when it compiles a
+    /// statement that fires the trigger. The code of the statement computes
+    /// the condition for each row, and calls the body only when it is true.
+    /// `schema` is the schema of the database that the trigger came from, as
+    /// for [Self::compile_trigger_body].
+    fn trigger_condition(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>>;
+}
+
+/// The WHEN condition of a trigger, as the catalog of the dialect keeps it
+/// ([Dialect::trigger_condition]). A column of the NEW or OLD row is its name,
+/// qualified with `new` or `old`.
+#[derive(Debug, Clone)]
+pub enum TriggerCondition {
+    /// The condition as the SQL of the trigger writes it. Core resolves its
+    /// names and plans its subqueries in each statement that fires the trigger.
+    Written(ast::Expr),
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result

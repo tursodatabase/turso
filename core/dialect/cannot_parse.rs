@@ -9,7 +9,7 @@ use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dialect, DialectChecks,
     DialectFacts, DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility, SQLITE_FACTS,
+    SqliteCatalog, TriggerCondition, Visibility, SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -53,6 +53,17 @@ impl Dialect for DialectThatCannotParse {
         trigger: &Trigger,
         _builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
+        // A trigger comes from SQL, which this dialect cannot parse.
+        Err(asked_to_parse(&SqliteTriggerData::of(trigger).sql))
+    }
+
+    fn trigger_condition(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>> {
         // A trigger comes from SQL, which this dialect cannot parse.
         Err(asked_to_parse(&SqliteTriggerData::of(trigger).sql))
     }

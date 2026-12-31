@@ -6,12 +6,14 @@
 //! and gives back the same body after that. The dialect of the database
 //! writes the commands of the trigger with the builder (see
 //! [crate::Dialect::compile_trigger_body]). The statement compiles the WHEN
-//! condition of each trigger itself, and calls the body with
+//! condition of each trigger itself, which the dialect gives it (see
+//! [crate::Dialect::trigger_condition]), and calls the body with
 //! [emit_trigger_call]. When a body does not compile, the statement gets the
 //! error of the body where it calls the body, as in SQLite (see
 //! [FiringBody::Failed]).
 
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
+use crate::dialect::TriggerCondition;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
     ident::{self, IdentRules},
@@ -231,7 +233,11 @@ impl<'r> TriggerFactory<'r> {
                 .body_of(&trigger, database_id, statement)
                 .unwrap_or_else(FiringBody::Failed);
             let failed = matches!(body, FiringBody::Failed(_));
-            firing.push(FiringTrigger { trigger, body })?;
+            firing.push(FiringTrigger {
+                trigger,
+                database_id,
+                body,
+            })?;
             // The statement calls the triggers in this order, and fails where
             // it calls this body. So it calls no trigger after this one, and
             // their bodies do not compile. In a tree of triggers, they would
@@ -680,14 +686,9 @@ impl FiringTriggers {
 #[derive(Clone)]
 pub(crate) struct FiringTrigger {
     trigger: Arc<Trigger>,
+    /// The database whose schema has the trigger, as in [BodyKey].
+    database_id: usize,
     body: FiringBody,
-}
-
-impl FiringTrigger {
-    /// The WHEN condition, which the firing statement compiles itself.
-    fn when(&self) -> Option<&ast::Expr> {
-        self.trigger.when_clause.as_ref()
-    }
 }
 
 /// The body of a trigger that a statement fires.
@@ -894,16 +895,7 @@ fn fire_trigger(
 
         // Evaluate WHEN clause if present. The code jumps over the trigger
         // commands when it is false or NULL.
-        let skip_label = match trigger.when() {
-            Some(when_clause) => Some(emit_trigger_when_clause(
-                program,
-                resolver,
-                statement.table,
-                row,
-                when_clause,
-            )?),
-            None => None,
-        };
+        let skip_label = emit_trigger_when_clause(program, resolver, statement, trigger, row)?;
 
         emit_trigger_call(program, resolver, trigger, row)?;
 
@@ -973,9 +965,10 @@ fn emit_trigger_call(
     )
 }
 
-/// Emits the WHEN clause of a trigger for [fire_trigger], and a jump to the
+/// Emits the WHEN clause of `trigger` for [fire_trigger], and a jump to the
 /// returned label when the clause is false or NULL. The caller assigns the
-/// label after the trigger commands.
+/// label after the trigger commands. Emits nothing and returns None for a
+/// trigger without a WHEN clause.
 ///
 /// This function is not inlined, so that the values of the WHEN clause are not
 /// in the stack frame of [fire_trigger], which is on the recursive path of nested
@@ -984,14 +977,24 @@ fn emit_trigger_call(
 fn emit_trigger_when_clause(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &BTreeTable,
+    statement: &FiringStatement<'_>,
+    trigger: &FiringTrigger,
     rows: &FiringRow,
-    when_clause: &ast::Expr,
-) -> Result<BranchOffset> {
+) -> Result<Option<BranchOffset>> {
     crate::stack::trace_stack!("when_clause");
-    let mut when_expr = when_clause.clone();
+    let condition = resolver.with_schema(trigger.database_id, |schema| {
+        resolver.catalog.dialect.trigger_condition(
+            schema,
+            statement.namespace.id,
+            statement.table,
+            &trigger.trigger,
+        )
+    })?;
+    let Some(TriggerCondition::Written(mut when_expr)) = condition else {
+        return Ok(None);
+    };
     // Rewrite NEW/OLD references in WHEN clause to use registers
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows)?;
+    rewrite_trigger_expr_for_when_clause(&mut when_expr, statement.table, rows)?;
 
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
@@ -1030,7 +1033,7 @@ fn emit_trigger_when_clause(
         skip_label,
         resolver,
     )?;
-    Ok(skip_label)
+    Ok(Some(skip_label))
 }
 
 fn trigger_event_kind(event: &TriggerEvent) -> &'static str {

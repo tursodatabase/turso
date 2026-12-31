@@ -120,12 +120,23 @@ impl Dialect for PostgresDialect {
             };
             return crate::plpgsql::write_trigger_body(returned, trigger, builder);
         }
-        // tursopg creates no trigger in sqlite_schema, so such a trigger comes
-        // from another frontend. Its commands are SQLite commands.
-        Err(LimboError::NotSupported(
-            "triggers are not supported".to_string(),
-        ))
+        Err(sqlite_trigger_error())
     }
+
+    fn trigger_condition(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        trigger: &turso_core::schema::Trigger,
+    ) -> Result<Option<turso_core::dialect::TriggerCondition>> {
+        // CREATE TRIGGER refuses WHEN.
+        match crate::triggers::PgTriggerData::of(trigger) {
+            Some(_) => Ok(None),
+            None => Err(sqlite_trigger_error()),
+        }
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -761,6 +772,13 @@ impl PostgresDialect {
             )),
         }
     }
+}
+
+/// The error of a statement that fires a trigger of `sqlite_schema`. tursopg
+/// creates no such trigger, so it comes from another frontend, and its WHEN
+/// condition and its commands are in the SQL of SQLite.
+fn sqlite_trigger_error() -> LimboError {
+    LimboError::NotSupported("triggers are not supported".to_string())
 }
 
 impl DialectChecks for PostgresDialect {
