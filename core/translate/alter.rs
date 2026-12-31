@@ -2858,8 +2858,9 @@ fn rewrite_index_for_column_rewrite(
     new_column_name: &str,
     row_id_names: &[&str],
 ) -> Arc<Index> {
-    // A name of the row id in double quotes is no string when the table has a
-    // row id, see [rename_identifiers].
+    // A name of the row id in double quotes is no string in the WHERE clause
+    // when the table has a row id, see [rename_identifiers]. An index
+    // expression cannot read the row id, so there such a name is a string.
     let row_id_names = if rewritten_table.has_rowid {
         row_id_names
     } else {
@@ -2873,7 +2874,7 @@ fn rewrite_index_for_column_rewrite(
                 expr.as_mut(),
                 old_column_name,
                 new_column_name,
-                row_id_names,
+                &[],
             );
             if column.pos_in_table == EXPR_INDEX_SENTINEL {
                 column.name = expr.to_string();
