@@ -1,0 +1,37 @@
+@database :memory:
+
+# The tables have no statistics. After `ml`, the search of `lt` and the search
+# of `t2` cost the same in each order, so two plans of all tables cost the
+# same. The plan whose last table comes first in the FROM clause wins: `lt` is
+# before `t2`.
+setup equal_cost_plans {
+    CREATE TABLE keyword(id INTEGER PRIMARY KEY, keyword TEXT NOT NULL);
+    CREATE TABLE link_type(id INTEGER PRIMARY KEY, link TEXT NOT NULL);
+    CREATE TABLE movie_keyword(id INTEGER PRIMARY KEY, movie_id INTEGER NOT NULL, keyword_id INTEGER NOT NULL);
+    CREATE TABLE movie_link(
+        id INTEGER PRIMARY KEY,
+        movie_id INTEGER NOT NULL,
+        linked_movie_id INTEGER NOT NULL,
+        link_type_id INTEGER NOT NULL
+    );
+    CREATE TABLE title(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+    CREATE INDEX keyword_id_movie_keyword ON movie_keyword(keyword_id);
+    CREATE INDEX movie_id_movie_link ON movie_link(movie_id);
+}
+
+@setup equal_cost_plans
+@skip-if sqlite "SQLite has other rules for plans of equal cost"
+test plan-with-the-first-last-table-wins-between-plans-of-equal-cost {
+    EXPLAIN QUERY PLAN
+    SELECT min(lt.link), min(t1.title), min(t2.title)
+    FROM keyword AS k, link_type AS lt, movie_keyword AS mk, movie_link AS ml, title AS t1, title AS t2
+    WHERE k.keyword = 'x'
+      AND mk.keyword_id = k.id
+      AND t1.id = mk.movie_id
+      AND ml.movie_id = t1.id
+      AND ml.linked_movie_id = t2.id
+      AND lt.id = ml.link_type_id;
+}
+expect pattern {
+    (?s)SCAN keyword AS k.*SEARCH mk .*SEARCH t1 .*SEARCH ml .*SEARCH t2 .*SEARCH lt
+}

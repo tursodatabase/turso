@@ -1758,7 +1758,14 @@ pub(super) fn compute_best_join_order_with_context<'a>(
 
             let has_all_tables = mask.count() == num_tables;
             if has_all_tables {
-                for rel in best_for_mask_by_last.into_values() {
+                // Stable iteration, as for the plans of the LHS: between plans
+                // that cost the same, the plan with the first last table wins.
+                // The order of the map changes with the number of its plans.
+                let last_tables: TableMask = best_for_mask_by_last.keys().copied().try_collect()?;
+                for last_table in &last_tables {
+                    let Some(rel) = best_for_mask_by_last.remove(&last_table) else {
+                        continue;
+                    };
                     if cost_upper_bound <= rel.cost {
                         continue;
                     }

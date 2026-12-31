@@ -48,6 +48,11 @@ Queries with at most 12 tables use dynamic programming.
 The memo keeps the best plan for each table set and final table.
 This retains useful alternatives for later joins and hash joins.
 
+Two plans of all tables can cost the same, for example on tables without statistics.
+The plan in the written order then wins.
+Between two other plans, the plan whose final table comes first in the `FROM` clause wins.
+Thus the result does not depend on the other plans that the search keeps.
+
 Each prefix finishes an available connected component before it starts a cross join.
 This rule prevents repeated scans of unrelated small tables.
 The rule still permits a cross join after the current component is complete.
