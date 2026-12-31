@@ -457,16 +457,27 @@ impl KnownFailures {
     /// the finding contains (see [`signature::contains`]). A finding that is
     /// not shrunk to the end is never known: its script says nothing about
     /// its cause.
+    ///
+    /// A known failure of the default mode is also the known failure of a
+    /// finding of MVCC mode: MVCC changes how Turso stores rows, so a
+    /// failure that the default mode has too is not a failure of MVCC.
     pub fn status(&self, finding: &Finding) -> Option<String> {
         if finding.shrunk != Shrunk::Complete {
             return None;
         }
-        if let Some(known) = self.by_id.get(&finding.id) {
+        let mode = &finding.signature.mode;
+        let in_default_mode = (mode == "mvcc").then(|| finding.signature.id_in_default_mode());
+        let same_id = [Some(&finding.id), in_default_mode.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|id| self.by_id.get(id));
+        if let Some(known) = same_id {
             return Some(known.status.clone());
         }
         self.by_id.values().find_map(|known| {
             let kernel = signature::kernel(&known.repro)?;
-            (known.mode == finding.signature.mode && signature::contains(&finding.repro, &kernel))
+            let same_mode = known.mode == *mode || (known.mode.is_empty() && mode == "mvcc");
+            (same_mode && signature::contains(&finding.repro, &kernel))
                 .then(|| format!("contains {}: {}", known.id, known.status))
         })
     }
@@ -694,6 +705,46 @@ mod tests {
         let mut findings = Findings::new(Duration::from_secs(30), Duration::ZERO);
         record(&mut findings, "SELECT abs(a) + 1 FROM t", 1);
         assert_eq!(findings.iter().next().unwrap().shrunk, Shrunk::No);
+    }
+
+    #[test]
+    fn a_known_failure_of_the_default_mode_is_known_in_mvcc_mode() {
+        let record = |mode: &str| {
+            let mut findings = Findings::new(Duration::from_secs(30), Duration::from_secs(60));
+            let sql = "SELECT abs(a) FROM t";
+            let start = Repro::from_script(&format!("CREATE TABLE t (a);\n{sql};\n")).unwrap();
+            findings.record(
+                &mut NeedsLab(&["abs("]),
+                &[start],
+                &Failure::new(Divergence::ResultKind, "original".to_string()),
+                mode,
+                Origin {
+                    seed: 7,
+                    statement: 1,
+                    sql: sql.to_string(),
+                },
+            );
+            findings
+        };
+        let known_of = |findings: &Findings| {
+            let finding = findings.iter().next().unwrap();
+            let text = finding.file_text().replacen('\n', "\n-- status: #1\n", 1);
+            let known = KnownFailure::parse(&finding.id, &text).unwrap();
+            KnownFailures {
+                by_id: BTreeMap::from([(finding.id.clone(), known)]),
+            }
+        };
+        let (default, mvcc) = (record(""), record("mvcc"));
+        let (default_finding, mvcc_finding) =
+            (default.iter().next().unwrap(), mvcc.iter().next().unwrap());
+        assert_ne!(default_finding.id, mvcc_finding.id);
+
+        let known = known_of(&default);
+        assert_eq!(known.status(mvcc_finding).as_deref(), Some("#1"));
+        // A failure that only MVCC mode has says nothing about the default mode.
+        let known = known_of(&mvcc);
+        assert_eq!(known.status(mvcc_finding).as_deref(), Some("#1"));
+        assert_eq!(known.status(default_finding), None);
     }
 
     #[test]

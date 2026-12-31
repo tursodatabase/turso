@@ -129,7 +129,9 @@ cargo run --bin differential_fuzzer -- shrink some.sql  # shrink a script by han
 The test `known_failures_still_fail` runs the first command, and each run
 does the same check before its first statement. The check replays each file
 in the mode of its `-- mode:` line with every check on, so flags such as
-`--mvcc` or `--no-integrity-check` do not change its result. When the check fails, the
+`--mvcc` or `--no-integrity-check` do not change its result. A file
+without a `-- mode:` line also makes the same failure known in a `--mvcc`
+run. A file with `-- mode: mvcc` is for a failure that only MVCC mode has. When the check fails, the
 fix landed: delete the file and close the issue. On main, CI files one
 issue per id that has no open issue (`scripts/fuzzer-issues.sh`). An id
 whose issue was closed as "not planned" gets no new issue. The failures of

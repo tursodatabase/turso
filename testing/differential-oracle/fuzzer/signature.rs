@@ -118,6 +118,15 @@ impl Signature {
         }
     }
 
+    /// The id that the failure has when the default mode shows it too.
+    pub(crate) fn id_in_default_mode(&self) -> String {
+        Self {
+            mode: String::new(),
+            ..self.clone()
+        }
+        .id()
+    }
+
     /// The name of the bucket of the failure: `dfz-` and 10 hex digits.
     pub(crate) fn id(&self) -> String {
         // FNV-1a, which gives the same value on every platform and in every
