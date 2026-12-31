@@ -4795,7 +4795,7 @@ impl PostgreSQLTranslator {
             None => return Ok(None),
         };
 
-        let cte_nodes = with_clause
+        let mut cte_nodes = with_clause
             .ctes
             .iter()
             .map(|cte_node| match &cte_node.node {
@@ -4821,12 +4821,13 @@ impl PostgreSQLTranslator {
             }
         }
         if with_clause.recursive {
-            let recursive = crate::recursion::check_recursive_with(&cte_nodes)?;
-            for (cte, recursive) in cte_nodes.iter().zip(recursive) {
+            let order = crate::recursion::check_recursive_with(&cte_nodes)?;
+            for &(item, recursive) in &order {
                 if recursive {
-                    check_engine_runs_recursive_term(cte)?;
+                    check_engine_runs_recursive_term(cte_nodes[item])?;
                 }
             }
+            cte_nodes = order.iter().map(|&(item, _)| cte_nodes[item]).collect();
         }
 
         let mut ctes = Vec::new();

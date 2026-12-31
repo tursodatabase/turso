@@ -386,7 +386,7 @@ impl<'a> CteScope<'a> {
         binder: &mut BindContext<'_>,
         connection: &Arc<crate::Connection>,
     ) -> Result<()> {
-        for cte in self.definitions_by_dependency(binder.rules) {
+        for cte in &self.definitions {
             // PostgreSQL does not check the privileges of a CTE that no query uses.
             resolver.required_permissions.without_relations_of(|| {
                 bind_cte(
@@ -402,44 +402,6 @@ impl<'a> CteScope<'a> {
             cte.checked.set(true);
         }
         Ok(())
-    }
-
-    /// The CTEs in the order in which PostgreSQL analyzes them: as written, but with RECURSIVE a
-    /// CTE comes after the CTEs that its body names. Port of `TopologicalSort`. CTEs that name
-    /// each other in a circle stay as written, and binding refuses them.
-    fn definitions_by_dependency(
-        &self,
-        rules: &dyn crate::schema::ident::IdentRules,
-    ) -> Vec<&CteDefinition> {
-        if !self.bodies_see_all {
-            return self.definitions.iter().collect();
-        }
-        let names = |cte: &CteDefinition, other: &CteDefinition| {
-            let counter = RecursiveRefCounter {
-                cte_name: &other.name,
-                rules,
-            };
-            other.cte_id != cte.cte_id
-                && counter.count_select(&cte.select, &mut RecursiveRefScope::new()) > 0
-        };
-        // Each CTE with the ids of the CTEs that its body names.
-        let mut rest: Vec<(&CteDefinition, Vec<usize>)> = self
-            .definitions
-            .iter()
-            .map(|cte| {
-                let named = self.definitions.iter().filter(|other| names(cte, other));
-                (cte, named.map(|other| other.cte_id).collect())
-            })
-            .collect();
-        let mut sorted = Vec::with_capacity(rest.len());
-        while !rest.is_empty() {
-            let next = rest
-                .iter()
-                .position(|(_, named)| !rest.iter().any(|(cte, _)| named.contains(&cte.cte_id)))
-                .unwrap_or(0);
-            sorted.push(rest.remove(next).0);
-        }
-        sorted
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like
