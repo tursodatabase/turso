@@ -180,6 +180,25 @@ expect @tursopg error {
     a body without RETURN in a PL/pgSQL function is not supported
 }
 
+# The outermost block of a function has the name of the function, and not the
+# name of its schema. So public.new is not the new row. PostgreSQL finds this
+# when the function runs, and tursopg when CREATE FUNCTION runs.
+@compat-gap "syntax:plpgsql-return"
+test trigger-function-returns-new-of-its-schema {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION public.keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN public.new; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "public"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RETURN of a value other than NEW, OLD or NULL in a PL/pgSQL function is not supported
+}
+
 # CREATE TRIGGER
 
 test execute-procedure {
