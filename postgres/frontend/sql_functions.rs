@@ -28,10 +28,10 @@ use turso_core::security::roles::RoleId;
 use turso_core::{walk_expr_mut, Connection, LimboError, WalkControl, MAIN_DB_ID};
 use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::errcodes::{
-    ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_FUNCTION,
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
-    ERRCODE_INVALID_FUNCTION_DEFINITION, ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_PARAMETER,
+    ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FUNCTION_DEFINITION,
+    ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_FUNCTION,
+    ERRCODE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
     parse_function_definition, FunctionBody, FunctionDefinition, FunctionPlannerHints,
@@ -41,7 +41,7 @@ use turso_pg_parser::translator::{
 
 use crate::depends::{self, Address};
 use crate::error::{not_supported, sqlstate_error};
-use crate::function_catalog::Function;
+use crate::function_catalog::{check_signature_is_free, Function};
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::schema_state;
@@ -125,31 +125,12 @@ pub(crate) fn create_statement(
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
     let mut replaced: Option<&Arc<SqlFunction>> = None;
     if let Some(existing_function) = existing {
-        // FIXME(pg-catalog): the engine's CREATE FUNCTION and DROP FUNCTION statements name a
-        // function by schema, name and number of parameters, and `FunctionCatalog` finds it by
-        // them. PostgreSQL finds it by oid. Statements that carry the oid would replace this.
-        if existing_function.argument_types() != definition.argument_types {
-            return Err(sqlstate_error(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "function {} already exists with other argument types; \
-                     two functions of a schema with the same name and number of arguments \
-                     are not supported",
-                    stmt.name
-                ),
-                None,
-            ));
-        }
-        if !stmt.or_replace {
-            return Err(sqlstate_error(
-                ERRCODE_DUPLICATE_FUNCTION,
-                format!(
-                    "function \"{}\" already exists with same argument types",
-                    stmt.name
-                ),
-                None,
-            ));
-        }
+        check_signature_is_free(
+            existing_function,
+            &stmt.name,
+            &definition.argument_types,
+            stmt.or_replace,
+        )?;
         let Some(existing) = existing_function.as_sql() else {
             return Err(not_supported(
                 "CREATE OR REPLACE FUNCTION on a function of an extension",

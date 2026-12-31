@@ -447,6 +447,35 @@ dropped, and a call of the other function then fails.
 `DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
 `0A000` while an object of another schema calls one of them.
 
+### `CREATE EXTENSION` — install an extension
+
+```sql
+CREATE EXTENSION [ IF NOT EXISTS ] name [ WITH ] [ SCHEMA schema ] [ VERSION version ] [ CASCADE ]
+```
+
+Installs an extension that this build has: `pgcrypto` and `uuid-ossp`. `pg_available_extensions()`
+lists them. The functions of an extension are not in `pg_proc`, and a call of one fails with
+`42883`, until `CREATE EXTENSION` makes them in the schema that the statement names, or else in
+the first schema of the search path. `pg_extension` lists the installed extensions, and the
+functions that an extension made have a `pg_depend` row of type `e` that names it.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+SELECT gen_random_bytes(8);
+```
+
+- `pgcrypto` makes `gen_random_bytes` and `gen_random_uuid`. `uuid-ossp` makes `uuid_nil`,
+  `uuid_ns_dns`, `uuid_ns_url`, `uuid_ns_oid`, `uuid_ns_x500` and `uuid_generate_v4`. The other
+  functions of these extensions are not made.
+- An extension that this build does not have fails with `0A000`, `extension "x" is not
+  available`.
+- Only the default version installs. Another version fails with `22023`.
+- Only a superuser installs an extension. PostgreSQL also lets a role with CREATE on the database
+  install a trusted extension.
+- `DROP SCHEMA` fails for a schema that has an extension, also with `CASCADE`. `DROP FUNCTION`
+  fails for a function of an extension, and `CREATE OR REPLACE FUNCTION` fails with `0A000` for
+  one.
+
 ### `CREATE ROLE` — create a role
 
 **Synopsis:**

@@ -16,6 +16,7 @@ pub(super) const EXTENSION: Extension = Extension {
     name: "uuid-ossp",
     default_version: "1.1",
     comment: "generate universally unique identifiers (UUIDs)",
+    relocatable: true,
     members: MEMBERS,
 };
 

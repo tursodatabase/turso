@@ -50,8 +50,8 @@ use turso_core::{
     ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
-    PgProc, PgRewrite, PgType,
+    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgExtension, PgNamespace, PgOperator,
+    PgPolicy, PgProc, PgRewrite, PgType,
 };
 
 use std::sync::Arc;
@@ -176,6 +176,10 @@ impl ObjectAddress {
 
     pub(crate) fn function(oid: Oid) -> Self {
         Self::whole(i64::from(PgProc::OID), oid)
+    }
+
+    pub(crate) fn extension(oid: Oid) -> Self {
+        Self::whole(i64::from(PgExtension::OID), oid)
     }
 
     fn operator(oid: i64) -> Self {

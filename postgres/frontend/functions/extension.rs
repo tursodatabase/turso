@@ -18,6 +18,7 @@ pub(crate) const EXTENSIONS: &[Extension] = &[
         name: "plpgsql",
         default_version: "1.0",
         comment: "PL/pgSQL procedural language",
+        relocatable: false,
         members: &[],
     },
     uuid_ossp::EXTENSION,

@@ -39,6 +39,8 @@ const PG_CLASS_OID: i64 = <turso_pg_catalog::PgClass as turso_pg_catalog::Catalo
 const PG_NAMESPACE_OID: i64 =
     <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID as i64;
 const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_EXTENSION_OID: i64 =
+    <turso_pg_catalog::PgExtension as turso_pg_catalog::CatalogTable>::OID as i64;
 
 use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
@@ -53,6 +55,7 @@ use crate::session::relation_lookup_namespaces;
 const OBJOID_COLUMN: usize = 0;
 const CLASSOID_COLUMN: usize = 1;
 const OBJSUBID_COLUMN: usize = 2;
+const DESCRIPTION_COLUMN: usize = 3;
 
 /// The catalog table `pg_description`.
 fn descriptions() -> &'static Catalog {
@@ -109,6 +112,35 @@ pub(crate) fn delete_schema_comment_statements(
         objsubid: 0,
     };
     descriptions().delete_statements(&comment.key())
+}
+
+/// Emits the comment `comment` on the extension whose oid is in register `oid`.
+pub(crate) fn emit_extension_comment(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid: usize,
+    comment: &str,
+) -> Result<()> {
+    let writer = CatalogWriter::open_existing(program, schema, descriptions())?;
+    let row = writer.alloc_row(program);
+    program.emit_insn(Insn::NewRowid {
+        cursor: writer.table_cursor(),
+        rowid_reg: row.rowid,
+        prev_largest_reg: 0,
+    });
+    program.emit_insn(Insn::Copy {
+        src_reg: oid,
+        dst_reg: row.column(OBJOID_COLUMN),
+        extra_amount: 0,
+    });
+    program.emit_int(PG_EXTENSION_OID, row.column(CLASSOID_COLUMN));
+    program.emit_int(0, row.column(OBJSUBID_COLUMN));
+    program.emit_insn(Insn::String8 {
+        value: comment.to_string(),
+        dest: row.column(DESCRIPTION_COLUMN),
+    });
+    writer.insert(program, &row);
+    Ok(())
 }
 
 /// What `pg_description` names an object by.

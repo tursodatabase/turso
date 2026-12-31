@@ -19,6 +19,7 @@ pub(super) const EXTENSION: Extension = Extension {
     name: "pgcrypto",
     default_version: "1.4",
     comment: "cryptographic functions",
+    relocatable: true,
     members: MEMBERS,
 };
 

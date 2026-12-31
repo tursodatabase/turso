@@ -836,14 +836,11 @@ expect {
 expect @tursopg error {}
 
 # E-61: CREATE EXTENSION
-@compat-gap "syntax:create-extension"
 test create-extension {
     CREATE EXTENSION IF NOT EXISTS pgcrypto;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-62: CREATE TYPE composite
 @compat-gap "syntax:create-type"

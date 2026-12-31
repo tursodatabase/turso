@@ -13,7 +13,9 @@ use turso_core::{
     ProgramBuilder, Value,
 };
 use turso_pg_catalog::{column_position, CatalogTable as _, PgProc};
-use turso_pg_parser::errcodes::{ERRCODE_DUPLICATE_FUNCTION, ERRCODE_UNDEFINED_FUNCTION};
+use turso_pg_parser::errcodes::{
+    ERRCODE_DUPLICATE_FUNCTION, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_FUNCTION,
+};
 use turso_pg_parser::translator::{FunctionPlannerHints, FunctionVolatility};
 
 use crate::catalog::{role_id_from_oid, role_oid};
@@ -21,7 +23,8 @@ use crate::catalog_array::parse_text_array_of_texts;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
-use crate::error::sqlstate_error;
+use crate::error::{not_supported, sqlstate_error};
+use crate::extension_catalog::drop_of_member_error;
 use crate::functions::C_LANGUAGE;
 use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
@@ -143,6 +146,32 @@ pub(crate) struct NativeFunction {
     pub(crate) code: Option<&'static PgProc>,
 }
 
+impl NativeFunction {
+    /// The function that the install of an extension made from `member`, with the oid `oid`.
+    pub(crate) fn of_member(
+        member: &'static PgProc,
+        oid: i64,
+        namespace: NamespaceId,
+        owner: RoleId,
+    ) -> turso_core::Result<Self> {
+        let oid_of = |oid: i64| {
+            crate::typing::Oid::try_from(oid)
+                .map_err(|_| LimboError::InternalError(format!("{oid} is not an oid")))
+        };
+        let mut row = crate::typing::proc_row(member);
+        row.oid = oid_of(oid)?;
+        row.pronamespace = crate::type_catalog::pg_namespace_oid(namespace);
+        Ok(Self {
+            oid,
+            name: member.proname.to_string(),
+            namespace,
+            owner,
+            row,
+            code: Some(member),
+        })
+    }
+}
+
 /// The functions of a database.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FunctionCatalog {
@@ -193,7 +222,7 @@ impl FunctionCatalog {
             .filter(move |function| function.namespace() == namespace)
     }
 
-    fn add(&mut self, function: Function) -> turso_core::Result<()> {
+    pub(crate) fn add(&mut self, function: Function) -> turso_core::Result<()> {
         let key = (
             function.namespace(),
             function.name().to_string(),
@@ -397,17 +426,9 @@ pub(crate) fn emit_create_function(
         create.argument_count,
         "the statement of function {name} defines another number of parameters"
     );
-    match existing {
-        Some(_) if !create.or_replace => Err(sqlstate_error(
-            ERRCODE_DUPLICATE_FUNCTION,
-            format!("function \"{name}\" already exists with same argument types"),
-            None,
-        )),
-        Some(Function::Native(_)) => {
-            unreachable!("a function of an extension is refused before its rows are written")
-        }
+    match function_to_replace(existing, create.or_replace, name)? {
         // The function keeps its oid, name, schema and owner.
-        Some(Function::Sql(function)) => {
+        Some(function) => {
             let row = emit_seek_function(program, &writer, function.oid);
             writer.update(program, &row, &DEFINITION_COLUMNS, |program| {
                 emit_definition_columns(program, &row, &definition)
@@ -480,6 +501,25 @@ fn emit_function_dependencies(
     namespace: NamespaceId,
     definition: &Definition,
 ) -> turso_core::Result<()> {
+    depends::emit_dependencies(
+        program,
+        schema,
+        function_dependencies(
+            oid,
+            namespace,
+            &definition.argument_types,
+            definition.return_type,
+        ),
+    )
+}
+
+/// The rows of pg_depend of a function, as ProcedureCreate records them.
+pub(crate) fn function_dependencies(
+    oid: DependOid,
+    namespace: NamespaceId,
+    argument_types: &[crate::typing::Oid],
+    return_type: crate::typing::Oid,
+) -> Vec<Dependency> {
     let address = ObjectAddress::function(oid);
     let of_namespace = Dependency {
         dependent: address,
@@ -487,11 +527,7 @@ fn emit_function_dependencies(
         kind: DependencyKind::Normal,
     };
     let mut types: Vec<i64> = Vec::new();
-    for ty in definition
-        .argument_types
-        .iter()
-        .chain([&definition.return_type])
-    {
+    for ty in argument_types.iter().chain([&return_type]) {
         if !types.contains(&i64::from(*ty)) {
             types.push(i64::from(*ty));
         }
@@ -501,11 +537,7 @@ fn emit_function_dependencies(
         referenced: ObjectAddress::of_type(DependOid::Value(ty)),
         kind: DependencyKind::Normal,
     });
-    depends::emit_dependencies(
-        program,
-        schema,
-        std::iter::once(of_namespace).chain(of_types),
-    )
+    std::iter::once(of_namespace).chain(of_types).collect()
 }
 
 /// Emits the deletion of the rows of pg_depend of the functions `oids`.
@@ -604,6 +636,58 @@ fn emit_definition_columns(program: &mut ProgramBuilder, row: &RowRegs, definiti
     }
 }
 
+/// The function that the statement replaces, or None when it makes a new one.
+fn function_to_replace(
+    existing: Option<Function>,
+    or_replace: bool,
+    name: &str,
+) -> turso_core::Result<Option<Arc<SqlFunction>>> {
+    match existing {
+        Some(_) if !or_replace => Err(duplicate_function(name)),
+        Some(Function::Native(_)) => Err(not_supported(
+            "CREATE OR REPLACE FUNCTION on a function of an extension",
+        )),
+        Some(Function::Sql(function)) => Ok(Some(function)),
+        None => Ok(None),
+    }
+}
+
+/// Fails when `existing`, the function of a schema with the name and the number of parameters of
+/// a new function, has other parameter types, or the same ones when `or_replace` is false.
+pub(crate) fn check_signature_is_free(
+    existing: &Function,
+    name: &str,
+    argument_types: &[crate::typing::Oid],
+    or_replace: bool,
+) -> turso_core::Result<()> {
+    // FIXME(pg-catalog): the engine's CREATE FUNCTION and DROP FUNCTION statements name a
+    // function by schema, name and number of parameters, and `FunctionCatalog` finds it by
+    // them. PostgreSQL finds it by oid. Statements that carry the oid would replace this.
+    if existing.argument_types() != argument_types {
+        return Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "function {name} already exists with other argument types; \
+                 two functions of a schema with the same name and number of arguments \
+                 are not supported"
+            ),
+            None,
+        ));
+    }
+    if !or_replace {
+        return Err(duplicate_function(name));
+    }
+    Ok(())
+}
+
+fn duplicate_function(name: &str) -> LimboError {
+    sqlstate_error(
+        ERRCODE_DUPLICATE_FUNCTION,
+        format!("function \"{name}\" already exists with same argument types"),
+        None,
+    )
+}
+
 /// Emits the bytecode that deletes the functions of `DROP FUNCTION`. Fails
 /// for a function that does not exist, unless `IF EXISTS` skips it. The
 /// frontend looks each function up and writes the types of its parameters
@@ -628,7 +712,10 @@ pub(crate) fn emit_drop_function(
         let function = schema_state(ctx.schema)
             .and_then(|state| state.functions.get(namespace, name, argument_count));
         match function {
-            Some(function) => oids.push(function.oid()),
+            Some(Function::Sql(function)) => oids.push(function.oid),
+            Some(Function::Native(member)) => {
+                return Err(drop_of_member_error(ctx.connection, ctx.schema, member))
+            }
             None if drop.if_exists => {}
             None => {
                 return Err(sqlstate_error(
@@ -649,15 +736,18 @@ pub(crate) fn emit_drop_schema_functions(
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,
 ) -> turso_core::Result<()> {
-    let oids: Vec<i64> = schema_state(ctx.schema)
-        .map(|state| {
-            state
-                .functions
-                .in_namespace(namespace)
-                .map(Function::oid)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut oids = Vec::new();
+    for function in schema_state(ctx.schema)
+        .iter()
+        .flat_map(|state| state.functions.in_namespace(namespace))
+    {
+        if let Function::Native(_) = function {
+            return Err(not_supported(
+                "DROP SCHEMA of a schema that has a function of an extension",
+            ));
+        }
+        oids.push(function.oid());
+    }
     emit_delete_functions(program, ctx.schema, &oids)
 }
 
@@ -781,5 +871,59 @@ impl CatalogApply for FunctionDropped {
             Arc::make_mut(&mut state.functions).remove(self.oid);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::sqlstate;
+
+    fn a_function_of_an_extension() -> Function {
+        let member = &crate::extensions::extension("pgcrypto")
+            .expect("this build has pgcrypto")
+            .members[0];
+        let owner = role_id_from_oid(10).expect("the bootstrap superuser is a role");
+        let function = NativeFunction::of_member(member, 16401, namespace_of_oid(2200), owner)
+            .expect("a member makes a function");
+        Function::Native(Arc::new(function))
+    }
+
+    #[test]
+    fn a_function_of_an_extension_is_not_replaced() {
+        let error = function_to_replace(Some(a_function_of_an_extension()), true, "f")
+            .expect_err("a member is not replaced");
+        assert_eq!(sqlstate(&error), "0A000");
+    }
+
+    #[test]
+    fn a_function_of_an_extension_is_not_repeated() {
+        let error = function_to_replace(Some(a_function_of_an_extension()), false, "f")
+            .expect_err("a member is not repeated");
+        assert_eq!(sqlstate(&error), "42723");
+    }
+
+    #[test]
+    fn a_function_of_an_extension_keeps_the_names_of_its_parameters() {
+        let member = &crate::extensions::extension("pgcrypto")
+            .expect("this build has pgcrypto")
+            .members[0];
+        let named: &'static PgProc = Box::leak(Box::new(PgProc {
+            proargnames: Some(&["len"]),
+            ..*member
+        }));
+        let owner = role_id_from_oid(10).expect("the bootstrap superuser is a role");
+        let function = NativeFunction::of_member(named, 16401, namespace_of_oid(2200), owner)
+            .expect("a member makes a function");
+        let names = function.row.proargnames.expect("the row has the names");
+        assert_eq!(
+            names.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            ["len"]
+        );
+    }
+
+    #[test]
+    fn a_new_function_replaces_nothing() {
+        assert!(function_to_replace(None, false, "f").unwrap().is_none());
     }
 }

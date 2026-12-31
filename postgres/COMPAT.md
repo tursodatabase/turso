@@ -863,9 +863,10 @@ Upgrade is not supported.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| CREATE EXTENSION .. CASCADE | ❌ Not supported | |
-| Extension installation | ❌ Not supported | CREATE EXTENSION not translated |
-| Trusted extensions | ❌ Not supported | |
+| CREATE EXTENSION .. CASCADE | 🟡 Partial | Accepted. The extensions that this build has require no other extension |
+| Extension installation | 🟡 Partial | Only extensions that this build has, in their default version only. The function of an extension that this build has no port of is not made |
+| Trusted extensions | 🟡 Partial | Only a superuser installs an extension: tursodb has no privileges on a database |
+| ALTER EXTENSION | ❌ Not supported | |
 | pg_available_extensions() | ✅ Yes | Lists the extensions that this build has: plpgsql, pgcrypto and uuid-ossp |
 
 ## Internationalisation
@@ -933,6 +934,7 @@ Upgrade is not supported.
 | pg_freespacemap | ❌ Not supported | |
 | pg_logicalinspect | ❌ Not supported | |
 | pg_overexplain | ❌ Not supported | |
+| pgcrypto | 🟡 Partial | gen_random_bytes and gen_random_uuid. The other functions of the extension are not made, so a call of one fails with 42883 |
 | pg_stat_statements | ❌ Not supported | |
 | pgstattuple | ❌ Not supported | |
 | pg_trgm | ❌ Not supported | |
@@ -945,7 +947,7 @@ Upgrade is not supported.
 | tcn | ❌ Not supported | |
 | tsearch2 compatibility wrapper | ❌ Not supported | |
 | unaccent | ❌ Not supported | |
-| uuid-ossp | ❌ Not supported | gen_random_uuid() (core) is available |
+| uuid-ossp | 🟡 Partial | uuid_nil, uuid_ns_dns, uuid_ns_url, uuid_ns_oid, uuid_ns_x500 and uuid_generate_v4. Not made: uuid_generate_v1, uuid_generate_v1mc, uuid_generate_v3 and uuid_generate_v5. gen_random_uuid() is in the core |
 | xml2 | ❌ Not supported | |
 
 ## Network

@@ -31,6 +31,7 @@ use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
+pub mod extension_stmt;
 mod stored_index;
 mod stored_table;
 pub mod translator;

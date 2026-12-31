@@ -253,6 +253,7 @@ pub(crate) struct Extension {
     pub(crate) name: &'static str,
     pub(crate) default_version: &'static str,
     pub(crate) comment: &'static str,
+    pub(crate) relocatable: bool,
     pub(crate) members: &'static [PgProc],
 }
 

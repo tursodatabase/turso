@@ -1,4 +1,4 @@
-//! The extensions that a database has installed.
+//! The extensions that a database has installed, and the statements that install them.
 //!
 //! An installed extension is one row of the stored `pg_extension` table. Each function that it
 //! made is a row of the stored `pg_proc` table with the language `c`, and a `pg_depend` row of
@@ -10,26 +10,53 @@ use std::sync::Arc;
 
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
-use turso_core::{Connection, LimboError, Value};
-use turso_pg_catalog::{CatalogTable as _, PgExtension, StoredRow as _};
-use turso_pg_parser::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
+use turso_core::security::roles::RoleId;
+use turso_core::{
+    CatalogApply, CmdContext, Connection, LimboError, Numeric, ProgramBuilder, Value,
+};
+use turso_pg_catalog::{
+    column_position, CatalogTable as _, PgExtension, PgProc, StoredRow, PG_EXTENSION,
+};
+use turso_pg_parser::errcodes::{
+    ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR,
+};
+use turso_pg_parser::extension_stmt::{
+    parse_extension_statement, CreateExtensionOption, PgExtensionStmt,
+};
 
-use crate::catalog::role_id_from_oid;
-use crate::catalog_columns::stored_values;
-use crate::error::dialect_error;
-use crate::function_catalog::NativeFunction;
+use crate::catalog::{role_id_from_oid, role_oid};
+use crate::catalog_columns::{stored_values, PrintedRow};
+use crate::catalog_table::catalog;
+use crate::catalog_writer::{emit_stored_value, CatalogWriter};
+use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::descriptions::emit_extension_comment;
+use crate::error::{dialect_error, sqlstate_error, sqlstate_error_with_hint};
+use crate::extensions::extension;
+use crate::function_catalog::{
+    check_signature_is_free, function_dependencies, Function, NativeFunction,
+};
+use crate::functions::Extension;
+use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
-use crate::schema_state::schema_state;
-use crate::sql_functions::{check_owner, function_signature};
+use crate::schema_state::{change_schema_state, emit_function_catalog_apply, schema_state};
+use crate::sql_functions::{check_owner, creation_namespace, function_signature};
 
-/// An extension that a database has installed.
+const EXTNAME_COLUMN: usize = column_position(PgExtension::COLUMNS, "extname");
+const EXTOWNER_COLUMN: usize = column_position(PgExtension::COLUMNS, "extowner");
+const EXTNAMESPACE_COLUMN: usize = column_position(PgExtension::COLUMNS, "extnamespace");
+const EXTRELOCATABLE_COLUMN: usize = column_position(PgExtension::COLUMNS, "extrelocatable");
+const EXTVERSION_COLUMN: usize = column_position(PgExtension::COLUMNS, "extversion");
+
+/// An extension that a statement installed.
 #[derive(Debug)]
 pub(crate) struct InstalledExtension {
     oid: i64,
     pub(crate) name: String,
+    namespace: NamespaceId,
 }
 
-/// The extensions that a database has installed.
+/// The extensions that statements installed in a database.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExtensionCatalog {
     by_oid: BTreeMap<i64, Arc<InstalledExtension>>,
@@ -68,6 +95,15 @@ impl ExtensionCatalog {
         self.by_oid.get(&oid)
     }
 
+    fn in_namespace(
+        &self,
+        namespace: NamespaceId,
+    ) -> impl Iterator<Item = &Arc<InstalledExtension>> {
+        self.by_oid
+            .values()
+            .filter(move |extension| extension.namespace == namespace)
+    }
+
     fn add(&mut self, extension: InstalledExtension) -> turso_core::Result<()> {
         if self.by_oid.contains_key(&extension.oid) || self.get(&extension.name).is_some() {
             return Err(LimboError::Corrupt(format!(
@@ -94,7 +130,21 @@ fn extension_from_row(row: &[Value]) -> turso_core::Result<InstalledExtension> {
     Ok(InstalledExtension {
         oid: i64::from(stored.oid),
         name: stored.extname,
+        namespace: namespace_of_oid(stored.extnamespace),
     })
+}
+
+/// The extensions in schema `namespace`.
+pub(crate) fn extensions_in_schema(
+    conn: &Connection,
+    namespace: NamespaceId,
+) -> Vec<Arc<InstalledExtension>> {
+    let schema = conn.current_schema();
+    let Some(state) = schema_state(&schema) else {
+        return Vec::new();
+    };
+    let found = state.extensions.in_namespace(namespace).cloned().collect();
+    found
 }
 
 /// The error of a DROP FUNCTION that names a function of an extension. As in PostgreSQL, the
@@ -142,4 +192,302 @@ fn member_is_required(
             extension.name
         )),
     ))
+}
+
+/// The extension statement that the text `sql` is, or None for any other statement.
+pub(crate) fn parse(sql: &str) -> turso_core::Result<Option<PgExtensionStmt>> {
+    parse_extension_statement(sql).map_err(|error| {
+        LimboError::InternalError(format!(
+            "the text of a statement about an extension does not parse again: {error}"
+        ))
+    })
+}
+
+/// Emits the bytecode of CREATE EXTENSION.
+pub(crate) fn emit_extension_statement(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    stmt: &PgExtensionStmt,
+) -> turso_core::Result<()> {
+    match stmt {
+        PgExtensionStmt::Create {
+            name,
+            if_not_exists,
+            options,
+        } => emit_create_extension(program, ctx, name, *if_not_exists, options),
+    }
+}
+
+fn emit_create_extension(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    name: &str,
+    if_not_exists: bool,
+    options: &[CreateExtensionOption],
+) -> turso_core::Result<()> {
+    let installed = schema_state(ctx.schema)
+        .is_some_and(|state| state.extensions.get(name).is_some())
+        || PG_EXTENSION.iter().any(|row| row.extname == name);
+    if installed {
+        // FIXME(pg-notice): PostgreSQL sends the NOTICE `extension "x" already exists,
+        // skipping`. The frontend sends no notices.
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(sqlstate_error(
+            ERRCODE_DUPLICATE_OBJECT,
+            format!("extension \"{name}\" already exists"),
+            None,
+        ));
+    }
+    let (schema_name, version) = create_options(options)?;
+    let Some(extension) = extension(name) else {
+        return Err(dialect_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!("extension \"{name}\" is not available"),
+            None,
+            Some(
+                "The extension must first be installed on the system where PostgreSQL is running."
+                    .to_string(),
+            ),
+        ));
+    };
+    if let Some(version) = version.filter(|version| *version != extension.default_version) {
+        return Err(dialect_error(
+            ERRCODE_INVALID_PARAMETER_VALUE,
+            format!(
+                "extension \"{name}\" has no installation script nor update path for version \"{version}\""
+            ),
+            None,
+            None,
+        ));
+    }
+    let (_, namespace) = creation_namespace(ctx.connection, schema_name, "an extension")?;
+    // FIXME(pg-database-acl): PostgreSQL lets a role with CREATE on the database install a
+    // trusted extension. The frontend has no privileges on a database, so only a superuser
+    // installs one. A lookup of CREATE in the ACL of the database would replace this refusal.
+    if !ctx.connection.current_role_is_superuser() {
+        return Err(sqlstate_error_with_hint(
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to create extension \"{name}\""),
+            "Must have CREATE privilege on current database to create this extension.",
+        ));
+    }
+    refuse_taken_members(ctx, extension, namespace)?;
+    let owner = ctx.connection.current_role();
+    let extension_row = emit_extension_row(program, ctx, extension, namespace, owner)?;
+    emit_extension_comment(program, ctx.schema, extension_row, extension.comment)?;
+    let mut dependencies = vec![Dependency {
+        dependent: ObjectAddress::extension(DependOid::Register(extension_row)),
+        referenced: ObjectAddress::namespace(namespace_oid(namespace)),
+        kind: DependencyKind::Normal,
+    }];
+    let mut registers = vec![extension_row];
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgProc>())?;
+    for member in extension.members {
+        let row = writer.alloc_row_with_oid(program, ctx)?;
+        let mut values = Vec::new();
+        member_row(member, namespace, owner)?.write_values(&mut PrintedRow(&mut values));
+        for (column, value) in values.into_iter().enumerate().skip(1) {
+            emit_stored_value(program, value, row.column(column));
+        }
+        writer.insert(program, &row);
+        dependencies.push(Dependency {
+            dependent: ObjectAddress::function(DependOid::Register(row.rowid)),
+            referenced: ObjectAddress::extension(DependOid::Register(extension_row)),
+            kind: DependencyKind::Extension,
+        });
+        dependencies.extend(function_dependencies(
+            DependOid::Register(row.rowid),
+            namespace,
+            member.proargtypes,
+            member.prorettype,
+        ));
+        registers.push(row.rowid);
+    }
+    depends::emit_dependencies(program, ctx.schema, dependencies)?;
+    emit_function_catalog_apply(
+        program,
+        ExtensionInstalled {
+            name: name.to_string(),
+            owner,
+            namespace,
+            members: extension.members,
+        },
+        registers,
+    );
+    Ok(())
+}
+
+/// The schema and the version that the options of CREATE EXTENSION give. An option that the
+/// statement repeats fails.
+fn create_options(
+    options: &[CreateExtensionOption],
+) -> turso_core::Result<(Option<&str>, Option<&str>)> {
+    let mut schema = None;
+    let mut version = None;
+    let mut cascade_given = false;
+    for option in options {
+        let repeated = match option {
+            CreateExtensionOption::Schema(name) => schema.replace(name.as_str()).is_some(),
+            CreateExtensionOption::Version(name) => version.replace(name.as_str()).is_some(),
+            CreateExtensionOption::Cascade(_) => std::mem::replace(&mut cascade_given, true),
+        };
+        if repeated {
+            return Err(sqlstate_error(
+                ERRCODE_SYNTAX_ERROR,
+                "conflicting or redundant options",
+                None,
+            ));
+        }
+    }
+    Ok((schema, version))
+}
+
+/// Fails when a function of `namespace` has the name and the number of parameters of a member of
+/// `extension`, as PostgreSQL does when the same parameter types make the signatures equal.
+fn refuse_taken_members(
+    ctx: &CmdContext<'_>,
+    extension: &Extension,
+    namespace: NamespaceId,
+) -> turso_core::Result<()> {
+    let Some(state) = schema_state(ctx.schema) else {
+        return Ok(());
+    };
+    for member in extension.members {
+        let Some(taken) = state
+            .functions
+            .get(namespace, member.proname, member.proargtypes.len())
+        else {
+            continue;
+        };
+        check_signature_is_free(taken, member.proname, member.proargtypes, false)?;
+    }
+    Ok(())
+}
+
+/// Emits the row of `pg_extension` for `extension`, and returns the register of its oid.
+fn emit_extension_row(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    extension: &Extension,
+    namespace: NamespaceId,
+    owner: RoleId,
+) -> turso_core::Result<usize> {
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgExtension>())?;
+    let row = writer.alloc_row_with_oid(program, ctx)?;
+    for (column, value) in [
+        (EXTNAME_COLUMN, Value::build_text(extension.name)),
+        (EXTOWNER_COLUMN, Value::from_i64(role_oid(owner))),
+        (
+            EXTNAMESPACE_COLUMN,
+            Value::from_i64(namespace_oid(namespace)),
+        ),
+        (
+            EXTRELOCATABLE_COLUMN,
+            Value::from_i64(i64::from(extension.relocatable)),
+        ),
+        (
+            EXTVERSION_COLUMN,
+            Value::build_text(extension.default_version),
+        ),
+    ] {
+        emit_stored_value(program, value, row.column(column));
+    }
+    writer.insert(program, &row);
+    Ok(row.rowid)
+}
+
+/// The row of `pg_proc` that installing `member` in `namespace` writes. The oid is the rowid.
+fn member_row(
+    member: &'static PgProc,
+    namespace: NamespaceId,
+    owner: RoleId,
+) -> turso_core::Result<PgProc<String>> {
+    let oid_of = |oid: i64| {
+        u32::try_from(oid).map_err(|_| LimboError::InternalError(format!("{oid} is not an oid")))
+    };
+    Ok(PgProc {
+        oid: 0,
+        proname: member.proname.to_string(),
+        pronamespace: oid_of(namespace_oid(namespace))?,
+        proowner: oid_of(role_oid(owner))?,
+        prolang: member.prolang,
+        procost: member.procost,
+        prorows: member.prorows,
+        provariadic: member.provariadic,
+        prosupport: member.prosupport,
+        prokind: member.prokind,
+        prosecdef: member.prosecdef,
+        proleakproof: member.proleakproof,
+        proisstrict: member.proisstrict,
+        proretset: member.proretset,
+        provolatile: member.provolatile,
+        proparallel: member.proparallel,
+        pronargs: member.pronargs,
+        pronargdefaults: member.pronargdefaults,
+        prorettype: member.prorettype,
+        proargtypes: member.proargtypes,
+        proallargtypes: member.proallargtypes,
+        proargmodes: member.proargmodes,
+        proargnames: member.proargnames,
+        proargdefaults: member.proargdefaults.map(str::to_string),
+        protrftypes: member.protrftypes,
+        prosrc: member.prosrc.to_string(),
+        probin: member.probin.map(str::to_string),
+        prosqlbody: member.prosqlbody.map(str::to_string),
+        proconfig: member.proconfig,
+        proacl: member.proacl,
+    })
+}
+
+/// An extension that CREATE EXTENSION installed. The values of the instruction are the oid of
+/// the extension and then the oid of each of its members.
+#[derive(Debug)]
+struct ExtensionInstalled {
+    name: String,
+    owner: RoleId,
+    namespace: NamespaceId,
+    members: &'static [PgProc],
+}
+
+impl CatalogApply for ExtensionInstalled {
+    fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
+        let oids = values
+            .iter()
+            .map(|value| match value {
+                Value::Numeric(Numeric::Integer(oid)) => Ok(*oid),
+                other => Err(LimboError::InternalError(format!(
+                    "CREATE EXTENSION read back {other:?} where an oid was written"
+                ))),
+            })
+            .collect::<turso_core::Result<Vec<i64>>>()?;
+        let Some((extension_oid, member_oids)) = oids.split_first() else {
+            return Err(LimboError::InternalError(
+                "CREATE EXTENSION wrote no oid".to_string(),
+            ));
+        };
+        assert_eq!(
+            member_oids.len(),
+            self.members.len(),
+            "CREATE EXTENSION wrote an oid for each member"
+        );
+        change_schema_state(schema, |state| {
+            Arc::make_mut(&mut state.extensions).add(InstalledExtension {
+                oid: *extension_oid,
+                name: self.name.clone(),
+                namespace: self.namespace,
+            })?;
+            let functions = Arc::make_mut(&mut state.functions);
+            for (member, oid) in self.members.iter().zip(member_oids) {
+                functions.add(Function::Native(Arc::new(NativeFunction::of_member(
+                    member,
+                    *oid,
+                    self.namespace,
+                    self.owner,
+                )?)))?;
+            }
+            Ok(())
+        })
+    }
 }

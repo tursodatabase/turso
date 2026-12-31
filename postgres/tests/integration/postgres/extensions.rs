@@ -1,4 +1,6 @@
-//! The functions that an extension made, read from the stored catalog rows of a database.
+//! The functions that an extension made, and CREATE EXTENSION where the behavior depends on a
+//! transaction, on the database file, or on another connection. The SQL behavior that PostgreSQL
+//! shares is in `create-extension.sqltest`.
 
 use crate::common::TempDatabase;
 use turso_core::Value;
@@ -13,6 +15,17 @@ fn error_of(conn: &PgConnection, sql: &str) -> turso_pg::Error {
         Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql),
         Err(error) => error,
     }
+}
+
+fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
+    error_of(conn, sql).sqlstate.to_string()
+}
+
+fn installed(conn: &PgConnection) -> Vec<Vec<Value>> {
+    query(
+        conn,
+        "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1",
+    )
 }
 
 fn write_stored_rows(db: &TempDatabase, extension: &str, rows: &[(&str, &str, &str, u32)]) {
@@ -165,5 +178,125 @@ fn a_role_that_does_not_own_a_function_of_an_extension_cannot_drop_it(db: TempDa
             .to_string()
             .contains("must be owner of function uuid_nil"),
         "{error}"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_rollback_undoes_create_extension(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    assert_eq!(installed(&conn), [[Value::build_text("pgcrypto")]]);
+    assert_eq!(
+        query(&conn, "SELECT length(gen_random_bytes(4))"),
+        [[Value::from_i64(4)]]
+    );
+    conn.execute("ROLLBACK").unwrap();
+
+    assert!(installed(&conn).is_empty());
+    assert_eq!(sqlstate_of(&conn, "SELECT gen_random_bytes(4)"), "42883");
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT count(*) FROM pg_proc WHERE proname = 'gen_random_bytes'"
+        ),
+        [[Value::from_i64(0)]]
+    );
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT count(*) FROM pg_depend WHERE deptype = 'e'::\"char\" AND objid >= 16384"
+        ),
+        [[Value::from_i64(0)]]
+    );
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT count(*) FROM pg_description WHERE classoid = 3079 AND objoid >= 16384"
+        ),
+        [[Value::from_i64(0)]]
+    );
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    assert_eq!(installed(&conn), [[Value::build_text("pgcrypto")]]);
+}
+
+#[turso_macros::test(mvcc)]
+fn an_extension_survives_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA ext").unwrap();
+    conn.execute("CREATE EXTENSION pgcrypto SCHEMA ext")
+        .unwrap();
+    conn.execute("CREATE EXTENSION \"uuid-ossp\"").unwrap();
+    let members = "SELECT proname, pronamespace::regnamespace::text, prolang, probin, prosrc \
+                   FROM pg_proc WHERE prolang = 13 AND oid >= 16384 ORDER BY oid";
+    let before = query(&conn, members);
+    assert_eq!(before.len(), 8);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        installed(&conn),
+        [
+            [Value::build_text("pgcrypto")],
+            [Value::build_text("uuid-ossp")]
+        ]
+    );
+    assert_eq!(query(&conn, members), before);
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT length(ext.gen_random_bytes(3)), uuid_nil()::text"
+        ),
+        [[
+            Value::from_i64(3),
+            Value::build_text("00000000-0000-0000-0000-000000000000")
+        ]]
+    );
+    assert_eq!(sqlstate_of(&conn, "CREATE EXTENSION pgcrypto"), "42710");
+}
+
+#[turso_macros::test(mvcc)]
+fn another_connection_sees_an_extension_once_it_is_committed(db: TempDatabase) {
+    let writer = db.connect_postgres();
+    let reader = db.connect_postgres();
+
+    writer.execute("BEGIN").unwrap();
+    writer.execute("CREATE EXTENSION \"uuid-ossp\"").unwrap();
+    assert_eq!(
+        query(&writer, "SELECT uuid_nil()::text"),
+        [[Value::build_text("00000000-0000-0000-0000-000000000000")]]
+    );
+    assert_eq!(sqlstate_of(&reader, "SELECT uuid_nil()"), "42883");
+    writer.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        query(&reader, "SELECT uuid_nil()::text"),
+        [[Value::build_text("00000000-0000-0000-0000-000000000000")]]
+    );
+    assert_eq!(
+        sqlstate_of(&reader, "CREATE EXTENSION \"uuid-ossp\""),
+        "42710"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_default_that_calls_an_extension_function_works_after_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    conn.execute("CREATE TABLE t (id int, token bytea DEFAULT gen_random_bytes(8))")
+        .unwrap();
+    conn.execute("INSERT INTO t (id) VALUES (1)").unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("INSERT INTO t (id) VALUES (2)").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT id, length(token) FROM t ORDER BY id"),
+        [
+            [Value::from_i64(1), Value::from_i64(8)],
+            [Value::from_i64(2), Value::from_i64(8)]
+        ]
     );
 }

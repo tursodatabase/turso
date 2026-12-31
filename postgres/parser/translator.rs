@@ -8670,6 +8670,8 @@ pub enum FrontendStmt {
     /// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE. The frontend writes the
     /// pg_type rows itself.
     TypeCatalog(crate::type_stmt::PgTypeCatalogStmt),
+    /// CREATE EXTENSION. The frontend writes the catalog rows itself.
+    ExtensionCatalog(String),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -8683,6 +8685,9 @@ pub fn frontend_stmt(
     }
     if let Some(stmt) = crate::type_stmt::try_extract_type_statement(sql, parse_result)? {
         return Ok(Some(FrontendStmt::TypeCatalog(stmt)));
+    }
+    if let Some(stmt) = crate::extension_stmt::try_extract_extension_statement(sql, parse_result)? {
+        return Ok(Some(FrontendStmt::ExtensionCatalog(stmt)));
     }
     if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
         return Ok(Some(FrontendStmt::Prepare(stmt)));
@@ -9851,12 +9856,14 @@ mod tests {
                 FrontendStmt::Prepare(_) => "prepare",
                 FrontendStmt::Deallocate(_) => "deallocate",
                 FrontendStmt::TypeCatalog(_) => "type catalog",
+                FrontendStmt::ExtensionCatalog(_) => "extension catalog",
             })
         };
         for (sql, want) in [
             ("CREATE TYPE mood AS ENUM ('ok')", "type catalog"),
             ("DROP TYPE mood", "type catalog"),
             ("DROP DOMAIN other.d", "type catalog"),
+            ("CREATE EXTENSION pgcrypto", "extension catalog"),
             ("SET search_path TO app", "set"),
             ("RESET search_path", "set"),
             (

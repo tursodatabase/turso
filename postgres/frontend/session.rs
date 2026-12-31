@@ -1724,6 +1724,14 @@ impl DeferredOperation {
                             sql: sql.into_owned(),
                         })]
                     }
+                    FrontendStmt::ExtensionCatalog(sql) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        vec![ast_statement(ast::Stmt::DialectCatalog {
+                            sql: sql.clone(),
+                        })]
+                    }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
@@ -2822,7 +2830,8 @@ fn try_prepare_special(
         | FrontendStmt::Grant(_)
         | FrontendStmt::Prepare(_)
         | FrontendStmt::Deallocate(_)
-        | FrontendStmt::TypeCatalog(_)) => crate::Statement::with_deferred(
+        | FrontendStmt::TypeCatalog(_)
+        | FrontendStmt::ExtensionCatalog(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
             DeferredExecution::new(
                 pg_conn,
@@ -2979,6 +2988,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::TypeCatalog(stmt) => {
             return check_type_statement_privileges(conn, &stmt.stmt)
         }
+        FrontendStmt::ExtensionCatalog(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }
@@ -3465,6 +3475,24 @@ fn drop_schema_commands(
     }
     let objects = schema_objects(conn, &name)?;
     let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
+    if let Some(extension) = crate::extension_catalog::extensions_in_schema(conn, namespace).first()
+    {
+        if stmt.cascade {
+            return Err(not_supported(format!(
+                "DROP SCHEMA \"{name}\" CASCADE when extension {} is in the schema",
+                extension.name
+            )));
+        }
+        return Err(crate::error::dialect_error(
+            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot drop schema {name} because other objects depend on it"),
+            Some(format!(
+                "extension {} depends on schema {name}",
+                extension.name
+            )),
+            Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
+        ));
+    }
     let has_functions = sql_functions::schema_has_functions(conn, namespace);
     if !stmt.cascade && (!objects.is_empty() || has_functions) {
         return Err(sqlstate_error(
