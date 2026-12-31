@@ -29,7 +29,7 @@ pub(crate) struct MvccTestDbNoConn {
 pub(crate) struct MvccTestDb {
     pub(crate) mvcc_store: Arc<crate::MvStore>,
     pub(crate) db: Arc<Database>,
-    pub(crate) conn: Arc<Connection>,
+    conn: Arc<Connection>,
 }
 
 #[derive(Debug)]
@@ -276,43 +276,6 @@ fn row_payload_allocation_uses_passed_allocator() {
     assert_eq!(row.payload(), &[1, 2, 3]);
 }
 
-#[test]
-fn index_key_with_a_version_1_numeric_is_refused_before_it_is_ordered() {
-    let version_1 = [1u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15, 0, 0, 0];
-    let blob = |bytes: &[u8]| Value::Blob(crate::types::value_blob_from_slice(bytes).unwrap());
-    let version_2 = blob(&[2u8, 2, 0, 0, 0, 0, 0, 1, 0x27, 0x0f]);
-    let info = |collation| {
-        Arc::new(
-            IndexInfo::new(
-                [crate::types::KeyInfo {
-                    sort_order: crate::ast::SortOrder::Asc,
-                    collation,
-                    nulls_order: None,
-                }],
-                false,
-                1,
-                false,
-            )
-            .unwrap(),
-        )
-    };
-    let numeric = CollationSeq::Type(crate::type_ordering::TypeOrdering::numeric());
-    let key = |value: Value, collation| {
-        let record = ImmutableRecord::from_values(&[value], 1).unwrap();
-        SortableIndexKey::new_from_payload_in(record.get_payload(), info(collation), TursoAllocator)
-    };
-
-    let error = key(blob(&version_1), numeric.clone())
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Corrupt database: unsupported numeric blob version: 1"
-    );
-    assert!(key(blob(&version_1), CollationSeq::BINARY).is_ok());
-    assert!(key(version_2, numeric).is_ok());
-}
-
 #[cfg(nightly)]
 #[test]
 fn index_key_payload_allocation_uses_passed_allocator() {
@@ -424,6 +387,7 @@ fn index_key_order_matches_compare_immutable() {
             &rhs_values[..num_cols],
             &lhs.metadata.key_info[..num_cols],
         )
+        .unwrap()
     };
 
     // A probe gives the order of its key. A key of an index map gives the reverse order
@@ -770,7 +734,7 @@ impl MvccTestDbNoConn {
         Self::new_with_opts(DatabaseOpts::new().with_mvcc(true))
     }
 
-    pub fn new_passive() -> Self {
+    pub(super) fn new_passive() -> Self {
         Self::new_with_opts(
             DatabaseOpts::new()
                 .with_mvcc(true)
@@ -793,7 +757,7 @@ impl MvccTestDbNoConn {
     }
 
     /// Asumes there is a database open
-    pub fn get_db(&self) -> Arc<Database> {
+    fn get_db(&self) -> Arc<Database> {
         self.db.as_ref().unwrap().clone()
     }
 
@@ -803,18 +767,18 @@ impl MvccTestDbNoConn {
             .unwrap()
     }
 
-    pub fn get_mvcc_store(&self) -> Arc<crate::MvStore> {
+    pub(super) fn get_mvcc_store(&self) -> Arc<crate::MvStore> {
         self.get_db().get_mv_store().clone().unwrap()
     }
 }
 
-pub(crate) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
+pub(in crate::mvcc) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
     let record =
         ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap();
     Row::new_table_row(RowID::new(table_id, RowKey::Int(id)), record.as_blob()).unwrap()
 }
 
-pub(crate) fn generate_simple_string_record(data: &str) -> ImmutableRecord {
+fn generate_simple_string_record(data: &str) -> ImmutableRecord {
     ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap()
 }
 
@@ -841,6 +805,7 @@ fn test_checkpoint_snapshot_ts_clamps_below_inflight_preparing() {
         .get(&inflight)
         .unwrap()
         .value()
+        .shared
         .state
         .store(TransactionState::Preparing(500));
     assert_eq!(
@@ -855,6 +820,7 @@ fn test_checkpoint_snapshot_ts_clamps_below_inflight_preparing() {
         .get(&inflight)
         .unwrap()
         .value()
+        .shared
         .state
         .store(TransactionState::Committed(500));
     assert_eq!(store.checkpoint_snapshot_ts(), 1000);
@@ -943,11 +909,7 @@ fn new_uncheckpointed_table_id(db: &MvccTestDb) -> MVTableId {
     MVTableId::from(db.mvcc_store.get_next_table_id())
 }
 
-pub(crate) fn commit_tx(
-    mv_store: Arc<crate::MvStore>,
-    conn: &Arc<Connection>,
-    tx_id: u64,
-) -> Result<()> {
+fn commit_tx(mv_store: Arc<crate::MvStore>, conn: &Arc<Connection>, tx_id: u64) -> Result<()> {
     let mut sm = mv_store.commit_tx(tx_id, conn, crate::MAIN_DB_ID).unwrap();
     // TODO: sync IO hack
     loop {
@@ -1364,9 +1326,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
     begin_ts: u64,
     state: TransactionState,
 ) -> Transaction<A> {
-    let state = state.into();
     Transaction {
-        state,
         tx_id,
         begin_ts,
         write_set: Mutex::new(WriteSet::new()),
@@ -1378,7 +1338,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(state)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -1556,7 +1516,15 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
         }
     }
 
-    let commit_ts = match mvcc_store.txs.get(&tx_id).unwrap().value().state.load() {
+    let commit_ts = match mvcc_store
+        .txs
+        .get(&tx_id)
+        .unwrap()
+        .value()
+        .shared
+        .state
+        .load()
+    {
         TransactionState::Committed(ts) => ts,
         other => panic!("writer should be committed, got {other:?}"),
     };
@@ -1632,7 +1600,7 @@ fn test_commit_dependency_cascade_abort() {
     // Simulate tx 1 aborting and cascading to dependents
     let tx1 = txs.get(&1).unwrap();
     let tx1 = tx1.value();
-    tx1.state.store(TransactionState::Aborted);
+    tx1.shared.state.store(TransactionState::Aborted);
 
     // Add reader to txs so cascade can find it
     txs.insert(2, reader);
@@ -2264,6 +2232,7 @@ fn test_update_fails_when_speculatively_read_writer_aborts() {
                 .get(&writer)
                 .unwrap()
                 .value()
+                .shared
                 .state
                 .store(TransactionState::Preparing(ts));
         });
@@ -2465,6 +2434,7 @@ fn commit_dep_begin_preparing_writer(
             .get(&tx_id)
             .unwrap()
             .value()
+            .shared
             .state
             .store(TransactionState::Preparing(ts));
     });
@@ -2476,7 +2446,7 @@ fn commit_dep_begin_preparing_writer(
 fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_id: TxID) {
     let writer_tx = mvcc_store.txs.get(&writer_tx_id).unwrap();
     let writer_tx = writer_tx.value();
-    let TransactionState::Preparing(end_ts) = writer_tx.state.load() else {
+    let TransactionState::Preparing(end_ts) = writer_tx.shared.state.load() else {
         panic!("writer should be preparing");
     };
     for entry in mvcc_store.rows.iter() {
@@ -2490,7 +2460,10 @@ fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_i
             }
         }
     }
-    writer_tx.state.store(TransactionState::Committed(end_ts));
+    writer_tx
+        .shared
+        .state
+        .store(TransactionState::Committed(end_ts));
     for dep_tx_id in writer_tx.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = mvcc_store.txs.get(&dep_tx_id) {
             dep_tx_entry
@@ -2518,7 +2491,6 @@ fn commit_dep_read_committed(db: &MvccTestDbNoConn, ids: &[i64]) -> Vec<Option<R
 /// The implementation maintains the intended invariant for this scenario.
 #[test]
 fn transaction_display() {
-    let state = AtomicTransactionState::from(TransactionState::Preparing(20250915));
     let tx_id = 42;
     let begin_ts = 20250914;
 
@@ -2531,7 +2503,6 @@ fn transaction_display() {
     });
 
     let tx = Transaction {
-        state,
         tx_id,
         begin_ts,
         write_set,
@@ -2543,7 +2514,9 @@ fn transaction_display() {
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(TransactionState::Preparing(
+            20250915,
+        ))),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -2597,7 +2570,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     };
 

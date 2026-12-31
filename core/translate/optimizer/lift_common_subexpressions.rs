@@ -17,7 +17,7 @@ use super::AvailableIndexes;
 /// For `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)`, the planner
 /// can use `a.x IN (1, 2)` and `b.y IN (1, 2)` to search each table.
 /// The original `OR` remains because the new filters also accept `(1, 1)`.
-pub(crate) fn rewrite_or_terms(
+pub(super) fn rewrite_or_terms(
     where_clause: &mut Vec<WhereTerm>,
     available_indexes: &AvailableIndexes,
 ) -> Result<()> {
@@ -175,6 +175,8 @@ fn in_filters_implied_by_or_branches(
                 (
                     table,
                     column_pos,
+                    // A typed statement has no untyped `=`, so `column_literal_equality` finds nothing in it.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     Expr::InList {
                         lhs: Box::new(column),
                         not: false,
@@ -270,10 +272,6 @@ fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
 fn literal_expr_can_be_copied(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(literal) => literal_can_be_copied(literal),
-        Expr::TypedConst {
-            value: literal,
-            ty: _ty,
-        } => literal_can_be_copied(literal),
         Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, value) => {
             matches!(
                 unwrap_parens(value),
@@ -324,6 +322,8 @@ fn flatten_and_expr_owned(expr: Expr) -> Result<Vec<Expr>> {
 
 fn restore_parentheses(mut expr: Expr, mut count: usize) -> Expr {
     while count > 0 {
+        // A typed statement has no `Expr::Parenthesized`, so `count` is 0.
+        // ast-grep-ignore: no-untyped-node-after-typing
         expr = Expr::Parenthesized(vec![expr.into()]);
         count -= 1;
     }

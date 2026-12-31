@@ -47,16 +47,14 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
   15    MakeRecord    1   1   9                       0  r[9]=mkrec(r[1..1]); for ephemeral_scratch
   16    Insert        0   9   2  ephemeral_scratch    6  intkey=r[2] data=r[9]
   17    OpenWrite     2   4   0                       0  root=4; iDb=0
-  18    Rewind        0  29   0                       0  Rewind table ephemeral(ephemeral_scratch)
+  18    Rewind        0  27   0                       0  Rewind table ephemeral(ephemeral_scratch)
   19    RowId         0  10   0                       0  r[10]=ephemeral(ephemeral_scratch).rowid
-  20    NotExists     2  28  10                       0
+  20    NotExists     2  26  10                       0
   21    Null          0  11   0                       0  r[11]=NULL
   22    Column        0   0  12                       0  r[12]=ephemeral(ephemeral_scratch).__update_from_0
   23    Affinity     11   2   0                       0  r[11..13] = D, D
   24    MakeRecord   11   2  13                       0  r[13]=mkrec(r[11..12])
-  25    NotExists     2  28  10                       0
-  26    Delete        2   0   0  totals               0
-  27    Insert        2  13  10  totals               3  intkey=r[10] data=r[13]
-  28  Next            0  19   0                       1
-  29  ResetCount      0   0   0                       0
-  30  Halt            0   0   0  trigger              0
+  25    Insert        2  13  10  totals               0  intkey=r[10] data=r[13]
+  26  Next            0  19   0                       1
+  27  ResetCount      0   0   0                       0
+  28  Halt            0   0   0  trigger              0

@@ -13,6 +13,11 @@
 //! - **isMultiWrite**: the statement may modify more than one row (or more than
 //!   one table, e.g. FK counter + data table). A single-row write is atomic —
 //!   either all writes happen or none do — so no partial state to roll back.
+//!   Thus the code of such a statement must do everything that can fail before
+//!   its first write: the constraint checks, the key expressions and the
+//!   conditions of the indexes, and the records of the indexes and of the table.
+//!   If the database is full, the write itself fails. Then the transaction rolls
+//!   back, as in SQLite.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
@@ -34,7 +39,7 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
 
 /// Check whether any DDL-level constraint (IPK or index) uses REPLACE.
-pub(crate) fn any_index_or_ipk_has_replace(
+pub(super) fn any_index_or_ipk_has_replace(
     rowid_alias_conflict: Option<ResolveType>,
     mut indexes: impl Iterator<Item = Option<ResolveType>>,
 ) -> bool {
@@ -46,7 +51,7 @@ pub(crate) fn any_index_or_ipk_has_replace(
 ///
 /// When a statement-level override exists, only the statement conflict mode matters.
 /// Otherwise, both the PK's DDL mode and each index's DDL mode are checked.
-pub(crate) fn any_effective_replace(
+pub(super) fn any_effective_replace(
     has_statement_conflict: bool,
     statement_conflict: ResolveType,
     rowid_alias_conflict: Option<ResolveType>,
@@ -61,7 +66,7 @@ pub(crate) fn any_effective_replace(
 
 /// Returns true if foreign key constraints are on and the table is the child or
 /// the parent of a foreign key (what sqlite3FkRequired returns for a DELETE).
-pub(crate) fn table_has_fks(
+pub(super) fn table_has_fks(
     connection: &crate::Connection,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -108,7 +113,7 @@ fn any_index_method<'a>(mut indexes: impl Iterator<Item = &'a Arc<crate::schema:
 ///
 /// IGNORE and FAIL never trigger statement-level ABORT.
 /// Each index is represented as `(on_conflict, is_unique)`.
-pub(crate) fn constraint_may_abort(
+fn constraint_may_abort(
     has_statement_conflict: bool,
     statement_conflict: ResolveType,
     rowid_alias_conflict: Option<ResolveType>,
@@ -151,7 +156,7 @@ pub(crate) fn constraint_may_abort(
 /// from the table schema and resolver. The caller provides INSERT-specific flags
 /// that come from the emitter's own analysis.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn set_insert_stmt_journal_flags(
+pub(super) fn set_insert_stmt_journal_flags(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -224,7 +229,14 @@ pub(crate) fn set_insert_stmt_journal_flags(
             has_unique,
         );
 
-    // UPSERT is multi-write because DO UPDATE modifies an existing row.
+    // A DO UPDATE arm writes its row only after all constraint checks, like an
+    // UPDATE of one row. But its triggers and foreign key actions can write
+    // more rows, and nextval() writes the state of the sequence before the row.
+    // Change data capture writes a record after the row, and this record can be
+    // too large.
+    let captures_changes = program.capture_data_changes_info().is_some();
+    let upsert_is_multi_write = has_upsert && (captures_changes || program.has_extra_write())
+        || has_upsert_do_update && has_fks;
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers
@@ -232,7 +244,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
         && !has_materialized_views
         && !has_index_method
         && !any_replace
-        && !has_upsert
+        && !upsert_is_multi_write
         && !has_autoincrement
     {
         program.set_multi_write(false);
@@ -241,7 +253,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
 }
 
 /// Set multi_write / may_abort for UPDATE statements.
-pub(crate) fn set_update_stmt_journal_flags(
+pub(super) fn set_update_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &UpdatePlan,
     resolver: &Resolver,
@@ -267,7 +279,7 @@ pub(crate) fn set_update_stmt_journal_flags(
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(connection, resolver, namespace, &btree_table.name.key());
+    let has_fks = table_has_fks(connection, resolver, namespace, btree_table.name.as_str());
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
@@ -339,7 +351,7 @@ pub(crate) fn set_update_stmt_journal_flags(
 
 /// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
 /// or it may change a parent key that another table references (sqlite3FkRequired).
-pub(crate) fn update_checks_fks(
+pub(super) fn update_checks_fks(
     connection: &Connection,
     resolver: &Resolver,
     plan: &UpdatePlan,
@@ -367,11 +379,10 @@ pub(crate) fn update_checks_fks(
 }
 
 /// Set multi_write / may_abort for DELETE statements.
-pub(crate) fn set_delete_stmt_journal_flags(
+pub(super) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
     let Some(target_table) = plan.table_references.joined_tables().first() else {
         crate::bail_parse_error!("DELETE should have one target table");
@@ -380,12 +391,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         return Ok(()); // Virtual table — keep conservative defaults.
     };
     let has_triggers = plan.safety.reasons.contains(&DmlSafetyReason::Trigger);
-    let has_fks = table_has_fks(
-        connection,
-        resolver,
-        target_table.namespace,
-        &btree_table.name.key(),
-    );
+    let has_fks = plan.checks_fks;
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.

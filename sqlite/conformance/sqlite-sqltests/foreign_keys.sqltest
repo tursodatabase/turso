@@ -136,6 +136,20 @@ test fk-insert-child-missing-parent {
 expect error {
 }
 
+# An INSERT makes its index entries before it checks the foreign keys, so an error in the key
+# expression of an index comes first.
+@cross-check-integrity
+test fk-insert-child-missing-parent-with-index-expression-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(p_id REFERENCES p(id), a);
+    CREATE INDEX c_a ON c(abs(a));
+    INSERT INTO c VALUES (99, -9223372036854775808);
+}
+expect error {
+    integer overflow
+}
+
 @cross-check-integrity
 test fk-update-child-to-missing-parent {
     PRAGMA foreign_keys=ON;
@@ -866,6 +880,33 @@ expect {
     2|1
 }
 
+# With foreign keys off, which is the default, an UPDATE of the parent table does
+# not look at the keys that reference it, so a key that does not resolve is not
+# an error (#10496).
+@cross-check-integrity
+test fk-off-update-parent-of-key-to-missing-column-ok {
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x REFERENCES p(z));
+    INSERT INTO p VALUES (1, 2);
+    UPDATE p SET a = 5;
+    SELECT * FROM p;
+}
+expect {
+    5|2
+}
+
+@cross-check-integrity
+test fk-off-update-parent-without-primary-key-ok {
+    CREATE TABLE users(name TEXT);
+    CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id REFERENCES users);
+    INSERT INTO users VALUES ('a');
+    UPDATE users SET name = 'b';
+    SELECT * FROM users;
+}
+expect {
+    b
+}
+
 test fk-mismatch-self-ref-update-parent-key {
     CREATE TABLE c(id INTEGER PRIMARY KEY, x, y REFERENCES c(x));
     INSERT INTO c VALUES (1, 1, NULL);
@@ -1001,6 +1042,38 @@ test fk-self-unique-parent-affinity-does-not-coerce-same-row-child {
 expect error {
 }
 
+# An UPDATE that sets the key of a row to its own parent key passes when the
+# affinity of the parent column makes the values equal, as the documented rule
+# and `PRAGMA foreign_key_check` say. For INSERT, Turso copies SQLite: see
+# fk-self-unique-parent-affinity-does-not-coerce-same-row-child.
+@skip-if sqlite "SQLite deletes the row's own index entry before it checks the new key, and compares the row's own key without affinity; KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite in testing/differential-oracle/sql_gen/src/known_gap.rs records this"
+@cross-check-integrity
+test fk-self-unique-parent-affinity-matches-same-row-child-on-update {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b));
+    INSERT INTO t VALUES (5, NULL);
+    UPDATE t SET d = 5;
+    SELECT b, d FROM t;
+}
+expect {
+    5|5
+}
+
+@skip-if sqlite "SQLite deletes the row's own index entry before it checks the new key, and compares the row's own key without affinity; KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite in testing/differential-oracle/sql_gen/src/known_gap.rs records this"
+@cross-check-integrity
+test fk-self-unique-parent-affinity-matches-same-row-child-on-update-deferred {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b) DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO t VALUES (5, NULL);
+    BEGIN;
+    UPDATE t SET d = 5;
+    COMMIT;
+    SELECT b, d FROM t;
+}
+expect {
+    5|5
+}
+
 @cross-check-integrity
 test fk-self-unique-parent-text-does-not-coerce-same-row-child {
     PRAGMA foreign_keys=ON;
@@ -1128,6 +1201,24 @@ test fk-cross-table-parent-collation-still-matches-child {
 }
 expect {
     a
+}
+
+# An ON DELETE CASCADE action compares the child key with the collation of the
+# parent key column, BINARY when the column declares none, as SQLite's
+# fkActionTrigger does. The NOCASE collation of the child column does not
+# apply, so deleting 'abc' keeps the child row of 'ABC'.
+@cross-check-integrity
+test fk-on-delete-cascade-uses-default-collation-of-parent {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k TEXT PRIMARY KEY);
+    CREATE TABLE c(k TEXT COLLATE NOCASE REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('abc'), ('ABC');
+    INSERT INTO c VALUES ('ABC');
+    DELETE FROM p WHERE k = 'abc';
+    SELECT k FROM c;
+}
+expect {
+    ABC
 }
 
 @cross-check-integrity
@@ -3108,7 +3199,7 @@ expect error {
 }
 
 # Cascade fires a trigger that issues an UPDATE that fires another cascade.
-# Exercises the interaction between fkeys.rs (cascade emission) and trigger_exec.rs.
+# Exercises the interaction between fkeys.rs (cascade emission) and trigger_exec/mod.rs.
 @cross-check-integrity
 test fk-cascade-trigger-cascade {
     PRAGMA foreign_keys=ON;
@@ -3492,6 +3583,23 @@ expect {
     10|100
 }
 
+# One child row has an ON DELETE CASCADE key and an immediate NO ACTION key
+# to the same parent row. The cascade deletes the child row, so at the end of
+# the statement no row references the deleted parent (#9290).
+@cross-check-integrity
+test fk-cascade-and-noaction-keys-on-same-child-row {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+    CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE, pname REFERENCES p(name));
+    INSERT INTO p VALUES(1,'a');
+    INSERT INTO c VALUES(1,'a');
+    DELETE FROM p WHERE id=1;
+    SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c);
+}
+expect {
+    0|0
+}
+
 # INSERT OR REPLACE with ON DELETE CASCADE
 @cross-check-integrity
 test fk-replace-delete-cascade {
@@ -3821,6 +3929,106 @@ test fk-restrict-null-child-ok {
     INSERT INTO child VALUES(10, NULL);
     DELETE FROM parent WHERE id=1;
     SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+# SQLite's RESTRICT trigger compares `OLD.parent_col = child_col`. OLD has no
+# affinity, so the TEXT affinity of the child column applies and the text ' 2'
+# does not match the key 2. The count of the statement finds the match, but
+# the DELETE of the child row in the same statement cancels that violation.
+@cross-check-integrity
+test fk-delete-restrict-self-ref-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (a INTEGER UNIQUE, c TEXT REFERENCES t(a) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (2, NULL), (5, ' 2');
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+@cross-check-integrity
+test fk-update-restrict-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (a INTEGER UNIQUE, c TEXT REFERENCES t(a) ON UPDATE RESTRICT);
+    INSERT INTO t VALUES (2, NULL), (5, ' 2');
+    UPDATE t SET a = a + 10, c = NULL;
+    SELECT a, quote(c) FROM t ORDER BY a;
+}
+expect {
+    12|NULL
+    15|NULL
+}
+
+@cross-check-integrity
+test fk-delete-restrict-deferred-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    BEGIN;
+    DELETE FROM p;
+    INSERT INTO p VALUES (2);
+    COMMIT;
+    SELECT a FROM p;
+}
+expect {
+    2
+}
+
+# The count of violations compares the key 2 and the child value ' 2' with
+# NUMERIC affinity, so ' 2' is a child of 2. The TEXT index of the child
+# column cannot find it, and SQLite scans the table instead.
+@cross-check-integrity
+test fk-delete-count-skips-child-index-of-other-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a));
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The RESTRICT trigger of SQLite gives a rowid parent key INTEGER affinity,
+# so it compares the key 2 and the child value ' 2' with NUMERIC affinity
+# and finds the child row. The TEXT index of the child column cannot find it.
+@cross-check-integrity
+test fk-delete-restrict-rowid-parent-skips-child-index-of-other-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER PRIMARY KEY);
+    CREATE TABLE c (x TEXT REFERENCES p(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    BEGIN;
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# A parent column without a type and a TEXT child column compare with no
+# affinity, so the integer key 2 does not match the text '2'. A search in
+# the index of the child column must not convert the key to text.
+@cross-check-integrity
+test fk-delete-count-child-index-keeps-key-without-affinity {
+    PRAGMA foreign_keys=OFF;
+    CREATE TABLE p (a UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a));
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES ('2');
+    PRAGMA foreign_keys=ON;
+    DELETE FROM p;
+    SELECT count(*) FROM p;
 }
 expect {
     0
@@ -6990,6 +7198,126 @@ test fk-defer-pragma-off-clears-violations {
 expect {
     1
     1
+}
+
+# Like SQLite, ROLLBACK TO gives back the violations that the pragma forgot,
+# and the pragma stays off, so COMMIT fails.
+test fk-defer-pragma-rollback-to-restores-violations-after-off {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id));
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1, 5);
+    SAVEPOINT s;
+    PRAGMA defer_foreign_keys=OFF;
+    ROLLBACK TO s;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The orphan row of c was written while foreign keys were off, so no
+# statement counted it. Its DELETE must not take back the count of the
+# deferred key of d.
+test fk-defer-pragma-delete-of-uncounted-orphan-keeps-deferred-violation {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE d(y REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO c VALUES(1);
+    PRAGMA foreign_keys=ON;
+    BEGIN;
+    INSERT INTO d VALUES(1);
+    PRAGMA defer_foreign_keys=ON;
+    DELETE FROM c;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# Turning the pragma off forgot the violation of c, so its DELETE must not
+# take back the count of the deferred key of d.
+test fk-defer-pragma-delete-of-forgotten-violation-keeps-deferred-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE d(y REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1);
+    PRAGMA defer_foreign_keys=OFF;
+    INSERT INTO d VALUES(1);
+    PRAGMA defer_foreign_keys=ON;
+    DELETE FROM c;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# Turning the pragma off forgot the violations of the deferred key of k, so
+# DROP TABLE k must not take back the count of the immediate key of c.
+# SQLite 3.54 fails the COMMIT too, but SQLite 3.50 commits the orphan.
+@skip-if sqlite "SQLite 3.50 commits the orphan row of c"
+test fk-defer-pragma-drop-table-of-forgotten-orphans-keeps-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    CREATE TABLE r(y REFERENCES k(id));
+    CREATE TABLE c(z REFERENCES p);
+    BEGIN;
+    INSERT INTO k VALUES(1, 5), (2, 6);
+    PRAGMA defer_foreign_keys=OFF;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(7);
+    DROP TABLE k;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@skip-if sqlite "SQLite commits the two orphan rows of c"
+test fk-defer-pragma-drop-table-of-forgotten-orphans-keeps-violations {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    CREATE TABLE r(y REFERENCES k(id));
+    CREATE TABLE c(z REFERENCES p);
+    BEGIN;
+    INSERT INTO k VALUES(1, 5), (2, 6);
+    PRAGMA defer_foreign_keys=OFF;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(7);
+    DROP TABLE k;
+    INSERT INTO c VALUES(8);
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# ROLLBACK TO gives back the count of the deferred key of d too, so the
+# DELETE of the orphan of c leaves the violation of d for COMMIT.
+test fk-defer-pragma-rollback-to-restores-deferred-key-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE d(y REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1);
+    INSERT INTO d VALUES(1);
+    SAVEPOINT s;
+    DELETE FROM d;
+    ROLLBACK TO s;
+    DELETE FROM c;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
 }
 
 test fk-defer-pragma-drop-parent-table {

@@ -41,7 +41,7 @@ fn get_database() -> (Arc<Database>, TempDir) {
 //   -page:4, ptr(right):0
 //   +cells:
 #[test]
-pub fn test_drop_page_in_balancing_issue_1203() {
+fn test_drop_page_in_balancing_issue_1203() {
     let (db, _temp_dir) = get_database();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -82,7 +82,7 @@ pub fn test_drop_page_in_balancing_issue_1203() {
 //   -page:3, ptr(right):0
 //   +cells:
 #[test]
-pub fn test_drop_page_in_balancing_issue_1203_2() {
+fn test_drop_page_in_balancing_issue_1203_2() {
     let (db, _temp_dir) = get_database();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))

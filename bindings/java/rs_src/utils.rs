@@ -30,7 +30,7 @@ pub(crate) fn utf8_byte_arr_to_str(
 /// ```rust
 /// set_err_msg_and_throw_exception(env, obj, Codes::SQLITE_ERROR, "An error occurred".to_string());
 /// ```
-pub fn set_err_msg_and_throw_exception<'local>(
+pub(crate) fn set_err_msg_and_throw_exception<'local>(
     env: &mut JNIEnv<'local>,
     obj: JObject<'local>,
     err_code: i32,

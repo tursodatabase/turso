@@ -21,8 +21,7 @@ use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    translate_condition_expr, translate_expr_no_constant_opt, ConditionMetadata,
-    NoConstantOptReason,
+    translate_expr_no_constant_opt, translate_jump_if_not_true, ConditionKind, NoConstantOptReason,
 };
 use crate::translate::plan::Aggregate;
 use crate::turso_assert;
@@ -32,6 +31,7 @@ use crate::vdbe::insn::{
     IvmSumKind, RegisterOrLiteral,
 };
 use crate::{LimboError, Result};
+use compact_str::CompactString;
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn emit_group_aggregate(
@@ -254,7 +254,7 @@ fn emit_group_aggregate_rows(
             start_reg: to_u32(index_rec_start),
             count: to_u32(k + 1),
             dest_reg: to_u32(index_record_reg),
-            index_name: Some(state_index.name.as_str().to_string()),
+            index_name: Some(state_index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -280,7 +280,7 @@ fn emit_group_aggregate_rows(
             key_reg: state_rowid_reg,
             record_reg: state_record_reg,
             flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-            table_name: state_table_name.clone(),
+            table_name: state_table_name.as_str().into(),
         });
     };
     // A member's count before and after a change.
@@ -450,7 +450,7 @@ fn emit_group_aggregate_rows(
         key_reg: state_rowid_reg,
         record_reg: touched_group_record_reg,
         flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
+        table_name: CompactString::default(),
     });
     let retract_old_label = program.allocate_label();
     program.emit_insn(Insn::If {
@@ -499,21 +499,15 @@ fn emit_group_aggregate_rows(
         let is_distinct = tracks_distinct_values(agg);
         let aggregate_done_label = program.allocate_label();
         if let Some(filter_expr) = &agg.filter_expr {
-            let apply_aggregate_label = program.allocate_label();
             let bound_filter = remap_bound_expr(filter_expr, &binding_remap)?;
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &bound_filter,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true: apply_aggregate_label,
-                    jump_target_when_false: aggregate_done_label,
-                    jump_target_when_null: aggregate_done_label,
-                },
+                ConditionKind::Operand,
+                aggregate_done_label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(apply_aggregate_label);
         }
         let col_reg = match agg.args.first() {
             Some(arg_expr) => {
@@ -957,7 +951,7 @@ fn emit_group_aggregate_rows(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: state_cursor_id,
-            table_name: state_table_name.clone(),
+            table_name: state_table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Goto {
@@ -982,8 +976,10 @@ fn emit_group_aggregate_rows(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!("materialized view {view_name} state is corrupted"),
-        on_error: None,
+        description: compact_str::format_compact!(
+            "materialized view {view_name} state is corrupted"
+        ),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);

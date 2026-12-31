@@ -1950,6 +1950,14 @@ expect {
     -2147483318|-2145762621|306783379
 }
 
+test to-char-of-an-interval-of-the-fewest-days-in-weeks {
+    SELECT to_char(interval '-2147483648 days', 'WW'),
+           to_char(interval '-2147483647 days', 'WW');
+}
+expect {
+    306783379|-306783377
+}
+
 test to-char-with-a-bare-null {
     SELECT to_char(12, NULL) IS NULL, to_char(12.5::numeric, NULL) IS NULL, to_char(timestamp '2024-01-01', NULL) IS NULL, to_char(interval '1 day', NULL) IS NULL, to_timestamp(NULL) IS NULL;
 }

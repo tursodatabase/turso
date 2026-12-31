@@ -427,7 +427,7 @@ mod reindex_fuzz_tests {
     }
 
     #[turso_macros::test]
-    pub fn reindex_differential_fuzz(db: TempDatabase) {
+    fn reindex_differential_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("reindex_differential_fuzz");
         let limbo_conn = db.connect_limbo();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();

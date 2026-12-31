@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub struct CreateTrigger {
     pub name: String,
     pub table_name: String,
-    pub event: TriggerEvent,
+    pub(crate) event: TriggerEvent,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

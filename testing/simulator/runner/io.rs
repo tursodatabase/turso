@@ -10,11 +10,11 @@ use turso_core::{Clock, IO, MonotonicInstant, OpenFlags, PlatformIO, Result, Wal
 use crate::runner::{SimIO, cli::IoBackend, clock::SimulatorClock, file::SimulatorFile};
 
 pub(crate) struct SimulatorIO {
-    pub(crate) inner: Box<dyn IO>,
-    pub(crate) fault: Cell<bool>,
-    pub(crate) files: RefCell<Vec<Arc<SimulatorFile>>>,
-    pub(crate) rng: RefCell<ChaCha8Rng>,
-    pub(crate) page_size: usize,
+    inner: Box<dyn IO>,
+    fault: Cell<bool>,
+    files: RefCell<Vec<Arc<SimulatorFile>>>,
+    rng: RefCell<ChaCha8Rng>,
+    page_size: usize,
     seed: u64,
     latency_probability: u8,
     clock: Arc<SimulatorClock>,

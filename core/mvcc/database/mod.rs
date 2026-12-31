@@ -3,9 +3,11 @@ use crate::alloc::{
     ALLOC_ERR_MSG,
 };
 use crate::ast::SortOrder;
+use crate::connection::DeferredFkViolations;
+use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
-use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
+use crate::mvcc::sqlite_schema_row::SqliteSchemaRow;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -18,12 +20,13 @@ use crate::skiplist::SkipMap;
 use crate::state_machine::StateMachine;
 use crate::state_machine::StateTransition;
 use crate::state_machine::TransitionResult;
+use crate::statement::StatementOrigin;
 use crate::storage::btree::BTreeCursor;
 use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
 use crate::storage::btree::CursorValidState;
 use crate::storage::pager::SavepointResult;
-use crate::storage::sqlite3_ondisk::{read_varint, try_read_integer, DatabaseHeader};
+use crate::storage::sqlite3_ondisk::{read_varint, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -32,6 +35,7 @@ use crate::sync::{Mutex, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
 use crate::types::compare_immutable;
+use crate::types::first_integer;
 use crate::types::try_cmp_in_column;
 use crate::types::validate_utf8;
 use crate::types::IOCompletions;
@@ -56,7 +60,7 @@ use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap as StdHashMap};
+use std::collections::HashMap as StdHashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Bound;
@@ -72,6 +76,7 @@ mod version_chain;
 pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointStateMachine};
 
 mod group_commit;
+mod replayed_schema;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
 #[cfg(feature = "conn_raw_api")]
@@ -167,7 +172,7 @@ type TableRowIterator<'a, A = TursoAllocator> =
 
 /// Per-index map of sortable keys to their version chains, stored as the
 /// values of [`MvStore::index_rows`].
-pub type IndexRowsMap<A = TursoAllocator> =
+type IndexRowsMap<A = TursoAllocator> =
     SkipMap<Arc<SortableIndexKey>, RowVersions<A>, BasicComparator, A>;
 
 impl MVTableId {
@@ -220,20 +225,22 @@ impl SortableIndexKey {
             )?),
             metadata,
         };
-        key.check_stored()?;
+        key.reject_fallible_comparator()?;
         Ok(key)
     }
 
-    fn check_stored(&self) -> Result<()> {
-        let key_info = &self.metadata.key_info;
-        if !key_info
-            .iter()
-            .any(|info| matches!(info.collation, CollationSeq::Type(_)))
-        {
-            return Ok(());
-        }
-        for (info, value) in key_info.iter().zip(self.key.iter()?) {
-            info.collation.check_stored(value?)?;
+    fn reject_fallible_comparator(&self) -> Result<()> {
+        for info in self.metadata.key_info.iter() {
+            match &info.collation {
+                CollationSeq::Text(_) => {}
+                // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
+                // fail. So it takes only typed keys with a total comparison. Other keys need a
+                // list whose comparison can fail.
+                CollationSeq::Dialect(ordering) if ordering.is_infallible() => {}
+                CollationSeq::Dialect(_) => {
+                    return Err(crate::translate::collate::no_native_comparison_error());
+                }
+            }
         }
         Ok(())
     }
@@ -263,7 +270,7 @@ impl SortableIndexKey {
     fn first_integer_and_order(&self) -> Option<(i64, SortOrder)> {
         // The value comes before the metadata: for a key whose first value is not an
         // integer, as in an index on a TEXT column, this returns after a few instructions.
-        let value = Self::first_integer(self.key.get_payload())?;
+        let value = first_integer(self.key.get_payload())?;
         let key_info = self.metadata.key_info.first()?;
         if self.metadata.num_cols == 0 || !matches!(key_info.collation, CollationSeq::Text(_)) {
             return None;
@@ -278,7 +285,7 @@ impl SortableIndexKey {
         (lhs, sort_order): (i64, SortOrder),
         other: &Self,
     ) -> Option<std::cmp::Ordering> {
-        let rhs = Self::first_integer(other.key.get_payload())?;
+        let rhs = first_integer(other.key.get_payload())?;
         if other.metadata.num_cols == 0 {
             return None;
         }
@@ -289,26 +296,6 @@ impl SortableIndexKey {
                 SortOrder::Desc => ordering.reverse(),
             }),
         }
-    }
-
-    /// The first value of a record if it is an integer, and the header size
-    /// and the first serial type take one byte each, as in most index keys.
-    /// Else None, also for a record that is not valid: the general
-    /// comparison then gives the order or the error. This function makes no
-    /// error value, because an error value adds code to each inlined copy
-    /// of [Self::compare].
-    #[inline(always)]
-    fn first_integer(payload: &[u8]) -> Option<i64> {
-        let &[header_size, serial_type, ..] = payload else {
-            return None;
-        };
-        // A header size of 0x80 or more takes more than one byte, and a
-        // header of fewer than two bytes has no serial type.
-        if !(2..0x80).contains(&header_size) {
-            return None;
-        }
-        let data = payload.get(usize::from(header_size)..)?;
-        try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
     #[inline(never)]
@@ -378,7 +365,7 @@ impl SortableIndexKey {
 
     /// Check if the index key contains any NULL values (excluding the rowid column).
     /// In SQLite, NULLs don't violate UNIQUE constraints, so we skip conflict checks for NULL keys.
-    pub fn contains_null(&self, num_indexed_cols: usize) -> Result<bool> {
+    fn contains_null(&self, num_indexed_cols: usize) -> Result<bool> {
         let mut iter = self.key.iter()?;
         // Only check the indexed columns, not the rowid at the end
         for _ in 0..num_indexed_cols {
@@ -394,7 +381,7 @@ impl SortableIndexKey {
     /// Check if the first `num_cols` columns of this key match another key.
     /// Used for UNIQUE index conflict detection where we need to compare only
     /// the indexed columns, not the rowid suffix.
-    pub fn matches_prefix(&self, other: &Self, num_cols: usize) -> Result<bool> {
+    fn matches_prefix(&self, other: &Self, num_cols: usize) -> Result<bool> {
         let mut lhs = self.key.iter()?;
         let mut rhs = other.key.iter()?;
 
@@ -412,7 +399,7 @@ impl SortableIndexKey {
                 std::iter::once(&lhs_value),
                 std::iter::once(&rhs_value),
                 &self.metadata.key_info[i..i + 1],
-            );
+            )?;
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(false);
@@ -445,6 +432,7 @@ impl PartialOrd for SortableIndexKey {
 
 impl Ord for SortableIndexKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // [Self::new_from_payload_in] takes only keys whose comparison cannot fail.
         self.compare(other).expect("Failed to compare IndexKeys")
     }
 }
@@ -475,7 +463,7 @@ impl<K: Borrow<SortableIndexKey>> IndexKeyProbe<K> {
     /// Only the comparison of two integers is inlined, so that the skip list loops stay small.
     #[inline(always)]
     #[turso_macros::spec(ensures: |out| *out == self.key.borrow().cmp(other))]
-    pub(crate) fn cmp(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
+    pub(super) fn cmp(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
         if let ProbeFirstValue::Integer(lhs, sort_order) = self.first {
             if let Some(ordering) =
                 SortableIndexKey::compare_first_integer_with((lhs, sort_order), other)
@@ -602,7 +590,7 @@ impl<K: Borrow<SortableIndexKey>> Comparable<IndexKeyProbe<K>> for Arc<SortableI
 }
 
 /// What a cursor sees in one MvStore chain. See [`MvStore::cursor_view_of_chain`].
-pub(crate) enum ChainView<T = Option<Row>> {
+pub(super) enum ChainView<T = Option<Row>> {
     /// A version is visible. [`MvStore::cursor_view_of_chain`] gives a copy of the row when
     /// the caller asked for one. [`MvStore::view_of_versions`] gives the version.
     Visible(T),
@@ -627,7 +615,7 @@ impl RowKey {
         }
     }
 
-    pub fn is_int_key(&self) -> bool {
+    fn is_int_key(&self) -> bool {
         matches!(self, RowKey::Int(_))
     }
 }
@@ -678,11 +666,11 @@ impl Row {
         })
     }
 
-    pub fn new_index_row(id: RowID) -> Self {
+    pub(super) fn new_index_row(id: RowID) -> Self {
         Self { id, data: None }
     }
 
-    pub fn is_index_row(&self) -> bool {
+    fn is_index_row(&self) -> bool {
         self.data.is_none()
     }
 
@@ -717,7 +705,7 @@ impl PackedTs {
     const NONE: PackedTs = PackedTs(0);
 
     #[inline]
-    pub(crate) fn pack(value: Option<TxTimestampOrID>) -> Self {
+    pub(super) fn pack(value: Option<TxTimestampOrID>) -> Self {
         match value {
             None => Self::NONE,
             Some(TxTimestampOrID::Timestamp(ts)) => {
@@ -779,7 +767,7 @@ pub struct RowVersion {
     /// read mark has reached that position — otherwise a reader pinned below it reads the stale
     /// B-tree and the version it needed is gone. Set by the checkpoint at materialization
     /// ([`MvStore::stamp_materialized`]); reset to ORIGIN when a delete supersedes the row.
-    pub(crate) materialized_at: WalPos,
+    pub(super) materialized_at: WalPos,
 }
 
 #[derive(Debug)]
@@ -796,7 +784,7 @@ pub type TxID = u64;
 /// chunk-encrypts the payload) and writes to disk.
 #[derive(Debug)]
 pub struct LogRecord {
-    pub(crate) tx_timestamp: TxID,
+    pub(super) tx_timestamp: TxID,
     /// Frame buffer that grows in place into the on-disk representation.
     /// The first `LOG_HDR_SIZE + TX_HEADER_SIZE` bytes are pre-reserved
     /// (zeros) so that op-entry appends land at the correct on-disk
@@ -807,13 +795,13 @@ pub struct LogRecord {
     pub op_count: u32,
     /// True once a `DatabaseHeader` op has been appended. At most one
     /// header op is allowed per transaction.
-    pub has_header: bool,
+    pub(super) has_header: bool,
     /// Portable logical-change metadata stored alongside the MVCC recovery log.
     ///
     /// Recovery ignores this field. Raw-log consumers use it to resolve the
     /// recovery ops' MVCC table ids and read transaction-level metadata.
     #[cfg(feature = "conn_raw_api")]
-    pub portable_changes: crate::alloc::Vec<u8>,
+    pub(super) portable_changes: crate::alloc::Vec<u8>,
     /// True when the committing connection requested portable logical-change
     /// frames, even if this transaction has no client-visible metadata.
     #[cfg(feature = "conn_raw_api")]
@@ -821,7 +809,7 @@ pub struct LogRecord {
     /// True when a frame must carry a portable transaction wrapper even if
     /// the wrapper metadata itself is empty.
     #[cfg(feature = "conn_raw_api")]
-    pub portable_changes_required: bool,
+    pub(super) portable_changes_required: bool,
 }
 
 impl LogRecord {
@@ -905,7 +893,7 @@ impl LogRecord {
 
     /// Test-only: append one row-version op to the payload buffer.
     #[cfg(any(test, feature = "test_helper"))]
-    pub(crate) fn push_row_version_for_test(&mut self, row_id: &RowID, row_version: &RowVersion) {
+    pub(super) fn push_row_version_for_test(&mut self, row_id: &RowID, row_version: &RowVersion) {
         crate::mvcc::persistent_storage::logical_log::LogSerializer::new(&mut self.buf)
             .serialize_op_entry(row_id, row_version, None)
             .expect("failed to serialize row version in test");
@@ -914,7 +902,7 @@ impl LogRecord {
 
     /// Test-only: append a `DatabaseHeader` op to the payload buffer.
     #[cfg(any(test, feature = "test_helper"))]
-    pub(crate) fn set_header_for_test(&mut self, header: &DatabaseHeader) {
+    fn set_header_for_test(&mut self, header: &DatabaseHeader) {
         assert!(!self.has_header, "header op appended twice in test");
         crate::mvcc::persistent_storage::logical_log::LogSerializer::new(&mut self.buf)
             .serialize_header_entry(header)
@@ -1144,9 +1132,9 @@ enum SavepointKind {
 
 /// Tracks row/index version deltas created inside a single savepoint scope.
 #[derive(Debug, Default)]
-pub struct Savepoint {
+struct Savepoint {
     kind: SavepointKind,
-    deferred_fk_violations: isize,
+    deferred_fk_violations: DeferredFkViolations,
     header: DatabaseHeader,
     header_dirty: bool,
     /// Versions CREATED during this savepoint (insert operations).
@@ -1182,7 +1170,7 @@ impl Savepoint {
     fn named(
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
         header: DatabaseHeader,
         header_dirty: bool,
         write_set_len_at_begin: usize,
@@ -1219,7 +1207,7 @@ struct SavepointRollbackResult {
     /// Savepoints that were rolled back, in the order they were created (oldest to newest).
     rolledback_savepoints: Vec<Savepoint>,
     /// Deferred FK counter snapshot captured at the target named savepoint.
-    deferred_fk_violations: isize,
+    deferred_fk_violations: DeferredFkViolations,
 }
 
 /// The version chains that a transaction wrote, in the order of its first write
@@ -1271,9 +1259,7 @@ impl<A: RowVersionAllocator> WriteSet<A> {
 
 /// Transaction
 #[derive(Debug)]
-pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
-    /// The state of the transaction.
-    state: AtomicTransactionState,
+pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The transaction ID.
     tx_id: u64,
     /// The transaction begin timestamp.
@@ -1318,7 +1304,8 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
-    /// The write counter and the abort flag. The cursors of the transaction keep a clone.
+    /// The state, the write counter and the abort flag. The cursors of the transaction keep a
+    /// clone.
     shared: Arc<TxSharedState>,
 }
 
@@ -1326,20 +1313,25 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
 /// keeps it and reads it without a lookup of the transaction.
 #[derive(Debug)]
 pub(crate) struct TxSharedState {
+    /// The state of the transaction. A SELECT can stay open after its transaction ended. It then
+    /// sees the rows from before the writes of the transaction. So a cursor uses its copy of the
+    /// current row only while the transaction is active.
+    pub(super) state: AtomicTransactionState,
     /// Incremented after each write of this transaction to a version chain, and after
     /// each undo of such writes at `ROLLBACK TO`. Cursors compare it to find out whether
-    /// their MvStore head can be stale. Writes of other transactions do not change it,
-    /// because this transaction does not see them.
-    pub(crate) writes: AtomicU64,
+    /// their MvStore head or their copy of the current row can be stale. Writes of other
+    /// transactions do not change it, because this transaction does not see them.
+    pub(super) writes: AtomicU64,
     /// Flag: a depended-on transaction aborted; this transaction must abort too.
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
-    pub(crate) abort_now: AtomicBool,
+    pub(super) abort_now: AtomicBool,
 }
 
 impl TxSharedState {
-    pub(crate) fn new() -> Self {
+    fn new(state: TransactionState) -> Self {
         Self {
+            state: state.into(),
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
         }
@@ -1355,7 +1347,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
         portable_logical_changes: bool,
     ) -> Transaction<A> {
         Transaction {
-            state: TransactionState::Active.into(),
             tx_id,
             begin_ts,
             read_mark,
@@ -1369,7 +1360,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            shared: Arc::new(TxSharedState::new(TransactionState::Active)),
             created_table_ids: Mutex::new(Vec::new()),
         }
     }
@@ -1379,7 +1370,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// write, because the write set does not check for duplicates.
     fn add_to_write_set(&self, id: RowID, row_versions: RowVersions<A>) {
         turso_assert_eq!(
-            self.state,
+            self.shared.state,
             TransactionState::Active,
             "write set cannot be modified unless transaction is active"
         );
@@ -1407,7 +1398,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         &self,
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) {
         let depth = self.savepoint_stack.read().len();
         tracing::debug!(
@@ -1459,6 +1450,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Release a named savepoint. If this savepoint starts a transaction, returns
     /// [SavepointResult::Commit] to indicate the transaction should be committed.
+    #[spec(
+        captures: self.savepoint_stack.read().len() as old_len,
+        ensures: |out| matches!(out, SavepointResult::Release)
+            || self.savepoint_stack.read().len() == old_len,
+    )]
     fn release_named_savepoint(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.savepoint_stack.write();
         let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
@@ -1625,7 +1621,7 @@ impl<A: RowVersionAllocator> std::fmt::Display for Transaction<A> {
         write!(
             f,
             "{{ state: {}, id: {}, begin_ts: {}, write_set: ",
-            self.state.load(),
+            self.shared.state.load(),
             self.tx_id,
             self.begin_ts,
         )?;
@@ -1666,7 +1662,7 @@ impl TransactionState {
     const COMMITTED_BIT: u64 = 0x8000_0000_0000_0000;
     const TIMESTAMP_MASK: u64 = 0x3fff_ffff_ffff_ffff;
 
-    pub fn encode(&self) -> u64 {
+    fn encode(&self) -> u64 {
         match self {
             TransactionState::Active => 0,
             TransactionState::Preparing(ts) => {
@@ -1684,7 +1680,7 @@ impl TransactionState {
         }
     }
 
-    pub fn decode(v: u64) -> Self {
+    fn decode(v: u64) -> Self {
         match v {
             0 => TransactionState::Active,
             1 => TransactionState::Aborted,
@@ -1751,7 +1747,7 @@ impl AtomicTransactionState {
 }
 
 #[allow(clippy::large_enum_variant)]
-pub enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
+enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
     Initial,
     Commit {
         end_ts: u64,
@@ -1840,30 +1836,30 @@ pub enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocato
 /// Iteration state for the chunked `BuildLogRecord` step.
 #[derive(Debug)]
 pub struct BuildLogRecordCtx {
-    pub end_ts: u64,
+    end_ts: u64,
     pub log_record: LogRecord,
     /// Index into `CommitStateMachine::write_set` for the current pass.
     pub cursor: usize,
     /// True while emitting schema rows (sqlite_schema), false during the
     /// data-row pass. Schema rows are emitted first so log replay sees
     /// CREATE TABLE before related INSERTs.
-    pub schema_process: bool,
+    schema_process: bool,
     /// Snapshot of `tx.header` taken when `header_dirty` was observed
     /// at the start of BuildLogRecord. Appended as an `OP_UPDATE_HEADER`
     /// op after both row-version passes complete (preserves on-disk
     /// order: ops first, header last).
-    pub pending_header: Option<DatabaseHeader>,
+    pending_header: Option<DatabaseHeader>,
     /// Indexes of the sqlite_schema entries in the write set, found by the
     /// first step of BuildLogRecord. The write set does not change after the
     /// transaction leaves the Active state, so the later steps read these
     /// entries instead of all the entries of the write set.
-    pub schema_entries: Option<Vec<usize>>,
+    schema_entries: Option<Vec<usize>>,
 }
 
 /// Iteration state for the chunked `RewriteLiveVersions` step.
 #[derive(Debug)]
 pub struct RewriteLiveVersionsCtx {
-    pub end_ts: u64,
+    end_ts: u64,
     /// Index into `CommitStateMachine::write_set`.
     pub cursor: usize,
 }
@@ -1874,7 +1870,7 @@ pub struct RewriteLiveVersionsCtx {
 pub const MVCC_COMMIT_BATCH_SIZE: usize = 1024;
 
 #[derive(Debug)]
-pub enum WriteRowState {
+enum WriteRowState {
     Initial,
     Seek,
     /// After seek returns TryAdvance for an index key stored in an interior node,
@@ -2018,7 +2014,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Drop for CommitStateMachine<Cl
     }
 }
 
-pub struct WriteRowStateMachine {
+struct WriteRowStateMachine {
     state: WriteRowState,
     is_finalized: bool,
     row: Row,
@@ -2028,7 +2024,7 @@ pub struct WriteRowStateMachine {
 }
 
 #[derive(Debug)]
-pub enum DeleteRowState {
+enum DeleteRowState {
     Initial,
     Seek,
     /// After seek returns TryAdvance (key found in interior node, not leaf),
@@ -2037,7 +2033,7 @@ pub enum DeleteRowState {
     Delete,
 }
 
-pub struct DeleteRowStateMachine {
+struct DeleteRowStateMachine {
     state: DeleteRowState,
     is_finalized: bool,
     rowid: RowID,
@@ -2074,8 +2070,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         // Use the connection's tx-level schema_did_change flag as the
         // single source of truth.  This flag is set by SetCookie(SchemaVersion)
         // which every DDL emits, so it covers all schema-changing operations
-        // including ones that don't write to sqlite_schema (e.g. AddType
-        // writing to __turso_internal_types for custom types).
+        // including ones that don't write to sqlite_schema (e.g. a statement
+        // that changes only the dialect's own tables).
         let schema_did_change_from_tx = matches!(
             connection.get_tx_state(),
             crate::connection::TransactionState::Write {
@@ -2290,7 +2286,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let Some(tx) = mvcc_store.txs.get(&owner_tx) else {
             return Ok(());
         };
-        let end_ts = match tx.value().state.load() {
+        let end_ts = match tx.value().shared.state.load() {
             TransactionState::Preparing(end_ts) | TransactionState::Committed(end_ts) => end_ts,
             other => {
                 return Err(LimboError::InternalError(format!(
@@ -2298,7 +2294,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 )));
             }
         };
-        tx.value().state.store(TransactionState::Committed(end_ts));
+        tx.value()
+            .shared
+            .state
+            .store(TransactionState::Committed(end_ts));
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
@@ -2420,30 +2419,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 )))
             }
         }
-    }
-
-    /// Validates commit-time write-write conflicts for one table row key.
-    ///
-    /// Returns [LimboError::WriteWriteConflict] when another transaction committed or is
-    /// preparing a conflicting version according to first-committer-wins.
-    fn check_rowid_for_conflicts(
-        &self,
-        rowid: &RowID,
-        end_ts: u64,
-        tx: &Transaction<A>,
-        mvcc_store: &Arc<MvStore<Clock, A>>,
-    ) -> Result<()> {
-        let row_versions = mvcc_store.rows.get(rowid);
-        if row_versions.is_none() {
-            return Ok(());
-        }
-
-        let row_versions = row_versions.unwrap();
-        let row_versions = row_versions.value();
-        let row_versions = row_versions.read();
-
-        self.check_version_conflicts(end_ts, tx, mvcc_store, &row_versions)?;
-        Ok(())
     }
 
     /// Validates commit-time write-write conflicts for one index key.
@@ -3380,7 +3355,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let end_ts = ctx.end_ts;
         if ctx.cursor == 0 {
             turso_assert!(
-                matches!(tx.state.load(), TransactionState::Committed(ts) if ts == end_ts),
+                matches!(tx.shared.state.load(), TransactionState::Committed(ts) if ts == end_ts),
                 "RewriteLiveVersions requires a committed transaction state"
             );
         }
@@ -3432,12 +3407,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 let tx = self
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
-                match tx.state.load() {
+                match tx.shared.state.load() {
                     TransactionState::Terminated => {
                         return Err(LimboError::TxTerminated);
                     }
                     _ => {
-                        turso_assert_eq!(tx.state, TransactionState::Active);
+                        turso_assert_eq!(tx.shared.state, TransactionState::Active);
                     }
                 }
 
@@ -3519,7 +3494,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
 
                     let can_commit_tx = !(exclusive_conflict || schema_conflict);
                     if can_commit_tx || read_only {
-                        tx.state.store(TransactionState::Preparing(ts));
+                        tx.shared.state.store(TransactionState::Preparing(ts));
                     }
                 });
                 // We allow reads from happening. Exlusive means there is a single writer.
@@ -3639,7 +3614,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     if tx.shared.abort_now.load(Ordering::Acquire) {
                         return Err(LimboError::CommitDependencyAborted);
                     }
-                    tx.state.store(TransactionState::Committed(end_ts));
+                    tx.shared.state.store(TransactionState::Committed(end_ts));
                     if mvcc_store.is_exclusive_tx(&self.tx_id) {
                         mvcc_store.release_exclusive_tx(&self.tx_id);
                     }
@@ -3660,9 +3635,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
 
-                for (id, _chain) in tx.write_set.lock().iter() {
+                for (id, row_versions) in tx.write_set.lock().iter() {
                     if id.row_id.is_int_key() {
-                        self.check_rowid_for_conflicts(id, *end_ts, tx, mvcc_store)?;
+                        // The chain has a version of this transaction, so GC did not unlink
+                        // it, and all writes to the row are in it.
+                        let row_versions = row_versions.read();
+                        self.check_version_conflicts(*end_ts, tx, mvcc_store, &row_versions)?;
                     } else {
                         self.check_index_for_conflicts(id, *end_ts, tx, mvcc_store)?;
                     }
@@ -3713,7 +3691,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         tx.commit_dep_set.lock().is_empty(),
                         "MVCC read-only transaction should not have other transactions depending on it"
                     );
-                    tx.state.store(TransactionState::Committed(end_ts));
+                    tx.shared.state.store(TransactionState::Committed(end_ts));
                     if mvcc_store.is_exclusive_tx(&self.tx_id) {
                         mvcc_store.release_exclusive_tx(&self.tx_id);
                         self.commit_coordinator.unlock_pager_commit_lock();
@@ -3989,6 +3967,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                 tx_unlocked
+                    .shared
                     .state
                     .store(TransactionState::Committed(*end_ts));
 
@@ -4383,7 +4362,7 @@ pub(crate) const MVCC_META_TABLE_NAME: &str = "__turso_internal_mvcc_meta";
 /// Indicates the maximum transaction timestamp that has been made durable in the WAL.
 /// Used to determine the replay boundary for recovery; only records with a higher timestamp
 /// are replayed.
-pub(crate) const MVCC_META_KEY_PERSISTENT_TX_TS_MAX: &str = "persistent_tx_ts_max";
+const MVCC_META_KEY_PERSISTENT_TX_TS_MAX: &str = "persistent_tx_ts_max";
 
 #[derive(Debug)]
 pub struct RowidAllocator {
@@ -4592,17 +4571,6 @@ pub enum RecoverLogicalLogState {
         stmt: Option<Box<crate::Statement>>,
         schema_rows: HashMap<i64, ImmutableRecord>,
     },
-    /// Reading the CREATE TYPE statements already in the types table, so that
-    /// schemas rebuilt during replay give indexes their columns' type orders.
-    QueryTypes {
-        reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
-        persistent_tx_ts_max: u64,
-        cookie: u32,
-        schema_rows: HashMap<i64, ImmutableRecord>,
-        stmt: Option<Box<crate::Statement>>,
-        type_sqls: BTreeMap<i64, String>,
-    },
     Replay {
         ctx: Box<RecoverCtx>,
     },
@@ -4619,12 +4587,8 @@ pub struct RecoverCtx {
     persistent_tx_ts_max: u64,
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
-    schema_rows: HashMap<i64, ImmutableRecord>,
-    /// CREATE TYPE statements in the types table, by rowid.
-    type_sqls: BTreeMap<i64, String>,
+    schema: replayed_schema::ReplayedSchema,
     dropped_root_pages: HashSet<i64>,
-    current_schema: Arc<Schema>,
-    index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>>,
 }
 
 /// WAL position `(checkpoint_seq, frame)`. Ordered lexicographically for physical reachability.
@@ -4640,8 +4604,8 @@ pub struct WalPos {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MvccReadSnapshot {
     pub(crate) tx_id: TxID,
-    pub(crate) begin_ts: u64,
-    pub(crate) read_mark: WalPos,
+    pub(super) begin_ts: u64,
+    pub(super) read_mark: WalPos,
 }
 
 impl<A: RowVersionAllocator> From<&Transaction<A>> for MvccReadSnapshot {
@@ -4666,7 +4630,7 @@ impl WalPos {
         frame: u64::MAX,
     };
 
-    pub fn from_pair((checkpoint_seq, frame): (u32, u64)) -> Self {
+    fn from_pair((checkpoint_seq, frame): (u32, u64)) -> Self {
         Self {
             checkpoint_seq,
             frame,
@@ -4677,16 +4641,16 @@ impl WalPos {
 /// Versioned `table_id -> root_page` binding (`begin`/`end` = snapshot lifetime).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootEntry {
-    pub root_page: Option<u64>,
+    root_page: Option<u64>,
     pub begin: u64,
     pub end: u64,
     /// When this binding's B-tree pages became durable in the WAL (`ORIGIN` = always in base).
-    pub materialized_at: WalPos,
+    materialized_at: WalPos,
 }
 
 impl RootEntry {
     /// A live binding visible to every snapshot (bootstrap/recovery/uncheckpointed-create).
-    pub fn live(root_page: Option<u64>) -> Self {
+    fn live(root_page: Option<u64>) -> Self {
         Self {
             root_page,
             begin: 0,
@@ -4696,14 +4660,14 @@ impl RootEntry {
     }
 
     /// Still live (not yet dropped).
-    pub fn is_live(&self) -> bool {
+    fn is_live(&self) -> bool {
         self.end == u64::MAX
     }
 
     /// Whether this binding is logically visible to a transaction at snapshot `ts`
     /// (`begin <= ts` and, unless live, `ts < end`). This is base-validity only; for a btree
     /// *read* also require physical reachability via [`Self::materialized_at`].
-    pub fn covers(&self, ts: u64) -> bool {
+    fn covers(&self, ts: u64) -> bool {
         self.begin <= ts && (self.end == u64::MAX || ts < self.end)
     }
 }
@@ -4981,29 +4945,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .collect()
     }
 
-    fn rehydrate_table_valued_functions(
-        schema: &mut Schema,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
-    ) {
-        for vtab in table_valued_functions {
-            let normalized_name = crate::util::normalize_ident(schema.ident_rules(), &vtab.name);
-            if !schema.has_table(NamespaceId::ROOT, &normalized_name) {
-                schema.insert_table(
-                    NamespaceId::ROOT,
-                    normalized_name,
-                    Arc::new(Table::Virtual(vtab.clone())),
-                );
-            }
-        }
-    }
-
     fn rehydrate_connection_table_valued_functions(
         &self,
         connection: &Arc<Connection>,
         table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<()> {
         connection.with_schema_mut(|schema| {
-            Self::rehydrate_table_valued_functions(schema, table_valued_functions);
+            schema.add_table_valued_functions(table_valued_functions);
         })?;
         *connection.db.schema.lock() = connection.schema.read().clone();
         Ok(())
@@ -5125,20 +5073,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Snapshot timestamp (`begin_ts`) of the given transaction, or `u64::MAX` if it is not
     /// tracked (resolving the live root-page binding). Used to make a transaction's root-page
     /// lookups snapshot-consistent.
-    pub fn read_snapshot_ts(&self, tx_id: TxID) -> u64 {
+    pub(crate) fn read_snapshot_ts(&self, tx_id: TxID) -> u64 {
         self.txs
             .get(&tx_id)
             .map(|tx| tx.value().begin_ts)
             .unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn read_snapshot(&self, tx_id: TxID) -> Result<MvccReadSnapshot> {
+    pub(super) fn read_snapshot(&self, tx_id: TxID) -> Result<MvccReadSnapshot> {
         let tx = self
             .txs
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
         Ok(MvccReadSnapshot {
             tx_id,
             begin_ts: tx.begin_ts,
@@ -5148,6 +5096,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
     /// recovery's `table_id = -root_page` assignment can never collide with an existing id.
+    #[spec(ensures: {
+        let next = self.next_table_id.load(Ordering::SeqCst);
+        next < i64::from(table_id) && root_page.is_none_or(|root_page| next < -(root_page as i64))
+    })]
     fn bump_next_table_id_below(&self, table_id: MVTableId, root_page: Option<u64>) {
         let minimum: i64 = if let Some(root_page) = root_page {
             let root_page_as_table_id = MVTableId::from(-(root_page as i64));
@@ -5169,7 +5121,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.bump_next_table_id_below(table_id, root_page);
     }
 
-    pub fn remove_table_id_to_rootpage(&self, table_id: &MVTableId) {
+    fn remove_table_id_to_rootpage(&self, table_id: &MVTableId) {
         self.table_id_to_rootpage.remove(table_id);
         self.table_id_to_last_rowid.write().remove(table_id);
     }
@@ -5396,18 +5348,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 InitMetadataTableState::Start => {
-                    let stmt = connection.prepare_sqlite(format!(
-                        "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
-                    ))?;
+                    let stmt = connection.prepare_with_origin(
+                        format!(
+                            "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
+                        ),
+                        StatementOrigin::EngineSchemaWrite,
+                    )?;
                     *st = InitMetadataTableState::CreateTable {
                         stmt: Box::new(stmt),
                     };
                 }
                 InitMetadataTableState::CreateTable { stmt } => {
                     return_if_io!(stmt.run_ignore_rows_nonblock());
-                    let stmt = connection.prepare_sqlite(format!(
-                        "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
-                    ))?;
+                    let stmt = connection.prepare_with_origin(
+                        format!(
+                            "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
+                        ),
+                        StatementOrigin::EngineSchemaWrite,
+                    )?;
                     *st = InitMetadataTableState::Insert {
                         stmt: Box::new(stmt),
                     };
@@ -5450,13 +5408,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 ReadPersistentTxTsMaxState::Start => {
-                    let query_result = connection.query(format!(
+                    let stmt = match connection.prepare_engine_metadata_read(&format!(
                         "SELECT v FROM {MVCC_META_TABLE_NAME}
                          WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
-                    ));
-                    let maybe_stmt = match query_result {
+                    )) {
                         Ok(stmt) => stmt,
-                        Err(LimboError::ParseError(msg)) if msg.contains("no such table") => {
+                        Err(LimboError::UndefinedTable(_)) => {
                             return Ok(IOResult::Done(None));
                         }
                         Err(err) => {
@@ -5466,21 +5423,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             .into());
                         }
                     };
-                    match maybe_stmt {
-                        Some(stmt) => {
-                            *st = ReadPersistentTxTsMaxState::Running {
-                                stmt: Box::new(stmt),
-                                value: None,
-                            };
-                        }
-                        // No statement to run — fall through to the missing-row
-                        // error path (matches the blocking variant).
-                        None => {
-                            return Self::validate_persistent_tx_ts_max(None)
-                                .map(IOResult::Done)
-                                .map_err(Into::into);
-                        }
-                    }
+                    *st = ReadPersistentTxTsMaxState::Running {
+                        stmt: Box::new(stmt),
+                        value: None,
+                    };
                 }
                 ReadPersistentTxTsMaxState::Running { stmt, value } => {
                     return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
@@ -5515,7 +5461,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     #[doc(hidden)]
-    pub fn bootstrap_nonblock(
+    pub(crate) fn bootstrap_nonblock(
         &self,
         bootstrap_conn: &Arc<Connection>,
         st: &mut BootstrapState,
@@ -5781,13 +5727,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// MVCC table ids are always negative. Their corresponding rootpage entry in sqlite_schema
     /// is the same negative value if the table has not been checkpointed yet. Otherwise, the root page
     /// will be positive and corresponds to the actual physical page.
+    #[spec(ensures: |out| *out < -1)]
     pub fn get_next_table_id(&self) -> i64 {
         self.next_table_id.fetch_sub(1, Ordering::SeqCst)
     }
 
     /// Records that `tx_id` allocated `table_id` with `CreateBtree`, so rollback can drop
     /// everything stored under it.
-    pub fn record_created_table_id(&self, tx_id: TxID, table_id: i64) {
+    pub(crate) fn record_created_table_id(&self, tx_id: TxID, table_id: i64) {
         if let Some(tx) = self.txs.get(&tx_id) {
             tx.value()
                 .created_table_ids
@@ -5811,7 +5758,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Same as insert() but can insert to a table or an index, indicated by the `maybe_index_id` argument.
-    pub fn insert_to_table_or_index(
+    pub(super) fn insert_to_table_or_index(
         &self,
         tx_id: TxID,
         row: Row,
@@ -5851,7 +5798,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
 
         let id = row.id.clone();
         let version_id = self.get_version_id();
@@ -5923,7 +5870,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Same as update() but can update a table or an index, indicated by the `maybe_index_id` argument.
-    pub fn update_to_table_or_index(
+    pub(super) fn update_to_table_or_index(
         &self,
         tx_id: TxID,
         row: Row,
@@ -5950,7 +5897,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Same as upsert() but can upsert to a table or an index, indicated by the `maybe_index_id` argument.
-    pub fn upsert_to_table_or_index(
+    fn upsert_to_table_or_index(
         &self,
         tx_id: TxID,
         row: Row,
@@ -5981,7 +5928,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Same as delete() but can delete from a table or an index, indicated by the `maybe_index_id` argument.
-    pub fn delete_from_table_or_index(
+    pub(super) fn delete_from_table_or_index(
         &self,
         tx_id: TxID,
         id: RowID,
@@ -5994,7 +5941,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
         match maybe_index_id {
             Some(index_id) => {
                 let rows = self.get_or_create_index_rows(index_id)?;
@@ -6201,7 +6148,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
         match maybe_index_id {
             Some(index_id) => {
                 let rows = self.get_or_create_index_rows(index_id)?;
@@ -6258,7 +6205,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// already-resolved version chain instead of looking the row up in
     /// `self.rows`. Used on the scan path where the cursor's range iterator
     /// already located the `Arc`, so the second skiplist traversal is avoided.
-    pub(crate) fn read_visible_from_versions(
+    pub(super) fn read_visible_from_versions(
         &self,
         snapshot: MvccReadSnapshot,
         id: &RowID,
@@ -6276,7 +6223,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// btree cursor, which serializes a cell straight into its reusable record.
     /// Returns true if a visible version was found. The version-chain read lock
     /// is held only for the serialization copy.
-    pub(crate) fn read_visible_into_record(
+    pub(super) fn read_visible_into_record(
         &self,
         snapshot: MvccReadSnapshot,
         id: &RowID,
@@ -6341,7 +6288,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.btree_covers_chain_for_snapshot(MvccReadSnapshot::from(tx), table_id, versions)
     }
 
-    pub(crate) fn btree_covers_chain_for_snapshot(
+    fn btree_covers_chain_for_snapshot(
         &self,
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
@@ -6367,7 +6314,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// skiplist position co-advanced with the B-tree and calls this on the
     /// chain that position already points at, replacing one `index_rows.get()`
     /// (O(log N)) per scanned row with an amortized-O(1) merge step.
-    pub(crate) fn index_chain_invalidates_btree(
+    pub(super) fn index_chain_invalidates_btree(
         &self,
         versions: &RwLock<RowVersionChain<A>>,
         index_id: MVTableId,
@@ -6394,7 +6341,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Returns true if the B-tree version is valid (should be shown).
     /// Returns false if the B-tree version is shadowed or deleted by MVCC.
-    pub fn query_btree_version_is_valid(
+    pub(super) fn query_btree_version_is_valid(
         &self,
         table_id: MVTableId,
         row_id: &RowKey,
@@ -6429,7 +6376,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    pub(crate) fn chain_leaves_btree_row_valid(
+    pub(super) fn chain_leaves_btree_row_valid(
         &self,
         tx_id: TxID,
         table_id: MVTableId,
@@ -6453,7 +6400,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     #[inline]
-    pub(crate) fn find_visible_version<'a>(
+    pub(super) fn find_visible_version<'a>(
         &self,
         snapshot: MvccReadSnapshot,
         versions: &'a [RowVersion],
@@ -6467,7 +6414,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         LimboError::NoSuchTransactionID(snapshot.tx_id.to_string())
                     })?;
                     let tx = tx.value();
-                    turso_assert_eq!(tx.state, TransactionState::Active);
+                    turso_assert_eq!(tx.shared.state, TransactionState::Active);
                     return Ok(versions.iter().rev().find(|version| {
                         version.is_visible_to(tx, &self.txs, &self.finalized_tx_states)
                     }));
@@ -6504,7 +6451,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// It takes the key by reference, and makes a `RowID` only for a copy of the row: a
     /// cursor calls it for each MvStore entry that it passes.
-    pub(crate) fn cursor_view_of_chain(
+    pub(super) fn cursor_view_of_chain(
         &self,
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
@@ -6531,7 +6478,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// gives the visible version instead of a copy of the row. The loops of the cursor that
     /// pass hidden entries call it for each entry, so it is inlined into them.
     #[inline(always)]
-    pub(crate) fn view_of_versions<'v>(
+    pub(super) fn view_of_versions<'v>(
         &self,
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
@@ -6574,7 +6521,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn seek_rowid(
+    pub(super) fn seek_rowid(
         &self,
         start: RowID,
         inclusive: bool,
@@ -6630,7 +6577,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// This is used for IMMEDIATE and EXCLUSIVE transaction types where we need
     /// to ensure exclusive write access as per SQLite semantics.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn begin_exclusive_tx(
+    pub(crate) fn begin_exclusive_tx(
         &self,
         pager: Arc<Pager>,
         maybe_existing_tx_id: Option<TxID>,
@@ -6917,7 +6864,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// `Connection::mvcc_begin_schema_generation`). With the gate, a passive checkpoint that
     /// republishes physical roots into the begin window forces a reprepare instead of a
     /// transaction beginning against stale roots.
-    pub(crate) fn begin_tx_with_schema_generation(
+    fn begin_tx_with_schema_generation(
         &self,
         pager: Arc<Pager>,
         expected_schema_generation: Option<u64>,
@@ -7054,7 +7001,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(entry) = self.txs.get(&tx_id) {
             let tx = entry.value();
             let held_checkpoint_read = tx.holds_blocking_checkpoint_read.load(Ordering::Acquire);
-            if let TransactionState::Committed(commit_ts) = tx.state.load() {
+            if let TransactionState::Committed(commit_ts) = tx.shared.state.load() {
                 // Read-only transactions cannot leave row versions with stale TxID
                 // references, so they do not need finalized-state caching.
                 if !tx.write_set.lock().is_empty() {
@@ -7081,7 +7028,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // the insert above after this remove would let a conflicting
             // commit through instead of returning WriteWriteConflict.
             turso_assert!(
-                !matches!(tx.state.load(), TransactionState::Committed(_))
+                !matches!(tx.shared.state.load(), TransactionState::Committed(_))
                     || tx.write_set.lock().is_empty()
                     || lookup_finalized_tx_state(&self.finalized_tx_states, tx_id).is_some(),
                 "committed writer must be visible in finalized_tx_states before leaving txs",
@@ -7129,7 +7076,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         };
         turso_assert!(
             matches!(
-                tx.value().state.load(),
+                tx.value().shared.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
             ),
             "sequence allocation must be registered while the transaction is active or preparing"
@@ -7177,7 +7124,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     tx_allocations.retain(|tx_id, _| {
                         self.txs.get(tx_id).is_some_and(|tx| {
                             matches!(
-                                tx.value().state.load(),
+                                tx.value().shared.state.load(),
                                 TransactionState::Active | TransactionState::Preparing(_)
                             )
                         })
@@ -7220,7 +7167,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Use this anywhere the commit state machine would otherwise call
     /// `remove_tx` directly. Other call sites that don't have a connection
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
-    pub fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
+    #[spec(requires: self.txs.get(&tx_id).is_none_or(|entry| {
+        let tx = entry.value();
+        matches!(tx.shared.state.load(), TransactionState::Committed(_))
+            && tx.commit_dep_counter.load(Ordering::Acquire) == 0
+    }))]
+    fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
         conn.set_mv_tx_for_db(db_id, None);
         self.remove_tx(tx_id);
     }
@@ -7369,10 +7321,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Returns true if the transaction can be rolled back (Active or Preparing).
-    pub fn is_tx_rollbackable(&self, tx_id: TxID) -> bool {
+    pub(crate) fn is_tx_rollbackable(&self, tx_id: TxID) -> bool {
         self.txs.get(&tx_id).is_some_and(|tx| {
             matches!(
-                tx.value().state.load(),
+                tx.value().shared.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
             )
         })
@@ -7411,7 +7363,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(connection) = connection {
             connection.set_mv_tx_for_db(db, None);
         }
-        let dirty_stamp = match tx.state.load() {
+        let dirty_stamp = match tx.shared.state.load() {
             TransactionState::Active => None,
             // Commits record dirty keys only for the passive checkpoint.
             TransactionState::Preparing(end_ts) => {
@@ -7436,7 +7388,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 dep_tx.shared.abort_now.store(true, Ordering::Release);
             }
         }
-        tx.state.store(TransactionState::Aborted);
+        tx.shared.state.store(TransactionState::Aborted);
         drop(dep_set);
         tracing::trace!("abort(tx_id={})", tx_id);
         self.unlock_commit_lock_if_held(tx);
@@ -7495,7 +7447,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
 
         let tx = tx_unlocked.value();
-        tx.state.store(TransactionState::Terminated);
+        tx.shared.state.store(TransactionState::Terminated);
         tracing::trace!("terminate(tx_id={})", tx_id);
         // Safe to remove here: the rollback loop above acquired the write lock on
         // every row version chain in the write set, clearing all TxID references.
@@ -7563,9 +7515,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
-            match tx.state.load() {
+            match tx.shared.state.load() {
                 TransactionState::Preparing(end_ts) if tx.log_appended.load(Ordering::Acquire) => {
-                    tx.state.store(TransactionState::Committed(end_ts));
+                    tx.shared.state.store(TransactionState::Committed(end_ts));
                     TransactionState::Committed(end_ts)
                 }
                 state => state,
@@ -7657,7 +7609,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return;
         };
         turso_assert!(
-            matches!(tx_entry.value().state.load(), TransactionState::Committed(ts) if ts == end_ts),
+            matches!(tx_entry.value().shared.state.load(), TransactionState::Committed(ts) if ts == end_ts),
             "rewrite_live_versions_for_committed_tx requires a committed transaction state"
         );
         let write_set = tx_entry.value().write_set.lock();
@@ -7677,7 +7629,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Begin a savepoint for the transaction.
     /// This should be called at the start of a statement in an interactive transaction.
-    pub fn begin_savepoint(&self, tx_id: TxID) {
+    pub(crate) fn begin_savepoint(&self, tx_id: TxID) {
         let tx = self
             .txs
             .get(&tx_id)
@@ -7689,12 +7641,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// `starts_transaction` is true when the savepoint was opened in autocommit mode and therefore
     /// releasing the root savepoint should commit the transaction.
-    pub fn begin_named_savepoint(
+    pub(crate) fn begin_named_savepoint(
         &self,
         tx_id: TxID,
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while beginning named savepoint")
@@ -7706,7 +7658,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Release the newest savepoint for the transaction.
     /// This should be called when a statement completes successfully.
     /// Silently returns if the transaction doesn't exist (e.g., already committed).
-    pub fn release_savepoint(&self, tx_id: TxID) {
+    pub(crate) fn release_savepoint(&self, tx_id: TxID) {
         if let Some(tx) = self.txs.get(&tx_id) {
             tx.value().release_savepoint();
         }
@@ -7717,7 +7669,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Returns `SavepointResult::Commit` when releasing the root savepoint should commit the
     /// transaction.
-    pub fn release_named_savepoint(&self, tx_id: TxID, name: &str) -> Result<SavepointResult> {
+    pub(crate) fn release_named_savepoint(
+        &self,
+        tx_id: TxID,
+        name: &str,
+    ) -> Result<SavepointResult> {
         let tx = self
             .txs
             .get(&tx_id)
@@ -7728,7 +7684,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Number of distinct rows in the transaction's write set, or None when
     /// the transaction no longer exists. Only the owning connection writes
     /// the set, so comparing two reads from that connection is race-free.
-    pub fn tx_write_set_len(&self, tx_id: TxID) -> Option<usize> {
+    pub(crate) fn tx_write_set_len(&self, tx_id: TxID) -> Option<usize> {
         Some(self.txs.get(&tx_id)?.value().write_set.lock().len())
     }
 
@@ -7737,7 +7693,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let tx = self.txs.get(&tx_id)?;
         let tx = tx.value();
         Some(TxSnapshot {
-            state: tx.state.load(),
+            state: tx.shared.state.load(),
             begin_ts: tx.begin_ts,
             commit_dep_count: tx.commit_dep_counter.load(Ordering::Acquire),
             abort_now: tx.shared.abort_now.load(Ordering::Acquire),
@@ -7755,7 +7711,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Rolls back a savepoint within a transaction.
     /// Returns true if a savepoint was rolled back, false if no savepoint was active.
-    pub fn rollback_first_savepoint(&self, tx_id: u64) -> Result<bool> {
+    pub(crate) fn rollback_first_savepoint(&self, tx_id: u64) -> Result<bool> {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while rolling back savepoint")
         });
@@ -7779,7 +7735,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Returns the deferred FK snapshot stored on the named savepoint, or `None` if no matching
     /// savepoint exists.
-    pub fn rollback_to_named_savepoint(&self, tx_id: TxID, name: &str) -> Result<Option<isize>> {
+    pub(crate) fn rollback_to_named_savepoint(
+        &self,
+        tx_id: TxID,
+        name: &str,
+    ) -> Result<Option<DeferredFkViolations>> {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while rolling back named savepoint")
         });
@@ -7983,7 +7943,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return false;
         };
         let tx = entry.value();
-        matches!(tx.state.load(), TransactionState::Preparing(_))
+        matches!(tx.shared.state.load(), TransactionState::Preparing(_))
             && tx.header_dirty.load(Ordering::Acquire)
             && tx.header.read().schema_cookie.get() != global_schema_cookie
     }
@@ -7995,7 +7955,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let begin_ts = self.txs.get(&tx_id).map(|tx| tx.value().begin_ts);
         self.txs.iter().any(|entry| {
             *entry.key() != tx_id
-                && match entry.value().state.load() {
+                && match entry.value().shared.state.load() {
                     TransactionState::Preparing(_) => true,
                     TransactionState::Committed(end_ts) => {
                         begin_ts.is_some_and(|begin_ts| end_ts > begin_ts)
@@ -8102,19 +8062,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Generates next unique transaction id
-    pub fn get_tx_id(&self) -> u64 {
+    fn get_tx_id(&self) -> u64 {
         self.tx_ids.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Generates next unique version ID for RowVersion tracking.
-    pub fn get_version_id(&self) -> u64 {
+    fn get_version_id(&self) -> u64 {
         self.version_id_counter.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Generate a commit timestamp and call `f` with it while the clock
     /// lock is held, atomically publishing the timestamp before release.
     /// See [`crate::mvcc::clock::MvccClock`] for the full explanation.
-    pub fn get_commit_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64 {
+    fn get_commit_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64 {
         self.clock.get_timestamp(f)
     }
 
@@ -8138,7 +8098,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let inflight_floor = self
                 .txs
                 .iter()
-                .filter_map(|entry| match entry.value().state.load() {
+                .filter_map(|entry| match entry.value().shared.state.load() {
                     TransactionState::Preparing(ts) => Some(ts),
                     _ => None,
                 })
@@ -8149,11 +8109,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         snapshot_ts
     }
 
-    pub(crate) fn mark_checkpoint_dirty_key(
-        &self,
-        key: &RowID,
-        stamp: u64,
-    ) -> Result<(), TryReserveError> {
+    fn mark_checkpoint_dirty_key(&self, key: &RowID, stamp: u64) -> Result<(), TryReserveError> {
         let dirty_keys = self.checkpoint_dirty_keys_for(key);
         loop {
             let entry = dirty_keys.try_get_or_insert(key.clone(), AtomicU64::new(stamp))?;
@@ -8165,7 +8121,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    pub(crate) fn unmark_checkpoint_dirty_key(&self, key: &RowID) -> Option<u64> {
+    fn unmark_checkpoint_dirty_key(&self, key: &RowID) -> Option<u64> {
         let entry = self.checkpoint_dirty_keys_for(key).remove(key)?;
         fence(Ordering::SeqCst);
         Some(entry.value().load(Ordering::Acquire))
@@ -8209,22 +8165,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok((end, total))
     }
 
-    pub(crate) fn checkpoint_full_scan_generation(&self) -> Option<std::num::NonZeroU64> {
+    fn checkpoint_full_scan_generation(&self) -> Option<std::num::NonZeroU64> {
         std::num::NonZeroU64::new(self.checkpoint_full_scan_generation.load(Ordering::Acquire))
     }
 
-    pub(crate) fn require_checkpoint_full_scan(&self, lost_stamp: u64) {
+    fn require_checkpoint_full_scan(&self, lost_stamp: u64) {
         self.checkpoint_full_scan_min_snapshot_ts
             .fetch_max(lost_stamp, Ordering::AcqRel);
         self.checkpoint_full_scan_generation
             .fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn clear_checkpoint_full_scan(
-        &self,
-        generation: std::num::NonZeroU64,
-        snapshot_ts: u64,
-    ) {
+    fn clear_checkpoint_full_scan(&self, generation: std::num::NonZeroU64, snapshot_ts: u64) {
         if snapshot_ts
             < self
                 .checkpoint_full_scan_min_snapshot_ts
@@ -8245,7 +8197,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Try to enter the passive publish window. Returns false if another publish is in flight.
-    pub(crate) fn try_begin_passive_publish_window(&self) -> bool {
+    fn try_begin_passive_publish_window(&self) -> bool {
         debug_assert!(self.experimental_mvcc_passive_checkpoint);
         self.checkpoint_publish_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -8253,7 +8205,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Release the passive publish drain bit after a successful or failed publish attempt.
-    pub(crate) fn end_passive_publish_window(&self) {
+    fn end_passive_publish_window(&self) {
         self.checkpoint_publish_in_progress
             .store(false, Ordering::Release);
     }
@@ -8262,7 +8214,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.schema_generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn bump_schema_generation(&self) {
+    fn bump_schema_generation(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
     }
 
@@ -8274,7 +8226,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .iter()
             .filter_map(|entry| {
                 let tx = entry.value();
-                match tx.state.load() {
+                match tx.shared.state.load() {
                     TransactionState::Active | TransactionState::Preparing(_) => Some(tx.begin_ts),
                     _ => None,
                 }
@@ -8383,11 +8335,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.gc_version_threshold.load(Ordering::Relaxed)
     }
 
-    pub fn set_group_commit_enabled(&self, enabled: bool) {
+    pub(crate) fn set_group_commit_enabled(&self, enabled: bool) {
         self.commit_coordinator.set_group_commit_enabled(enabled);
     }
 
-    pub fn group_commit_enabled(&self) -> bool {
+    pub(crate) fn group_commit_enabled(&self) -> bool {
         self.commit_coordinator.group_commit_enabled()
     }
 
@@ -8440,6 +8392,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .get(&tx_id)
                 .expect("the transaction is active")
                 .value()
+                .shared
                 .state
                 .store(TransactionState::Preparing(ts));
         });
@@ -8477,7 +8430,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// here cannot miss a transaction mid-publish. Call this *before* taking
     /// any version-chain write lock. Taking the clock while holding a chain
     /// lock deadlocks against Passive publish (`clock` then `versions.write()`).
-    pub(crate) fn sample_gc_lwm(&self) -> u64 {
+    fn sample_gc_lwm(&self) -> u64 {
         let mut lwm = u64::MAX;
         self.clock.get_timestamp(|_| {
             lwm = self.compute_lwm();
@@ -8493,7 +8446,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// against the open transactions, because a reader may have begun after
     /// the sample.
     #[spec(requires: lwm == u64::MAX || lwm <= self.compute_lwm())]
-    pub(crate) fn gc_chain_now(
+    fn gc_chain_now(
         &self,
         versions: &mut RowVersionChain<A>,
         lwm: u64,
@@ -9096,7 +9049,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Inserts (or appends to) the version chain for an index entry and returns
     /// the id and versions of the modified row, and whether the chain was already in
     /// the write set of the transaction that created `row_version`.
-    pub fn insert_index_version(
+    fn insert_index_version(
         &self,
         index_id: MVTableId,
         key: Arc<SortableIndexKey>,
@@ -9125,19 +9078,35 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Current epoch of `index_rows` key-set mutations; see the field docs.
-    pub(crate) fn index_rows_epoch(&self) -> u64 {
+    pub(super) fn index_rows_epoch(&self) -> u64 {
         self.index_rows_epoch.load(Ordering::SeqCst)
     }
 
+    /// Returns the IndexInfo of the first key of the index when `is_usable`
+    /// accepts it. Each key keeps the IndexInfo of the cursor that inserted
+    /// it. Thus a cursor that shares this IndexInfo does not keep a copy alive
+    /// with each key that it inserts.
+    pub(super) fn shared_index_info(
+        &self,
+        index_id: MVTableId,
+        is_usable: impl FnOnce(&IndexInfo) -> bool,
+    ) -> Option<Arc<IndexInfo>> {
+        let rows = self.index_rows.get(&index_id)?;
+        let first = rows.value().front()?;
+        let metadata = &first.key().metadata;
+        is_usable(metadata).then(|| Arc::clone(metadata))
+    }
+
     /// An index version was inserted, deleted or rolled back, or a key removed; see field docs.
-    pub(crate) fn bump_index_rows_epoch(&self) {
+    fn bump_index_rows_epoch(&self) {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
         #[cfg(shuttle)]
         crate::thread::yield_now();
     }
 
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
-    pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
+    /// The state, the write counter and the abort flag of transaction `tx_id`. See
+    /// [`TxSharedState`].
+    pub(super) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
         self.txs
             .get(&tx_id)
             .map(|tx| tx.value().shared.clone())
@@ -9145,7 +9114,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Current epoch of table version changes; see the field docs.
-    pub(crate) fn table_rows_epoch(&self) -> u64 {
+    pub(super) fn table_rows_epoch(&self) -> u64 {
         self.table_rows_epoch.load(Ordering::SeqCst)
     }
 
@@ -9155,7 +9124,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::IndexRowsEntry)]
-    pub(crate) fn get_or_create_index_rows(
+    pub(super) fn get_or_create_index_rows(
         &self,
         index_id: MVTableId,
     ) -> Result<IndexRowsEntry<'_, A>, TryReserveError> {
@@ -9257,7 +9226,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
-    pub fn write_row_to_pager(
+    fn write_row_to_pager(
         &self,
         row: &Row,
         cursor: Arc<RwLock<BTreeCursor>>,
@@ -9273,7 +9242,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(state_machine)
     }
 
-    pub fn delete_row_from_pager(
+    fn delete_row_from_pager(
         &self,
         rowid: RowID,
         cursor: Arc<RwLock<BTreeCursor>>,
@@ -9301,7 +9270,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// tombstones via the normal write path instead.
     ///
     /// Clears the chain but keeps the empty SkipMap slot (write-set GC still looks it up).
-    pub fn purge_row_versions_during_checkpoint(&self, rowid: RowID) {
+    fn purge_row_versions_during_checkpoint(&self, rowid: RowID) {
         if let Some(entry) = self.rows.get(&rowid) {
             let mut versions = entry.value().write();
             self.dec_live_version_count_approx(versions.len());
@@ -9397,7 +9366,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// inconsistent artifacts. Non-blocking: all IO yields through the
     /// supplied [`CompleteCheckpointState`].
     /// See RECOVERY_SEMANTICS.md "Startup Case Classification" for the full case table.
-    pub(crate) fn maybe_complete_interrupted_checkpoint_nonblock(
+    fn maybe_complete_interrupted_checkpoint_nonblock(
         &self,
         connection: &Arc<Connection>,
         st: &mut CompleteCheckpointState,
@@ -9822,11 +9791,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     else {
                         unreachable!("state is ReadCookie");
                     };
-                    let stmt = connection
-                        .query(
-                            "SELECT rowid, type, name, tbl_name, rootpage, sql FROM sqlite_schema",
-                        )?
-                        .map(Box::new);
+                    let stmt = connection.prepare_engine_metadata_read(
+                        "SELECT rowid, type, name, tbl_name, rootpage, sql FROM sqlite_schema",
+                    )?;
+                    let stmt = Some(Box::new(stmt));
                     *st = RecoverLogicalLogState::QuerySchema {
                         reader,
                         preserved_tvfs,
@@ -9863,59 +9831,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     else {
                         unreachable!("state is QuerySchema");
                     };
-                    // Types created after the last checkpoint have their rows
-                    // only in the log; replay reads them from there.
-                    let types_table_in_btree = connection.experimental_custom_types_enabled()
-                        && connection
-                            .schema
-                            .read()
-                            .get_btree_table(
-                                NamespaceId::ROOT,
-                                crate::schema::TURSO_TYPES_TABLE_NAME,
-                            )
-                            .is_some_and(|table| table.root_page > 0);
-                    let stmt = if types_table_in_btree {
-                        connection
-                            .query(format!(
-                                "SELECT rowid, sql FROM {}",
-                                crate::schema::TURSO_TYPES_TABLE_NAME
-                            ))?
-                            .map(Box::new)
-                    } else {
-                        None
-                    };
-                    *st = RecoverLogicalLogState::QueryTypes {
-                        reader,
-                        preserved_tvfs,
-                        persistent_tx_ts_max,
-                        cookie,
-                        schema_rows,
-                        stmt,
-                        type_sqls: BTreeMap::new(),
-                    };
-                }
-                RecoverLogicalLogState::QueryTypes {
-                    stmt, type_sqls, ..
-                } => {
-                    if let Some(stmt) = stmt {
-                        return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                            type_sqls.insert(row.get::<i64>(0)?, row.get::<&str>(1)?.to_string());
-                            Ok(())
-                        }));
-                    }
-                    let RecoverLogicalLogState::QueryTypes {
-                        reader,
-                        preserved_tvfs,
-                        persistent_tx_ts_max,
-                        cookie,
-                        schema_rows,
-                        type_sqls,
-                        ..
-                    } = std::mem::take(st)
-                    else {
-                        unreachable!("state is QueryTypes");
-                    };
-                    let current_schema = connection.schema.read().clone();
+                    let schema = self.schema_before_replay(connection, schema_rows)?;
                     *st = RecoverLogicalLogState::Replay {
                         ctx: Box::new(RecoverCtx {
                             reader,
@@ -9924,11 +9840,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             persistent_tx_ts_max,
                             replay_cutoff_ts: persistent_tx_ts_max,
                             max_commit_ts_seen: persistent_tx_ts_max,
-                            schema_rows,
-                            type_sqls,
+                            schema,
                             dropped_root_pages: HashSet::default(),
-                            current_schema,
-                            index_infos: HashMap::default(),
                         }),
                     };
                 }
@@ -9953,6 +9866,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         max_commit_ts_seen >= persistent_tx_ts_max,
                         "replay clock would rewind below metadata boundary: max_commit_ts_seen={max_commit_ts_seen} persistent_tx_ts_max={persistent_tx_ts_max}"
                     );
+                    let schema_cookie = self.global_schema_cookie().unwrap_or(ctx.cookie);
+                    if let Some(schema) = self.schema_after_replay(
+                        connection,
+                        &mut ctx.schema,
+                        schema_cookie,
+                        &ctx.preserved_table_valued_functions,
+                    )? {
+                        *connection.schema.write() = schema;
+                    }
                     connection.with_schema_mut(|schema| {
                         schema.dropped_root_pages = dropped_root_pages;
                     })?;
@@ -10037,38 +9959,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<()> {
         let mut max_commit_ts_seen = ctx.max_commit_ts_seen;
         let replay_cutoff_ts = ctx.replay_cutoff_ts;
-        let cookie = ctx.cookie;
-        let mut schema_rows = std::mem::take(&mut ctx.schema_rows);
-        let mut type_sqls = std::mem::take(&mut ctx.type_sqls);
         let mut dropped_root_pages = std::mem::take(&mut ctx.dropped_root_pages);
-        let mut current_schema = ctx.current_schema.clone();
-        let mut index_infos = std::mem::take(&mut ctx.index_infos);
-
-        let install_schema = |schema: Arc<Schema>| {
-            *connection.schema.write() = schema.clone();
-            *connection.db.schema.lock() = schema;
-        };
-
-        let root_page_for_index = |index_id: MVTableId| -> i64 {
-            self.current_root_page(&index_id)
-                .map(|value| value as i64)
-                .unwrap_or_else(|| i64::from(index_id))
-        };
-
-        let find_index_info =
-            |schema: &Schema, root_page: i64| -> Result<Option<Arc<IndexInfo>>, TryReserveError> {
-                schema
-                    .all_indexes()
-                    .find(|idx| idx.root_page == root_page)
-                    .map(|idx| {
-                        IndexInfo::new_from_index_in(idx.as_ref(), self.alloc.clone()).map(Arc::new)
-                    })
-                    .transpose()
-            };
-
-        let schema_has_index_root = |schema: &Schema, root_page: i64| -> bool {
-            schema.all_indexes().any(|idx| idx.root_page == root_page)
-        };
 
         let parsed_op_commit_ts = |op: &ParsedOp| match op {
             ParsedOp::UpsertTable { commit_ts, .. }
@@ -10088,191 +9979,54 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 break 'frame;
             }
 
-            // Work out what sqlite_schema will look like after this transaction,
-            // before applying any row/index changes from the transaction.
+            // The log stores an index entry as the bytes of its key, and says whether the
+            // transaction inserts or deletes the entry. The definition of the index gives
+            // the order of the keys, and the transaction can change it:
+            // - An inserted entry is in the database after the transaction, so its index
+            //   is as the transaction leaves it. CREATE INDEX writes the index and its
+            //   entries in one transaction.
+            // - A deleted entry was in the database before the transaction, so its index
+            //   is as the transaction finds it. DROP INDEX deletes the index and can
+            //   delete its entries in one transaction.
             //
-            // Why this is necessary:
-            // - CREATE INDEX can log index-entry inserts in the same frame as the
-            //   sqlite_schema insert for the new index. Those index-entry inserts
-            //   need the post-frame schema.
-            // - DROP INDEX can log DELETE_INDEX entries for b-tree index entries
-            //   that existed before the transaction. Those deletes still need the
-            //   pre-frame schema, because the final schema no longer has idx.
-            // - ALTER TABLE can delete and reinsert the same table's sqlite_schema
-            //   row while also logging table/index DML. Installing the schema after
-            //   only the delete would create an impossible in-between schema:
-            //   sqlite_schema may still contain idx while the table row for t is
-            //   temporarily absent.
-            //
-            // So recovery stages sqlite_schema into `schema_rows_after`, builds a
-            // post-frame Schema from that staged map, and keeps the installed
-            // `current_schema` unchanged until every op in the frame has replayed.
-            // Most transaction frames do not change sqlite_schema, so clone the
-            // schema row map only if this frame actually writes sqlite_schema.
-            let mut schema_rows_after: Option<HashMap<i64, ImmutableRecord>> = None;
-            for parsed_op in &frame {
-                match parsed_op {
-                    ParsedOp::UpsertTable {
-                        rowid,
-                        record_bytes,
-                        ..
-                    } if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID => {
-                        let schema_rows_after =
-                            schema_rows_after.get_or_insert_with(|| schema_rows.clone());
-                        // Reject a malformed row before staging it.
-                        SqliteSchemaRow::from_record_bytes(record_bytes)?;
-                        crate::with_mv_store_allocation_site!(SchemaRowPayload, {
-                            schema_rows_after.insert(
-                                rowid.row_id.to_int_or_panic(),
-                                ImmutableRecord::from_bin_record(
-                                    crate::types::value_blob_from_slice(record_bytes)?,
-                                ),
-                            );
-                        });
-                    }
-                    ParsedOp::DeleteTable { rowid, .. }
-                        if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID =>
-                    {
-                        let schema_rows_after =
-                            schema_rows_after.get_or_insert_with(|| schema_rows.clone());
-                        schema_rows_after.remove(&rowid.row_id.to_int_or_panic());
-                    }
-                    _ => {}
-                }
-            }
-            // CREATE TYPE and DROP TYPE write the types table. The rebuilt
-            // schema needs those types to give indexes their columns' type
-            // orders, so stage the types table the same way.
-            let types_table_id = if connection.experimental_custom_types_enabled() {
-                let schema_rows = schema_rows_after.as_ref().unwrap_or(&schema_rows);
-                types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                    .map(|root_page| self.get_table_id_from_root_page(root_page))
-            } else {
-                None
+            // The schema between two operations of the transaction is not used, because it
+            // can be impossible. Example: ALTER TABLE deletes the sqlite_schema row of a
+            // table and inserts it again, while the rows of its indexes stay.
+            let infos_of_deletes = self.replayed_index_infos(
+                connection,
+                &mut ctx.schema,
+                &frame,
+                IndexOpKind::Delete,
+            )?;
+            let mut schema_change =
+                self.replay_schema_change(connection, &mut ctx.schema, &frame)?;
+            let infos_of_upserts = self.replayed_index_infos(
+                connection,
+                &mut ctx.schema,
+                &frame,
+                IndexOpKind::Upsert,
+            )?;
+            let info_of = |index_id: MVTableId, op_kind: IndexOpKind| match op_kind {
+                IndexOpKind::Delete => infos_of_deletes[&index_id].clone(),
+                IndexOpKind::Upsert => infos_of_upserts[&index_id].clone(),
             };
-            let mut type_sqls_after: Option<BTreeMap<i64, String>> = None;
-            for parsed_op in &frame {
-                match parsed_op {
-                    ParsedOp::UpsertTable {
-                        rowid,
-                        record_bytes,
-                        ..
-                    } if Some(rowid.table_id) == types_table_id => {
-                        let sql = Schema::type_sql_from_record(
-                            &ImmutableRecordRef::from_bin_record(record_bytes),
-                        )?;
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .insert(rowid.row_id.to_int_or_panic(), sql);
-                    }
-                    ParsedOp::DeleteTable { rowid, .. }
-                        if Some(rowid.table_id) == types_table_id =>
-                    {
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .remove(&rowid.row_id.to_int_or_panic());
-                    }
-                    _ => {}
-                }
-            }
-            if type_sqls_after.is_some() && schema_rows_after.is_none() {
-                schema_rows_after = Some(schema_rows.clone());
-            }
-            // schema_rows_after is Some if the frame changes the schema
-            let schema_rows_after = schema_rows_after;
-
-            let schema_after = match schema_rows_after.as_ref() {
-                Some(schema_rows_after) => {
-                    let type_sqls_after = type_sqls_after.as_ref().unwrap_or(&type_sqls);
-                    Some(
-                        self.build_schema_from_rows(
-                            connection,
-                            schema_rows_after
-                                .iter()
-                                .map(|(rowid, record)| (*rowid, record.get_payload())),
-                            &type_sqls_after.values().cloned().collect::<Vec<_>>(),
-                            self.global_schema_cookie().unwrap_or(cookie),
-                            &ctx.preserved_table_valued_functions,
-                        )?,
-                    )
-                }
-                None => None,
-            };
-
-            if schema_rows_after.is_some() {
-                // Cached IndexInfo values are tied to a specific schema. Clear
-                // before decoding a schema-changing frame so this frame chooses
-                // from its own before/after schema pair.
-                index_infos.clear();
-            }
 
             {
                 let should_skip_index_op = |parsed_op: &ParsedOp| -> bool {
-                    let Some(schema_after) = schema_after.as_ref() else {
-                        return false;
-                    };
-
-                    match parsed_op {
-                        ParsedOp::UpsertIndex { table_id, .. } => {
-                            let root_page = root_page_for_index(*table_id);
-                            !schema_has_index_root(schema_after, root_page)
-                        }
-                        ParsedOp::DeleteIndex { table_id, .. } => {
-                            let root_page = root_page_for_index(*table_id);
-                            !schema_has_index_root(&current_schema, root_page)
-                        }
-                        _ => false,
-                    }
+                    schema_change.changes_schema
+                        && parsed_op
+                            .index_write()
+                            .is_some_and(|(index_id, op_kind)| info_of(index_id, op_kind).is_none())
                 };
 
                 let mut get_index_info = |index_id: MVTableId,
                                           op_kind: IndexOpKind|
                  -> Result<Arc<IndexInfo>> {
-                    if let Some(index_info) = index_infos.get(&(index_id, op_kind)) {
-                        return Ok(index_info.clone());
-                    }
-
-                    let root_page = root_page_for_index(index_id);
-                    let before = find_index_info(&current_schema, root_page)?;
-                    let after = schema_after
-                        .as_ref()
-                        .map(|schema| find_index_info(schema, root_page))
-                        .transpose()?
-                        .flatten();
-
-                    // The logical log tells us whether an index entry is being
-                    // inserted or deleted, but it stores only encoded key bytes
-                    // plus the index root page. The recovery loop below skips
-                    // index ops that cannot affect the final state of this
-                    // frame before those bytes are decoded. For the remaining
-                    // ops, pick the schema view that owns the entry at the
-                    // frame boundary:
-                    //
-                    // - UPSERT_INDEX writes an entry that survives after the
-                    //   transaction. In a schema-changing frame, the index must
-                    //   exist in the post-frame schema.
-                    // - DELETE_INDEX removes an entry that existed before the
-                    //   transaction. In a schema-changing frame, the index must
-                    //   exist in the pre-frame schema.
-                    // - If the frame does not change schema, `current_schema` is
-                    //   both the before and after schema.
-                    let index_info = match op_kind {
-                        IndexOpKind::Upsert if schema_after.is_some() => after,
-                        IndexOpKind::Delete if schema_after.is_some() => before,
-                        IndexOpKind::Upsert | IndexOpKind::Delete => before,
-                    }
-                    .ok_or_else(|| {
-                        let expected_schema = match op_kind {
-                            IndexOpKind::Upsert if schema_after.is_some() => "post-frame",
-                            IndexOpKind::Delete if schema_after.is_some() => "pre-frame",
-                            IndexOpKind::Upsert | IndexOpKind::Delete => "current",
-                        };
+                    info_of(index_id, op_kind).ok_or_else(|| {
                         LimboError::InternalError(format!(
-                            "Index with root page {root_page} not found in {expected_schema} schema while recovering logical log",
+                            "Index with id {index_id:?} not found in the schema while recovering logical log",
                         ))
-                    })?;
-                    index_infos.insert((index_id, op_kind), index_info.clone());
-                    Ok(index_info)
+                    })
                 };
 
                 for parsed_op in frame {
@@ -10321,25 +10075,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 let SqliteSchemaRow {
                                     row_type,
                                     root_page,
-                                    sql,
                                     ..
                                 } = SqliteSchemaRow::from_record_bytes(row.payload())?;
-                                let has_btree = match row_type {
-                                    "index" => root_page != 0,
-                                    "table" => !sql.is_some_and(|sql| {
-                                        crate::dialect::sql_is_create_virtual_table(
-                                            connection.dialect().as_ref(),
-                                            sql,
-                                        )
-                                    }),
-                                    _ => false,
-                                };
+                                // A table or an index that has a B-tree has a root page
+                                // that is not 0. A virtual table has the root page 0, and so
+                                // has an index of an index method that keeps no B-tree. The
+                                // build of the schema after the last transaction checks the
+                                // text of the row against its root page.
+                                let has_btree =
+                                    matches!(row_type, "table" | "index") && root_page != 0;
                                 if has_btree {
-                                    if root_page == 0 {
-                                        return Err(LimboError::Corrupt(format!(
-                                            "sqlite_schema root_page=0 for btree {row_type}"
-                                        )));
-                                    }
                                     if root_page < 0 {
                                         let table_id = self.get_table_id_from_root_page(root_page);
                                         if let Some(entry) =
@@ -10373,15 +10118,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                         "sqlite_schema root_page must be 0 for {row_type}, got {root_page}"
                                     )));
                                 }
-                                let rowid_int = rowid.row_id.to_int_or_panic();
-                                crate::with_mv_store_allocation_site!(SchemaRowPayload, {
-                                    schema_rows.insert(
-                                        rowid_int,
-                                        ImmutableRecord::from_bin_record(
-                                            crate::types::value_blob_from_slice(row.payload())?,
-                                        ),
-                                    );
-                                });
                             } else if self.table_id_to_rootpage.get(&rowid.table_id).is_none() {
                                 // Data row references a table_id not yet in the map. This can happen
                                 // with logs written before the schema-first serialization fix: in a
@@ -10423,28 +10159,26 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 // serialized before the schema INSERT that registers the table_id.
                                 self.insert_table_id_to_rootpage(rowid.table_id, None);
                             }
+                            let deleted_schema_row =
+                                if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
+                                    schema_change
+                                        .deleted_rows
+                                        .pop_front()
+                                        .expect("each delete of a sqlite_schema row has an entry")
+                                } else {
+                                    None
+                                };
                             let tombstone_row = crate::with_mv_store_allocation_site!(
                                 RowPayload,
-                                if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
-                                    let rowid_int = rowid.row_id.to_int_or_panic();
-                                    if let Some(record) = schema_rows.get(&rowid_int) {
-                                        // Preserve the pre-delete sqlite_schema record in recovered
-                                        // tombstones so checkpoint can still recover B-tree identity.
-                                        Row::new_table_row_in(
-                                            rowid.clone(),
-                                            record.as_blob(),
-                                            self.alloc.clone(),
-                                        )?
-                                    } else {
-                                        Row::new_table_row_in(
-                                            rowid.clone(),
-                                            &[],
-                                            self.alloc.clone(),
-                                        )?
-                                    }
-                                } else {
-                                    Row::new_table_row_in(rowid.clone(), &[], self.alloc.clone())?
-                                }
+                                Row::new_table_row_in(
+                                    rowid.clone(),
+                                    // Preserve the pre-delete sqlite_schema record in recovered
+                                    // tombstones so checkpoint can still recover B-tree identity.
+                                    deleted_schema_row
+                                        .as_ref()
+                                        .map_or(&[][..], |record| record.as_blob()),
+                                    self.alloc.clone(),
+                                )?
                             );
                             if let Some(versions) = self.rows.get(&rowid) {
                                 // Row exists in memory — try to find the current (non-ended) version
@@ -10494,13 +10228,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 let mut versions = entry.value().write();
                                 self.insert_version_raw(&mut versions, row_version)?;
                             }
-                            if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
-                                let rowid_int = rowid.row_id.to_int_or_panic();
-                                let Some(record) = schema_rows.get(&rowid_int) else {
-                                    // this can happen if a row in sqlite_schema was inserted and then
-                                    // deleted in the same transaction (ex: a CREATE TABLE followed by a DROP TABLE)
-                                    continue;
-                                };
+                            if let Some(record) = deleted_schema_row {
                                 let SqliteSchemaRow {
                                     row_type,
                                     root_page,
@@ -10509,7 +10237,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 if (row_type == "table" || row_type == "index") && root_page > 0 {
                                     dropped_root_pages.insert(root_page);
                                 }
-                                schema_rows.remove(&rowid_int);
                             }
                         }
                         StreamingResult::UpsertIndexRow {
@@ -10596,113 +10323,74 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
                 }
             }
-
-            if schema_rows_after.is_some() {
-                // Now that all table and index ops from this transaction have
-                // been replayed, publish the frame's final schema. No later index
-                // op from this frame can observe a half-applied sqlite_schema.
-                let schema_rows_after =
-                    schema_rows_after.expect("schema_rows_after must exist when schema changed");
-                let schema_after = schema_after
-                    .expect("schema_after must exist when frame_changes_schema is true");
-                schema_rows = schema_rows_after;
-                if let Some(type_sqls_after) = type_sqls_after {
-                    type_sqls = type_sqls_after;
-                }
-                install_schema(schema_after.clone());
-                current_schema = schema_after;
-                // The frame may have decoded DROP INDEX entries using the
-                // pre-frame schema. Do not carry those IndexInfo values into
-                // later frames after current_schema has changed.
-                index_infos.clear();
-            }
         }
 
         ctx.max_commit_ts_seen = max_commit_ts_seen;
-        ctx.schema_rows = schema_rows;
-        ctx.type_sqls = type_sqls;
         ctx.dropped_root_pages = dropped_root_pages;
-        ctx.current_schema = current_schema;
-        ctx.index_infos = index_infos;
         Ok(())
     }
 
     /// The schema cookie in `global_header`, if a header has been loaded.
-    pub(crate) fn global_schema_cookie(&self) -> Option<u32> {
+    fn global_schema_cookie(&self) -> Option<u32> {
         self.global_header
             .read()
             .as_ref()
             .map(|header| header.schema_cookie.get())
     }
 
-    /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record),
-    /// and the CREATE TYPE statements `type_sqls`.
-    pub(crate) fn build_schema_from_rows<'r>(
+    /// Builds a `Schema` from `sqlite_schema` records, given as (rowid, record), and from
+    /// `state_rows`. The catalog of the connection's dialect builds it.
+    fn build_schema_from_rows<'r>(
         &self,
         connection: &Arc<Connection>,
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
-        type_sqls: &[String],
+        state_rows: StateRows<'_>,
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
-        let mut fresh = connection.db.new_schema()?;
-        fresh.schema_version = schema_cookie;
-        Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
-        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
-        let syms = connection.syms.read();
-        let mv_store = connection.db.get_mv_store().clone();
-
         let mut schema_rows: Vec<(i64, &[u8])> = schema_rows.into_iter().collect();
         schema_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
-        for (_, record) in schema_rows {
-            let row = SqliteSchemaRow::from_record_bytes(record)?;
-            // A negative root is a not-yet-materialized placeholder. If a (passive) checkpoint
-            // has since materialized this object, resolve to its real positive root so the
-            // rebuilt schema reflects the btree page — otherwise integrity_check skips the
-            // negative root and reports its materialized page as orphaned ("never used").
-            let root_page = self.resolve_root_page(row.root_page);
-            let attached_resolver = |alias: &str| -> Option<usize> {
-                connection
-                    .current_qualifiers()
-                    .database_id(&crate::util::normalize_ident(
-                        connection.ident_rules(),
-                        alias,
-                    ))
-            };
-            fresh.handle_schema_row(
-                row.row_type,
-                row.name,
-                row.table_name,
-                root_page,
-                row.sql,
-                &syms,
-                &mut unbuilt,
-                &attached_resolver,
-                connection.dialect().as_ref(),
-            )?;
-        }
-        fresh.populate_types_views_then_indices(
-            &connection.dialect(),
-            &syms,
-            type_sqls,
-            unbuilt,
-            mv_store.is_some(),
-        )?;
-
-        Ok(Arc::new(fresh))
+        let rows = schema_rows
+            .into_iter()
+            .map(|(_, record)| {
+                let row = SqliteSchemaRow::from_record_bytes(record)?;
+                Ok(StoredSchemaRow {
+                    kind: row.row_type,
+                    name: row.name,
+                    table_name: row.table_name,
+                    // A negative root is a not-yet-materialized placeholder. If a (passive)
+                    // checkpoint has since materialized this object, resolve to its real
+                    // positive root so the rebuilt schema reflects the btree page — otherwise
+                    // integrity_check skips the negative root and reports its materialized
+                    // page as orphaned ("never used").
+                    root_page: self.resolve_root_page(row.root_page),
+                    definition: row.sql,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dialect = connection.dialect();
+        dialect.catalog().build_schema(
+            connection,
+            &StoredSchema {
+                rows: &rows,
+                state_rows,
+                schema_cookie,
+                table_valued_functions: preserved_table_valued_functions,
+            },
+        )
     }
 
     pub fn set_checkpoint_threshold(&self, threshold: i64) {
         self.storage.set_checkpoint_threshold(threshold)
     }
 
-    pub fn checkpoint_threshold(&self) -> i64 {
+    pub(crate) fn checkpoint_threshold(&self) -> i64 {
         self.storage.checkpoint_threshold()
     }
 
     /// Returns an error if the transaction `tx_id` ended. A statement can still read after
     /// its transaction ends, for example after a failed INSERT OR ROLLBACK.
-    pub(crate) fn check_tx_exists(&self, tx_id: TxID) -> Result<()> {
+    pub(super) fn check_tx_exists(&self, tx_id: TxID) -> Result<()> {
         if self.txs.get(&tx_id).is_none() {
             return Err(LimboError::NoSuchTransactionID(tx_id.to_string()));
         }
@@ -10715,7 +10403,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.storage.should_checkpoint()
     }
 
-    pub fn get_real_table_id(&self, table_id: i64) -> i64 {
+    pub(crate) fn get_real_table_id(&self, table_id: i64) -> i64 {
         self.current_root_page(&MVTableId::from(table_id))
             .map_or(table_id, |root_page| root_page as i64)
     }
@@ -10791,7 +10479,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn has_open_transaction(&self) -> bool {
         self.txs.iter().any(|entry| {
             matches!(
-                entry.value().state.load(),
+                entry.value().shared.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
             )
         })
@@ -10871,7 +10559,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             })
     }
 
-    pub fn get_rowid_allocator(&self, table_id: &MVTableId) -> Arc<RowidAllocator> {
+    pub(super) fn get_rowid_allocator(&self, table_id: &MVTableId) -> Arc<RowidAllocator> {
         // Every insert comes through here, so the common case, an allocator
         // that exists, must not take the map's write lock.
         if let Some(allocator) = self.table_id_to_last_rowid.read().get(table_id) {
@@ -10931,12 +10619,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// ([`WalPos::STAGED`] if none). A freshly-materialized object's version-store rows may be GC'd
     /// only once `materialized_at <= this`, i.e. every live reader can now physically reach it —
     /// otherwise a reader whose read mark predates the materialization would lose the rows.
-    pub fn compute_min_reader_mark(&self) -> WalPos {
+    fn compute_min_reader_mark(&self) -> WalPos {
         self.txs
             .iter()
             .filter_map(|entry| {
                 let tx = entry.value();
-                match tx.state.load() {
+                match tx.shared.state.load() {
                     TransactionState::Active | TransactionState::Preparing(_) => Some(tx.read_mark),
                     _ => None,
                 }
@@ -10955,7 +10643,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .is_some_and(|e| e.value().materialized_at > min_reader_mark)
     }
 
-    pub fn tx_should_abort(&self, tx_id: u64) -> bool {
+    pub(crate) fn tx_should_abort(&self, tx_id: u64) -> bool {
         if let Some(tx) = self.txs.get(&tx_id) {
             tx.value().shared.abort_now.load(Ordering::Acquire)
         } else {
@@ -11069,7 +10757,14 @@ impl RowidAllocator {
     /// Lock-free rowid allocation via atomic CAS.
     /// Returns None only when at i64::MAX (triggers random fallback).
     /// Returns Some((new_rowid, prev_rowid)) where prev_rowid is None if table was empty.
-    pub fn get_next_rowid(&self) -> Option<(i64, Option<i64>)> {
+    #[spec(
+        captures: self.max_rowid.load(Ordering::SeqCst) as old_max,
+        ensures: |out| self.max_rowid.load(Ordering::SeqCst) >= old_max
+            && out.is_none_or(|(next, prev)| {
+                self.has_rowid.load(Ordering::SeqCst) && prev.is_none_or(|prev| next > prev)
+            }),
+    )]
+    pub(super) fn get_next_rowid(&self) -> Option<(i64, Option<i64>)> {
         loop {
             let cur = self.max_rowid.load(Ordering::SeqCst);
             if cur == i64::MAX {
@@ -11093,7 +10788,9 @@ impl RowidAllocator {
 
     /// Bump the counter to at least `rowid`. Used for user-specified rowids
     /// (e.g. INSERT INTO t(rowid,...) VALUES(1000,...)).
-    pub fn insert_row_id_maybe_update(&self, rowid: i64) {
+    #[spec(ensures: self.has_rowid.load(Ordering::SeqCst)
+        && self.max_rowid.load(Ordering::SeqCst) >= rowid)]
+    fn insert_row_id_maybe_update(&self, rowid: i64) {
         self.has_rowid.store(true, Ordering::SeqCst);
         loop {
             let cur = self.max_rowid.load(Ordering::SeqCst);
@@ -11110,12 +10807,21 @@ impl RowidAllocator {
         }
     }
 
-    pub fn is_uninitialized(&self) -> bool {
+    pub(super) fn is_uninitialized(&self) -> bool {
         !self.initialized.load(Ordering::SeqCst)
     }
 
     /// Initialize from btree max. Called once per table, under lock.
-    pub fn initialize(&self, rowid: Option<i64>) {
+    #[spec(
+        captures: self.max_rowid.load(Ordering::SeqCst) as old_max,
+        ensures: self.initialized.load(Ordering::SeqCst)
+            && self.max_rowid.load(Ordering::SeqCst) >= old_max
+            && rowid.is_none_or(|rowid| {
+                self.has_rowid.load(Ordering::SeqCst)
+                    && self.max_rowid.load(Ordering::SeqCst) >= rowid
+            }),
+    )]
+    pub(super) fn initialize(&self, rowid: Option<i64>) {
         tracing::trace!("initialize({rowid:?})");
         if rowid.is_some() {
             self.has_rowid.store(true, Ordering::SeqCst);
@@ -11133,12 +10839,12 @@ impl RowidAllocator {
         self.lock.write()
     }
 
-    pub fn unlock(&self) {
+    pub(super) fn unlock(&self) {
         self.lock.unlock()
     }
 }
 
-pub fn create_seek_range<K>(
+pub(super) fn create_seek_range<K>(
     limit_boundary: Bound<K>,
     direction: IterationDirection,
 ) -> (Bound<K>, Bound<K>) {
@@ -11244,7 +10950,7 @@ impl RowVersion {
     /// WAL position at which this version's current state is materialized in the B-tree
     /// ([`WalPos::ORIGIN`] = not materialized). See the field doc.
     #[inline]
-    pub(crate) fn materialized_at(&self) -> WalPos {
+    fn materialized_at(&self) -> WalPos {
         self.materialized_at
     }
 
@@ -11255,7 +10961,7 @@ impl RowVersion {
     }
 
     #[inline]
-    pub(crate) fn set_materialized_at(&mut self, pos: WalPos) {
+    fn set_materialized_at(&mut self, pos: WalPos) {
         self.materialized_at = pos;
     }
 
@@ -11272,7 +10978,7 @@ impl RowVersion {
     }
 
     #[inline]
-    pub fn set_begin(&mut self, value: Option<TxTimestampOrID>) {
+    fn set_begin(&mut self, value: Option<TxTimestampOrID>) {
         self.begin = crate::mvcc::database::PackedTs::pack(value);
         // The version's state changed, so any prior B-tree materialization no longer reflects
         // it (over-resetting to ORIGIN is safe: it only delays GC, never reclaims early).
@@ -11280,7 +10986,7 @@ impl RowVersion {
     }
 
     #[inline]
-    pub fn set_end(&mut self, value: Option<TxTimestampOrID>) {
+    fn set_end(&mut self, value: Option<TxTimestampOrID>) {
         self.end = crate::mvcc::database::PackedTs::pack(value);
         // A delete (or any end change) means the B-tree no longer reflects this version's current
         // state until a checkpoint re-materializes it; the GC must not reclaim it before then.
@@ -11299,6 +11005,8 @@ impl RowVersion {
     /// the dirty set, so a reset stamp is never set again and GC never drops
     /// the version.
     #[inline]
+    #[spec(ensures: ![self.begin(), self.end()]
+        .contains(&Some(TxTimestampOrID::TxID(tx_id))))]
     fn rewrite_txid_to_timestamp(&mut self, tx_id: TxID, end_ts: u64) {
         if let Some(TxTimestampOrID::TxID(rv_id)) = self.begin() {
             if rv_id == tx_id {
@@ -11441,7 +11149,7 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
     // Hold lock while checking state to serialize with the drain in
     // commit/abort postprocessing.
     let mut dep_set = depended_on.commit_dep_set.lock();
-    match depended_on.state.load() {
+    match depended_on.shared.state.load() {
         TransactionState::Preparing(_) => {
             // Increment counter BEFORE inserting into dep_set and BEFORE dropping
             // the lock. This prevents underflow: if we inserted first and
@@ -11485,7 +11193,7 @@ fn lookup_tx_state<A: ConcurrentAllocator>(
     tx_id: TxID,
 ) -> Option<TransactionState> {
     txs.get(&tx_id)
-        .map(|entry| entry.value().state.load())
+        .map(|entry| entry.value().shared.state.load())
         .or_else(|| finalized_tx_states.get(&tx_id).map(|entry| *entry.value()))
 }
 
@@ -11524,7 +11232,7 @@ fn is_begin_visible<A: ConcurrentAllocator>(
             let visible = match txs.get(&rv_begin) {
                 Some(tb_entry) => {
                     let tb = tb_entry.value();
-                    let visible = match tb.state.load() {
+                    let visible = match tb.shared.state.load() {
                         TransactionState::Active => tx.tx_id == tb.tx_id && rv.end().is_none(),
                         TransactionState::Preparing(end_ts) => {
                             // Hekaton Table 1 / Section 2.5: speculative read of TB.
@@ -11609,7 +11317,7 @@ fn is_end_visible<A: ConcurrentAllocator>(
             let visible = match txs.get(&rv_end) {
                 Some(other_tx_entry) => {
                     let other_tx = other_tx_entry.value();
-                    let visible = match other_tx.state.load() {
+                    let visible = match other_tx.shared.state.load() {
                         // V's sharp mind discovered an issue with the hekaton paper which basically states that a
                         // transaction can see a row version if the end is a TXId only if it isn't the same transaction.
                         // Source: https://avi.im/blag/2023/hekaton-paper-typo/

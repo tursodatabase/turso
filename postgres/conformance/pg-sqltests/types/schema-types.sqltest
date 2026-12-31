@@ -280,6 +280,7 @@ expect error {
     schema "main" does not exist
 }
 
+@compat-gap "syntax:create-domain"
 test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
     CREATE SCHEMA s;
     CREATE DOMAIN s.a AS int;
@@ -289,6 +290,10 @@ test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
 }
 expect {
     0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over another domain is not supported
 }
 
 @compat-gap "syntax:create-view"
@@ -360,6 +365,22 @@ expect {
     void
 }
 
+# PostgreSQL searches pg_catalog at the place where the search path names
+# it. When the path names it first, a built-in type comes before a type of
+# public with the same name.
+test a-built-in-type-is-found-first-when-pg-catalog-is-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE TYPE public.void AS ENUM ('a');
+    SELECT 'a'::void IS NULL;
+    SELECT format_type('public.void'::regtype, NULL);
+    SELECT current_schemas(true);
+}
+expect {
+    f
+    public.void
+    {pg_catalog,public}
+}
+
 test a-prepared-statement-finds-its-types-again-after-search-path-changes {
     CREATE SCHEMA s;
     CREATE TYPE public.color AS ENUM ('red', 'green');
@@ -391,22 +412,38 @@ expect error {
     (does not exist|no such type)
 }
 
-@skip-if postgres "PostgreSQL lets a superuser create a type in pg_catalog; tursopg refuses it with 42501 for everyone"
-test a-type-cannot-be-made-in-pg-catalog {
+@compat-gap "syntax:create-type"
+test a-type-can-be-made-in-pg-catalog-by-a-superuser {
     CREATE TYPE pg_catalog.foo AS ENUM ('a');
 }
-@sqlstate 42501
-expect error {
-    permission denied
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    a type in the schema pg_catalog is not supported
 }
 
-@skip-if postgres "PostgreSQL lets a superuser create a type in pg_catalog; tursopg refuses it with 42501 for everyone"
-test a-domain-cannot-be-made-in-pg-catalog {
+@compat-gap "syntax:create-domain"
+test a-domain-can-be-made-in-pg-catalog-by-a-superuser {
     CREATE DOMAIN pg_catalog.foo AS int;
 }
-@sqlstate 42501
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    a type in the schema pg_catalog is not supported
+}
+
+# PostgreSQL 18.7 accepts an array of an enum as a key (array_ops). The
+# message of the duplicate names the constraint, not the type.
+test a-duplicate-key-of-an-array-of-an-enum-of-a-schema-names-the-constraint {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('b');
+    CREATE TABLE s.t (c s.color[] PRIMARY KEY);
+    INSERT INTO s.t VALUES ('{b}');
+    INSERT INTO s.t VALUES ('{b}');
+}
+@sqlstate 23505
 expect error {
-    permission denied
+    duplicate key value violates unique constraint "t_pkey"
 }
 
 test a-message-about-a-type-of-a-schema-shows-the-name-that-the-user-wrote {

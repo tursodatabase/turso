@@ -238,7 +238,7 @@ fn prepare_insert_rows(
 }
 
 pub mod interactions;
-pub mod lateral;
+pub(crate) mod lateral;
 pub mod metrics;
 pub mod property;
 
@@ -246,17 +246,17 @@ pub(crate) type ResultSet = turso_core::Result<Vec<Vec<SimValue>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Savepoint {
-    pub name: String,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RollbackToSavepoint {
-    pub name: String,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseSavepoint {
-    pub name: String,
+    pub(crate) name: String,
 }
 
 impl Display for Savepoint {
@@ -280,32 +280,32 @@ impl Display for ReleaseSavepoint {
 /// Create a new sequence
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSequence {
-    pub name: String,
-    pub start: i64,
-    pub increment: i64,
-    pub min_value: i64,
-    pub max_value: i64,
-    pub cycle: bool,
+    pub(crate) name: String,
+    pub(crate) start: i64,
+    pub(crate) increment: i64,
+    pub(crate) min_value: i64,
+    pub(crate) max_value: i64,
+    pub(crate) cycle: bool,
 }
 
 /// Drop a sequence
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DropSequence {
-    pub name: String,
+    pub(crate) name: String,
 }
 
 /// Advance a sequence and return its next value
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nextval {
-    pub name: String,
+    pub(crate) name: String,
 }
 
 /// Set a sequence's current value
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Setval {
-    pub name: String,
-    pub value: i64,
-    pub is_called: bool,
+    pub(crate) name: String,
+    pub(crate) value: i64,
+    pub(crate) is_called: bool,
 }
 
 impl Display for CreateSequence {
@@ -398,14 +398,14 @@ impl Query {
     }
 
     #[inline]
-    pub fn unwrap_insert(self) -> Insert {
+    pub(crate) fn unwrap_insert(self) -> Insert {
         match self {
             Self::Insert(insert) => insert,
             _ => unreachable!(),
         }
     }
 
-    pub fn dependencies(&self) -> IndexSet<String> {
+    pub(crate) fn dependencies(&self) -> IndexSet<String> {
         match self {
             Query::Select(select) => select.dependencies(),
             Query::LateralSelect(select) => select.dependencies(),
@@ -444,7 +444,7 @@ impl Query {
             | Query::Pragma(_) => IndexSet::new(),
         }
     }
-    pub fn uses(&self) -> Vec<String> {
+    pub(crate) fn uses(&self) -> Vec<String> {
         match self {
             Query::Create(Create { table }) => vec![table.name.clone()],
             Query::Select(select) => select.dependencies().into_iter().collect(),
@@ -483,7 +483,7 @@ impl Query {
     }
 
     #[inline]
-    pub fn is_transaction(&self) -> bool {
+    fn is_transaction(&self) -> bool {
         matches!(
             self,
             Self::Begin(..)
@@ -496,7 +496,7 @@ impl Query {
     }
 
     #[inline]
-    pub fn is_ddl(&self) -> bool {
+    fn is_ddl(&self) -> bool {
         matches!(
             self,
             Self::Create(..)
@@ -511,19 +511,19 @@ impl Query {
     }
 
     #[inline]
-    pub fn is_dml(&self) -> bool {
+    pub(crate) fn is_dml(&self) -> bool {
         matches!(self, Self::Insert(..) | Self::Update(..) | Self::Delete(..))
     }
 
     /// Statements that write to the database. nextval and setval write the
     /// sequence's backing table.
     #[inline]
-    pub fn is_write(&self) -> bool {
+    pub(crate) fn is_write(&self) -> bool {
         self.is_ddl() || self.is_dml() || matches!(self, Self::Nextval(..) | Self::Setval(..))
     }
 
     #[inline]
-    pub fn is_select(&self) -> bool {
+    pub(crate) fn is_select(&self) -> bool {
         matches!(self, Self::Select(_) | Self::LateralSelect(_))
     }
 
@@ -534,7 +534,7 @@ impl Query {
     /// DELETE-all + INSERT pattern is just data, conflict-resolved by the
     /// normal MVCC path).
     #[inline]
-    pub fn requires_exclusive_tx(&self) -> bool {
+    pub(crate) fn requires_exclusive_tx(&self) -> bool {
         self.is_ddl()
     }
 }
@@ -627,7 +627,7 @@ bitflags! {
 
 impl QueryCapabilities {
     // TODO: can be const fn in the future
-    pub fn from_list_queries(queries: &[QueryDiscriminants]) -> Self {
+    pub(crate) fn from_list_queries(queries: &[QueryDiscriminants]) -> Self {
         queries
             .iter()
             .fold(Self::empty(), |accum, q| accum.union(q.into()))
@@ -675,7 +675,7 @@ impl From<QueryDiscriminants> for QueryCapabilities {
 }
 
 impl QueryDiscriminants {
-    pub const ALL_NO_TRANSACTION: &'_ [QueryDiscriminants] = &[
+    pub(crate) const ALL_NO_TRANSACTION: &'_ [QueryDiscriminants] = &[
         QueryDiscriminants::Select,
         QueryDiscriminants::Create,
         QueryDiscriminants::Insert,

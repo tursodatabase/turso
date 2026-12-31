@@ -2,7 +2,7 @@ use super::{ComparisonResult, parse_expected_rows};
 use std::collections::HashSet;
 
 /// Compare rows as sets (order-independent)
-pub fn compare(actual: &[Vec<String>], expected_lines: &[String]) -> ComparisonResult {
+pub(super) fn compare(actual: &[Vec<String>], expected_lines: &[String]) -> ComparisonResult {
     let expected_rows = parse_expected_rows(expected_lines);
 
     // Convert to sets of formatted rows

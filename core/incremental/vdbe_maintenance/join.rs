@@ -12,12 +12,13 @@ use crate::schema::Schema;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{translate_condition_expr, ConditionMetadata};
+use crate::translate::expr::{translate_jump_if_not_true, ConditionKind};
 use crate::translate::plan::TableReferences;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result};
+use compact_str::CompactString;
 
 const JOIN_ARITY: usize = 2;
 
@@ -234,20 +235,14 @@ fn emit_join_phase(
     let innermost_next = next_labels[JOIN_ARITY - 1];
     for condition in &contract.on {
         let bound = remap_bound_expr(condition, &binding_remap)?;
-        let pred_true = program.allocate_label();
-        translate_condition_expr(
+        translate_jump_if_not_true(
             program,
-            &table_references,
+            Some(&table_references),
             &bound,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: pred_true,
-                jump_target_when_false: innermost_next,
-                jump_target_when_null: innermost_next,
-            },
+            ConditionKind::Clause,
+            innermost_next,
             resolver,
         )?;
-        program.preassign_label_to_next_insn(pred_true);
     }
 
     // Signed weight: the phase sign times the multiplicity of each input row.
@@ -812,7 +807,7 @@ pub(super) fn emit_semi_or_anti_join(
         key_reg: row_reg,
         record_reg: state_record_reg,
         flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-        table_name: state_name.clone(),
+        table_name: state_name.as_str().into(),
     });
     program.emit_insn(Insn::Goto {
         target_pc: visit_next,
@@ -825,7 +820,7 @@ pub(super) fn emit_semi_or_anti_join(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: state_cursor,
-        table_name: state_name,
+        table_name: state_name.into(),
         is_part_of_update: true,
     });
     program.preassign_label_to_next_insn(visit_next);
@@ -844,8 +839,10 @@ pub(super) fn emit_semi_or_anti_join(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!("materialized view {view_name} semi or anti join state is corrupted"),
-        on_error: None,
+        description: compact_str::format_compact!(
+            "materialized view {view_name} semi or anti join state is corrupted"
+        ),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);
@@ -924,7 +921,7 @@ fn emit_add_change_subroutine(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: String::new(),
+        table_name: CompactString::default(),
     });
     program.emit_insn(Insn::Return {
         return_reg,

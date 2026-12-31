@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Emits bytecode for `SAVEPOINT <name>`.
-pub fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> Result<()> {
+pub(super) fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> Result<()> {
     program.emit_insn(Insn::Savepoint {
         op: SavepointOp::Begin,
         name: name.as_str().to_ascii_lowercase(),
@@ -17,7 +17,7 @@ pub fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> Result<(
 }
 
 /// Emits bytecode for `RELEASE [SAVEPOINT] <name>`.
-pub fn translate_release(program: &mut ProgramBuilder, name: Name) -> Result<()> {
+pub(super) fn translate_release(program: &mut ProgramBuilder, name: Name) -> Result<()> {
     program.emit_insn(Insn::Savepoint {
         op: SavepointOp::Release,
         name: name.as_str().to_ascii_lowercase(),
@@ -26,7 +26,7 @@ pub fn translate_release(program: &mut ProgramBuilder, name: Name) -> Result<()>
 }
 
 /// Emits bytecode for either full transaction rollback or `ROLLBACK TO` named savepoint.
-pub fn translate_rollback(
+pub(super) fn translate_rollback(
     program: &mut ProgramBuilder,
     _txn_name: Option<Name>,
     savepoint_name: Option<Name>,

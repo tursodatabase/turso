@@ -133,10 +133,8 @@ expect {
     p1|(owner < ('a'::text COLLATE "C"))
 }
 
-# A condition that tursopg cannot print as pg_get_expr does is shown as
-# CREATE POLICY wrote it, which PostgreSQL reads back, rather than as the
-# engine's SQL.
-@compat-gap "function:pg_get_expr"
+# pg_get_expr prints the operators of LIKE and ILIKE, and an IN list as
+# = ANY of an array, with the casts that the analysis added.
 test pg-policy-shows-conditions-it-cannot-print-as-written {
     CREATE TABLE pp_docs_10 (id INT, owner TEXT, v VARCHAR(10));
     CREATE POLICY p1 ON pp_docs_10 USING (owner LIKE 'a%' AND v IN ('a', 'b'));
@@ -150,14 +148,9 @@ expect {
     p1|((owner ~~ 'a%'::text) AND ((v)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])))|
     p2|(owner ~~* 'A%'::text)|((id)::text = owner)
 }
-expect @tursopg {
-    p1|owner LIKE 'a%' AND v IN ('a', 'b')|
-    p2|owner ILIKE 'A%'|id::text = owner
-}
 
 # pg_get_expr prints the columns of the policy's table without the table's
 # name, so a condition stays valid after the table is renamed.
-@compat-gap "function:pg_get_expr"
 test pg-policy-conditions-do-not-name-the-table {
     CREATE TABLE pp_docs_12 (x INT, owner TEXT);
     CREATE POLICY p1 ON pp_docs_12 USING (pp_docs_12.owner ILIKE 'a%');
@@ -172,14 +165,8 @@ expect {
     p1|(owner ~~* 'a%'::text)
     p2|(x > 0)
 }
-expect @tursopg {
-    p1|owner ILIKE 'a%'
-    p2|(x > 0)
-}
 
-# tursopg runs COLLATE "C" as its default comparison, so the condition it
-# compiles has no COLLATE; the condition is shown as written to keep it.
-@compat-gap "function:pg_get_expr"
+# pg_get_expr puts an array constructor that is subscripted in parentheses.
 test pg-policy-keeps-an-indexed-array-constructor-as-text {
     CREATE TABLE pp_docs_14 (x INT);
     CREATE POLICY p1 ON pp_docs_14 USING ((ARRAY[x, 1])[1] > 0);
@@ -189,9 +176,6 @@ test pg-policy-keeps-an-indexed-array-constructor-as-text {
 }
 expect {
     p1|((ARRAY[x, 1])[1] > 0)
-}
-expect @tursopg {
-    p1|(ARRAY[x, 1])[1] > 0
 }
 
 test pg-policy-shows-quoted-and-mixed-case-names {
@@ -320,17 +304,12 @@ expect {
     polpermissive|boolean
 }
 
-# PostgreSQL gives polroles the type oid[]. tursopg has no oid[] type.
-@compat-gap "type:oid[]"
 test pg-policy-polroles-is-an-array-of-oids {
     SELECT atttypid::regtype FROM pg_attribute
     WHERE attrelid = 'pg_policy'::regclass AND attname = 'polroles';
 }
 expect {
     oid[]
-}
-expect @tursopg {
-    integer[]
 }
 
 test pg-get-expr-prints-a-policy-condition-without-its-relation {
@@ -354,4 +333,59 @@ test pg-policy-polcmd-compares-with-a-literal {
 expect {
     sel|r
     0
+}
+
+# The values of polcmd, polpermissive and polroles, read without pg_get_expr.
+# A policy that names PUBLIC and other roles applies to PUBLIC alone.
+test pg-policy-shows-the-command-the-kind-and-the-roles {
+    CREATE ROLE pp_alice_10;
+    CREATE ROLE pp_bob_10;
+    CREATE TABLE pp_docs_10 (id INT, published BOOLEAN);
+    CREATE POLICY p_all ON pp_docs_10 USING (true);
+    CREATE POLICY p_select ON pp_docs_10 AS RESTRICTIVE FOR SELECT TO pp_alice_10, pp_bob_10
+        USING (published);
+    CREATE POLICY p_insert ON pp_docs_10 FOR INSERT TO pp_alice_10 WITH CHECK (id > 0);
+    CREATE POLICY p_update ON pp_docs_10 FOR UPDATE TO pp_bob_10, PUBLIC USING (id > 0);
+    CREATE POLICY p_delete ON pp_docs_10 FOR DELETE USING (NOT published);
+    SELECT polname, polcmd, polpermissive, polroles = '{0}', cardinality(polroles)
+    FROM pg_policy
+    WHERE polrelid = (SELECT oid FROM pg_class WHERE relname = 'pp_docs_10')
+    ORDER BY polname;
+    SELECT pol.polname, r.rolname
+    FROM pg_policy pol JOIN pg_roles r ON r.oid = ANY (pol.polroles)
+    WHERE pol.polrelid = (SELECT oid FROM pg_class WHERE relname = 'pp_docs_10')
+    ORDER BY 1, 2;
+    SELECT polname FROM pg_policy
+    WHERE polrelid = (SELECT oid FROM pg_class WHERE relname = 'pp_docs_10') AND polcmd = 'r';
+}
+expect {
+    p_all|*|t|t|1
+    p_delete|d|t|t|1
+    p_insert|a|t|f|1
+    p_select|r|f|f|2
+    p_update|w|t|t|1
+    p_insert|pp_alice_10
+    p_select|pp_alice_10
+    p_select|pp_bob_10
+    p_select
+}
+
+# The policy shapes of Supabase: a scalar subquery that calls auth.uid() on
+# either side, and IN of a subquery. pg_policies prints the subquery as
+# get_query_def does, with the name of its column from FigureColname, and
+# keeps the call of the SQL function.
+test pg-policies-prints-the-subqueries-of-supabase-policies {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';
+    CREATE TABLE pp_docs_20 (user_id uuid, team int);
+    CREATE POLICY p1 ON pp_docs_20 USING (user_id = (SELECT auth.uid()));
+    CREATE POLICY p2 ON pp_docs_20 FOR INSERT WITH CHECK ((SELECT auth.uid()) = user_id);
+    CREATE POLICY p3 ON pp_docs_20 USING (team IN (SELECT 1));
+    SELECT policyname, qual, with_check FROM pg_policies
+    WHERE tablename = 'pp_docs_20' ORDER BY policyname;
+}
+expect {
+    p1|(user_id = ( SELECT auth.uid() AS uid))|
+    p2||(( SELECT auth.uid() AS uid) = user_id)
+    p3|(team IN ( SELECT 1))|
 }

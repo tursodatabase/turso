@@ -45,7 +45,7 @@ pub use vtab_xconnect::{execute, prepare_stmt};
 /// The context passed to extensions to register with Core
 /// along with the function pointers
 #[repr(C)]
-pub struct ExtensionCtx {
+struct ExtensionCtx {
     syms: *mut SymbolTable,
     schema: *mut c_void,
     /// We must bump the prepare context generation so prepared statements
@@ -56,7 +56,7 @@ pub struct ExtensionCtx {
     dialect: Arc<dyn crate::dialect::Dialect>,
 }
 
-pub(crate) unsafe extern "C" fn register_vtab_module(
+unsafe extern "C" fn register_vtab_module(
     ctx: *mut c_void,
     name: *const c_char,
     module: VTabModuleImpl,
@@ -105,7 +105,7 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
 
 #[derive(Clone)]
 pub struct VTabImpl {
-    pub module_kind: VTabKind,
+    pub(crate) module_kind: VTabKind,
     pub implementation: ModuleImplementation,
 }
 
@@ -122,7 +122,7 @@ pub(crate) unsafe fn register_scalar_function(
     unsafe { add_scalar_function(ctx, name, -1, false, 0, func, None, None, return_type) }
 }
 
-pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
+unsafe extern "C" fn register_scalar_function_with_options(
     ctx: *mut c_void,
     name: *const c_char,
     argc: i32,
@@ -190,10 +190,7 @@ unsafe fn add_scalar_function(
     ResultCode::OK
 }
 
-pub(crate) unsafe extern "C" fn unregister_function(
-    ctx: *mut c_void,
-    name: *const c_char,
-) -> ResultCode {
+unsafe extern "C" fn unregister_function(ctx: *mut c_void, name: *const c_char) -> ResultCode {
     if ctx.is_null() || name.is_null() {
         return ResultCode::InvalidArgs;
     }
@@ -217,7 +214,7 @@ pub(crate) unsafe extern "C" fn unregister_function(
     ResultCode::OK
 }
 
-pub(crate) unsafe extern "C" fn register_aggregate_function(
+unsafe extern "C" fn register_aggregate_function(
     ctx: *mut c_void,
     name: *const c_char,
     args: i32,
@@ -262,7 +259,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
 impl Database {
     #[cfg(feature = "fs")]
     #[allow(clippy::arc_with_non_send_sync, dead_code)]
-    pub fn open_with_vfs(
+    pub(crate) fn open_with_vfs(
         &self,
         path: &str,
         vfs: &str,
@@ -293,7 +290,7 @@ impl Database {
 
     /// Register any built-in extensions that can be stored on the Database so we do not have
     /// to register these once-per-connection, and the connection can just extend its symbol table
-    pub fn register_global_builtin_extensions(&self) -> Result<(), String> {
+    pub(crate) fn register_global_builtin_extensions(&self) -> Result<(), String> {
         let syms = self.builtin_syms.data_ptr();
         // Pass the mutex pointer and the appropriate handler
         let schema_mutex_ptr =
@@ -356,7 +353,9 @@ impl Database {
         });
         self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
-        crate::series::register_extension(&mut ext_api);
+        if self.dialect().facts().schema.registers_engine_table_modules {
+            crate::series::register_extension(&mut ext_api);
+        }
         #[cfg(feature = "fs")]
         {
             let vfslist = add_builtin_vfs_extensions(Some(ext_api)).map_err(|e| e.to_string())?;

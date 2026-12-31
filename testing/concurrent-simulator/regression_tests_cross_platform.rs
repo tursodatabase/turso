@@ -27,9 +27,7 @@ fn run_to_done(stmt: &mut Statement, io: &SimulatorIO) {
 #[test]
 fn test_concurrent_commit_no_yield_spin() {
     let io_rng = ChaCha8Rng::seed_from_u64(42);
-    let fault_config = IOFaultConfig {
-        cosmic_ray_probability: 0.0,
-    };
+    let fault_config = IOFaultConfig::default();
     let io = Arc::new(SimulatorIO::new(false, io_rng, fault_config));
 
     let db_path = format!("test-yield-spin-{}.db", std::process::id());
@@ -321,9 +319,7 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
     let io = Arc::new(SimulatorIO::new(
         false,
         ChaCha8Rng::seed_from_u64(7),
-        IOFaultConfig {
-            cosmic_ray_probability: 0.0,
-        },
+        IOFaultConfig::default(),
     ));
     let db_path = format!("test-fts-plan-{}.db", std::process::id());
     let db = Database::open_file_with_flags(
@@ -400,6 +396,47 @@ fn test_swarm_runs_repeat_with_the_seed() {
     assert_eq!(swarm_lines(&first).len(), 3, "{first}");
     assert_eq!(first, run(11));
     assert_ne!(swarm_lines(&first), swarm_lines(&run(12)));
+}
+
+/// An injected I/O error is an expected error in each place where whopper
+/// checks an error. Before the fix, the first run panicked when the reset of
+/// a statement before a reopen failed, and the second run failed the
+/// sequence property on a failed nextval.
+#[test]
+fn test_injected_io_errors_are_expected_errors() {
+    fn run(args: &[&str]) {
+        let directory = tempfile::tempdir().expect("create a directory for the run");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_turso_whopper"))
+            .args(args)
+            .env("SEED", "1")
+            .env_remove("RUST_LOG")
+            .current_dir(directory.path())
+            .output()
+            .expect("start turso_whopper");
+        assert!(
+            output.status.success(),
+            "{args:?} failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    run(&[
+        "--mode",
+        "io-errors",
+        "--max-steps",
+        "50000",
+        "--reopen-probability",
+        "0.001",
+    ]);
+    run(&[
+        "--mode",
+        "fast",
+        "--max-steps",
+        "20000",
+        "--read-error-probability",
+        "0.01",
+    ]);
 }
 
 /// Seed 7705886949262960907 with allocation faults off reads k6 as [] after

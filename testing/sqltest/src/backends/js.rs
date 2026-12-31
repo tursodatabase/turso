@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 /// JavaScript backend that executes SQL via Node.js and @tursodatabase/database
-pub struct JsBackend {
+pub(crate) struct JsBackend {
     /// Path to the Node.js binary
     node_path: PathBuf,
     /// Path to the runner script
@@ -31,7 +31,7 @@ pub struct JsBackend {
 
 impl JsBackend {
     /// Create a new JavaScript backend with the given node and script paths
-    pub fn new(node_path: impl Into<PathBuf>, script_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(node_path: impl Into<PathBuf>, script_path: impl Into<PathBuf>) -> Self {
         Self {
             node_path: node_path.into(),
             script_path: script_path.into(),
@@ -42,19 +42,22 @@ impl JsBackend {
     }
 
     /// Set the timeout for query execution
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
     /// Set the default database resolver
-    pub fn with_default_db_resolver(mut self, resolver: Arc<dyn DefaultDatabaseResolver>) -> Self {
+    pub(crate) fn with_default_db_resolver(
+        mut self,
+        resolver: Arc<dyn DefaultDatabaseResolver>,
+    ) -> Self {
         self.default_db_resolver = Some(resolver);
         self
     }
 
     /// Enable MVCC mode (experimental journal mode)
-    pub fn with_mvcc(mut self, mvcc: bool) -> Self {
+    pub(crate) fn with_mvcc(mut self, mvcc: bool) -> Self {
         self.mvcc = mvcc;
         self
     }
@@ -117,7 +120,7 @@ impl SqlBackend for JsBackend {
 }
 
 /// A database instance that executes SQL via Node.js subprocess
-pub struct JsDatabaseInstance {
+struct JsDatabaseInstance {
     node_path: PathBuf,
     script_path: PathBuf,
     db_path: String,

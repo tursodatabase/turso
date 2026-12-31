@@ -120,7 +120,7 @@ mod expression_index_fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn expression_index_differential_fuzz(db: TempDatabase) {
+    fn expression_index_differential_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("expression_index_differential_fuzz");
 
         let limbo_conn = db.connect_limbo();

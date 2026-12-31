@@ -1,5 +1,5 @@
-pub mod turso;
-pub mod turso_sync;
+mod turso;
+mod turso_sync;
 
 // TODO: audit thread-safety of wrapped types and Python::attach() usage before removing gil_used
 #[pyo3::pymodule(gil_used = true)]

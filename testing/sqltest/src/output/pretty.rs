@@ -4,14 +4,14 @@ use owo_colors::{OwoColorize, Style, Styled};
 use std::io::{self, Write};
 
 /// Pretty human-readable output
-pub struct PrettyOutput {
+pub(super) struct PrettyOutput {
     current_file: Option<String>,
     /// Store failed/error tests to print details at the end
     failed_tests: Vec<TestResult>,
 }
 
 impl PrettyOutput {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             current_file: None,
             failed_tests: Vec::new(),

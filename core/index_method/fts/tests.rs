@@ -309,7 +309,7 @@ fn segment_build_round_trips_through_synthesized_snapshot() {
         &attachment,
         &[(1, "hello turso"), (2, "hello world"), (3, "goodbye")],
     );
-    assert_eq!(segment.descriptor.max_doc, 3);
+    assert_eq!(segment.max_doc, 3);
     // Rows: chunks for every captured file plus one descriptor row.
     let descriptor_rows = rows
         .iter()
@@ -361,7 +361,7 @@ fn merged_segment_files_can_be_rekeyed_to_a_minted_id() {
     // bytes never embed the segment id.
     let (rekeyed, _) = segment_rows_from_files(
         minted,
-        segment.descriptor.max_doc,
+        segment.max_doc,
         renamed,
         segment.data.identities.clone(),
     )
@@ -457,7 +457,7 @@ fn rowid_lookup_uses_current_deletes_with_reordered_segments() {
 }
 
 fn identities_of(segment: &LoadedSegment) -> Vec<DocumentIdentity> {
-    (0..segment.descriptor.max_doc)
+    (0..segment.max_doc)
         .map(|position| segment.data.identities.identity_of(position).unwrap())
         .collect()
 }
@@ -492,7 +492,7 @@ fn segment_load_reads_the_identities_the_build_wrote() {
         &scratch,
         &attachment.schema,
         segment.id(),
-        segment.descriptor.max_doc,
+        segment.max_doc,
         files,
         &DynAllocator::default(),
     )
@@ -649,7 +649,7 @@ fn merge_keeps_document_identities_and_retires_only_dropped_tombstones() {
     };
     assert_eq!(merged.len(), 1);
     let merged = merged.into_iter().next().unwrap();
-    assert_eq!(merged.descriptor.max_doc, 2);
+    assert_eq!(merged.max_doc, 2);
     assert_eq!(
         identities_of(&merged).into_iter().collect::<BTreeSet<_>>(),
         kept.into_iter().collect::<BTreeSet<_>>(),

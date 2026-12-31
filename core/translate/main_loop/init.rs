@@ -4,8 +4,9 @@ use crate::function::AggFunc;
 use crate::schema::ident::Ident;
 use crate::translate::emitter::delete::indexes_written_by_delete;
 use crate::translate::expr_context::ExprContext;
+use compact_str::CompactString;
 
-pub fn init_distinct(
+pub(crate) fn init_distinct(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     resolver: &Resolver,
@@ -24,10 +25,10 @@ pub fn init_distinct(
 /// hash tables. Also emits condition checks for any WHERE clause terms that need to be evaluated
 /// before the loop (e.g. those that reference only tables that are on the outermost level of the
 /// join order).
-pub struct InitLoop;
+pub(crate) struct InitLoop;
 impl InitLoop {
     #[expect(clippy::too_many_arguments)]
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         tables: &TableReferences,
@@ -145,9 +146,7 @@ impl InitLoop {
                     t_ctx.meta_right_joins[table_index] =
                         Some(right_join_metadata(program, table)?);
                 }
-                let is_hash_anti = matches!(table.op, Operation::HashJoin(ref hj) if
-                    hj.join_type == HashJoinType::LeftAnti);
-                if join_info.is_semi_or_anti() && !is_hash_anti {
+                if table.is_nested_semi_or_anti_join() {
                     let join_idx = join_order
                         .iter()
                         .position(|m| m.original_idx == table_index)
@@ -546,19 +545,16 @@ impl InitLoop {
         for cond in where_clause.iter().filter(|c| {
             c.should_eval_before_loop(join_order, subqueries, Some(tables), &t_ctx.resolver)
         }) {
-            let jump_target = program.allocate_label();
-            let meta = ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: jump_target,
-                jump_target_when_false: t_ctx.label_main_loop_end.expect(
+            translate_jump_if_not_true(
+                program,
+                Some(tables),
+                &cond.expr,
+                ConditionKind::Clause,
+                t_ctx.label_main_loop_end.expect(
                     "main_loop_end label should be set before emitting condition expressions",
                 ),
-                jump_target_when_null: t_ctx.label_main_loop_end.expect(
-                    "main_loop_end label should be set before emitting condition expressions",
-                ),
-            };
-            translate_condition_expr(program, tables, &cond.expr, meta, &t_ctx.resolver)?;
-            program.preassign_label_to_next_insn(jump_target);
+                &t_ctx.resolver,
+            )?;
         }
 
         Ok(())
@@ -594,11 +590,8 @@ fn right_join_metadata(
             .iter()
             .enumerate()
             .map(|(key_position, &column_position)| {
-                let name = table.table.columns()[column_position]
-                    .name
-                    .clone()
-                    .unwrap_or_default();
-                IndexColumn::new(&name, key_position, CollationSeq::BINARY)
+                let name = &table.table.columns()[column_position].name;
+                IndexColumn::new(name, key_position, CollationSeq::BINARY)
             })
             .try_collect::<crate::alloc::Vec<_>>()?,
         None => crate::alloc::vec![IndexColumn::new("rowid", 0, CollationSeq::BINARY)],
@@ -619,7 +612,7 @@ fn right_join_metadata(
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     });
     Ok(RightJoinMetadata {
@@ -706,8 +699,8 @@ fn emit_percentile_fraction_check(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: "percentile value is not between 0 and 1".to_string(),
-        on_error: None,
+        description: CompactString::const_new("percentile value is not between 0 and 1"),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(done);

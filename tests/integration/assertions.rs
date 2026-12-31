@@ -10,7 +10,7 @@ pub enum Cell {
     Blob(Vec<u8>),
 }
 
-pub const NULL: Cell = Cell::Null;
+pub(crate) const NULL: Cell = Cell::Null;
 
 impl From<i64> for Cell {
     fn from(value: i64) -> Self {
@@ -91,7 +91,7 @@ macro_rules! row {
     };
 }
 
-pub trait AssertColumn<'a, V> {
+pub(crate) trait AssertColumn<'a, V> {
     type Column;
 
     fn column(self, index: usize) -> Self::Column;
@@ -119,7 +119,7 @@ where
     }
 }
 
-pub trait PlanDetails {
+pub(crate) trait PlanDetails {
     fn plan_details(&self) -> Vec<String>;
 }
 
@@ -148,7 +148,7 @@ impl PlanDetails for Vec<(i64, i64, i64, String)> {
     }
 }
 
-pub trait AssertQueryPlan {
+pub(crate) trait AssertQueryPlan {
     fn uses_index(self, index_name: &str) -> Self;
     fn uses_no_index(self) -> Self;
     fn scans_table(self, table: &str) -> Self;
@@ -181,7 +181,10 @@ where
 
     fn uses_no_index(mut self) -> Self {
         let details = self.subject().plan_details();
-        if details.iter().any(|d| d.contains("USING INDEX")) {
+        if details
+            .iter()
+            .any(|d| d.contains("USING INDEX") || d.contains("USING COVERING INDEX"))
+        {
             let expression = self.expression().to_string();
             self.do_fail_with_message(plan_failure(&expression, "use no index", &details));
         }
@@ -256,6 +259,62 @@ where
                 &expression,
                 &format!("have no step that contains {text:?}"),
                 &details,
+            ));
+        }
+        self
+    }
+}
+
+/// The texts in one column of the rows of `EXPLAIN`.
+trait ProgramColumn {
+    fn program_column(&self, name: &str) -> Vec<String>;
+}
+
+impl ProgramColumn for Vec<Vec<rusqlite::types::Value>> {
+    fn program_column(&self, name: &str) -> Vec<String> {
+        let column = turso_core::vdbe::explain::EXPLAIN_COLUMNS
+            .iter()
+            .position(|&column| column == name)
+            .expect("EXPLAIN has this column");
+        self.iter()
+            .filter_map(|row| match row.get(column) {
+                Some(rusqlite::types::Value::Text(text)) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+pub(crate) trait AssertProgram {
+    fn has_comment_containing(self, text: &str) -> Self;
+    fn has_calls_of_function(self, function: &str, count: usize) -> Self;
+}
+
+impl<S, D, R> AssertProgram for Spec<'_, S, D, R>
+where
+    S: ProgramColumn,
+    R: FailingStrategy,
+{
+    fn has_comment_containing(mut self, text: &str) -> Self {
+        let comments = self.subject().program_column("comment");
+        if !comments.iter().any(|c| c.contains(text)) {
+            let expression = self.expression().to_string();
+            let program = comments.join("\n            ");
+            self.do_fail_with_message(format!(
+                "expected {expression} to have an instruction comment that contains {text:?}\n  comments: {program}"
+            ));
+        }
+        self
+    }
+
+    fn has_calls_of_function(mut self, function: &str, count: usize) -> Self {
+        let mut calls = self.subject().program_column("p4");
+        calls.retain(|p4| p4 == function);
+        if calls.len() != count {
+            let expression = self.expression().to_string();
+            self.do_fail_with_message(format!(
+                "expected {expression} to have {count} calls of {function}(), but it has {}",
+                calls.len()
             ));
         }
         self

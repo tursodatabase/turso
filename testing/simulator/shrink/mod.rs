@@ -1,1 +1,1 @@
-pub mod plan;
+mod plan;

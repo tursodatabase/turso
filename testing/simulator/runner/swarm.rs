@@ -90,7 +90,7 @@ macro_rules! switches {
 /// `--io-backend` and `--latency-prob` keep the values that `cli_opts` gives.
 /// If `cli_opts` gives `--min-tick` or `--max-tick`, the tick range does not
 /// change.
-pub(crate) fn apply(
+pub(super) fn apply(
     seed: u64,
     cli_opts: &SimulatorCLI,
     profile: &mut Profile,

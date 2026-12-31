@@ -25,36 +25,36 @@ use tokio::sync::Semaphore;
 #[derive(Clone)]
 pub struct RunOptions {
     /// Path to the source file
-    pub file_path: PathBuf,
+    file_path: PathBuf,
     /// Database configuration
-    pub db_config: DatabaseConfig,
+    db_config: DatabaseConfig,
     /// Available setup blocks
-    pub setups: HashMap<String, Setup>,
+    setups: HashMap<String, Setup>,
     /// Whether MVCC mode is enabled
-    pub mvcc: bool,
+    mvcc: bool,
     /// Global skip directives
-    pub global_skip: Vec<Skip>,
+    global_skip: Vec<Skip>,
     /// Global capability requirements (used by tests)
-    pub global_requires: Vec<Requirement>,
+    global_requires: Vec<Requirement>,
     /// Backend capabilities (used by tests)
-    pub backend_capabilities: HashSet<Capability>,
+    backend_capabilities: HashSet<Capability>,
     /// Backend type (used by tests)
-    pub backend_type: Backend,
+    backend_type: Backend,
     /// Whether this is the sqlite CLI backend
-    pub backend_is_sqlite: bool,
+    backend_is_sqlite: bool,
     /// Whether the errors of the backend have a SQLSTATE (used by tests)
-    pub backend_reports_sqlstate: bool,
+    backend_reports_sqlstate: bool,
     /// Snapshot update mode (used by snapshots)
-    pub snapshot_update_mode: SnapshotUpdateMode,
+    snapshot_update_mode: SnapshotUpdateMode,
     /// Path to binary used for cross-checking integrity (None = disabled)
-    pub cross_check_binary: Option<PathBuf>,
+    cross_check_binary: Option<PathBuf>,
     /// Check every live materialized view after each successful statement.
-    pub verify_materialized_views: bool,
+    verify_materialized_views: bool,
 }
 
 /// Trait for runnable test items (tests and snapshots)
 #[async_trait]
-pub trait Runnable: Clone + Send + 'static {
+trait Runnable: Clone + Send + 'static {
     /// Get the name of this test item
     fn name(&self) -> &str;
 
@@ -182,7 +182,7 @@ impl Runnable for TestCase {
 }
 
 /// The message of a gap test that tursopg now answers like PostgreSQL.
-pub const GAP_FIXED: &str = "gap fixed: remove @compat-gap and the expect @tursopg override";
+const GAP_FIXED: &str = "gap fixed: remove @compat-gap and the expect @tursopg override";
 
 /// Evaluates a gap test on the tursopg backend. The PostgreSQL answer is
 /// checked first, so that a fixed gap fails the run instead of passing as a
@@ -761,9 +761,9 @@ async fn run_single<B: SqlBackend, R: Runnable>(
 /// Result of loading test files
 pub struct LoadedTests {
     /// Successfully parsed test files with their paths
-    pub files: Vec<(PathBuf, TestFile)>,
+    pub(crate) files: Vec<(PathBuf, TestFile)>,
     /// Parse/read errors as FileResults (for reporting)
-    pub errors: Vec<FileResult>,
+    pub(crate) errors: Vec<FileResult>,
 }
 
 impl LoadedTests {
@@ -866,15 +866,15 @@ async fn load_single_file(
 #[derive(Debug, Clone)]
 pub struct TestResult {
     /// Test name
-    pub name: String,
+    pub(crate) name: String,
     /// Source file
-    pub file: PathBuf,
+    pub(crate) file: PathBuf,
     /// Database config used
-    pub database: DatabaseConfig,
+    pub(crate) database: DatabaseConfig,
     /// Outcome
-    pub outcome: TestOutcome,
+    pub(crate) outcome: TestOutcome,
     /// Execution duration
-    pub duration: Duration,
+    pub(crate) duration: Duration,
 }
 
 /// Outcome of a test
@@ -905,7 +905,7 @@ impl TestOutcome {
         matches!(self, TestOutcome::Passed)
     }
 
-    pub fn is_failed(&self) -> bool {
+    fn is_failed(&self) -> bool {
         matches!(
             self,
             TestOutcome::Failed { .. } | TestOutcome::SnapshotMismatch { .. }
@@ -916,7 +916,7 @@ impl TestOutcome {
         matches!(self, TestOutcome::Skipped { .. })
     }
 
-    pub fn is_error(&self) -> bool {
+    fn is_error(&self) -> bool {
         matches!(self, TestOutcome::Error { .. })
     }
 
@@ -937,9 +937,9 @@ impl TestOutcome {
 #[derive(Debug)]
 pub struct FileResult {
     /// Source file path
-    pub file: PathBuf,
+    pub(crate) file: PathBuf,
     /// Individual test results
-    pub results: Vec<TestResult>,
+    pub(crate) results: Vec<TestResult>,
     /// Total duration
     pub duration: Duration,
 }
@@ -948,27 +948,27 @@ pub struct FileResult {
 #[derive(Debug, Default)]
 pub struct RunSummary {
     /// Total tests run
-    pub total: usize,
+    pub(crate) total: usize,
     /// Tests passed
-    pub passed: usize,
+    pub(crate) passed: usize,
     /// Tests failed
-    pub failed: usize,
+    pub(crate) failed: usize,
     /// Tests skipped
-    pub skipped: usize,
+    pub(crate) skipped: usize,
     /// Tests with errors
-    pub errors: usize,
+    pub(crate) errors: usize,
     /// Snapshots created (new)
-    pub snapshots_new: usize,
+    pub(crate) snapshots_new: usize,
     /// Snapshots updated
-    pub snapshots_updated: usize,
+    pub(crate) snapshots_updated: usize,
     /// Snapshot mismatches
-    pub snapshots_mismatch: usize,
+    snapshots_mismatch: usize,
     /// Total duration
-    pub duration: Duration,
+    pub(crate) duration: Duration,
 }
 
 impl RunSummary {
-    pub fn add(&mut self, outcome: &TestOutcome) {
+    fn add(&mut self, outcome: &TestOutcome) {
         self.total += 1;
         match outcome {
             TestOutcome::Passed => self.passed += 1,
@@ -990,7 +990,7 @@ impl RunSummary {
         }
     }
 
-    pub fn is_success(&self) -> bool {
+    pub(crate) fn is_success(&self) -> bool {
         self.failed == 0 && self.errors == 0
     }
 }
@@ -999,20 +999,20 @@ impl RunSummary {
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
     /// Maximum concurrent jobs
-    pub max_jobs: usize,
+    max_jobs: usize,
     /// Test name filter (glob pattern)
-    pub filter: Option<String>,
+    filter: Option<String>,
     /// Whether MVCC mode is enabled
-    pub mvcc: bool,
+    mvcc: bool,
     /// Snapshot update mode (Auto, New, Always, No)
-    pub snapshot_update_mode: SnapshotUpdateMode,
+    snapshot_update_mode: SnapshotUpdateMode,
     /// Snapshot name filter (glob pattern)
-    pub snapshot_filter: Option<String>,
+    snapshot_filter: Option<String>,
     /// Path to binary for cross-checking integrity (None = disabled).
     /// Used by tests annotated with `@cross-check-integrity`.
-    pub cross_check_binary: Option<PathBuf>,
+    cross_check_binary: Option<PathBuf>,
     /// Stop the run at the first failed test or error
-    pub fail_fast: bool,
+    fail_fast: bool,
 }
 
 impl Default for RunnerConfig {
@@ -1030,37 +1030,37 @@ impl Default for RunnerConfig {
 }
 
 impl RunnerConfig {
-    pub fn with_max_jobs(mut self, jobs: usize) -> Self {
+    pub(crate) fn with_max_jobs(mut self, jobs: usize) -> Self {
         self.max_jobs = jobs;
         self
     }
 
-    pub fn with_filter(mut self, filter: impl Into<String>) -> Self {
+    pub(crate) fn with_filter(mut self, filter: impl Into<String>) -> Self {
         self.filter = Some(filter.into());
         self
     }
 
-    pub fn with_mvcc(mut self, mvcc: bool) -> Self {
+    pub(crate) fn with_mvcc(mut self, mvcc: bool) -> Self {
         self.mvcc = mvcc;
         self
     }
 
-    pub fn with_snapshot_update_mode(mut self, mode: SnapshotUpdateMode) -> Self {
+    pub(crate) fn with_snapshot_update_mode(mut self, mode: SnapshotUpdateMode) -> Self {
         self.snapshot_update_mode = mode;
         self
     }
 
-    pub fn with_snapshot_filter(mut self, filter: impl Into<String>) -> Self {
+    pub(crate) fn with_snapshot_filter(mut self, filter: impl Into<String>) -> Self {
         self.snapshot_filter = Some(filter.into());
         self
     }
 
-    pub fn with_cross_check_binary(mut self, binary: PathBuf) -> Self {
+    pub(crate) fn with_cross_check_binary(mut self, binary: PathBuf) -> Self {
         self.cross_check_binary = Some(binary);
         self
     }
 
-    pub fn with_fail_fast(mut self, fail_fast: bool) -> Self {
+    pub(crate) fn with_fail_fast(mut self, fail_fast: bool) -> Self {
         self.fail_fast = fail_fast;
         self
     }
@@ -1074,7 +1074,7 @@ pub struct TestRunner<B: SqlBackend> {
 }
 
 impl<B: SqlBackend + 'static> TestRunner<B> {
-    pub fn new(backend: B) -> Self {
+    pub(crate) fn new(backend: B) -> Self {
         let config = RunnerConfig::default();
         let semaphore = Arc::new(Semaphore::new(config.max_jobs));
         Self {
@@ -1084,7 +1084,7 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         }
     }
 
-    pub fn with_config(mut self, config: RunnerConfig) -> Self {
+    pub(crate) fn with_config(mut self, config: RunnerConfig) -> Self {
         self.semaphore = Arc::new(Semaphore::new(config.max_jobs));
         self.config = config;
         self
@@ -1353,7 +1353,7 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
     ///
     /// Use this when you need to inspect the test files before running
     /// (e.g., to check for default database needs).
-    pub async fn run_loaded_tests<F>(
+    pub(crate) async fn run_loaded_tests<F>(
         &self,
         loaded: LoadedTests,
         mut on_result: F,

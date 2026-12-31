@@ -105,7 +105,7 @@ impl Arbitrary for SelectInner {
     fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, env: &C) -> Self {
         let from = FromClause::arbitrary(rng, env);
         let tables = env.tables().clone();
-        let join_table = from.into_join_table(&tables);
+        let join_table = from.to_join_table(&tables);
         let cuml_col_count = join_table.columns().count();
 
         let order_by = rng

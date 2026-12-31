@@ -8,7 +8,7 @@ const USER_OBJECTS: &str = "tbl_name NOT GLOB 'sqlite_*' \
      AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')";
 
 #[derive(Debug, PartialEq)]
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     schema: Vec<Vec<Value>>,
     tables: Vec<TableRows>,
 }
@@ -20,7 +20,7 @@ struct TableRows {
 }
 
 impl Snapshot {
-    pub fn capture(conn: &Arc<Connection>) -> Result<Self> {
+    pub(super) fn capture(conn: &Arc<Connection>) -> Result<Self> {
         let schema = query(
             conn,
             &format!(

@@ -5,13 +5,14 @@ use crate::translate::main_loop::hash::{
 use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
-use crate::translate::subquery::emit_non_from_clause_subquery;
+use crate::translate::subquery::{emit_non_from_clause_subquery, read_subquery_output};
+use compact_str::CompactString;
 
 /// Represents final step of Loop emission
-pub struct CloseLoop;
+pub(crate) struct CloseLoop;
 
 impl CloseLoop {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         tables: &TableReferences,
@@ -38,14 +39,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: emit Goto -> outer_next right after the body.
             // For semi-join: after body runs (one match found), skip inner's Next.
             // For anti-join: after body runs (inner exhausted), move to next outer row.
-            let is_hash_anti = matches!(table.op, Operation::HashJoin(ref hj) if
-                hj.join_type == HashJoinType::LeftAnti);
-            let uses_nested_semi_or_anti = !is_hash_anti
-                && table
-                    .join_info
-                    .as_ref()
-                    .is_some_and(|ji| ji.is_semi_or_anti());
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -196,7 +190,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: after loop_end (inner loop exhausted).
             // Semi-join: no match found -> skip outer row (Goto -> next_outer).
             // Anti-join: no match found -> run body (Goto -> label_body, jumps backward).
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -267,7 +261,7 @@ impl CloseLoop {
                 let table = &tables.joined_tables()[table_index];
                 if let Operation::HashJoin(hash_join_op) = &table.op {
                     let build_table = &tables.joined_tables()[hash_join_op.build_table_idx];
-                    let hash_table_reg: usize = build_table.internal_id.into();
+                    let hash_table_reg = program.hash_join_table_id(build_table.internal_id);
                     if !program.should_keep_hash_table_open(hash_table_reg) {
                         program.emit_insn(Insn::HashClose {
                             hash_table_id: hash_table_reg,
@@ -294,7 +288,7 @@ fn emit_unmatched_right_rows(
     right_join: &RightJoinMetadata,
     mode: &OperationMode,
 ) -> Result<()> {
-    set_left_sources_to_null(program, tables, table_index, mode)?;
+    emit_null_rows(program, &tables.joined_tables()[..table_index], mode)?;
 
     let main_table = &tables.joined_tables()[table_index];
     let (table_cursor_id, main_index_cursor_id) =
@@ -507,23 +501,13 @@ fn emit_unmatched_right_rows(
     // SQLite checks its copied WHERE clause before it looks for the row in the
     // matched-row set. The shared body checks these conditions again.
     program.with_cursor_overrides(&cursor_overrides, |program| {
-        for condition in &unmatched_rows_conditions {
-            let condition_is_true = program.allocate_label();
-            translate_condition_expr(
-                program,
-                tables,
-                condition,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true: condition_is_true,
-                    jump_target_when_false: next_row,
-                    jump_target_when_null: next_row,
-                },
-                &t_ctx.resolver,
-            )?;
-            program.preassign_label_to_next_insn(condition_is_true);
-        }
-        Ok(())
+        translate_jump_if_not_all_true(
+            program,
+            tables,
+            &unmatched_rows_conditions,
+            next_row,
+            &t_ctx.resolver,
+        )
     })?;
 
     emit_right_join_key(program, right_join, table_cursor_id, index_cursor_id);
@@ -565,7 +549,7 @@ fn emit_unmatched_right_rows(
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this. A hash join advances its reads in [HashProbeCloseEmitter] instead.
-pub(super) fn emit_table_read_advance(
+fn emit_table_read_advance(
     program: &mut ProgramBuilder,
     t_ctx: &TranslateCtx,
     table: &JoinedTable,
@@ -742,24 +726,24 @@ pub(super) fn emit_table_read_advance(
     }
 }
 
-/// Set every source left of a RIGHT or FULL JOIN to its NULL-row state.
+/// Set each of `tables` to its NULL-row state, so that a read of a column gives NULL.
 ///
 /// The unmatched-right-row subroutine reuses the normal result body. These NULL
-/// states make that body produce the same row shape as SQLite.
-fn set_left_sources_to_null(
+/// states make that body produce the same row shape as SQLite. An aggregate over
+/// no rows reads its other columns from the same state.
+pub(in crate::translate) fn emit_null_rows(
     program: &mut ProgramBuilder,
-    tables: &TableReferences,
-    right_table_index: usize,
+    tables: &[JoinedTable],
     mode: &OperationMode,
 ) -> Result<()> {
-    for table in tables.joined_tables().iter().take(right_table_index) {
+    for table in tables {
         let (table_cursor_id, index_cursor_id) = table.resolve_cursors(program, mode.clone())?;
         emit_null_row_for_source(program, table, table_cursor_id, index_cursor_id);
     }
     Ok(())
 }
 
-/// Emit SQLite's null-row steps for one outer-join source.
+/// Emit SQLite's null-row steps for one table of the query.
 ///
 /// A subquery can read cached result registers, so SQLite clears those too.
 /// `NullRow` leaves a recursive pseudo-row unchanged in both engines.
@@ -778,6 +762,12 @@ fn emit_null_row_for_source(
                         dest_end: Some(start_reg + subquery.columns.len() - 1),
                     });
                 }
+            }
+            if let Some(row_register) = program.subquery_row_register(table.internal_id) {
+                program.emit_insn(Insn::Null {
+                    dest: row_register,
+                    dest_end: None,
+                });
             }
         }
         Table::BTree(_) | Table::Virtual(_) | Table::RecursiveCteInput(_) => {}
@@ -806,6 +796,22 @@ fn assign_new_subquery_output(
                 QueryDestination::ExistsSubqueryResult { result_reg },
             )
         }
+        SubqueryType::Array { .. } => {
+            let Some(QueryDestination::ArraySubqueryResult { aggregate, .. }) =
+                plan.select_query_destination()
+            else {
+                panic!("an ARRAY subquery must build its array");
+            };
+            let aggregate = aggregate.clone();
+            let result_reg = program.alloc_register();
+            (
+                SubqueryType::Array { result_reg },
+                QueryDestination::ArraySubqueryResult {
+                    result_reg,
+                    aggregate,
+                },
+            )
+        }
         SubqueryType::RowValue {
             num_regs,
             row_count_reg,
@@ -827,7 +833,12 @@ fn assign_new_subquery_output(
                 },
             )
         }
-        SubqueryType::In { affinity_str, .. } => {
+        SubqueryType::In {
+            affinity_str,
+            tests,
+            scan,
+            ..
+        } => {
             let (index, destination_affinity, is_delete) = match plan
                 .select_query_destination()
                 .expect("a subquery must have a query destination")
@@ -845,6 +856,8 @@ fn assign_new_subquery_output(
                 SubqueryType::In {
                     cursor_id,
                     affinity_str: affinity_str.clone(),
+                    tests: tests.clone(),
+                    scan: *scan,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -855,9 +868,8 @@ fn assign_new_subquery_output(
             )
         }
     };
-    *plan
-        .select_query_destination_mut()
-        .expect("a subquery must have a query destination") = destination;
+    // A compound subquery has one destination for each SELECT. Change all of them.
+    crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type
 }
@@ -888,11 +900,7 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
-                    turso_assert!(
-                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
-                        "a SELECT holds no row value split into its columns"
-                    );
-                    *query_type = new_query_type.clone();
+                    read_subquery_output(query_type, new_query_type);
                     found = true;
                 }
             }
@@ -1032,14 +1040,16 @@ fn emit_unmatched_rows_subquery(
     cursor_overrides: &[(CursorKey, CursorID)],
 ) -> Result<()> {
     let subquery_plan = subquery.consume_plan(EvalAt::Loop(table_index));
-    program.with_cursor_overrides(cursor_overrides, |program| {
-        emit_non_from_clause_subquery(
-            program,
-            resolver,
-            *subquery_plan,
-            &subquery.query_type,
-            subquery.correlated,
-        )
+    program.with_own_hash_tables(|program| {
+        program.with_cursor_overrides(cursor_overrides, |program| {
+            emit_non_from_clause_subquery(
+                program,
+                resolver,
+                *subquery_plan,
+                &subquery.query_type,
+                subquery.correlated,
+            )
+        })
     })?;
     Ok(())
 }
@@ -1101,25 +1111,19 @@ pub(super) fn emit_autoindex(
     program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
     let label_ephemeral_build_loop_next = program.allocate_label();
     if let Some(filter) = &index.prefilter {
-        let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.
         program.set_table_cursor_override(table_ref_id, table_cursor_id);
-        let result = translate_condition_expr(
+        let result = translate_jump_if_not_true(
             program,
-            table_references,
+            Some(table_references),
             filter,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: filter_passed,
-                jump_target_when_false: label_ephemeral_build_loop_next,
-                jump_target_when_null: label_ephemeral_build_loop_next,
-            },
+            ConditionKind::Clause,
+            label_ephemeral_build_loop_next,
             resolver,
         );
         program.clear_table_cursor_override(table_ref_id);
         result?;
-        program.preassign_label_to_next_insn(filter_passed);
     }
     // Emit all columns from source table that are needed in the ephemeral index.
     // Also reserve a register for the rowid if the source table has rowids.
@@ -1149,7 +1153,7 @@ pub(super) fn emit_autoindex(
                 }
             }
         }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg);
     }
     if table_has_rowid {
         program.emit_insn(Insn::RowId {
@@ -1162,8 +1166,8 @@ pub(super) fn emit_autoindex(
         start_reg: to_u32(ephemeral_cols_start_reg),
         count: to_u32(num_regs_to_reserve),
         dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.as_str().to_string()),
-        affinity_str: affinity_str.map(|s| (**s).clone()),
+        index_name: Some(index.name.as_str().into()),
+        affinity_str: affinity_str.map(|s| CompactString::from(s.as_str())),
     });
     // Skip bloom filter for non-binary collations since it uses binary hashing.
     // Also skip it when any seek key component comes from a NULL-matching `IS`:

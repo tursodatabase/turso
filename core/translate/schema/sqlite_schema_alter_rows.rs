@@ -21,6 +21,7 @@ use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result, TEMP_DB_ID};
+use compact_str::CompactString;
 
 /// Renames a table in every row of `sqlite_schema` of its database, in its
 /// row of `sqlite_sequence`, in the row of its AUTOINCREMENT backing table,
@@ -266,9 +267,11 @@ pub(super) fn emit_add_constraint_rows(
     emit_automatic_index_rows(
         program,
         resolver,
+        namespace,
         sqlite_schema_cursor_id,
         &resolver.mangle_name(namespace, constraint.table.name.as_str()),
         &resolver.mangle_name(namespace, constraint.name),
+        constraint.table.constraint_index_name,
         std::slice::from_ref(index),
     )
 }
@@ -321,7 +324,7 @@ fn emit_rewrite_of_every_row(
         if database_uses_mvcc(ctx.connection, ctx.database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
             });
         }
@@ -331,7 +334,7 @@ fn emit_rewrite_of_every_row(
             key_reg: rowid,
             record_reg: record,
             flag: InsertFlags(0),
-            table_name: written_table_name.to_string(),
+            table_name: written_table_name.into(),
         });
     });
 }
@@ -430,7 +433,7 @@ fn emit_rename_autoincrement_backing_table_entry(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
             });
         }
@@ -440,7 +443,7 @@ fn emit_rename_autoincrement_backing_table_entry(
             key_reg: rowid,
             record_reg,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: SQLITE_TABLEID.to_string(),
+            table_name: SQLITE_TABLEID.into(),
         });
 
         program.preassign_label_to_next_insn(continue_label);
@@ -474,7 +477,7 @@ fn emit_rename_sqlite_sequence_entry(
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
+        .collect::<CompactString>();
 
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -531,7 +534,7 @@ fn emit_rename_sqlite_sequence_entry(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id: seq_cursor_id,
-                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
                 is_part_of_update: true,
             });
         }
@@ -541,7 +544,7 @@ fn emit_rename_sqlite_sequence_entry(
             key_reg: rowid,
             record_reg,
             flag: crate::translate::insert::autoincrement_bookkeeping_insert_flags(),
-            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
         });
 
         program.preassign_label_to_next_insn(continue_loop_label);
@@ -550,7 +553,7 @@ fn emit_rename_sqlite_sequence_entry(
 
 /// Stores the `CREATE TABLE` text of `table`, which `ALTER TABLE` has
 /// changed the columns of, in the row of the table `name`.
-fn emit_update_of_table_sql(
+pub(super) fn emit_update_of_table_sql(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,
@@ -564,7 +567,7 @@ fn emit_update_of_table_sql(
         id: namespace,
     };
     let stored_name = resolver.mangle_name(namespace, name);
-    let sql = table.to_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
+    let sql = table.stored_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
     emit_update_of_stored_sql(
         program,
         ctx,
@@ -621,7 +624,7 @@ fn emit_update_of_stored_sql(
 
     translate_update_for_schema_change(
         update_ast,
-        ctx.resolver,
+        &ctx.resolver.fork_for_internal_statement(),
         program,
         ctx.connection,
         update.statement,

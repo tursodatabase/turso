@@ -243,7 +243,7 @@ or transaction sequence and dropped after measurement. The same boundaries apply
 under CodSpeed instrumentation.
 Existing Criterion profiles retain their separate harness and measurement rules.
 
-# Memory of databases, connections and statements
+# Memory of databases, connections, statements, sorted rows and joined rows
 
 `codspeed/benches/footprint.rs` measures the memory that open databases,
 connections and prepared statements keep. A benchmark keeps 1, 8 or 32
@@ -252,7 +252,27 @@ statements (`statements[N]`) open at the same time. Each database is a WAL
 database with one table of 100 rows, and `databases[N]` opens each one with
 one connection that reads the table. The database files are made before the
 measurement, so the peak grows with N times the memory of one database,
-connection or statement. The workloads are in `src/footprint.rs`.
+connection or statement. `sorted_rows[N]` reads a table of 1,000 or 10,000
+rows in the order of a column that has no index, so the sorter keeps all N
+rows in memory. `spilled_sorted_rows[100000]` does the same sort with the
+smallest page cache (200 pages), so the sorter writes the rows to a file in
+three sorted runs and merges them. `joined_rows[10000]` joins two tables of
+10,000 rows on a column that has no index, so the join keeps the rows of one
+table in a hash table and probes it once for each row of the other table.
+`written_pages[N]` writes 1,500 or 6,000 pages in one transaction. The pages
+of the larger one do not fit in the page cache (2,000 pages), so the pager
+writes a part of them to the WAL before the commit. `large_row_writes[1000000]`
+inserts a row with a BLOB of 1 MB and then updates another column of the row.
+The peaks of these two show how many copies of the pages and of the row a
+write keeps. `schema_tables[200]` opens a database that has 200 tables with ten
+columns and three indexes each, so its peak shows the memory of the schema.
+`value_lists[1000]` prepares an `INSERT` of 1,000 rows and a `SELECT` with an
+`IN` list of 1,000 values, so its peak shows the memory of one value while the
+engine compiles a statement. `pushed_rows[10000]` and `pushed_blob[1000000]`
+push 10,000 new rows, and one new row with a BLOB of 1 MB, from a synced
+database to a remote that is a stub. Their peaks show how many copies of the
+changed rows the sync engine keeps. The workloads are in `src/footprint.rs` and
+`src/sync_push.rs`.
 
 ```bash
 cargo test -p memory-benchmark-codspeed --bench footprint -- --test

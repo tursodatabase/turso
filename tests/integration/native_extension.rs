@@ -1440,22 +1440,25 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
     ))
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
-    schema
-        .handle_schema_row(
-            "table",
-            "reloaded",
-            "reloaded",
-            0,
-            Some(&format!(
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
+    turso_core::Catalog::add_stored_row(
+        &turso_core::SqliteCatalog,
+        &mut schema,
+        &turso_core::StoredSchemaRow {
+            kind: "table",
+            name: "reloaded",
+            table_name: "reloaded",
+            root_page: 0,
+            definition: Some(&format!(
                 "create virtual table reloaded using argument_module{args}"
             )),
-            &conn.syms.read(),
-            &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+        },
+        &conn.syms.read(),
+        &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
+        &|_| None,
+        &SqliteDialect,
+    )
+    .unwrap();
     assert!(matches!(
         schema
             .get_table(NamespaceId::ROOT, "reloaded")
@@ -1500,7 +1503,11 @@ fn c_module_creation_converts_core_arguments_at_the_callback() {
                 );
                 if valid {
                     let table = result.unwrap();
-                    let mut cursor = table.open(conn.clone()).unwrap();
+                    let mut cursor = table
+                        .open(conn.clone(), || -> turso_core::dialect::StatementTimes {
+                            unreachable!("a module of an extension does not read the times")
+                        })
+                        .unwrap();
                     assert!(matches!(
                         cursor.filter(0, None, &mut []).unwrap(),
                         IOResult::Done(true)
@@ -1863,6 +1870,33 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(*rows.lock(), vec![(1, 14)]);
     conn.execute("DROP TABLE store").unwrap();
     assert_eq!(events.lock().last(), Some(&"destroy"));
+}
+
+/// A write to a virtual table needs a statement journal, also for one row,
+/// because the module can fail on each row. SQLite calls sqlite3MayAbort()
+/// for each write to a virtual table.
+#[test]
+fn native_writes_need_statement_journal() {
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: Arc::new(Mutex::new(Vec::new())),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: true,
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+        .unwrap();
+    for sql in [
+        "INSERT INTO store(value) VALUES (13)",
+        "INSERT INTO store(value) VALUES (13), (27)",
+        "UPDATE store SET value = value + 1 WHERE rowid = 1",
+        "DELETE FROM store WHERE rowid = 2",
+    ] {
+        assert!(crate::stmt_journal::needs_stmt_journal(&conn, sql), "{sql}");
+    }
 }
 
 #[test]
@@ -3161,7 +3195,6 @@ fn declared_return_type_of_extension_functions_matches_what_they_return() {
             ReturnType::Real => "real",
             ReturnType::Text => "text",
             ReturnType::Blob => "blob",
-            other => panic!("{name} declares {other:?}, which this test cannot check"),
         };
         let sql = format!("SELECT typeof({name}({args}))");
         let mut stmt = conn.prepare(&sql).unwrap();

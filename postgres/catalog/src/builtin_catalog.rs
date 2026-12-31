@@ -23,21 +23,50 @@ pub trait CatalogTable: 'static {
     /// The oid of the catalog, its row in `pg_class`, and the `tableoid`
     /// of its rows: the number of its `create` line in `postgres.bki`.
     const OID: Oid;
-    /// The `CREATE TABLE` statement of the catalog, in SQLite syntax.
+    /// The `CREATE TABLE` statement of a SQLite table that holds rows of
+    /// the catalog. A column has the SQLite type of the values that the
+    /// built-in rows write for it.
     const CREATE_SQL: &'static str;
     /// The `CREATE INDEX` statements of the catalog, in SQLite syntax.
     const INDEX_SQL: &'static [&'static str];
-    /// The type of each column in PostgreSQL, as `postgres.bki` names it
-    /// (`name`, `oidvector`, `_oid` for `oid[]`), in the order of the
-    /// columns of `CREATE_SQL`. `CREATE_SQL` declares a SQLite type for a
-    /// type that the PostgreSQL frontend does not register, so this is
-    /// where the PostgreSQL type of each column is.
-    const COLUMN_TYPES: &'static [&'static str];
+    /// The name and the PostgreSQL type of each column, in the order of
+    /// the columns of `CREATE_SQL`. The type is as `postgres.bki` names it
+    /// (`name`, `oidvector`, `_oid` for `oid[]`).
+    const COLUMNS: &'static [(&'static str, &'static str)];
     /// The object that a row belongs to. None for a catalog without `oid`
     /// whose rows the generator gave no object, which has no built-in rows.
     const OBJECT: Option<RowObject>;
     /// The built-in rows of the catalog.
     const ROWS: &'static dyn BuiltinRows;
+}
+
+/// The position of the column `name` in `columns`, which are the
+/// [`COLUMNS`](CatalogTable::COLUMNS) of a catalog. A constant that names a
+/// column that the catalog does not have stops the build.
+pub const fn column_position(columns: &[(&str, &str)], name: &str) -> usize {
+    let mut position = 0;
+    while position < columns.len() {
+        if is_same_text(columns[position].0, name) {
+            return position;
+        }
+        position += 1;
+    }
+    panic!("the catalog has no column with this name");
+}
+
+const fn is_same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// The object that a row of a catalog belongs to, by the columns of the row.
@@ -76,8 +105,10 @@ pub struct BuiltinCatalog {
     pub name: &'static str,
     /// The oid of the catalog, its row in `pg_class`.
     pub oid: Oid,
-    /// The `CREATE TABLE` statement of the catalog, in SQLite syntax. It
-    /// gives the columns of the rows of `rows`.
+    /// The columns of the catalog, as [`CatalogTable::COLUMNS`] gives them.
+    pub columns: &'static [(&'static str, &'static str)],
+    /// The `CREATE TABLE` statement of a SQLite table that holds rows of
+    /// the catalog, as [`CatalogTable::CREATE_SQL`] gives it.
     pub create_sql: &'static str,
     /// The `CREATE INDEX` statements of the stored catalog, in SQLite
     /// syntax.
@@ -88,10 +119,6 @@ pub struct BuiltinCatalog {
 
 /// The built-in rows of a [`BuiltinCatalog`]. A row has an index from 0 to
 /// `len() - 1`, and the rows are in index order.
-///
-/// The rowid of a row is the value of the column that the table's
-/// `create_sql` declares `INTEGER PRIMARY KEY`. When no column is declared
-/// so, the rowid of the row at `index` is `index + 1`. Rowids are unique.
 pub trait BuiltinRows: Send + Sync {
     /// The number of rows.
     fn len(&self) -> usize;
@@ -102,17 +129,7 @@ pub trait BuiltinRows: Send + Sync {
     }
 
     /// Writes the values of the row at `index`, in column order, to `out`.
-    /// When the table has an `INTEGER PRIMARY KEY` column, the value of that
-    /// column is an integer.
     fn row(&self, index: usize, out: &mut dyn RowSink);
-
-    /// The position of the `INTEGER PRIMARY KEY` column in a row, or None
-    /// when the table has no such column.
-    fn rowid_column(&self) -> Option<usize>;
-
-    /// The index of the row whose rowid is `rowid`, or None when no row has
-    /// it, so that `WHERE oid = ...` does not scan.
-    fn find(&self, rowid: i64) -> Option<usize>;
 
     /// Whether the row at `index` belongs to a pinned object, as
     /// [`is_pinned_object`](crate::is_pinned_object) says. The object of a

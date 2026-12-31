@@ -24,9 +24,9 @@ fn trusted_len(size_hint: (usize, Option<usize>)) -> Result<usize, super::TryRes
 }
 
 pub use boxed::{DynBox, DynBoxedSlice};
-pub(crate) use traits::impl_try_clone_via_clone;
 #[cfg(nightly)]
 pub use traits::TursoFromIteratorIn;
+pub(crate) use traits::{impl_try_clone_via_clone, DropSpareRoom};
 pub use traits::{
     TryClone, TursoAllocExt, TursoBinaryHeapExt, TursoBoxExt, TursoFromIterator, TursoHashMapExt,
     TursoHashSetExt, TursoIteratorExt, TursoNewExt, TursoSliceExt, TursoTryNewExt,

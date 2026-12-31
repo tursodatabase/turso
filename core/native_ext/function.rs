@@ -203,7 +203,7 @@ impl AggregateState {
         self.0.step(args)
     }
 
-    pub(crate) fn finalize(&mut self) -> IOResultOr<Value> {
+    fn finalize(&mut self) -> IOResultOr<Value> {
         self.0.finalize()
     }
 }

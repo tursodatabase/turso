@@ -19,14 +19,41 @@ pub struct DatabaseReplayGenerator {
 }
 
 /// SQL and ancillary info required to replay a change type (insert, update, delete) on a given table.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayInfo {
-    pub change_type: DatabaseChangeType,
+    pub(crate) change_type: DatabaseChangeType,
     pub query: String,
-    pub pk_column_indices: Option<Vec<usize>>,
-    pub rowid_alias_pk_column_index: Option<usize>,
-    pub column_names: Vec<String>,
-    pub is_ddl_replay: bool,
+    pk_column_indices: Option<Vec<usize>>,
+    rowid_alias_pk_column_index: Option<usize>,
+    column_names: Vec<String>,
+    pub(crate) is_ddl_replay: bool,
+}
+
+/// The part of a row change that selects its replay query. The rest of the query comes from the
+/// schema of the table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ReplayQueryKind {
+    Delete {
+        use_rowid: bool,
+    },
+    Update {
+        /// True for each column that the statement sets.
+        columns: Vec<bool>,
+    },
+    Upsert {
+        columns: usize,
+    },
+}
+
+/// The replay queries of a batch of row changes. The generator prepares and runs a statement to
+/// read the columns of a table, so a batch makes the query once for each table and kind of
+/// change, and not once for each change.
+///
+/// The rows of a batch are read before its first query is made. Thus a schema change of another
+/// connection during the batch does not belong to these rows.
+#[derive(Default)]
+pub(crate) struct ReplayInfoCache {
+    queries: HashMap<(String, ReplayQueryKind), Arc<ReplayInfo>>,
 }
 
 const SQLITE_SCHEMA_TABLE: &str = "sqlite_schema";
@@ -35,7 +62,7 @@ fn sql_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -81,7 +108,7 @@ impl DatabaseReplayGenerator {
     pub fn new(conn: Arc<turso_core::Connection>, opts: DatabaseReplaySessionOpts) -> Self {
         Self { conn, opts }
     }
-    pub fn create_mutation(
+    pub(crate) fn create_mutation(
         &self,
         info: &ReplayInfo,
         change: &DatabaseTapeRowChange,
@@ -166,7 +193,7 @@ impl DatabaseReplayGenerator {
     /// it had *before* the change, so an update that moves a key still finds its
     /// row. Binding the after image there makes a key-changing UPDATE match zero
     /// rows — silently, since affecting no rows is not an error.
-    pub fn replay_values(
+    pub(crate) fn replay_values(
         &self,
         info: &ReplayInfo,
         change: DatabaseChangeType,
@@ -243,7 +270,7 @@ impl DatabaseReplayGenerator {
         }
     }
 
-    pub fn replay_delete_values(
+    pub(crate) fn replay_delete_values(
         &self,
         info: &ReplayInfo,
         id: i64,
@@ -338,7 +365,7 @@ impl DatabaseReplayGenerator {
         ))
     }
 
-    pub async fn replay_info<Ctx>(
+    pub(crate) async fn replay_info<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         change: &DatabaseTapeRowChange,
@@ -425,38 +452,84 @@ impl DatabaseReplayGenerator {
                 }
             }
         } else {
-            match &change.change {
-                DatabaseTapeRowChangeType::Delete { before, key } => {
-                    let use_rowid = self.delete_uses_rowid(before, key.as_deref())?;
-                    let delete = self.delete_query(coro, table_name, use_rowid).await?;
-                    Ok(delete)
-                }
-                DatabaseTapeRowChangeType::Update { updates, after, .. } => {
-                    if let Some(updates) = updates {
-                        assert!(updates.len() % 2 == 0);
-                        let columns_cnt = updates.len() / 2;
-                        let mut columns = Vec::with_capacity(columns_cnt);
-                        for value in updates.iter().take(columns_cnt) {
-                            columns.push(match value {
-                                turso_core::Value::Numeric(turso_core::Numeric::Integer(x @ (1 | 0))) => *x > 0,
-                                _ => panic!("unexpected 'changes' binary record first-half component: {value:?}")
-                            });
+            let kind = self.replay_query_kind(change)?;
+            self.row_replay_info(coro, table_name, &kind).await
+        }
+    }
+    /// As [Self::replay_info], but uses the query in `cache` if it is there.
+    pub(crate) async fn cached_replay_info<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        change: &DatabaseTapeRowChange,
+        cache: &mut ReplayInfoCache,
+    ) -> Result<Arc<ReplayInfo>> {
+        if change.table_name == SQLITE_SCHEMA_TABLE {
+            // The query is the DDL statement in the change itself.
+            return Ok(Arc::new(self.replay_info(coro, change).await?));
+        }
+        let key = (change.table_name.clone(), self.replay_query_kind(change)?);
+        if let Some(info) = cache.queries.get(&key) {
+            return Ok(info.clone());
+        }
+        let info = Arc::new(self.row_replay_info(coro, &key.0, &key.1).await?);
+        cache.queries.insert(key, info.clone());
+        Ok(info)
+    }
+    pub(crate) fn replay_query_kind(
+        &self,
+        change: &DatabaseTapeRowChange,
+    ) -> Result<ReplayQueryKind> {
+        Ok(match &change.change {
+            DatabaseTapeRowChangeType::Delete { before, key } => ReplayQueryKind::Delete {
+                use_rowid: self.delete_uses_rowid(before, key.as_deref())?,
+            },
+            DatabaseTapeRowChangeType::Update {
+                updates: Some(updates),
+                ..
+            } => {
+                assert!(updates.len() % 2 == 0);
+                let columns = updates[..updates.len() / 2]
+                    .iter()
+                    .map(|value| match value {
+                        turso_core::Value::Numeric(turso_core::Numeric::Integer(x @ (1 | 0))) => {
+                            *x > 0
                         }
-                        let update = self.update_query(coro, table_name, &columns).await?;
-                        Ok(update)
-                    } else {
-                        let upsert = self.upsert_query(coro, table_name, after.len()).await?;
-                        Ok(upsert)
-                    }
-                }
-                DatabaseTapeRowChangeType::Insert { after } => {
-                    let insert = self.upsert_query(coro, table_name, after.len()).await?;
-                    Ok(insert)
-                }
+                        _ => panic!(
+                            "unexpected 'changes' binary record first-half component: {value:?}"
+                        ),
+                    })
+                    .collect();
+                ReplayQueryKind::Update { columns }
+            }
+            DatabaseTapeRowChangeType::Update {
+                after,
+                updates: None,
+                ..
+            }
+            | DatabaseTapeRowChangeType::Insert { after } => ReplayQueryKind::Upsert {
+                columns: after.len(),
+            },
+        })
+    }
+    pub(crate) async fn row_replay_info<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        table_name: &str,
+        kind: &ReplayQueryKind,
+    ) -> Result<ReplayInfo> {
+        match kind {
+            ReplayQueryKind::Delete { use_rowid } => {
+                self.delete_query(coro, table_name, *use_rowid).await
+            }
+            ReplayQueryKind::Update { columns } => {
+                self.update_query(coro, table_name, columns).await
+            }
+            ReplayQueryKind::Upsert { columns } => {
+                self.upsert_query(coro, table_name, *columns).await
             }
         }
     }
-    pub(crate) async fn update_query<Ctx>(
+    async fn update_query<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         table_name: &str,
@@ -519,7 +592,7 @@ impl DatabaseReplayGenerator {
             is_ddl_replay: false,
         })
     }
-    pub(crate) async fn upsert_query<Ctx>(
+    async fn upsert_query<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         table_name: &str,
@@ -667,7 +740,7 @@ impl DatabaseReplayGenerator {
         })
     }
 
-    pub async fn rename_and_drop_local_columns_to_match_remote<Ctx>(
+    pub(crate) async fn rename_and_drop_local_columns_to_match_remote<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         create_table: &str,
@@ -727,7 +800,7 @@ impl DatabaseReplayGenerator {
     /// columns to its definitions, if core can. Use it only for a CREATE TABLE
     /// from the remote: a local CREATE TABLE must not change the columns of a
     /// table that the remote has.
-    pub async fn execute_ddl_idempotent<Ctx>(
+    pub(crate) async fn execute_ddl_idempotent<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         ddl: &str,
@@ -993,10 +1066,10 @@ impl DatabaseReplayGenerator {
     fn execute_ddl_if_core_accepts(&self, ddl: &str) -> Result<()> {
         let mut statement = match self.conn.prepare(ddl) {
             Ok(statement) => statement,
-            Err(
-                error @ (turso_core::LimboError::ParseError(_)
-                | turso_core::LimboError::LexerError(_)),
-            ) => {
+            Err(error)
+                if error.is_parse_error()
+                    || matches!(error, turso_core::LimboError::LexerError(_)) =>
+            {
                 tracing::warn!("skip DDL `{ddl}` that core refuses: {error}");
                 return Ok(());
             }
@@ -1382,6 +1455,105 @@ mod tests {
             match gen.resume_with(Ok(())) {
                 genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
                 genawaiter::GeneratorState::Complete(result) => break result,
+            }
+        }
+    }
+
+    #[test]
+    fn cached_replay_queries_are_the_same_as_new_ones() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = turso_core::Database::open_file(
+            io.clone(),
+            temp_file.path().to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, x, y)")
+            .unwrap();
+        conn.execute("CREATE TABLE b (x TEXT PRIMARY KEY, y)")
+            .unwrap();
+        let generator = DatabaseReplayGenerator::new(
+            conn,
+            DatabaseReplaySessionOpts {
+                use_implicit_rowid: false,
+            },
+        );
+
+        let row = |columns: usize| -> crate::alloc::Vec<_> {
+            std::iter::repeat_n(turso_core::Value::from_i64(1), columns).collect()
+        };
+        let update = |columns: &[i64]| DatabaseTapeRowChangeType::Update {
+            before: row(columns.len()),
+            after: row(columns.len()),
+            updates: Some(
+                columns
+                    .iter()
+                    .chain(columns)
+                    .map(|x| turso_core::Value::from_i64(*x))
+                    .collect(),
+            ),
+        };
+        let changes = [
+            ("a", DatabaseTapeRowChangeType::Insert { after: row(3) }),
+            ("b", DatabaseTapeRowChangeType::Insert { after: row(2) }),
+            // A row from before an ALTER TABLE ADD COLUMN.
+            ("a", DatabaseTapeRowChangeType::Insert { after: row(2) }),
+            ("a", update(&[0, 1, 0])),
+            ("a", update(&[0, 0, 1])),
+            ("b", update(&[0, 1])),
+            (
+                "a",
+                DatabaseTapeRowChangeType::Update {
+                    before: row(3),
+                    after: row(3),
+                    updates: None,
+                },
+            ),
+            (
+                "a",
+                DatabaseTapeRowChangeType::Delete {
+                    before: row(3),
+                    key: None,
+                },
+            ),
+            (
+                "b",
+                DatabaseTapeRowChangeType::Delete {
+                    before: row(0),
+                    key: Some(row(1)),
+                },
+            ),
+        ]
+        .map(|(table, change)| DatabaseTapeRowChange {
+            change_id: 1,
+            change_time: 0,
+            change,
+            table_name: table.to_string(),
+            id: 1,
+        });
+
+        let mut gen = genawaiter::sync::Gen::new(|coro| async move {
+            let coro: Coro<()> = coro.into();
+            let mut cache = ReplayInfoCache::default();
+            for change in changes.iter().chain(&changes) {
+                let new = generator.replay_info(&coro, change).await?;
+                let cached = generator
+                    .cached_replay_info(&coro, change, &mut cache)
+                    .await?;
+                assert_eq!(format!("{new:?}"), format!("{cached:?}"));
+            }
+            // The UPDATE without the changed columns uses the query of the INSERT.
+            assert_eq!(cache.queries.len(), changes.len() - 1);
+            Result::Ok(())
+        });
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(result) => break result.unwrap(),
             }
         }
     }

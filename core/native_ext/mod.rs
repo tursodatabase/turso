@@ -77,7 +77,7 @@ impl OpenOptions {
 #[derive(Clone, Default)]
 pub struct NativeExtensions {
     pub functions: Vec<Arc<ExternalFunc>>,
-    pub functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
+    pub(crate) functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
     modules: Vec<(String, Arc<crate::ext::VTabImpl>)>,
     overlays: Vec<(String, Arc<crate::ext::VTabImpl>)>,
 }
@@ -120,17 +120,6 @@ pub(crate) fn close_cursors(cursors: &mut [Option<Cursor>]) {
     for cursor in cursors {
         if matches!(cursor, Some(Cursor::Virtual(cursor)) if cursor.needs_close_at_done()) {
             *cursor = None;
-        }
-    }
-}
-
-pub(crate) fn abort_aggregates(registers: &mut [crate::Register]) {
-    for register in registers.iter_mut() {
-        if matches!(
-            register,
-            crate::Register::Aggregate(crate::types::AggContext::Native(_))
-        ) {
-            register.set_null();
         }
     }
 }

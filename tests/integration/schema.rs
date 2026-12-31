@@ -13,11 +13,12 @@ use turso_core::CollationSeq;
 use turso_core::LimboError;
 use turso_core::Result;
 use turso_core::SymbolTable;
+use turso_core::{Catalog, SqliteCatalog, StoredSchemaRow};
 use turso_sqlite::SqliteDialect;
 
 #[test]
 fn a_new_schema_has_only_the_root_namespace_with_the_schema_table() {
-    let schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let ids: std::vec::Vec<NamespaceId> = schema.namespace_ids().collect();
     assert_eq!(ids, vec![NamespaceId::ROOT]);
     assert!(schema
@@ -53,6 +54,12 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
+        let usage_role = turso_core::UsageRole::none();
+        let typing = ColumnTyping {
+            typer: SqliteDialect.typer(None),
+            search_order: &[],
+            usage_role: &usage_role,
+        };
         let table = create_table(
             "t",
             &body,
@@ -60,6 +67,8 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             false,
             turso_core::schema::ident::SqliteIdentRules::get(),
             ForeignKeyColumnCountCheck::WhenParsed,
+            turso_core::dialect::ConstraintIndexName::TableAndNumber,
+            typing,
         )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
@@ -68,7 +77,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, table.is_strict);
         assert_eq!(columns.len(), table.columns().len(), "{sql}");
         for (definition, expected) in columns.iter().zip(table.columns()) {
-            let actual = Column::from_definition(definition, flags)?;
+            let actual = Column::from_definition(definition, flags, typing)?;
             assert_eq!(actual.name, expected.name, "{sql}");
             assert_eq!(actual.ty_str, expected.ty_str, "{sql}");
             assert_eq!(actual.ty_params, expected.ty_params, "{sql}");
@@ -110,21 +119,15 @@ fn test_column_definition_matches_create_table() -> Result<()> {
 
 #[test]
 fn test_schema_loading_accepts_generated_columns() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
-    schema
-        .handle_schema_row(
-            "table",
-            "t1",
-            "t1",
-            2,
-            Some("CREATE TABLE t1(a INTEGER, b AS (a*2))"),
-            &SymbolTable::default(),
-            &mut UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+    add_stored_table_row(
+        &mut schema,
+        "t1",
+        2,
+        "CREATE TABLE t1(a INTEGER, b AS (a*2))",
+    )
+    .unwrap();
 
     let table = schema.get_btree_table(NamespaceId::ROOT, "t1").unwrap();
     assert!(table.has_virtual_columns);
@@ -132,18 +135,13 @@ fn test_schema_loading_accepts_generated_columns() {
 
 #[test]
 fn test_schema_row_vtab_with_nonzero_root_page_is_corrupt() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
-    let result = schema.handle_schema_row(
-        "table",
-        "v1",
+    let result = add_stored_table_row(
+        &mut schema,
         "v1",
         2,
-        Some("CREATE VIRTUAL TABLE v1 USING somemodule"),
-        &SymbolTable::default(),
-        &mut UnbuiltViewsAndIndexes::default(),
-        &|_| None,
-        &SqliteDialect,
+        "CREATE VIRTUAL TABLE v1 USING somemodule",
     );
     assert!(result
         .unwrap_err()
@@ -153,21 +151,16 @@ fn test_schema_row_vtab_with_nonzero_root_page_is_corrupt() {
 
 #[test]
 fn test_schema_row_with_zero_root_page_takes_virtual_table_path() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
     // Root page 0 must route to virtual-table handling; with no such
     // module registered, that path fails module resolution instead of
     // creating a B-tree table with an invalid root page.
-    let result = schema.handle_schema_row(
-        "table",
-        "v1",
+    let result = add_stored_table_row(
+        &mut schema,
         "v1",
         0,
-        Some("CREATE VIRTUAL TABLE v1 USING nosuchmodule"),
-        &SymbolTable::default(),
-        &mut UnbuiltViewsAndIndexes::default(),
-        &|_| None,
-        &SqliteDialect,
+        "CREATE VIRTUAL TABLE v1 USING nosuchmodule",
     );
     assert!(result.is_err());
     assert!(schema.get_table(NamespaceId::ROOT, "v1").is_none());
@@ -175,65 +168,37 @@ fn test_schema_row_with_zero_root_page_takes_virtual_table_path() {
 
 #[test]
 fn test_schema_row_with_zero_root_page_rejects_malformed_sql() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
-    let result = schema.handle_schema_row(
-        "table",
-        "v1",
-        "v1",
-        0,
-        Some("CREATE VIRTUAL TABLE v1 USING"),
-        &SymbolTable::default(),
-        &mut UnbuiltViewsAndIndexes::default(),
-        &|_| None,
-        &SqliteDialect,
-    );
+    let result = add_stored_table_row(&mut schema, "v1", 0, "CREATE VIRTUAL TABLE v1 USING");
     assert!(result.is_err());
     assert!(schema.get_table(NamespaceId::ROOT, "v1").is_none());
 }
 
 #[test]
 fn test_schema_row_table_with_virtual_table_substring_is_btree() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
     // A regular table whose SQL merely contains virtual-table syntax
     // (e.g. in a DEFAULT literal) must classify as a B-tree table.
-    schema
-        .handle_schema_row(
-            "table",
-            "t1",
-            "t1",
-            2,
-            Some("CREATE TABLE t1(x TEXT DEFAULT 'create virtual table')"),
-            &SymbolTable::default(),
-            &mut UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+    add_stored_table_row(
+        &mut schema,
+        "t1",
+        2,
+        "CREATE TABLE t1(x TEXT DEFAULT 'create virtual table')",
+    )
+    .unwrap();
     let table = schema.get_btree_table(NamespaceId::ROOT, "t1").unwrap();
     assert_eq!(table.root_page, 2);
 }
 
 #[test]
 fn test_named_unique_constraint_propagates_through_schema() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let table_sql =
         r#"CREATE TABLE t_u (id INT PRIMARY KEY, code TEXT CONSTRAINT t_u_code_uq UNIQUE)"#;
 
-    schema
-        .handle_schema_row(
-            "table",
-            "t_u",
-            "t_u",
-            1,
-            Some(table_sql),
-            &SymbolTable::default(),
-            &mut UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+    add_stored_table_row(&mut schema, "t_u", 1, table_sql).unwrap();
 
     let mut automatic_indices = HashMap::default();
     automatic_indices.insert(
@@ -249,6 +214,7 @@ fn test_named_unique_constraint_propagates_through_schema() {
             &SqliteDialect,
             &SymbolTable::default(),
             vec![],
+            &|_| unreachable!("the rows have no CREATE INDEX"),
             automatic_indices,
             false,
         )
@@ -260,10 +226,29 @@ fn test_named_unique_constraint_propagates_through_schema() {
         .find(|idx| !idx.columns.iter().any(|c| c.name == "id"))
         .unwrap();
     assert_eq!(
-        unique_idx.constraint_name,
-        Some("t_u_code_uq".to_string()),
+        unique_idx.constraint_name(),
+        Some("t_u_code_uq"),
         "named UNIQUE constraint name must propagate through schema loading"
     );
+}
+
+/// Adds the table of a `sqlite_schema` row to `schema`, as the load of a database
+/// does.
+fn add_stored_table_row(schema: &mut Schema, name: &str, root_page: i64, sql: &str) -> Result<()> {
+    SqliteCatalog.add_stored_row(
+        schema,
+        &StoredSchemaRow {
+            kind: "table",
+            name,
+            table_name: name,
+            root_page,
+            definition: Some(sql),
+        },
+        &SymbolTable::default(),
+        &mut UnbuiltViewsAndIndexes::default(),
+        &|_| None,
+        &SqliteDialect,
+    )
 }
 
 fn table(sql: &str, root_page: i64) -> Arc<BTreeTable> {
@@ -275,7 +260,7 @@ fn table(sql: &str, root_page: i64) -> Arc<BTreeTable> {
 
 #[test]
 fn a_namespace_holds_only_its_own_objects() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let other = NamespaceId::new(1);
     schema.add_namespace(other, "other");
     schema
@@ -302,7 +287,7 @@ fn a_namespace_holds_only_its_own_objects() {
 
 #[test]
 fn removing_a_namespace_removes_its_objects() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let other = NamespaceId::new(7);
     schema.add_namespace(other, "other");
     schema
@@ -318,7 +303,7 @@ fn removing_a_namespace_removes_its_objects() {
 
 #[test]
 fn a_cloned_schema_keeps_every_namespace() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let other = NamespaceId::new(2);
     schema.add_namespace(other, "other");
     schema
@@ -330,7 +315,7 @@ fn a_cloned_schema_keeps_every_namespace() {
 
 #[test]
 fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let other = NamespaceId::new(1);
     schema.add_namespace(other, "other");
     schema
@@ -367,7 +352,7 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
 
 #[test]
 fn schema_wide_scans_see_every_namespace() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let other = NamespaceId::new(1);
     schema.add_namespace(other, "other");
     schema
@@ -378,10 +363,13 @@ fn schema_wide_scans_see_every_namespace() {
         .add_index(
             other,
             Arc::new(
-                Index::from_sql(
+                Index::from_statement(
                     &SqliteDialect,
                     &SymbolTable::new(),
-                    "CREATE INDEX i ON t (x)",
+                    SqliteDialect
+                        .stored_sql()
+                        .parse_index_sql("CREATE INDEX i ON t (x)")
+                        .unwrap(),
                     4,
                     t.as_ref(),
                     &schema,
@@ -404,7 +392,7 @@ fn schema_wide_scans_see_every_namespace() {
 
 #[test]
 fn tables_of_the_same_name_in_two_namespaces_keep_their_own_statistics() {
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     let other = NamespaceId::new(1);
     schema.add_namespace(other, "other");
     schema
@@ -434,7 +422,7 @@ fn tables_of_the_same_name_in_two_namespaces_keep_their_own_statistics() {
 }
 
 #[test]
-pub fn test_has_rowid_true() -> Result<()> {
+fn test_has_rowid_true() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     assert!(table.has_rowid, "has_rowid should be set to true");
@@ -442,7 +430,7 @@ pub fn test_has_rowid_true() -> Result<()> {
 }
 
 #[test]
-pub fn test_has_rowid_false() -> Result<()> {
+fn test_has_rowid_false() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID;"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     assert!(!table.has_rowid, "has_rowid should be set to false");
@@ -450,7 +438,7 @@ pub fn test_has_rowid_false() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_default_collation_is_effective_binary() -> Result<()> {
+fn test_column_default_collation_is_effective_binary() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -460,7 +448,7 @@ pub fn test_column_default_collation_is_effective_binary() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_text() -> Result<()> {
+fn test_column_is_rowid_alias_single_text() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a TEXT PRIMARY KEY, b TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -472,7 +460,7 @@ pub fn test_column_is_rowid_alias_single_text() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer() -> Result<()> {
+fn test_column_is_rowid_alias_single_integer() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -484,7 +472,7 @@ pub fn test_column_is_rowid_alias_single_integer() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition() -> Result<()> {
+fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, PRIMARY KEY(a));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -496,7 +484,7 @@ pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition_without_rowid(
+fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition_without_rowid(
 ) -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, PRIMARY KEY(a)) WITHOUT ROWID;"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
@@ -509,7 +497,7 @@ pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer_without_rowid() -> Result<()> {
+fn test_column_is_rowid_alias_single_integer_without_rowid() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID;"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -521,7 +509,7 @@ pub fn test_column_is_rowid_alias_single_integer_without_rowid() -> Result<()> {
 }
 
 #[test]
-pub fn test_multiple_pk_forbidden() -> Result<()> {
+fn test_multiple_pk_forbidden() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -532,7 +520,7 @@ pub fn test_multiple_pk_forbidden() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_separate_composite_primary_key_definition() -> Result<()> {
+fn test_column_is_rowid_alias_separate_composite_primary_key_definition() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, PRIMARY KEY(a, b));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -544,7 +532,7 @@ pub fn test_column_is_rowid_alias_separate_composite_primary_key_definition() ->
 }
 
 #[test]
-pub fn test_primary_key_inline_single() -> Result<()> {
+fn test_primary_key_inline_single() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT, c REAL);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -568,7 +556,7 @@ pub fn test_primary_key_inline_single() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
+fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY, c REAL);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -579,7 +567,7 @@ pub fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
 }
 
 #[test]
-pub fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
+fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a) ON CONFLICT IGNORE);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -590,7 +578,7 @@ pub fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
 }
 
 #[test]
-pub fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
+fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a, b, UNIQUE(a, b) ON CONFLICT FAIL, UNIQUE(a, b) ON CONFLICT IGNORE);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -601,21 +589,21 @@ pub fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
 }
 
 #[test]
-pub fn test_same_on_conflict_unique_allowed() -> Result<()> {
+fn test_same_on_conflict_unique_allowed() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a) ON CONFLICT FAIL);"#;
     assert!(turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false).is_ok());
     Ok(())
 }
 
 #[test]
-pub fn test_one_on_conflict_unique_allowed() -> Result<()> {
+fn test_one_on_conflict_unique_allowed() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a));"#;
     assert!(turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false).is_ok());
     Ok(())
 }
 
 #[test]
-pub fn test_primary_key_separate_single() -> Result<()> {
+fn test_primary_key_separate_single() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY(a desc));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -639,7 +627,7 @@ pub fn test_primary_key_separate_single() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_separate_multiple() -> Result<()> {
+fn test_primary_key_separate_multiple() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY(a, b desc));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -663,7 +651,7 @@ pub fn test_primary_key_separate_multiple() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_separate_single_quoted() -> Result<()> {
+fn test_primary_key_separate_single_quoted() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY('a'));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -687,7 +675,7 @@ pub fn test_primary_key_separate_single_quoted() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_separate_single_doubly_quoted() -> Result<()> {
+fn test_primary_key_separate_single_doubly_quoted() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY("a"));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -711,7 +699,7 @@ pub fn test_primary_key_separate_single_doubly_quoted() -> Result<()> {
 }
 
 #[test]
-pub fn test_default_value() -> Result<()> {
+fn test_default_value() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER DEFAULT 23);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -721,7 +709,7 @@ pub fn test_default_value() -> Result<()> {
 }
 
 #[test]
-pub fn test_col_notnull() -> Result<()> {
+fn test_col_notnull() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER NOT NULL);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -752,7 +740,7 @@ fn rowid_alias_is_not_nullable() {
 }
 
 #[test]
-pub fn test_col_notnull_negative() -> Result<()> {
+fn test_col_notnull_negative() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -761,7 +749,7 @@ pub fn test_col_notnull_negative() -> Result<()> {
 }
 
 #[test]
-pub fn test_col_type_string_integer() -> Result<()> {
+fn test_col_type_string_integer() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a InTeGeR);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -796,7 +784,7 @@ fn check_constraint_comments_survive_table_reconstruction() -> Result<()> {
 }
 
 #[test]
-pub fn test_special_column_names() -> Result<()> {
+fn test_special_column_names() -> Result<()> {
     let tests = [
         ("foobar", "CREATE TABLE t (foobar TEXT)"),
         ("_table_name3", r#"CREATE TABLE t (_table_name3 TEXT)"#),
@@ -857,6 +845,7 @@ fn test_automatic_index_single_column() {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )
     .unwrap();
 }
@@ -872,6 +861,7 @@ fn test_automatic_index_composite_key() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -899,6 +889,7 @@ fn test_automatic_index_no_primary_key() {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )
     .unwrap();
 }
@@ -914,6 +905,7 @@ fn test_automatic_index_unique_column() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -938,6 +930,7 @@ fn test_automatic_index_pkey_unique_column() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_unique(
             &table,
@@ -946,6 +939,7 @@ fn test_automatic_index_pkey_unique_column() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
     ];
 
@@ -985,6 +979,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_unique(
             &table,
@@ -993,6 +988,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_unique(
             &table,
@@ -1001,6 +997,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
     ];
 
@@ -1042,6 +1039,7 @@ fn test_automatic_index_unique_set_dedup() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -1068,6 +1066,7 @@ fn test_automatic_index_primary_key_is_unique() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -1092,6 +1091,7 @@ fn test_automatic_index_primary_key_is_unique_and_composite() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -1200,6 +1200,7 @@ fn test_automatic_index_unique_and_a_pk() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_primary_key(
             &table,
@@ -1208,6 +1209,7 @@ fn test_automatic_index_unique_and_a_pk() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
     ];
 
@@ -1298,11 +1300,12 @@ fn test_named_unique_constraint_stores_constraint_name() {
         None,
         &unique_set.columns,
         unique_set.constraint_name.clone(),
+        SqliteDialect.typer(None),
     )
     .unwrap();
     assert_eq!(
-        index.constraint_name,
-        Some("T_U Code UQ".to_string()),
+        index.constraint_name(),
+        Some("T_U Code UQ"),
         "index built from named UNIQUE constraint must carry the constraint name"
     );
 }

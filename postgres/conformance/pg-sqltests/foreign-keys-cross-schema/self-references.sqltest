@@ -1,0 +1,77 @@
+# A table of a schema whose foreign key references the table itself. The
+# parent is the table of that schema, not a table with the same name in
+# another schema.
+
+@database :memory:
+
+setup org_employees {
+    CREATE SCHEMA org;
+    CREATE TABLE org.employees (
+        id int PRIMARY KEY,
+        manager_id int REFERENCES org.employees (id)
+    );
+}
+
+setup public_employee_7 {
+    CREATE TABLE employees (id int PRIMARY KEY);
+    INSERT INTO employees VALUES (7);
+}
+
+# The insert fails, because `org.employees` has no key 7. Key 7 of
+# `public.employees` does not count.
+@setup org_employees
+@setup public_employee_7
+test self-reference-in-a-schema-is-not-satisfied-by-a-public-table-with-the-same-name {
+    INSERT INTO org.employees VALUES (1, 7);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "employees" violates foreign key constraint "employees_manager_id_fkey"
+}
+
+@setup org_employees
+test self-reference-in-a-schema-accepts-rows-of-one-statement-that-reference-each-other {
+    INSERT INTO org.employees VALUES (5, 6), (6, 5);
+    SELECT id, manager_id FROM org.employees ORDER BY id;
+}
+expect {
+    5|6
+    6|5
+}
+
+test on-delete-cascade-follows-a-self-reference-in-a-schema {
+    CREATE SCHEMA org;
+    CREATE TABLE org.folders (
+        id int PRIMARY KEY,
+        parent_id int REFERENCES org.folders (id) ON DELETE CASCADE
+    );
+    INSERT INTO org.folders VALUES (1, NULL), (2, 1), (3, 2), (4, NULL);
+    DELETE FROM org.folders WHERE id = 1;
+    SELECT id FROM org.folders;
+}
+expect {
+    4
+}
+
+# No row is without a parent at the end of the statement.
+@setup org_employees
+test delete-of-all-rows-of-a-self-referencing-table-of-a-schema-is-accepted {
+    INSERT INTO org.employees VALUES (1, NULL), (2, 1), (3, 2);
+    DELETE FROM org.employees;
+    SELECT count(*) FROM org.employees;
+}
+expect {
+    0
+}
+
+@setup org_employees
+test update-of-all-keys-of-a-self-referencing-table-of-a-schema-is-accepted {
+    INSERT INTO org.employees VALUES (1, NULL), (2, 1), (3, 2);
+    UPDATE org.employees SET id = id + 10, manager_id = manager_id + 10;
+    SELECT id, manager_id FROM org.employees ORDER BY id;
+}
+expect {
+    11|
+    12|11
+    13|12
+}

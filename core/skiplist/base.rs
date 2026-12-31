@@ -347,12 +347,27 @@ impl<'a, K, V> NodeRef<'a, K, V> {
             >> HEIGHT_BITS
             == 1
         {
-            fence(Ordering::Acquire);
-            let guard = &pin();
-            parent.check_guard(guard);
-            let alloc = parent.alloc.clone();
-            unsafe { guard.defer_unchecked(move || Node::finalize(&alloc, self.ptr.as_ptr())) }
+            unsafe { self.destroy_with_pin(parent, pin) }
         }
+    }
+
+    /// Destroys the node after its last reference is gone. A scan releases one
+    /// reference for each entry, and almost never the last one. Thus this code
+    /// is not in the callers of [`Self::decrement_with_pin`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn destroy_with_pin<F, C, A: SkiplistAllocator>(
+        self,
+        parent: &SkipList<K, V, C, A>,
+        pin: F,
+    ) where
+        F: FnOnce() -> Guard,
+    {
+        fence(Ordering::Acquire);
+        let guard = &pin();
+        parent.check_guard(guard);
+        let alloc = parent.alloc.clone();
+        unsafe { guard.defer_unchecked(move || Node::finalize(&alloc, self.ptr.as_ptr())) }
     }
 
     /// Marks all pointers in the tower and returns `true` if the level 0 was not marked.
@@ -760,7 +775,7 @@ where
     }
 
     /// Returns an iterator over all entries in the skip list.
-    pub fn ref_iter(&self) -> RefIter<'_, K, V, C, A> {
+    pub(super) fn ref_iter(&self) -> RefIter<'_, K, V, C, A> {
         RefIter {
             parent: self,
             head: None,
@@ -792,7 +807,7 @@ where
 
     /// Returns an iterator over a subset of entries in the skip list.
     #[allow(clippy::needless_lifetimes)]
-    pub fn ref_range<'a, Q, R>(&'a self, range: R) -> RefRange<'a, Q, R, K, V, C, A>
+    pub(super) fn ref_range<'a, Q, R>(&'a self, range: R) -> RefRange<'a, Q, R, K, V, C, A>
     where
         C: Comparator<K, Q>,
         R: RangeBounds<Q>,
@@ -1776,7 +1791,7 @@ where
     }
 
     /// Returns the previous entry in the skip list.
-    pub fn prev(&self) -> Option<Self> {
+    pub(super) fn prev(&self) -> Option<Self> {
         let n = self
             .parent
             .search_bound::<_, true>(Bound::Excluded(&self.node.key), self.guard)?;
@@ -1799,7 +1814,7 @@ pub struct RefEntry<'a, K, V, C = BasicComparator, A: SkiplistAllocator = TursoA
 
 impl<'a, K: 'a, V: 'a, C: 'a, A: SkiplistAllocator> RefEntry<'a, K, V, C, A> {
     /// Returns `true` if the entry is removed from the skip list.
-    pub fn is_removed(&self) -> bool {
+    pub(super) fn is_removed(&self) -> bool {
         self.node.is_removed()
     }
 
@@ -1819,14 +1834,14 @@ impl<'a, K: 'a, V: 'a, C: 'a, A: SkiplistAllocator> RefEntry<'a, K, V, C, A> {
     }
 
     /// Releases the reference on the entry.
-    pub fn release(self, guard: &Guard) {
+    pub(crate) fn release(self, guard: &Guard) {
         self.parent.check_guard(guard);
         unsafe { self.node.decrement(&self.parent.alloc, guard) }
     }
 
     /// Releases the reference of the entry, pinning the thread only when
     /// the reference count of the node becomes 0.
-    pub fn release_with_pin<F>(self, pin: F)
+    pub(super) fn release_with_pin<F>(self, pin: F)
     where
         F: FnOnce() -> Guard,
     {
@@ -1912,7 +1927,7 @@ where
     C: Comparator<K>,
 {
     /// Moves to the next entry in the skip list.
-    pub fn move_next(&mut self, guard: &Guard) -> bool {
+    pub(super) fn move_next(&mut self, guard: &Guard) -> bool {
         match self.next(guard) {
             None => false,
             Some(e) => {
@@ -1939,7 +1954,7 @@ where
     }
 
     /// Moves to the previous entry in the skip list.
-    pub fn move_prev(&mut self, guard: &Guard) -> bool {
+    pub(super) fn move_prev(&mut self, guard: &Guard) -> bool {
         match self.prev(guard) {
             None => false,
             Some(e) => {
@@ -1950,7 +1965,7 @@ where
     }
 
     /// Returns the previous entry in the skip list.
-    pub fn prev(&self, guard: &Guard) -> Option<Self> {
+    pub(super) fn prev(&self, guard: &Guard) -> Option<Self> {
         self.parent.check_guard(guard);
         unsafe {
             let mut n = self.node;
@@ -2105,7 +2120,7 @@ where
     }
 
     /// Removes and returns an element from the end of the iterator.
-    pub fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
+    pub(super) fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
         self.parent.check_guard(guard);
         let next_tail = match &self.tail {
             Some(e) => e.prev(guard),
@@ -2136,7 +2151,7 @@ where
 
 impl<'a, K: 'a, V: 'a, C, A: SkiplistAllocator> RefIter<'a, K, V, C, A> {
     /// Decrements the reference count of `RefEntry` owned by the iterator.
-    pub fn drop_impl(&mut self, guard: &Guard) {
+    pub(super) fn drop_impl(&mut self, guard: &Guard) {
         self.parent.check_guard(guard);
         if let Some(e) = self.head.take() {
             unsafe { e.node.decrement(&self.parent.alloc, guard) };
@@ -2274,8 +2289,8 @@ where
 {
     parent: &'a SkipList<K, V, C, A>,
     pub(crate) head: Option<RefEntry<'a, K, V, C, A>>,
-    pub(crate) tail: Option<RefEntry<'a, K, V, C, A>>,
-    pub(crate) range: R,
+    pub(super) tail: Option<RefEntry<'a, K, V, C, A>>,
+    pub(super) range: R,
     _marker: PhantomData<fn() -> Q>, // covariant over `Q`
 }
 
@@ -2367,7 +2382,7 @@ where
     }
 
     /// Removes and returns an element from the end of the iterator.
-    pub fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
+    pub(crate) fn next_back(&mut self, guard: &Guard) -> Option<RefEntry<'a, K, V, C, A>> {
         self.parent.check_guard(guard);
         let next_tail = match self.tail {
             Some(ref e) => e.prev(guard),
@@ -2415,7 +2430,7 @@ where
     }
 
     /// Decrements a reference count owned by this iterator.
-    pub fn drop_impl(&mut self, guard: &Guard) {
+    pub(super) fn drop_impl(&mut self, guard: &Guard) {
         self.parent.check_guard(guard);
         if let Some(e) = self.head.take() {
             unsafe { e.node.decrement(&self.parent.alloc, guard) };
@@ -2506,7 +2521,7 @@ impl<K, V, A: SkiplistAllocator> fmt::Debug for IntoIter<K, V, A> {
 
 /// Helper function to retry an operation until pinning succeeds or `None` is
 /// returned.
-pub(crate) fn try_pin_loop<'a: 'g, 'g, F, K, V, C, A: SkiplistAllocator>(
+pub(super) fn try_pin_loop<'a: 'g, 'g, F, K, V, C, A: SkiplistAllocator>(
     mut f: F,
 ) -> Option<RefEntry<'a, K, V, C, A>>
 where

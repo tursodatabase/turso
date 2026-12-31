@@ -32,21 +32,21 @@ pub enum IoBackend {
 #[derive(Parser, Debug, Clone, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
 #[command(name = "limbo-simulator")]
 #[command(author, version, about, long_about = None)]
-pub struct SimulatorCLI {
+pub(crate) struct SimulatorCLI {
     #[clap(
         short,
         long,
         help = "set seed for reproducible runs",
         conflicts_with = "load"
     )]
-    pub seed: Option<u64>,
+    pub(crate) seed: Option<u64>,
     #[clap(
         short,
         long,
         help = "enable doublechecking, run the simulator with the plan twice and check output equality",
         conflicts_with = "differential"
     )]
-    pub doublecheck: bool,
+    pub(crate) doublecheck: bool,
     #[clap(
         short = 'n',
         long,
@@ -54,7 +54,7 @@ pub struct SimulatorCLI {
         default_value_t = normal_or_miri(5000, 50),
         value_parser = clap::value_parser!(u32).range(1..)
     )]
-    pub maximum_tests: u32,
+    pub(super) maximum_tests: u32,
     #[clap(
         short = 'k',
         long,
@@ -62,154 +62,154 @@ pub struct SimulatorCLI {
         default_value_t = normal_or_miri(1000, 10),
         value_parser = clap::value_parser!(u32).range(1..)
     )]
-    pub minimum_tests: u32,
+    pub(super) minimum_tests: u32,
     #[clap(
         short = 't',
         long,
         help = "change the maximum time of the simulation(in seconds)",
         default_value_t = 60 * 60 // default to 1 hour
     )]
-    pub maximum_time: usize,
+    pub(super) maximum_time: usize,
     #[clap(
         short = 'l',
         long,
         help = "load plan from the bug base",
         conflicts_with = "seed"
     )]
-    pub load: Option<u64>,
+    pub(crate) load: Option<u64>,
     #[clap(
         short = 'w',
         long,
         help = "enable watch mode that reruns the simulation on file changes"
     )]
-    pub watch: bool,
+    pub(crate) watch: bool,
     #[clap(
         long,
         help = "run differential testing between sqlite and Limbo",
         conflicts_with = "doublecheck"
     )]
-    pub differential: bool,
+    pub(crate) differential: bool,
     #[clap(
         long,
         help = "enable brute force shrink (warning: it might take a long time)"
     )]
-    pub enable_brute_force_shrinking: bool,
+    pub(crate) enable_brute_force_shrinking: bool,
     #[clap(subcommand)]
-    pub subcommand: Option<SimulatorCommand>,
+    pub(crate) subcommand: Option<SimulatorCommand>,
     #[clap(long, help = "disable BugBase")]
-    pub disable_bugbase: bool,
+    pub(crate) disable_bugbase: bool,
     #[clap(long, help = "disable heuristic shrinking")]
-    pub disable_heuristic_shrinking: bool,
+    pub(crate) disable_heuristic_shrinking: bool,
     #[clap(long, help = "disable UPDATE Statement")]
-    pub disable_update: bool,
+    disable_update: bool,
     #[clap(long, help = "disable DELETE Statement")]
-    pub disable_delete: bool,
+    disable_delete: bool,
     #[clap(long, help = "disable CREATE Statement")]
-    pub disable_create: bool,
+    disable_create: bool,
     #[clap(long, help = "disable CREATE INDEX Statement")]
-    pub disable_create_index: bool,
+    disable_create_index: bool,
     #[clap(long, help = "disable DROP Statement")]
-    pub disable_drop: bool,
+    disable_drop: bool,
     #[clap(
         long,
         help = "disable Insert-Values-Select Property",
         default_value_t = false
     )]
-    pub disable_insert_values_select: bool,
+    pub(super) disable_insert_values_select: bool,
     #[clap(
         long,
         help = "disable Double-Create-Failure Property",
         default_value_t = false
     )]
-    pub disable_double_create_failure: bool,
+    pub(super) disable_double_create_failure: bool,
     #[clap(long, help = "disable Select-Limit Property")]
-    pub disable_select_limit: bool,
+    pub(super) disable_select_limit: bool,
     #[clap(long, help = "disable Delete-Select Property")]
-    pub disable_delete_select: bool,
+    pub(super) disable_delete_select: bool,
     #[clap(long, help = "disable Drop-Select Property")]
-    pub disable_drop_select: bool,
+    pub(super) disable_drop_select: bool,
     #[clap(
         long,
         help = "disable Select-Select-Optimizer Property",
         default_value_t = false
     )]
-    pub disable_select_optimizer: bool,
+    pub(super) disable_select_optimizer: bool,
     #[clap(
         long,
         help = "disable Where-True-False-Null Property",
         default_value_t = false
     )]
-    pub disable_where_true_false_null: bool,
+    pub(super) disable_where_true_false_null: bool,
     #[clap(
         long,
         help = "disable UNION ALL preserves cardinality Property",
         default_value_t = false
     )]
-    pub disable_union_all_preserves_cardinality: bool,
+    pub(super) disable_union_all_preserves_cardinality: bool,
     #[clap(
         long,
         help = "disable Lateral-Matches-Json-Each Property",
         default_value_t = false
     )]
-    pub disable_lateral_matches_json_each: bool,
+    pub(super) disable_lateral_matches_json_each: bool,
     #[clap(
         long,
         help = "disable Savepoint-Rollback Property",
         default_value_t = false
     )]
-    pub disable_savepoint_rollback: bool,
+    pub(super) disable_savepoint_rollback: bool,
     #[clap(long, help = "disable FsyncNoWait Property", default_value_t = false)]
-    pub disable_fsync_no_wait: bool,
+    pub(super) disable_fsync_no_wait: bool,
     #[clap(long, help = "disable FaultyQuery Property")]
-    pub disable_faulty_query: bool,
+    pub(super) disable_faulty_query: bool,
     #[clap(long, help = "disable Reopen-Database fault")]
-    pub disable_reopen_database: bool,
+    pub(super) disable_reopen_database: bool,
     #[clap(long = "latency-prob", help = "added IO latency probability", value_parser = clap::value_parser!(u8).range(0..=100))]
-    pub latency_probability: Option<u8>,
+    pub(super) latency_probability: Option<u8>,
     #[clap(long, help = "Minimum tick time in microseconds for simulated time")]
-    pub min_tick: Option<u64>,
+    pub(super) min_tick: Option<u64>,
     #[clap(long, help = "Maximum tick time in microseconds for simulated time")]
-    pub max_tick: Option<u64>,
+    pub(super) max_tick: Option<u64>,
     #[clap(long, help = "Enable MVCC feature")]
-    pub mvcc: Option<bool>,
+    pub(super) mvcc: Option<bool>,
     #[clap(
         long,
         help = "Page size in bytes, a power of two from 512 to 65536 [default: drawn from the seed]",
         value_parser = parse_page_size
     )]
-    pub page_size: Option<u32>,
+    pub(super) page_size: Option<u32>,
     #[clap(
         long,
         help = "Keep all database and plan files",
         default_value_t = false
     )]
-    pub keep_files: bool,
+    pub(crate) keep_files: bool,
     #[clap(
         long,
         help = "Disable the SQLite integrity check at the end of a simulation",
         default_value_t = normal_or_miri(false, true)
     )]
-    pub disable_integrity_check: bool,
+    pub(super) disable_integrity_check: bool,
     #[clap(
         long = "io-backend",
         help = "Select the IO backend for the simulator [default: default, or picked by --swarm]",
         value_enum
     )]
-    pub io_backend: Option<IoBackend>,
+    pub(super) io_backend: Option<IoBackend>,
     #[clap(long, default_value_t = ProfileType::Default)]
     /// Profile selector for Simulation run
-    pub profile: ProfileType,
+    pub(crate) profile: ProfileType,
     /// Pick the statement mix, the properties, the faults, the connection count, the I/O
     /// backend and the clock ticks from the seed (swarm testing). The flags that you give
     /// keep their values.
     #[clap(long)]
     // A bug base entry from an older simulator has no `swarm` field.
     #[serde(default)]
-    pub swarm: bool,
+    pub(crate) swarm: bool,
 }
 
 #[derive(Parser, Debug, Clone, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
-pub enum SimulatorCommand {
+pub(crate) enum SimulatorCommand {
     #[clap(about = "run the simulator in a loop")]
     Loop {
         #[clap(
@@ -243,7 +243,7 @@ pub enum SimulatorCommand {
 }
 
 impl SimulatorCLI {
-    pub fn validate(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&mut self) -> anyhow::Result<()> {
         if self.watch {
             anyhow::bail!("watch mode is disabled for now");
         }
@@ -261,7 +261,7 @@ impl SimulatorCLI {
 }
 
 #[derive(Clone)]
-pub struct ProfileTypeParser;
+pub(crate) struct ProfileTypeParser;
 
 impl TypedValueParser for ProfileTypeParser {
     type Value = ProfileType;

@@ -63,7 +63,7 @@ pub(crate) fn column_names(columns: &ViewColumnSchema) -> Vec<String> {
         .flat_columns()
         .unwrap()
         .iter()
-        .map(|column| column.name.clone().unwrap())
+        .map(|column| column.name.clone())
         .collect()
 }
 
