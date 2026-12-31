@@ -13,7 +13,7 @@ use crate::functions::EnumType;
 use crate::typing::{Builtins, Catalog as _, Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema, Table};
+use turso_core::schema::{Schema, Table};
 use turso_core::security::roles::RoleId;
 use turso_core::{
     ast, CatalogApply, CatalogEffect, CmdContext, Connection, Insn, LimboError, Numeric,
@@ -36,7 +36,7 @@ use crate::attributes::ColumnNumbers;
 use crate::catalog_columns::{stored_values, PrintedRow};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
-use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
+use crate::classes::{ClassCatalog, ClassKind, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::{check_schema_privilege, lookup_explicit_namespace};
@@ -857,10 +857,10 @@ const RELATION_TYPE_NAME_HINT: &str = "A relation has an associated type of the 
      so you must use a name that doesn't conflict with any existing type.";
 
 /// Every relation but an index or a sequence has a row type.
-fn has_row_type(kind: RelationKind) -> bool {
+fn has_row_type(kind: ClassKind) -> bool {
     match kind {
-        RelationKind::Table | RelationKind::View | RelationKind::MaterializedView => true,
-        RelationKind::Index | RelationKind::Sequence => false,
+        ClassKind::Table | ClassKind::View | ClassKind::MaterializedView => true,
+        ClassKind::Index | ClassKind::Sequence => false,
     }
 }
 
@@ -870,7 +870,7 @@ fn has_row_type(kind: RelationKind) -> bool {
 pub(crate) fn emit_new_row_type(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    kind: RelationKind,
+    kind: ClassKind,
     namespace: NamespaceId,
     name: &str,
     owner: RoleId,

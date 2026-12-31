@@ -1,6 +1,7 @@
 use crate::attributes::{index_column_type, index_expression_type, AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
+use crate::classes::ClassKind;
 use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
@@ -1477,11 +1478,11 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
                 // As in pg_class, the query of CREATE TABLE ... AS does not
                 // see the table that its statement creates, which the
                 // schema does not have yet.
-                RelationKind::Table => {
+                ClassKind::Table => {
                     schema.get_btree_table(class.relnamespace, &class.relname)?;
                     false
                 }
-                RelationKind::View => true,
+                ClassKind::View => true,
                 _ => return None,
             };
             let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
@@ -3740,7 +3741,7 @@ fn catalog_indexes(schema: &Schema) -> Vec<CatalogIndex> {
 fn catalog_index_by_oid(schema: &Schema, oid: i64) -> Option<CatalogIndex> {
     let classes = crate::classes::class_catalog(schema)?;
     let class = classes.get_by_oid(oid)?;
-    if class.relkind != RelationKind::Index {
+    if class.relkind != ClassKind::Index {
         return None;
     }
     let table_class = classes.get_by_oid(class.relindrelid)?;

@@ -143,25 +143,72 @@ pub(crate) fn refuse_relations_without_class_table(schema: &Schema) -> turso_cor
     Ok(())
 }
 
+/// The kind of a row of `pg_class`: its `relkind`. A class is not always a relation of the
+/// engine's schema, so it has its own kind and not `RelationKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassKind {
+    Table,
+    View,
+    MaterializedView,
+    Sequence,
+    Index,
+}
+
+impl From<RelationKind> for ClassKind {
+    fn from(kind: RelationKind) -> Self {
+        match kind {
+            RelationKind::Table => Self::Table,
+            RelationKind::View => Self::View,
+            RelationKind::MaterializedView => Self::MaterializedView,
+            RelationKind::Sequence => Self::Sequence,
+            RelationKind::Index => Self::Index,
+        }
+    }
+}
+
+impl ClassKind {
+    /// The kind in words, such as `table` or `materialized view`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::View => "view",
+            Self::MaterializedView => "materialized view",
+            Self::Sequence => "sequence",
+            Self::Index => "index",
+        }
+    }
+
+    /// The kind as an error message names it, such as `a table` or `an index`.
+    pub(crate) fn with_article(self) -> &'static str {
+        match self {
+            Self::Table => "a table",
+            Self::View => "a view",
+            Self::MaterializedView => "a materialized view",
+            Self::Sequence => "a sequence",
+            Self::Index => "an index",
+        }
+    }
+}
+
 /// PostgreSQL's `pg_class.relkind` letter for `kind`.
-pub(crate) fn relkind_letter(kind: RelationKind) -> char {
+pub(crate) fn relkind_letter(kind: ClassKind) -> char {
     match kind {
-        RelationKind::Table => 'r',
-        RelationKind::View => 'v',
-        RelationKind::MaterializedView => 'm',
-        RelationKind::Sequence => 'S',
-        RelationKind::Index => 'i',
+        ClassKind::Table => 'r',
+        ClassKind::View => 'v',
+        ClassKind::MaterializedView => 'm',
+        ClassKind::Sequence => 'S',
+        ClassKind::Index => 'i',
     }
 }
 
 /// The relation kind that the `pg_class.relkind` letter `letter` stands for.
-pub(crate) fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
-    const KINDS: [RelationKind; 5] = [
-        RelationKind::Table,
-        RelationKind::View,
-        RelationKind::MaterializedView,
-        RelationKind::Sequence,
-        RelationKind::Index,
+pub(crate) fn class_kind_of_letter(letter: &str) -> Option<ClassKind> {
+    const KINDS: [ClassKind; 5] = [
+        ClassKind::Table,
+        ClassKind::View,
+        ClassKind::MaterializedView,
+        ClassKind::Sequence,
+        ClassKind::Index,
     ];
     KINDS
         .into_iter()
@@ -175,7 +222,7 @@ pub(crate) struct RelationClass {
     /// The relation's bare name, with the namespace in `relnamespace`.
     pub(crate) relname: String,
     pub(crate) relnamespace: NamespaceId,
-    pub(crate) relkind: RelationKind,
+    pub(crate) relkind: ClassKind,
     pub(crate) relowner: RoleId,
     /// The column that owns this sequence, None when no column owns it. It
     /// is what the row of the sequence in `pg_depend` says.
@@ -239,7 +286,7 @@ impl ClassCatalog {
         // each table must be the columns that the schema has.
         let no_columns = StoredColumns::default();
         for class in catalog.classes() {
-            if class.relkind != RelationKind::Table {
+            if class.relkind != ClassKind::Table {
                 continue;
             }
             if let Some(table) = schema.get_btree_table(class.relnamespace, &class.relname) {
@@ -267,7 +314,7 @@ impl ClassCatalog {
                 oid,
                 relname: name.to_string(),
                 relnamespace: NamespaceId::ROOT,
-                relkind: kind,
+                relkind: kind.into(),
                 relowner: RoleId::SUPERUSER,
                 relownedby: None,
                 engine_name: Some(name.to_string()),
@@ -298,7 +345,7 @@ impl ClassCatalog {
     ) -> turso_core::Result<()> {
         let indexes: Vec<i64> = self
             .classes()
-            .filter(|class| class.relkind == RelationKind::Index)
+            .filter(|class| class.relkind == ClassKind::Index)
             .map(|class| class.oid)
             .collect();
         for oid in indexes {
@@ -352,14 +399,19 @@ impl ClassCatalog {
             return Err(invalid());
         }
         if let Some(name) = &class.engine_name {
-            if relations.kinds.get(&(class.relnamespace, name.clone())) != Some(&class.relkind) {
+            if relations
+                .kinds
+                .get(&(class.relnamespace, name.clone()))
+                .map(|kind| ClassKind::from(*kind))
+                != Some(class.relkind)
+            {
                 return Err(invalid());
             }
-        } else if class.relkind != RelationKind::Index {
+        } else if class.relkind != ClassKind::Index {
             return Err(invalid());
         }
         match class.relkind {
-            RelationKind::Table | RelationKind::MaterializedView => {
+            ClassKind::Table | ClassKind::MaterializedView => {
                 let table = schema
                     .get_btree_table(class.relnamespace, &class.relname)
                     .ok_or_else(invalid)?;
@@ -371,16 +423,16 @@ impl ClassCatalog {
                     return Err(invalid());
                 }
             }
-            RelationKind::View => {
+            ClassKind::View => {
                 schema
                     .get_view(class.relnamespace, &class.relname)
                     .ok_or_else(invalid)?;
             }
-            RelationKind::Sequence => {
+            ClassKind::Sequence => {
                 if let Some(owner) = class.relownedby {
                     let table_class = self
                         .get_by_oid(owner.table_oid)
-                        .filter(|table| table.relkind == RelationKind::Table)
+                        .filter(|table| table.relkind == ClassKind::Table)
                         .filter(|table| table.relnamespace == class.relnamespace)
                         .ok_or_else(invalid)?;
                     if table_class.columns.position(owner.column_number).is_none() {
@@ -388,13 +440,13 @@ impl ClassCatalog {
                     }
                 }
             }
-            RelationKind::Index => {
+            ClassKind::Index => {
                 let table_class = self.get_by_oid(class.relindrelid).ok_or_else(invalid)?;
                 if table_class.relnamespace != class.relnamespace
                     || table_class.relowner != class.relowner
                     || !matches!(
                         table_class.relkind,
-                        RelationKind::Table | RelationKind::MaterializedView
+                        ClassKind::Table | ClassKind::MaterializedView
                     )
                 {
                     return Err(invalid());
@@ -450,7 +502,7 @@ impl ClassCatalog {
             let (index_oid, table_oid, key) = crate::indexes::index_table_and_key(row)?;
             let index = self
                 .remove_by_oid(index_oid)
-                .filter(|class| class.relkind == RelationKind::Index && class.relindrelid == 0)
+                .filter(|class| class.relkind == ClassKind::Index && class.relindrelid == 0)
                 .ok_or_else(|| {
                     LimboError::Corrupt(format!(
                         "pg_index has a row for {index_oid}, which is not an index or has two rows"
@@ -504,8 +556,8 @@ impl ClassCatalog {
             };
             let relation = self.by_oid.get_mut(&relation_oid).ok_or_else(corrupt)?;
             match relation.relkind {
-                RelationKind::Index => {}
-                RelationKind::Sequence if relation.relownedby.is_none() => {
+                ClassKind::Index => {}
+                ClassKind::Sequence if relation.relownedby.is_none() => {
                     relation.relownedby = Some(owner);
                 }
                 _ => return Err(corrupt()),
@@ -549,7 +601,7 @@ impl ClassCatalog {
             let table = self
                 .by_oid
                 .get_mut(&table_oid)
-                .filter(|table| table.relkind == RelationKind::Table)
+                .filter(|table| table.relkind == ClassKind::Table)
                 .ok_or_else(|| corrupt("which is not a table"))?;
             if table.reltriggers.get(&name).is_some() {
                 return Err(corrupt("which has another trigger of the name"));
@@ -600,11 +652,11 @@ impl ClassCatalog {
         self.get_by_oid(oid).is_some_and(|class| {
             let name = class.engine_name.as_deref().unwrap_or(&class.relname);
             match class.relkind {
-                RelationKind::Table | RelationKind::MaterializedView => {
+                ClassKind::Table | ClassKind::MaterializedView => {
                     schema.get_btree_table(class.relnamespace, name).is_some()
                 }
-                RelationKind::View => schema.get_view(class.relnamespace, name).is_some(),
-                RelationKind::Index | RelationKind::Sequence => {
+                ClassKind::View => schema.get_view(class.relnamespace, name).is_some(),
+                ClassKind::Index | ClassKind::Sequence => {
                     unreachable!("an index and a sequence have no row type")
                 }
             }
@@ -690,7 +742,7 @@ impl ClassCatalog {
                 "relation {engine_name} already has a class row"
             );
         }
-        if class.relkind == RelationKind::Index {
+        if class.relkind == ClassKind::Index {
             assert!(self
                 .index_oids_by_table
                 .entry(class.relindrelid)
@@ -710,7 +762,7 @@ impl ClassCatalog {
 
     fn remove_by_oid(&mut self, oid: i64) -> Option<RelationClass> {
         let class = self.by_oid.remove(&oid)?;
-        if class.relkind == RelationKind::Index {
+        if class.relkind == ClassKind::Index {
             let indexes = self
                 .index_oids_by_table
                 .get_mut(&class.relindrelid)
@@ -789,7 +841,7 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
     let Value::Text(relkind) = &row[3] else {
         return Err(corrupt());
     };
-    let relkind = relation_kind_of_letter(relkind.as_str()).ok_or_else(corrupt)?;
+    let relkind = class_kind_of_letter(relkind.as_str()).ok_or_else(corrupt)?;
     let relowner = crate::catalog::role_id_from_oid(integer(4)?)
         .filter(|id| *id != RoleId::PUBLIC)
         .ok_or_else(corrupt)?;
@@ -820,7 +872,7 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         // The schema has a relation that is not an index under its name.
         // `ClassCatalog::complete` finds the index of the schema of an
         // index.
-        engine_name: (relkind != RelationKind::Index).then(|| relname.clone()),
+        engine_name: (relkind != ClassKind::Index).then(|| relname.clone()),
         relname,
         // The rows of pg_index have the table and the expressions of each
         // index.
@@ -882,7 +934,7 @@ pub(crate) fn hides_stored_row(schema: &Schema, row: &[Value]) -> bool {
     ) else {
         return false;
     };
-    relation_kind_of_letter(kind.as_str())
+    class_kind_of_letter(kind.as_str())
         .zip(stored_namespace(namespace))
         .is_some_and(|(kind, namespace)| {
             is_unfinished_table(schema, kind, namespace, name.as_str())
@@ -894,11 +946,11 @@ pub(crate) fn hides_stored_row(schema: &Schema, row: &[Value]) -> bool {
 /// yet, see [`hides_stored_row`].
 pub(crate) fn is_unfinished_table(
     schema: &Schema,
-    kind: RelationKind,
+    kind: ClassKind,
     namespace: NamespaceId,
     name: &str,
 ) -> bool {
-    matches!(kind, RelationKind::Table | RelationKind::MaterializedView)
+    matches!(kind, ClassKind::Table | ClassKind::MaterializedView)
         && schema.has_namespace(namespace)
         && schema.get_btree_table(namespace, name).is_none()
 }
@@ -2598,10 +2650,10 @@ impl<'a> ClassRowWriter<'a> {
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
         attributes::emit_drop_attributes(program, self.schema, class.oid)?;
-        if class.relkind == RelationKind::Sequence {
+        if class.relkind == ClassKind::Sequence {
             crate::sequence_rows::emit_delete_sequence_row(program, self.schema, class.oid)?;
         }
-        if class.relkind == RelationKind::Index {
+        if class.relkind == ClassKind::Index {
             crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
         }
         // PostgreSQL drops the policies and the triggers of a table with the
@@ -2616,7 +2668,7 @@ impl<'a> ClassRowWriter<'a> {
         // The rows of pg_depend of the relation: those of a table, an index
         // or a sequence, and those of the rule of a view.
         match class.relkind {
-            RelationKind::Table | RelationKind::Index | RelationKind::Sequence => {
+            ClassKind::Table | ClassKind::Index | ClassKind::Sequence => {
                 depends::emit_delete_dependencies_of(
                     program,
                     self.schema,
@@ -2624,7 +2676,7 @@ impl<'a> ClassRowWriter<'a> {
                     &[class.oid],
                 )?;
             }
-            RelationKind::View => {
+            ClassKind::View => {
                 depends::emit_delete_dependencies_of(
                     program,
                     self.schema,
@@ -2632,7 +2684,7 @@ impl<'a> ClassRowWriter<'a> {
                     &[class.oid + crate::catalog::VIEW_RULE_OID_OFFSET],
                 )?;
             }
-            RelationKind::MaterializedView => {}
+            ClassKind::MaterializedView => {}
         }
         crate::user_types::emit_drop_row_type(program, self.schema, class.oid)?;
         emit_class_row_delete(
@@ -2915,7 +2967,7 @@ fn translate_access_statement(
             // As in PostgreSQL: nothing changes when the owner stays, an
             // index's owner is its table's, and a serial column's
             // sequence changes owner with its table only.
-            if class.relowner == owner || class.relkind == RelationKind::Index {
+            if class.relowner == owner || class.relkind == ClassKind::Index {
                 return Ok(());
             }
             if class.relownedby.is_some() {
@@ -3019,7 +3071,7 @@ fn translate_access_statement(
                 };
                 // `ON TABLE` may name a sequence, so USAGE is refused here,
                 // for a relation that is not one, as in PostgreSQL.
-                if class.relkind != RelationKind::Sequence
+                if class.relkind != ClassKind::Sequence
                     && relation_privileges.contains(&ast::Privilege::Usage)
                 {
                     return Err(sqlstate_error(
@@ -3262,7 +3314,7 @@ fn resolve_column_grants(
     // sequences too. tursopg checks them for the columns of tables only, so
     // a GRANT on a column of another relation would give nothing.
     let table = match class.relkind {
-        RelationKind::Table => schema.get_btree_table(class.relnamespace, &class.relname),
+        ClassKind::Table => schema.get_btree_table(class.relnamespace, &class.relname),
         _ => None,
     };
     let Some(table) = table else {
@@ -3408,9 +3460,9 @@ pub(crate) fn resolve_policy_role(
 /// The relation of `class` as a permission error names it.
 fn relation_object(class: &RelationClass) -> Object {
     match class.relkind {
-        RelationKind::View | RelationKind::MaterializedView => Object::View(class.relname.clone()),
-        RelationKind::Sequence => Object::Sequence(class.relname.clone()),
-        RelationKind::Table | RelationKind::Index => Object::Table(class.relname.clone()),
+        ClassKind::View | ClassKind::MaterializedView => Object::View(class.relname.clone()),
+        ClassKind::Sequence => Object::Sequence(class.relname.clone()),
+        ClassKind::Table | ClassKind::Index => Object::Table(class.relname.clone()),
     }
 }
 
@@ -3494,7 +3546,7 @@ fn emit_class_row_insert(
     if let Some(type_oid_reg) = crate::user_types::emit_new_row_type(
         program,
         ctx,
-        kind,
+        kind.into(),
         new.namespace,
         new.name,
         owner,
@@ -3548,7 +3600,7 @@ fn emit_class_row_insert(
         namespace: new.namespace,
         name: new.name.to_string(),
         engine_name: new.engine_name.map(str::to_string),
-        kind,
+        kind: kind.into(),
         columns: ColumnNumbers::of_new_relation(new.kind.natts()),
         index_expressions,
     }
@@ -3588,7 +3640,7 @@ fn new_class_row(new: &NewRelation<'_>, owner: RoleId) -> PgClass<String> {
         reltuples,
         relhasindex: has_index,
         relpersistence: 'p',
-        relkind: relkind_letter(kind),
+        relkind: relkind_letter(kind.into()),
         relnatts: int2_count(natts),
         relchecks: int2_count(checks),
         // FIXME(pg-rewrite): A view has an INSTEAD SELECT _RETURN rule in
@@ -3862,7 +3914,7 @@ struct ClassCreated {
     namespace: NamespaceId,
     name: String,
     engine_name: Option<String>,
-    kind: RelationKind,
+    kind: ClassKind,
     /// The numbers of the columns of the new relation.
     columns: ColumnNumbers,
     /// The expressions of a new index.
@@ -4276,7 +4328,7 @@ mod tests {
 
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert_eq!(table.oid, TABLE_OID);
-        assert_eq!(table.relkind, RelationKind::Table);
+        assert_eq!(table.relkind, ClassKind::Table);
         assert_eq!(table.relowner, RoleId::from_stored(ALICE));
         assert_eq!(table.relownedby, None);
         assert_eq!(table.relacl, None);
@@ -4289,7 +4341,7 @@ mod tests {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
             engine_name: Some("t".to_string()),
-            kind: RelationKind::Table,
+            kind: ClassKind::Table,
             columns: ColumnNumbers::of_new_relation(2),
             index_expressions: Arc::default(),
         };
@@ -4379,7 +4431,7 @@ mod tests {
     #[test]
     fn owner_set_reads_back_the_owner_and_the_access_control_list() {
         let mut classes = table_and_sequence();
-        let acl = Acl::default_for(RelationKind::Table, role_oid(RoleId::from_stored(BOB)));
+        let acl = Acl::default_for(ClassKind::Table, role_oid(RoleId::from_stored(BOB)));
         let owner_set = OwnerSet { oid: TABLE_OID };
 
         let mut column_acls = ColumnAcls::default();
@@ -4424,7 +4476,7 @@ mod tests {
     fn acls_set_reads_back_the_access_control_lists() {
         let mut classes = table_and_sequence();
         let owner = role_oid(RoleId::from_stored(ALICE));
-        let acl = Acl::default_for(RelationKind::Table, owner);
+        let acl = Acl::default_for(ClassKind::Table, owner);
         let mut column_acls = ColumnAcls::default();
         column_acls.grant("a", PUBLIC_OID, Privileges::SELECT, owner);
         let acl_set = AclsSet {
@@ -4547,8 +4599,8 @@ mod tests {
     fn table_and_sequence() -> ClassCatalog {
         let mut classes = ClassCatalog::default();
         for (name, kind, oid) in [
-            ("t", RelationKind::Table, TABLE_OID),
-            ("s", RelationKind::Sequence, SEQUENCE_OID),
+            ("t", ClassKind::Table, TABLE_OID),
+            ("s", ClassKind::Sequence, SEQUENCE_OID),
         ] {
             ClassCreated {
                 namespace: NamespaceId::ROOT,

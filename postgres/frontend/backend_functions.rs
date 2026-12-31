@@ -4,6 +4,7 @@
 //! A port in `crate::functions` sees only its arguments and its
 //! [crate::functions::Session], so these live here, next to that state.
 
+use crate::classes::ClassKind;
 use crate::functions::arrayfuncs::construct_array;
 use crate::functions::datum;
 use crate::functions::error::{
@@ -12,7 +13,6 @@ use crate::functions::error::{
 };
 use crate::functions::session::CatalogLookup;
 use crate::functions::{Port, PortFn};
-use turso_core::ast::RelationKind;
 use turso_core::dialect::{CallContext, SequenceFunction, TableFuncRows};
 use turso_core::namespace::mangle_name;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
@@ -136,7 +136,7 @@ fn sequence_of_oid(classes: &ClassCatalog, oid: i64) -> Result<(NamespaceRef, St
         ));
     };
     let kind = match class.relkind {
-        RelationKind::Sequence => {
+        ClassKind::Sequence => {
             return Ok((
                 NamespaceRef {
                     database_id: MAIN_DB_ID,
@@ -145,10 +145,10 @@ fn sequence_of_oid(classes: &ClassCatalog, oid: i64) -> Result<(NamespaceRef, St
                 class.relname.clone(),
             ))
         }
-        RelationKind::Table => "tables",
-        RelationKind::View => "views",
-        RelationKind::MaterializedView => "materialized views",
-        RelationKind::Index => "indexes",
+        ClassKind::Table => "tables",
+        ClassKind::View => "views",
+        ClassKind::MaterializedView => "materialized views",
+        ClassKind::Index => "indexes",
     };
     Err(sqlstate_error(
         ERRCODE_WRONG_OBJECT_TYPE,
@@ -192,7 +192,7 @@ fn pg_get_sequence_data(
     let classes = class_catalog(&schema).expect("a database of the frontend has its relations");
     let sequence = classes.get_by_oid(oid).filter(|class| {
         // Needs SELECT. USAGE, which is enough for currval, is not enough here.
-        class.relkind == RelationKind::Sequence
+        class.relkind == ClassKind::Sequence
             && (conn.current_role_is_superuser()
                 || role_has_relation_privilege(
                     &schema,

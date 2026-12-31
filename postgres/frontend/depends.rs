@@ -60,7 +60,6 @@ use std::sync::Arc;
 
 use turso_core::CatalogApply;
 
-use turso_core::schema::RelationKind;
 use turso_core::Connection;
 use turso_pg_parser::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
@@ -931,13 +930,7 @@ pub(crate) fn relation_description(
         .classes
         .get_by_oid(relation)
         .expect("the relation has a class row");
-    let kind = match class.relkind {
-        RelationKind::Table => "table",
-        RelationKind::View => "view",
-        RelationKind::MaterializedView => "materialized view",
-        RelationKind::Index => "index",
-        RelationKind::Sequence => "sequence",
-    };
+    let kind = class.relkind.name();
     let session = crate::runtime::ConnectionSession::of(conn)?;
     let name = turso_pg_parser::quote_identifier(&class.relname);
     let oid = typing_oid(relation).expect("the oid of a class row is an oid");

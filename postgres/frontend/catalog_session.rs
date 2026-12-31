@@ -278,7 +278,7 @@ impl CatalogLookup for CatalogSession {
             None => crate::catalog::BUILTIN_CATALOGS
                 .iter()
                 .find(|&&(oid, _, _, _)| oid == i64::from(relid))
-                .map(|&(_, _, kind, _)| kind),
+                .map(|&(_, _, kind, _)| kind.into()),
         };
         Ok(kind.map(crate::classes::relkind_letter))
     }
