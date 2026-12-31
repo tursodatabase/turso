@@ -1644,6 +1644,25 @@ expect {
     1|1|5
 }
 
+# SQLite's parser also takes a call of sqlite_version() or sqlite_source_id()
+# for a constant, as of a date and time function (SQLITE_FUNC_SLOCHNG). So `a
+# IN (sqlite_version())` is the equality `a = +sqlite_version()`, and the term
+# `a IN (p)` with the alias `p` of such a call matches no column of the first
+# SELECT.
+test compound-order-by-in-list-of-sqlite-version-is-an-equality {
+    SELECT sqlite_version() = sqlite_version() AS p, a IN (sqlite_version()), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 1, 9, a IN (p) FROM (SELECT 1 AS a, 0 AS p) ORDER BY a IN (p);
+    SELECT a IN (sqlite_version()) FROM (SELECT 1 AS a) UNION ALL SELECT 2 ORDER BY a = +sqlite_version();
+    SELECT a IN (sqlite_source_id()) FROM (SELECT 1 AS a) UNION ALL SELECT 2 ORDER BY a = +sqlite_source_id();
+}
+expect {
+    1|9|0
+    1|0|5
+    0
+    2
+    0
+    2
+}
+
 test compound-order-by-in-list-of-a-call-that-is-not-constant-matches-no-equality {
     SELECT a IN (random()), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +random();
 }
