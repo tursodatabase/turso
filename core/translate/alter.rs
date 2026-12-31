@@ -986,8 +986,18 @@ pub(super) fn translate_alter_table(
                 }
             }
             for c in &col_def.constraints {
-                if let ast::ColumnConstraint::Default(expr) = &c.constraint {
-                    validate_default_expr(expr, &col_def)?;
+                match &c.constraint {
+                    ast::ColumnConstraint::Default(expr) => validate_default_expr(expr, &col_def)?,
+                    // Column::from_definition accepts the collation names of the schema of a
+                    // database file, which are more than new SQL accepts.
+                    ast::ColumnConstraint::Collate { collation_name }
+                        if !resolver.typing.has_typer() =>
+                    {
+                        resolver
+                            .catalog
+                            .resolve_collation(collation_name.as_str())?;
+                    }
+                    _ => {}
                 }
             }
             let constraints = col_def.constraints.clone();

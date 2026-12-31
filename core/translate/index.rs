@@ -1303,7 +1303,8 @@ fn resolve_text_collation(
 ) -> crate::Result<TextCollation> {
     let collation = match resolver {
         Some(resolver) => resolver.resolve_collation(name.as_str())?,
-        None => TextCollation::new(name.as_str())?,
+        // No resolver: the index is read from the schema of a database file.
+        None => TextCollation::from_schema(name.as_str())?,
     };
     if collation.is_custom() {
         crate::bail_parse_error!("custom collations are not supported in indexes");

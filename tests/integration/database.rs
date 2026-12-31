@@ -268,6 +268,40 @@ fn test_open_refuses_file_with_postgres_table() {
     assert_that!(msg).contains("malformed database schema");
 }
 
+/// Older versions of Turso accepted `COLLATE foo` in new SQL, because `foo`
+/// has the form of a language code, and stored it in the schema. Such a file
+/// must still open, although new SQL now refuses the name.
+#[test]
+fn test_open_file_with_stored_unknown_language_collation() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("unknown_language_collation.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(x TEXT);
+             CREATE INDEX i ON t(x);
+             INSERT INTO t VALUES ('b'), ('a');
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t(x TEXT COLLATE foo)'
+              WHERE name = 't';
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX i ON t(x COLLATE zz)'
+              WHERE name = 'i';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = open_plain_file(&path).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT x FROM t ORDER BY x");
+    assert_that!(rows).is_equal_to(vec![("a".to_string(),), ("b".to_string(),)]);
+    let err = conn
+        .execute("CREATE TABLE u(y TEXT COLLATE foo)")
+        .expect_err("new SQL must refuse an unknown collation name");
+    assert_that!(err.to_string()).contains("no such collation sequence: foo");
+}
+
 /// A file whose schema stores a generated column that CREATE TABLE refuses,
 /// written by SQLite with writable_schema. SQLite refuses the schema, so
 /// Turso must not compute the column.

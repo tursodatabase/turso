@@ -213,7 +213,7 @@ Specifies the collation sequence used for text comparisons and sorting on the co
 | `NOCASE` | Case-insensitive comparison for ASCII characters |
 | `RTRIM` | Like `BINARY`, but ignores trailing spaces |
 
-Turso also resolves locale-aware collations and custom collations registered on the connection. An unknown collation name now raises a `no such collation sequence` error rather than being silently ignored.
+Turso also resolves locale-aware collations and custom collations registered on the connection. An unknown collation name now raises a `no such collation sequence` error rather than being silently ignored. A locale collation, such as `COLLATE 'fr-FR'` or `COLLATE en`, must name a language that ICU knows. A name such as `foo` has the form of a language code but names no language, so it raises this error too. A database file whose schema already has such a name still opens.
 
 ```sql
 CREATE TABLE contacts (
