@@ -200,3 +200,54 @@ test unknown-column-in-the-column-list-before-the-values {
 expect error {
     column "nosuch" of relation "t" does not exist
 }
+
+# PostgreSQL converts the values of a row before it reads the next row.
+@setup tables
+test more-values-than-columns-in-the-first-of-two-rows {
+    INSERT INTO t (a) VALUES (true, 2), (3, 4);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+# PostgreSQL refuses a value for a generated or identity column after it binds the statement.
+setup generated {
+    CREATE TABLE g (a int UNIQUE, b int GENERATED ALWAYS AS (a + 1) STORED, i int GENERATED ALWAYS AS IDENTITY);
+}
+
+@setup generated
+test returning-is-bound-before-a-value-for-a-generated-column-is-refused {
+    INSERT INTO g (a, b) VALUES (1, 2) RETURNING in_returning;
+}
+@sqlstate 42703
+expect error {
+    column "in_returning" does not exist
+}
+
+@setup generated
+test returning-is-bound-before-a-value-for-an-identity-column-is-refused {
+    INSERT INTO g (a, i) SELECT 1, 2 RETURNING in_returning;
+}
+@sqlstate 42703
+expect error {
+    column "in_returning" does not exist
+}
+
+@setup generated
+test on-conflict-is-bound-before-a-value-for-a-generated-column-is-refused {
+    INSERT INTO g (a, b) VALUES (1, 2) ON CONFLICT (in_target) DO NOTHING;
+}
+@sqlstate 42703
+expect error {
+    column "in_target" does not exist
+}
+
+@setup generated
+test value-for-a-generated-column-is-refused-when-the-rest-is-valid {
+    INSERT INTO g (a, b) VALUES (1, 2) ON CONFLICT (a) DO NOTHING RETURNING a;
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "b"
+}

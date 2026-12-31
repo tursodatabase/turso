@@ -167,13 +167,13 @@ setup private_tables {
     CREATE TABLE ws_private (a int);
     CREATE TABLE ws_partly_private (a int, b int);
     INSERT INTO ws_partly_private VALUES (1, 2);
-    CREATE ROLE ws_reader;
-    GRANT SELECT (a) ON ws_partly_private TO ws_reader;
 }
 
 @setup private_tables
 test unused-with-query-that-reads-a-private-table {
-    SET ROLE ws_reader;
+    CREATE ROLE ws_reader_1;
+    GRANT SELECT (a) ON ws_partly_private TO ws_reader_1;
+    SET ROLE ws_reader_1;
     WITH c AS (SELECT a FROM ws_private) SELECT 1;
 }
 expect {
@@ -182,10 +182,55 @@ expect {
 
 @setup private_tables
 test unused-with-query-that-reads-a-private-column-of-the-query-around-it {
-    SET ROLE ws_reader;
+    CREATE ROLE ws_reader_2;
+    GRANT SELECT (a) ON ws_partly_private TO ws_reader_2;
+    SET ROLE ws_reader_2;
     SELECT (WITH c AS (SELECT ws_partly_private.b) SELECT 1) FROM ws_partly_private;
 }
 @sqlstate 42501
 expect error {
     permission denied for table ws_partly_private
+}
+
+# Each use of a WITH query reads the tables of the query around its WITH clause, also a use in a
+# query with an aggregate.
+@setup tables
+test with-query-of-a-correlated-subquery-used-more-than-once {
+    SELECT a, (WITH c AS (SELECT wy.a * 10 AS x) SELECT x + (SELECT x + 1 FROM c) + (SELECT count(*) FROM c p, c q) FROM c) FROM wy ORDER BY a;
+    SELECT (WITH c AS (SELECT wy.a AS x) SELECT sum((SELECT x FROM c)) + sum((SELECT x FROM c)) FROM wb) FROM wy ORDER BY 1;
+}
+expect {
+    1|22
+    2|42
+    2
+    4
+}
+
+@setup private_tables
+test used-with-query-next-to-an-unused-one-that-reads-a-private-table {
+    CREATE ROLE ws_reader_3;
+    GRANT SELECT (a) ON ws_partly_private TO ws_reader_3;
+    SET ROLE ws_reader_3;
+    WITH unused AS (SELECT a FROM ws_private), used AS (SELECT a FROM ws_partly_private) SELECT a FROM used;
+    WITH c AS (SELECT a FROM ws_private), d AS (SELECT a FROM c) SELECT 1;
+    WITH d AS (WITH c AS (SELECT a FROM ws_private) SELECT 1 AS id) SELECT id FROM d;
+}
+expect {
+    1
+    1
+    1
+}
+
+# PostgreSQL checks the tables of a WITH query where a query reads it.
+@setup private_tables
+test private-table-read-before-the-with-query-is-named-first {
+    CREATE TABLE ws_before (a int);
+    CREATE ROLE ws_reader_4;
+    GRANT SELECT (a) ON ws_partly_private TO ws_reader_4;
+    SET ROLE ws_reader_4;
+    WITH c AS (SELECT a FROM ws_private) SELECT (SELECT a FROM ws_before), (SELECT a FROM c);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ws_before
 }

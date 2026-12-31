@@ -939,3 +939,45 @@ test on-names-and-in-its-type-error {
 expect error {
     argument of AND must be type boolean, not type integer
 }
+
+test parameter-typed-by-on-before-an-item-after-a-comma {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS SELECT s.x FROM pt JOIN pu ON pt.a = $1, (SELECT concat($1, 'y') AS x) s;
+    EXECUTE p(3);
+}
+expect {
+    3y
+}
+
+test on-names-a-table-of-a-later-join {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    SELECT * FROM pt JOIN pu ON c.a = 1 JOIN pt c ON true;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "c"
+}
+
+# The first use of a CTE keeps the types that the WITH clause gave. A second use has them too.
+test parameter-typed-by-a-cte-with-two-uses {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    PREPARE p AS WITH c AS (SELECT a FROM pt WHERE a = $1) SELECT concat($1, 'x'), (SELECT a FROM c), x.a + y.a FROM c x, c y;
+    EXECUTE p(3);
+}
+expect {
+    3x|3|6
+}
+
+test parameter-typed-by-a-cte-that-no-query-uses {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    PREPARE p AS WITH c AS (SELECT a FROM pt WHERE a = $1) SELECT concat($1, 'x');
+    EXECUTE p(3);
+}
+expect {
+    3x
+}
