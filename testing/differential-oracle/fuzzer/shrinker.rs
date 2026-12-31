@@ -1531,9 +1531,15 @@ pub(crate) mod tests {
              ALTER TABLE t ADD d;\n\
              INSERT INTO t VALUES (NULL, X'', 0, 1);\n",
         );
+        // A WITH clause that the INSERT does not use goes first.
+        let with = shrunk(
+            "CREATE TABLE t (a, b, c);\n\
+             WITH x AS (SELECT 1), y (z) AS (SELECT 2) INSERT INTO t VALUES (NULL, X'', 0);\n",
+        );
         assert_eq!(three, "CREATE TABLE t(b);\nINSERT INTO t VALUES (X'');\n");
         assert_eq!(five, three);
         assert_eq!(added, three);
+        assert_eq!(with, three);
     }
 
     #[test]

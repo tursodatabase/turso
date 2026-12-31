@@ -208,8 +208,8 @@ pub(crate) fn structural_edits(tokens: &[Token], values: &[Token]) -> Vec<Edit> 
     edits
 }
 
-/// Candidates that delete a part of the statement: a list item, a clause,
-/// a bracket group, or one to three tokens.
+/// Candidates that delete a part of the statement: a clause, the WITH
+/// clause in front, a list item, a bracket group, or one to three tokens.
 fn deletions(tokens: &[Token]) -> Vec<Edit> {
     let nesting = Nesting::of(tokens);
     let mut candidates = Vec::new();
@@ -242,6 +242,18 @@ fn deletions(tokens: &[Token]) -> Vec<Edit> {
                 break;
             }
             end += 1;
+        }
+    }
+
+    // The WITH clause in front of the statement, up to the keyword that
+    // starts the statement itself. A write often does not use it.
+    const STATEMENT_STARTS: &[&str] =
+        &["SELECT", "VALUES", "INSERT", "REPLACE", "UPDATE", "DELETE"];
+    if tokens.first().is_some_and(|token| token.is_keyword("WITH")) {
+        let start = (1..tokens.len())
+            .find(|&at| nesting.depth(at) == 0 && is_one_of(&tokens[at], STATEMENT_STARTS));
+        if let Some(start) = start {
+            delete(0, start);
         }
     }
 
