@@ -31,10 +31,14 @@ pub struct NameFacts {
     /// PostgreSQL fails with 42703.
     pub qualified_column_uses_nearest_table_only: bool,
 
-    /// Whether the ON, USING or NATURAL condition of a join can name only the tables since the
-    /// last comma in FROM. Example: `SELECT * FROM a, b JOIN c ON a.x = c.x` works in SQLite.
-    /// PostgreSQL fails, because JOIN binds tighter than a comma there.
-    pub join_condition_reads_only_tables_since_comma: bool,
+    /// Whether the condition of a join is bound at its join in FROM, before the FROM items to its
+    /// right. Then it can name only the tables that the join combines, which are those since the
+    /// last comma. Example: `SELECT * FROM a, b JOIN c ON a.x = c.x` fails in PostgreSQL. SQLite
+    /// binds ON as a part of WHERE, so it can name each table of FROM. The order also decides
+    /// which use of a parameter types it. Example: in
+    /// `SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1`, PostgreSQL gives `$1` the type of
+    /// `t.a`.
+    pub binds_join_condition_at_join: bool,
 
     /// Whether RETURNING names the written row by the table name of the target, not by its
     /// alias. Example: `DELETE FROM t AS x RETURNING t.a` works in SQLite and `x.a` fails. In
@@ -42,11 +46,14 @@ pub struct NameFacts {
     /// `main.t.a`, fails too.
     pub returning_uses_table_name: bool,
 
-    /// Whether the body of a CTE can name the columns of the queries around the FROM clause
-    /// that uses the CTE. Example: in `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t`,
-    /// the body reads `t.a` in SQLite. PostgreSQL fails with 42703, because the body sees only
-    /// the queries around the query that has the WITH clause.
-    pub cte_body_sees_queries_around_its_use: bool,
+    /// Whether a CTE is bound at its WITH clause, before the query that uses it, and also when no
+    /// query uses it. Then its body sees only the queries around the query that has the WITH
+    /// clause. Example: `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` fails with 42703
+    /// in PostgreSQL. SQLite binds a CTE where a FROM clause names it, so there the body reads
+    /// `t.a`. The order also decides which use of a parameter types it. Example: in
+    /// `WITH c AS (SELECT a FROM t WHERE a = $1) SELECT concat($1, 'x'), (SELECT a FROM c)`,
+    /// PostgreSQL gives `$1` the type of `t.a`.
+    pub binds_ctes_at_with_clause: bool,
 
     /// Whether a WITH query without RECURSIVE sees its own name and later names.
     /// Example: `WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3)
@@ -272,9 +279,9 @@ pub struct SchemaFacts {
 pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: false,
-        join_condition_reads_only_tables_since_comma: false,
+        binds_join_condition_at_join: false,
         returning_uses_table_name: true,
-        cte_body_sees_queries_around_its_use: true,
+        binds_ctes_at_with_clause: false,
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
@@ -302,8 +309,8 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     writes: WriteFacts {
         update_clause_order: [
             UpdateClause::Set,
-            UpdateClause::Returning,
             UpdateClause::Where,
+            UpdateClause::Returning,
         ],
         update_from_set_computes_aggregates: true,
         upsert_rejects_row_written_by_same_statement: false,

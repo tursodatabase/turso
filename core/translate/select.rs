@@ -8,7 +8,7 @@ use super::plan::{
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
+use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases, ResultListUse};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -59,13 +59,29 @@ pub(super) fn translate_select(
         query_destination,
         connection,
         root,
-        false,
+        QueryUse::Query,
     )?;
     compile_query(query, resolver, program, connection)
 }
 
-/// Finds the target column of the INSERT value at a position. None for a value with no column.
-pub(super) type InsertTargetColumn<'a, 'c> = &'a dyn Fn(usize) -> Option<&'c Column>;
+/// What reads the result columns of a query. It gives a type to a column that has none, such as
+/// the `NULL` in `SELECT NULL`.
+#[derive(Clone, Copy)]
+pub(super) enum QueryUse<'a, 'c> {
+    /// See [ResultListUse::Query].
+    Query,
+    /// See [ResultListUse::SetOperationInput].
+    SetOperationInput,
+    /// See [ResultListUse::SetOperationArm].
+    SetOperationArm,
+    /// An INSERT stores the rows. Binding converts each value to the type of its column.
+    InsertSource(InsertTargetColumn<'a, 'c>),
+}
+
+/// Finds the column that an INSERT value goes to, from the number of values in a row and the
+/// position of the value. None for a value with no column, such as a rowid. Fails when the INSERT
+/// does not take that number of values.
+pub(super) type InsertTargetColumn<'a, 'c> = &'a dyn Fn(usize, usize) -> Result<Option<&'c Column>>;
 
 /// A SELECT whose names are bound and whose execution plan is pending.
 pub(super) struct BoundQuery {
@@ -80,7 +96,7 @@ pub(super) fn bind_query(
     destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     start: &BindScope,
-    is_insert_source: bool,
+    query_use: QueryUse<'_, '_>,
 ) -> Result<BoundQuery> {
     let plan = bind_select_arms(
         select.body.select,
@@ -94,11 +110,7 @@ pub(super) fn bind_query(
         start,
         destination,
         connection,
-        if is_insert_source {
-            crate::dialect::ResultListUse::InsertSource
-        } else {
-            crate::dialect::ResultListUse::Query
-        },
+        query_use,
     )?;
     Ok(BoundQuery { plan })
 }
@@ -141,15 +153,8 @@ pub(super) fn assign_insert_source(
         bound_clauses,
         ..
     } = &mut **select;
-    let assign = |value: &mut ast::Expr, position: usize| {
-        typing.assign_insert_value(value, target_column(position), Some(&*table_references))
-    };
+    // [bind_values_row] converted the values of each row.
     if !values.is_empty() {
-        for row in values.iter_mut() {
-            for (position, value) in row.iter_mut().enumerate() {
-                assign(value, position)?;
-            }
-        }
         return Ok(());
     }
     if bound_clauses
@@ -161,8 +166,10 @@ pub(super) fn assign_insert_source(
             "an INSERT whose source is a SELECT DISTINCT",
         ));
     }
+    let num_columns = result_columns.len();
     for (position, column) in result_columns.iter_mut().enumerate() {
-        assign(&mut column.expr, position)?;
+        let target = target_column(num_columns, position)?;
+        typing.assign_insert_value(&mut column.expr, target, Some(&*table_references))?;
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
     Ok(())
@@ -320,7 +327,7 @@ pub(super) fn bind_select(
         start,
         query_destination,
         connection,
-        crate::dialect::ResultListUse::Query,
+        QueryUse::Query,
     )
 }
 
@@ -343,14 +350,13 @@ pub(super) fn bind_select_arms(
     start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
-    result_list_use: crate::dialect::ResultListUse,
+    query_use: QueryUse<'_, '_>,
 ) -> Result<Plan> {
-    let is_insert_source = result_list_use == crate::dialect::ResultListUse::InsertSource;
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
     let cte_scope = with
-        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, resolver, binder))
+        .map(|with| CteScope::new(with, start, outer_query_refs, resolver, binder, connection))
         .transpose()?;
     let scope = BindScope {
         parent: start.parent,
@@ -361,7 +367,7 @@ pub(super) fn bind_select_arms(
     // copy of the next arm in this frame and in the frame of
     // bind_compound_select while the arms are bound.
     let compound_arms = compound_arms.into_iter();
-    let plan = if compound_arms.len() == 0 {
+    let mut plan = if compound_arms.len() == 0 {
         let mut select = bind_select_arm(
             first_arm,
             resolver,
@@ -372,7 +378,7 @@ pub(super) fn bind_select_arms(
             outer_query_refs,
             query_destination,
             connection,
-            is_insert_source,
+            query_use,
         )?;
         // A VALUES list already has its column types.
         if select.values.is_empty() {
@@ -398,7 +404,12 @@ pub(super) fn bind_select_arms(
                 // their types later from the target column or from the other term.
                 _ => resolver.typing.finish_result_list(
                     &mut select.result_columns,
-                    result_list_use,
+                    match query_use {
+                        QueryUse::Query => ResultListUse::Query,
+                        QueryUse::SetOperationInput => ResultListUse::SetOperationInput,
+                        QueryUse::SetOperationArm => ResultListUse::SetOperationArm,
+                        QueryUse::InsertSource(_) => ResultListUse::InsertSource,
+                    },
                     &select.table_references,
                 )?,
             }
@@ -427,6 +438,11 @@ pub(super) fn bind_select_arms(
             connection,
         )?
     };
+    if let QueryUse::InsertSource(target_column) = query_use {
+        resolver
+            .typing
+            .assign_insert_source(&mut plan, target_column)?;
+    }
     Ok(plan)
 }
 
@@ -456,7 +472,7 @@ fn bind_first_compound_arm(
             outer_query_refs,
             query_destination.clone(),
             connection,
-            false,
+            QueryUse::SetOperationArm,
         )
     })
 }
@@ -499,7 +515,7 @@ fn bind_compound_select(
                 outer_query_refs,
                 query_destination.clone(),
                 connection,
-                false,
+                QueryUse::SetOperationArm,
             )
         })?;
     }
@@ -600,7 +616,7 @@ fn bind_select_arm(
     outer_query_refs: &[OuterQueryReference],
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    query_use: QueryUse<'_, '_>,
 ) -> Result<Box<SelectPlan>> {
     match select {
         ast::OneSelect::Select {
@@ -622,10 +638,17 @@ fn bind_select_arm(
                 query_destination,
                 outer_query_refs,
             );
+            let on_scope = BindScope {
+                clause: SubqueryOrigin::SelectWhere,
+                query: Some(&head.query),
+                allows_aggregates: true,
+                ..*scope
+            };
             head.columns = expand_select(
                 std::mem::take(&mut head.columns),
                 from,
                 scope,
+                &on_scope,
                 &mut head.table_references,
                 &mut head.where_predicates,
                 &mut head.vtab_predicates,
@@ -646,7 +669,7 @@ fn bind_select_arm(
             resolver,
             binder,
             connection,
-            is_insert_source,
+            query_use,
         ),
     }
 }
@@ -664,6 +687,7 @@ struct SelectHead {
     limit: Option<ast::Limit>,
     order_by: Vec<ast::SortedColumn>,
     query_destination: QueryDestination,
+    query: QueryBindContext,
 }
 
 /// Makes the [SelectHead] that the FROM clause of a SELECT core is planned
@@ -698,6 +722,7 @@ fn prepare_select_head(
         limit,
         order_by,
         query_destination,
+        query: QueryBindContext::default(),
     })
 }
 
@@ -727,6 +752,7 @@ fn bind_expanded_select(
         limit,
         order_by,
         query_destination,
+        query,
     } = *head;
     let result_columns = Vec::with_capacity(columns.len());
     let mut plan = SelectPlan {
@@ -792,8 +818,8 @@ fn bind_expanded_select(
             .catalog
             .dialect
             .exists_drops_result_columns(&exists_query);
-    let named_windows = bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
-    let query = QueryBindContext::select(named_windows);
+    query.windows.borrow_mut().1 =
+        bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
     let outer_scope = scope;
     let scope = &BindScope {
         query: Some(&query),
@@ -920,15 +946,17 @@ fn bind_select_clauses(
             allows_aggregates,
             ..*scope
         };
-        bind_join_conditions(
-            &mut plan.where_clause,
-            &mut plan.table_references,
-            &plan.result_columns,
-            &where_scope,
-            resolver,
-            binder,
-            connection,
-        )?;
+        if !resolver.facts().names.binds_join_condition_at_join {
+            bind_join_conditions(
+                &mut plan.where_clause,
+                &mut plan.table_references,
+                &plan.result_columns,
+                &where_scope,
+                resolver,
+                binder,
+                connection,
+            )?;
+        }
         let names = clause_visibility(resolver, ClauseKind::Where, false, &plan.result_columns);
         let where_scope = BindScope {
             aliases: names.aliases,
@@ -1002,45 +1030,6 @@ fn bind_select_clauses(
         {
             crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
-        if let Some(group_by) = &mut group_by {
-            for expr in group_by.exprs.iter_mut() {
-                let is_copy = replace_column_number_with_copy_of_column_expr(
-                    expr,
-                    &plan.result_columns,
-                    "GROUP BY",
-                    &*resolver.catalog.dialect,
-                )?;
-                if is_copy {
-                    complete_copy_of_result_column(expr, &plan, resolver)?;
-                    crate::translate::expr::check_result_column_reads_no_aggregate(expr, &query)?;
-                } else {
-                    let names = clause_visibility(
-                        resolver,
-                        ClauseKind::GroupBy,
-                        bare_name(expr).is_some(),
-                        &plan.result_columns,
-                    );
-                    bind_names_and_subqueries(
-                        expr,
-                        Some(&mut plan.table_references),
-                        &BindScope {
-                            clause: SubqueryOrigin::SelectGroupBy,
-                            completion: crate::translate::expr::FinishMode::Place(
-                                crate::dialect::ExprClauseKind::SortOrGroup,
-                            ),
-                            aliases: names.aliases,
-                            alias_is_result_column: names.alias_is_result_column,
-                            hides_enclosing_queries: names.hides_enclosing_queries,
-                            ..*scope
-                        },
-                        resolver,
-                        binder,
-                        connection,
-                    )?;
-                }
-            }
-        }
-
         aggregates_before_order_by = query.aggregates.borrow().len();
         // Like SQLite's sqlite3Select, only an aggregate query computes the
         // aggregates of its ORDER BY (select.c, sqlite3ExprAnalyzeAggList).
@@ -1068,6 +1057,12 @@ fn bind_select_clauses(
             )?;
             key.push((o.expr, o.order.unwrap_or(ast::SortOrder::Asc), o.nulls));
             order_by_errors.push(order_by_codegen_error.take());
+        }
+        // SQLite and PostgreSQL bind GROUP BY after ORDER BY.
+        if let Some(group_by) = &mut group_by {
+            bind_group_by(
+                group_by, &mut plan, &query, scope, resolver, binder, connection,
+            )?;
         }
         if let Some(ast::SelectDistinctness::DistinctOn(distinct_on)) = &mut distinctness {
             for expr in distinct_on.iter_mut() {
@@ -1548,6 +1543,56 @@ pub(super) fn plan_bound_select(
     Ok(())
 }
 
+/// Binds the terms of GROUP BY.
+#[inline(never)]
+fn bind_group_by(
+    group_by: &mut ast::GroupBy,
+    plan: &mut SelectPlan,
+    query: &QueryBindContext,
+    scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    for expr in group_by.exprs.iter_mut() {
+        let is_copy = replace_column_number_with_copy_of_column_expr(
+            expr,
+            &plan.result_columns,
+            "GROUP BY",
+            &*resolver.catalog.dialect,
+        )?;
+        if is_copy {
+            complete_copy_of_result_column(expr, plan, resolver)?;
+            crate::translate::expr::check_result_column_reads_no_aggregate(expr, query)?;
+        } else {
+            let names = clause_visibility(
+                resolver,
+                ClauseKind::GroupBy,
+                bare_name(expr).is_some(),
+                &plan.result_columns,
+            );
+            bind_names_and_subqueries(
+                expr,
+                Some(&mut plan.table_references),
+                &BindScope {
+                    clause: SubqueryOrigin::SelectGroupBy,
+                    completion: crate::translate::expr::FinishMode::Place(
+                        crate::dialect::ExprClauseKind::SortOrGroup,
+                    ),
+                    aliases: names.aliases,
+                    alias_is_result_column: names.alias_is_result_column,
+                    hides_enclosing_queries: names.hides_enclosing_queries,
+                    ..*scope
+                },
+                resolver,
+                binder,
+                connection,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Binds the result columns `columns` of `plan` and adds them to it.
 ///
 /// [bind_expanded_select] is on the stack one time for each level of nested
@@ -1904,14 +1949,9 @@ fn bind_values(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    query_use: QueryUse<'_, '_>,
 ) -> Result<Box<SelectPlan>> {
-    if !order_by.is_empty() {
-        crate::bail_parse_error!("ORDER BY clause is not allowed with VALUES clause");
-    }
-    if limit.is_some() {
-        crate::bail_parse_error!("LIMIT clause is not allowed with VALUES clause");
-    }
+    check_values_has_no_order_or_limit(&order_by, limit.as_ref())?;
     let len = values[0].len();
     if len > crate::types::MAX_COLUMN {
         crate::bail_parse_error!("too many columns in result set");
@@ -1932,6 +1972,10 @@ fn bind_values(
 
     let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
 
+    let insert_target = match query_use {
+        QueryUse::InsertSource(target_column) => Some(target_column),
+        QueryUse::Query | QueryUse::SetOperationInput | QueryUse::SetOperationArm => None,
+    };
     let mut non_from_clause_subqueries = vec![];
     bind_subqueries_from_values(
         binder,
@@ -1939,13 +1983,14 @@ fn bind_values(
         &mut table_references,
         &mut values,
         scope,
+        insert_target,
         resolver,
         connection,
     )?;
 
     // A column's values get one common type. An INSERT converts each value to its target
     // column instead.
-    if !is_insert_source {
+    if insert_target.is_none() {
         resolver.typing.unify_values_columns(
             &mut values,
             &mut result_columns,
@@ -1980,6 +2025,20 @@ fn bind_values(
     validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;
 
     Ok(Box::new(plan))
+}
+
+/// Refuses ORDER BY and LIMIT after VALUES, which the parser accepts and SQLite does not.
+pub(super) fn check_values_has_no_order_or_limit(
+    order_by: &[ast::SortedColumn],
+    limit: Option<&ast::Limit>,
+) -> Result<()> {
+    if !order_by.is_empty() {
+        crate::bail_parse_error!("ORDER BY clause is not allowed with VALUES clause");
+    }
+    if limit.is_some() {
+        crate::bail_parse_error!("LIMIT clause is not allowed with VALUES clause");
+    }
+    Ok(())
 }
 
 pub(super) fn first_aggregate_without_over_clause<'a>(

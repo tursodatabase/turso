@@ -6,6 +6,7 @@
 //! is the part of a PostgreSQL `transform*` function that runs after the children.
 
 use std::cmp::Ordering;
+use std::num::NonZeroU32;
 
 use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
@@ -951,41 +952,55 @@ impl ParseState<'_> {
         // keeps its first resolution, even if a parameter now has a type. Typing the
         // operand's syntax again replaces this.
         let (mut left, mut right) = (left.clone(), right.clone());
-        self.refresh_params(&mut left);
-        self.refresh_params(&mut right);
+        for operand in [&mut left, &mut right] {
+            self.refresh_coerced_param(operand);
+            self.refresh_params(operand);
+        }
         self.transform_a_expr_op(&OperatorName::unqualified(opname), Some(left), right)
     }
 
-    /// Sets on each untyped parameter node the type that the statement found for it since.
+    /// Sets on each untyped parameter node inside `expr` the type that the statement found for it
+    /// since. The use in the first copy of `expr` stays untyped, so `($1 IS NULL) BETWEEN true AND
+    /// $1 = 1` still fails.
     fn refresh_params(&self, expr: &mut Expr) {
-        self.refresh_coerced_param(expr);
         let mut visit = |child: &mut Expr| -> Result<()> {
+            self.set_found_type(child);
             self.refresh_params(child);
             Ok(())
         };
         for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
     }
 
-    /// [ParseState::refresh_params] for a parameter that `coerce_type` changes in place.
-    fn refresh_coerced_param(&self, expr: &mut Expr) {
+    /// Gives `expr`, a parameter that `coerce_type` changes in place, the type that the statement
+    /// found for it since.
+    fn refresh_coerced_param(&mut self, expr: &mut Expr) {
+        let untyped_use = self.set_found_type(expr);
+        self.params.remove_untyped_use(untyped_use);
+    }
+
+    /// Sets the type that the statement found for the untyped parameter `expr`. Returns the
+    /// number of the use that has a type now.
+    fn set_found_type(&self, expr: &mut Expr) -> Option<NonZeroU32> {
         let Expr::Typed(node) = expr else {
-            return;
+            return None;
         };
         match &mut **node {
             Typed::Param {
                 parameter,
                 ty,
                 collation,
+                untyped_use,
             } if ty.id.0 == UNKNOWNOID => {
-                let paramno = parameter.index.get() as usize;
-                let known = self.params.types[paramno - 1];
-                if known != UNKNOWNOID {
-                    *ty = dialect_type(known, -1);
-                    *collation = CollationId(self.get_typcollation(known));
+                let known = self.params.types[parameter.index.get() as usize - 1];
+                if known == UNKNOWNOID {
+                    return None;
                 }
+                *ty = dialect_type(known, -1);
+                *collation = CollationId(self.get_typcollation(known));
+                untyped_use.take()
             }
-            Typed::Collate { arg, .. } => self.refresh_coerced_param(arg),
-            _ => {}
+            Typed::Collate { arg, .. } => self.set_found_type(arg),
+            _ => None,
         }
     }
 

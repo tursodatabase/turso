@@ -8,8 +8,9 @@
 //! - `*` and `table.*` become one result column for each table column.
 //!
 //! The subqueries, views and CTEs of the FROM clause are bound here with
-//! [bind_select]. The ON terms become WHERE terms here, and their
-//! names are bound later with the other clauses of the SELECT core.
+//! [bind_select]. The ON terms become WHERE terms here. Their names are bound
+//! here too, or later with the other clauses of the SELECT core: see
+//! [crate::dialect::NameFacts::binds_join_condition_at_join].
 
 use crate::namespace::NamespaceRef;
 use crate::sync::{Arc, Mutex};
@@ -29,8 +30,8 @@ use super::{
         OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
         SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
     },
-    planner::{break_predicate_at_and_boundaries, parse_limit},
-    select::{bind_select, bind_select_arms},
+    planner::{bind_join_conditions, break_predicate_at_and_boundaries, parse_limit},
+    select::{bind_select, bind_select_arms, QueryUse},
 };
 use crate::ast::{
     self, As, Expr, FromClause, JoinType, Materialized, QualifiedName, ResultColumn, Select,
@@ -61,7 +62,8 @@ use std::cell::{Cell, RefCell};
 /// with each `*` and `table.*` replaced by bound columns, which have their
 /// output names as aliases.
 ///
-/// `scope` is the scope of the SELECT core. The subqueries, views and CTEs of
+/// `scope` is the scope of the SELECT core, and `on_scope` is the scope of its
+/// ON clauses. The subqueries, views and CTEs of
 /// the FROM clause are bound in the scope that encloses the SELECT core, as
 /// in SQLite, where they are resolved with the NameContext of the outer query.
 ///
@@ -76,6 +78,7 @@ pub(super) fn expand_select(
     columns: Vec<ResultColumn>,
     from: Option<FromClause>,
     scope: &BindScope,
+    on_scope: &BindScope,
     table_references: &mut TableReferences,
     where_predicates: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
@@ -94,16 +97,13 @@ pub(super) fn expand_select(
         crate::bail_parse_error!("no tables specified");
     }
 
-    let from_scope = BindScope {
-        ctes: scope.ctes,
-        nested_from_clause: true,
-        ..scope.parent.copied().unwrap_or_else(|| scope.root())
-    };
+    let from_scope = scope.from_clause();
     parse_from(
         from,
         resolver,
         binder,
         &from_scope,
+        on_scope,
         where_predicates,
         vtab_predicates,
         table_references,
@@ -117,6 +117,8 @@ pub(super) fn expand_select(
 
 /// Adds the tables of `from` to `table_references`. `from_scope` is the scope
 /// that the subqueries, views and CTEs of the FROM clause are bound in.
+/// `on_scope` is the scope of the ON clauses, which are bound here only when
+/// [crate::dialect::NameFacts::binds_join_condition_at_join] is set.
 #[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub(super) fn parse_from(
@@ -124,6 +126,7 @@ pub(super) fn parse_from(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     from_scope: &BindScope,
+    on_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
@@ -159,6 +162,7 @@ pub(super) fn parse_from(
         resolver,
         binder,
         from_scope,
+        on_scope,
         out_where_clause,
         vtab_predicates,
         table_references,
@@ -207,6 +211,7 @@ fn parse_joins(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     from_scope: &BindScope,
+    on_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
@@ -223,6 +228,7 @@ fn parse_joins(
             resolver,
             binder,
             from_scope,
+            on_scope,
             out_where_clause,
             vtab_predicates,
             table_references,
@@ -243,9 +249,19 @@ pub(crate) struct CteScope<'a> {
     /// See [crate::dialect::NameFacts::plain_with_query_sees_itself_and_later_queries].
     bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
-    /// The tables of the queries around the query that has the WITH clause.
-    /// See [crate::dialect::NameFacts::cte_body_sees_queries_around_its_use].
-    outer_tables: Vec<TableInternalId>,
+    /// Where each body is bound. None in a dialect that binds a body where a FROM clause names
+    /// the CTE.
+    with_clause: Option<Box<WithClausePlace<'a>>>,
+}
+
+/// The place of a WITH clause, for a dialect with
+/// [crate::dialect::NameFacts::binds_ctes_at_with_clause].
+#[derive(Debug)]
+struct WithClausePlace<'a> {
+    /// The scope of the FROM clause of the query that has the WITH clause.
+    from_scope: BindScope<'a>,
+    /// The tables of the queries around that query.
+    outer_query_refs: Vec<OuterQueryReference>,
 }
 
 /// Data needed to plan each reference to a CTE separately.
@@ -269,6 +285,8 @@ struct CteDefinition {
     /// True while the body is bound. A FROM clause that names the CTE then
     /// is a circular reference, like SQLite's `Cte.zCteErr`.
     being_bound: Cell<bool>,
+    /// [CteScope::check_bodies] bound the body.
+    checked: Cell<bool>,
     /// While the recursive queries of a recursive CTE are planned: the table
     /// that holds the rows of the previous step, which every use of the name
     /// reads, as SQLite's recursive reference shares the `Cte`'s table.
@@ -276,17 +294,18 @@ struct CteDefinition {
 }
 
 impl<'a> CteScope<'a> {
-    /// Returns the CTEs of `with`, inside the CTEs of `outer`. This function is
-    /// not inlined, so that its values are not in the frame of the planning
-    /// function that calls it, which is on the stack one time for each level
-    /// of nested queries.
+    /// Returns the CTEs of `with`, the WITH clause of a query that starts from
+    /// the scope `enclosing`. This function is not inlined, so that its values
+    /// are not in the frame of the planning function that calls it, which is
+    /// on the stack one time for each level of nested queries.
     #[inline(never)]
     pub(crate) fn new(
         with: With,
-        outer: Option<&'a CteScope<'a>>,
+        enclosing: &BindScope<'a>,
         outer_query_refs: &[OuterQueryReference],
         resolver: &Resolver,
         binder: &mut BindContext<'_>,
+        connection: &Arc<crate::Connection>,
     ) -> Result<Self> {
         let bodies_see_all = with.recursive
             || resolver
@@ -322,15 +341,105 @@ impl<'a> CteScope<'a> {
                 materialize_hint: cte.materialized == Materialized::Yes,
                 references_itself,
                 being_bound: Cell::new(false),
+                checked: Cell::new(false),
                 recursive_input: RefCell::new(None),
             });
         }
-        Ok(Self {
+        let scope = Self {
             definitions,
             bodies_see_all,
-            outer,
-            outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
+            outer: enclosing.ctes,
+            with_clause: resolver.facts().names.binds_ctes_at_with_clause.then(|| {
+                Box::new(WithClausePlace {
+                    from_scope: enclosing.from_clause(),
+                    outer_query_refs: outer_query_refs.to_vec(),
+                })
+            }),
+        };
+        if let Some(place) = &scope.with_clause {
+            if !scope.is_in_checked_body() {
+                scope.check_bodies(place, resolver, binder, connection)?;
+            }
+        }
+        Ok(scope)
+    }
+
+    /// Whether the WITH clause is in the body of a CTE that [Self::check_bodies] bound before.
+    fn is_in_checked_body(&self) -> bool {
+        std::iter::successors(self.outer, |scope| scope.outer).any(|scope| {
+            scope
+                .definitions
+                .iter()
+                .any(|cte| cte.being_bound.get() && cte.checked.get())
         })
+    }
+
+    /// Binds each body one time at the WITH clause, as PostgreSQL does (`transformWithClause`).
+    /// This gives the parameters in it their types, and reports the errors of a CTE that no query
+    /// uses. Each use binds the body again at the same place, for tables of its own. It finds the
+    /// same types, because the parameters now have them.
+    #[inline(never)]
+    fn check_bodies(
+        &self,
+        place: &WithClausePlace<'a>,
+        resolver: &Resolver,
+        binder: &mut BindContext<'_>,
+        connection: &Arc<crate::Connection>,
+    ) -> Result<()> {
+        for cte in self.definitions_by_dependency(binder.rules) {
+            // PostgreSQL does not check the privileges of a CTE that no query uses.
+            resolver.required_permissions.without_relations_of(|| {
+                bind_cte(
+                    cte,
+                    self,
+                    &place.from_scope,
+                    &place.outer_query_refs,
+                    resolver,
+                    binder,
+                    connection,
+                )
+            })?;
+            cte.checked.set(true);
+        }
+        Ok(())
+    }
+
+    /// The CTEs in the order in which PostgreSQL analyzes them: as written, but with RECURSIVE a
+    /// CTE comes after the CTEs that its body names. Port of `TopologicalSort`. CTEs that name
+    /// each other in a circle stay as written, and binding refuses them.
+    fn definitions_by_dependency(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+    ) -> Vec<&CteDefinition> {
+        if !self.bodies_see_all {
+            return self.definitions.iter().collect();
+        }
+        let names = |cte: &CteDefinition, other: &CteDefinition| {
+            let counter = RecursiveRefCounter {
+                cte_name: &other.name,
+                rules,
+            };
+            other.cte_id != cte.cte_id
+                && counter.count_select(&cte.select, &mut RecursiveRefScope::new()) > 0
+        };
+        // Each CTE with the ids of the CTEs that its body names.
+        let mut rest: Vec<(&CteDefinition, Vec<usize>)> = self
+            .definitions
+            .iter()
+            .map(|cte| {
+                let named = self.definitions.iter().filter(|other| names(cte, other));
+                (cte, named.map(|other| other.cte_id).collect())
+            })
+            .collect();
+        let mut sorted = Vec::with_capacity(rest.len());
+        while !rest.is_empty() {
+            let next = rest
+                .iter()
+                .position(|(_, named)| !rest.iter().any(|(cte, _)| named.contains(&cte.cte_id)))
+                .unwrap_or(0);
+            sorted.push(rest.remove(next).0);
+        }
+        sorted
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like
@@ -606,9 +715,9 @@ impl RecursiveRefCounter<'_> {
 /// Plans one use of a CTE that `defining_scope` defines.
 ///
 /// Each use gets separate table and cursor IDs unless it shares materialized
-/// rows. Like SQLite, the body is bound in the scope of the FROM clause that
-/// uses the CTE, and it can name the CTEs of `defining_scope`. A dialect can
-/// hide the queries between that FROM clause and the WITH clause. This function
+/// rows. Like SQLite, the body is bound in `from_scope`, the scope of the FROM
+/// clause that uses the CTE, and it can name the CTEs of `defining_scope`. A
+/// dialect can bind it at the WITH clause instead. This function
 /// is on the stack one time for each level of nested CTEs, and one time for
 /// each CTE in a chain of CTEs that read each other, so the work after the
 /// planning of the body is in a function that is not inlined.
@@ -621,20 +730,13 @@ fn bind_cte(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<JoinedTable>> {
+    let (from_scope, outer_query_refs) = match &defining_scope.with_clause {
+        Some(place) => (&place.from_scope, &*place.outer_query_refs),
+        None => (from_scope, outer_query_refs),
+    };
     let body_scope = BindScope {
         ctes: Some(defining_scope),
         ..*from_scope
-    };
-    let visible_outer_query_refs: Vec<OuterQueryReference>;
-    let outer_query_refs = if resolver.facts().names.cte_body_sees_queries_around_its_use {
-        outer_query_refs
-    } else {
-        visible_outer_query_refs = outer_query_refs
-            .iter()
-            .filter(|r| defining_scope.outer_tables.contains(&r.internal_id))
-            .cloned()
-            .collect();
-        &visible_outer_query_refs
     };
     cte_definition.being_bound.set(true);
     let cte_query_plan = if cte_definition.references_itself {
@@ -735,7 +837,16 @@ fn bind_recursive_cte(
     let ctes = select
         .with
         .clone()
-        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, resolver, binder))
+        .map(|with| {
+            CteScope::new(
+                with,
+                body_scope,
+                outer_query_refs,
+                resolver,
+                binder,
+                connection,
+            )
+        })
         .transpose()?;
     let body_scope = &BindScope {
         ctes: ctes.as_ref().or(body_scope.ctes),
@@ -743,7 +854,7 @@ fn bind_recursive_cte(
     };
 
     // Both queries are set operation arms. An untyped column gets the common type of both.
-    let result_list_use = crate::dialect::ResultListUse::SetOperationArm;
+    let query_use = QueryUse::SetOperationArm;
     let mut initial_query = bind_select_arms(
         select.body.select.clone(),
         select.body.compounds[..first_recursive_query_index - 1]
@@ -758,7 +869,7 @@ fn bind_recursive_cte(
         &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
-        result_list_use,
+        query_use,
     )?;
     resolver
         .typing
@@ -785,7 +896,7 @@ fn bind_recursive_cte(
         &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
-        result_list_use,
+        query_use,
     );
     cte_definition.recursive_input.replace(None);
 
@@ -1632,9 +1743,9 @@ fn bind_subquery_table(
             QueryDestination::placeholder_for_subquery(),
             connection,
             if set_operation_input {
-                crate::dialect::ResultListUse::SetOperationInput
+                QueryUse::SetOperationInput
             } else {
-                crate::dialect::ResultListUse::Query
+                QueryUse::Query
             },
         )
     }
@@ -2706,6 +2817,7 @@ fn parse_join(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     from_scope: &BindScope,
+    on_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
@@ -2728,6 +2840,7 @@ fn parse_join(
         from_scope,
         connection,
     )?;
+    let first_term = out_where_clause.len();
     plan_join_constraint(
         join_operator,
         constraint,
@@ -2736,6 +2849,49 @@ fn parse_join(
         table_references,
         has_right_or_full_join,
         from_item_start,
+    )?;
+    if resolver.facts().names.binds_join_condition_at_join {
+        bind_condition_of_last_join(
+            &mut out_where_clause[first_term..],
+            table_references,
+            from_item_start,
+            on_scope,
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
+    Ok(())
+}
+
+/// Binds `terms`, the condition of the join that added the last table. It cannot name the tables
+/// before `from_item_start`, which are before the last comma.
+#[inline(never)]
+fn bind_condition_of_last_join(
+    terms: &mut [WhereTerm],
+    table_references: &mut TableReferences,
+    from_item_start: usize,
+    on_scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let hidden_tables: Vec<TableInternalId> = table_references.joined_tables()[..from_item_start]
+        .iter()
+        .map(|table| table.internal_id)
+        .collect();
+    let on_scope = BindScope {
+        hidden_tables: &hidden_tables,
+        ..*on_scope
+    };
+    bind_join_conditions(
+        terms,
+        table_references,
+        &[],
+        &on_scope,
+        resolver,
+        binder,
+        connection,
     )
 }
 
@@ -2788,11 +2944,7 @@ fn plan_join_constraint(
     // SQLite allows duplicate table names/aliases in FROM clauses.
     // Ambiguity is detected later during column resolution.
     // The condition can name the tables from `first_visible_table` on.
-    let first_visible_table = if resolver
-        .facts()
-        .names
-        .join_condition_reads_only_tables_since_comma
-    {
+    let first_visible_table = if resolver.facts().names.binds_join_condition_at_join {
         from_item_start
     } else {
         0
@@ -2802,10 +2954,6 @@ fn plan_join_constraint(
         .split_last()
         .expect("the joined table was just added");
     let visible_left_tables = &left_tables[first_visible_table..];
-    let hidden_tables: Vec<TableInternalId> = left_tables[..first_visible_table]
-        .iter()
-        .map(|table| table.internal_id)
-        .collect();
     let join_origin = JoinOrigin::new(rightmost_table.internal_id, outer);
     let constraint = if natural {
         turso_assert!(!visible_left_tables.is_empty());
@@ -2925,10 +3073,6 @@ fn plan_join_constraint(
                 using = distinct_names;
             }
         }
-    }
-
-    if !hidden_tables.is_empty() {
-        table_references.hide_tables_from_join_condition(join_origin.right_table(), hidden_tables);
     }
 
     assert!(table_references.joined_tables().len() >= 2);

@@ -2600,3 +2600,66 @@ expect {
     10|
     11|10
 }
+
+# SQLite binds the column list of an INSERT, then the source, then ON CONFLICT, then RETURNING.
+test insert-reports-the-error-of-the-column-list-first {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t(in_list) VALUES (in_source);
+}
+expect error {
+    table t has no column named in_list
+}
+
+test insert-reports-a-generated-column-in-the-column-list-first {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, g AS (a + 1));
+    INSERT INTO t(g) SELECT in_source;
+}
+expect error {
+    cannot INSERT into generated column "g"
+}
+
+test insert-reports-the-error-of-the-source-first {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (in_source, 1), (2, 2) ON CONFLICT (a) DO UPDATE SET b = in_set RETURNING in_returning;
+}
+expect error {
+    no such column: in_source
+}
+
+test insert-reports-the-error-of-do-update-before-returning {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = in_set RETURNING in_returning;
+}
+expect error {
+    no such column: in_set
+}
+
+test update-reports-the-error-of-where-before-returning {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    UPDATE t SET b = 1 WHERE in_where RETURNING in_returning;
+}
+expect error {
+    no such column: in_where
+}
+
+test select-reports-the-error-of-order-by-before-group-by {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    SELECT count(*) FROM t GROUP BY in_group ORDER BY in_order;
+}
+expect error {
+    no such column: in_order
+}
+
+test insert-one-row-with-limit {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1) LIMIT 0;
+}
+expect error {
+}
+
+test insert-one-row-with-a-subquery-and-order-by {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES ((SELECT 1)) ORDER BY 1;
+}
+expect error {
+}

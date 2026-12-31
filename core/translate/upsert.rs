@@ -39,7 +39,7 @@ use crate::translate::trigger_exec::{
 };
 use crate::translate::typing::TyperHandle;
 use crate::translate::update::{
-    bind_set_expr, rowid_name_column_index, set_row_subqueries_read_changed_rows, set_row_subquery,
+    bind_set_values, rowid_name_column_index, set_row_subqueries_read_changed_rows,
     split_update_set_values,
 };
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -467,23 +467,8 @@ pub(super) fn bind_do_update(
         completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
-    let mut row_subqueries = Vec::new();
-    for set in sets.iter_mut() {
-        bind_set_expr(&mut set.expr, &mut |expr| {
-            bind_names_and_subqueries(
-                expr,
-                Some(&mut tables),
-                &set_scope,
-                resolver,
-                binder,
-                connection,
-            )
-        })?;
-        row_subqueries.extend(set_row_subquery(set));
-        resolver
-            .typing
-            .assign_set_values(set, &tables, &*resolver.catalog.dialect)?;
-    }
+    let row_subqueries =
+        bind_set_values(sets, &mut tables, &set_scope, resolver, binder, connection)?;
     resolver
         .catalog
         .dialect

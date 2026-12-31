@@ -24,7 +24,7 @@ use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::BindScope;
 use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::{bind_query, compile_query, translate_select};
+use crate::translate::select::{bind_query, compile_query, translate_select, QueryUse};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
@@ -402,20 +402,15 @@ fn emit_typed_value(
     column: &Column,
 ) -> Result<usize> {
     let reg = program.alloc_register();
-    let mut query = bind_query(
+    let query = bind_query(
         select,
         resolver,
         &mut program.binding(),
         scalar_destination(reg),
         connection,
         &BindScope::default(),
-        true,
+        QueryUse::InsertSource(&|_, position| Ok((position == 0).then_some(column))),
     )?;
-    resolver
-        .typing
-        .assign_insert_source(&mut query.plan, &|position| {
-            (position == 0).then_some(column)
-        })?;
     compile_query(query, resolver, program, connection)?;
     Ok(reg)
 }

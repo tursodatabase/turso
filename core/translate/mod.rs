@@ -782,7 +782,7 @@ fn bind_statement(
             plan::QueryDestination::ResultRows,
             connection,
             root,
-            false,
+            select::QueryUse::Query,
         )?)),
         ast::Stmt::Insert {
             with,

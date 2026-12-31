@@ -18,6 +18,7 @@ use crate::dialect::{BinaryExprSide, KeyOrder, Strategy};
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::comparison_affinity;
 use crate::translate::result_row::emit_columns_to_destination;
+use crate::translate::select::InsertTargetColumn;
 use crate::turso_assert;
 use crate::{
     alloc::TursoIteratorExt,
@@ -901,12 +902,14 @@ pub(super) fn plan_clause_subqueries<'e>(
 /// Binds the names and the subqueries of the rows of a VALUES clause. The
 /// subqueries go to `bound`, and are planned with the query.
 #[allow(clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn bind_subqueries_from_values(
     binder: &mut BindContext<'_>,
     bound: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
     scope: &BindScope,
+    insert_target: Option<InsertTargetColumn<'_, '_>>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -922,17 +925,57 @@ pub(super) fn bind_subqueries_from_values(
         completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
-    for expr in values.iter_mut().flatten() {
-        bind_names_and_subqueries(
-            expr,
-            Some(table_references),
+    for row in values {
+        bind_values_row(
+            row,
+            table_references,
             &scope,
+            insert_target,
             resolver,
             binder,
             connection,
         )?;
     }
     bound.extend(query.subqueries.into_inner());
+    Ok(())
+}
+
+/// Binds one row of a VALUES clause. When an INSERT stores the row, converts each value to the type
+/// of its column.
+///
+/// PostgreSQL types a whole row, converts it, and then types the next row. Examples:
+/// `VALUES ($1, $1)` into int and text columns fails, and `VALUES ($1, 'x'), (2, concat($1, 'y'))`
+/// works.
+pub(super) fn bind_values_row(
+    row: &mut [Box<ast::Expr>],
+    table_references: &mut TableReferences,
+    scope: &BindScope,
+    insert_target: Option<InsertTargetColumn<'_, '_>>,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    for expr in row.iter_mut() {
+        bind_names_and_subqueries(
+            expr,
+            Some(table_references),
+            scope,
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
+    let Some(target_column) = insert_target else {
+        return Ok(());
+    };
+    let num_values = row.len();
+    for (position, value) in row.iter_mut().enumerate() {
+        resolver.typing.assign_insert_value(
+            value,
+            || target_column(num_values, position),
+            Some(table_references),
+        )?;
+    }
     Ok(())
 }
 

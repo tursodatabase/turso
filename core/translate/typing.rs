@@ -155,11 +155,11 @@ impl TyperHandle {
     pub(super) fn assign_insert_value<'c>(
         &self,
         value: &mut Expr,
-        column: impl FnOnce() -> Option<&'c Column>,
+        column: impl FnOnce() -> Result<Option<&'c Column>>,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => typing.assign_insert_value(value, column(), tables),
+            Some(typing) => typing.assign_insert_value(value, column()?, tables),
             None => Ok(()),
         }
     }
@@ -765,6 +765,11 @@ impl StatementTypingState {
         keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
     ) -> Result<()> {
         for column in columns.iter_mut() {
+            // An untyped parameter is text, as in any other result list.
+            if matches!(&column.expr, Expr::Typed(node) if matches!(**node, ast::Typed::Param { .. }))
+            {
+                self.finish_result_exprs(&mut [&mut column.expr], ResultListUse::Query, tables)?;
+            }
             keep_evaluated_parts(&mut column.expr)?;
             if matches!(column.expr, Expr::Literal(ast::Literal::Null)) {
                 self.type_node(&mut column.expr, Some(tables))?;
