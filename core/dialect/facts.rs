@@ -79,9 +79,10 @@ pub struct NameFacts {
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
 
-    /// Is a mistake in the WINDOW clause an error when no call uses the window? These fail in
-    /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
-    /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
+    /// Does a query bind every window, also one that no call uses, and does it do so after all its
+    /// other clauses? These fail in PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS
+    /// (ORDER BY nosuch)`, `WINDOW w AS (), w AS ()`, and `WINDOW w AS (nosuch)`. For `SELECT
+    /// count(*) OVER (ORDER BY nope2) FROM t WHERE nope1 = 1`, PostgreSQL reports `nope1`.
     pub checks_window_clause: bool,
 }
 

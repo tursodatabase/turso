@@ -650,17 +650,33 @@ impl StatementTypingState {
             .resolve_call(call, &self.bound_names(tables))
     }
 
-    /// Calls [StatementTyper::window_frame] and makes sure that each offset got a type.
-    pub(super) fn window_frame(
+    /// Calls [StatementTyper::check_window_frame].
+    pub(super) fn check_window_frame(
         &self,
-        frame: &mut ast::FrameClause,
+        frame: &ast::FrameClause,
         order_by: &[&Expr],
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         self.typer
             .borrow_mut()
-            .window_frame(frame, order_by, &self.bound_names(tables))?;
-        frame.offsets().for_each(assert_typed);
+            .check_window_frame(frame, order_by, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::cast_frame_offset] and makes sure that the offset got a type.
+    pub(super) fn cast_frame_offset(
+        &self,
+        offset: &mut Expr,
+        mode: ast::FrameMode,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer.borrow_mut().cast_frame_offset(
+            offset,
+            mode,
+            order_by,
+            &self.bound_names(tables),
+        )?;
+        assert_typed(offset);
         Ok(())
     }
 
