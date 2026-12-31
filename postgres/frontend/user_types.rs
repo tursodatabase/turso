@@ -38,7 +38,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{class_kind_of_stored_row, ClassCatalog, ClassKind, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
-use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
+use crate::error::{dialect_error, not_supported, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::{check_schema_privilege, lookup_explicit_namespace};
 use crate::namespace::namespace_oid;
 use crate::node_tree::NodeTree;
@@ -722,6 +722,9 @@ pub(crate) fn emit_type_statement(
     match stmt {
         PgTypeStmt::CreateEnum { name, labels } => {
             emit_create_enum(program, ctx, state, name, labels)?
+        }
+        PgTypeStmt::CreateComposite { .. } => {
+            return Err(not_supported("CREATE TYPE ... AS (fields)"))
         }
         PgTypeStmt::DropType {
             names,
