@@ -1109,9 +1109,9 @@ impl Catalog for PostgresCatalog {
                 return crate::namespace::emit_create_schema(program, ctx, schema)
             }
             CatalogCmd::DropSchema(schema) => {
-                // The frontend dropped the schema's other objects with
-                // statements of their own before this one.
-                function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
+                // For CASCADE, the frontend dropped the schema's other objects
+                // with statements of their own before this one.
+                function_catalog::emit_drop_schema_functions(program, ctx, schema)?;
                 return crate::namespace::emit_drop_schema(program, ctx, schema);
             }
             // PostgreSQL checks column types before it writes the catalog rows.

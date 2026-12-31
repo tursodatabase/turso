@@ -1137,8 +1137,8 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
-    /// the schema.
+    /// One statement of `DROP SCHEMA schema CASCADE`. `scope` is the namespace
+    /// of the schema.
     DropSchema {
         schema: String,
         scope: RemovalScope,
@@ -3460,42 +3460,17 @@ fn drop_schema_commands(
         }
         return Err(undefined_schema(&name));
     }
-    let objects = schema_objects(conn, &name)?;
     let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
-    if !stmt.cascade {
-        if let Some(extension) =
-            crate::extension_catalog::extensions_in_schema(conn, namespace).first()
-        {
-            return Err(crate::error::dialect_error(
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop schema {name} because other objects depend on it"),
-                Some(format!(
-                    "extension {} depends on schema {name}",
-                    extension.name
-                )),
-                Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-            ));
-        }
-    }
-    let has_functions = sql_functions::schema_has_functions(conn, namespace);
-    if !stmt.cascade && (!objects.is_empty() || has_functions) {
-        return Err(sqlstate_error(
-            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot drop schema \"{name}\" because other objects depend on it"),
-            None,
-        ));
-    }
-
-    if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "DROP SCHEMA \"{name}\" CASCADE is not supported when an object of another \
-                 schema depends on an object of the schema: {dependent}"
-            ),
-            None,
-        ));
-    }
+    // Without CASCADE, the catalog refuses a schema that has objects when core compiles
+    // DROP SCHEMA.
+    let (objects, extensions) = if stmt.cascade {
+        (
+            schema_objects(conn, &name)?,
+            crate::extension_catalog::extensions_in_schema(conn, namespace),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -3520,20 +3495,16 @@ fn drop_schema_commands(
                 scope: RemovalScope::Namespace(namespace),
             },
         }));
-    commands.extend(
-        crate::extension_catalog::extensions_in_schema(conn, namespace)
-            .into_iter()
-            .map(|extension| DeferredStatement {
-                command: DeferredCommand::Postgres(format!(
-                    "DROP EXTENSION \"{}\"",
-                    extension.name.replace('"', "\"\"")
-                )),
-                context: CommandContext::DropSchema {
-                    schema: name.clone(),
-                    scope: RemovalScope::Namespace(namespace),
-                },
-            }),
-    );
+    commands.extend(extensions.into_iter().map(|extension| DeferredStatement {
+        command: DeferredCommand::Postgres(format!(
+            "DROP EXTENSION \"{}\"",
+            extension.name.replace('"', "\"\"")
+        )),
+        context: CommandContext::DropSchema {
+            schema: name.clone(),
+            scope: RemovalScope::Namespace(namespace),
+        },
+    }));
     if let Some(namespace) = conn.qualifier(&name) {
         let delete_comment = crate::descriptions::delete_schema_comment_statements(
             &conn.current_schema(),
@@ -3545,9 +3516,13 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema {
-            schema: name,
-            scope: RemovalScope::Namespace(namespace),
+        context: if stmt.cascade {
+            CommandContext::DropSchema {
+                schema: name,
+                scope: RemovalScope::Namespace(namespace),
+            }
+        } else {
+            CommandContext::Default
         },
     });
     Ok(commands)
@@ -3947,11 +3922,13 @@ fn unsupported_cascade_to_other_schemas(schema: &str, error: LimboError) -> Limb
     if crate::error::sqlstate(&error) != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST {
         return error;
     }
+    let report = crate::error::ErrorReport::from(&error);
     sqlstate_error(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP SCHEMA \"{schema}\" CASCADE is not supported when an object of another schema \
-             depends on an object of the schema: {error}"
+             depends on an object of the schema: {}",
+            report.detail.unwrap_or(report.message)
         ),
         None,
     )
@@ -5751,6 +5728,74 @@ mod tests {
         assert!(error.contains("no schema has been selected"), "{error}");
         later.execute("CREATE SCHEMA public").unwrap();
         later.execute("CREATE TABLE t (x int)").unwrap();
+    }
+
+    #[test]
+    fn drop_schema_cascade_sees_a_new_object_that_uses_a_function_of_the_schema() {
+        for (create, insert) in [
+            (
+                "CREATE TABLE u (a int DEFAULT s.f())",
+                "INSERT INTO u DEFAULT VALUES",
+            ),
+            (
+                "CREATE TABLE s.u (a int DEFAULT s.f())",
+                "INSERT INTO s.u DEFAULT VALUES",
+            ),
+            (
+                "CREATE INDEX i ON t ((a + s.f()))",
+                "INSERT INTO t VALUES (1)",
+            ),
+        ] {
+            let (conn, error) = run_next_to(
+                &[
+                    "CREATE SCHEMA s",
+                    "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'",
+                    "CREATE TABLE t (a int)",
+                ],
+                "DROP SCHEMA s CASCADE",
+                &[create],
+            );
+
+            assert_eq!(error, Some("0A000"), "{create}");
+            conn.execute(insert).unwrap();
+            conn.execute("SELECT s.f()").unwrap();
+        }
+    }
+
+    #[test]
+    fn drop_schema_sees_a_new_object_of_the_schema() {
+        for (create, read) in [
+            ("CREATE TABLE s.t (a int)", "SELECT a FROM s.t"),
+            ("CREATE SEQUENCE s.q", "SELECT nextval('s.q')"),
+            ("CREATE TYPE s.m AS ENUM ('x')", "SELECT 'x'::s.m"),
+            ("CREATE DOMAIN s.d AS int", "SELECT 1::s.d"),
+            (
+                "CREATE EXTENSION pgcrypto SCHEMA s",
+                "SELECT s.gen_random_uuid()",
+            ),
+        ] {
+            for (drop, sqlstate) in [
+                ("DROP SCHEMA s", "2BP01"),
+                ("DROP SCHEMA s CASCADE", "0A000"),
+            ] {
+                let (conn, error) = run_next_to(&["CREATE SCHEMA s"], drop, &[create]);
+
+                assert_eq!(error, Some(sqlstate), "{drop} next to {create}");
+                conn.execute(read).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn drop_schema_sees_a_new_function_of_the_schema() {
+        let (conn, error) = run_next_to(
+            &["CREATE SCHEMA s"],
+            "DROP SCHEMA s",
+            &["CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"],
+        );
+
+        assert_eq!(error, Some("2BP01"));
+        conn.execute("SELECT s.f()").unwrap();
     }
 
     #[test]

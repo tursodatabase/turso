@@ -9,9 +9,10 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CatalogEffect, CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Value,
+    CatalogApply, CatalogEffect, CmdContext, DropSchema, Insn, LimboError, Numeric, ProgramBuilder,
+    Value,
 };
-use turso_pg_catalog::{column_position, CatalogTable as _, PgProc};
+use turso_pg_catalog::{column_position, CatalogTable as _, PgNamespace, PgProc};
 use turso_pg_parser::errcodes::{ERRCODE_DUPLICATE_FUNCTION, ERRCODE_FEATURE_NOT_SUPPORTED};
 use turso_pg_parser::translator::{
     FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
@@ -20,9 +21,9 @@ use turso_pg_parser::translator::{
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_array::parse_text_array_of_texts;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
-use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
-use crate::error::{not_supported, sqlstate_error};
+use crate::error::sqlstate_error;
 use crate::functions::C_LANGUAGE;
 use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
@@ -667,25 +668,46 @@ pub(crate) fn emit_drop_function(
     Ok(CatalogEffect::ChangesCatalog)
 }
 
-/// Emits the bytecode that deletes the functions of schema `namespace`,
-/// which `DROP SCHEMA ... CASCADE` drops.
+/// Emits the bytecode that deletes the functions of `schema`, which `DROP SCHEMA ... CASCADE`
+/// drops. Fails if another object depends on the schema or on one of the functions. With
+/// CASCADE, the frontend already dropped the other objects of the schema that it found, so an
+/// object that is left in the schema is one that another connection created since then.
 pub(crate) fn emit_drop_schema_functions(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    namespace: NamespaceId,
+    schema: &DropSchema<'_>,
 ) -> turso_core::Result<()> {
-    let mut oids = Vec::new();
-    for function in schema_state(ctx.schema)
-        .iter()
-        .flat_map(|state| state.functions.in_namespace(namespace))
-    {
-        if let Function::Native(_) = function {
-            return Err(not_supported(
-                "DROP SCHEMA of a schema that has a function of an extension",
-            ));
-        }
-        oids.push(function.oid());
+    let Some(state) = schema_state(ctx.schema) else {
+        return Ok(());
+    };
+    let oids: Vec<i64> = state
+        .functions
+        .in_namespace(schema.id)
+        .map(Function::oid)
+        .collect();
+    let namespace = namespace_oid(schema.id);
+    let mut dropped = vec![Address::whole(i64::from(PgNamespace::OID), namespace)];
+    // The frontend sets a removal scope only for CASCADE.
+    if ctx.connection.removal_scope().is_some() {
+        dropped.extend(
+            oids.iter()
+                .map(|&oid| Address::whole(i64::from(PgProc::OID), oid)),
+        );
     }
+    depends::refuse_drop_with_dependents(
+        ctx.connection,
+        state,
+        &format!("schema {}", schema.name),
+        &state.depends.dependents(&dropped),
+    )?;
+    // An extension of the schema is an object that depends on the schema.
+    assert!(
+        state
+            .functions
+            .in_namespace(schema.id)
+            .all(|function| function.as_sql().is_some()),
+        "DROP SCHEMA cannot drop the functions of an extension"
+    );
     emit_delete_functions(program, ctx.schema, &oids)
 }
 

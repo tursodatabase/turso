@@ -662,37 +662,6 @@ fn find_function(
     Ok(None)
 }
 
-/// PostgreSQL's DETAIL line for the first object outside `namespace` that
-/// uses a function of `namespace`, such as `default value for column v of
-/// table t depends on function s.f()`. DROP SCHEMA ... CASCADE drops the functions of
-/// the schema, and PostgreSQL drops such an object, or the default of a
-/// column, with them.
-pub(crate) fn dependent_on_schema_functions(
-    conn: &Connection,
-    namespace: NamespaceId,
-) -> turso_core::Result<Option<String>> {
-    let schema = conn.current_schema();
-    let Some(state) = schema_state::schema_state(&schema) else {
-        return Ok(None);
-    };
-    let functions: Vec<Address> = state
-        .functions
-        .in_namespace(namespace)
-        .map(|function| Address::whole(i64::from(PgProc::OID), function.oid()))
-        .collect();
-    let namespace_oid = crate::namespace::namespace_oid(namespace);
-    for (object, referenced) in state.depends.dependents(&functions).normal {
-        if depends::object_namespace_oid(state, object)? != namespace_oid {
-            return Ok(Some(format!(
-                "{} depends on {}",
-                depends::object_description(conn, state, object)?,
-                depends::object_description(conn, state, referenced)?
-            )));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether a user function in any schema is named `name`.
 pub(crate) fn user_function_is_named(conn: &Connection, name: &str) -> bool {
     let schema = conn.current_schema();
@@ -702,12 +671,6 @@ pub(crate) fn user_function_is_named(conn: &Connection, name: &str) -> bool {
             .iter()
             .any(|function| function.name() == name)
     })
-}
-
-pub(crate) fn schema_has_functions(conn: &Connection, namespace: NamespaceId) -> bool {
-    let schema = conn.current_schema();
-    schema_state::schema_state(&schema)
-        .is_some_and(|state| state.functions.in_namespace(namespace).next().is_some())
 }
 
 impl SqlFunction {

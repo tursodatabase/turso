@@ -4144,6 +4144,80 @@ fn drop_function_lists_the_objects_that_use_the_function() {
     }
 }
 
+/// DROP SCHEMA lists the objects of the schema and the objects that use them, in PostgreSQL's
+/// order. It does not list the parts of a table of the schema.
+#[test]
+fn drop_schema_lists_the_objects_of_the_schema() {
+    for (statements, detail) in [
+        (
+            &[
+                "CREATE TABLE s.t (id serial PRIMARY KEY, a int DEFAULT 3 CHECK (a > 0))",
+                "CREATE INDEX ti ON s.t (a)",
+                "CREATE SEQUENCE s.q",
+                "CREATE TYPE s.m AS ENUM ('x')",
+                "CREATE DOMAIN s.d AS int CHECK (VALUE > 0)",
+                "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "CREATE TABLE u (m s.m, n int DEFAULT s.f(), t int REFERENCES s.t)",
+            ][..],
+            "table s.t depends on schema s\n\
+             constraint u_t_fkey on table u depends on table s.t\n\
+             sequence s.q depends on schema s\n\
+             type s.m depends on schema s\n\
+             column m of table u depends on type s.m\n\
+             type s.d depends on schema s\n\
+             function s.f() depends on schema s\n\
+             default value for column n of table u depends on function s.f()",
+        ),
+        (
+            &[
+                "CREATE SEQUENCE s.q",
+                "CREATE TYPE s.m AS ENUM ('x')",
+                "CREATE DOMAIN s.d AS int CHECK (VALUE > 0)",
+                "CREATE TABLE s.t (
+                    id int GENERATED ALWAYS AS IDENTITY,
+                    m s.m,
+                    d s.d[],
+                    g int GENERATED ALWAYS AS (1 + 1) STORED
+                )",
+                "CREATE INDEX ti ON s.t (m)",
+                "ALTER SEQUENCE s.q OWNED BY s.t.id",
+                "CREATE SEQUENCE s.r",
+                "ALTER SEQUENCE s.r OWNED BY s.t.id",
+                "CREATE TABLE s.c (a int, b int GENERATED ALWAYS AS (a + 1) STORED)",
+            ][..],
+            "type s.m depends on schema s\n\
+             type s.d depends on schema s\n\
+             table s.t depends on schema s\n\
+             table s.c depends on schema s",
+        ),
+        (
+            &[
+                "CREATE EXTENSION pgcrypto SCHEMA s",
+                "CREATE TABLE u (a uuid DEFAULT s.gen_random_uuid())",
+            ][..],
+            "extension pgcrypto depends on schema s\n\
+             default value for column a of table u depends on function s.gen_random_uuid()",
+        ),
+    ] {
+        let (_io, conn) = pg_connection();
+        conn.execute("CREATE SCHEMA s").unwrap();
+        for statement in statements {
+            conn.execute(statement).unwrap();
+        }
+        let e = exec_err(&conn, "DROP SCHEMA s");
+        assert_eq!(e.sqlstate, "2BP01");
+        assert_eq!(
+            e.message,
+            "cannot drop schema s because other objects depend on it"
+        );
+        assert_eq!(e.detail.as_deref(), Some(detail));
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("Use DROP ... CASCADE to drop the dependent objects too.")
+        );
+    }
+}
+
 /// DROP TABLE, DROP SEQUENCE and ALTER TABLE ... DROP COLUMN give
 /// PostgreSQL's DETAIL for an object that uses what they drop.
 #[test]

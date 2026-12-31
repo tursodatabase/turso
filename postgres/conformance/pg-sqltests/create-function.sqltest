@@ -1792,10 +1792,6 @@ test drop-schema-with-a-function-needs-cascade {
 expect error {
     cannot drop schema app because other objects depend on it
 }
-@sqlstate 2BP01
-expect @tursopg error {
-    cannot drop schema "app" because other objects depend on it
-}
 
 test drop-schema-cascade-drops-its-functions {
     CREATE SCHEMA app;

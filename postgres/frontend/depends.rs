@@ -851,56 +851,6 @@ pub(crate) fn object_description(
     }
 }
 
-/// The oid of the schema of `object`, an object that pg_depend names as a
-/// dependent: for a part of a table, the schema of the table.
-pub(crate) fn object_namespace_oid(state: &SchemaState, object: Address) -> Result<i64> {
-    let missing =
-        || LimboError::InternalError(format!("pg_depend names {object:?}, which does not exist"));
-    let catalog = u32::try_from(object.catalog_oid).map_err(|_| missing())?;
-    let oid = object.oid;
-    let table_namespace = |table_oid: i64| {
-        state
-            .classes
-            .get_by_oid(table_oid)
-            .map(|class| crate::namespace::namespace_oid(class.relnamespace))
-            .ok_or_else(missing)
-    };
-    match catalog {
-        PgClass::OID => table_namespace(oid),
-        PgAttrdef::OID => table_namespace(state.defaults.get(oid).ok_or_else(missing)?.table_oid),
-        PgConstraint::OID => {
-            if let Some(constraint) = state.constraints.get(oid) {
-                return Ok(constraint.namespace_oid);
-            }
-            // A constraint of a domain.
-            state
-                .types
-                .domains_with_constraints()
-                .find(|(_, constraints)| {
-                    constraints
-                        .iter()
-                        .any(|constraint| i64::from(constraint.oid) == oid)
-                })
-                .map(|(domain, _)| i64::from(domain.typnamespace))
-                .ok_or_else(missing)
-        }
-        PgPolicy::OID => Ok(crate::namespace::namespace_oid(
-            policy_table(state, oid).ok_or_else(missing)?.relnamespace,
-        )),
-        PgType::OID => state
-            .types
-            .by_oid(typing_oid(oid).ok_or_else(missing)?)
-            .map(|stored| i64::from(stored.typnamespace))
-            .ok_or_else(missing),
-        PgProc::OID => state
-            .functions
-            .by_oid(typing_oid(oid).ok_or_else(missing)?)
-            .map(|function| crate::namespace::namespace_oid(function.namespace()))
-            .ok_or_else(missing),
-        _ => Err(missing()),
-    }
-}
-
 /// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
 /// CASCADE of `dropped`, of `namespace`, while an object depends on it that
 /// the statement does not remove.
