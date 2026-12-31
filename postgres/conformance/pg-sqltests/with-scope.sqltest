@@ -308,3 +308,91 @@ expect {
     2|1
     2|2
 }
+
+# PostgreSQL runs a WITH query that is used more than once one time, wherever its uses are.
+test with-query-used-in-several-subqueries-runs-once {
+    CREATE SEQUENCE q;
+    WITH c AS (SELECT nextval('q') AS r) SELECT (SELECT r FROM c), (SELECT r FROM c), (SELECT max(r) FROM c);
+    SELECT nextval('q');
+}
+expect {
+    1|1|1
+    2
+}
+
+test with-query-used-in-from-and-in-a-subquery-runs-once {
+    CREATE SEQUENCE q;
+    WITH c AS (SELECT nextval('q') AS r) SELECT x.r, y.r, (SELECT r FROM c) FROM c x, c y;
+    SELECT nextval('q');
+}
+expect {
+    1|1|1
+    2
+}
+
+test with-query-used-in-another-with-query-runs-once {
+    CREATE SEQUENCE q;
+    WITH c AS (SELECT nextval('q') AS r), d AS (SELECT r FROM c) SELECT x.r, y.r, z.r FROM d x, d y, c z;
+    SELECT nextval('q');
+}
+expect {
+    1|1|1
+    2
+}
+
+test with-query-used-in-two-arms-of-a-set-operation-runs-once {
+    CREATE SEQUENCE q;
+    WITH c AS (SELECT nextval('q') AS r) SELECT r FROM c UNION ALL SELECT r FROM c;
+    SELECT nextval('q');
+}
+expect {
+    1
+    1
+    2
+}
+
+test nested-with-query-of-a-shared-with-query-runs-once {
+    CREATE SEQUENCE q;
+    WITH o AS (WITH i AS (SELECT nextval('q') AS r) SELECT x.r FROM i x, i y) SELECT p.r, s.r FROM o p, o s;
+    SELECT nextval('q');
+}
+expect {
+    1|1
+    2
+}
+
+# One use reads only the rows that it needs.
+test with-query-used-once-stops-at-limit {
+    CREATE SEQUENCE q;
+    WITH c AS (SELECT nextval('q') AS r FROM generate_series(1, 5)) SELECT r FROM c LIMIT 1;
+    SELECT nextval('q');
+}
+expect {
+    1
+    2
+}
+
+test with-query-read-through-a-with-query-used-twice-runs-once {
+    CREATE SEQUENCE q;
+    WITH c AS (SELECT nextval('q') AS r), d AS (SELECT r FROM c) SELECT (SELECT r FROM d), (SELECT r FROM d);
+    SELECT nextval('q');
+}
+expect {
+    1|1
+    2
+}
+
+@compat-gap "syntax:volatile-with-query-of-an-outer-row"
+@setup tables
+test volatile-with-query-of-an-outer-row-used-twice {
+    CREATE SEQUENCE q;
+    SELECT a, (WITH c AS (SELECT nextval('q') + wy.a * 0 AS r) SELECT x.r = y.r FROM c x, c y) FROM wy;
+}
+expect {
+    1|t
+    2|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    calls a volatile function and reads an outer query
+}

@@ -18,16 +18,18 @@ use crate::translate::plan::{
 use crate::translate::select::BoundSelectClauses;
 use rustc_hash::FxHashMap as HashMap;
 
-/// Returns the table for one more use of `cte`.
+/// Returns the table for one more use of `cte`. `is_read_again` is false for the first use.
 #[inline(never)]
 pub(super) fn copy_bound_cte(
     cte: &BoundCte,
+    is_read_again: bool,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
 ) -> Box<JoinedTable> {
     let mut table = cte.table.clone();
     let mut copy = PlanCopy {
         cte,
+        is_read_again,
         binder,
         levels_down: cte.remaining_query_depth - resolver.remaining_query_depth(),
         table_ids: HashMap::default(),
@@ -50,6 +52,8 @@ pub(super) fn copy_bound_cte(
 /// decides here whether it holds an ID.
 struct PlanCopy<'a, 'b> {
     cte: &'a BoundCte,
+    /// The body is computed for another use of the CTE too.
+    is_read_again: bool,
     binder: &'a mut BindContext<'b>,
     /// How many levels of queries the use is below the WITH clause.
     levels_down: usize,
@@ -131,6 +135,9 @@ impl PlanCopy<'_, '_> {
                 rules: _,
             } = Arc::make_mut(subquery);
             if let Some(cte) = cte {
+                if self.is_read_again && !self.cte.cte_ids.contains(&cte.id) {
+                    cte.reads.read_again();
+                }
                 self.cte_id(&mut cte.id);
             }
             self.plan(plan);

@@ -24,11 +24,12 @@ use super::{
         BindScope, QueryBindContext, WalkControl,
     },
     plan::{
-        alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
-        resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
-        JoinType as PlanJoinType, JoinedTable, NameSource, Operation, OuterQueryReference,
-        OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
-        SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
+        alias_or_stored_name, left_using_column_sources, merge_columns,
+        plan_has_outer_scope_dependency, query_output_columns, resolve_unqualified_column,
+        ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin, JoinType as PlanJoinType,
+        JoinedTable, NameSource, Operation, OuterQueryReference, OutputColumnNames, Plan,
+        QueryDestination, ResolvedColumn, ResultSetColumn, Scan, SubqueryOrigin, TableReferences,
+        WhereTerm, WhereTermOrigin,
     },
     plan_copy::copy_bound_cte,
     planner::{bind_join_condition, break_predicate_at_and_boundaries, parse_limit},
@@ -40,14 +41,15 @@ use crate::ast::{
 };
 use crate::security::permission::{CteId, CtePlanning, Object};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::check_column_has_type;
+use crate::translate::expr::{check_column_has_type, expr_is_volatile};
 use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
     schema::{
-        Column, FromClauseSubquery, ParenthesizedJoinColumn, ParenthesizedJoinColumnSource,
-        ParenthesizedJoinColumnVisibility, Table, View,
+        Column, CteReads, FromClauseSubquery, FromClauseSubqueryCteMetadata,
+        ParenthesizedJoinColumn, ParenthesizedJoinColumnSource, ParenthesizedJoinColumnVisibility,
+        Table, View,
     },
     security::policy::Command,
     util::normalize_ident,
@@ -274,6 +276,10 @@ struct CteDefinition {
     /// True while the body is bound. A FROM clause that names the CTE then
     /// is a circular reference, like SQLite's `Cte.zCteErr`.
     being_bound: Cell<bool>,
+    /// True after the first FROM clause that names the CTE.
+    is_read: Cell<bool>,
+    /// See [CteReads].
+    reads: Arc<CteReads>,
     /// The body, in a dialect that binds it at the WITH clause.
     bound: OnceCell<BoundCte>,
     /// While the recursive queries of a recursive CTE are planned: the table
@@ -297,6 +303,15 @@ pub(super) struct BoundCte {
     pub(super) remaining_query_depth: usize,
     /// The privileges that the body needs, if the statement records privileges.
     privileges: Option<CteId>,
+}
+
+impl BoundCte {
+    fn reads_an_outer_row(&self) -> bool {
+        let Table::FromClauseSubquery(subquery) = &self.table.table else {
+            unreachable!("the table of a CTE is a subquery");
+        };
+        plan_has_outer_scope_dependency(&subquery.plan)
+    }
 }
 
 impl<'a> CteScope<'a> {
@@ -347,6 +362,8 @@ impl<'a> CteScope<'a> {
                 materialized: cte.materialized,
                 references_itself,
                 being_bound: Cell::new(false),
+                is_read: Cell::new(false),
+                reads: Arc::default(),
                 bound: OnceCell::new(),
                 recursive_input: RefCell::new(None),
             });
@@ -675,11 +692,15 @@ fn bind_cte_at_with_clause(
         })
     });
     let (table, query_depth) = bound?;
+    let is_volatile = resolver.typing.volatile_calls() > volatile_calls;
+    if is_volatile {
+        cte_definition.reads.set_volatile();
+    }
     if let Some(cte) = privileges {
         // SS_process_ctes.
         let planning = if cte_definition.references_itself
             || cte_definition.materialized == Materialized::Yes
-            || resolver.typing.volatile_calls() > volatile_calls
+            || is_volatile
         {
             CtePlanning::Separate
         } else if cte_definition.materialized == Materialized::No {
@@ -786,8 +807,14 @@ fn cte_table_from_plan(
                 binder.table_reference_counter.next(),
                 explicit_columns,
                 OutputColumnNames::AsWritten,
-                Some(cte_definition.cte_id),
-                cte_definition.materialized == Materialized::Yes,
+                Some(FromClauseSubqueryCteMetadata {
+                    id: cte_definition.cte_id,
+                    // Multi-reference CTEs are detected later via reference counting, and they may
+                    // be materialized regardless of explicit keyword usage.
+                    shared_materialization: false,
+                    materialize_hint: cte_definition.materialized == Materialized::Yes,
+                    reads: cte_definition.reads.clone(),
+                }),
                 resolver,
             )?))
         }
@@ -1810,8 +1837,7 @@ fn add_subquery_table(
         binder.table_reference_counter.next(),
         None, // No explicit columns for regular subqueries
         OutputColumnNames::AsWritten,
-        None,  // Regular inline subqueries don't have a CTE identity
-        false, // No materialize hint for inline subqueries
+        None, // Regular inline subqueries don't have a CTE identity
         resolver,
     )?;
     joined_table.has_alias = maybe_alias.is_some();
@@ -2359,23 +2385,46 @@ fn parse_cte_table(
     if !args.is_empty() {
         crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
     }
+    let is_read_again = cte_definition.is_read.replace(true);
+    if is_read_again {
+        cte_definition.reads.read_again();
+    }
     let cte_table = match cte_definition.bound.get() {
         Some(bound) => {
+            if cte_definition.reads.must_share_rows() && bound.reads_an_outer_row() {
+                return Err(crate::LimboError::NotSupported(
+                    "a WITH query that is used more than once, calls a volatile function and reads \
+                     an outer query"
+                        .to_string(),
+                ));
+            }
             resolver.reserve_query_depth(bound.query_depth)?;
             if let Some(cte) = bound.privileges {
                 resolver.required_permissions.use_cte(cte);
             }
-            copy_bound_cte(bound, resolver, binder)
+            copy_bound_cte(bound, is_read_again, resolver, binder)
         }
-        None => bind_cte(
-            cte_definition,
-            defining_scope,
-            from_scope,
-            table_references.outer_query_refs(),
-            resolver,
-            binder,
-            connection,
-        )?,
+        None => {
+            // SQLite computes a NOT MATERIALIZED CTE again for each read.
+            if is_read_again
+                && cte_definition.materialized != Materialized::No
+                && expr_is_volatile(
+                    &Expr::Subquery(Box::new(cte_definition.select.clone())),
+                    resolver,
+                )?
+            {
+                cte_definition.reads.set_volatile();
+            }
+            bind_cte(
+                cte_definition,
+                defining_scope,
+                from_scope,
+                table_references.outer_query_refs(),
+                resolver,
+                binder,
+                connection,
+            )?
+        }
     };
     add_cte_table(
         resolver.schema().ident_rules(),
@@ -2650,7 +2699,6 @@ fn add_view_table(
         (!view.explicit_columns.is_empty()).then_some(view.explicit_columns.as_slice()),
         OutputColumnNames::Resolved,
         None,
-        false,
         resolver,
     )?;
     joined_table.has_alias = has_alias;

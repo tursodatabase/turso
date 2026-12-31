@@ -132,6 +132,7 @@ use crate::dialect::{
     ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder,
 };
 use crate::storage::btree::{BTreeCursor, CursorTrait};
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{CollationSeq, TextCollation};
@@ -4690,7 +4691,7 @@ impl TryClone for FromClauseSubquery {
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
-            cte: self.cte,
+            cte: self.cte.clone(),
             rules: self.rules,
         })
     }
@@ -6240,7 +6241,7 @@ pub(crate) struct RenamedColumn {
     pub(crate) name_in_query: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FromClauseSubqueryCteMetadata {
     /// Identity shared by all references to the same CTE definition.
     pub id: usize,
@@ -6249,19 +6250,48 @@ pub struct FromClauseSubqueryCteMetadata {
     pub(crate) shared_materialization: bool,
     /// True for explicit WITH ... AS MATERIALIZED.
     pub(crate) materialize_hint: bool,
+    /// Shared by all references to the same CTE definition.
+    pub(crate) reads: Arc<CteReads>,
+}
+
+/// Whether the reads of one CTE must share its rows, wherever they are in the statement. The two
+/// calls in `WITH c AS (SELECT random() AS r) SELECT (SELECT r FROM c), (SELECT r FROM c)` would
+/// give different values.
+#[derive(Debug, Default)]
+pub(crate) struct CteReads {
+    is_volatile: AtomicBool,
+    is_read_again: AtomicBool,
+}
+
+impl CteReads {
+    /// Records that the body calls a volatile function.
+    pub(crate) fn set_volatile(&self) {
+        self.is_volatile.store(true, Ordering::Relaxed);
+    }
+
+    /// Records a read of the CTE after the first one.
+    pub(crate) fn read_again(&self) {
+        self.is_read_again.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn must_share_rows(&self) -> bool {
+        self.is_volatile.load(Ordering::Relaxed) && self.is_read_again.load(Ordering::Relaxed)
+    }
 }
 
 impl FromClauseSubquery {
     pub(crate) fn cte_id(&self) -> Option<usize> {
-        self.cte.map(|cte| cte.id)
+        self.cte.as_ref().map(|cte| cte.id)
     }
 
     pub(crate) fn materialize_hint(&self) -> bool {
-        self.cte.is_some_and(|cte| cte.materialize_hint)
+        self.cte.as_ref().is_some_and(|cte| cte.materialize_hint)
     }
 
     fn shared_materialization(&self) -> bool {
-        self.cte.is_some_and(|cte| cte.shared_materialization)
+        self.cte
+            .as_ref()
+            .is_some_and(|cte| cte.shared_materialization || cte.reads.must_share_rows())
     }
 
     pub(crate) fn set_shared_materialization(&mut self, shared: bool) {

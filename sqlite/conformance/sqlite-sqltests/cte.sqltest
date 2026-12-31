@@ -2003,3 +2003,32 @@ test cte-of-delete-read-by-where-subquery {
 expect {
     2|20
 }
+
+# A CTE that is read more than once runs one time, also when the reads are in different subqueries.
+test cte-random-read-in-two-scalar-subqueries {
+    WITH c AS (SELECT random() AS r) SELECT (SELECT r FROM c) = (SELECT r FROM c);
+}
+expect {
+    1
+}
+
+test cte-random-read-in-from-and-in-a-scalar-subquery {
+    WITH c AS (SELECT random() AS r) SELECT x.r = y.r, (SELECT r FROM c) = x.r FROM c x, c y;
+}
+expect {
+    1|1
+}
+
+test cte-random-read-in-another-cte {
+    WITH c AS (SELECT random() AS r), d AS (SELECT r FROM c) SELECT x.r = y.r, y.r = z.r FROM d x, d y, c z;
+}
+expect {
+    1|1
+}
+
+test cte-random-read-in-two-arms-of-a-compound {
+    SELECT count(*) FROM (WITH c AS (SELECT random() AS r) SELECT r FROM c UNION SELECT r FROM c);
+}
+expect {
+    1
+}
