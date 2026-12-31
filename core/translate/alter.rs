@@ -5093,13 +5093,14 @@ fn validate_trigger_columns_after_drop(
             } => {
                 let mut visible_columns = check.command_table_visible_columns(tbl_name);
                 if let Some(from_clause) = from {
+                    let rowid_names = check.table_rowid_names(tbl_name.as_str(), None);
                     // As in SQLite's rename test (sqlite3TriggerStepSrc), the
                     // table of the UPDATE is on the left of the FROM items,
                     // also for a USING clause and for a name that two items
                     // have. So a subquery in FROM, which sees only the SELECTs
                     // around its SELECT, does not see it.
                     let from_visible_columns = check
-                        .clause_scope(&[], &visible_columns, Some(from_clause))
+                        .clause_scope(&[], &visible_columns, &rowid_names, Some(from_clause))
                         .names;
                     if let Some(bad) = check.joined_tables(
                         from_clause,
@@ -5107,6 +5108,7 @@ fn validate_trigger_columns_after_drop(
                         None,
                         &from_visible_columns,
                         &visible_columns,
+                        &rowid_names,
                     )? {
                         return Ok(Some(bad));
                     }
@@ -5679,7 +5681,7 @@ impl DropColumnCheck<'_> {
         // that two FROM items of a SELECT have does not stop the term.
         let order_by_visible_columns = match &select.body.select {
             ast::OneSelect::Select { columns, from, .. } if select.body.compounds.is_empty() => {
-                self.clause_scope(&[], &[], from.as_ref())
+                self.clause_scope(&[], &[], &[], from.as_ref())
                     .with_aliases(&self.clause_aliases(columns)?.all_names())
             }
             _ => {
@@ -5850,7 +5852,7 @@ impl DropColumnCheck<'_> {
                 window_clause,
                 distinctness,
             } => {
-                let scope = self.clause_scope(outer_visible_columns, &[], from.as_ref());
+                let scope = self.clause_scope(outer_visible_columns, &[], &[], from.as_ref());
                 // As in SQLite's lookupName, a name in the clauses after the
                 // result columns that no FROM item has can name an alias of a
                 // result column. A name in a result column cannot.
@@ -5860,7 +5862,7 @@ impl DropColumnCheck<'_> {
                 // As in SQLite's resolveSelectStep, a GROUP BY term names no
                 // column of a SELECT around it.
                 let group_by_visible_columns = self
-                    .clause_scope(&[], &[], from.as_ref())
+                    .clause_scope(&[], &[], &[], from.as_ref())
                     .with_aliases(&aliases.names);
 
                 if let Some(from_clause) = from {
@@ -5869,6 +5871,7 @@ impl DropColumnCheck<'_> {
                         outer_visible_columns,
                         Some(&aliases),
                         &alias_visible_columns,
+                        &[],
                         &[],
                     )? {
                         return Ok(Some(bad));
@@ -6103,6 +6106,8 @@ impl DropColumnCheck<'_> {
     /// `table_call_visible_columns`. The ON clauses and the USING clauses
     /// also read `left_of_first`, the columns of the items before the clause,
     /// as the table of an UPDATE, which its subqueries do not see.
+    /// `left_rowid_names` are the names of `left_of_first` that name only a
+    /// row id, see [Self::table_rowid_names].
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
@@ -6110,8 +6115,14 @@ impl DropColumnCheck<'_> {
         aliases: Option<&ClauseAliases>,
         table_call_visible_columns: &[VisibleColumn],
         left_of_first: &[VisibleColumn],
+        left_rowid_names: &[&str],
     ) -> Result<Option<String>> {
-        let on_scope = self.clause_scope(outer_visible_columns, left_of_first, Some(from_clause));
+        let on_scope = self.clause_scope(
+            outer_visible_columns,
+            left_of_first,
+            left_rowid_names,
+            Some(from_clause),
+        );
         self.list_items(
             from_clause,
             outer_visible_columns,
@@ -6241,6 +6252,7 @@ impl DropColumnCheck<'_> {
                 None,
                 table_call_visible_columns,
                 &[],
+                &[],
             ),
             // As in SQLite, the arguments of a table-valued function see the
             // FROM items of its SELECT and the aliases of its result columns.
@@ -6342,14 +6354,17 @@ impl DropColumnCheck<'_> {
     /// see, where the queries around it see `outer_visible_columns`.
     /// `left_of_first` are the names of an item on the left of the FROM
     /// items, as the table of an UPDATE, which is one of the FROM items here.
+    /// `left_rowid_names` are those of its names that name only a row id,
+    /// see [Self::table_rowid_names].
     fn clause_scope(
         &self,
         outer_visible_columns: &[VisibleColumn],
         left_of_first: &[VisibleColumn],
+        left_rowid_names: &[&str],
         from: Option<&ast::FromClause>,
     ) -> FromScope {
         let ambiguous = from
-            .map(|from| self.ambiguous_columns_in_from(from, left_of_first))
+            .map(|from| self.ambiguous_columns_in_from(from, left_of_first, left_rowid_names))
             .unwrap_or_default();
         let names = merge_column_lists(
             &merge_column_lists(outer_visible_columns, left_of_first),
@@ -6384,29 +6399,40 @@ impl DropColumnCheck<'_> {
     /// an item and `left_of_first`, the names of an item on the left of the
     /// list. As in SQLite's lookupName, such a name is ambiguous in the
     /// SELECT of the clause, unless a USING clause or a NATURAL join merges
-    /// the columns.
+    /// the columns. A name of a row id (`left_rowid_names` for
+    /// `left_of_first`, see [Self::table_rowid_names]) names a row id only
+    /// when no item has a column of the name, as SQLite's lookupName finds a
+    /// row id. So it is ambiguous only when two items have a row id and no
+    /// item has such a column.
     fn ambiguous_columns_in_from(
         &self,
         from_clause: &ast::FromClause,
         left_of_first: &[VisibleColumn],
+        left_rowid_names: &[&str],
     ) -> Vec<String> {
         let rules = self.resolver.schema().ident_rules();
         // A name with a table name, as `t.a`, is no name without one.
         let mut seen: Vec<String> = left_of_first
             .iter()
             .filter_map(VisibleColumn::bare_column)
+            .filter(|column| !left_rowid_names.contains(column))
             .map(str::to_string)
             .collect();
+        // The names of the row id of each item that has one.
+        let mut rowid_names: Vec<&str> = left_rowid_names.to_vec();
         let mut ambiguous: Vec<String> = Vec::new();
         for (item, join) in super::expand::from_scope_items(from_clause, from_clause.joins.len()) {
+            let item_rowid_names = self.item_rowid_names(&item);
             // The names of the columns of the item, without the names with a
             // table name that the check adds, as `t.a`.
             let columns: Vec<String> = self
                 .select_table_visible_columns(&item)
                 .iter()
                 .filter_map(VisibleColumn::bare_column)
+                .filter(|column| !item_rowid_names.contains(column))
                 .map(str::to_string)
                 .collect();
+            rowid_names.extend(item_rowid_names);
             let natural = join.is_some_and(|join| {
                 matches!(
                     join.operator,
@@ -6429,7 +6455,68 @@ impl DropColumnCheck<'_> {
                 }
             }
         }
+        for name in ROWID_STRS {
+            if !seen.iter().any(|column| column == name)
+                && rowid_names
+                    .iter()
+                    .filter(|rowid_name| **rowid_name == name)
+                    .count()
+                    > 1
+            {
+                ambiguous.push(name.to_string());
+            }
+        }
         ambiguous
+    }
+
+    /// The names of the row id of the table that `item`, a FROM item, reads,
+    /// see [Self::table_rowid_names]. Empty for a CTE, a subquery, a group in
+    /// parentheses or a table-valued function.
+    fn item_rowid_names(&self, item: &ast::SelectTable) -> Vec<&'static str> {
+        match item {
+            ast::SelectTable::Table(name, ..) if self.cte_columns(name).is_none() => self
+                .table_rowid_names(
+                    name.name.as_str(),
+                    name.namespace.as_ref().map(|name| name.as_str()),
+                ),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The names of the row id of the table `table_name`, as
+    /// [Self::table_columns] finds it, that name no column of it: rowid, oid
+    /// and _rowid_ (see [implicit_rowid_names]). Empty for a table without a
+    /// row id, a virtual table or a view.
+    fn table_rowid_names(
+        &self,
+        table_name: &str,
+        explicit_db_name: Option<&str>,
+    ) -> Vec<&'static str> {
+        let Some(namespace) = trigger_table_namespace(
+            self.resolver,
+            self.trigger_database_id,
+            table_name,
+            explicit_db_name,
+        ) else {
+            return Vec::new();
+        };
+        if namespace.database_id == self.altered_database_id
+            && crate::schema::ident::same(
+                self.resolver.schema().ident_rules(),
+                table_name,
+                self.altered_table_norm,
+            )
+        {
+            return implicit_rowid_names(self.post_drop_table).collect();
+        }
+        self.resolver
+            .with_schema(namespace.database_id, |schema| {
+                schema
+                    .get_table(namespace.id, table_name)
+                    .and_then(|table| table.btree())
+                    .map(|table| implicit_rowid_names(&table).collect())
+            })
+            .unwrap_or_default()
     }
 
     fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<VisibleColumn> {
@@ -6849,14 +6936,20 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
         .iter()
         .map(|c| normalize_ident(table.name.rules(), &c.name))
         .collect();
-    if table.has_rowid {
-        for rowid_name in ROWID_STRS {
-            if !names.iter().any(|name| name == rowid_name) {
-                names.push(rowid_name.to_string());
-            }
-        }
-    }
+    names.extend(implicit_rowid_names(table).map(str::to_string));
     names
+}
+
+/// The implicit names of the row id of `table`, when it has one: rowid, oid
+/// and _rowid_, without the names of its columns.
+fn implicit_rowid_names(table: &BTreeTable) -> impl Iterator<Item = &'static str> + '_ {
+    ROWID_STRS.into_iter().filter(move |rowid_name| {
+        table.has_rowid
+            && !table
+                .columns()
+                .iter()
+                .any(|column| normalize_ident(table.name.rules(), &column.name) == *rowid_name)
+    })
 }
 
 fn resolve_trigger_command_table_for_alter(

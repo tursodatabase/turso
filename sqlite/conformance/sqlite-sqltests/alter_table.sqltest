@@ -2931,6 +2931,43 @@ expect {
     5
 }
 
+# As SQLite's lookupName, a name of a row id names a row id only when no FROM
+# item has a column of that name. So a column `oid` of one table wins over the
+# row id names of the other tables, and the name is ambiguous only when two
+# tables have such a column, or when no table has it and two have a row id.
+test alter-table-drop-column-keeps-trigger-that-reads-a-column-named-like-the-row-id-in-a-join {
+    CREATE TABLE t(id, oid, z);
+    CREATE TABLE u(d, tid);
+    CREATE TABLE f(x);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 77, 0);
+    INSERT INTO u VALUES (5, 1);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN
+        INSERT INTO log SELECT oid FROM u JOIN t ON t.id = u.tid;
+        UPDATE u SET d = oid FROM t;
+    END;
+    ALTER TABLE t DROP COLUMN z;
+    INSERT INTO f VALUES (1);
+    SELECT x FROM log;
+    SELECT d FROM u;
+}
+expect {
+    77
+    77
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-a-row-id-name-of-two-tables {
+    CREATE TABLE t(id, oid, z);
+    CREATE TABLE u(d, tid);
+    CREATE TABLE f(x);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT rowid FROM u JOIN t ON 1; END;
+    ALTER TABLE t DROP COLUMN z;
+}
+expect error {
+    error in trigger g
+}
+
 test fail-drop-column-without-rowid-trigger-uses-old-rowid {
     CREATE TABLE drop_no_rowid (id INTEGER PRIMARY KEY, a INT, b TEXT) WITHOUT ROWID;
     CREATE TABLE drop_no_rowid_audit (rid INT);
