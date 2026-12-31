@@ -2,7 +2,8 @@ use crate::sync::Arc;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
+use crate::database::{Database, DatabaseKey, RegistryEntry, DATABASE_MANAGER};
+use crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE;
 use crate::storage::encryption::{SQLITE_HEADER, TURSO_HEADER_PREFIX};
 use crate::storage::sqlite3_ondisk::Version;
 use crate::{alloc::DynAllocator, mvcc, LimboError, MvStore, OpenFlags, Result, IO};
@@ -117,39 +118,67 @@ pub fn logical_log_path(db_path: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Returns the path of the MVCC logical log of the database at `db_path`,
-/// which is in MVCC mode and whose files `io` opens.
+/// which is in MVCC mode and which `io` opens with `flags`.
 ///
 /// Older versions named the log `db_path.with_extension("db-log")`. That name
 /// replaces the last extension of the database file, so `app.1`, `app.2` and
 /// `app.sqlite` all used `app.db-log`. For a `.db` file, the old name and the
-/// new name are the same. When the old log has data and the new log does not
-/// exist, the database continues to use the old log until a checkpoint empties
-/// it. If another database file in the directory can also have written the old
-/// log, the log can hold commits of each of them, and this returns an error.
-pub fn find_logical_log_path(io: &dyn IO, db_path: impl AsRef<Path>) -> Result<PathBuf> {
+/// new name are the same. When the old log has commits and the new log does
+/// not exist, the database continues to use the old log. The first open that
+/// finds no commits in the old log creates the new log. If another database
+/// file in the directory can also have written the old log, the log can hold
+/// commits of each of them, and this returns an error.
+pub(crate) fn find_logical_log_path(
+    io: &dyn IO,
+    db_path: impl AsRef<Path>,
+    flags: OpenFlags,
+) -> Result<PathBuf> {
     let db_path = db_path.as_ref();
     let log_path = logical_log_path(db_path);
     let old_log_path = db_path.with_extension("db-log");
-    // The size checks go through `io`, because the files can be in a place
-    // that only `io` can open, such as MemoryIO or the browser storage.
-    if old_log_path == log_path
-        || io_file_len(io, &old_log_path) == 0
-        || io_file_len(io, &log_path) > 0
-    {
+    if old_log_path == log_path {
         return Ok(log_path);
     }
-    // The checks below read the files directly. If the old log is not in the
-    // OS file system, they cannot run. Also, `io` can show an empty new log
-    // that was not written, because the browser storage creates each file
-    // before the database opens. Then the database uses the old log, as older
-    // versions did.
-    if std::fs::metadata(&old_log_path).is_err() {
-        return Ok(old_log_path);
+    // The sync engine opens a second `Database` of a file that is open. Both
+    // must write to the same log, because the next open reads only one log.
+    if let Some(RegisteredDatabase::Open(db)) = registered_database(io, db_path) {
+        if let Some(path) = db
+            .get_mv_store()
+            .as_ref()
+            .and_then(|mv_store| mv_store.logical_log_path())
+        {
+            return Ok(path.to_path_buf());
+        }
     }
-    // The header of this database is not read: the database is in MVCC mode,
-    // and closing a second descriptor of its file would release its lock.
+    let Ok(old_log) = std::fs::metadata(&old_log_path) else {
+        // The old log does not exist, or it is in a place that only `io` can
+        // open, such as MemoryIO or the browser storage. There, the directory
+        // cannot be listed, so the database uses an old log with commits as
+        // older versions did. An empty new log does not show that the
+        // database used it, because the browser storage creates each file
+        // before the database opens.
+        let use_old_log =
+            io_file_len(io, &old_log_path) > LOG_HDR_SIZE as u64 && io_file_len(io, &log_path) == 0;
+        return Ok(if use_old_log { old_log_path } else { log_path });
+    };
     if log_path.exists() {
         return Ok(log_path);
+    }
+    if old_log.len() <= LOG_HDR_SIZE as u64 {
+        // A read-only open cannot create the new log.
+        if flags.contains(OpenFlags::ReadOnly) {
+            return Ok(old_log_path);
+        }
+        // Do not rename the old log: another process can have it open for a
+        // different database. If the directory is not writable, the database
+        // can use only the old log, and the check below applies.
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log_path);
+        if created.is_ok() {
+            return Ok(log_path);
+        }
     }
     let others = other_old_log_writers(io, db_path, &old_log_path)?;
     if others.is_empty() {
@@ -163,14 +192,9 @@ pub fn find_logical_log_path(io: &dyn IO, db_path: impl AsRef<Path>) -> Result<P
     )))
 }
 
-/// Returns the size of the file at `path`, or 0 if the file does not exist.
+/// Returns the size of the file that `io` has at `path`, or 0 if `io` cannot
+/// open it.
 fn io_file_len(io: &dyn IO, path: &Path) -> u64 {
-    // Read the size without opening the file when the OS file system has it.
-    // Unix file locks belong to the process, so closing a second descriptor
-    // of the file would release the lock that an open log holds.
-    if let Ok(metadata) = std::fs::metadata(path) {
-        return metadata.len();
-    }
     let Some(path) = path.to_str() else {
         return 0;
     };
@@ -180,7 +204,7 @@ fn io_file_len(io: &dyn IO, path: &Path) -> u64 {
 }
 
 /// Returns true if `path` is a file of one byte or more.
-pub fn file_has_data(path: &Path) -> bool {
+pub(crate) fn file_has_data(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
 }
 
@@ -268,8 +292,12 @@ fn other_old_log_writers(io: &dyn IO, db_path: &Path, old_log_path: &Path) -> Re
         // Do not read the header of a database that this process has open,
         // because closing a second descriptor of its file would release its
         // lock.
-        let kind = open_database_kind(io, &path).unwrap_or_else(|| database_file_kind(&path));
-        if kind == DatabaseFileKind::MaybeMvcc {
+        let maybe_mvcc = match registered_database(io, &path) {
+            Some(RegisteredDatabase::Open(db)) => db.mvcc_enabled(),
+            Some(RegisteredDatabase::Opening) => true,
+            None => database_file_kind(&path) == DatabaseFileKind::MaybeMvcc,
+        };
+        if maybe_mvcc {
             others.push(path.display().to_string());
         }
     }
@@ -286,23 +314,24 @@ fn is_sidecar_file(name: &str) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
-/// Returns the kind of the database at `path` if this process has it open,
-/// or `None` if it does not. A database that is opening can be in any mode.
-fn open_database_kind(io: &dyn IO, path: &Path) -> Option<DatabaseFileKind> {
+/// The state of a database file in the database registry of the process.
+enum RegisteredDatabase {
+    Opening,
+    Open(Arc<Database>),
+}
+
+/// Returns the state of the database at `path` in the registry, or `None` if
+/// this process does not have it open.
+fn registered_database(io: &dyn IO, path: &Path) -> Option<RegisteredDatabase> {
     let file_id = io.file_id(path.to_str()?).ok()?;
     let db = {
         let registry = DATABASE_MANAGER.lock();
         match registry.get(&DatabaseKey::File(file_id))? {
-            RegistryEntry::Opening => return Some(DatabaseFileKind::MaybeMvcc),
+            RegistryEntry::Opening => return Some(RegisteredDatabase::Opening),
             RegistryEntry::Ready(db) => db.clone(),
         }
     };
     // Upgrade the reference after the registry is unlocked, because dropping
     // the last reference to a database locks the registry.
-    let db = db.upgrade()?;
-    Some(if db.mvcc_enabled() {
-        DatabaseFileKind::MaybeMvcc
-    } else {
-        DatabaseFileKind::NotMvcc
-    })
+    db.upgrade().map(RegisteredDatabase::Open)
 }
