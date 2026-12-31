@@ -1377,14 +1377,16 @@ fn pre_materialize_multi_ref_ctes_in_tables(
     for table_reference in tables.joined_tables_mut().iter_mut() {
         if let Table::FromClauseSubquery(from_clause_subquery) = &mut table_reference.table {
             let from_clause_subquery = Arc::make_mut(from_clause_subquery);
+            let cte_id = from_clause_subquery.cte_id();
+            // This use reads the rows of an earlier use, so the CTEs in its body do not run.
+            if cte_id.is_some_and(|id| program.get_materialized_cte(id).is_some()) {
+                continue;
+            }
             // First, recursively process nested plans
             pre_materialize_multi_ref_ctes(program, from_clause_subquery.plan.as_mut(), t_ctx)?;
 
             // Then check if THIS CTE should be materialized
-            if let Some(cte_id) = from_clause_subquery.cte_id() {
-                if program.get_materialized_cte(cte_id).is_some() {
-                    continue;
-                }
+            if let Some(cte_id) = cte_id {
                 let reads_a_row_of_an_outer_query = query_level == QueryLevel::Nested
                     && plan_has_outer_scope_dependency(&from_clause_subquery.plan);
                 if from_clause_subquery.requires_table_materialization()

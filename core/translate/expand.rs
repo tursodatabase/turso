@@ -46,8 +46,9 @@ use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
     schema::{
-        Column, FromClauseSubquery, ParenthesizedJoinColumn, ParenthesizedJoinColumnSource,
-        ParenthesizedJoinColumnVisibility, Table, View,
+        Column, CteReads, FromClauseSubquery, FromClauseSubqueryCteMetadata,
+        ParenthesizedJoinColumn, ParenthesizedJoinColumnSource, ParenthesizedJoinColumnVisibility,
+        Table, View,
     },
     security::policy::Command,
     util::normalize_ident,
@@ -274,6 +275,10 @@ struct CteDefinition {
     /// True while the body is bound. A FROM clause that names the CTE then
     /// is a circular reference, like SQLite's `Cte.zCteErr`.
     being_bound: Cell<bool>,
+    /// True after the first FROM clause that names the CTE.
+    is_read: Cell<bool>,
+    /// See [CteReads].
+    reads: Arc<CteReads>,
     /// The body, in a dialect that binds it at the WITH clause.
     bound: OnceCell<BoundCte>,
     /// While the recursive queries of a recursive CTE are planned: the table
@@ -347,6 +352,8 @@ impl<'a> CteScope<'a> {
                 materialized: cte.materialized,
                 references_itself,
                 being_bound: Cell::new(false),
+                is_read: Cell::new(false),
+                reads: Arc::default(),
                 bound: OnceCell::new(),
                 recursive_input: RefCell::new(None),
             });
@@ -661,6 +668,7 @@ fn bind_cte_at_with_clause(
     let first_table_id = binder.table_reference_counter.peek();
     let first_cte_id = binder.next_cte_id();
     let volatile_calls = resolver.typing.volatile_calls();
+    let is_volatile = || resolver.typing.volatile_calls() > volatile_calls;
     let (bound, privileges) = resolver.required_permissions.in_cte(
         || {
             resolver.measure_query_depth(|| {
@@ -679,7 +687,7 @@ fn bind_cte_at_with_clause(
         || {
             if cte_definition.references_itself
                 || cte_definition.materialized == Materialized::Yes
-                || resolver.typing.volatile_calls() > volatile_calls
+                || is_volatile()
             {
                 CtePlanning::Separate
             } else if cte_definition.materialized == Materialized::No {
@@ -690,6 +698,9 @@ fn bind_cte_at_with_clause(
         },
     );
     let (table, query_depth) = bound?;
+    if is_volatile() {
+        cte_definition.reads.set_volatile();
+    }
     Ok(BoundCte {
         table,
         table_ids: first_table_id..binder.table_reference_counter.peek(),
@@ -785,8 +796,14 @@ fn cte_table_from_plan(
                 binder.table_reference_counter.next(),
                 explicit_columns,
                 OutputColumnNames::AsWritten,
-                Some(cte_definition.cte_id),
-                cte_definition.materialized == Materialized::Yes,
+                Some(FromClauseSubqueryCteMetadata {
+                    id: cte_definition.cte_id,
+                    // Multi-reference CTEs are detected later via reference counting, and they may
+                    // be materialized regardless of explicit keyword usage.
+                    shared_materialization: false,
+                    materialize_hint: cte_definition.materialized == Materialized::Yes,
+                    reads: cte_definition.reads.clone(),
+                }),
                 resolver,
             )?))
         }
@@ -1812,8 +1829,7 @@ fn add_subquery_table(
         binder.table_reference_counter.next(),
         None, // No explicit columns for regular subqueries
         OutputColumnNames::AsWritten,
-        None,  // Regular inline subqueries don't have a CTE identity
-        false, // No materialize hint for inline subqueries
+        None, // Regular inline subqueries don't have a CTE identity
         resolver,
     )?;
     joined_table.has_alias = maybe_alias.is_some();
@@ -2361,13 +2377,17 @@ fn parse_cte_table(
     if !args.is_empty() {
         crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
     }
+    let is_read_again = cte_definition.is_read.replace(true);
+    if is_read_again {
+        cte_definition.reads.read_again();
+    }
     let cte_table = match cte_definition.bound.get() {
         Some(bound) => {
             resolver.reserve_query_depth(bound.query_depth)?;
             if let Some(cte) = bound.privileges {
                 resolver.required_permissions.use_cte(cte);
             }
-            copy_bound_cte(bound, resolver, binder)
+            copy_bound_cte(bound, is_read_again, resolver, binder)?
         }
         None => bind_cte(
             cte_definition,
@@ -2652,7 +2672,6 @@ fn add_view_table(
         (!view.explicit_columns.is_empty()).then_some(view.explicit_columns.as_slice()),
         OutputColumnNames::Resolved,
         None,
-        false,
         resolver,
     )?;
     joined_table.has_alias = has_alias;

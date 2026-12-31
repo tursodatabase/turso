@@ -3978,9 +3978,7 @@ impl JoinedTable {
     /// Creates a new TableReference for a subquery from a Plan (either SelectPlan or CompoundSelect).
     /// If `explicit_columns` is provided, those names override the derived column names from the SELECT.
     /// `names` says how the derived column names are chosen.
-    /// If `cte_id` is provided, this subquery is a CTE reference that can share materialized data.
-    /// If `materialize_hint` is true, the CTE was declared with AS MATERIALIZED and should always
-    /// be materialized regardless of reference count.
+    /// If `cte` is provided, this subquery is a CTE reference that can share materialized data.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new_subquery_from_plan(
         identifier: String,
@@ -3989,21 +3987,12 @@ impl JoinedTable {
         internal_id: TableInternalId,
         explicit_columns: Option<&[String]>,
         names: OutputColumnNames,
-        cte_id: Option<usize>,
-        materialize_hint: bool,
+        cte: Option<crate::schema::FromClauseSubqueryCteMetadata>,
         resolver: &Resolver,
     ) -> Result<Self> {
+        // Get result columns and table references from the plan
         let (columns, renamed_columns) =
             subquery_output_columns(&plan, explicit_columns, names, resolver)?;
-        // Get result columns and table references from the plan
-        // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
-        // Multi-reference CTEs are also detected at emission time via reference counting,
-        // and they may be materialized regardless of explicit keyword usage.
-        let cte = cte_id.map(|id| crate::schema::FromClauseSubqueryCteMetadata {
-            id,
-            shared_materialization: false,
-            materialize_hint,
-        });
         Ok(Self::new_from_clause_subquery(
             identifier.clone(),
             join_info,

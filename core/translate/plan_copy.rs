@@ -11,29 +11,41 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expand::BoundCte;
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::plan::{
-    Aggregate, Distinctness, GroupBy, JoinOrderMember, JoinOrigin, JoinedTable,
-    NonFromClauseSubquery, Operation, Plan, RecursiveCtePlan, Scan, SelectPlan, SubqueryState,
-    WhereTerm, WhereTermOrigin, Window, WindowFunction,
+    plan_has_outer_scope_dependency, Aggregate, Distinctness, GroupBy, JoinOrderMember, JoinOrigin,
+    JoinedTable, NonFromClauseSubquery, Operation, Plan, RecursiveCtePlan, Scan, SelectPlan,
+    SubqueryState, WhereTerm, WhereTermOrigin, Window, WindowFunction,
 };
 use crate::translate::select::BoundSelectClauses;
+use crate::Result;
 use rustc_hash::FxHashMap as HashMap;
 
-/// Returns the table for one more use of `cte`.
+/// Returns the table for one more use of `cte`. `is_read_again` is false for the first use.
+/// Fails when the uses of a CTE must share rows that depend on a row of an outer query.
 #[inline(never)]
 pub(super) fn copy_bound_cte(
     cte: &BoundCte,
+    is_read_again: bool,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
-) -> Box<JoinedTable> {
+) -> Result<Box<JoinedTable>> {
     let mut table = cte.table.clone();
     let mut copy = PlanCopy {
         cte,
+        is_read_again,
         binder,
         levels_down: cte.remaining_query_depth - resolver.remaining_query_depth(),
         table_ids: HashMap::default(),
         cte_ids: HashMap::default(),
+        shares_rows_of_an_outer_row: false,
     };
     copy.table(&mut table);
+    if copy.shares_rows_of_an_outer_row {
+        return Err(crate::LimboError::NotSupported(
+            "a WITH query that is used more than once, calls a volatile function and reads an \
+             outer query"
+                .to_string(),
+        ));
+    }
     let ids = copy.table_ids;
     for (old, new) in &ids {
         if let Some(affinities) = resolver.subqueries.row_value(*old) {
@@ -41,7 +53,7 @@ pub(super) fn copy_bound_cte(
         }
     }
     resolver.typing.copy_facts_of_tables(&ids);
-    table
+    Ok(table)
 }
 
 /// Changes the parts of a cloned query that must differ from the original.
@@ -50,6 +62,8 @@ pub(super) fn copy_bound_cte(
 /// decides here whether it holds an ID.
 struct PlanCopy<'a, 'b> {
     cte: &'a BoundCte,
+    /// The body is computed for another use of the CTE too.
+    is_read_again: bool,
     binder: &'a mut BindContext<'b>,
     /// How many levels of queries the use is below the WITH clause.
     levels_down: usize,
@@ -57,6 +71,10 @@ struct PlanCopy<'a, 'b> {
     table_ids: HashMap<TableInternalId, TableInternalId>,
     /// The new ID of each CTE that the body defines.
     cte_ids: HashMap<usize, usize>,
+    /// The uses of `cte`, or of a CTE that its body reads, must share rows, and those rows depend
+    /// on a row of an outer query. The rows are stored one time for the statement, so the
+    /// statement cannot run.
+    shares_rows_of_an_outer_row: bool,
 }
 
 impl PlanCopy<'_, '_> {
@@ -131,6 +149,11 @@ impl PlanCopy<'_, '_> {
                 rules: _,
             } = Arc::make_mut(subquery);
             if let Some(cte) = cte {
+                if self.is_read_again && !self.cte.cte_ids.contains(&cte.id) {
+                    cte.reads.read_again();
+                    self.shares_rows_of_an_outer_row |=
+                        cte.reads.must_share_rows() && plan_has_outer_scope_dependency(plan);
+                }
                 self.cte_id(&mut cte.id);
             }
             self.plan(plan);
