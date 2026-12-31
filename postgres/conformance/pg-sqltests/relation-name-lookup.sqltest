@@ -509,6 +509,44 @@ test lock-table-takes-the-first-relation-on-the-search-path {
 expect error {
 }
 
+test copy-to-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_copy_a;
+    CREATE SCHEMA rn_copy_b;
+    CREATE TABLE rn_copy_a.rn_copy_t (i int);
+    CREATE INDEX rn_copy_x ON rn_copy_a.rn_copy_t (i);
+    CREATE TABLE rn_copy_b.rn_copy_x (i int);
+    INSERT INTO rn_copy_b.rn_copy_x VALUES (1);
+    SET search_path TO rn_copy_a, rn_copy_b;
+    COPY rn_copy_x TO STDOUT;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_copy_x"
+}
+
+test copy-to-of-an-index-in-a-schema-without-usage-is-denied {
+    CREATE SCHEMA rn_cnu;
+    CREATE TABLE rn_cnu.rn_cnu_t (i int);
+    CREATE INDEX rn_cnu_x ON rn_cnu.rn_cnu_t (i);
+    CREATE ROLE rn_cnu_role;
+    SET ROLE rn_cnu_role;
+    COPY rn_cnu.rn_cnu_x TO STDOUT;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema rn_cnu
+}
+
+test copy-to-of-an-index-is-rejected {
+    CREATE TABLE rn_copyix_t (i int);
+    CREATE INDEX rn_copyix_x ON rn_copyix_t (i);
+    COPY rn_copyix_x TO STDOUT;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_copyix_x"
+}
+
 # The lookup of COPY, LOCK TABLE and DROP TABLE finds a relation of any kind for a name
 # with a schema too.
 test drop-table-if-exists-of-an-index-with-a-schema-is-rejected {
@@ -538,6 +576,17 @@ test lock-table-of-an-index-with-a-schema-is-rejected {
 }
 @sqlstate 42809
 expect error {
+}
+
+test copy-to-of-an-index-with-a-schema-is-rejected {
+    CREATE SCHEMA rn_qcopy_a;
+    CREATE TABLE rn_qcopy_a.rn_qcopy_t (i int);
+    CREATE INDEX rn_qcopy_x ON rn_qcopy_a.rn_qcopy_t (i);
+    COPY rn_qcopy_a.rn_qcopy_x TO STDOUT;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_qcopy_x"
 }
 
 # The index of a PRIMARY KEY or UNIQUE constraint is a relation too. The engine has no
@@ -588,6 +637,18 @@ test truncate-takes-the-index-of-a-primary-key-that-comes-first {
     CREATE TABLE rn_pkt_b.rn_pkt_t_pkey (i int);
     SET search_path TO rn_pkt_a, rn_pkt_b;
     TRUNCATE rn_pkt_t_pkey;
+}
+@sqlstate 42809
+expect error {
+}
+
+test copy-to-takes-the-index-of-a-primary-key-that-comes-first {
+    CREATE SCHEMA rn_pkc_a;
+    CREATE SCHEMA rn_pkc_b;
+    CREATE TABLE rn_pkc_a.rn_pkc_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pkc_b.rn_pkc_t_pkey (i int);
+    SET search_path TO rn_pkc_a, rn_pkc_b;
+    COPY rn_pkc_t_pkey TO STDOUT;
 }
 @sqlstate 42809
 expect error {

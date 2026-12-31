@@ -10,10 +10,11 @@
 //! - Lines starting with `\.` = end of data
 
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
-use crate::session::relation_lookup_namespaces;
+use crate::session::{relation_lookup_namespaces, resolve_relation};
 use crate::values::{value_text, TextType};
 use std::sync::Arc;
 use turso_core::alloc::TursoSliceExt;
+use turso_core::schema::{RelationKind, RelationKinds, RelationObject};
 use turso_core::{Connection, LimboError, Result, Row};
 use turso_pg_parser::errcodes::{
     ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_DUPLICATE_COLUMN,
@@ -119,48 +120,23 @@ impl CopyTarget {
             if conn.qualifier(schema).is_none() {
                 return Err(crate::session::undefined_schema(schema));
             }
+            // As in PostgreSQL, a role without USAGE on the schema learns that before the
+            // kind of the relation.
+            crate::namespace::acl::check_schema_usage(conn, schema)?;
         } else if crate::session::finds_catalog_relation(conn, table_name) {
             // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only stored tables.
             return Err(not_supported("COPY of a catalog table"));
         }
-        let mut found = None;
-        for namespace in relation_lookup_namespaces(conn, schema) {
-            let relation = conn.with_schema(namespace.database_id(), |catalog| {
-                let ns = namespace.target.id;
-                if let Some(view) = catalog.get_view(ns, table_name) {
-                    // As in PostgreSQL, COPY TO refuses a view before it checks the columns, COPY
-                    // FROM after.
-                    if direction == CopyDirection::To {
-                        return Err(sqlstate_error_with_hint(
-                            ERRCODE_WRONG_OBJECT_TYPE,
-                            format!("cannot copy from view \"{table_name}\""),
-                            "Try the COPY (SELECT ...) TO variant.",
-                        ));
-                    }
-                    return Ok(Some((true, view.columns.clone())));
-                }
-                if catalog.is_materialized_view(ns, table_name) {
-                    // FIXME(pg-copy): PostgreSQL copies a materialized view to a file and refuses
-                    // COPY FROM after the column checks. We do not have a materialized view's
-                    // columns here.
-                    return Err(not_supported("COPY of a materialized view"));
-                }
-                catalog
-                    .get_table(ns, table_name)
-                    .map(|table| match table.btree() {
-                        Some(table) => Ok((false, table.columns().try_to_vec()?)),
-                        // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only
-                        // stored tables.
-                        None => Err(not_supported("COPY of a catalog table")),
-                    })
-                    .transpose()
-            })?;
-            if let Some(relation) = relation {
-                found = Some((namespace, relation));
-                break;
-            }
-        }
-        let Some((namespace, (is_view, relation_columns))) = found else {
+        // As in PostgreSQL, the name means the first relation of any kind, so COPY does not
+        // take a table of a later schema when a sequence or an index has the name.
+        let namespaces = relation_lookup_namespaces(conn, schema);
+        let Some((namespace, relation)) = resolve_relation(
+            conn,
+            &namespaces,
+            table_name,
+            RelationKinds::TABLES_AND_VIEWS,
+        )?
+        else {
             let name = match schema {
                 Some(schema) => format!("{schema}.{table_name}"),
                 None => table_name.to_string(),
@@ -170,6 +146,31 @@ impl CopyTarget {
                 format!("relation \"{name}\" does not exist"),
                 None,
             ));
+        };
+        let (is_view, relation_columns) = match (relation.kind, relation.object) {
+            // As in PostgreSQL, COPY TO refuses a view before it checks the columns, COPY
+            // FROM after.
+            (RelationKind::View, _) if direction == CopyDirection::To => {
+                return Err(sqlstate_error_with_hint(
+                    ERRCODE_WRONG_OBJECT_TYPE,
+                    format!("cannot copy from view \"{table_name}\""),
+                    "Try the COPY (SELECT ...) TO variant.",
+                ));
+            }
+            (RelationKind::View, RelationObject::View(view)) => (true, view.columns.clone()),
+            // FIXME(pg-copy): PostgreSQL copies a materialized view to a file and refuses
+            // COPY FROM after the column checks. We do not have a materialized view's
+            // columns here.
+            (RelationKind::MaterializedView, _) => {
+                return Err(not_supported("COPY of a materialized view"));
+            }
+            (RelationKind::Table, RelationObject::Table(table)) => match table.btree() {
+                Some(table) => (false, table.columns().try_to_vec()?),
+                // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only
+                // stored tables.
+                None => return Err(not_supported("COPY of a catalog table")),
+            },
+            (kind, _) => unreachable!("COPY does not accept {}", kind.with_article()),
         };
         let columns = if columns.is_empty() {
             relation_columns

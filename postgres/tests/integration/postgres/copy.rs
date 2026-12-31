@@ -934,3 +934,25 @@ fn copy_from_errors_have_the_message_and_sqlstate_of_postgres(db: TempDatabase) 
         );
     }
 }
+
+/// As in PostgreSQL, the name means the first relation of any kind on the search path. COPY
+/// fails for an index, and does not copy into the table of a later schema.
+#[turso_macros::test(mvcc)]
+fn copy_from_takes_the_first_relation_on_the_search_path(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA a").unwrap();
+    conn.execute("CREATE SCHEMA b").unwrap();
+    conn.execute("CREATE TABLE a.t (id int)").unwrap();
+    conn.execute("CREATE INDEX x ON a.t (id)").unwrap();
+    conn.execute("CREATE TABLE b.x (id int)").unwrap();
+    conn.execute("SET search_path = a, b").unwrap();
+    let file = write_temp_file("5\n");
+    let error = conn
+        .execute(format!("COPY x FROM '{}'", file.path().display()))
+        .unwrap_err();
+    assert_eq!(
+        (error.sqlstate.as_str(), error.message.as_str()),
+        ("42809", "cannot open relation \"x\"")
+    );
+    assert!(query_all(&conn, "SELECT id FROM b.x").is_empty());
+}
