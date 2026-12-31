@@ -25,6 +25,7 @@ mod subscript;
 mod tablecmds;
 mod typcache;
 mod typer;
+mod window;
 
 pub(crate) use self::{
     builtins::{type_row, Builtins},

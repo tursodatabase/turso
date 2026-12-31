@@ -1513,11 +1513,11 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
 pub(super) fn simplify_bool_arms(expr: &mut Expr) {
     if let Expr::Typed(node) = expr {
         match &mut **node {
-            // Core ran this step on an aggregate call and on the body of an SQL function when
-            // it bound them, and then it inlined the SQL function calls in them. PostgreSQL
-            // computes a constant argument before it inlines a body, so an arm that has an
-            // argument in the place of a `$n` must stay.
-            Typed::Aggregate { .. } => return,
+            // Core ran this step on an aggregate call, a window call and the body of an SQL
+            // function when it bound them, and then it inlined the SQL function calls in them.
+            // PostgreSQL computes a constant argument before it inlines a body, so an arm that
+            // has an argument in the place of a `$n` must stay.
+            Typed::Aggregate { .. } | Typed::WindowFunc { .. } => return,
             Typed::InlinableCall { call, body: _ } => return simplify_bool_arms(call),
             _ => {}
         }

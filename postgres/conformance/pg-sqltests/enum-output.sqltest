@@ -67,7 +67,6 @@ expect {
 }
 
 @setup moods
-@compat-gap "syntax:window-function"
 test enum-window-functions-show-labels {
     SELECT id, max(m) OVER (ORDER BY id), first_value(m) OVER (ORDER BY m) FROM t ORDER BY id;
 }
@@ -75,10 +74,6 @@ expect {
     1|happy|sad
     2|happy|sad
     3|happy|sad
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @setup moods
