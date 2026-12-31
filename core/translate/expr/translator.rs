@@ -2483,13 +2483,7 @@ fn translate_raise_expr(
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
             // RAISE(IGNORE): halt the trigger subprogram and skip the triggering row
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 0,
-                description: CompactString::default(),
-                on_error: crate::vdbe::insn::HaltAction::Ignore,
-                description_reg: None,
-            });
+            program.emit_raise_ignore();
         }
         ResolveType::Fail | ResolveType::Abort | ResolveType::Rollback => {
             if !in_trigger && *resolve_type != ResolveType::Abort {

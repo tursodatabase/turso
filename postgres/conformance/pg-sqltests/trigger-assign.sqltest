@@ -257,6 +257,61 @@ expect {
 expect @tursopg error {
 }
 
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-that-divides-by-zero-fails {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a / 0');
+    INSERT INTO t VALUES (1, 2);
+}
+@sqlstate 22012
+expect error {
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
+# A BEFORE trigger whose function returns NULL skips the row, and the
+# triggers with later names do not run for the row. t_b would fail, as in
+# the test before this one.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test trigger-that-returns-null-stops-later-triggers {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a / 0');
+    CREATE TRIGGER t_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 2);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
+# t_b returns OLD, so the UPDATE writes the old row in place of the row that
+# t_a made. t_c reads the old row in NEW.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test trigger-that-returns-old-between-assignments {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b + 100');
+    CREATE TRIGGER t_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    CREATE TRIGGER t_a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b + 10');
+    UPDATE t SET a = 2;
+    SELECT a, b FROM t;
+}
+expect {
+    1|101
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
 # An assignment to a column that the table does not have fails when the
 # trigger runs.
 @setup test_assign

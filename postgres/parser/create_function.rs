@@ -18,7 +18,7 @@ use crate::pg_query;
 use crate::ParseError;
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
-    VariableSetKind,
+    PLpgSqlFunction, VariableSetKind,
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
@@ -29,11 +29,12 @@ const FUNC_MAX_ARGS: usize = 100;
 
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when
-/// tursopg can define the function of `stmt`, whose text is `sql`.
+/// tursopg can define the function of `stmt`, whose text is `sql`, with the
+/// tree that the PL/pgSQL compiler gives for a function in PL/pgSQL.
 pub(crate) fn check_create_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
-) -> Result<(), ParseError> {
+) -> Result<Option<PLpgSqlFunction>, ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
@@ -65,7 +66,7 @@ pub(crate) fn check_create_function(
     }
     let body = function_body(&options, stmt, &language)?;
     if language == "plpgsql" {
-        return check_plpgsql_function(stmt, sql, &options);
+        return check_plpgsql_function(stmt, sql, &options).map(Some);
     }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
@@ -93,20 +94,22 @@ pub(crate) fn check_create_function(
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
-    check_option_features(&stmt.options, !parameters.is_empty())
+    check_option_features(&stmt.options, !parameters.is_empty())?;
+    Ok(None)
 }
 
 /// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
 /// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
 /// the text of the statement, which the PL/pgSQL compiler reads. This
-/// function checks the parts of the statement around the body, and
-/// [`crate::plpgsql::check_trigger_function_body`] checks the body. The
-/// frontend checks with the typer that the function returns trigger.
+/// function refuses a body that does not compile, checks the parts of the
+/// statement around the body, and gives the tree of the compiler. The
+/// frontend checks the statements of the body when it defines the function,
+/// and checks with the typer that the function returns trigger.
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
     options: &HashMap<&str, &DefElem>,
-) -> Result<(), ParseError> {
+) -> Result<PLpgSqlFunction, ParseError> {
     let function = crate::plpgsql::compile(sql)?;
     // The frontend checks the type itself with the typer. This check of the
     // written name comes first, so that the error names what tursopg does not
@@ -120,9 +123,9 @@ fn check_plpgsql_function(
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
     check_transform_and_window(options)?;
-    crate::plpgsql::check_trigger_function_body(&function)?;
     // The compiler refuses a trigger function with parameters.
-    check_option_features(&stmt.options, false)
+    check_option_features(&stmt.options, false)?;
+    Ok(function)
 }
 
 /// Whether `stmt` writes the type trigger as its result type, as `trigger` or

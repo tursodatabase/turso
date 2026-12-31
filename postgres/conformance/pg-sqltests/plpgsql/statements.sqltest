@@ -2,11 +2,12 @@
 # IF, CASE, variables, SELECT INTO, PERFORM, the TG_ variables, and SQL
 # statements that change other rows.
 #
-# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
-# default `expect` block is the answer of PostgreSQL 18, and its
-# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
-# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
-# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+# tursopg runs only trigger functions whose body returns NEW, OLD or NULL.
+# Each gap test has a `@compat-gap` label: its default `expect` block is the
+# answer of PostgreSQL 18, and its `expect @tursopg` block is the current
+# answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
+# fails with "gap fixed". Then delete only `@compat-gap` and the
+# `expect @tursopg` block, and keep the test.
 #
 # The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
 # the message. A change that adds part of PL/pgSQL must refuse the other parts

@@ -106,21 +106,21 @@ impl Dialect for PostgresDialect {
 
     fn compile_trigger_body(
         &self,
+        schema: &Schema,
         trigger: &turso_core::schema::Trigger,
-        _builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        // FIXME(pg-plpgsql): The body of a trigger of pg_trigger calls its
-        // trigger function, and tursopg cannot run one. A compiled PL/pgSQL
-        // function replaces this refusal.
-        if crate::triggers::PgTriggerData::of(trigger).is_some() {
-            return Err(sqlstate_error(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "the statement fires trigger \"{}\", and tursopg cannot run a trigger function yet",
-                    trigger.name
-                ),
-                None,
-            ));
+        if let Some(data) = crate::triggers::PgTriggerData::of(trigger) {
+            let function = data.function(schema)?;
+            // CREATE TRIGGER takes only a trigger function, and CREATE OR REPLACE
+            // FUNCTION keeps the return type of a function.
+            let Some(returned) = function.definition.trigger_body() else {
+                return Err(LimboError::Corrupt(format!(
+                    "trigger \"{}\" executes function {}, which is not a trigger function",
+                    trigger.name, function.name
+                )));
+            };
+            return crate::plpgsql::write_trigger_body(returned, trigger, builder);
         }
         // tursopg creates no trigger in sqlite_schema, so such a trigger comes
         // from another frontend. Its commands are SQLite commands.

@@ -186,6 +186,13 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(())
     }
 
+    /// Appends the end of the body that skips the row of the firing statement,
+    /// as `RAISE(IGNORE)` does: the firing statement does not write, delete or
+    /// count the row, and the later triggers of the row do not run.
+    pub fn append_skip_row(&mut self) {
+        self.program.emit_raise_ignore();
+    }
+
     /// Closes the b-tree cursors that the body opened before. The next
     /// statement does not use them, and each write to a table saves the
     /// position of the other cursors that are open on this table. The cursors
@@ -352,6 +359,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     fn row_references(&mut self) -> impl FnMut(&mut ast::Expr) -> Result<()> + '_ {
         let (inputs, table) = (&mut self.inputs, self.table);
         move |expr| inputs.rewrite_row_reference(expr, table)
+    }
+
+    /// The table of the trigger.
+    pub fn table(&self) -> &'a BTreeTable {
+        self.table
     }
 
     /// The conflict resolution that the statements of the body take in place

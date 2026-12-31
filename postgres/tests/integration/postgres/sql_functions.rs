@@ -345,6 +345,38 @@ fn a_function_row_in_plpgsql_that_is_not_a_trigger_function_is_corrupt() {
     assert!(error.to_string().contains("is in PL/pgSQL"), "{error}");
 }
 
+/// CREATE FUNCTION refuses a trigger function whose body tursopg cannot
+/// run, so only a damaged database contains one. The test makes a damaged
+/// database: it replaces the body of a trigger function in `pg_proc` with a
+/// body that has PERFORM.
+/// Opening the database again fails with XX001.
+#[test]
+fn a_trigger_function_row_with_a_body_that_tursopg_cannot_run_is_corrupt() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .unwrap();
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement(
+            "UPDATE pg_proc SET prosrc = 'BEGIN PERFORM 1; RETURN NEW; END'",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let error = reopen_error(db);
+    assert_eq!(error.sqlstate, "XX001", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("the stored body of a function cannot be read"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_trigger_function_in_plpgsql_keeps_its_language_after_a_reopen() {
     let row = "SELECT p.proname, l.lanname, p.prorettype::regtype::text, p.pronargs, p.prosrc \
