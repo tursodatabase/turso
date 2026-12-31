@@ -28,6 +28,8 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
         having_or_sort_aggregate_makes_query_grouped: true,
         limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+        // transformSelectStmt.
+        binds_offset_before_limit: true,
         frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
         window_argument_evaluation: WindowArgumentEvaluation::WhenRead,
         rejects_scalar_subquery_with_several_rows: true,

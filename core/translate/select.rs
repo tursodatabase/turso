@@ -1107,6 +1107,20 @@ fn bind_select_clauses(
             }
         }
 
+        // DISTINCT compares the columns, so PostgreSQL makes an untyped one text here, before it
+        // reads LIMIT. Example: `SELECT DISTINCT $1 LIMIT length(concat($1, 'x'))`.
+        if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
+            && !columns_never_evaluated
+        {
+            for column in &mut plan.result_columns {
+                resolver.typing.finish(
+                    &mut column.expr,
+                    crate::dialect::ExprClauseKind::SortOrGroup,
+                    Some(&plan.table_references),
+                )?;
+            }
+        }
+
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
             parse_limit(
                 l,
