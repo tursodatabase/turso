@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
+use crate::schema::{
+    BTreeTable, ColDef, Column, Relation, RelationKinds, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
+};
 use crate::security::policy::Command;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
@@ -294,20 +296,15 @@ pub(super) fn bind_update(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let namespace = resolver.resolve_queried_table(&body.tbl_name)?;
-    let database_id = namespace.database_id;
     let target_name = &body.tbl_name.name;
-    let table = match resolver.with_schema(database_id, |s| {
-        s.get_table(namespace.id, target_name.as_str())
-    }) {
-        Some(table) => table,
-        None => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::MissingRelation {
-                    name: &crate::util::table_name_for_error(&body.tbl_name),
-                },
-            ))
-        }
+    let lookup = resolver.queried_relation(&body.tbl_name, RelationKinds::TABLE_LIKE)?;
+    let namespace = lookup.namespace_for(target_name.as_str())?;
+    let Some(table) = lookup.found().and_then(Relation::into_table) else {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::MissingRelation {
+                name: &crate::util::table_name_for_error(&body.tbl_name),
+            },
+        ));
     };
     if binder.in_trigger && table.virtual_table().is_some() {
         bail_parse_error!(

@@ -5,7 +5,7 @@ use crate::ast::{
 };
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::ColumnLayout;
+use crate::schema::{ColumnLayout, Relation, RelationKinds};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -263,20 +263,15 @@ pub(super) fn bind_insert_statement(
         ..*root
     };
 
-    let namespace = resolver.resolve_queried_table(&tbl_name)?;
-    let database_id = namespace.database_id;
     let table_name = &tbl_name.name;
-    let table = match resolver.with_schema(database_id, |s| {
-        s.get_table(namespace.id, table_name.as_str())
-    }) {
-        Some(table) => table,
-        None => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::MissingRelation {
-                    name: &crate::util::table_name_for_error(&tbl_name),
-                },
-            ))
-        }
+    let lookup = resolver.queried_relation(&tbl_name, RelationKinds::TABLE_LIKE)?;
+    let namespace = lookup.namespace_for(table_name.as_str())?;
+    let Some(table) = lookup.found().and_then(Relation::into_table) else {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::MissingRelation {
+                name: &crate::util::table_name_for_error(&tbl_name),
+            },
+        ));
     };
     if binder.in_trigger && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());

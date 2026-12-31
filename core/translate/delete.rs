@@ -1,7 +1,7 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
-use crate::schema::{BTreeTable, ResolvedFkRef, Table};
+use crate::schema::{BTreeTable, Relation, RelationKinds, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
@@ -32,6 +32,7 @@ fn validate_delete(
     tbl_name: &str,
     qualified_name: &QualifiedName,
     namespace: NamespaceRef,
+    table: Option<Arc<Table>>,
     in_trigger: bool,
     connection: &Arc<crate::Connection>,
 ) -> Result<Arc<Table>> {
@@ -45,17 +46,12 @@ fn validate_delete(
     if resolver.table_overlay(namespace, tbl_name).is_some() {
         crate::bail_parse_error!("table {tbl_name} may not be modified");
     }
-    let table = match resolver.with_schema(namespace.database_id, |s| {
-        s.get_table(namespace.id, tbl_name)
-    }) {
-        Some(table) => table,
-        None => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::MissingRelation {
-                    name: &crate::util::table_name_for_error(qualified_name),
-                },
-            ))
-        }
+    let Some(table) = table else {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::MissingRelation {
+                name: &crate::util::table_name_for_error(qualified_name),
+            },
+        ));
     };
     if in_trigger && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name);
@@ -119,7 +115,8 @@ pub(super) fn bind_delete(
     } else {
         (ast::Privilege::Delete, Command::Delete)
     };
-    let namespace = resolver.resolve_queried_table(tbl_name)?;
+    let lookup = resolver.queried_relation(tbl_name, RelationKinds::TABLE_LIKE)?;
+    let namespace = lookup.namespace_for(tbl_name.name.as_str())?;
 
     let normalized_table_name =
         normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
@@ -128,6 +125,7 @@ pub(super) fn bind_delete(
         &normalized_table_name,
         tbl_name,
         namespace,
+        lookup.found().and_then(Relation::into_table),
         binder.in_trigger,
         connection,
     )?;

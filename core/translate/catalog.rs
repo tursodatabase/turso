@@ -445,13 +445,14 @@ impl<'a> CatalogContext<'a> {
         })
     }
 
-    /// Like `resolve_existing_table`, for a table that a statement reads or
-    /// writes. A table in a database that does not exist is a missing table
-    /// here, as in SQLite's sqlite3LocateTable.
-    pub(super) fn resolve_queried_table(
+    /// [Self::relation] for a relation that a statement reads or writes. A
+    /// relation in a database that does not exist is a missing table here, as
+    /// in SQLite's sqlite3LocateTable.
+    pub(super) fn queried_relation(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
         if let Some(db_name) = &qualified_name.namespace {
             if self
                 .namespace_database_id(&normalize_ident(
@@ -466,7 +467,7 @@ impl<'a> CatalogContext<'a> {
                 )));
             }
         }
-        self.resolve_existing_table(qualified_name)
+        self.relation(qualified_name, kinds)
     }
 
     pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
@@ -541,7 +542,11 @@ impl<'a> CatalogContext<'a> {
     /// Looks up the relation that `name` means for a statement that accepts a relation of
     /// one of `kinds`. The dialect says which relation that is
     /// ([crate::dialect::Dialect::resolve_relation]).
-    fn relation(&self, name: &ast::QualifiedName, kinds: RelationKinds) -> Result<RelationLookup> {
+    pub(super) fn relation(
+        &self,
+        name: &ast::QualifiedName,
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
         let relation_name = name.name.as_str();
         // A statement that accepts only a sequence or an index looks the name up in the
         // search order, with none of the rules of a table name below.
@@ -876,7 +881,7 @@ impl<'a> CatalogContext<'a> {
 }
 
 /// What the lookup of a relation name gives.
-enum RelationLookup {
+pub(super) enum RelationLookup {
     /// The name means this relation.
     Found(Relation),
     /// The name means no relation. A statement reports the name missing in this
@@ -887,6 +892,21 @@ enum RelationLookup {
 }
 
 impl RelationLookup {
+    /// The relation that the name means.
+    pub(super) fn found(self) -> Option<Relation> {
+        match self {
+            Self::Found(relation) => Some(relation),
+            Self::Missing(_) => None,
+        }
+    }
+
+    /// The namespace of the relation, or the one in which `name` is missing. Fails when
+    /// the lookup order is empty, so that no namespace has the name or can have it.
+    pub(super) fn namespace_for(&self, name: &str) -> Result<NamespaceRef> {
+        self.namespace()
+            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {name}")))
+    }
+
     /// The namespace of the relation, or the one in which the name is missing.
     fn namespace(&self) -> Option<NamespaceRef> {
         match self {

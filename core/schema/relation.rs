@@ -54,6 +54,17 @@ pub struct Relation {
     pub object: RelationObject,
 }
 
+impl Relation {
+    /// The table of the relation: the relation itself, or the table that holds the rows
+    /// of a materialized view. None for a relation of another kind.
+    pub(crate) fn into_table(self) -> Option<Arc<Table>> {
+        match self.object {
+            RelationObject::Table(table) => Some(table),
+            _ => None,
+        }
+    }
+}
+
 /// What the schema holds for a relation.
 #[derive(Clone)]
 pub enum RelationObject {

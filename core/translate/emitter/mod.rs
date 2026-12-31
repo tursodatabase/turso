@@ -1,7 +1,7 @@
 // This module contains code for emitting bytecode instructions for SQL query execution.
 // It handles translating high-level SQL operations into low-level bytecode that can be executed by the virtual machine.
 use super::{
-    catalog::{CatalogContext, DatabaseScopeContext},
+    catalog::{CatalogContext, DatabaseScopeContext, RelationLookup},
     collate::{CollationSeq, TextCollation},
     compound_select::emit_program_for_compound_select,
     emitter::{
@@ -32,8 +32,8 @@ use crate::dialect::{LimitOffsetEvaluation, NodeOp};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
-    BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
-    Table,
+    BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn,
+    RelationKinds, Schema, Table,
 };
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
@@ -807,14 +807,15 @@ impl<'a> Resolver<'a> {
         self.catalog.resolve_existing_table(qualified_name)
     }
 
-    /// Like `resolve_existing_table`, for a table that a statement reads or
-    /// writes. A table in a database that does not exist is a missing table
+    /// [`CatalogContext::relation`] for a relation that a statement reads or
+    /// writes. A relation in a database that does not exist is a missing table
     /// here, as in SQLite's sqlite3LocateTable.
-    pub(super) fn resolve_queried_table(
+    pub(super) fn queried_relation(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.catalog.resolve_queried_table(qualified_name)
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        self.catalog.queried_relation(qualified_name, kinds)
     }
 
     /// The overlay that a statement reads where it names `table_name` of
