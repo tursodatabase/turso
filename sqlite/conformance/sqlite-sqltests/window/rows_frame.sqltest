@@ -911,3 +911,104 @@ expect {
     2|1|30
     3|0|
 }
+
+# SQLite replaces an offset that is not a constant with NULL, before it looks up
+# names. The NULL is an error when the first partition starts, so a table without
+# rows gives no error.
+
+setup offset_subquery {
+    CREATE TABLE empty(a);
+    CREATE TABLE one(a);
+    INSERT INTO one VALUES (1);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1);
+}
+
+@setup offset_subquery
+test frame-offset-subquery-that-reads-the-row-without-rows {
+    SELECT sum(a) OVER (ROWS (SELECT empty.a) PRECEDING) FROM empty;
+    SELECT sum(a) OVER (ROWS EXISTS (SELECT 1 FROM u WHERE k = empty.a) PRECEDING) FROM empty;
+    SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND (SELECT empty.a) FOLLOWING) FROM empty;
+    SELECT sum(a) OVER (ORDER BY a RANGE (SELECT empty.a) PRECEDING) FROM empty;
+    SELECT sum(a) OVER (ORDER BY a GROUPS (SELECT empty.a) PRECEDING) FROM empty;
+    SELECT lag(a) OVER w, sum(a) OVER w, rank() OVER (ORDER BY a DESC)
+    FROM empty WINDOW w AS (ORDER BY a ROWS (SELECT empty.a) PRECEDING);
+    SELECT 'done';
+}
+expect {
+    done
+}
+
+@setup offset_subquery
+test frame-offset-with-an-unknown-name-without-rows {
+    SELECT sum(a) OVER (ROWS nosuch PRECEDING) FROM empty;
+    SELECT sum(a) OVER (ROWS nosuch() PRECEDING) FROM empty;
+    SELECT sum(a) OVER (ROWS (SELECT 1 FROM nosuch) PRECEDING) FROM empty;
+    SELECT sum(a) OVER w FROM empty WINDOW w AS (ROWS nosuch PRECEDING);
+    SELECT rank() OVER (ROWS nosuch PRECEDING) FROM one;
+    SELECT 'done';
+}
+expect {
+    1
+    done
+}
+
+@setup offset_subquery
+test rows-column-offset-of-a-named-window {
+    SELECT sum(a) OVER w FROM one WINDOW w AS (ROWS a PRECEDING);
+}
+expect error {
+    frame starting offset must be a non-negative integer
+}
+
+@setup offset_subquery
+test rows-start-offset-subquery-that-reads-the-row {
+    SELECT sum(a) OVER (ROWS (SELECT one.a) PRECEDING) FROM one;
+}
+expect error {
+    frame starting offset must be a non-negative integer
+}
+
+@setup offset_subquery
+test rows-start-offset-exists-that-reads-the-row {
+    SELECT sum(a) OVER (ROWS EXISTS (SELECT 1 FROM u WHERE k = one.a) PRECEDING) FROM one;
+}
+expect error {
+    frame starting offset must be a non-negative integer
+}
+
+@setup offset_subquery
+test rows-end-offset-subquery-that-reads-the-row {
+    SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND (SELECT one.a) FOLLOWING) FROM one;
+}
+expect error {
+    frame ending offset must be a non-negative integer
+}
+
+@setup offset_subquery
+test range-start-offset-subquery-that-reads-the-row {
+    SELECT sum(a) OVER (ORDER BY a RANGE (SELECT one.a) PRECEDING) FROM one;
+}
+expect error {
+    frame starting offset must be a non-negative number
+}
+
+@setup offset_subquery
+test groups-start-offset-subquery-that-reads-the-row {
+    SELECT sum(a) OVER (ORDER BY a GROUPS (SELECT one.a) PRECEDING) FROM one;
+}
+expect error {
+    frame starting offset must be a non-negative integer
+}
+
+@setup offset_subquery
+test rows-offset-of-a-new-column-in-a-trigger {
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON one BEGIN
+        INSERT INTO log SELECT count(*) OVER (ROWS new.a PRECEDING) FROM one;
+    END;
+    INSERT INTO one VALUES (2);
+}
+expect error {
+    frame starting offset must be a non-negative integer
+}

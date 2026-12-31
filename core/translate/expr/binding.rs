@@ -3126,7 +3126,6 @@ fn bind_window_call(
     ) = function_call_parts(expr);
     bind_list(binding, arguments, &components_scope, resolver)?;
     bind_list(binding, order_by, &components_scope, resolver)?;
-    let mut frame = None;
     if binding.error.is_none() {
         let named_window = match over.as_deref() {
             Some(ast::Over::Name(name)) => Some(name),
@@ -3149,17 +3148,12 @@ fn bind_window_call(
                 &components_scope,
                 resolver,
             )?;
-            frame = window.frame_clause.as_mut();
-        }
-    }
-    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
-    if let Some(frame) = frame {
-        for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
-            if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
-                bind_expr(binding, e, &components_scope, resolver)?;
+            if let Some(frame) = &mut window.frame_clause {
+                replace_offsets_that_are_not_constant(frame)?;
             }
         }
     }
+    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
     if binding.error.is_some() {
         return Ok(());
     }
@@ -3216,7 +3210,55 @@ fn bind_named_window(
         .rfind(|def| def.name == name)
         .expect("the named window is still in the list");
     def.bound = Some(bound);
+    if let Some(frame) = &mut def.user_frame_clause {
+        replace_offsets_that_are_not_constant(frame)?;
+    }
     Ok(())
+}
+
+/// Replaces each frame offset that is not a constant with NULL, as SQLite does when it reads the
+/// statement (window.c, sqlite3WindowOffsetExpr). Names are not looked up first, so `ROWS nosuch
+/// PRECEDING` is not a "no such column" error. The NULL is an error when the first partition
+/// starts, so a query without rows does not fail. An offset that stays has no names to bind.
+fn replace_offsets_that_are_not_constant(frame: &mut ast::FrameClause) -> Result<()> {
+    for offset in frame.offsets_mut() {
+        if !is_constant_frame_offset(offset)? {
+            *offset = Expr::Literal(ast::Literal::Null);
+        }
+    }
+    Ok(())
+}
+
+/// Whether SQLite reads a frame offset as a constant (expr.c, exprNodeIsConstant).
+/// `Expr::is_constant` does not work here: it needs names that are already looked up, and it
+/// accepts function calls. To SQLite, `LIKE`, `->` and `CURRENT_TIME` are function calls too.
+/// `new.a` in a trigger is a column, not a parameter.
+fn is_constant_frame_offset(offset: &Expr) -> Result<bool> {
+    let mut is_constant = true;
+    walk_expr(offset, &mut |node| {
+        is_constant &= match node {
+            Expr::Literal(literal) => !literal.varies_between_statements(),
+            Expr::Parameter(parameter) => {
+                !matches!(parameter.kind, ast::ParameterKind::CallerColumn { .. })
+            }
+            Expr::Binary(_, operator, _) => !matches!(
+                operator,
+                ast::Operator::ArrowRight | ast::Operator::ArrowRightShift
+            ),
+            Expr::Between { .. }
+            | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Collate(..)
+            | Expr::InList { .. }
+            | Expr::IsNull(_)
+            | Expr::NotNull(_)
+            | Expr::Parenthesized(_)
+            | Expr::Unary(..) => true,
+            _ => false,
+        };
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(is_constant)
 }
 
 /// Binds the aggregate call `expr`, which `scope` allows. The query that

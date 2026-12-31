@@ -583,3 +583,23 @@ expect {
     2|1|3|{"(3,2,)"}
     |1|4|{"(4,,)"}
 }
+
+# SQL leaves the order of the rows open here. We sort the partitions with NULL first.
+@compat-gap "syntax:window-function"
+test window-partition-with-a-null-key-without-order-by {
+    SELECT g, a, row_number() OVER (PARTITION BY g ORDER BY a) FROM (VALUES (NULL, 1), (2, 2), (1, 3), (NULL, 4), (2, 5)) t(g, a);
+}
+expect {
+    1|3|1
+    2|2|1
+    2|5|2
+    |1|1
+    |4|2
+}
+expect @tursopg {
+    |1|1
+    |4|2
+    1|3|1
+    2|2|1
+    2|5|2
+}
