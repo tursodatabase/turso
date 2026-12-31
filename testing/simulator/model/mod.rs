@@ -240,6 +240,7 @@ fn prepare_insert_rows(
 pub mod interactions;
 pub(crate) mod lateral;
 pub mod metrics;
+mod name_case;
 pub mod property;
 
 pub(crate) type ResultSet = turso_core::Result<Vec<Vec<SimValue>>>;

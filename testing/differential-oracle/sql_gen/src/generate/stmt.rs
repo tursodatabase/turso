@@ -77,6 +77,10 @@ fn build_stmt_candidates<C: Capabilities>(
     let valid_candidates: Vec<StmtKind> = filter_by_schema_validity(generator, weighted_candidates)
         .filter(|kind| is_stmt_valid_for_dialect(*kind, dialect))
         .filter(|kind| is_stmt_valid_for_transaction(*kind, ctx.transaction(), dialect))
+        .filter(|kind| {
+            *kind != StmtKind::PragmaForeignKeyList
+                || !tables_for_foreign_key_list(generator).is_empty()
+        })
         .collect();
 
     if valid_candidates.is_empty() {
@@ -1315,9 +1319,9 @@ pub fn generate_create_table<C: Capabilities>(
         (None, None) if avoids_set_null_gap => {
             let mut taken = existing_names.clone();
             taken.extend(trigger_written_names(generator.schema()).cloned());
-            ctx.gen_unique_name("tbl", &taken)
+            ctx.gen_unique_name(generator.policy(), "tbl", &taken)
         }
-        (None, None) => ctx.gen_unique_name("tbl", &existing_names),
+        (None, None) => ctx.gen_unique_name(generator.policy(), "tbl", &existing_names),
     };
 
     // Generate columns
@@ -1330,7 +1334,7 @@ pub fn generate_create_table<C: Capabilities>(
 
     // First column is usually the primary key. In PostgreSQL it is a plain
     // integer key, without SQLite's rowid behavior.
-    let pk_name = ctx.gen_unique_name("col", &col_names);
+    let pk_name = ctx.gen_unique_name(generator.policy(), "col", &col_names);
     col_names.insert(pk_name.clone());
     let pk_type_name = if postgres {
         choose_pg_type_name(ctx, DataType::Integer, generator.policy())
@@ -1387,7 +1391,7 @@ pub fn generate_create_table<C: Capabilities>(
         } else {
             None
         };
-        let name = ctx.gen_unique_name("col", &col_names);
+        let name = ctx.gen_unique_name(generator.policy(), "col", &col_names);
         col_names.insert(name.clone());
 
         let check = if ctx.gen_bool_with_prob(create_table_config.check_constraint_probability) {
@@ -1442,7 +1446,7 @@ pub fn generate_create_table<C: Capabilities>(
         deferral: None,
     };
     if let Some(parent) = &recreated_parent {
-        add_recreated_parent_keys(ctx, &mut table, parent);
+        add_recreated_parent_keys(generator.policy(), ctx, &mut table, parent);
     }
     let fk_config = &generator.policy().foreign_key_config;
     if fk_config.composite_unique_probability > 0.0
@@ -1634,7 +1638,7 @@ pub fn generate_drop_table<C: Capabilities>(
         // new name, which drops nothing.
         let names = schema.tables.iter().map(|t| t.name.clone()).collect();
         return Ok(Stmt::DropTable(DropTableStmt {
-            table: ctx.gen_unique_name("tbl", &names),
+            table: ctx.gen_unique_name(policy, "tbl", &names),
             if_exists: true,
         }));
     };
@@ -1758,7 +1762,7 @@ fn generate_alter_table_action<C: Capabilities>(
 
     match items[idx].0 {
         AlterTableActionKind::RenameTo => {
-            let new_name = ctx.gen_unique_name_excluding("tbl", &existing_table_names, &table.name);
+            let new_name = ctx.gen_unique_name(policy, "tbl", &existing_table_names);
             if postgres {
                 let renamed = Table {
                     name: new_name.clone(),
@@ -1769,7 +1773,7 @@ fn generate_alter_table_action<C: Capabilities>(
             Ok(AlterTableAction::RenameTo(new_name))
         }
         AlterTableActionKind::AddColumn => {
-            let col_name = ctx.gen_unique_name("col", &existing_col_names);
+            let col_name = ctx.gen_unique_name(policy, "col", &existing_col_names);
 
             let (data_type, type_name) = if postgres {
                 let data_type = PG_TYPES[ctx.gen_range(PG_TYPES.len())];
@@ -1823,7 +1827,7 @@ fn generate_alter_table_action<C: Capabilities>(
         }
         AlterTableActionKind::RenameColumn => {
             let col = ctx.choose(&table.columns).unwrap();
-            let new_name = ctx.gen_unique_name("col", &existing_col_names);
+            let new_name = ctx.gen_unique_name(policy, "col", &existing_col_names);
             if postgres {
                 ctx.rename_column_type_name(&table.qualified_name(), &col.name, &new_name);
             }
@@ -1861,7 +1865,11 @@ pub fn generate_create_index<C: Capabilities>(
         .schema()
         .index_names_in_database(table.database.as_deref());
     let postgres = generator.policy().dialect == Dialect::Postgres;
-    let mut index_name = ctx.gen_unique_name(&format!("idx_{}", table.name), &existing_names);
+    let mut index_name = ctx.gen_unique_name(
+        generator.policy(),
+        &format!("idx_{}", table.name),
+        &existing_names,
+    );
     // PostgreSQL cuts identifiers at 63 bytes and tursopg does not, so a
     // longer name leaves out the table name.
     if index_name.len() > PG_MAX_IDENTIFIER_BYTES
@@ -1869,7 +1877,7 @@ pub fn generate_create_index<C: Capabilities>(
             .policy()
             .avoids(KnownGap::TursopgKeepsLongIdentifiers)
     {
-        index_name = ctx.gen_unique_name("idx", &existing_names);
+        index_name = ctx.gen_unique_name(generator.policy(), "idx", &existing_names);
         ctx.record_avoided_gap(KnownGap::TursopgKeepsLongIdentifiers);
     }
     // PostgreSQL creates the index in the schema of its table and accepts no
@@ -2030,15 +2038,38 @@ fn generate_pragma_foreign_key_list<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    let tables = tables_for_foreign_key_list(generator);
+    if tables.len() < generator.schema().tables.len() {
+        ctx.record_avoided_gap(KnownGap::ForeignKeyLosesParentColumnCase);
+    }
     let table = ctx
-        .choose(&generator.schema().tables)
-        .ok_or_else(|| GenError::schema_empty("tables"))?
-        .clone();
+        .choose(&tables)
+        .ok_or_else(|| GenError::schema_empty("tables"))?;
 
     Ok(Stmt::PragmaForeignKeyList(PragmaForeignKeyListStmt {
         database: table.database.clone(),
         table: table.unqualified_name().to_string(),
     }))
+}
+
+/// The tables whose foreign keys both engines list in the same way.
+fn tables_for_foreign_key_list<C: Capabilities>(generator: &SqlGen<C>) -> Vec<&Table> {
+    let avoid_upper_case = generator
+        .policy()
+        .avoids(KnownGap::ForeignKeyLosesParentColumnCase);
+    let has_upper_case = |table: &Table| {
+        table
+            .foreign_keys
+            .iter()
+            .flat_map(|fk| &fk.parent_columns)
+            .any(|column| column.contains(|c: char| c.is_ascii_uppercase()))
+    };
+    generator
+        .schema()
+        .tables
+        .iter()
+        .filter(|table| !(avoid_upper_case && has_upper_case(table)))
+        .collect()
 }
 
 /// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,

@@ -429,7 +429,8 @@ fn execute_interaction_rusqlite(
     match &interaction.interaction {
         InteractionType::Query(query) => {
             tracing::debug!("{}", interaction);
-            let raw_result = execute_query_rusqlite(conn, query, &attached_dbs);
+            let raw_result =
+                execute_query_rusqlite(conn, query, &interaction.sql(query), &attached_dbs);
 
             let is_constraint_error = matches!(
                 &raw_result,
@@ -505,6 +506,7 @@ fn execute_interaction_rusqlite(
 fn execute_query_rusqlite(
     connection: &rusqlite::Connection,
     query: &Query,
+    sql: &str,
     attached_dbs: &[String],
 ) -> rusqlite::Result<Vec<Vec<SimValue>>> {
     // https://sqlite.org/forum/forumpost/9fe5d047f0
@@ -524,7 +526,7 @@ fn execute_query_rusqlite(
     }
     match query {
         Query::Select(_) | Query::LateralSelect(_) => {
-            let mut stmt = connection.prepare(query.to_string().as_str())?;
+            let mut stmt = connection.prepare(sql)?;
             let rows = stmt.query_map([], |row| {
                 let mut values = vec![];
                 for i in 0.. {
@@ -559,7 +561,7 @@ fn execute_query_rusqlite(
             unreachable!("simulation cannot have a placeholder Query for execution")
         }
         _ => {
-            connection.execute(query.to_string().as_str(), ())?;
+            connection.execute(sql, ())?;
             Ok(vec![])
         }
     }

@@ -36,7 +36,9 @@ use crate::oracle::{
     DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue, check_differential,
     foreign_key_violations_differ, transaction_ended,
 };
-use crate::schema::{Keys, SchemaIntrospector, TextRows, foreign_key_mismatch};
+use crate::schema::{
+    Keys, SchemaIntrospector, TextRows, foreign_key_mismatch, restore_parent_column_case,
+};
 pub use sql_gen::TreeMode;
 use turso_core::SessionRole;
 
@@ -753,7 +755,7 @@ impl Fuzzer {
             executed_sql.push(FOREIGN_KEYS_ON.to_string());
             stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
         }
-        let mut schema = self.introspect_and_verify_schemas()?;
+        let mut schema = self.introspect_and_verify_schemas(stats)?;
         let mut ivm_state = self.config.ivm.then(IvmState::new);
 
         // Bootstrap the collation/mixed-type probe table on both engines, up
@@ -772,7 +774,7 @@ impl Fuzzer {
                     executed_sql,
                 )?;
             }
-            schema = self.introspect_and_verify_schemas()?;
+            schema = self.introspect_and_verify_schemas(stats)?;
             for sql in &insert_sql {
                 self.run_ivm_statement(
                     ivm,
@@ -1062,7 +1064,7 @@ impl Fuzzer {
                 self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
             }
             if stmt.is_ddl || rollback_ended_transaction {
-                schema = match self.introspect_and_verify_schemas() {
+                schema = match self.introspect_and_verify_schemas(stats) {
                     Ok(schema) => schema,
                     Err(e) => {
                         let reason = format!(
@@ -1149,8 +1151,8 @@ impl Fuzzer {
     }
 
     /// Introspect schemas from both databases and verify they match.
-    fn introspect_and_verify_schemas(&self) -> Result<sql_gen::Schema> {
-        let (turso_schema, sqlite_schema) = (
+    fn introspect_and_verify_schemas(&self, stats: &mut SimStats) -> Result<sql_gen::Schema> {
+        let (mut turso_schema, sqlite_schema) = (
             SchemaIntrospector::from_turso_with_attached(&self.turso_conn, self.schema_keys())
                 .context("Failed to introspect Turso schema (with attached)")?,
             SchemaIntrospector::from_sqlite_with_attached(&self.sqlite_conn, self.schema_keys())
@@ -1290,6 +1292,12 @@ impl Fuzzer {
             }
         }
 
+        let gap = KnownGap::ForeignKeyLosesParentColumnCase;
+        if self.config.avoided_gaps.contains(gap)
+            && restore_parent_column_case(&mut turso_schema, &sqlite_schema)
+        {
+            *stats.accepted_gap_differences.entry(gap).or_default() += 1;
+        }
         if let Some(mismatch) = foreign_key_mismatch(&turso_schema, &sqlite_schema) {
             bail!("{mismatch}");
         }

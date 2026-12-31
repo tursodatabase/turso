@@ -310,9 +310,13 @@ impl<'a, R: rand::Rng> InteractionPlanIterator for PlanGenerator<'a, R> {
                 commit
             }
         };
-        let next_interaction = next_interaction();
+        let mut next_interaction = next_interaction();
         // intercept interaction to update metrics
-        if let Some(next_interaction) = next_interaction.as_ref() {
+        if let Some(next_interaction) = next_interaction.as_mut() {
+            let name_case = &env.profile.query.gen_opts.name_case;
+            if self.rng.random_bool(name_case.other_case_reference_prob) {
+                next_interaction.name_case_seed = Some(self.rng.random());
+            }
             // Skip counting queries that come from Properties that only exist to check tables
             if let Some(property_meta) = next_interaction.property_meta
                 && !property_meta.property.check_tables()

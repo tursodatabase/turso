@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
-use sql_gen::{AvoidedGaps, Dialect, Full, KnownGap, Policy, SqlGen, StmtKind, WindowFramePolicy};
+use sql_gen::{
+    AvoidedGaps, Dialect, Full, KnownGap, Policy, SqlGen, StmtKind, WindowFramePolicy,
+    sql_with_name_case,
+};
 
 /// Output of SQL generation with metadata needed by the oracle.
 #[derive(Debug, Clone)]
@@ -357,10 +360,9 @@ fn disable_prop_alter_actions_that_revalidate_schema(profile: &mut sql_gen_prop:
 /// belongs to the permanent table can fail against the temp table's columns.
 fn schema_has_a_shadowed_table_name(schema: &sql_gen::Schema) -> bool {
     schema.tables.iter().any(|table| {
-        schema
-            .tables
-            .iter()
-            .any(|other| other.name == table.name && other.database != table.database)
+        schema.tables.iter().any(|other| {
+            other.name.eq_ignore_ascii_case(&table.name) && other.database != table.database
+        })
     })
 }
 
@@ -505,7 +507,7 @@ impl SqlGenerator for SqlGenBackend {
         let stmt = generator
             .statement(&mut self.ctx)
             .map_err(|e| anyhow::anyhow!("Failed to generate statement: {e}"))?;
-        let sql = stmt.to_string();
+        let sql = sql_with_name_case(&stmt, &self.policy, &mut self.ctx);
         let stmt_kind = StmtKind::from(&stmt);
         // ROLLBACK and ROLLBACK TO undo changes to data and to the schema, so
         // the tables are compared and the schema is read again after them.

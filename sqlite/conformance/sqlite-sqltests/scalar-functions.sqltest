@@ -2241,6 +2241,19 @@ expect {
     hello
 }
 
+# Known bug: https://github.com/tursodatabase/turso/issues/6483
+# This test expects the wrong answer that Turso gives now. SQLite keeps the
+# bytes that are not valid UTF-8 and returns 1|FF80. When the bug is fixed,
+# this test fails. Then expect the answer of SQLite, remove @skip-if, and delete
+# KnownGap::CastToTextReplacesInvalidUtf8 from the differential fuzzer.
+@skip-if sqlite "expects the wrong answer of Turso, see issue 6483"
+test known-bug-cast-invalid-utf8-blob-to-text {
+    SELECT length(CAST(x'FF80' AS TEXT)), hex(CAST(x'FF80' AS TEXT));
+}
+expect {
+    2|EFBFBDEFBFBD
+}
+
 # CAST tests - BLOB affinity
 # not really a great test since it gets converted back to string for the output anyway...
 test cast-text-to-blob {

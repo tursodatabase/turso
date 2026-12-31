@@ -8,6 +8,8 @@ use rand::{Rng, SeedableRng};
 
 use crate::ast::{Literal, Stmt};
 use crate::known_gap::KnownGap;
+use crate::name_case::mixed_case;
+use crate::policy::{Dialect, Policy};
 use crate::schema::Table;
 use crate::trace::{Coverage, ExprKind, Origin, OriginPath, StmtKind};
 
@@ -659,60 +661,50 @@ impl Context {
         (0..len).map(|_| self.rng.random()).collect()
     }
 
-    /// Generate a readable identifier name.
-    ///
-    /// Uses the anarchist readable name generator to create human-readable
-    /// names like "happy_elephant" or "swift_falcon".
-    fn gen_readable_name(&mut self) -> String {
-        readable_name_custom("_", &mut self.rng).replace('-', "_")
+    /// The generator that every random choice of a statement comes from.
+    pub(crate) fn rng_mut(&mut self) -> &mut StdRng {
+        &mut self.rng
     }
 
     /// Generate a unique name with the given prefix that doesn't exist in the provided set.
     ///
     /// Generates readable names in the format `{prefix}_{readable_name}` until finding one
-    /// that is not present in `existing`. Example: "tbl_happy_elephant".
+    /// that is not present in `existing`. Example: "tbl_happy_elephant". Some names have
+    /// letters in both cases, such as "tBl_hApPY_ELephAnt". Two names that differ only in
+    /// their case are the same name.
     ///
     /// # Panics
     /// Panics if unable to find a unique name after 1,000,000 attempts.
     pub(crate) fn gen_unique_name(
         &mut self,
+        policy: &Policy,
         prefix: &str,
         existing: &std::collections::HashSet<String>,
     ) -> String {
         for _ in 0..1_000_000 {
             let readable = self.gen_readable_name();
-            let name = format!("{prefix}_{readable}");
-            if !existing.contains(&name) {
+            let mut name = format!("{prefix}_{readable}");
+            if policy.dialect == Dialect::Sqlite
+                && self.gen_bool_with_prob(policy.identifier_config.mixed_case_probability)
+            {
+                name = mixed_case(&name, &mut self.rng);
+            }
+            if !existing
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(&name))
+            {
                 return name;
             }
         }
         panic!("failed to generate unique name with prefix '{prefix}' after 1,000,000 attempts");
     }
 
-    /// Generate a unique name with the given prefix, excluding both an existing set
-    /// and a specific excluded name.
+    /// Generate a readable identifier name.
     ///
-    /// Useful when renaming something - the new name must not match existing names
-    /// AND must not match the current name. Example: "col_swift_falcon".
-    ///
-    /// # Panics
-    /// Panics if unable to find a unique name after 1,000,000 attempts.
-    pub(crate) fn gen_unique_name_excluding(
-        &mut self,
-        prefix: &str,
-        existing: &std::collections::HashSet<String>,
-        exclude: &str,
-    ) -> String {
-        for _ in 0..1_000_000 {
-            let readable = self.gen_readable_name();
-            let name = format!("{prefix}_{readable}");
-            if !existing.contains(&name) && name != exclude {
-                return name;
-            }
-        }
-        panic!(
-            "failed to generate unique name with prefix '{prefix}' (excluding '{exclude}') after 1,000,000 attempts"
-        );
+    /// Uses the anarchist readable name generator to create human-readable
+    /// names like "happy_elephant" or "swift_falcon".
+    fn gen_readable_name(&mut self) -> String {
+        readable_name_custom("_", &mut self.rng).replace('-', "_")
     }
 }
 
@@ -834,27 +826,31 @@ mod tests {
     }
 
     #[test]
-    fn test_gen_unique_name() {
+    fn unique_names_differ_in_more_than_their_case() {
         let mut ctx = Context::new_with_seed(42);
-
-        let existing: std::collections::HashSet<String> = ["tbl_1", "tbl_2", "tbl_3"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let name = ctx.gen_unique_name("tbl", &existing);
-        assert!(name.starts_with("tbl_"));
-        assert!(!existing.contains(&name));
+        let policy = Policy::default();
+        let mut existing = std::collections::HashSet::new();
+        for _ in 0..500 {
+            let name = ctx.gen_unique_name(&policy, "tbl", &existing);
+            assert!(name.to_ascii_lowercase().starts_with("tbl_"), "{name}");
+            existing.insert(name);
+        }
+        let lower: std::collections::HashSet<_> =
+            existing.iter().map(|n| n.to_ascii_lowercase()).collect();
+        assert_eq!(lower.len(), 500);
+        assert_ne!(lower, existing);
     }
 
     #[test]
-    fn test_gen_unique_name_excluding() {
+    fn postgres_names_are_lower_case() {
         let mut ctx = Context::new_with_seed(42);
-
-        let existing: std::collections::HashSet<String> =
-            ["tbl_1", "tbl_2"].into_iter().map(String::from).collect();
-        let name = ctx.gen_unique_name_excluding("tbl", &existing, "tbl_100");
-        assert!(name.starts_with("tbl_"));
-        assert!(!existing.contains(&name));
-        assert_ne!(name, "tbl_100");
+        let policy = Policy {
+            dialect: Dialect::Postgres,
+            ..Policy::default()
+        };
+        for _ in 0..100 {
+            let name = ctx.gen_unique_name(&policy, "tbl", &Default::default());
+            assert_eq!(name, name.to_ascii_lowercase());
+        }
     }
 }

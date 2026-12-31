@@ -31,7 +31,7 @@ use crate::oracle::{
     DifferentialOracle, HiddenRowids, QueryResult, QueryValue, chosen_value_columns,
     foreign_key_violations_differ,
 };
-use crate::schema::{Keys, SchemaIntrospector, foreign_key_mismatch};
+use crate::schema::{Keys, SchemaIntrospector, foreign_key_mismatch, restore_parent_column_case};
 use query_result_oracle::diff_result_sets_with_chosen_values;
 use turso_core::SessionRole;
 
@@ -264,7 +264,13 @@ impl EnginePair {
             SchemaIntrospector::from_turso_with_attached(&self.turso, Keys::Read),
             SchemaIntrospector::from_sqlite_with_attached(&self.sqlite, Keys::Read),
         ) {
-            (Ok(turso), Ok(sqlite)) => foreign_key_mismatch(&turso, &sqlite).is_some(),
+            (Ok(mut turso), Ok(sqlite)) => {
+                // A state can hold a foreign key that shows
+                // `KnownGap::ForeignKeyLosesParentColumnCase`. Shrinking
+                // another failure must not stop at that difference.
+                restore_parent_column_case(&mut turso, &sqlite);
+                foreign_key_mismatch(&turso, &sqlite).is_some()
+            }
             (Err(_), Err(_)) => false,
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => true,
         }

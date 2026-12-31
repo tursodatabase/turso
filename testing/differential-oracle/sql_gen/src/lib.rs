@@ -43,6 +43,7 @@ mod fk_shape;
 pub mod functions;
 pub mod generate;
 mod known_gap;
+mod name_case;
 pub mod policy;
 pub mod schema;
 pub mod strategy;
@@ -64,6 +65,7 @@ pub use error::{GenError, GenErrorKind};
 pub use fk_shape::FkShape;
 pub use functions::{FunctionCategory, FunctionDef, SCALAR_FUNCTIONS};
 pub use known_gap::{AvoidedGaps, KnownGap};
+pub use name_case::{change_name_case, sql_with_name_case};
 pub use policy::{
     BinOpCategoryWeights, BinOpWeights, CompoundOpWeights, CompoundOperatorWeights, CteConfig,
     CteMaterializationWeights, DeleteConfig, Dialect, ExprConfig, ExprWeights, FkActionWeights,

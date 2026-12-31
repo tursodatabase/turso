@@ -484,7 +484,8 @@ impl Schema {
     /// target a table of another database.
     pub(crate) fn has_trigger(&self, table: &Table) -> bool {
         self.triggers.iter().any(|trigger| {
-            trigger.table_name == table.name
+            // SQLite keeps the table name as the CREATE TRIGGER wrote it.
+            trigger.table_name.eq_ignore_ascii_case(&table.name)
                 && (trigger.database == table.database
                     || trigger.database.as_deref() == Some("temp"))
         })

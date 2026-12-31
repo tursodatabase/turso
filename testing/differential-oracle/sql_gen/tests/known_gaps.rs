@@ -1189,6 +1189,47 @@ fn no_defer_foreign_keys_off_in_a_transaction_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn distinct_aggregates_cast_no_blob_to_text_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "t",
+            vec![
+                ColumnDef::new("b", DataType::Blob),
+                ColumnDef::new("n", DataType::Integer),
+            ],
+        ))
+        .build();
+    let casts_of_the_column = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            stmt_weights: StmtWeights::select_only(),
+            ..Policy::default()
+        };
+        policy.expr_config.aggregate_order_by_probability = 1.0;
+        policy.expr_config.aggregate_distinct_probability = 1.0;
+        policy.select_config.group_by_probability = 1.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::CastToTextReplacesInvalidUtf8,
+            generate_statement,
+        );
+        let casts = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().contains("(DISTINCT CAST(b AS TEXT)"))
+            .count();
+        (casts, count)
+    };
+
+    let (casts, avoided) = casts_of_the_column(AvoidedGaps::all());
+    assert_eq!(casts, 0);
+    assert!(avoided > 0);
+    let (casts, avoided) = casts_of_the_column(AvoidedGaps::none());
+    assert!(casts > 0);
+    assert_eq!(avoided, 0);
+}
+
+#[test]
 fn mvcc_inserts_write_the_rowid_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .table(Table::new(
@@ -1856,4 +1897,60 @@ fn no_rollback_to_a_savepoint_started_after_a_failed_commit_while_the_gap_is_avo
             ctx.avoided_gap_count(KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite);
     }
     assert!(rollbacks > 0);
+}
+
+#[test]
+fn foreign_key_list_reads_no_upper_case_parent_column_while_the_gap_is_avoided() {
+    let child = |name: &str, parent_column: &str| {
+        Table::new(name, vec![ColumnDef::new("x", DataType::Integer)]).with_foreign_key(
+            ForeignKey {
+                columns: vec!["x".to_string()],
+                parent_database: None,
+                parent_table: "p".to_string(),
+                parent_columns: vec![parent_column.to_string()],
+                on_delete: FkAction::NoAction,
+                on_update: FkAction::NoAction,
+                deferred: false,
+            },
+        )
+    };
+    let policy = |avoided| Policy {
+        avoided_gaps: avoided,
+        stmt_weights: StmtWeights {
+            pragma_foreign_key_list: 1,
+            select: 1,
+            ..StmtWeights::select_only()
+        },
+        ..Policy::default()
+    };
+    let gap = KnownGap::ForeignKeyLosesParentColumnCase;
+    // Returns how many PRAGMA statements read the table `upper`, how many
+    // read another table, and how often the gap was avoided.
+    let reads = |schema: &Schema, avoided| {
+        let (statements, count) = generate_all(schema, policy(avoided), gap, generate_statement);
+        let (upper, others): (Vec<_>, Vec<_>) = statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::PragmaForeignKeyList(pragma) => Some(pragma.table.as_str()),
+                _ => None,
+            })
+            .partition(|table| *table == "upper");
+        (upper.len(), others.len(), count)
+    };
+
+    let both = SchemaBuilder::new()
+        .table(child("upper", "Id"))
+        .table(child("lower", "id"))
+        .build();
+    let (upper, others, avoided) = reads(&both, AvoidedGaps::all());
+    assert_eq!(upper, 0);
+    assert!(others > 0);
+    assert!(avoided > 0);
+    let (upper, _, avoided) = reads(&both, AvoidedGaps::none());
+    assert!(upper > 0);
+    assert_eq!(avoided, 0);
+
+    // With no other table, the generator writes another statement.
+    let only_upper = SchemaBuilder::new().table(child("upper", "Id")).build();
+    assert_eq!(reads(&only_upper, AvoidedGaps::all()).0, 0);
 }
