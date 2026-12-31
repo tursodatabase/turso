@@ -1040,7 +1040,7 @@ fn insert_without_column(
 }
 
 /// Delete each column of each table of the setup together with its values
-/// in the INSERT statements of the setup.
+/// in the INSERT statements of the script.
 fn drop_columns(script: &mut Script, judge: &mut Judge<'_>) {
     let mut table_at = 0;
     while table_at < script.setup.len() && !judge.out_of_time() {
@@ -1067,7 +1067,9 @@ fn drop_columns(script: &mut Script, judge: &mut Judge<'_>) {
             let mut candidate = script.clone();
             candidate.setup[table_at] =
                 Line::new(render(&without_item(&tokens, &table.columns, column)));
-            for line in &mut candidate.setup {
+            // The last statement can be an INSERT into the table too.
+            let Script { setup, statement } = &mut candidate;
+            for line in setup.iter_mut().chain([statement]) {
                 let insert = tokenize(&line.sql);
                 if let Some(edited) =
                     insert_without_column(&insert, &table.name, &column_name, stored_position)
@@ -1079,6 +1081,80 @@ fn drop_columns(script: &mut Script, judge: &mut Judge<'_>) {
         }
         table_at += 1;
     }
+    drop_added_columns(script, judge);
+}
+
+/// Delete each `ALTER TABLE .. ADD` statement of the setup together with the
+/// values of its column in the INSERT statements after it.
+fn drop_added_columns(script: &mut Script, judge: &mut Judge<'_>) {
+    for at in (0..script.setup.len()).rev() {
+        if judge.out_of_time() {
+            break;
+        }
+        let Some(added) = added_column(&tokenize(&script.setup[at].sql)) else {
+            continue;
+        };
+        // The column comes after the stored columns of the CREATE TABLE and
+        // of the ADD statements before this one.
+        let stored_before: usize = script.setup[..at]
+            .iter()
+            .map(|line| {
+                let tokens = tokenize(&line.sql);
+                let created = table_definition(&tokens, &Nesting::of(&tokens))
+                    .filter(|table| table.name == added.table)
+                    .map_or(0, |table| table.stored.iter().filter(|&&s| s).count());
+                let earlier = added_column(&tokens)
+                    .is_some_and(|earlier| earlier.table == added.table && earlier.stored);
+                created + usize::from(earlier)
+            })
+            .sum();
+        let mut candidate = script.clone();
+        candidate.setup.remove(at);
+        let Script { setup, statement } = &mut candidate;
+        for line in setup[at..].iter_mut().chain([statement]) {
+            let insert = tokenize(&line.sql);
+            if let Some(edited) = insert_without_column(
+                &insert,
+                &added.table,
+                &added.column,
+                added.stored.then_some(stored_before),
+            ) {
+                *line = Line::new(render(&edited));
+            }
+        }
+        judge.keep_if_smaller(script, candidate);
+    }
+}
+
+/// The column of an `ALTER TABLE .. ADD` statement.
+struct AddedColumn {
+    /// The table, in lower case.
+    table: String,
+    column: String,
+    /// Whether an INSERT gives the column a value: a generated column has
+    /// none.
+    stored: bool,
+}
+
+/// Read `tokens` as an `ALTER TABLE .. ADD [COLUMN]` statement.
+fn added_column(tokens: &[Token]) -> Option<AddedColumn> {
+    if !(tokens.first()?.is_keyword("ALTER") && tokens.get(1)?.is_keyword("TABLE")) {
+        return None;
+    }
+    let add = tokens.iter().position(|token| token.is_keyword("ADD"))?;
+    let table = tokens[add - 1].name()?.to_ascii_lowercase();
+    let column_at = add + 1 + usize::from(tokens.get(add + 1)?.is_keyword("COLUMN"));
+    let generated = (column_at..tokens.len()).any(|at| {
+        tokens[at].is_keyword("GENERATED")
+            || (tokens[at].is_keyword("AS") && tokens.get(at + 1).is_some_and(|t| t.is_punct("(")))
+    });
+    Some(AddedColumn {
+        table,
+        // A column with a name that is no identifier, such as `''`, has
+        // its values only in an INSERT without a column list.
+        column: tokens.get(column_at)?.name().unwrap_or_default(),
+        stored: !generated,
+    })
 }
 
 /// Give the tables, columns, indexes, triggers and views of the setup the
@@ -1424,6 +1500,40 @@ pub(crate) mod tests {
              INSERT INTO t0 VALUES (X'03');\n\
              SELECT c0 FROM t0;\n"
         );
+    }
+
+    #[test]
+    fn a_failing_insert_loses_the_values_of_the_columns_that_it_does_not_need() {
+        // The script fails when its INSERT stores an empty blob. The table
+        // has three columns in one script and five in the other.
+        let shrunk = |script: &str| {
+            let shrunk = shrink_with(script, |repro| {
+                let mut script = repro.script();
+                script.push_str("SELECT b FROM t WHERE typeof(b) = 'blob';\n");
+                let rows = sqlite_rows(&Repro::from_script(&script)?)?;
+                (rows == ["X''"]).then_some(Divergence::ResultKind)
+            });
+            assert!(shrunk.complete);
+            shrunk.repro.script()
+        };
+        let three = shrunk(
+            "CREATE TABLE t (a, b, c);\n\
+             INSERT INTO t VALUES (NULL, X'', 0);\n",
+        );
+        let five = shrunk(
+            "CREATE TABLE t (a, e, b, c, d);\n\
+             INSERT INTO t VALUES (NULL, 1, X'', 0, 2);\n",
+        );
+        // A column that ALTER TABLE adds goes with its statement.
+        let added = shrunk(
+            "CREATE TABLE t (a, b);\n\
+             ALTER TABLE t ADD '';\n\
+             ALTER TABLE t ADD d;\n\
+             INSERT INTO t VALUES (NULL, X'', 0, 1);\n",
+        );
+        assert_eq!(three, "CREATE TABLE t(b);\nINSERT INTO t VALUES (X'');\n");
+        assert_eq!(five, three);
+        assert_eq!(added, three);
     }
 
     #[test]
