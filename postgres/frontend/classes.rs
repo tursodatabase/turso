@@ -285,6 +285,9 @@ pub(crate) struct RelationClass {
     /// The numbers of the columns: `attnum` of the rows of the relation in
     /// `pg_attribute`.
     pub(crate) columns: ColumnNumbers,
+    /// The fields of a composite type, in the order of their numbers. The schema of the engine
+    /// has the columns of any other relation.
+    fields: Arc<[attributes::Attribute]>,
     /// The privileges `GRANT` gave, None before the first `GRANT`.
     pub(crate) relacl: Option<Acl>,
     /// The privileges `GRANT` gave on single columns: `attacl` of the rows
@@ -299,6 +302,13 @@ pub(crate) struct RelationClass {
     /// Whether the table had a trigger: CREATE TRIGGER sets it, and DROP
     /// TRIGGER leaves it set.
     pub(crate) relhastriggers: bool,
+}
+
+impl RelationClass {
+    /// The fields of a composite type. None for any other relation.
+    pub(crate) fn composite_fields(&self) -> Option<&[attributes::Attribute]> {
+        (self.relkind == ClassKind::CompositeType).then(|| &*self.fields)
+    }
 }
 
 /// The class rows of a database, loaded as the engine's opaque dialect
@@ -367,6 +377,7 @@ impl ClassCatalog {
                 index_expressions: Arc::default(),
                 relindrelid: 0,
                 columns: attributes::numbers_of_builtin_relation(builtin),
+                fields: Arc::default(),
                 // initdb's privileges. pg_dump diffs these against pg_init_privs.
                 relacl: Acl::of_builtin_relation(builtin),
                 attacls: ColumnAcls::of_builtin_relation(builtin),
@@ -586,6 +597,9 @@ impl ClassCatalog {
             })?;
             class.columns = columns.numbers.clone();
             class.attacls = columns.acls.clone();
+            if class.relkind == ClassKind::CompositeType {
+                class.fields = columns.attributes().into();
+            }
         }
         Ok(relations)
     }
@@ -928,6 +942,7 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         index_expressions: Arc::default(),
         // The rows of pg_attribute have the numbers of the columns.
         columns: ColumnNumbers::default(),
+        fields: Arc::default(),
         relnamespace,
         relkind,
         relowner,
@@ -4023,6 +4038,7 @@ impl ClassCreated {
             relindrelid: read_back_integer(indexed_table)?,
             index_expressions: self.index_expressions.clone(),
             columns: self.columns.clone(),
+            fields: Arc::default(),
             relnamespace: self.namespace,
             relkind: self.kind,
             relowner: read_back_role(owner)?,

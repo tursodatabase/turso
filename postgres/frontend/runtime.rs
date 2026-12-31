@@ -171,30 +171,30 @@ impl CatalogLookup for ConnectionSession<'_> {
     fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
         self.connection
             .with_schema(turso_core::MAIN_DB_ID, |schema| {
-                let table = crate::classes::class_catalog(schema)
-                    .and_then(|classes| classes.get_by_oid(i64::from(relid)))
-                    .and_then(|class| {
-                        let name = class.engine_name.as_deref()?;
-                        schema.get_btree_table(class.relnamespace, name)
-                    });
+                let class = crate::classes::class_catalog(schema)
+                    .and_then(|classes| classes.get_by_oid(i64::from(relid)));
+                if let Some(fields) = class.and_then(|class| class.composite_fields()) {
+                    return Ok(fields
+                        .iter()
+                        .map(crate::attributes::Attribute::lookup_attribute)
+                        .collect());
+                }
+                let table = class.and_then(|class| {
+                    let name = class.engine_name.as_deref()?;
+                    schema.get_btree_table(class.relnamespace, name)
+                });
                 let Some(table) = table else {
-                    // FIXME(pg-composite): relation_open opens a view and a composite type too.
-                    // The schema of the engine has the typed columns of a table only. A catalog
-                    // that holds the pg_attribute rows of each relation replaces this refusal.
+                    // FIXME(pg-composite): relation_open opens a view too. The schema of the
+                    // engine has the typed columns of a table only. A catalog that holds the
+                    // pg_attribute rows of each relation replaces this refusal.
                     return Err(ereport(
                         ERRCODE_INTERNAL_ERROR,
                         format!("could not open relation with OID {relid}"),
                     ));
                 };
                 Ok(crate::attributes::table_attributes(&table)?
-                    .into_iter()
-                    .map(|attribute| Attribute {
-                        attname: attribute.name,
-                        atttypid: attribute.ty.ty.id.0,
-                        attcollation: attribute.ty.collation.0,
-                        atttypmod: attribute.ty.ty.modifier.0,
-                        attisdropped: false,
-                    })
+                    .iter()
+                    .map(crate::attributes::Attribute::lookup_attribute)
                     .collect())
             })
     }

@@ -12,7 +12,7 @@ use crate::functions::error::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE,
 };
 use crate::functions::lsyscache::TypeLookup;
-use crate::functions::session::{CatalogLookup, FuncCandidate, RangeVar, SessionState};
+use crate::functions::session::{Attribute, CatalogLookup, FuncCandidate, RangeVar, SessionState};
 use crate::functions::FixedSession;
 use crate::typing::{Catalog, Oid, SearchPath, TypeRow, TyperState};
 use turso_core::{ast, Result};
@@ -270,6 +270,22 @@ impl CatalogLookup for CatalogSession {
         Ok(self
             .relation(relid)
             .map_or(INVALID_OID, |(_, namespace)| namespace))
+    }
+
+    // The columns of a table are in the schema of the engine, which this catalog does not have.
+    fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
+        match self
+            .catalog
+            .classes()
+            .get_by_oid(i64::from(relid))
+            .and_then(|class| class.composite_fields())
+        {
+            Some(fields) => Ok(fields
+                .iter()
+                .map(crate::attributes::Attribute::lookup_attribute)
+                .collect()),
+            None => self.settings.relation_attributes(relid),
+        }
     }
 
     fn get_rel_relkind(&self, relid: Oid) -> Result<Option<char>> {
