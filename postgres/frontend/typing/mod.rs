@@ -28,7 +28,7 @@ mod typer;
 mod window;
 
 pub(crate) use self::{
-    builtins::{type_row, Builtins},
+    builtins::{proc_row, type_row, Builtins},
     catalog::{AggregateRow, Catalog, Oid, ProcRow, TypeRow},
     coerce::CoercionContext,
     env::Environment,

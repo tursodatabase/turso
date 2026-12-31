@@ -29,6 +29,7 @@ mod dbsize;
 mod domains;
 mod encode;
 mod enum_funcs;
+pub(crate) mod extension;
 pub(crate) mod float;
 mod foreign;
 mod format_type;
@@ -63,6 +64,7 @@ pub(crate) mod pg_locale;
 mod pg_lsn;
 mod pg_publication;
 mod pg_strong_random;
+mod pgcrypto;
 mod pqformat;
 pub(crate) mod pseudorandomfuncs;
 mod pseudotypes;
@@ -78,6 +80,7 @@ mod tid;
 pub(crate) mod timestamp;
 pub(crate) use timestamp::anytimestamp_typmod_check;
 pub(crate) mod uuid;
+mod uuid_ossp;
 mod varbit;
 mod varchar;
 mod varlena;
@@ -187,6 +190,7 @@ const FAMILIES: &[&[Port]] = &[
     domains::PORTS,
     encode::PORTS,
     enum_funcs::PORTS,
+    extension::PORTS,
     float::PORTS,
     foreign::PORTS,
     format_type::PORTS,
@@ -216,6 +220,7 @@ const FAMILIES: &[&[Port]] = &[
     partitionfuncs::PORTS,
     pg_crc::PORTS,
     pg_lsn::PORTS,
+    pgcrypto::PORTS,
     pseudorandomfuncs::PORTS,
     pseudotypes::PORTS,
     quote::PORTS,
@@ -226,6 +231,7 @@ const FAMILIES: &[&[Port]] = &[
     tid::PORTS,
     timestamp::PORTS,
     uuid::PORTS,
+    uuid_ossp::PORTS,
     varbit::PORTS,
     varchar::PORTS,
     varlena::PORTS,
@@ -239,9 +245,28 @@ const FAMILIES: &[&[Port]] = &[
 /// pg_language `internal`: `prosrc` names a C function of the server.
 const INTERNAL_LANGUAGE: Oid = 12;
 
+/// pg_language `c`.
+pub(crate) const C_LANGUAGE: Oid = 13;
+
+/// An extension that this build has.
+pub(crate) struct Extension {
+    pub(crate) name: &'static str,
+    pub(crate) default_version: &'static str,
+    /// The versions that PostgreSQL 18 installs and this build does not.
+    pub(crate) other_versions: &'static [&'static str],
+    pub(crate) comment: &'static str,
+    pub(crate) relocatable: bool,
+    pub(crate) members: &'static [PgProc],
+}
+
 /// The port of pg_proc row `function`. None when there is no port.
 /// A built-in SQL function has no port: name binding inlines its body.
 pub(crate) fn port(function: Oid) -> Option<PortFn> {
+    port_of_symbol(internal_symbol(function)?)
+}
+
+/// The port of the C function `symbol`.
+pub(crate) fn port_of_symbol(symbol: &str) -> Option<PortFn> {
     static PORTS: OnceLock<HashMap<&'static str, PortFn>> = OnceLock::new();
     let ports = PORTS.get_or_init(|| {
         let mut by_symbol = HashMap::new();
@@ -251,7 +276,7 @@ pub(crate) fn port(function: Oid) -> Option<PortFn> {
         }
         by_symbol
     });
-    ports.get(internal_symbol(function)?).copied()
+    ports.get(symbol).copied()
 }
 
 /// The port of pg_proc row `function` when it returns one value.
@@ -276,16 +301,22 @@ fn internal_symbol(function: Oid) -> Option<&'static str> {
 mod tests {
     use super::*;
     use turso_core::LimboError;
-    use turso_pg_catalog::PG_PROC;
+    use turso_pg_catalog::{PG_LANGUAGE, PG_PROC};
 
-    /// A port that no pg_proc row names cannot be called. The kind of a port must also match the
-    /// row's `proretset` and `prorettype`.
+    /// A port that no pg_proc row or member of an extension names cannot be called. The kind of a
+    /// port must also match the row's `proretset` and `prorettype`.
     #[test]
     fn every_port_is_the_function_of_a_pg_proc_row() {
         let rows = |port: &Port| {
             PG_PROC
                 .iter()
                 .filter(|row| row.prolang == INTERNAL_LANGUAGE && row.prosrc == port.symbol)
+                .chain(
+                    extension::EXTENSIONS
+                        .iter()
+                        .flat_map(|extension| extension.members)
+                        .filter(|row| row.prosrc == port.symbol),
+                )
                 .collect::<Vec<_>>()
         };
         for port in FAMILIES.iter().flat_map(|family| family.iter()) {
@@ -302,6 +333,19 @@ mod tests {
                 "no pg_proc row of the kind of the port runs {symbol}"
             );
         }
+    }
+
+    #[test]
+    fn the_language_constants_are_the_oids_of_the_language_rows() {
+        let oid_of = |name: &str| {
+            PG_LANGUAGE
+                .iter()
+                .find(|row| row.lanname == name)
+                .map(|row| row.oid)
+        };
+        assert_eq!(oid_of("internal"), Some(INTERNAL_LANGUAGE));
+        assert_eq!(oid_of("c"), Some(C_LANGUAGE));
+        assert_eq!(oid_of("sql"), Some(crate::type_catalog::SQL_LANGUAGE_OID));
     }
 
     /// Prints how many pg_proc rows have a port. Run with `--nocapture`.

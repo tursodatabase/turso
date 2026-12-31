@@ -3,7 +3,7 @@
 //! A row names its object as PostgreSQL does: `objoid` is the oid of the
 //! object, `classoid` the oid of the catalog that lists it, and `objsubid`
 //! the number of a column, 0 for the object itself. Relations, their columns,
-//! schemas and functions have comments. `COMMENT ON` any other kind of object is
+//! schemas, functions and extensions have comments. `COMMENT ON` any other kind of object is
 //! refused.
 //!
 //! `pg_description` is a catalog table (see [`crate::catalog_table`]): a
@@ -39,6 +39,8 @@ const PG_CLASS_OID: i64 = <turso_pg_catalog::PgClass as turso_pg_catalog::Catalo
 const PG_NAMESPACE_OID: i64 =
     <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID as i64;
 const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_EXTENSION_OID: i64 =
+    <turso_pg_catalog::PgExtension as turso_pg_catalog::CatalogTable>::OID as i64;
 
 use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
@@ -53,6 +55,7 @@ use crate::session::relation_lookup_namespaces;
 const OBJOID_COLUMN: usize = 0;
 const CLASSOID_COLUMN: usize = 1;
 const OBJSUBID_COLUMN: usize = 2;
+const DESCRIPTION_COLUMN: usize = 3;
 
 /// The catalog table `pg_description`.
 fn descriptions() -> &'static Catalog {
@@ -109,6 +112,35 @@ pub(crate) fn delete_schema_comment_statements(
         objsubid: 0,
     };
     descriptions().delete_statements(&comment.key())
+}
+
+/// Emits the comment `comment` on the extension whose oid is in register `oid`.
+pub(crate) fn emit_extension_comment(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid: usize,
+    comment: &str,
+) -> Result<()> {
+    let writer = CatalogWriter::open_existing(program, schema, descriptions())?;
+    let row = writer.alloc_row(program);
+    program.emit_insn(Insn::NewRowid {
+        cursor: writer.table_cursor(),
+        rowid_reg: row.rowid,
+        prev_largest_reg: 0,
+    });
+    program.emit_insn(Insn::Copy {
+        src_reg: oid,
+        dst_reg: row.column(OBJOID_COLUMN),
+        extra_amount: 0,
+    });
+    program.emit_int(PG_EXTENSION_OID, row.column(CLASSOID_COLUMN));
+    program.emit_int(0, row.column(OBJSUBID_COLUMN));
+    program.emit_insn(Insn::String8 {
+        value: comment.to_string(),
+        dest: row.column(DESCRIPTION_COLUMN),
+    });
+    writer.insert(program, &row);
+    Ok(())
 }
 
 /// What `pg_description` names an object by.
@@ -205,13 +237,24 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 objsubid: 0,
             })
         }
+        PgCommentObject::Extension(name) => Ok(DescribedObject {
+            objoid: crate::extension_catalog::extension_to_comment(conn, &schema, name)?,
+            classoid: PG_EXTENSION_OID,
+            objsubid: 0,
+        }),
         PgCommentObject::Function(target) => {
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
                 .ok_or_else(|| crate::sql_functions::undefined_function(conn, &schema, target))?;
-            crate::sql_functions::check_owner(conn, &schema, &function)?;
+            crate::sql_functions::check_owner(
+                conn,
+                &schema,
+                function.owner(),
+                "function",
+                function.name(),
+            )?;
             Ok(DescribedObject {
-                objoid: function.oid,
+                objoid: function.oid(),
                 classoid: PG_PROC_OID,
                 objsubid: 0,
             })
@@ -356,20 +399,22 @@ fn check_owner(
     ))
 }
 
-/// What the running statement drops: a relation, a column of one, or a
-/// function.
+/// What the running statement drops: a relation, a column of one, a
+/// function, or an extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
     /// The relation itself: its comment and the comments of its columns go.
     Relation,
     /// A function: its comment goes.
     Function,
+    /// An extension: its comment goes.
+    Extension,
     /// The column with this number: its comment goes.
     Column(AttrNumber),
 }
 
 /// Deletes the comments that go with what the running statement drops from
-/// the relation or function with oid `oid`.
+/// the relation, function or extension with oid `oid`.
 pub(crate) fn emit_delete_comments(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -387,6 +432,7 @@ pub(crate) fn emit_delete_comments(
     let classoid = match dropped {
         Dropped::Relation | Dropped::Column(_) => PG_CLASS_OID,
         Dropped::Function => PG_PROC_OID,
+        Dropped::Extension => PG_EXTENSION_OID,
     };
     program.emit_int(classoid, classoid_reg);
 

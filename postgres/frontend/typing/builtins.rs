@@ -171,7 +171,7 @@ pub(crate) fn type_row<S: Clone + Into<Cow<'static, str>>>(row: &PgType<S>) -> T
     }
 }
 
-fn proc_row(row: &'static PgProc) -> ProcRow {
+pub(crate) fn proc_row(row: &'static PgProc) -> ProcRow {
     let default_count =
         usize::try_from(row.pronargdefaults).expect("a count in pg_proc is not negative");
     ProcRow {

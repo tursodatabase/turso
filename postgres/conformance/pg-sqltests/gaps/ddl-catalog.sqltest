@@ -836,14 +836,11 @@ expect {
 expect @tursopg error {}
 
 # E-61: CREATE EXTENSION
-@compat-gap "syntax:create-extension"
 test create-extension {
     CREATE EXTENSION IF NOT EXISTS pgcrypto;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-62: CREATE TYPE composite
 @compat-gap "syntax:create-type"
@@ -1213,15 +1210,12 @@ expect {
 }
 
 # E-99: pg_available_extensions()
-@compat-gap "function:pg_available_extensions"
 test pg-available-extensions {
     SELECT name, default_version FROM pg_available_extensions() WHERE name = 'plpgsql';
 }
 expect {
     plpgsql|1.0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-100: pg_indexes names of PRIMARY KEY and UNIQUE indexes
 test pg-indexes-names-of-primary-key-and-unique-indexes {

@@ -1,0 +1,36 @@
+@database :memory:
+
+test pg-available-extensions-columns {
+    SELECT name, default_version, comment FROM pg_available_extensions() WHERE name = 'plpgsql';
+}
+expect {
+    plpgsql|1.0|PL/pgSQL procedural language
+}
+
+test pg-available-extensions-with-a-column-alias-list {
+    SELECT e.name, e.default_version FROM pg_available_extensions() e(name, default_version, comment)
+    WHERE e.name = 'plpgsql';
+}
+expect {
+    plpgsql|1.0
+}
+
+test pg-available-extensions-with-the-installed-version {
+    SELECT e.name, n.nspname AS schema, e.default_version, x.extversion AS installed_version, e.comment
+    FROM pg_available_extensions() e(name, default_version, comment)
+    LEFT JOIN pg_extension x ON e.name = x.extname
+    LEFT JOIN pg_namespace n ON x.extnamespace = n.oid
+    WHERE e.name = 'plpgsql';
+}
+expect {
+    plpgsql|pg_catalog|1.0|1.0|PL/pgSQL procedural language
+}
+
+test pg-available-extensions-lists-extensions-that-are-not-installed {
+    SELECT name, default_version, comment FROM pg_available_extensions()
+    WHERE name IN ('pgcrypto', 'uuid-ossp') ORDER BY name;
+}
+expect {
+    pgcrypto|1.4|cryptographic functions
+    uuid-ossp|1.1|generate universally unique identifiers (UUIDs)
+}

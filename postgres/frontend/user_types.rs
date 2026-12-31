@@ -20,8 +20,8 @@ use turso_core::{
     MAIN_DB_ID,
 };
 use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
-    PG_CATALOG_NAMESPACE, PG_PROC,
+    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, PG_CATALOG_NAMESPACE,
+    PG_PROC,
 };
 use turso_pg_parser::errcodes::{
     ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
@@ -33,7 +33,7 @@ use turso_pg_parser::errcodes::{
 use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
 
 use crate::attributes::ColumnNumbers;
-use crate::catalog_columns::PrintedRow;
+use crate::catalog_columns::{stored_values, PrintedRow};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
@@ -589,16 +589,7 @@ fn new_array_type(element: &StoredType, name: String) -> StoredType {
 /// oid and not the NULL of the record.
 fn stored_type_from_row(row: &[Value]) -> turso_core::Result<StoredType> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgType::NAME));
-    let values = row
-        .iter()
-        .map(|value| match value {
-            Value::Null => Ok(StoredValue::Null),
-            Value::Numeric(Numeric::Integer(integer)) => Ok(StoredValue::Integer(*integer)),
-            Value::Numeric(Numeric::Float(float)) => Ok(StoredValue::Real(f64::from(*float))),
-            Value::Text(text) => Ok(StoredValue::Text(text.as_str())),
-            Value::Blob(_) => Err(corrupt()),
-        })
-        .collect::<turso_core::Result<Vec<_>>>()?;
+    let values = stored_values(row).ok_or_else(corrupt)?;
     let stored = PgType::from_values(&values).ok_or_else(corrupt)?;
     let owner = crate::catalog::role_id_from_oid(i64::from(stored.typowner));
     if owner.is_none_or(|owner| owner == RoleId::PUBLIC)

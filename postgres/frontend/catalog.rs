@@ -1523,7 +1523,6 @@ snapshot_catalogs! {
 
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (12018, "pg_policies", PgPoliciesTable, View, false),
-    (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
     (12048, "pg_sequences", PgSequencesTable, View, false),
@@ -2427,103 +2426,6 @@ impl SnapshotRows for PgAuthMembersTable {
     }
 }
 
-/// pg_proc: the built-in rows and the user functions.
-#[derive(Debug)]
-struct PgProcTable;
-
-impl SnapshotRows for PgProcTable {
-    const NAME: &'static str = "pg_proc";
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 3500.0;
-    const ESTIMATED_ROWS: u32 = 3500;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let builtin = turso_pg_catalog::BUILTIN_CATALOGS
-            .iter()
-            .find(|catalog| catalog.name == "pg_proc")
-            .expect("pg_proc is a catalog");
-        let mut rows: Vec<Vec<Value>> = (0..builtin.rows.len())
-            .map(|index| {
-                let mut row = Vec::new();
-                builtin
-                    .rows
-                    .row(index, &mut crate::catalog_columns::PrintedRow(&mut row));
-                row
-            })
-            .collect();
-        rows.extend(sql_function_rows(conn));
-        rows
-    }
-}
-
-/// The `pg_proc` rows of the functions that users defined with CREATE
-/// FUNCTION.
-fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
-    let schema = conn.current_schema();
-    let Some(state) = crate::schema_state::schema_state(&schema) else {
-        return Vec::new();
-    };
-    state
-        .functions
-        .iter()
-        .map(|function| {
-            let definition = &function.definition;
-            let row = crate::type_catalog::user_proc_row(function);
-            assert!(
-                row.proallargtypes.is_none()
-                    && row.proargmodes.is_none()
-                    && row.proargdefaults.is_none(),
-                "a user function has only IN parameters and no defaults"
-            );
-            let argument_types = row
-                .proargtypes
-                .iter()
-                .map(|oid| oid.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let argument_names = row.proargnames.map_or(Value::Null, |names| {
-                let mut text = String::new();
-                turso_pg_catalog::push_array(&names, &mut text);
-                Value::build_text(text)
-            });
-            let oid = |oid: Oid| Value::from_i64(i64::from(oid));
-            let flag = |flag: bool| Value::from_i64(i64::from(flag));
-            let letter = |letter: char| Value::build_text(letter.to_string());
-            vec![
-                oid(row.oid),                                             // oid
-                Value::build_text(row.proname.into_owned()),              // proname
-                oid(row.pronamespace),                                    // pronamespace
-                Value::from_i64(role_oid(function.owner)),                // proowner
-                oid(definition.language()),                               // prolang
-                Value::from_f64(definition.hints.cost),                   // procost
-                Value::from_f64(0.0),                                     // prorows
-                oid(row.provariadic),                                     // provariadic
-                Value::from_i64(0),                                       // prosupport
-                letter(row.prokind),                                      // prokind
-                Value::from_i64(0),                                       // prosecdef
-                flag(row.proleakproof),                                   // proleakproof
-                flag(row.proisstrict),                                    // proisstrict
-                flag(row.proretset),                                      // proretset
-                letter(row.provolatile),                                  // provolatile
-                Value::build_text(definition.hints.parallel.to_string()), // proparallel
-                Value::from_i64(row.proargtypes.len() as i64),            // pronargs
-                Value::from_i64(row.pronargdefaults as i64),              // pronargdefaults
-                oid(row.prorettype),                                      // prorettype
-                Value::build_text(argument_types),                        // proargtypes
-                Value::Null,                                              // proallargtypes
-                Value::Null,                                              // proargmodes
-                argument_names,                                           // proargnames
-                Value::Null,                                              // proargdefaults
-                Value::Null,                                              // protrftypes
-                Value::build_text(definition.source.clone()),             // prosrc
-                Value::Null,                                              // probin
-                Value::Null,                                              // prosqlbody
-                Value::Null,                                              // proconfig
-                Value::Null,                                              // proacl
-            ]
-        })
-        .collect()
-}
 /// The current database's name: its file stem, or `:memory:`. Every place that
 /// names the database uses this.
 pub(crate) fn current_database_name(conn: &Connection) -> String {
@@ -4872,6 +4774,11 @@ mod tests {
             for (name, kind) in catalog_names.iter().zip(at_open) {
                 assert_ne!(kind, "missing", "{name}");
             }
+            assert!(conn
+                .inner()
+                .current_schema()
+                .get_btree_table(NamespaceId::ROOT, "pg_extension")
+                .is_some());
             assert_eq!(
                 conn.prepare("SELECT setting FROM pg_settings WHERE name = 'search_path'")
                     .unwrap()

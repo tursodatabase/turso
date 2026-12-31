@@ -44,6 +44,7 @@ use turso_pg_tz::FoundZone;
 
 use crate::catalog_session::CatalogSession;
 use crate::environment::{input_function_call, unsupported};
+use crate::function_catalog::{Function, NativeFunction};
 use crate::settings::PgSessionState;
 use crate::type_catalog::PgCatalog;
 use crate::typer::{session_search_path, PgTyper};
@@ -284,7 +285,12 @@ pub(crate) enum Code {
 
 /// The code of the pg_proc row `function`, or the 0A000 error of a function that cannot run.
 pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
-    if catalog.sql_function(function).is_some() || crate::function_body::has_sql_source(function) {
+    match catalog.function(function) {
+        Some(Function::Sql(_)) => return Ok(Code::Sql),
+        Some(Function::Native(native)) => return native_code_of(native),
+        None => {}
+    }
+    if crate::function_body::has_sql_source(function) {
         return Ok(Code::Sql);
     }
     let Some(row) = PgProc::by_oid(function) else {
@@ -296,21 +302,38 @@ pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
             Some(window) => Ok(Code::Window(row, window)),
             None => Err(not_supported_function(row)),
         },
-        _ => {
-            let returns_record = row.prorettype == crate::functions::lsyscache::RECORDOID;
-            // Core runs a set-returning function in FROM, and name binding refuses it elsewhere.
-            // A one-row function runs in FROM, where its columns are the scan's columns.
-            let fits = |port: &PortFn| match port {
-                PortFn::Set(_) => row.proretset,
-                PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
-                PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
-                    !row.proretset && !returns_record
-                }
-            };
-            match crate::functions::port(function) {
-                Some(port) if fits(&port) => Ok(Code::Port(row, port)),
-                _ => Err(not_supported_function(row)),
-            }
+        _ => match crate::functions::port(function) {
+            Some(port) if port_fits(row, &port) => Ok(Code::Port(row, port)),
+            _ => Err(not_supported_function(row)),
+        },
+    }
+}
+
+/// [code_of] for a function that an extension made. The code is the port that this build has
+/// for the member of the registry that the stored row matches.
+fn native_code_of(function: &NativeFunction) -> Result<Code> {
+    let Some(row) = function.code else {
+        return Err(unsupported(format!(
+            "function {} is not available in this build",
+            function.name
+        )));
+    };
+    match crate::functions::port_of_symbol(row.prosrc) {
+        Some(port) if port_fits(row, &port) => Ok(Code::Port(row, port)),
+        _ => Err(not_supported_function(row)),
+    }
+}
+
+/// Whether the port is of the kind that `row` returns.
+fn port_fits(row: &PgProc, port: &PortFn) -> bool {
+    let returns_record = row.prorettype == crate::functions::lsyscache::RECORDOID;
+    // Core runs a set-returning function in FROM, and name binding refuses it elsewhere.
+    // A one-row function runs in FROM, where its columns are the scan's columns.
+    match port {
+        PortFn::Set(_) => row.proretset,
+        PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
+        PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
+            !row.proretset && !returns_record
         }
     }
 }

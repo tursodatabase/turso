@@ -50,8 +50,8 @@ use turso_core::{
     ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
-    PgProc, PgRewrite, PgType,
+    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgExtension, PgNamespace, PgOperator,
+    PgPolicy, PgProc, PgRewrite, PgType,
 };
 
 use std::sync::Arc;
@@ -93,6 +93,7 @@ pub(crate) enum DependencyKind {
     Normal,
     Auto,
     Internal,
+    Extension,
 }
 
 impl DependencyKind {
@@ -102,6 +103,7 @@ impl DependencyKind {
             Self::Normal => "n",
             Self::Auto => "a",
             Self::Internal => "i",
+            Self::Extension => "e",
         }
     }
 }
@@ -174,6 +176,10 @@ impl ObjectAddress {
 
     pub(crate) fn function(oid: Oid) -> Self {
         Self::whole(i64::from(PgProc::OID), oid)
+    }
+
+    pub(crate) fn extension(oid: Oid) -> Self {
+        Self::whole(i64::from(PgExtension::OID), oid)
     }
 
     fn operator(oid: i64) -> Self {
@@ -470,6 +476,17 @@ pub(crate) struct Dependents {
 }
 
 impl DependCatalog {
+    /// The oid of the extension that the function `oid` is a member of.
+    pub(crate) fn extension_of_function(&self, oid: i64) -> Option<i64> {
+        self.rows
+            .iter()
+            .find(|row| {
+                row.kind == DependencyKind::Extension
+                    && row.dependent == Address::whole(i64::from(PgProc::OID), oid)
+            })
+            .map(|row| row.referenced.oid)
+    }
+
     /// The catalog of `rows`, the rows that [`dependencies_query`] read.
     /// Stored rows are input from disk, so an invalid row is corruption.
     pub(crate) fn from_rows(rows: &[Vec<Value>]) -> Result<Self> {
@@ -490,6 +507,7 @@ impl DependCatalog {
                         DependencyKind::Normal,
                         DependencyKind::Auto,
                         DependencyKind::Internal,
+                        DependencyKind::Extension,
                     ]
                     .into_iter()
                     .find(|kind| kind.stored() == letter.as_str())?;
@@ -772,7 +790,7 @@ pub(crate) fn object_namespace_oid(state: &SchemaState, object: Address) -> Resu
         PgProc::OID => state
             .functions
             .by_oid(typing_oid(oid).ok_or_else(missing)?)
-            .map(|function| crate::namespace::namespace_oid(function.namespace))
+            .map(|function| crate::namespace::namespace_oid(function.namespace()))
             .ok_or_else(missing),
         _ => Err(missing()),
     }

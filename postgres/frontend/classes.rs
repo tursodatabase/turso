@@ -1120,7 +1120,10 @@ impl Catalog for PostgresCatalog {
                 return function_catalog::emit_drop_function(program, ctx, drop)
             }
             CatalogCmd::DialectCatalog(statement) => {
-                return crate::user_types::emit_type_statement(program, ctx, statement.sql)
+                if let Some(stmt) = crate::extension_catalog::parse(statement.sql)? {
+                    return crate::extension_catalog::emit_extension_statement(program, ctx, &stmt);
+                }
+                return crate::user_types::emit_type_statement(program, ctx, statement.sql);
             }
             // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {

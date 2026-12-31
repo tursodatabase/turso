@@ -10,7 +10,7 @@ use turso_pg_catalog::PG_PUBLIC_NAMESPACE;
 use turso_pg_parser::translator::FunctionVolatility;
 
 use crate::classes::ClassCatalog;
-use crate::function_catalog::FunctionCatalog;
+use crate::function_catalog::{Function, FunctionCatalog};
 use crate::namespace::acl::{role_has_privilege_in, NamespaceAcls, UsageCheck};
 use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::roles::RoleCatalog;
@@ -89,6 +89,10 @@ impl PgCatalog {
     }
 
     pub(crate) fn sql_function(&self, oid: Oid) -> Option<&Arc<SqlFunction>> {
+        self.functions.by_oid(oid)?.as_sql()
+    }
+
+    pub(crate) fn function(&self, oid: Oid) -> Option<&Function> {
         self.functions.by_oid(oid)
     }
 }
@@ -97,22 +101,27 @@ pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {
     Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
 }
 
+/// The `pg_proc` row of `function`, in the form that the typer reads.
+fn function_proc_row(function: &Function) -> ProcRow {
+    match function {
+        Function::Sql(function) => user_proc_row(function),
+        Function::Native(function) => function.row.clone(),
+    }
+}
+
 /// The `pg_proc` row of a function that CREATE FUNCTION made, in the form that the
 /// typer reads. `pg_proc` shows the same values.
 pub(crate) fn user_proc_row(function: &SqlFunction) -> ProcRow {
     let definition = &function.definition;
-    let parameters = &definition.parameters;
+    let parameter_names = &definition.parameter_names;
     // PostgreSQL stores no names when no parameter has one, and an empty name for a
     // parameter without one when another parameter has a name.
-    let proargnames = parameters
-        .iter()
-        .any(|parameter| parameter.name.is_some())
-        .then(|| {
-            parameters
-                .iter()
-                .map(|parameter| Cow::Owned(parameter.name.clone().unwrap_or_default()))
-                .collect()
-        });
+    let proargnames = parameter_names.iter().any(Option::is_some).then(|| {
+        parameter_names
+            .iter()
+            .map(|name| Cow::Owned(name.clone().unwrap_or_default()))
+            .collect()
+    });
     ProcRow {
         oid: Oid::try_from(function.oid).expect("the oid of a function is an oid"),
         proname: Cow::Owned(function.name.clone()),
@@ -193,7 +202,7 @@ impl Catalog for PgCatalog {
 
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {
         match self.functions.by_oid(oid) {
-            Some(function) => Some(user_proc_row(function)),
+            Some(function) => Some(function_proc_row(function)),
             None => Builtins.proc_by_oid(oid),
         }
     }
@@ -203,8 +212,8 @@ impl Catalog for PgCatalog {
         rows.extend(
             self.functions
                 .iter()
-                .filter(|function| function.name == name)
-                .map(|function| user_proc_row(function)),
+                .filter(|function| function.name() == name)
+                .map(function_proc_row),
         );
         rows
     }
