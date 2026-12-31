@@ -1422,9 +1422,13 @@ pub(super) fn parse_limit(
         query: scope.query,
         ..scope.root()
     };
-    let clauses = [(&mut limit.expr, "LIMIT")]
+    let mut clauses: smallvec::SmallVec<[_; 2]> = [(&mut limit.expr, "LIMIT")]
         .into_iter()
-        .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")));
+        .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")))
+        .collect();
+    if resolver.facts().queries.binds_offset_before_limit {
+        clauses.reverse();
+    }
     let mut failed = Vec::new();
     for (expr, clause) in clauses {
         let scope = BindScope {
