@@ -3976,7 +3976,7 @@ impl TriggerColumnRename<'_> {
             ctes: with_source_schemas(self.resolver, self.database_id, |schemas| {
                 crate::schema::view::extract_cte_columns(
                     NamespaceId::ROOT,
-                    &select.with,
+                    select,
                     schemas,
                     &outer_target_qualifiers.ctes,
                 )
@@ -5461,7 +5461,7 @@ impl DropColumnCheck<'_> {
         // the WITH clause. The SELECT of a CTE also reads the FROM items of
         // the SELECTs around the SELECT of the WITH clause, as a subquery in
         // a FROM clause does.
-        self.push_ctes(&select.with);
+        self.push_ctes(select);
         // As SQLite's selectExpander, the FROM items of a SELECT read their
         // CTEs and views before the names resolve, so the error of a CTE or
         // view that a FROM item reads comes before an error of the SELECT of
@@ -5531,20 +5531,21 @@ impl DropColumnCheck<'_> {
         Ok(None)
     }
 
-    /// Makes the CTEs of `with`, a WITH clause, the innermost scope of CTEs.
+    /// Makes the CTEs of the WITH clause of `select` the innermost scope of
+    /// CTEs.
     /// Their columns are the columns that the view code finds for them, where
     /// the altered table has its columns after the drop. So a CTE has the
     /// columns that a view with its SELECT has, also for VALUES, for a `*`,
     /// and for a later CTE that its SELECT reads.
-    fn push_ctes(&self, with: &Option<ast::With>) {
-        let Some(with_clause) = with else {
+    fn push_ctes(&self, select: &ast::Select) {
+        let Some(with_clause) = &select.with else {
             return;
         };
         let rules = self.resolver.schema().ident_rules();
         let outer = self.cte_map();
         let columns = self
             .with_altered_schemas(|schemas| {
-                crate::schema::view::extract_cte_columns(NamespaceId::ROOT, with, schemas, &outer)
+                crate::schema::view::extract_cte_columns(NamespaceId::ROOT, select, schemas, &outer)
             })
             .ok();
         let names = with_clause

@@ -1183,6 +1183,43 @@ fn view_with_too_many_columns_does_not_stop_the_open() {
     );
 }
 
+/// As in SQLite, which resolves the names of a CTE only when a SELECT reads
+/// it, a CTE that no SELECT reads does not stop the view code, also when it
+/// has more than 2000 columns. So the view gets the columns of its body at the
+/// open, and RENAME COLUMN renames the view and the trigger with such a CTE.
+#[test]
+fn unread_cte_with_too_many_columns_does_not_stop_a_view() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("unread_cte_with_too_many_columns.db");
+    let stars = vec!["*"; 1001].join(", ");
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE t(a INT, b INT)".to_string(),
+            format!("CREATE VIEW v AS WITH u AS (SELECT {stars} FROM t) SELECT a FROM t"),
+            "CREATE TABLE f(x)".to_string(),
+            "CREATE TABLE l(y)".to_string(),
+            format!(
+                "CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO l WITH u AS (SELECT {stars} FROM t) SELECT b FROM t; END"
+            ),
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let columns: Vec<(String,)> = conn.exec_rows("SELECT name FROM pragma_table_info('v')");
+    assert_eq!(columns, vec![("a".into(),)]);
+    conn.execute("ALTER TABLE t RENAME COLUMN b TO c").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 2)").unwrap();
+    conn.execute("INSERT INTO f VALUES (1)").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT y FROM l");
+    assert_eq!(rows, vec![(2,)]);
+}
+
 /// As in SQLite, a view that cannot be read does not stop the open: only a
 /// statement that reads the view fails. After `t2` is made, the NATURAL join
 /// of `v` finds two columns named `a`. After `t4` is made again without `a`,

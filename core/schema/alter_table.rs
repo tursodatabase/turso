@@ -4,8 +4,8 @@ use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
     columns_after_rename, columns_of_view, extract_cte_columns,
-    extract_view_columns_with_source_names, gets_new_name, SourceSchemas, ViewColumnSchema,
-    ViewTable,
+    extract_view_columns_with_source_names, gets_new_name, read_ctes, SourceSchemas,
+    ViewColumnSchema, ViewTable,
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
@@ -369,11 +369,19 @@ mod rename_column_view {
             let mut ctes = ViewCtes {
                 columns: extract_cte_columns(
                     self.namespace,
-                    &select.with,
+                    select,
                     self.schemas,
                     &outer_ctes.columns,
                 )?,
                 items: outer_ctes.items.clone(),
+            };
+            // SQLite resolves the names of a CTE only when a SELECT reads it
+            // ([read_ctes]), so the error of the columns of a CTE that no
+            // SELECT reads, as one with more than 2000 columns, does not stop
+            // the rename. Such a CTE has no columns here.
+            let read = match &select.with {
+                Some(with_clause) => read_ctes(self.rules(), select, with_clause),
+                None => Vec::new(),
             };
             if let Some(ref mut with_clause) = select.with {
                 // As in SQLite, each CTE of a WITH clause is in scope in the
@@ -385,25 +393,24 @@ mod rename_column_view {
                 // columns of a CTE have the names that the rename gives to
                 // the columns of its SELECT before the SELECT is rewritten.
                 let mut before = Vec::with_capacity(with_clause.ctes.len());
-                for cte in &with_clause.ctes {
+                for (cte, &is_read) in with_clause.ctes.iter().zip(&read) {
                     let name = normalize_ident(self.rules(), cte.tbl_name.as_str());
-                    let before_cols =
-                        self.output_column_names(&cte.select, &cte.columns, false, &ctes)?;
-                    let renamed_cols =
-                        self.output_column_names(&cte.select, &cte.columns, true, &ctes)?;
+                    let before_cols = self.cte_column_names(cte, false, &ctes, is_read)?;
+                    let renamed_cols = self.cte_column_names(cte, true, &ctes, is_read)?;
                     ctes.items.insert(
                         name.clone(),
                         self.derived_item(&None, before_cols.clone(), &renamed_cols),
                     );
                     before.push((name, before_cols));
                 }
-                for (cte, (name, before_cols)) in with_clause.ctes.iter_mut().zip(before) {
+                for ((cte, (name, before_cols)), is_read) in
+                    with_clause.ctes.iter_mut().zip(before).zip(read)
+                {
                     // As a subquery in a FROM clause, the SELECT of a CTE
                     // reads the FROM items of the SELECTs around the SELECT
                     // of its WITH clause.
                     changed |= self.rewrite_select(&mut cte.select, outer_scopes, &ctes)?;
-                    let after_cols =
-                        self.output_column_names(&cte.select, &cte.columns, true, &ctes)?;
+                    let after_cols = self.cte_column_names(cte, true, &ctes, is_read)?;
                     ctes.items
                         .insert(name, self.derived_item(&None, before_cols, &after_cols));
                 }
@@ -1067,6 +1074,22 @@ mod rename_column_view {
                 apply_rename,
                 ctes,
             )
+        }
+
+        /// The names of the output columns of `cte`, a CTE that a SELECT reads
+        /// when `is_read`, see [Self::output_column_names]. None for a CTE
+        /// that no SELECT reads, when the view code cannot find its columns.
+        fn cte_column_names(
+            &self,
+            cte: &ast::CommonTableExpr,
+            apply_rename: bool,
+            ctes: &ViewCtes,
+            is_read: bool,
+        ) -> Result<Vec<String>> {
+            match self.output_column_names(&cte.select, &cte.columns, apply_rename, ctes) {
+                Err(_) if !is_read => Ok(Vec::new()),
+                names => names,
+            }
         }
 
         /// The names of the output columns of `select`; see [Self::output_columns].

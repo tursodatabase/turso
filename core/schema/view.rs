@@ -842,7 +842,7 @@ pub(crate) fn result_column_counts(
     schemas: SourceSchemas,
     ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<Option<Vec<usize>>> {
-    let ctes = extract_cte_columns(namespace, &select.with, schemas, ctes)?;
+    let ctes = extract_cte_columns(namespace, select, schemas, ctes)?;
     let mut counts = Vec::new();
     for one_select in super::alter_table::one_selects(&select.body) {
         let alone = ast::Select {
@@ -890,7 +890,7 @@ pub(super) fn extract_view_columns_with_source_names(
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<ViewColumnSchema> {
     let rules = schemas.ident_rules();
-    let ctes = extract_cte_columns(namespace, &select_stmt.with, schemas, outer_ctes)?;
+    let ctes = extract_cte_columns(namespace, select_stmt, schemas, outer_ctes)?;
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
@@ -969,14 +969,16 @@ pub(super) fn extract_view_columns_with_source_names(
     Ok(ViewColumnSchema { tables, columns })
 }
 
+/// The columns of the CTEs of the WITH clause of `select`, with the CTEs
+/// `outer_ctes` of the SELECTs around it.
 pub(crate) fn extract_cte_columns(
     namespace: NamespaceId,
-    with: &Option<ast::With>,
+    select: &ast::Select,
     schemas: SourceSchemas,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<HashMap<String, ViewColumnSchema>> {
     let mut ctes = outer_ctes.clone();
-    let Some(with) = with else {
+    let Some(with) = &select.with else {
         return Ok(ctes);
     };
     let names: Vec<String> = with
@@ -989,7 +991,13 @@ pub(crate) fn extract_cte_columns(
     // (SELECT 5 AS a) SELECT a FROM u`. So the columns of a CTE are found
     // after the columns of the CTEs that it reads.
     let mut states = vec![CteState::Unread; with.ctes.len()];
-    for index in 0..with.ctes.len() {
+    // SQLite resolves the names of a CTE only when a SELECT reads it (see
+    // [read_ctes]), so the error of a CTE that no SELECT reads, as one with
+    // more than 2000 columns, does not stop the statement. Such a CTE gets
+    // the columns that it has without the error, or none. The CTEs that a
+    // SELECT reads come first, so that their errors stop the statement.
+    let read = read_ctes(schemas.ident_rules(), select, with);
+    for index in (0..with.ctes.len()).filter(|&index| read[index]) {
         add_cte_columns(
             namespace,
             with,
@@ -999,6 +1007,18 @@ pub(crate) fn extract_cte_columns(
             &mut states,
             &mut ctes,
         )?;
+    }
+    for index in (0..with.ctes.len()).filter(|&index| !read[index]) {
+        // The error of such a CTE is dropped, see above.
+        let _ = add_cte_columns(
+            namespace,
+            with,
+            &names,
+            index,
+            schemas,
+            &mut states,
+            &mut ctes,
+        );
     }
     Ok(ctes)
 }
