@@ -259,6 +259,8 @@ pub trait StatementTyper {
     /// Picks the function that a call means from its argument types, and casts the arguments.
     /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
     /// Core asks early in the bind, because only the picked function says if it is an aggregate.
+    /// Fails for an aggregate or window call in an argument where the dialect does not allow it,
+    /// as in `sum(count(*))`. Core does not check this.
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,

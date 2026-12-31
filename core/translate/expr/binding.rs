@@ -2196,14 +2196,6 @@ fn bind_typed_call(
                 !over,
                 "the typer gives CallKind::Window for a call with OVER"
             );
-            let owner = reads.column_depth.unwrap_or(0);
-            let direct_depth = direct_reads.into_inner().column_depth;
-            if direct_depth.is_some_and(|depth| depth < owner) {
-                crate::bail_error!(
-                    MisusedAggregate,
-                    "outer-level aggregate cannot contain a lower-level variable in its direct arguments"
-                );
-            }
             bind_typed_aggregate(
                 binding,
                 expr,
@@ -2372,35 +2364,6 @@ fn bind_typed_aggregate(
             },
         ));
     }
-    let parts: Vec<&Expr> = args
-        .iter()
-        .map(|arg| &**arg)
-        .chain(order_by.iter().chain(&within_group).map(|term| &*term.expr))
-        .chain(filter_over.filter_clause.as_deref())
-        .collect();
-    let mut nested = false;
-    for part in &parts {
-        walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
-            if let Expr::Typed(typed) = node {
-                if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
-                    nested |= *levels_up <= owner;
-                }
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
-    if nested {
-        crate::bail_error!(
-            MisusedAggregate,
-            "aggregate function calls cannot be nested"
-        );
-    }
-    if parts.into_iter().any(contains_over_clause) {
-        crate::bail_error!(
-            MisusedAggregate,
-            "aggregate function calls cannot contain window function calls"
-        );
-    }
     let is_within_group = !within_group.is_empty();
     let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
     let mut order_by = order_by;
@@ -2508,12 +2471,6 @@ fn bind_typed_window(
         ));
     };
     let args: Vec<Expr> = args.into_iter().map(|arg| *arg).collect();
-    if args.iter().any(contains_over_clause) {
-        crate::bail_error!(
-            MisusedWindowFunction,
-            "window function calls cannot be nested"
-        );
-    }
     let over = filter_over
         .over_clause
         .expect("the typer chooses a window call only for a call with an OVER clause");
