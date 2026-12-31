@@ -531,6 +531,50 @@ fn test_wal_with_unknown_magic_number_is_ignored() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A WAL with a valid header and an unknown format version can hold committed
+/// data that Turso cannot read. The open must fail and must not change the
+/// WAL, as in SQLite.
+#[test]
+fn test_wal_with_unknown_format_version_is_refused() -> anyhow::Result<()> {
+    for version in [0, 3006999, 3007001] {
+        let (db, wal) = sqlite_files_with_wal_header(WAL_MAGIC_LE, version)?;
+        // SQLite reads the header only if the WAL is longer than it.
+        for wal in [&wal[..], &wal[..WAL_HEADER_SIZE + 1]] {
+            let (_sqlite_dir, sqlite) = open_with_sqlite(&db, wal)?;
+            let err = sqlite_table_count(&sqlite).unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::CannotOpen)
+            );
+
+            let dir = write_database_files(&db, wal)?;
+            let err = open_turso(&dir).err().context("the open must fail")?;
+            assert_eq!(err.sqlite_result_code(), 14, "{err}");
+            assert_that!(err.to_string()).contains(version.to_string());
+            assert!(std::fs::read(dir.path().join("copy.db-wal"))? == wal);
+        }
+    }
+    Ok(())
+}
+
+/// SQLite checks the format version last, so it does not matter in a WAL that
+/// SQLite ignores: one with a wrong header checksum, one that has only a
+/// header, and one next to a database file with zero pages.
+#[test]
+fn test_unknown_format_version_of_an_ignored_wal_is_not_an_error() -> anyhow::Result<()> {
+    let (db, wal) = sqlite_files_with_wal_header(WAL_MAGIC_LE, 3007001)?;
+    let mut bad_checksum = wal.clone();
+    bad_checksum[24] ^= 1;
+    for (name, db, wal) in [
+        ("wrong header checksum", &db[..], &bad_checksum[..]),
+        ("only a header", &db[..], &wal[..WAL_HEADER_SIZE]),
+        ("empty database file", &[][..], &wal[..]),
+    ] {
+        assert_wal_is_ignored(name, db, wal)?;
+    }
+    Ok(())
+}
+
 /// A write transaction that spills the same pages many times must reuse the
 /// frame of each page, as SQLite does, instead of appending a new frame on
 /// each spill. Before the commit, the spills must leave the committed frames

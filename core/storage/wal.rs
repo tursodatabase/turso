@@ -6251,7 +6251,7 @@ fn read_validated_wal_header_from_file(
     let Some(bytes) = read_exact_bytes_from_file(io, file, 0, WAL_HEADER_SIZE)? else {
         return Ok(None);
     };
-    Ok(WalHeader::parse(&bytes))
+    Ok(WalHeader::parse(&bytes, file.size()?)?)
 }
 
 #[cfg(host_shared_wal)]
@@ -10163,6 +10163,46 @@ pub mod test {
             AuthoritySnapshotValidation::RebuildFromDisk(
                 AuthoritySnapshotRebuildReason::WalLengthMismatch
             )
+        );
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
+    fn test_classify_authority_snapshot_refuses_unknown_wal_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test-unknown-version.db-wal");
+        let io = shared_wal_test_io();
+        let snapshot = write_test_wal_with_single_commit_frame(&io, &wal_path);
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        assert_eq!(
+            classify_authority_snapshot_against_wal(&io, &file, snapshot).unwrap(),
+            AuthoritySnapshotValidation::Trusted
+        );
+
+        let mut wal = std::fs::read(&wal_path).unwrap();
+        wal[4..8].copy_from_slice(&3007001u32.to_be_bytes());
+        // WalHeader::new() uses the native byte order for the checksums.
+        let (c1, c2) = sqlite3_ondisk::checksum_wal(
+            &wal[..WAL_HEADER_SIZE - 8],
+            &sqlite3_ondisk::WalHeader::new(),
+            (0, 0),
+            true,
+        );
+        wal[24..28].copy_from_slice(&c1.to_be_bytes());
+        wal[28..32].copy_from_slice(&c2.to_be_bytes());
+        std::fs::write(&wal_path, wal).unwrap();
+
+        let err = classify_authority_snapshot_against_wal(&io, &file, snapshot).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LimboError::CompletionError(CompletionError::UnsupportedWalVersion {
+                    version: 3007001
+                })
+            ),
+            "{err}"
         );
     }
 

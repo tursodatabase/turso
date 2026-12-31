@@ -464,10 +464,12 @@ impl WalHeader {
         }
     }
 
-    /// Decodes the header at the start of a WAL file. Returns `None` if the
-    /// magic number, the page size or the checksum is wrong: the WAL then has
-    /// no valid content.
-    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+    /// Decodes the header at the start of a WAL file of `wal_size` bytes.
+    /// Returns `None` if the magic number, the page size or the checksum is
+    /// wrong: the WAL then has no valid content. Returns an error if the
+    /// header is valid but the WAL has a format version that Turso does not
+    /// know, because its frames can hold committed data.
+    pub(super) fn parse(bytes: &[u8], wal_size: u64) -> Result<Option<Self>, CompletionError> {
         let header = WalHeader {
             magic: read_u32(bytes, 0),
             file_format: read_u32(bytes, 4),
@@ -479,10 +481,10 @@ impl WalHeader {
             checksum_2: read_u32(bytes, 28),
         };
         if !matches!(header.magic, WAL_MAGIC_LE | WAL_MAGIC_BE) {
-            return None;
+            return Ok(None);
         }
         if PageSize::new(header.page_size).is_none() {
-            return None;
+            return Ok(None);
         }
         let use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
         let checksum = checksum_wal(
@@ -492,9 +494,19 @@ impl WalHeader {
             use_native_endian,
         );
         if checksum != (header.checksum_1, header.checksum_2) {
-            return None;
+            return Ok(None);
         }
-        Some(header)
+        if header.file_format != WAL_FORMAT_VERSION {
+            // SQLite does not read the header of a WAL that has only a header,
+            // so it does not refuse the version of one.
+            if wal_size <= WAL_HEADER_SIZE as u64 {
+                return Ok(None);
+            }
+            return Err(CompletionError::UnsupportedWalVersion {
+                version: header.file_format,
+            });
+        }
+        Ok(Some(header))
     }
 }
 
@@ -1826,10 +1838,14 @@ impl StreamingWalReader {
             });
         }
 
-        let Some(header) = WalHeader::parse(buf.as_slice()) else {
-            tracing::debug!("WAL_SCAN stop: the WAL header is not valid");
-            self.finalize_loading();
-            return None;
+        let header = match WalHeader::parse(buf.as_slice(), self.file_size) {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                tracing::debug!("WAL_SCAN stop: the WAL header is not valid");
+                self.finalize_loading();
+                return None;
+            }
+            Err(err) => return Some(err),
         };
         tracing::debug!("WAL_SCAN header: {header:?}");
         *self.header.lock() = header;
