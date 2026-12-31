@@ -5052,6 +5052,7 @@ fn validate_trigger_columns_after_drop(
                 .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
         })
     };
+    let view_read_errors = std::cell::RefCell::default();
     let check = DropColumnCheck {
         owning_table_columns,
         ctes: std::cell::RefCell::new(Vec::new()),
@@ -5062,6 +5063,7 @@ fn validate_trigger_columns_after_drop(
         resolver,
         trigger_database_id,
         altered_database_id,
+        view_read_errors: &view_read_errors,
     };
 
     // Validate WHEN clause — NEW/OLD refs resolve against the trigger's owning table
@@ -5381,6 +5383,13 @@ struct DropColumnCheck<'a> {
     resolver: &'a Resolver<'a>,
     trigger_database_id: usize,
     altered_database_id: usize,
+    /// The read error of each view that the check read, by the database and
+    /// the name of the view, see [Self::read_error_of_view]. So the check
+    /// reads each view one time. While the check reads a view, the view has
+    /// no error here, so a view that reads itself through other views does
+    /// not make the check loop.
+    view_read_errors:
+        &'a std::cell::RefCell<rustc_hash::FxHashMap<(usize, String), Option<String>>>,
 }
 
 impl DropColumnCheck<'_> {
@@ -5435,54 +5444,65 @@ impl DropColumnCheck<'_> {
         // a FROM clause does.
         self.push_ctes(&select.with);
         // As SQLite's selectExpander, the FROM items of a SELECT read their
-        // CTEs before the names resolve, so the error of a CTE that a FROM
-        // item reads comes before an error of the SELECT of a CTE.
-        let bad = match self.read_error_in_from_items(&select.body) {
-            Some(bad) => Ok(Some(bad)),
-            None => with_clause
-                .ctes
-                .iter()
-                .try_fold(None, |bad, cte| match bad {
-                    Some(bad) => Ok(Some(bad)),
-                    None => self.select(&cte.select, outer_visible_columns),
-                })
-                .and_then(|bad| match bad {
-                    Some(bad) => Ok(Some(bad)),
-                    None => self.select_body(select, outer_visible_columns),
-                }),
-        };
+        // CTEs and views before the names resolve, so the error of a CTE or
+        // view that a FROM item reads comes before an error of the SELECT of
+        // a CTE.
+        let bad = self
+            .read_error_in_from_items(&select.body)
+            .and_then(|bad| match bad {
+                Some(bad) => Ok(Some(bad)),
+                None => with_clause
+                    .ctes
+                    .iter()
+                    .try_fold(None, |bad, cte| match bad {
+                        Some(bad) => Ok(Some(bad)),
+                        None => self.select(&cte.select, outer_visible_columns),
+                    })
+                    .and_then(|bad| match bad {
+                        Some(bad) => Ok(Some(bad)),
+                        None => self.select_body(select, outer_visible_columns),
+                    }),
+            });
         self.ctes.borrow_mut().pop();
         bad
     }
 
     /// The error of a FROM item of `body`, or of a subquery or a group in
-    /// parentheses among its FROM items, that reads a CTE, see
-    /// [CteScope::read_errors]. A subquery with a WITH clause of its own is
-    /// left to [Self::select].
-    fn read_error_in_from_items(&self, body: &ast::SelectBody) -> Option<String> {
-        crate::schema::alter_table::one_selects(body).find_map(|one_select| {
-            let ast::OneSelect::Select {
+    /// parentheses among its FROM items, that reads a CTE or a view, see
+    /// [Self::read_error_of_table]. A subquery with a WITH clause of its own
+    /// is left to [Self::select].
+    fn read_error_in_from_items(&self, body: &ast::SelectBody) -> Result<Option<String>> {
+        for one_select in crate::schema::alter_table::one_selects(body) {
+            if let ast::OneSelect::Select {
                 from: Some(from), ..
             } = one_select
-            else {
-                return None;
-            };
-            self.read_error_in_from(from)
-        })
+            {
+                if let Some(bad) = self.read_error_in_from(from)? {
+                    return Ok(Some(bad));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// [Self::read_error_in_from_items] for the FROM items of `from`.
-    fn read_error_in_from(&self, from: &ast::FromClause) -> Option<String> {
-        std::iter::once(from.select.as_ref())
+    fn read_error_in_from(&self, from: &ast::FromClause) -> Result<Option<String>> {
+        for item in std::iter::once(from.select.as_ref())
             .chain(from.joins.iter().map(|join| join.table.as_ref()))
-            .find_map(|item| match item {
-                ast::SelectTable::Table(name, ..) => self.read_error_of_cte(name),
+        {
+            let bad = match item {
+                ast::SelectTable::Table(name, ..) => self.read_error_of_table(name)?,
                 ast::SelectTable::Select { select, .. } if select.with.is_none() => {
-                    self.read_error_in_from_items(&select.body)
+                    self.read_error_in_from_items(&select.body)?
                 }
-                ast::SelectTable::Sub(from, _) => self.read_error_in_from(from),
+                ast::SelectTable::Sub(from, _) => self.read_error_in_from(from)?,
                 ast::SelectTable::Select { .. } | ast::SelectTable::TableCall(..) => None,
-            })
+            };
+            if bad.is_some() {
+                return Ok(bad);
+            }
+        }
+        Ok(None)
     }
 
     /// Makes the CTEs of `with`, a WITH clause, the innermost scope of CTEs.
@@ -6208,7 +6228,17 @@ impl DropColumnCheck<'_> {
                 }
                 Ok(None)
             }
-            ast::SelectTable::Table(name, ..) => Ok(self.read_error_of_cte(name)),
+            ast::SelectTable::Table(name, ..) => self.read_error_of_table(name),
+        }
+    }
+
+    /// The error of a FROM item with the name `name`: the error of the CTE
+    /// that it reads, see [Self::read_error_of_cte], else the error of the
+    /// view that it reads, see [Self::read_error_of_view].
+    fn read_error_of_table(&self, name: &ast::QualifiedName) -> Result<Option<String>> {
+        match self.read_error_of_cte(name) {
+            Some(bad) => Ok(Some(bad)),
+            None => self.read_error_of_view(name),
         }
     }
 
@@ -6226,6 +6256,62 @@ impl DropColumnCheck<'_> {
             .find(|scope| scope.names.contains(&name))?;
         let index = scope.names.iter().position(|cte| *cte == name)?;
         scope.read_errors[index].clone()
+    }
+
+    /// The error of a FROM item with the name `name` when it reads a view
+    /// whose body names a column that does not exist after the drop. As
+    /// SQLite's sqlite3ViewGetColumnNames, a statement reads the body of each
+    /// view that it reads, so it fails with the error of that body. So a
+    /// TEMP trigger that reads a TEMP view that the drop breaks stops the
+    /// drop, as on main. A CTE with the name hides the view.
+    fn read_error_of_view(&self, name: &ast::QualifiedName) -> Result<Option<String>> {
+        let table_name = name.name.as_str();
+        let name_norm = normalize_ident(self.resolver.schema().ident_rules(), table_name);
+        if name.namespace.is_none()
+            && self
+                .ctes
+                .borrow()
+                .iter()
+                .any(|scope| scope.names.contains(&name_norm))
+        {
+            return Ok(None);
+        }
+        let Some(namespace) = trigger_table_namespace(
+            self.resolver,
+            self.trigger_database_id,
+            table_name,
+            name.namespace.as_ref().map(|db_name| db_name.as_str()),
+        ) else {
+            return Ok(None);
+        };
+        let Some(view) = self.resolver.with_schema(namespace.database_id, |schema| {
+            schema.get_view(namespace.id, table_name)
+        }) else {
+            return Ok(None);
+        };
+        let key = (namespace.database_id, name_norm);
+        if let Some(bad) = self.view_read_errors.borrow().get(&key) {
+            return Ok(bad.clone());
+        }
+        self.view_read_errors.borrow_mut().insert(key.clone(), None);
+        // The body of the view has no NEW or OLD, and finds the tables of
+        // its names from the database of the view, as a trigger of that
+        // database does.
+        let body_check = DropColumnCheck {
+            owning_table_columns: None,
+            ctes: std::cell::RefCell::new(Vec::new()),
+            allow_bare_owning_columns: false,
+            altered_table_norm: self.altered_table_norm,
+            table_in_schema: self.table_in_schema,
+            post_drop_table: self.post_drop_table,
+            resolver: self.resolver,
+            trigger_database_id: namespace.database_id,
+            altered_database_id: self.altered_database_id,
+            view_read_errors: self.view_read_errors,
+        };
+        let bad = body_check.select(&view.select_stmt, &[])?;
+        self.view_read_errors.borrow_mut().insert(key, bad.clone());
+        Ok(bad)
     }
 
     /// The names that the clauses of a SELECT with the FROM clause `from`

@@ -4098,6 +4098,49 @@ expect error {
     error in trigger g after drop column: no such column: b
 }
 
+# A statement reads the body of each view that it reads, as SQLite's
+# sqlite3ViewGetColumnNames does. So a trigger that reads a view that the drop
+# breaks stops the drop, also when it reads no column of the dropped name.
+# SQLite names the view in the error.
+test alter-table-drop-column-refuses-temp-trigger-that-reads-a-temp-view-that-the-drop-breaks {
+    CREATE TABLE w(a, c);
+    CREATE TABLE t(x);
+    CREATE TABLE lg(y);
+    CREATE TEMP VIEW v AS SELECT c FROM w;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO lg SELECT count(*) FROM v; END;
+    ALTER TABLE w DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+test alter-table-drop-column-refuses-temp-trigger-that-reads-a-view-of-a-temp-view-that-the-drop-breaks {
+    CREATE TABLE w(a, c);
+    CREATE TABLE t(x, y);
+    CREATE TEMP VIEW v1 AS SELECT a, c FROM w;
+    CREATE TEMP VIEW v2 AS SELECT a FROM v1;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET y = 5 FROM v2 WHERE t.x = 99; END;
+    ALTER TABLE w DROP COLUMN c;
+}
+expect error {
+    no such column: c
+}
+
+test alter-table-drop-column-keeps-temp-trigger-that-reads-a-temp-view-that-the-drop-does-not-break {
+    CREATE TABLE w(a, c);
+    CREATE TABLE t(x);
+    CREATE TABLE lg(y);
+    INSERT INTO w VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT a FROM w;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO lg SELECT a FROM v; END;
+    ALTER TABLE w DROP COLUMN c;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM lg;
+}
+expect {
+    1
+}
+
 test alter-table-drop-column-keeps-trigger-that-reads-another-column-through-a-star-of-a-view {
     CREATE TABLE t(a, b);
     CREATE TABLE log(x);
