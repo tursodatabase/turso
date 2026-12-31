@@ -10334,14 +10334,15 @@ impl Dialect for AssignsNewDialect {
         SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
         builder.append_new_row_assignment(
             &turso_core::ast::Name::exact("a".to_string()),
-            text_literal_7(),
+            sqlite_expression("'7'"),
         )
     }
 }
 
-/// The expression `'7'`, a text literal.
-fn text_literal_7() -> Expr {
-    let mut parser = turso_parser::parser::Parser::new(b"SELECT '7'");
+/// The expression of the SQLite text `text`, such as `'7'`.
+fn sqlite_expression(text: &str) -> Expr {
+    let sql = format!("SELECT {text}");
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
     let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
         panic!("a SELECT parses to a SELECT");
     };
@@ -10390,6 +10391,208 @@ fn typed_before_update_trigger_sets_new() {
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
+}
+
+/// The SQLite dialect, whose triggers also set `NEW.column` to the value of the SQLite text
+/// `value`: before their commands when `first` is true, else after them. A dialect writes such
+/// an assignment with the builder of the body, as PL/pgSQL `NEW.column := value` does.
+struct AssignsDialect {
+    column: &'static str,
+    value: &'static str,
+    first: bool,
+}
+
+#[turso_macros::delegate(to = SqliteDialect)]
+impl Dialect for AssignsDialect {
+    fn compile_trigger_body(
+        &self,
+        schema: &turso_core::schema::Schema,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let column = turso_core::ast::Name::exact(self.column.to_string());
+        if self.first {
+            builder.append_new_row_assignment(&column, sqlite_expression(self.value))?;
+        }
+        SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
+        if !self.first {
+            builder.append_new_row_assignment(&column, sqlite_expression(self.value))?;
+        }
+        Ok(())
+    }
+}
+
+/// An assignment makes the statement that fires the trigger need a statement journal only
+/// when its value can abort, as a SELECT does. Each part of the body counts, before and after
+/// the commands of the trigger. `t` has no constraints, so the trigger decides.
+#[test]
+fn assignment_decides_statement_journal() {
+    for (value, first, commands, can_abort) in [
+        ("NEW.a * 10", true, "SELECT 1;", false),
+        ("abs(NEW.a)", true, "SELECT 1;", true),
+        ("abs(NEW.a)", false, "SELECT 1;", true),
+        ("1", true, "INSERT INTO log VALUES (NEW.a);", false),
+        ("1", true, "INSERT INTO strict_log VALUES (NEW.a);", true),
+        ("1", false, "INSERT INTO strict_log VALUES (NEW.a);", true),
+        ("abs(NEW.a)", true, "INSERT INTO log VALUES (NEW.a);", true),
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(AssignsDialect {
+                column: "b",
+                value,
+                first,
+            }))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(x);
+             CREATE TABLE strict_log(x NOT NULL);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN {commands} END;"
+        ))
+        .unwrap();
+        assert_eq!(
+            crate::stmt_journal::needs_stmt_journal(&conn, "INSERT INTO t VALUES (1, 2), (3, 4)"),
+            can_abort,
+            "NEW.b := {value}, first: {first}, commands: {commands}"
+        );
+    }
+}
+
+/// The builder refuses an assignment that core cannot run: in an AFTER or a DELETE trigger, to
+/// the rowid, and to a column that the table does not have. The statement that fires the
+/// trigger fails before it changes a row.
+#[test]
+fn trigger_body_refuses_unsupported_assignments() {
+    let not_before = "only a BEFORE INSERT or UPDATE trigger can set NEW.a";
+    let rowid = "a trigger cannot set the rowid NEW.id";
+    for (column, trigger, statement, message) in [
+        (
+            "a",
+            "AFTER INSERT",
+            "INSERT INTO t(a) VALUES (1)",
+            not_before,
+        ),
+        ("a", "AFTER UPDATE", "UPDATE t SET a = 1", not_before),
+        ("a", "BEFORE DELETE", "DELETE FROM t", not_before),
+        ("id", "BEFORE INSERT", "INSERT INTO t(a) VALUES (1)", rowid),
+        ("id", "BEFORE UPDATE", "UPDATE t SET a = 1", rowid),
+        (
+            "nope",
+            "BEFORE INSERT",
+            "INSERT INTO t(a) VALUES (1)",
+            "no such column: NEW.nope",
+        ),
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(AssignsDialect {
+                column,
+                value: "1",
+                first: true,
+            }))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+             INSERT INTO t(a) VALUES (0);
+             CREATE TRIGGER tr {trigger} ON t BEGIN SELECT 1; END;"
+        ))
+        .unwrap();
+        let error = typed_error(&conn, statement).to_string();
+        assert!(error.contains(message), "{trigger}: {statement}: {error}");
+        assert_eq!(
+            typed_rows(&conn, "SELECT id, a FROM t"),
+            ["1|0"],
+            "{trigger}"
+        );
+    }
+}
+
+/// Change data capture records the value that an assignment sets as a change of its column,
+/// also when SET does not change the column.
+#[test]
+fn change_data_capture_records_assigned_column() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(AssignsDialect {
+            column: "b",
+            value: "NEW.a * 10",
+            first: true,
+        }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT 1; END;
+         PRAGMA capture_data_changes_conn('full');
+         UPDATE t SET a = 2;",
+    )
+    .unwrap();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT bin_record_json_object(table_columns_json_array('t'), after), \
+                    bin_record_json_object('[\"a_changed\", \"b_changed\", \"a\", \"b\"]', updates) \
+             FROM turso_cdc WHERE change_type = 0"
+        ),
+        [r#"'{"a":2,"b":20}'|'{"a_changed":1,"b_changed":1,"a":2,"b":20}'"#]
+    );
+}
+
+/// The SQLite dialect, whose triggers run the SQLite statement in the field in place of their
+/// commands.
+struct RunsStatementDialect(&'static str);
+
+#[turso_macros::delegate(to = SqliteDialect)]
+impl Dialect for RunsStatementDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let mut parser = turso_parser::parser::Parser::new(self.0.as_bytes());
+        let Some(Cmd::Stmt(statement)) = parser.next_cmd()? else {
+            panic!("{} is a statement", self.0);
+        };
+        builder.append_statement(Box::new(statement))
+    }
+}
+
+/// A trigger body runs only INSERT, UPDATE, DELETE and SELECT. The grammar of SQLite keeps the
+/// other statements out of a trigger, but a dialect can give one to the body.
+#[test]
+fn trigger_body_runs_only_insert_update_delete_and_select() {
+    for statement in [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "VACUUM",
+        "DROP TRIGGER tr",
+        "CREATE TABLE u(b)",
+        "PRAGMA user_version = 1",
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(RunsStatementDialect(statement)))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a); CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        let message = conn
+            .execute("INSERT INTO t VALUES (1)")
+            .expect_err(statement)
+            .to_string();
+        assert!(
+            message.contains(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+            "{statement}: {message}"
+        );
+    }
 }
 
 /// A typed statement names each of its result columns. The body of a trigger reads NEW.b in
