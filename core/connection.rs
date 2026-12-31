@@ -1833,7 +1833,7 @@ impl Connection {
         statement
     }
 
-    pub(crate) fn read_current_schema_cookie(&self) -> Result<u32> {
+    fn read_current_schema_cookie(&self) -> Result<u32> {
         if let Some(mv_store) = self.mv_store().as_ref() {
             let tx_id = self.get_mv_tx_id();
             mv_store.with_header(|header| header.schema_cookie.get(), tx_id.as_ref())

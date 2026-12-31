@@ -8,7 +8,7 @@ use crate::util::IOExt;
 use crate::{Result, Schema};
 
 /// Re-entrant state for [`Connection::reparse_schema_nonblock`] and the
-/// VACUUM-only [`Connection::reparse_schema_with_cookie_keeping_sequences`].
+/// VACUUM-only [`Connection::reparse_schema_keeping_sequences`].
 /// `Start` is the fresh state (cookie not yet read / schema build not yet
 /// begun); `Building` carries the schema loader with the half-built schema,
 /// the held reparse guard, and the current phase across IO yields.
@@ -57,11 +57,11 @@ impl Connection {
     /// does not thread IO out), so it drives the non-blocking reparse to
     /// completion here, passing the preserved map to the sequences step so
     /// it grafts rather than re-reading each backing table.
-    pub(crate) fn reparse_schema_with_cookie_keeping_sequences(
+    pub(crate) fn reparse_schema_keeping_sequences(
         self: &Arc<Connection>,
-        cookie: u32,
         sequences: SequencesByNamespace,
     ) -> Result<()> {
+        use crate::types::IOResult;
         let io = self.pager.load().io.clone();
         let mut state = ReparseSchemaState::default();
         // `init_reparse_building` consumes the preserved map exactly once, on
@@ -70,6 +70,7 @@ impl Connection {
         let mut preserved = Some(sequences);
         io.block(|| {
             if matches!(state, ReparseSchemaState::Start) {
+                let cookie = crate::return_if_io!(self.read_current_schema_cookie_nonblock());
                 state = ReparseSchemaState::Building(Box::new(
                     self.init_reparse_building(cookie, preserved.take())?,
                 ));
