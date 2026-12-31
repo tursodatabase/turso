@@ -1,10 +1,9 @@
 //! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`, and
 //! trigger functions that users define in PL/pgSQL.
 //!
-//! [`crate::function_catalog`] stores them. CREATE FUNCTION and DROP
-//! FUNCTION are checked here, with what PostgreSQL checks, and then run as
-//! the engine's statements of the same name, which the frontend's catalog
-//! stores.
+//! [`crate::function_catalog`] stores them. It calls [`check_create`] and
+//! [`check_drop`], which check what PostgreSQL checks, when core compiles
+//! the statement ([`crate::catalog_statement`]).
 //!
 //! The engine never calls such a function. The body of a function in SQL is
 //! one SELECT of one expression. When the typer chooses such a function for a
@@ -25,7 +24,7 @@ use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
-use turso_core::{walk_expr_mut, Connection, LimboError, WalkControl, MAIN_DB_ID};
+use turso_core::{walk_expr_mut, CmdContext, Connection, LimboError, WalkControl, MAIN_DB_ID};
 use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -34,9 +33,8 @@ use turso_pg_parser::errcodes::{
     ERRCODE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
-    parse_function_definition, FunctionBody, FunctionDefinition, FunctionPlannerHints,
-    FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt, PgFunctionTarget,
-    PostgreSQLTranslator,
+    FunctionBody, FunctionDefinition, FunctionPlannerHints, FunctionVolatility,
+    PgCreateFunctionStmt, PgDropFunctionStmt, PgFunctionTarget, PostgreSQLTranslator,
 };
 
 use crate::depends::{self, Address};
@@ -105,23 +103,23 @@ fn search_namespaces(search_order: impl IntoIterator<Item = NamespaceRef>) -> Ve
         .collect()
 }
 
-/// Checks a CREATE FUNCTION statement as PostgreSQL does, and returns the
-/// engine's statement that stores the function in the schema that it goes
-/// in.
-pub(crate) fn create_statement(
-    conn: &Arc<Connection>,
+/// Checks a CREATE FUNCTION statement as PostgreSQL does. Returns the schema that the function
+/// goes in, the function that it replaces and what it defines.
+pub(crate) fn check_create<'a>(
+    ctx: &CmdContext<'a>,
     stmt: &PgCreateFunctionStmt,
-) -> turso_core::Result<ast::Stmt> {
+) -> turso_core::Result<(NamespaceId, Option<&'a Arc<SqlFunction>>, Definition)> {
+    let (conn, schema) = (ctx.connection, ctx.schema);
+    crate::session::check_create_function_in(conn, stmt.schema.as_deref())?;
     let (schema_name, namespace) = creation_namespace(conn, stmt.schema.as_deref(), "a function")?;
     // A schema-qualified type name needs USAGE on the schema, as for a column type.
-    let typer = schema_typer(&conn.current_schema())
+    let typer = schema_typer(schema)
         .role_typer(conn.current_role(), crate::typer::session_search_path(conn));
     let definition = Definition::new(stmt.definition.clone(), &typer)?;
     typer.check_procedure_signature(definition.return_type, &definition.argument_types)?;
 
     let argument_count = definition.parameter_names.len();
-    let schema = conn.current_schema();
-    let existing = schema_state::schema_state(&schema)
+    let existing = schema_state::schema_state(schema)
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
     let mut replaced: Option<&Arc<SqlFunction>> = None;
     if let Some(existing_function) = existing {
@@ -140,14 +138,14 @@ pub(crate) fn create_statement(
         let existing_definition = &existing.definition;
         // As in PostgreSQL's ProcedureCreate, only an owner may replace the
         // function, and that comes before the checks of the new definition.
-        check_owner(conn, &schema, existing.owner, "function", &existing.name)?;
+        check_owner(conn, schema, existing.owner, "function", &existing.name)?;
         if existing_definition.return_type != definition.return_type {
             return Err(crate::error::sqlstate_error_with_hint(
                 ERRCODE_INVALID_FUNCTION_DEFINITION,
                 "cannot change return type of existing function",
                 format!(
                     "Use DROP FUNCTION {} first.",
-                    existing.signature(conn, &schema)?
+                    existing.signature(conn, schema)?
                 ),
             ));
         }
@@ -167,7 +165,7 @@ pub(crate) fn create_statement(
                     format!("cannot change name of input parameter \"{old_name}\""),
                     format!(
                         "Use DROP FUNCTION {} first.",
-                        existing.signature(conn, &schema)?
+                        existing.signature(conn, schema)?
                     ),
                 ));
             }
@@ -185,28 +183,24 @@ pub(crate) fn create_statement(
         None => false,
     };
     if let Some(existing) = replaced {
-        refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
+        refuse_replace_of_function_that_an_index_uses(conn, schema, existing)?;
     }
-    let types = (!has_polymorphic_argument).then(|| ast::FunctionTypes {
-        parameters: definition
-            .argument_types
-            .iter()
-            .map(|&oid| ast::DialectType::plain(ast::TypeId(oid)))
-            .collect(),
-        result: ast::DialectType::plain(ast::TypeId(definition.return_type)),
-    });
-    // The frontend refuses each call of a trigger function, so the engine never puts one in
-    // place of a call.
-    let inlined_expression = definition.sql_body().map(|body| Box::new(body.clone()));
-    crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
-    Ok(ast::Stmt::CreateFunction {
-        or_replace: stmt.or_replace,
-        name: qualified_name(&schema_name, &stmt.name),
-        argument_count,
-        types,
-        inlined_expression,
-        sql: stmt.sql.clone(),
-    })
+    // A trigger function has no body in SQL. The types of a polymorphic function are known only
+    // at a call.
+    if let (Some(body), false) = (definition.sql_body(), has_polymorphic_argument) {
+        let plain = |oid| ast::DialectType::plain(ast::TypeId(oid));
+        let types = ast::FunctionTypes {
+            parameters: definition
+                .argument_types
+                .iter()
+                .copied()
+                .map(plain)
+                .collect(),
+            result: plain(definition.return_type),
+        };
+        ctx.check_sql_function_body(body, &types)?;
+    }
+    Ok((namespace, replaced, definition))
 }
 
 /// Fails when the body of `name` calls `name` itself.
@@ -320,42 +314,6 @@ fn body_calls(
     Ok(calls)
 }
 
-/// What the CREATE FUNCTION statement with the text `sql` defines.
-/// [`create_statement`] kept it when it translated the statement. A
-/// statement that did not come from there is parsed.
-pub(crate) fn created_definition(conn: &Connection, sql: &str) -> turso_core::Result<Definition> {
-    if let Some(definition) = crate::session::session_state(conn)?.take_created_function(sql) {
-        return Ok(definition);
-    }
-    let (_, parsed) = parse_function_definition(sql).map_err(|error| {
-        // The translator already parsed this statement, so a failure is an internal error.
-        LimboError::InternalError(format!(
-            "the text of CREATE FUNCTION does not parse again: {error}"
-        ))
-    })?;
-    Definition::new(parsed, &searching_typer(conn, &conn.current_schema()))
-}
-
-/// The name of function `name` of schema `schema`, as the engine's
-/// statements name it.
-fn qualified_name(schema: &str, name: &str) -> ast::QualifiedName {
-    ast::QualifiedName::fullname(
-        ast::Name::exact(schema.to_string()),
-        ast::Name::exact(name.to_string()),
-    )
-}
-
-/// The namespace of the schema of function `name`, as the engine's
-/// statements name it: the schema that the name has, or else the first
-/// schema of the search path.
-pub(crate) fn function_namespace(
-    conn: &Connection,
-    name: &ast::QualifiedName,
-) -> turso_core::Result<NamespaceId> {
-    let schema = name.namespace.as_ref().map(|schema| schema.as_str());
-    creation_namespace(conn, schema, "a function").map(|(_, namespace)| namespace)
-}
-
 /// The name of the schema that CREATE FUNCTION makes a function in: the
 /// one the statement names, or else the first schema of the search path.
 pub(crate) fn creation_schema_name(
@@ -397,17 +355,16 @@ pub(crate) fn creation_namespace(
     Ok((name, namespace))
 }
 
-/// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does,
-/// and returns the engine's statement that deletes them, or None when IF
-/// EXISTS skips every one.
-pub(crate) fn drop_statement(
-    conn: &Arc<Connection>,
+/// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does, and returns the oids
+/// of those to delete. IF EXISTS skips a function that does not exist.
+pub(crate) fn check_drop(
+    ctx: &CmdContext<'_>,
     stmt: &PgDropFunctionStmt,
-) -> turso_core::Result<Option<ast::Stmt>> {
-    let schema = conn.current_schema();
+) -> turso_core::Result<Vec<i64>> {
+    let (conn, schema) = (ctx.connection, ctx.schema);
     let mut dropped: Vec<Arc<SqlFunction>> = Vec::new();
     for target in &stmt.functions {
-        if let Some(built_in) = find_built_in_function(conn, &schema, target)? {
+        if let Some(built_in) = find_built_in_function(conn, schema, target)? {
             return Err(sqlstate_error(
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                 format!(
@@ -416,26 +373,26 @@ pub(crate) fn drop_statement(
                 None,
             ));
         }
-        match find_named_function(conn, &schema, target, stmt.if_exists)? {
+        match find_named_function(conn, schema, target, stmt.if_exists)? {
             // PostgreSQL drops a function once when the statement names it
             // more than once.
             Some(function) if dropped.iter().any(|dropped| dropped.oid == function.oid()) => {}
             Some(Function::Native(member)) => {
                 return Err(crate::extension_catalog::drop_of_member_error(
-                    conn, &schema, &member,
+                    conn, schema, &member,
                 ));
             }
             Some(Function::Sql(function)) => {
                 // PostgreSQL checks the owner of each function when it has
                 // found the function, before it looks for dependent objects.
-                check_owner(conn, &schema, function.owner, "function", &function.name)?;
+                check_owner(conn, schema, function.owner, "function", &function.name)?;
                 dropped.push(function);
             }
             None if stmt.if_exists => {}
-            None => return Err(undefined_function(conn, &schema, target)),
+            None => return Err(undefined_function(conn, schema, target)),
         }
     }
-    let state = schema_state::schema_state(&schema)
+    let state = schema_state::schema_state(schema)
         .expect("a schema with user functions has a schema state");
     let targets: Vec<Address> = dropped
         .iter()
@@ -464,24 +421,7 @@ pub(crate) fn drop_statement(
             ),
         });
     }
-    let mut functions = Vec::with_capacity(dropped.len());
-    for function in &dropped {
-        let schema_name = function.schema_name(&schema)?;
-        let argument_types = function
-            .definition
-            .argument_types
-            .iter()
-            .map(|&oid| type_name(conn, &schema, oid))
-            .collect::<turso_core::Result<_>>()?;
-        functions.push(ast::FunctionSignature {
-            name: qualified_name(schema_name, &function.name),
-            argument_types: Some(argument_types),
-        });
-    }
-    Ok((!functions.is_empty()).then_some(ast::Stmt::DropFunction {
-        if_exists: stmt.if_exists,
-        functions,
-    }))
+    Ok(dropped.iter().map(|function| function.oid).collect())
 }
 
 /// Fails when the current role is not an owner of the object `name` of `kind`, as DROP and
@@ -722,37 +662,6 @@ fn find_function(
     Ok(None)
 }
 
-/// PostgreSQL's DETAIL line for the first object outside `namespace` that
-/// uses a function of `namespace`, such as `default value for column v of
-/// table t depends on function s.f()`. DROP SCHEMA ... CASCADE drops the functions of
-/// the schema, and PostgreSQL drops such an object, or the default of a
-/// column, with them.
-pub(crate) fn dependent_on_schema_functions(
-    conn: &Connection,
-    namespace: NamespaceId,
-) -> turso_core::Result<Option<String>> {
-    let schema = conn.current_schema();
-    let Some(state) = schema_state::schema_state(&schema) else {
-        return Ok(None);
-    };
-    let functions: Vec<Address> = state
-        .functions
-        .in_namespace(namespace)
-        .map(|function| Address::whole(i64::from(PgProc::OID), function.oid()))
-        .collect();
-    let namespace_oid = crate::namespace::namespace_oid(namespace);
-    for (object, referenced) in state.depends.dependents(&functions).normal {
-        if depends::object_namespace_oid(state, object)? != namespace_oid {
-            return Ok(Some(format!(
-                "{} depends on {}",
-                depends::object_description(conn, state, object)?,
-                depends::object_description(conn, state, referenced)?
-            )));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether a user function in any schema is named `name`.
 pub(crate) fn user_function_is_named(conn: &Connection, name: &str) -> bool {
     let schema = conn.current_schema();
@@ -762,12 +671,6 @@ pub(crate) fn user_function_is_named(conn: &Connection, name: &str) -> bool {
             .iter()
             .any(|function| function.name() == name)
     })
-}
-
-pub(crate) fn schema_has_functions(conn: &Connection, namespace: NamespaceId) -> bool {
-    let schema = conn.current_schema();
-    schema_state::schema_state(&schema)
-        .is_some_and(|state| state.functions.in_namespace(namespace).next().is_some())
 }
 
 impl SqlFunction {

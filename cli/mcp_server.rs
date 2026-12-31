@@ -83,8 +83,6 @@ impl StmtClass {
             | Stmt::CreateVirtualTable(_)
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
-            | Stmt::CreateFunction { .. }
-            | Stmt::DropFunction { .. }
             | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
             | Stmt::CreateSchema { .. }
@@ -97,7 +95,7 @@ impl StmtClass {
             | Stmt::DropView { .. }
             | Stmt::DropSequence { .. }
             | Stmt::AlterSequenceOwnedBy { .. }
-            | Stmt::DialectCatalog { .. } => Some(Self::Schema),
+            | Stmt::DialectCatalog(_) => Some(Self::Schema),
             Stmt::Analyze { .. }
             | Stmt::Attach { .. }
             | Stmt::Begin { .. }

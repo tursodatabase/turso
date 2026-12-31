@@ -204,7 +204,7 @@ test a-schema-that-has-a-type-is-not-dropped-without-cascade {
 }
 @sqlstate 2BP01
 expect error {
-    cannot drop schema "?s"? because other objects depend on it
+    cannot drop schema s because other objects depend on it
 }
 
 test dropping-a-schema-with-cascade-drops-its-types-and-not-the-types-of-public {

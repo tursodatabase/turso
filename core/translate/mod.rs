@@ -81,6 +81,7 @@ use rollback::{translate_release, translate_rollback, translate_savepoint};
 use schema::{translate_create_table, translate_create_virtual_table, translate_drop_table};
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
+pub(crate) use user_function::check_sql_function_body;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 #[turso_macros::trace_stack]
@@ -624,9 +625,7 @@ fn analyze_statement(
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
-            | ast::Stmt::CreateFunction { .. }
-            | ast::Stmt::DropFunction { .. }
-            | ast::Stmt::DialectCatalog { .. }
+            | ast::Stmt::DialectCatalog(_)
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -677,6 +676,8 @@ fn translate_statement(
     let is_select = matches!(stmt, Statement::Query(BoundStatement::Select(_)));
     let is_dml = matches!(stmt, Statement::Query(_)) && !is_select;
     let is_write = is_dml || matches!(stmt, Statement::Other { is_write: true, .. });
+    let registers_its_writes = is_dml
+        || matches!(&stmt, Statement::Other { stmt, .. } if matches!(**stmt, ast::Stmt::DialectCatalog(_)));
     let count_changes_column = if connection.get_count_changes()
         && !connection.is_nested_stmt()
         && !program.flags.is_subprogram()
@@ -698,11 +699,18 @@ fn translate_statement(
     }
 
     if is_write {
-        if is_dml {
+        if registers_its_writes {
             // DML translators register their actual write database. Keep a
             // main read transaction to coordinate connection-level autocommit,
             // without upgrading an unrelated main snapshot for attached-only
             // writes.
+            //
+            // `translate_dialect_catalog` registers a write only for a statement
+            // that changes the catalog. The read transaction compares the schema
+            // cookie. Suppose that a type does not exist when core compiles its
+            // `DROP TYPE IF EXISTS`. If another connection creates the type
+            // before the statement runs, core compiles the statement again, and
+            // then the statement drops the type.
             program.begin_read_operation()?;
         } else {
             program.begin_write_operation()?;
@@ -1013,32 +1021,8 @@ fn translate_other_statement(
             roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
-        ast::Stmt::CreateFunction {
-            or_replace,
-            name,
-            argument_count,
-            inlined_expression,
-            types,
-            sql,
-        } => user_function::translate_create_function(
-            or_replace,
-            &name,
-            argument_count,
-            inlined_expression.as_deref(),
-            types.as_ref(),
-            &sql,
-            resolver,
-            program,
-            connection,
-        )?,
-        ast::Stmt::DropFunction {
-            if_exists,
-            functions,
-        } => user_function::translate_drop_function(
-            if_exists, &functions, resolver, program, connection,
-        )?,
-        ast::Stmt::DialectCatalog { sql } => {
-            user_function::translate_dialect_catalog(&sql, resolver, program, connection)?
+        ast::Stmt::DialectCatalog(statement) => {
+            user_function::translate_dialect_catalog(&statement, resolver, program, connection)?
         }
         ast::Stmt::Pragma { .. } => {
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
@@ -1148,9 +1132,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
-        ast::Stmt::CreateFunction { .. } => "create_function",
-        ast::Stmt::DropFunction { .. } => "drop_function",
-        ast::Stmt::DialectCatalog { .. } => "dialect_catalog",
+        ast::Stmt::DialectCatalog(_) => "dialect_catalog",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",

@@ -8674,7 +8674,7 @@ pub enum FrontendStmt {
     /// pg_type rows itself.
     TypeCatalog(crate::type_stmt::PgTypeCatalogStmt),
     /// CREATE EXTENSION or DROP EXTENSION. The frontend writes the catalog rows itself.
-    ExtensionCatalog(String),
+    ExtensionCatalog(crate::extension_stmt::PgExtensionCatalogStmt),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -8719,7 +8719,7 @@ pub fn frontend_stmt(
     if let Some(stmt) = try_extract_drop_schema(parse_result) {
         return Ok(Some(FrontendStmt::DropSchema(stmt)));
     }
-    if let Some(stmt) = try_extract_drop_function(parse_result)? {
+    if let Some(stmt) = try_extract_drop_function(sql, parse_result)? {
         return Ok(Some(FrontendStmt::DropFunction(stmt)));
     }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
@@ -8888,22 +8888,6 @@ fn try_extract_create_function(
     }))
 }
 
-/// The name of the function that the CREATE FUNCTION statement text `sql`
-/// defines, without its schema, and what the statement defines.
-pub fn parse_function_definition(sql: &str) -> Result<(String, FunctionDefinition), ParseError> {
-    let parse_result = crate::parse(sql)?;
-    let nodes = parse_result.protobuf.nodes();
-    let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
-        return Err(ParseError::internal_error(
-            "not a CREATE FUNCTION statement",
-        ));
-    };
-    let name = extract_key_columns(&create.funcname)?
-        .pop()
-        .ok_or_else(|| ParseError::internal_error("a function without a name"))?;
-    Ok((name, function_definition(create)?))
-}
-
 /// What `create` defines. Gives an internal error for a part of the
 /// statement that it cannot read. For the statement of a user,
 /// [`crate::create_function::check_create_function`] reports such a part
@@ -9019,6 +9003,8 @@ pub struct PgDropFunctionStmt {
     pub functions: Vec<PgFunctionTarget>,
     pub if_exists: bool,
     pub cascade: bool,
+    /// The statement's own text.
+    pub sql: String,
 }
 
 /// A function that DROP FUNCTION or COMMENT ON FUNCTION names.
@@ -9034,6 +9020,7 @@ pub struct PgFunctionTarget {
 
 /// Extracts a DROP FUNCTION statement.
 fn try_extract_drop_function(
+    sql: &str,
     parse_result: &ParseResult,
 ) -> Result<Option<PgDropFunctionStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
@@ -9060,6 +9047,7 @@ fn try_extract_drop_function(
         functions,
         if_exists: drop.missing_ok,
         cascade: drop.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32,
+        sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
     }))
 }
 

@@ -145,18 +145,16 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert!(shop.target.id > NamespaceId::new(16387), "{shop:?}");
 }
 
+/// The catalog refuses the drop of a schema that has a table, also when the caller does not go
+/// through the frontend.
 #[turso_macros::test]
-fn an_id_whose_objects_are_still_stored_is_not_given_to_a_new_namespace(db: TempDatabase) {
-    let conn = db.connect_limbo();
-    let app = conn.create_namespace("app").unwrap();
-    assert_eq!(app.target.id, NamespaceId::new(16384));
-    conn.execute("CREATE TABLE app.t(x INTEGER); INSERT INTO app.t VALUES(5)")
+fn core_does_not_drop_a_schema_that_has_a_table(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app; CREATE TABLE app.t (x int); INSERT INTO app.t VALUES (5)")
         .unwrap();
-    conn.drop_namespace("app").unwrap();
-
-    let shop = conn.create_namespace("shop").unwrap();
-    assert!(shop.target.id > app.target.id, "{shop:?}");
-    assert!(conn.prepare("SELECT x FROM shop.t").is_err());
+    let error = turso_pg::Error::from(conn.inner().drop_namespace("app").unwrap_err());
+    assert_eq!(error.sqlstate, "2BP01", "{error}");
+    assert_eq!(pg_query_i64(&conn, "SELECT x FROM app.t"), 5);
 }
 
 #[turso_macros::test]

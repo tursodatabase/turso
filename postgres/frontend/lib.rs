@@ -10,6 +10,7 @@ mod catalog_array;
 mod catalog_columns;
 mod catalog_functions;
 mod catalog_session;
+mod catalog_statement;
 mod catalog_table;
 mod catalog_writer;
 mod classes;

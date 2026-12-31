@@ -49,10 +49,10 @@ use turso_core::schema::{
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    AccessStatement, AnalyzedExpression, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin,
-    Connection, CreateIndex, CreateTable, DropColumn, GrantedPrivilege, Insn, LimboError, LoadStep,
-    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SchemaExpression, SqliteCatalog,
-    Value,
+    AccessStatement, AnalyzedExpression, Catalog, CatalogApply, CatalogCmd, CatalogEffect,
+    CmdContext, CmdOrigin, Connection, CreateIndex, CreateTable, DropColumn, GrantedPrivilege,
+    Insn, LimboError, LoadStep, NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName,
+    SchemaExpression, SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -69,6 +69,7 @@ use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_columns::PrintedRow;
+use crate::catalog_statement::CatalogStatement;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::depends::{
@@ -1098,9 +1099,9 @@ impl Catalog for PostgresCatalog {
     ) -> turso_core::Result<()> {
         // FIXME: These commands return before the catalog of SQLite sees
         // them. A schema has no row in `sqlite_schema`, and the catalog of
-        // SQLite stores no namespaces and no functions, so it refuses these
-        // commands with an error. Every other command goes to it first, for
-        // its `sqlite_schema` rows, and gets its class rows below. A catalog
+        // SQLite stores no namespaces, so it refuses these commands with an
+        // error. Every other command goes to it first, for its
+        // `sqlite_schema` rows, and gets its class rows below. A catalog
         // that says for each command whether the catalog of SQLite has a
         // part in it would replace this early return.
         match cmd {
@@ -1108,22 +1109,10 @@ impl Catalog for PostgresCatalog {
                 return crate::namespace::emit_create_schema(program, ctx, schema)
             }
             CatalogCmd::DropSchema(schema) => {
-                // The frontend dropped the schema's other objects with
-                // statements of their own before this one.
-                function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
+                // For CASCADE, the frontend dropped the schema's other objects
+                // with statements of their own before this one.
+                function_catalog::emit_drop_schema_functions(program, ctx, schema)?;
                 return crate::namespace::emit_drop_schema(program, ctx, schema);
-            }
-            CatalogCmd::CreateFunction(create) => {
-                return function_catalog::emit_create_function(program, ctx, create)
-            }
-            CatalogCmd::DropFunction(drop) => {
-                return function_catalog::emit_drop_function(program, ctx, drop)
-            }
-            CatalogCmd::DialectCatalog(statement) => {
-                if let Some(stmt) = crate::extension_catalog::parse(statement.sql)? {
-                    return crate::extension_catalog::emit_extension_statement(program, ctx, &stmt);
-                }
-                return crate::user_types::emit_type_statement(program, ctx, statement.sql);
             }
             // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {
@@ -1212,13 +1201,10 @@ impl Catalog for PostgresCatalog {
                         depends::emit_dependencies(
                             program,
                             ctx.schema,
-                            [Dependency {
-                                dependent: ObjectAddress::relation(Oid::Register(oid_reg)),
-                                referenced: ObjectAddress::namespace(
-                                    crate::namespace::namespace_oid(sequence.namespace),
-                                ),
-                                kind: DependencyKind::Normal,
-                            }],
+                            [Dependency::on_schema(
+                                ObjectAddress::relation(Oid::Register(oid_reg)),
+                                sequence.namespace,
+                            )],
                         )?;
                         crate::sequence_rows::emit_insert_sequence_row(
                             program,
@@ -1551,13 +1537,20 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
-            CatalogCmd::CreateFunction(_)
-            | CatalogCmd::DropFunction(_)
-            | CatalogCmd::DialectCatalog(_) => {
-                unreachable!("functions and types are stored above")
-            }
         }
         Ok(())
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> turso_core::Result<CatalogEffect> {
+        statement
+            .parsed::<CatalogStatement>()
+            .expect("the frontend makes each statement for its catalog")
+            .emit(program, ctx, statement.sql())
     }
 
     fn emit_access(
@@ -1911,11 +1904,7 @@ fn emit_new_table_rows(
     let table_address = ObjectAddress::relation(Oid::Register(table_oid_reg));
     // PostgreSQL records no dependency on the access method heap, which
     // is pinned.
-    let of_namespace = Dependency {
-        dependent: table_address,
-        referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(table.namespace)),
-        kind: DependencyKind::Normal,
-    };
+    let of_namespace = Dependency::on_schema(table_address, table.namespace);
     let of_types = depends::column_type_dependencies(
         Oid::Register(table_oid_reg),
         columns.numbers().zip(btree.columns()),
@@ -2816,27 +2805,24 @@ fn translate_access_statement(
                 .as_ref()
                 .map(|owner| sequence_owner(schema, *namespace, owner))
                 .transpose()?;
-            // The row of the owner is the only dependency of a sequence.
+            let address = ObjectAddress::relation(Oid::Value(sequence.oid));
+            let mut dependencies = Vec::new();
             if sequence.relownedby.is_some() {
+                // This deletes the row of the schema with the row of the owner.
                 depends::emit_delete_dependencies_of(
                     program,
                     schema,
                     PG_CLASS_OID,
                     &[sequence.oid],
                 )?;
+                dependencies.push(Dependency::on_schema(address, *namespace));
             }
-            depends::emit_dependencies(
-                program,
-                schema,
-                owner.map(|owner| Dependency {
-                    dependent: ObjectAddress::relation(Oid::Value(sequence.oid)),
-                    referenced: ObjectAddress::column(
-                        Oid::Value(owner.table_oid),
-                        owner.column_number,
-                    ),
-                    kind: owner.kind,
-                }),
-            )?;
+            dependencies.extend(owner.map(|owner| Dependency {
+                dependent: address,
+                referenced: ObjectAddress::column(Oid::Value(owner.table_oid), owner.column_number),
+                kind: owner.kind,
+            }));
+            depends::emit_dependencies(program, schema, dependencies)?;
             OwnerColumnSet {
                 namespace: *namespace,
                 name: name.to_string(),

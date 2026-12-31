@@ -317,6 +317,17 @@ pub(crate) struct Dependency {
     pub(crate) kind: DependencyKind,
 }
 
+impl Dependency {
+    /// The dependency of `dependent` on `namespace`, the schema that it is in.
+    pub(crate) fn on_schema(dependent: ObjectAddress, namespace: NamespaceId) -> Self {
+        Self {
+            dependent,
+            referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(namespace)),
+            kind: DependencyKind::Normal,
+        }
+    }
+}
+
 /// The dependencies of `dependent` on each column of `columns` of the
 /// table `table_oid`: one for each number, or one on the whole table when
 /// there is no number. An expression, which has no number, also depends on
@@ -466,13 +477,37 @@ pub(crate) struct DependCatalog {
 /// `findDependentObjects` finds it.
 #[derive(Debug, Default)]
 pub(crate) struct Dependents {
-    /// Each object that only a normal dependency leads to, with the object
+    /// Each object that only normal dependencies lead to, with the object
     /// that it depends on, in the order of PostgreSQL's DETAIL. A DROP
     /// without CASCADE fails when there is one.
     pub(crate) normal: Vec<(Address, Address)>,
-    /// The objects that an automatic or internal dependency leads to. They
-    /// go with the dropped objects.
+    /// The objects that an automatic, internal or extension dependency leads
+    /// to. They go with the dropped objects.
     pub(crate) parts: Vec<Address>,
+}
+
+/// An object that a DROP drops, with what PostgreSQL's `ObjectAddressExtra`
+/// says about it.
+#[derive(Debug)]
+struct DroppedObject {
+    object: Address,
+    reasons: DropReasons,
+    /// The object that the search came from. None for a target.
+    dependee: Option<Address>,
+}
+
+/// The `DEPFLAG_*` flags of PostgreSQL that decide whether a DROP without
+/// CASCADE can drop an object.
+#[derive(Debug, Clone, Copy, Default)]
+struct DropReasons {
+    /// The statement names the object (`DEPFLAG_ORIGINAL`).
+    is_target: bool,
+    /// An automatic, internal or extension dependency leads to the object
+    /// (`DEPFLAG_AUTO`, `DEPFLAG_INTERNAL`, `DEPFLAG_EXTENSION`).
+    goes_with_other: bool,
+    /// The object is a column, and the DROP also drops its whole table
+    /// (`DEPFLAG_SUBOBJECT`).
+    is_part_of_dropped: bool,
 }
 
 impl DependCatalog {
@@ -533,85 +568,130 @@ impl DependCatalog {
         Ok(Self { rows })
     }
 
-    /// Port of `findDependentObjects` for a DROP of `targets` without
-    /// CASCADE. An object that a normal dependency leads to, but that is an
-    /// internal part of another object, stands for that object. An object
-    /// that an automatic or internal dependency also leads to is not a
-    /// normal dependent, because it goes with the object that it is a part
-    /// of.
+    /// The objects that a DROP of `targets` drops too, as PostgreSQL's
+    /// `reportDependentObjects` reads them from the list of
+    /// `findDependentObjects`.
     pub(crate) fn dependents(&self, targets: &[Address]) -> Dependents {
-        // Each object found, whether only normal dependencies lead to it,
-        // and the object that it depends on. As in PostgreSQL's list of
-        // targets, an object comes after the objects that depend on it.
-        let mut found: Vec<(Address, bool, Address)> = Vec::new();
+        let original = DropReasons {
+            is_target: true,
+            ..DropReasons::default()
+        };
+        let mut found = Vec::new();
         for target in targets {
-            self.find_dependents(targets, target, &mut found);
+            self.find_dependents(*target, original, &mut Vec::new(), &mut found);
         }
-        // reportDependentObjects reads the list from its end.
-        found.reverse();
         let mut dependents = Dependents::default();
-        for (object, normal, referenced) in found {
-            if normal {
-                dependents.normal.push((object, referenced));
-            } else {
+        // An object comes after the objects that depend on it, and
+        // PostgreSQL reads the list from its end.
+        for DroppedObject {
+            object,
+            reasons,
+            dependee,
+        } in found.into_iter().rev()
+        {
+            if reasons.is_target || reasons.is_part_of_dropped {
+                continue;
+            }
+            if reasons.goes_with_other {
                 dependents.parts.push(object);
+            } else {
+                let dependee = dependee.expect("only a target has no dependee");
+                dependents.normal.push((object, dependee));
             }
         }
         dependents
     }
 
+    /// Port of `findDependentObjects`: adds `object` to `found`, after the
+    /// objects that depend on it. `visiting` has the objects that the search
+    /// came through. The port does not refuse a target that is an internal
+    /// part of another object or a member of an extension: the caller does
+    /// that.
     fn find_dependents(
         &self,
-        targets: &[Address],
-        object: &Address,
-        found: &mut Vec<(Address, bool, Address)>,
+        object: Address,
+        reasons: DropReasons,
+        visiting: &mut Vec<DroppedObject>,
+        found: &mut Vec<DroppedObject>,
     ) {
-        let mut rows: Vec<&StoredDependency> = self
+        if add_reasons(visiting, object, reasons) || add_reasons(found, object, reasons) {
+            return;
+        }
+        let dependee = visiting.last().map(|visited| visited.object);
+        if dependee.is_some() {
+            // The search visits an internal part of an object as a part of that object, and a
+            // member of an extension as a part of the extension.
+            let owner = self
+                .rows
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.kind,
+                        DependencyKind::Internal | DependencyKind::Extension
+                    )
+                })
+                .filter(|row| row.dependent.is_part_of(&object))
+                .map(|row| row.referenced)
+                .filter(|owner| !owner.is_part_of(&object))
+                .find(|owner| {
+                    let mut visited = visiting.iter();
+                    !visited.any(|visited| owner.is_part_of(&visited.object))
+                });
+            if let Some(owner) = owner {
+                self.find_dependents(owner, DropReasons::default(), visiting, found);
+                let is_found = add_reasons(found, object, reasons);
+                assert!(is_found, "a DROP of {owner:?} drops its part {object:?}");
+                return;
+            }
+        }
+        let mut dependents: Vec<(Address, DropReasons)> = self
             .rows
             .iter()
-            .filter(|row| row.referenced.is_part_of(object))
+            .filter(|row| row.referenced.is_part_of(&object))
+            .filter(|row| !row.dependent.is_part_of(&object))
+            .map(|row| {
+                let reasons = DropReasons {
+                    goes_with_other: row.kind != DependencyKind::Normal,
+                    ..DropReasons::default()
+                };
+                (row.dependent, reasons)
+            })
             .collect();
-        // findDependentObjects visits the dependents in the order of
-        // object_address_comparator: the oid descending, then the catalog
-        // and the column number ascending.
-        rows.sort_by(|a, b| {
-            let (a, b) = (&a.dependent, &b.dependent);
+        // The order of object_address_comparator: the oid descending, then
+        // the catalog and the column number ascending.
+        dependents.sort_by(|(a, _), (b, _)| {
             b.oid
                 .cmp(&a.oid)
                 .then(a.catalog_oid.cmp(&b.catalog_oid))
                 .then(a.column_number.cmp(&b.column_number))
         });
-        for row in rows {
-            let normal = row.kind == DependencyKind::Normal;
-            let dependent = match self.owner_of(&row.dependent) {
-                Some(owner) if normal => owner,
-                _ => row.dependent,
-            };
-            if targets.iter().any(|target| dependent.is_part_of(target)) {
-                continue;
-            }
-            if let Some(entry) = found.iter_mut().find(|(other, _, _)| *other == dependent) {
-                entry.1 &= normal;
-                continue;
-            }
-            // The entry is in the list while the search visits the objects
-            // that depend on it, so that a cycle ends, and then moves after
-            // them.
-            found.push((dependent, normal, row.referenced));
-            let position = found.len() - 1;
-            self.find_dependents(targets, &dependent, found);
-            let entry = found.remove(position);
-            found.push(entry);
+        visiting.push(DroppedObject {
+            object,
+            reasons,
+            dependee,
+        });
+        for (dependent, reasons) in dependents {
+            self.find_dependents(dependent, reasons, visiting, found);
         }
+        found.push(visiting.pop().expect("the search pushed the object"));
     }
+}
 
-    /// The object that `object` is an internal part of, if any.
-    fn owner_of(&self, object: &Address) -> Option<Address> {
-        self.rows
-            .iter()
-            .find(|row| row.dependent == *object && row.kind == DependencyKind::Internal)
-            .map(|row| row.referenced)
+/// Port of `object_address_present_add_flags` and
+/// `stack_address_present_add_flags`: whether the DROP of `objects` drops
+/// `object`. Adds `reasons` to its entry, and to the columns of a table.
+fn add_reasons(objects: &mut [DroppedObject], object: Address, reasons: DropReasons) -> bool {
+    let mut is_present = false;
+    for entry in objects {
+        let is_column_of_object = entry.object != object && entry.object.is_part_of(&object);
+        if entry.object == object || is_column_of_object {
+            entry.reasons.is_target |= reasons.is_target;
+            entry.reasons.goes_with_other |= reasons.goes_with_other;
+            entry.reasons.is_part_of_dropped |= is_column_of_object;
+        }
+        is_present |= object.is_part_of(&entry.object);
     }
+    is_present
 }
 
 /// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
@@ -636,13 +716,13 @@ pub(crate) fn refuse_drop_with_dependents(
 }
 
 /// The DETAIL lines of PostgreSQL's `reportDependentObjects`, such as
-/// `index ti depends on type d`, one for each normal dependent.
+/// `index ti depends on type d`, for the normal dependents.
 pub(crate) fn dependent_lines(
     conn: &Connection,
     state: &SchemaState,
     dependents: &Dependents,
 ) -> Result<Vec<String>> {
-    dependents
+    let lines = dependents
         .normal
         .iter()
         .map(|(object, referenced)| {
@@ -652,7 +732,28 @@ pub(crate) fn dependent_lines(
                 object_description(conn, state, *referenced)?
             ))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(reported_lines(lines))
+}
+
+/// The most dependent objects that a DETAIL lists, as in PostgreSQL.
+const MAX_REPORTED_DEPENDENTS: usize = 100;
+
+/// The lines of the DETAIL that lists `dependents`: at most
+/// [`MAX_REPORTED_DEPENDENTS`] of them, and then the number of the others.
+pub(crate) fn reported_lines(mut dependents: Vec<String>) -> Vec<String> {
+    if dependents.len() <= MAX_REPORTED_DEPENDENTS {
+        return dependents;
+    }
+    // PostgreSQL writes the whole list to the server log.
+    tracing::info!("the dependent objects:\n{}", dependents.join("\n"));
+    let others = dependents.len() - MAX_REPORTED_DEPENDENTS;
+    dependents.truncate(MAX_REPORTED_DEPENDENTS);
+    let objects = if others == 1 { "object" } else { "objects" };
+    dependents.push(format!(
+        "and {others} other {objects} (see server log for list)"
+    ));
+    dependents
 }
 
 /// Port of `getObjectDescription` for the objects that have rows in
@@ -742,56 +843,10 @@ pub(crate) fn object_description(
                 .ok_or_else(missing)?;
             Ok(format!("schema {name}"))
         }
-        _ => Err(missing()),
-    }
-}
-
-/// The oid of the schema of `object`, an object that pg_depend names as a
-/// dependent: for a part of a table, the schema of the table.
-pub(crate) fn object_namespace_oid(state: &SchemaState, object: Address) -> Result<i64> {
-    let missing =
-        || LimboError::InternalError(format!("pg_depend names {object:?}, which does not exist"));
-    let catalog = u32::try_from(object.catalog_oid).map_err(|_| missing())?;
-    let oid = object.oid;
-    let table_namespace = |table_oid: i64| {
-        state
-            .classes
-            .get_by_oid(table_oid)
-            .map(|class| crate::namespace::namespace_oid(class.relnamespace))
-            .ok_or_else(missing)
-    };
-    match catalog {
-        PgClass::OID => table_namespace(oid),
-        PgAttrdef::OID => table_namespace(state.defaults.get(oid).ok_or_else(missing)?.table_oid),
-        PgConstraint::OID => {
-            if let Some(constraint) = state.constraints.get(oid) {
-                return Ok(constraint.namespace_oid);
-            }
-            // A constraint of a domain.
-            state
-                .types
-                .domains_with_constraints()
-                .find(|(_, constraints)| {
-                    constraints
-                        .iter()
-                        .any(|constraint| i64::from(constraint.oid) == oid)
-                })
-                .map(|(domain, _)| i64::from(domain.typnamespace))
-                .ok_or_else(missing)
+        PgExtension::OID => {
+            let extension = state.extensions.by_oid(oid).ok_or_else(missing)?;
+            Ok(format!("extension {}", extension.name))
         }
-        PgPolicy::OID => Ok(crate::namespace::namespace_oid(
-            policy_table(state, oid).ok_or_else(missing)?.relnamespace,
-        )),
-        PgType::OID => state
-            .types
-            .by_oid(typing_oid(oid).ok_or_else(missing)?)
-            .map(|stored| i64::from(stored.typnamespace))
-            .ok_or_else(missing),
-        PgProc::OID => state
-            .functions
-            .by_oid(typing_oid(oid).ok_or_else(missing)?)
-            .map(|function| crate::namespace::namespace_oid(function.namespace()))
-            .ok_or_else(missing),
         _ => Err(missing()),
     }
 }
@@ -1233,6 +1288,106 @@ mod tests {
         integer_kind[4] = Value::from_i64(i64::from(b'a'));
         assert!(relation_and_owner(&integer_kind).is_err());
         assert!(relation_and_owner(&row([16385, 0, 16384, 2], "a")[..4]).is_err());
+    }
+
+    /// A DROP of a schema names each table of it once. It does not name the
+    /// columns of the table that depend on a type or on another column, or
+    /// that own a sequence of the schema.
+    #[test]
+    fn the_dependents_of_a_schema_are_whole_tables() {
+        let (schema, class, ty) = (
+            i64::from(PgNamespace::OID),
+            PG_CLASS_OID,
+            i64::from(PgType::OID),
+        );
+        let (default, constraint) = (i64::from(PgAttrdef::OID), i64::from(PgConstraint::OID));
+        // The table 20 with an identity column 1, a column 2 of the type 11,
+        // and a generated column 3 that reads the column 1. A foreign key of
+        // another table references the column 1.
+        let rows = [
+            ([class, 10, 0, schema, 1, 0], "n"),
+            ([class, 10, 0, class, 20, 1], "i"),
+            ([ty, 11, 0, schema, 1, 0], "n"),
+            ([class, 20, 0, schema, 1, 0], "n"),
+            ([class, 20, 2, ty, 11, 0], "n"),
+            ([default, 21, 0, class, 20, 3], "i"),
+            ([default, 21, 0, class, 20, 1], "n"),
+            ([constraint, 30, 0, class, 20, 1], "n"),
+        ];
+        let rows: Vec<Vec<Value>> = rows
+            .into_iter()
+            .map(|(numbers, kind)| {
+                let kind = Value::build_text(kind.to_string());
+                let numbers = numbers.into_iter().map(Value::from_i64);
+                numbers.chain([kind]).collect()
+            })
+            .collect();
+        let schema = Address::whole(schema, 1);
+        let table = Address::whole(class, 20);
+        let dependents = DependCatalog::from_rows(&rows)
+            .unwrap()
+            .dependents(&[schema]);
+        assert_eq!(
+            dependents.normal,
+            [
+                (Address::whole(ty, 11), schema),
+                (table, schema),
+                (Address::whole(constraint, 30), table),
+            ]
+        );
+        assert_eq!(
+            dependents.parts,
+            [Address::whole(class, 10), Address::whole(default, 21)]
+        );
+    }
+
+    /// A DROP of a schema names an extension of it, and not the functions
+    /// that the extension made in the schema.
+    #[test]
+    fn the_functions_of_an_extension_stand_for_the_extension() {
+        let schema = Address::whole(i64::from(PgNamespace::OID), 1);
+        let extension = Address::whole(i64::from(PgExtension::OID), 10);
+        let function = |oid| Address::whole(i64::from(PgProc::OID), oid);
+        let default = Address::whole(i64::from(PgAttrdef::OID), 30);
+        let dependency = |dependent, referenced, kind| StoredDependency {
+            dependent,
+            referenced,
+            kind,
+        };
+        let rows = vec![
+            dependency(extension, schema, DependencyKind::Normal),
+            dependency(function(11), extension, DependencyKind::Extension),
+            dependency(function(11), schema, DependencyKind::Normal),
+            dependency(function(12), extension, DependencyKind::Extension),
+            dependency(function(12), schema, DependencyKind::Normal),
+            dependency(default, function(11), DependencyKind::Normal),
+        ];
+        let dependents = DependCatalog { rows }.dependents(&[schema]);
+        assert_eq!(
+            dependents.normal,
+            [(extension, schema), (default, function(11))]
+        );
+        assert_eq!(dependents.parts, [function(11), function(12)]);
+    }
+
+    #[test]
+    fn a_detail_counts_the_objects_it_leaves_out() {
+        let last_line = |count: usize| {
+            let dependents = (1..=count).map(|i| format!("table t{i} depends on schema s"));
+            reported_lines(dependents.collect()).pop().unwrap()
+        };
+        assert_eq!(
+            last_line(MAX_REPORTED_DEPENDENTS),
+            "table t100 depends on schema s"
+        );
+        assert_eq!(
+            last_line(MAX_REPORTED_DEPENDENTS + 1),
+            "and 1 other object (see server log for list)"
+        );
+        assert_eq!(
+            last_line(MAX_REPORTED_DEPENDENTS + 2),
+            "and 2 other objects (see server log for list)"
+        );
     }
 
     #[test]

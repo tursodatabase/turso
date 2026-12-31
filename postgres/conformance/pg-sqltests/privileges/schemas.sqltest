@@ -503,6 +503,28 @@ expect error {
     permission denied for schema public
 }
 
+test create-type-in-a-read-only-transaction-is-refused-before-its-privileges {
+    CREATE ROLE st_read_only_typer;
+    SET ROLE st_read_only_typer;
+    BEGIN READ ONLY;
+    CREATE TYPE public.st_read_only_mood AS ENUM ('happy');
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE TYPE in a read-only transaction
+}
+
+test create-domain-in-a-read-only-transaction-is-refused-before-its-privileges {
+    CREATE ROLE st_read_only_domain_creator;
+    SET ROLE st_read_only_domain_creator;
+    BEGIN READ ONLY;
+    CREATE DOMAIN public.st_read_only_domain AS int;
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE DOMAIN in a read-only transaction
+}
+
 @setup usage_objects
 test alter-table-of-another-owner-is-refused-before-its-column-type {
     CREATE ROLE st_column_adder;

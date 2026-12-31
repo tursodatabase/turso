@@ -1,5 +1,5 @@
-//! Statements that install or remove an extension. Core does not run them: the frontend
-//! reparses the source text when it writes the catalog rows.
+//! Statements that install or remove an extension. Core does not run them: the frontend's
+//! catalog writes the rows.
 //! Example: `CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions`.
 
 use crate::pg_query;
@@ -8,6 +8,14 @@ use pg_query::protobuf::{DropBehavior, ObjectType};
 use pg_query::NodeRef;
 
 use crate::{ParseError, ParseResult};
+
+/// A statement about an extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgExtensionCatalogStmt {
+    /// The source text of the statement.
+    pub sql: String,
+    pub stmt: PgExtensionStmt,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgExtensionStmt {
@@ -34,32 +42,22 @@ pub enum CreateExtensionOption {
     Cascade(bool),
 }
 
-/// The source text of the statement if it is CREATE EXTENSION or DROP EXTENSION.
+/// The statement if it is CREATE EXTENSION or DROP EXTENSION.
 pub(crate) fn try_extract_extension_statement(
     sql: &str,
     parse_result: &ParseResult,
-) -> Result<Option<String>, ParseError> {
+) -> Result<Option<PgExtensionCatalogStmt>, ParseError> {
     let nodes = parse_result.protobuf.nodes();
     let Some((node, ..)) = nodes.first() else {
         return Ok(None);
     };
-    if extension_statement(node)?.is_none() {
+    let Some(stmt) = extension_statement(node)? else {
         return Ok(None);
-    }
-    Ok(Some(
-        sql.trim().trim_end_matches(';').trim_end().to_string(),
-    ))
-}
-
-/// Reads an extension statement from the text that [`try_extract_extension_statement`]
-/// accepted. None when the text is a statement of another kind.
-pub fn parse_extension_statement(sql: &str) -> Result<Option<PgExtensionStmt>, ParseError> {
-    let parse_result = crate::parse(sql)?;
-    let nodes = parse_result.protobuf.nodes();
-    match nodes.first() {
-        Some((node, ..)) => extension_statement(node),
-        None => Ok(None),
-    }
+    };
+    Ok(Some(PgExtensionCatalogStmt {
+        sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
+        stmt,
+    }))
 }
 
 fn extension_statement(node: &NodeRef<'_>) -> Result<Option<PgExtensionStmt>, ParseError> {
@@ -123,7 +121,9 @@ mod tests {
     use super::*;
 
     fn parsed(sql: &str) -> Option<PgExtensionStmt> {
-        parse_extension_statement(sql).unwrap()
+        try_extract_extension_statement(sql, &crate::parse(sql).unwrap())
+            .unwrap()
+            .map(|statement| statement.stmt)
     }
 
     #[test]

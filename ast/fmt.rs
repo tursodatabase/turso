@@ -680,71 +680,8 @@ impl WriteSql for Stmt {
                 s.comma(roles, context)
             }
             Self::Grant(grant) => grant.write_sql(s, context),
-            // The frontend's text of the statement, `sql`, is in another
-            // syntax, so the function is written as the engine has it: the
-            // parameters by their numbers, and the inlined expression that
-            // reads them.
-            Self::CreateFunction {
-                or_replace,
-                name,
-                argument_count,
-                inlined_expression,
-                types: _,
-                sql: _,
-            } => {
-                s.keyword("CREATE")?;
-                if *or_replace {
-                    s.keyword("OR")?;
-                    s.keyword("REPLACE")?;
-                }
-                s.text("FUNCTION")?;
-                name.write_sql(s, context)?;
-                s.punct("(")?;
-                for position in 1..=*argument_count {
-                    if position > 1 {
-                        s.punct(",")?;
-                    }
-                    s.text(&format!("?{position}"))?;
-                }
-                s.punct(")")?;
-                match inlined_expression {
-                    Some(expression) => {
-                        s.text("RETURN")?;
-                        expression.write_sql(s, context)
-                    }
-                    None => Ok(()),
-                }
-            }
             // The text is in the frontend's syntax.
-            Self::DialectCatalog { sql } => s.text(sql),
-            Self::DropFunction {
-                if_exists,
-                functions,
-            } => {
-                s.keyword("DROP")?;
-                s.text("FUNCTION")?;
-                if *if_exists {
-                    s.keyword("IF")?;
-                    s.keyword("EXISTS")?;
-                }
-                for (i, function) in functions.iter().enumerate() {
-                    if i > 0 {
-                        s.punct(",")?;
-                    }
-                    function.name.write_sql(s, context)?;
-                    if let Some(types) = &function.argument_types {
-                        s.punct("(")?;
-                        for (j, type_name) in types.iter().enumerate() {
-                            if j > 0 {
-                                s.punct(",")?;
-                            }
-                            s.text(type_name)?;
-                        }
-                        s.punct(")")?;
-                    }
-                }
-                Ok(())
-            }
+            Self::DialectCatalog(statement) => s.text(statement.sql()),
             Self::CreateSequence {
                 if_not_exists,
                 seq_name,

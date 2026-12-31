@@ -9,6 +9,7 @@ use crate::catalog::{self, PostgresDialect, BUILTIN_SCHEMA_NAMES};
 use crate::catalog_functions::{
     parse_regclass, regclass_oid_of_text, regtype_oid_of_text, RegClassInput,
 };
+use crate::catalog_statement::CatalogStatement;
 use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
@@ -51,7 +52,7 @@ use turso_pg_parser::translator::{
     PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
     PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
-use turso_pg_parser::type_stmt::PgTypeStmt;
+use turso_pg_parser::type_stmt::{PgTypeName, PgTypeStmt};
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
 use turso_pg_parser::StatementTarget;
@@ -1136,8 +1137,8 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
-    /// the schema.
+    /// One statement of `DROP SCHEMA schema CASCADE`. `scope` is the namespace
+    /// of the schema.
     DropSchema {
         schema: String,
         scope: RemovalScope,
@@ -1686,16 +1687,15 @@ impl DeferredOperation {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        vec![ast_statement(sql_functions::create_statement(conn, stmt)?)]
+                        let statement = CatalogStatement::CreateFunction(stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::DropFunction(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        sql_functions::drop_statement(conn, stmt)?
-                            .map(ast_statement)
-                            .into_iter()
-                            .collect()
+                        let statement = CatalogStatement::DropFunction(stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::TypeCatalog(stmt) => {
                         if conn.is_tx_read_only() {
@@ -1713,24 +1713,15 @@ impl DeferredOperation {
                                 None,
                             ));
                         }
-                        // CREATE DOMAIN stores its DEFAULT and CHECKs as text, so their names are
-                        // resolved in the statement, as in CREATE TABLE.
-                        let sql = Cow::Borrowed(stmt.sql.as_str());
-                        let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
-                        let (sql, parse_result) =
-                            crate::user_types::qualify_stored_type_names(conn, sql, parse_result)?;
-                        let (sql, _) = resolve_reg_constants(conn, sql, parse_result)?;
-                        vec![ast_statement(ast::Stmt::DialectCatalog {
-                            sql: sql.into_owned(),
-                        })]
+                        let statement = CatalogStatement::Type(stmt.stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
-                    FrontendStmt::ExtensionCatalog(sql) => {
+                    FrontendStmt::ExtensionCatalog(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        vec![ast_statement(ast::Stmt::DialectCatalog {
-                            sql: sql.clone(),
-                        })]
+                        let statement = CatalogStatement::Extension(stmt.stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
@@ -2112,6 +2103,21 @@ fn check_altered_column_type(
             .type_of_declaration(&type_name, None)?;
     }
     Ok(())
+}
+
+/// Parses the CREATE DOMAIN statement `sql` and resolves the names in its DEFAULT and CHECKs. The
+/// domain stores these expressions as text, so the text gets the results, as in CREATE TABLE.
+// FIXME(pg-stored-text): PostgreSQL stores the analyzed expressions in typdefaultbin and conbin.
+// When the catalog stores them, the analysis of an expression resolves its names.
+pub(crate) fn create_domain_with_resolved_names(
+    conn: &Arc<Connection>,
+    sql: &str,
+) -> Result<PgTypeStmt> {
+    let parse_result = turso_pg_parser::parse(sql).map_err(sql_parse_error)?;
+    let (sql, parse_result) =
+        crate::user_types::qualify_stored_type_names(conn, Cow::Borrowed(sql), parse_result)?;
+    let (sql, parse_result) = resolve_reg_constants(conn, sql, parse_result)?;
+    turso_pg_parser::type_stmt::type_statement_of(&sql, &parse_result).map_err(sql_parse_error)
 }
 
 /// `sql` with each regclass or regtype constant that the statement stores
@@ -2950,7 +2956,7 @@ fn may_lock_in_access_share_mode(
 
 /// Checks that the current role may run a statement that the frontend runs
 /// itself, outside the privilege checks of core. Only a superuser may create
-/// or drop schemas or read files. A function needs CREATE on its schema.
+/// or drop schemas or read files.
 fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<()> {
     if conn.current_role_is_superuser() {
         return Ok(());
@@ -2980,15 +2986,11 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
-        FrontendStmt::CreateFunction(stmt) => {
-            return check_create_function_in(conn, stmt.schema.as_deref())
-        }
-        // Who may drop a function is decided when the function is found.
-        FrontendStmt::DropFunction(_) => return Ok(()),
-        FrontendStmt::TypeCatalog(stmt) => {
-            return check_type_statement_privileges(conn, &stmt.stmt)
-        }
-        FrontendStmt::ExtensionCatalog(_) => return Ok(()),
+        // The catalog checks the privileges with the other rules of the statement.
+        FrontendStmt::CreateFunction(_)
+        | FrontendStmt::DropFunction(_)
+        | FrontendStmt::ExtensionCatalog(_)
+        | FrontendStmt::TypeCatalog(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }
@@ -3005,24 +3007,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 
 /// Fails unless the current role has CREATE on the schema that CREATE
 /// FUNCTION makes a function of `schema` in.
-fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
+pub(crate) fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
     let schema = sql_functions::creation_schema_name(conn, schema)?;
     check_schema_privilege(conn, &schema, ast::Privilege::Create)
-}
-
-/// Fails unless the current role has CREATE on the new type's schema.
-/// DROP and ALTER check ownership when they find the type.
-fn check_type_statement_privileges(conn: &Connection, stmt: &PgTypeStmt) -> Result<()> {
-    match stmt {
-        PgTypeStmt::CreateEnum { name, .. } | PgTypeStmt::CreateDomain { name, .. } => {
-            let (schema, _) =
-                sql_functions::creation_namespace(conn, name.schema.as_deref(), "a type")?;
-            check_schema_privilege(conn, &schema, ast::Privilege::Create)
-        }
-        PgTypeStmt::DropType { .. }
-        | PgTypeStmt::AddEnumValue { .. }
-        | PgTypeStmt::RenameEnumValue { .. } => Ok(()),
-    }
 }
 
 /// The engine statement that stores a GRANT or REVOKE. The engine checks
@@ -3473,42 +3460,17 @@ fn drop_schema_commands(
         }
         return Err(undefined_schema(&name));
     }
-    let objects = schema_objects(conn, &name)?;
     let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
-    if !stmt.cascade {
-        if let Some(extension) =
-            crate::extension_catalog::extensions_in_schema(conn, namespace).first()
-        {
-            return Err(crate::error::dialect_error(
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop schema {name} because other objects depend on it"),
-                Some(format!(
-                    "extension {} depends on schema {name}",
-                    extension.name
-                )),
-                Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-            ));
-        }
-    }
-    let has_functions = sql_functions::schema_has_functions(conn, namespace);
-    if !stmt.cascade && (!objects.is_empty() || has_functions) {
-        return Err(sqlstate_error(
-            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot drop schema \"{name}\" because other objects depend on it"),
-            None,
-        ));
-    }
-
-    if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "DROP SCHEMA \"{name}\" CASCADE is not supported when an object of another \
-                 schema depends on an object of the schema: {dependent}"
-            ),
-            None,
-        ));
-    }
+    // Without CASCADE, the catalog refuses a schema that has objects when core compiles
+    // DROP SCHEMA.
+    let (objects, extensions) = if stmt.cascade {
+        (
+            schema_objects(conn, &name)?,
+            crate::extension_catalog::extensions_in_schema(conn, namespace),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -3533,20 +3495,16 @@ fn drop_schema_commands(
                 scope: RemovalScope::Namespace(namespace),
             },
         }));
-    commands.extend(
-        crate::extension_catalog::extensions_in_schema(conn, namespace)
-            .into_iter()
-            .map(|extension| DeferredStatement {
-                command: DeferredCommand::Postgres(format!(
-                    "DROP EXTENSION \"{}\"",
-                    extension.name.replace('"', "\"\"")
-                )),
-                context: CommandContext::DropSchema {
-                    schema: name.clone(),
-                    scope: RemovalScope::Namespace(namespace),
-                },
-            }),
-    );
+    commands.extend(extensions.into_iter().map(|extension| DeferredStatement {
+        command: DeferredCommand::Postgres(format!(
+            "DROP EXTENSION \"{}\"",
+            extension.name.replace('"', "\"\"")
+        )),
+        context: CommandContext::DropSchema {
+            schema: name.clone(),
+            scope: RemovalScope::Namespace(namespace),
+        },
+    }));
     if let Some(namespace) = conn.qualifier(&name) {
         let delete_comment = crate::descriptions::delete_schema_comment_statements(
             &conn.current_schema(),
@@ -3558,9 +3516,13 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema {
-            schema: name,
-            scope: RemovalScope::Namespace(namespace),
+        context: if stmt.cascade {
+            CommandContext::DropSchema {
+                schema: name,
+                scope: RemovalScope::Namespace(namespace),
+            }
+        } else {
+            CommandContext::Default
         },
     });
     Ok(commands)
@@ -3571,6 +3533,22 @@ fn engine_statement(sql: String) -> DeferredStatement {
         command: DeferredCommand::Engine(sql),
         context: CommandContext::Default,
     }
+}
+
+/// The command for `stmt`, a statement that only the frontend's catalog knows. There is no command
+/// if the statement changes nothing, such as `DROP FUNCTION IF EXISTS` for a missing function.
+fn catalog_commands(conn: &Arc<Connection>, stmt: ast::Stmt) -> Result<Vec<DeferredStatement>> {
+    // The savepoint around a command starts the snapshot of a BEGIN block. A block cannot write
+    // when another connection commits after its snapshot. So a statement that changes nothing
+    // must not start the snapshot.
+    if conn
+        .prepare_ast_stmt(stmt.clone())?
+        .get_program()
+        .is_readonly()
+    {
+        return Ok(Vec::new());
+    }
+    Ok(vec![ast_statement(stmt)])
 }
 
 fn ast_statement(stmt: ast::Stmt) -> DeferredStatement {
@@ -3944,11 +3922,13 @@ fn unsupported_cascade_to_other_schemas(schema: &str, error: LimboError) -> Limb
     if crate::error::sqlstate(&error) != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST {
         return error;
     }
+    let report = crate::error::ErrorReport::from(&error);
     sqlstate_error(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP SCHEMA \"{schema}\" CASCADE is not supported when an object of another schema \
-             depends on an object of the schema: {error}"
+             depends on an object of the schema: {}",
+            report.detail.unwrap_or(report.message)
         ),
         None,
     )
@@ -3979,13 +3959,23 @@ impl SchemaObject {
                 if_exists: false,
                 seq_name: relation_name(schema, name),
             }),
-            SchemaObject::Type(name) => DeferredCommand::Ast(ast::Stmt::DialectCatalog {
-                sql: format!(
+            SchemaObject::Type(name) => {
+                let drop = PgTypeStmt::DropType {
+                    names: vec![PgTypeName {
+                        schema: Some(schema.to_string()),
+                        name: name.clone(),
+                    }],
+                    if_exists: false,
+                    cascade: false,
+                    domain: false,
+                };
+                let sql = format!(
                     "DROP TYPE {}.{}",
                     turso_pg_parser::quote_identifier(schema),
                     turso_pg_parser::quote_identifier(name)
-                ),
-            }),
+                );
+                DeferredCommand::Ast(CatalogStatement::Type(drop).into_stmt(sql))
+            }
         }
     }
 }
@@ -4146,7 +4136,10 @@ fn bind_copy_row(stmt: &mut crate::Statement, row: &[Option<String>]) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{open_database_with_io, PgConnection};
+    use super::{
+        frontend_stmt, noop_statement, open_database_with_io, CommandTag, DeferredExecution,
+        DeferredOperation, PgConnection,
+    };
     use crate::PostgresDialect;
     use std::sync::Arc;
     use turso_core::{
@@ -5735,6 +5728,178 @@ mod tests {
         assert!(error.contains("no schema has been selected"), "{error}");
         later.execute("CREATE SCHEMA public").unwrap();
         later.execute("CREATE TABLE t (x int)").unwrap();
+    }
+
+    #[test]
+    fn drop_schema_cascade_sees_a_new_object_that_uses_a_function_of_the_schema() {
+        for (create, insert) in [
+            (
+                "CREATE TABLE u (a int DEFAULT s.f())",
+                "INSERT INTO u DEFAULT VALUES",
+            ),
+            (
+                "CREATE TABLE s.u (a int DEFAULT s.f())",
+                "INSERT INTO s.u DEFAULT VALUES",
+            ),
+            (
+                "CREATE INDEX i ON t ((a + s.f()))",
+                "INSERT INTO t VALUES (1)",
+            ),
+        ] {
+            let (conn, error) = run_next_to(
+                &[
+                    "CREATE SCHEMA s",
+                    "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'",
+                    "CREATE TABLE t (a int)",
+                ],
+                "DROP SCHEMA s CASCADE",
+                &[create],
+            );
+
+            assert_eq!(error, Some("0A000"), "{create}");
+            conn.execute(insert).unwrap();
+            conn.execute("SELECT s.f()").unwrap();
+        }
+    }
+
+    #[test]
+    fn drop_schema_sees_a_new_object_of_the_schema() {
+        for (create, read) in [
+            ("CREATE TABLE s.t (a int)", "SELECT a FROM s.t"),
+            ("CREATE SEQUENCE s.q", "SELECT nextval('s.q')"),
+            ("CREATE TYPE s.m AS ENUM ('x')", "SELECT 'x'::s.m"),
+            ("CREATE DOMAIN s.d AS int", "SELECT 1::s.d"),
+            (
+                "CREATE EXTENSION pgcrypto SCHEMA s",
+                "SELECT s.gen_random_uuid()",
+            ),
+        ] {
+            for (drop, sqlstate) in [
+                ("DROP SCHEMA s", "2BP01"),
+                ("DROP SCHEMA s CASCADE", "0A000"),
+            ] {
+                let (conn, error) = run_next_to(&["CREATE SCHEMA s"], drop, &[create]);
+
+                assert_eq!(error, Some(sqlstate), "{drop} next to {create}");
+                conn.execute(read).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn drop_schema_sees_a_new_function_of_the_schema() {
+        let (conn, error) = run_next_to(
+            &["CREATE SCHEMA s"],
+            "DROP SCHEMA s",
+            &["CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"],
+        );
+
+        assert_eq!(error, Some("2BP01"));
+        conn.execute("SELECT s.f()").unwrap();
+    }
+
+    #[test]
+    fn create_domain_sees_that_an_object_of_its_expressions_is_gone() {
+        for (create, domain, drop, sqlstate) in [
+            (
+                "CREATE SEQUENCE s",
+                "CREATE DOMAIN d AS int DEFAULT nextval('s')",
+                "DROP SEQUENCE s",
+                "42P01",
+            ),
+            (
+                "CREATE TABLE t (a int)",
+                "CREATE DOMAIN d AS oid CHECK (VALUE <> 't'::regclass)",
+                "DROP TABLE t",
+                "42P01",
+            ),
+            (
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "CREATE DOMAIN d AS oid DEFAULT 'mood'::regtype",
+                "DROP TYPE mood",
+                "42704",
+            ),
+            (
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "CREATE DOMAIN d AS text CHECK (VALUE::mood = 'ok')",
+                "DROP TYPE mood",
+                "42704",
+            ),
+        ] {
+            let (conn, error) = run_next_to(&[create], domain, &[drop]);
+
+            assert_eq!(error, Some(sqlstate), "{domain}");
+            conn.execute(create).unwrap();
+            conn.execute(domain).unwrap();
+        }
+    }
+
+    #[test]
+    fn create_domain_uses_the_sequence_that_replaced_the_old_one() {
+        let (conn, error) = run_next_to(
+            &["CREATE SEQUENCE s"],
+            "CREATE DOMAIN d AS int DEFAULT nextval('s')",
+            &["DROP SEQUENCE s", "CREATE SEQUENCE s START 7"],
+        );
+
+        assert_eq!(error, None);
+        conn.execute("CREATE TABLE t (a int, b d)").unwrap();
+        conn.execute("INSERT INTO t (a) VALUES (1)").unwrap();
+        let rows = conn
+            .prepare("SELECT b FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, [[Value::from_i64(7)]]);
+    }
+
+    #[test]
+    fn create_type_sees_that_the_role_lost_a_privilege() {
+        for create in ["CREATE TYPE mood AS ENUM ('ok')", "CREATE DOMAIN d AS int"] {
+            let (_, error) = run_next_to(
+                &[
+                    "CREATE ROLE alice",
+                    "GRANT CREATE ON SCHEMA public TO alice",
+                    "SET ROLE alice",
+                ],
+                create,
+                &["REVOKE CREATE ON SCHEMA public FROM alice"],
+            );
+
+            assert_eq!(error, Some("42501"), "{create}");
+        }
+    }
+
+    /// Runs `sql` on a connection that ran `before`. Another connection runs `meanwhile` after the
+    /// frontend made the list of the commands of `sql`, and before the first of them runs. Returns
+    /// the first connection, and the SQLSTATE of the error of `sql`.
+    fn run_next_to(
+        before: &[&str],
+        sql: &str,
+        meanwhile: &[&str],
+    ) -> (PgConnection, Option<&'static str>) {
+        let (_, db) =
+            crate::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
+                .unwrap();
+        let conn = PgConnection::connect(&db).unwrap();
+        for sql in before {
+            conn.execute(*sql).unwrap();
+        }
+        let parse_result = turso_pg_parser::parse(sql).unwrap();
+        let mut execution = DeferredExecution::new(
+            &conn.inner,
+            DeferredOperation::Frontend(frontend_stmt(sql, &parse_result).unwrap().unwrap()),
+            CommandTag::of(&parse_result),
+        );
+        execution.start().unwrap();
+        let other = PgConnection::connect(&db).unwrap();
+        for sql in meanwhile {
+            other.execute(*sql).unwrap();
+        }
+        let mut stmt =
+            crate::Statement::with_deferred(noop_statement(conn.inner()).unwrap(), execution);
+        let result = stmt.run_ignore_rows();
+        (conn, result.err().map(|error| error.sqlstate))
     }
 
     #[test]

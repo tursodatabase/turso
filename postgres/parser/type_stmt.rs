@@ -1,5 +1,5 @@
 //! Statements that create, change or drop a user-defined type. Core does not run them:
-//! the frontend reparses the source text when it writes the catalog rows.
+//! the frontend's catalog writes the rows.
 //! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
 use crate::pg_query;
@@ -114,9 +114,8 @@ pub(crate) fn try_extract_type_statement(
     }))
 }
 
-/// Reads a type statement from the text that [`try_extract_type_statement`] accepted.
-pub fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
-    let parse_result = crate::parse(sql)?;
+/// The type statement of `parse_result`, which `sql` was parsed into.
+pub fn type_statement_of(sql: &str, parse_result: &ParseResult) -> Result<PgTypeStmt, ParseError> {
     let nodes = parse_result.protobuf.nodes();
     let node = nodes
         .first()
@@ -468,6 +467,10 @@ fn type_name_of_names(names: &[pg_query::protobuf::Node]) -> Result<PgTypeName, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
+        type_statement_of(sql, &crate::parse(sql)?)
+    }
 
     #[test]
     fn create_enum_and_drop_type_are_read_from_their_text() {

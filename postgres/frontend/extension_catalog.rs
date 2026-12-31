@@ -12,7 +12,7 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CmdContext, Connection, LimboError, Numeric, ProgramBuilder, Value,
+    CatalogApply, CatalogEffect, CmdContext, Connection, LimboError, Numeric, ProgramBuilder, Value,
 };
 use turso_pg_catalog::{
     column_position, CatalogTable as _, PgExtension, PgProc, StoredRow, PG_EXTENSION,
@@ -22,9 +22,7 @@ use turso_pg_parser::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_OBJECT,
 };
-use turso_pg_parser::extension_stmt::{
-    parse_extension_statement, CreateExtensionOption, PgExtensionStmt,
-};
+use turso_pg_parser::extension_stmt::{CreateExtensionOption, PgExtensionStmt};
 
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_columns::{stored_values, PrintedRow};
@@ -95,7 +93,7 @@ impl ExtensionCatalog {
             .find(|extension| extension.name == name)
     }
 
-    fn by_oid(&self, oid: i64) -> Option<&Arc<InstalledExtension>> {
+    pub(crate) fn by_oid(&self, oid: i64) -> Option<&Arc<InstalledExtension>> {
         self.by_oid.get(&oid)
     }
 
@@ -196,21 +194,12 @@ fn member_is_required(
     ))
 }
 
-/// The extension statement that the text `sql` is, or None for any other statement.
-pub(crate) fn parse(sql: &str) -> turso_core::Result<Option<PgExtensionStmt>> {
-    parse_extension_statement(sql).map_err(|error| {
-        LimboError::InternalError(format!(
-            "the text of a statement about an extension does not parse again: {error}"
-        ))
-    })
-}
-
 /// Emits the bytecode of CREATE EXTENSION and DROP EXTENSION.
 pub(crate) fn emit_extension_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     stmt: &PgExtensionStmt,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     match stmt {
         PgExtensionStmt::Create {
             name,
@@ -233,7 +222,7 @@ fn emit_drop_extension(
     names: &[String],
     if_exists: bool,
     cascade: bool,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     let state = schema_state(ctx.schema)
         .ok_or_else(|| LimboError::InternalError("the schema state is not loaded".to_string()))?;
     let mut dropped: Vec<Arc<InstalledExtension>> = Vec::new();
@@ -297,7 +286,7 @@ fn emit_drop_extension(
         });
     }
     if dropped.is_empty() {
-        return Ok(());
+        return Ok(CatalogEffect::ChangesNothing);
     }
     emit_delete_functions(program, ctx.schema, &members)?;
     let oids: Vec<i64> = dropped.iter().map(|extension| extension.oid).collect();
@@ -316,7 +305,7 @@ fn emit_drop_extension(
         writer.delete(program, &row);
     }
     emit_catalog_apply(program, ExtensionsDropped { oids }, vec![]);
-    Ok(())
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
 /// The oid of the extension that a COMMENT ON statement names.
@@ -351,7 +340,7 @@ fn emit_create_extension(
     name: &str,
     if_not_exists: bool,
     options: &[CreateExtensionOption],
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     check_valid_name("extension", "Extension", name)?;
     let installed = schema_state(ctx.schema)
         .is_some_and(|state| state.extensions.get(name).is_some())
@@ -360,7 +349,7 @@ fn emit_create_extension(
         // FIXME(pg-notice): PostgreSQL sends the NOTICE `extension "x" already exists,
         // skipping`. The frontend sends no notices.
         if if_not_exists {
-            return Ok(());
+            return Ok(CatalogEffect::ChangesNothing);
         }
         return Err(sqlstate_error(
             ERRCODE_DUPLICATE_OBJECT,
@@ -398,11 +387,10 @@ fn emit_create_extension(
     let owner = ctx.connection.current_role();
     let extension_row = emit_extension_row(program, ctx, extension, namespace, owner)?;
     emit_extension_comment(program, ctx.schema, extension_row, extension.comment)?;
-    let mut dependencies = vec![Dependency {
-        dependent: ObjectAddress::extension(DependOid::Register(extension_row)),
-        referenced: ObjectAddress::namespace(namespace_oid(namespace)),
-        kind: DependencyKind::Normal,
-    }];
+    let mut dependencies = vec![Dependency::on_schema(
+        ObjectAddress::extension(DependOid::Register(extension_row)),
+        namespace,
+    )];
     let mut registers = vec![extension_row];
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgProc>())?;
     for member in extension.members {
@@ -437,7 +425,7 @@ fn emit_create_extension(
         },
         registers,
     );
-    Ok(())
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
 /// The schema and the version that the options of CREATE EXTENSION give. An option that the
