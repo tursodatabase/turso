@@ -205,6 +205,7 @@ impl PlanCopy<'_, '_> {
             distinctness,
             values,
             window,
+            constant_frame_offsets,
             non_from_clause_subqueries,
             input_cardinality_hint: _,
             estimated_output_rows: _,
@@ -283,6 +284,7 @@ impl PlanCopy<'_, '_> {
         if let Some(window) = window {
             self.window(window);
         }
+        self.exprs(constant_frame_offsets);
         for subquery in non_from_clause_subqueries {
             self.subquery(subquery);
         }
@@ -338,15 +340,17 @@ impl PlanCopy<'_, '_> {
             partition_by,
             deduplicated_partition_by_len: _,
             order_by,
-            frame: _,
+            frame,
             functions,
         } = window;
         self.exprs(partition_by);
         self.exprs(order_by.iter_mut().map(|(expr, ..)| expr));
+        self.exprs(frame.offsets_mut());
         for WindowFunction {
             func: _,
             original_expr,
             rewritten,
+            argument_evaluation: _,
         } in functions
         {
             assert!(rewritten.is_none(), "planning rewrites window calls");

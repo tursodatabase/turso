@@ -35,7 +35,7 @@ impl Registers {
     }
 
     #[inline]
-    pub(super) fn set_value(&mut self, index: usize, mut value: Value) {
+    pub(crate) fn set_value(&mut self, index: usize, mut value: Value) {
         self.nan_policy.normalize(&mut value);
         self.values[index].set_value(value)
     }

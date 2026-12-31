@@ -24,6 +24,7 @@ mod expression;
 mod facts;
 pub mod funcs;
 mod refusal;
+pub mod stored_sql;
 pub mod typer;
 
 pub use crate::functions::builtin::{
@@ -52,22 +53,24 @@ pub use facts::{
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
-    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
-    TableFuncRows,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, FrameBoundPosition, IoCoercion, NodeOp,
+    ScalarRequest, TableFuncRows,
 };
-pub use refusal::{DropOfColumnReason, Refusal};
+pub use refusal::{DropOfColumnReason, Refusal, WindowPart};
+pub use stored_sql::StoredSql;
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
-    DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
-    FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
-    ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
+    DialectTyper, DialectWindowFunc, DomainCheck, DomainConstraints, ExprClauseKind,
+    FunctionProperties, FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch,
+    OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy,
+    UnifyKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{BTreeTable, Schema, Trigger},
+    schema::{Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
     trigger_body::TriggerBodyBuilder,
     vdbe::Register,
@@ -287,45 +290,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// rules in every database.
     fn get_internal_dialect(&self) -> Arc<dyn Dialect>;
 
-    /// Parse a `sqlite_schema` `type='table'` row's SQL into a table
-    /// definition, with the types of `schema`. Text without
-    /// [POSTGRES_TABLE_SQL_PREFIX] is SQLite text.
-    // FIXME(pg-stored-text): the SQLite fallback goes with [POSTGRES_TABLE_SQL_PREFIX].
-    fn parse_table_sql(&self, schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable>;
-
-    /// Decode a storage-backed table's persisted SQL into its `CREATE TABLE`
-    /// AST.
-    ///
-    /// Unlike [`Dialect::parse`], this method receives SQL read from
-    /// `sqlite_schema` and must recognize the representation produced by
-    /// [`Dialect::format_table_sql`] and
-    /// [`Dialect::format_rewritten_table_sql`].
-    /// Text without [POSTGRES_TABLE_SQL_PREFIX] is SQLite text.
-    // FIXME(pg-stored-text): the SQLite fallback goes with [POSTGRES_TABLE_SQL_PREFIX].
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt>;
-
-    /// Recover SQL that can be prepared to recreate a persisted table.
-    ///
-    /// The returned statement must create the table in the connection's main
-    /// schema, even when the persisted statement originally qualified the
-    /// source database. Text without [POSTGRES_TABLE_SQL_PREFIX] is SQLite text.
-    // FIXME(pg-stored-text): the SQLite fallback goes with [POSTGRES_TABLE_SQL_PREFIX].
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
-
-    /// Produce the SQL text to store in `sqlite_schema` for a
-    /// `CREATE TABLE`.
-    ///
-    /// `input` is the original statement text as the user wrote it, in the
-    /// frontend's dialect; `tbl_name` and `body` are the translated AST.
-    /// SQLite formats the AST. PostgreSQL stores `input` with
-    /// [POSTGRES_TABLE_SQL_PREFIX] before it.
-    // FIXME(pg-stored-text): the prefix goes with [POSTGRES_TABLE_SQL_PREFIX].
-    fn format_table_sql(
-        &self,
-        input: &str,
-        tbl_name: &QualifiedName,
-        body: &CreateTableBody,
-    ) -> Result<String>;
+    /// The SQL text that this dialect stores for the tables and the indexes of a
+    /// database, for the catalog that keeps such text. Only the code of that catalog
+    /// calls it (`scripts/lint/rules/stored-sql-only-in-catalog.yml`).
+    fn stored_sql(&self) -> &dyn StoredSql;
 
     /// Returns the text of a DDL `statement` with a schema name before each call in `calls`
     /// that `typer` gives a schema. A stored definition is read with no search path, so its
@@ -336,43 +304,6 @@ pub trait Dialect: Send + Sync + 'static {
         calls: &[WrittenCall],
         typer: &dyn DialectTyper,
     ) -> Result<String>;
-
-    /// The text to store for a `CREATE TABLE` whose AST the engine changed.
-    ///
-    /// SQLite prints the AST with [`format_rewritten_table_sql`]. PostgreSQL stores a user
-    /// table as the user's text, so it fails with 0A000 for a user table.
-    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String>;
-
-    /// Applies an `ALTER TABLE` change to the stored text of a table.
-    /// Returns [`StoredRewrite::ByEngine`] for SQLite text, which core changes itself.
-    /// In PostgreSQL, a user table with SQLite text is [`crate::LimboError::Corrupt`].
-    fn rewrite_stored_table_sql(
-        &self,
-        sql: &str,
-        change: &TableChange<'_>,
-    ) -> Result<StoredRewrite>;
-
-    /// Returns the text to store for a new index. SQLite stores `engine_sql`. PostgreSQL
-    /// stores the user's text for an index with expressions, such as `ON t (lower(a))`,
-    /// because the PostgreSQL parser cannot read the engine's printed expressions.
-    fn format_index_sql(
-        &self,
-        index: &CreateIndex<'_>,
-        engine_sql: String,
-        idx_name: &ast::Name,
-        tbl_name: &ast::Name,
-    ) -> Result<String>;
-
-    /// Parses the stored text of an index into its `CREATE INDEX` statement.
-    fn parse_index_sql(&self, sql: &str) -> Result<Option<Cmd>>;
-
-    /// Applies a table or column rename to the stored text of an index.
-    /// Returns [`StoredRewrite::ByEngine`] for SQLite text, which core renames itself.
-    fn rewrite_stored_index_sql(
-        &self,
-        sql: &str,
-        change: &TableChange<'_>,
-    ) -> Result<StoredRewrite>;
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
 
@@ -739,6 +670,31 @@ pub enum LimitOffsetEvaluation {
     /// checks each value, and NULL means no limit. Example: `LIMIT -1` is an error.
     ByDialect,
 }
+
+/// When and how frame offsets are computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOffsetEvaluation {
+    /// SQLite: again for each partition. The offset must be a constant number, 0 or more. RANGE
+    /// adds it or subtracts it.
+    EachPartition,
+    /// PostgreSQL: once, before the first row. The dialect checks the offset
+    /// ([NodeOp::FrameOffset]) and says which rows are inside a RANGE ([NodeOp::RangeBound]).
+    ByDialect,
+}
+
+/// When the arguments of a window function such as `last_value(x)` are computed. An aggregate with
+/// OVER computes its arguments for each row of the frame in all dialects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowArgumentEvaluation {
+    /// SQLite: for each row, also for a row that the function does not read. Example:
+    /// `last_value(abs(x)) OVER ()` fails when any row has the smallest integer.
+    EachRow,
+    /// PostgreSQL: only for the row that the function reads. Example: `last_value(1 / x) OVER ()`
+    /// fails only when the last row has 0. The dialect checks the counts of ntile and nth_value
+    /// ([NodeOp::Ntile], [NodeOp::NthValueCount]), and a NULL offset of lag or lead gives NULL.
+    WhenRead,
+}
+
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.
@@ -820,7 +776,7 @@ pub struct SchemaStateRow {
     pub values: Option<Vec<Value>>,
 }
 
-/// What [`Dialect::rewrite_stored_table_sql`] returns.
+/// What [`StoredSql::rewrite_stored_table_sql`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredRewrite {
     /// SQLite text. Core parses, changes and prints it itself.
@@ -858,8 +814,8 @@ pub fn format_table_sql(tbl_name: &QualifiedName, body: &CreateTableBody) -> Res
 }
 
 /// Formats the stored SQL of a `CREATE TABLE` that the engine rewrote, with
-/// [`Dialect::format_table_sql`] of `dialect`. This is the SQLite behavior of
-/// [`Dialect::format_rewritten_table_sql`].
+/// [`StoredSql::format_table_sql`] of `dialect`. This is the SQLite behavior of
+/// [`StoredSql::format_rewritten_table_sql`].
 pub fn format_rewritten_table_sql(
     dialect: &(impl Dialect + ?Sized),
     stmt: &Stmt,
@@ -869,7 +825,9 @@ pub fn format_rewritten_table_sql(
             "format_rewritten_table_sql requires CREATE TABLE".to_string(),
         ));
     };
-    dialect.format_table_sql(&stmt.to_string(), tbl_name, body)
+    dialect
+        .stored_sql()
+        .format_table_sql(&stmt.to_string(), tbl_name, body)
 }
 
 /// Recover persisted SQLite table SQL for schema replay.

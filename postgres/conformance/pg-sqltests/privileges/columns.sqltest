@@ -755,7 +755,6 @@ expect error {
     permission denied for table t
 }
 
-@compat-gap "syntax:window-function"
 test select-of-another-column-in-a-window-fails {
     CREATE ROLE cp_sel_window;
     CREATE TABLE t (id int PRIMARY KEY, s text, u text);
@@ -767,8 +766,6 @@ test select-of-another-column-in-a-window-fails {
 expect error {
     permission denied for table t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test select-self-join-checks-each-reference {
     CREATE ROLE cp_sel_self;

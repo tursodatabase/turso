@@ -6,7 +6,7 @@ use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, ConstraintIndexName, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView,
     CreateVirtualTable, Dialect, DropIndex, DropSequence, DropTable, DropTrigger, DropView,
-    SchemaStateRow, TableText,
+    SchemaStateRow, TableChange, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
@@ -114,19 +114,50 @@ impl Catalog for SqliteCatalog {
         resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
         dialect: &dyn Dialect,
     ) -> Result<()> {
-        schema.handle_schema_row(
-            row.kind,
-            row.name,
-            row.table_name,
-            row.root_page,
-            row.definition,
-            syms,
-            unbuilt,
-            resolve_attached_db,
-            dialect,
-        )
+        match row.kind {
+            // In the SQLite file format a `type='table'` row is a virtual table iff its
+            // root page is 0. Every other table row has a B-tree (MVCC uses negative
+            // logical ids, which are still B-tree tables), and its text is the
+            // definition of the table.
+            "table" => {
+                let sql = row.definition.expect("sql should be present for table");
+                if row.root_page == 0 {
+                    return schema.add_stored_virtual_table(row.name, sql, syms, dialect);
+                }
+                let table = dialect
+                    .stored_sql()
+                    .parse_table_sql(schema, sql, row.root_page)?;
+                schema.add_stored_table(table, row.name, row.root_page, unbuilt)
+            }
+            "index" => {
+                unbuilt.add_stored_index(row.name, row.table_name, row.root_page, row.definition);
+                Ok(())
+            }
+            "trigger" => {
+                let sql = row.definition.expect("sql should be present for trigger");
+                // The schema refuses a row whose text gives no CREATE TRIGGER statement.
+                let statement = match crate::dialect::parse_statement(dialect, sql) {
+                    Ok(Some(ast::Cmd::Stmt(statement))) => Some(statement),
+                    _ => None,
+                };
+                schema.add_stored_trigger(row.name, sql, statement, resolve_attached_db)
+            }
+            "view" => {
+                let sql = row.definition.expect("sql should be present for view");
+                // A view whose text gives no statement stays in the schema as a broken
+                // view, so the parse error is not an error of the load.
+                let statement = match crate::dialect::parse_statement(dialect, sql) {
+                    Ok(Some(ast::Cmd::Stmt(statement))) => Some(statement),
+                    _ => None,
+                };
+                schema.add_stored_view(row.name, row.root_page, sql, statement, unbuilt)
+            }
+            // The schema has no object for any other kind of row.
+            _ => Ok(()),
+        }
     }
 
+    /// Builds each index from the text of its row, which `dialect` reads.
     fn build_views_and_indexes(
         &self,
         schema: &mut Schema,
@@ -136,7 +167,14 @@ impl Catalog for SqliteCatalog {
         mvcc_enabled: bool,
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
-        schema.populate_views_then_indices(dialect, syms, unbuilt, mvcc_enabled, bind)
+        schema.populate_views_then_indices(
+            dialect,
+            syms,
+            unbuilt,
+            &|sql| dialect.stored_sql().parse_index_sql(sql),
+            mvcc_enabled,
+            bind,
+        )
     }
 
     /// SQLite saves only the SQL text of an expression, and never a tree. So the answer
@@ -149,6 +187,41 @@ impl Catalog for SqliteCatalog {
         _expression: SchemaExpression<'_>,
     ) -> Option<ast::Expr> {
         None
+    }
+
+    /// The definition is the text that `dialect` wrote, and `dialect` changes it.
+    fn change_table_definition(
+        &self,
+        dialect: &dyn Dialect,
+        table: &mut BTreeTable,
+        change: &TableChange<'_>,
+    ) -> Result<()> {
+        table.rewrite_dialect_sql(dialect, change)
+    }
+
+    /// Parses the text that `dialect` wrote for the table.
+    fn own_definition_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+    ) -> Result<Option<BTreeTable>> {
+        table.read_dialect_sql(dialect, schema)
+    }
+
+    /// Parses the text of the row of the table.
+    fn table_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored_name: &str,
+    ) -> Result<BTreeTable> {
+        dialect.stored_sql().parse_table_sql(
+            schema,
+            &table.stored_sql_as(stored_name),
+            table.root_page,
+        )
     }
 
     /// Builds each object from the text of its row, which the dialect of `connection`
@@ -321,13 +394,21 @@ fn table_sql(
     };
     match table.text {
         TableText::FromSelect(sql) => Ok(sql.to_string()),
-        TableText::Rewritten => dialect.format_rewritten_table_sql(&ast::Stmt::CreateTable {
-            temporary: table.temporary,
-            if_not_exists: table.if_not_exists,
-            tbl_name: name_in_sql,
-            body: table.body.clone(),
-        }),
-        TableText::Statement(input) => dialect.format_table_sql(input, &name_in_sql, table.body),
+        TableText::Rewritten => {
+            dialect
+                .stored_sql()
+                .format_rewritten_table_sql(&ast::Stmt::CreateTable {
+                    temporary: table.temporary,
+                    if_not_exists: table.if_not_exists,
+                    tbl_name: name_in_sql,
+                    body: table.body.clone(),
+                })
+        }
+        TableText::Statement(input) => {
+            dialect
+                .stored_sql()
+                .format_table_sql(input, &name_in_sql, table.body)
+        }
     }
 }
 
@@ -352,6 +433,7 @@ fn emit_create_index_row(
     let sql = resolver
         .catalog
         .dialect
+        .stored_sql()
         .format_index_sql(index, sql, &idx_name, &tbl_name)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
@@ -1156,6 +1238,52 @@ fn emit_create_virtual_table_row(
         0,
         Some(table.sql.to_string()),
     )
+}
+
+/// Writes the row of the new table `sqlite_stat1`, whose root page is in `root_reg`.
+/// Returns the table for a cursor that the statement opens on `root_reg`: the root page
+/// of the returned table is 0, because no page has a number at this time.
+///
+/// `sqlite_stat1` is a table of SQLite in a database of each dialect, and sqlite3 reads
+/// its row. So the row has the text that SQLite writes for it.
+pub(crate) fn emit_create_sqlite_stat1_row(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    database_id: usize,
+    root_reg: usize,
+) -> Result<BTreeTable> {
+    let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
+    let table = engine_table_before_load(resolver, database_id, sql)?;
+    let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
+    emit_schema_entry(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        None,
+        SchemaEntryType::Table,
+        "sqlite_stat1",
+        "sqlite_stat1",
+        root_reg,
+        Some(sql.to_string()),
+    )?;
+    Ok(table)
+}
+
+/// A table that the engine makes for itself, built from the text `sql` of the row that
+/// the same statement writes for it. The statement needs the table for a cursor before
+/// a load reads the row. The root page of the table is 0.
+fn engine_table_before_load(
+    resolver: &Resolver,
+    database_id: usize,
+    sql: &str,
+) -> Result<BTreeTable> {
+    resolver.with_schema(database_id, |schema| {
+        resolver
+            .catalog
+            .dialect
+            .stored_sql()
+            .parse_table_sql(schema, sql, 0)
+    })
 }
 
 /// Opens `sqlite_schema` of the given database for writing and returns the

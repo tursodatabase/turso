@@ -1,11 +1,12 @@
 mod sqlite_schema_alter_rows;
+pub(crate) mod sqlite_schema_alter_text;
 mod sqlite_schema_rows;
 
 pub use sqlite_schema_rows::SqliteCatalog;
 pub(crate) use sqlite_schema_rows::{
-    alloc_sqlite_schema_cursor, emit_delete_sequence_backing_table_row,
-    emit_open_sqlite_schema_cursor, emit_schema_entry, open_sqlite_schema_for_write,
-    SchemaEntryType,
+    alloc_sqlite_schema_cursor, emit_create_sqlite_stat1_row,
+    emit_delete_sequence_backing_table_row, emit_open_sqlite_schema_cursor, emit_schema_entry,
+    open_sqlite_schema_for_write, SchemaEntryType,
 };
 
 use crate::dialect::{

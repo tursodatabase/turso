@@ -2,7 +2,8 @@
 
 use super::{
     CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
-    LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
+    FrameOffsetEvaluation, LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
+    WindowArgumentEvaluation,
 };
 use crate::namespace::NamespaceId;
 
@@ -77,6 +78,11 @@ pub struct NameFacts {
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
+
+    /// Is a mistake in the WINDOW clause an error when no call uses the window? These fail in
+    /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
+    /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
+    pub checks_window_clause: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -102,6 +108,14 @@ pub struct QueryFacts {
     /// which use of a parameter types it. Example: `SELECT 1 LIMIT nope1 OFFSET nope2` names
     /// `nope2` in PostgreSQL and `nope1` in SQLite.
     pub binds_offset_before_limit: bool,
+
+    /// How to compute a frame offset, such as the 2 in `ROWS 2 PRECEDING`. PostgreSQL allows
+    /// `RANGE '1 day' PRECEDING` on a date. SQLite allows only numbers.
+    pub frame_offset_evaluation: FrameOffsetEvaluation,
+
+    /// When the arguments of a window function are computed. Example: with 0, 1 and 2 in `a`,
+    /// `last_value(1 / a) OVER ()` divides by zero only if it is computed for each row.
+    pub window_argument_evaluation: WindowArgumentEvaluation,
 
     /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
     /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
@@ -291,12 +305,15 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
+        checks_window_clause: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
         binds_offset_before_limit: false,
+        frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
+        window_argument_evaluation: WindowArgumentEvaluation::EachRow,
         rejects_scalar_subquery_with_several_rows: false,
     },
     values: ValueFacts {

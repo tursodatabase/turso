@@ -10,9 +10,9 @@ use turso_core::ast;
 use turso_core::dialect::{
     AggregateRequest, AssignTarget, BinaryExprSide, CallResolution, CallTarget, DeclaredType,
     DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc, DialectTableFunc,
-    DialectTyper, DomainConstraints, ExprClauseKind, ForeignKeyComparison, FunctionProperties,
-    HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily, ResultListUse,
-    ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
+    FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
+    ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -372,6 +372,10 @@ impl DialectTyper for PgTyper {
         }
     }
 
+    fn window_func(&self, function: ast::FunctionId) -> Result<DialectWindowFunc> {
+        crate::runtime::window_func(self, function)
+    }
+
     fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
         crate::runtime::set_code(self, function)
     }
@@ -659,6 +663,15 @@ impl StatementTyper for PgStatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution> {
         self.0.resolve_call(call, context)
+    }
+
+    fn window_frame(
+        &mut self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.window_frame(frame, order_by, context)
     }
 
     fn enter_sql_body(&mut self, function: ast::FunctionId) {

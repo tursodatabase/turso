@@ -1756,9 +1756,6 @@ fn test_postgres_check_constraint(db: TempDatabase) {
 }
 
 // ==================== WINDOW FUNCTIONS ====================
-//
-// FIXME(pg-typer-hooks): window calls fail with 0A000 until the typer types them. Each test
-// keeps PostgreSQL 18.7's answer, to assert in place of the refusal then.
 
 /// The SQLSTATE of the error of `sql`, from its prepare or from its run.
 fn sqlstate_of(conn: &turso_pg::Connection, sql: &str) -> String {
@@ -1789,13 +1786,12 @@ fn values_10_20_30(conn: &turso_pg::Connection) {
 fn test_postgres_window_count_over(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|2, eng|2, sales|1.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT dept, COUNT(*) OVER (PARTITION BY dept) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["eng|2", "eng|2", "sales|1"]
     );
 }
 
@@ -1803,13 +1799,12 @@ fn test_postgres_window_count_over(db: TempDatabase) {
 fn test_postgres_window_sum_partition(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|100|300, eng|200|300, sales|150|150.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT dept, salary, SUM(salary) OVER (PARTITION BY dept) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["eng|100|300", "eng|200|300", "sales|150|150"]
     );
 }
 
@@ -1817,14 +1812,13 @@ fn test_postgres_window_sum_partition(db: TempDatabase) {
 fn test_postgres_window_min_max_over(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|100|100|200, eng|200|100|200, sales|150|150|150.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT dept, salary, MIN(salary) OVER (PARTITION BY dept), \
              MAX(salary) OVER (PARTITION BY dept) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["eng|100|100|200", "eng|200|100|200", "sales|150|150|150"]
     );
 }
 
@@ -1832,13 +1826,12 @@ fn test_postgres_window_min_max_over(db: TempDatabase) {
 fn test_postgres_window_sum_order_by(db: TempDatabase) {
     let conn = db.connect_postgres();
     values_10_20_30(&conn);
-    // PostgreSQL 18.7: 10|10, 20|30, 30|60.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT val, SUM(val) OVER (ORDER BY id) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["10|10", "20|30", "30|60"]
     );
 }
 
@@ -1846,10 +1839,9 @@ fn test_postgres_window_sum_order_by(db: TempDatabase) {
 fn test_postgres_window_empty_over(db: TempDatabase) {
     let conn = db.connect_postgres();
     values_10_20_30(&conn);
-    // PostgreSQL 18.7: 10|60, 20|60, 30|60.
     assert_eq!(
-        sqlstate_of(&conn, "SELECT val, SUM(val) OVER () FROM t ORDER BY id"),
-        "0A000"
+        rows_of(&conn, "SELECT val, SUM(val) OVER () FROM t ORDER BY id"),
+        ["10|60", "20|60", "30|60"]
     );
 }
 
@@ -1857,19 +1849,23 @@ fn test_postgres_window_empty_over(db: TempDatabase) {
 fn test_postgres_window_avg_partition(db: TempDatabase) {
     let conn = db.connect_postgres();
     salaries(&conn);
-    // PostgreSQL 18.7: eng|150.0000000000000000 (twice), sales|150.0000000000000000.
+    // The cast gives us readable text. Without it we get the stored bytes of the numeric.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
-            "SELECT dept, AVG(salary) OVER (PARTITION BY dept) FROM t ORDER BY id"
+            "SELECT dept, (AVG(salary) OVER (PARTITION BY dept))::text FROM t ORDER BY id"
         ),
-        "0A000"
+        [
+            "eng|150.0000000000000000",
+            "eng|150.0000000000000000",
+            "sales|150.0000000000000000"
+        ]
     );
 }
 
 // PostgreSQL rejects `1e308::float8 * 10` as an overflow, so the rows are
 // written with 'Infinity'::float8. A frame with both positive and negative
-// infinity produces NaN.
+// infinity produces NaN. The casts give the text of each float8 value.
 #[turso_macros::test(mvcc)]
 fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -1880,24 +1876,37 @@ fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db:
     )
     .unwrap();
 
-    // PostgreSQL 18.7: 1|Infinity, 2|1, 3|2, 4|4, 5|-Infinity, 6|Infinity, 7|8.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
-            "SELECT n, avg(x) OVER (ORDER BY n ROWS BETWEEN CURRENT ROW AND CURRENT ROW) \
+            "SELECT n, (avg(x) OVER (ORDER BY n ROWS BETWEEN CURRENT ROW AND CURRENT ROW))::text \
              FROM t ORDER BY n",
         ),
-        "0A000"
+        [
+            "1|Infinity",
+            "2|1",
+            "3|2",
+            "4|4",
+            "5|-Infinity",
+            "6|Infinity",
+            "7|8"
+        ]
     );
-    // PostgreSQL 18.7: 1|Infinity|Infinity, 2|Infinity|Infinity, 3|3|1.5, 4|6|3,
-    // 5|-Infinity|-Infinity, 6|NaN|NaN, 7|Infinity|Infinity.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
-            "SELECT n, sum(x) OVER w, avg(x) OVER w FROM t \
+            "SELECT n, (sum(x) OVER w)::text, (avg(x) OVER w)::text FROM t \
              WINDOW w AS (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY n",
         ),
-        "0A000"
+        [
+            "1|Infinity|Infinity",
+            "2|Infinity|Infinity",
+            "3|3|1.5",
+            "4|6|3",
+            "5|-Infinity|-Infinity",
+            "6|NaN|NaN",
+            "7|Infinity|Infinity"
+        ]
     );
 }
 
@@ -2903,13 +2912,12 @@ fn test_postgres_window_order_by_nulls_first_last(db: TempDatabase) {
 
     // ROW_NUMBER() OVER (ORDER BY v NULLS LAST) ranks NULL last within the
     // window's own ordering, independent of the query's outer ORDER BY.
-    // PostgreSQL 18.7: 1|2, 2|3, 3|1. tursopg refuses the window call.
     assert_eq!(
-        sqlstate_of(
+        rows_of(
             &conn,
             "SELECT id, ROW_NUMBER() OVER (ORDER BY v NULLS LAST) FROM t ORDER BY id"
         ),
-        "0A000"
+        ["1|2", "2|3", "3|1"]
     );
 }
 

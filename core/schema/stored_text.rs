@@ -4,12 +4,39 @@
 
 use super::{
     mangle_name, quote_ident, BTreeTable, Column, ConstraintPlacement, ForeignKey, GeneratedType,
-    UniqueSet,
+    Schema, UniqueSet,
 };
 use crate::alloc::*;
 use crate::ast::{self, Name, RefAct, ResolveType, SortOrder};
 use crate::translate::collate::TextCollation;
 use crate::{turso_assert, Result};
+
+/// What the dialect of a table stores as the definition of the table, in the
+/// place of the text that the engine prints. `ALTER TABLE` changes it. Other
+/// code carries the value and cannot read it: only this module can.
+// FIXME(pg-stored-text): keep the definition in the frontend's own state (needs the
+// FIXME(pg-schema-load) order). Then delete this type, `stored_sql_as`,
+// `rewrite_dialect_sql`, `read_dialect_sql` and the `stored_definition` fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredDefinition(Option<Arc<str>>);
+
+impl StoredDefinition {
+    /// The dialect stores nothing of its own: the engine prints the text of the
+    /// table ([`BTreeTable::to_sql_as`]).
+    pub fn printed_by_engine() -> Self {
+        Self(None)
+    }
+
+    /// The dialect wrote the text `sql` for the table, in its own syntax.
+    pub fn dialect_text(sql: impl Into<Arc<str>>) -> Self {
+        Self(Some(sql.into()))
+    }
+
+    /// Says if the dialect wrote the text of the table.
+    pub(crate) fn is_dialect_text(&self) -> bool {
+        self.0.is_some()
+    }
+}
 
 impl BTreeTable {
     /// Reconstruct the SQL for the table.
@@ -23,30 +50,49 @@ impl BTreeTable {
 
     /// The table's stored text: the dialect's text, or else the engine's text under `name`.
     pub(crate) fn stored_sql_as(&self, name: &str) -> String {
-        match &self.dialect_sql {
+        match &self.stored_definition.0 {
             Some(sql) => sql.to_string(),
             None => self.to_sql_as(name),
         }
     }
 
-    /// Applies `change` to [`BTreeTable::dialect_sql`] when `dialect` wrote it.
-    // FIXME(pg-stored-text): goes with [`BTreeTable::dialect_sql`].
+    /// Applies `change` to [`BTreeTable::stored_definition`] when `dialect` wrote it.
+    // FIXME(pg-stored-text): goes with [`StoredDefinition`].
     pub(crate) fn rewrite_dialect_sql(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         change: &crate::dialect::TableChange<'_>,
     ) -> Result<()> {
-        let Some(sql) = &self.dialect_sql else {
+        let Some(sql) = &self.stored_definition.0 else {
             return Ok(());
         };
-        match dialect.rewrite_stored_table_sql(sql, change)? {
-            crate::dialect::StoredRewrite::Text(sql) => self.dialect_sql = Some(sql.into()),
+        match dialect.stored_sql().rewrite_stored_table_sql(sql, change)? {
+            crate::dialect::StoredRewrite::Text(sql) => {
+                self.stored_definition = StoredDefinition::dialect_text(sql);
+            }
             crate::dialect::StoredRewrite::Unchanged => {}
             crate::dialect::StoredRewrite::ByEngine => crate::turso_assert_unreachable!(
                 "a table with dialect text was rewritten as engine text"
             ),
         }
         Ok(())
+    }
+
+    /// The table as a load of the text that `dialect` wrote reads it. None when the
+    /// engine prints the text.
+    // FIXME(pg-stored-text): goes with [`StoredDefinition`].
+    pub(crate) fn read_dialect_sql(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        schema: &Schema,
+    ) -> Result<Option<BTreeTable>> {
+        let Some(sql) = &self.stored_definition.0 else {
+            return Ok(None);
+        };
+        dialect
+            .stored_sql()
+            .parse_table_sql(schema, sql, self.root_page)
+            .map(Some)
     }
 
     /// The `CREATE TABLE` text of the table under `name`: the mangled name

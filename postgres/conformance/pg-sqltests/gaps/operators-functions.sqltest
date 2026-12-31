@@ -545,17 +545,12 @@ expect {
 
 # B-73: count(*) OVER ()
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "syntax:window-function"
 test count-over {
     SELECT id, count(*) OVER () FROM t ORDER BY id LIMIT 2;
 }
 expect {
     1|4
     2|4
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 # B-74: string_agg ORDER BY

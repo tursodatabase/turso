@@ -1,0 +1,32 @@
+# In `rank() OVER w IN (SELECT ...)`, the rank must be computed before the IN.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t(id, x);
+    INSERT INTO t VALUES (1, 1), (2, 1), (3, 2);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (2), (9);
+}
+
+@setup rows
+test window-call-before-in-subquery {
+    SELECT id, rank() OVER (ORDER BY id) IN (SELECT k FROM u),
+           sum(id) OVER (PARTITION BY x) NOT IN (SELECT k + 1 FROM u)
+    FROM t ORDER BY id;
+}
+expect {
+    1|0|0
+    2|1|0
+    3|0|0
+}
+
+@setup rows
+test window-call-before-in-subquery-in-order-by {
+    SELECT id FROM t ORDER BY rank() OVER (ORDER BY id) IN (SELECT k FROM u), id;
+}
+expect {
+    1
+    3
+    2
+}

@@ -909,7 +909,7 @@ pub(super) fn translate_alter_table(
                 statement: input,
                 names: stored_names,
             };
-            rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?;
+            change_table_definition(&mut btree, resolver, database_id, &stored_change)?;
             let cmd_context = CmdContext::new(connection, resolver, database_id);
             resolver.catalog.dialect.catalog().emit(
                 program,
@@ -954,7 +954,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     table: btree.name.key(),
                     column_index: dropped_index,
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1200,7 +1200,7 @@ pub(super) fn translate_alter_table(
                 names: stored_names,
             };
             if let Some(read) =
-                rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?
+                change_table_definition(&mut btree, resolver, database_id, &stored_change)?
             {
                 // Use the DEFAULT as a reload of the new text reads it, so that the schema
                 // binds the same expression now and after a reload.
@@ -1247,7 +1247,7 @@ pub(super) fn translate_alter_table(
                     column,
                     check_constraints: btree.check_constraints.to_vec(),
                     foreign_keys: btree.foreign_keys.to_vec(),
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1388,7 +1388,7 @@ pub(super) fn translate_alter_table(
 
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
-                    if btree.dialect_sql.is_some() {
+                    if btree.stored_definition.is_dialect_text() {
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -1937,23 +1937,21 @@ pub(super) fn translate_alter_table(
     Ok(())
 }
 
-/// Applies `change` to the stored text of `btree`. For dialect text, also parses the
-/// new text as a reopen would, and fails the statement if that fails.
-fn rewrite_stored_sql(
+/// Applies `change` to the definition that the catalog keeps for `btree`. When the
+/// catalog keeps one, also reads the new definition as a reopen would, and fails the
+/// statement if that fails.
+fn change_table_definition(
     btree: &mut BTreeTable,
     resolver: &Resolver,
     database_id: usize,
     change: &TableChange<'_>,
 ) -> Result<Option<BTreeTable>> {
     let dialect = resolver.catalog.dialect.as_ref();
-    btree.rewrite_dialect_sql(dialect, change)?;
-    let Some(sql) = &btree.dialect_sql else {
-        return Ok(None);
-    };
-    let read = resolver.with_schema(database_id, |schema| {
-        dialect.parse_table_sql(schema, sql, btree.root_page)
-    })?;
-    Ok(Some(read))
+    let catalog = dialect.catalog();
+    catalog.change_table_definition(dialect, btree, change)?;
+    resolver.with_schema(database_id, |schema| {
+        catalog.own_definition_as_loaded(dialect, schema, btree)
+    })
 }
 
 /// Translates `ALTER COLUMN ... SET/DROP DEFAULT` and `SET/DROP NOT NULL`. SET NOT NULL
@@ -1997,7 +1995,8 @@ fn translate_change_column(
         statement: &statement,
         names: stored_names,
     };
-    let Some(read) = rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)? else {
+    let Some(read) = change_table_definition(&mut btree, resolver, database_id, &stored_change)?
+    else {
         return Err(LimboError::NotSupported(
             "ALTER COLUMN of a table that has no stored text of the dialect".to_string(),
         ));
@@ -2046,7 +2045,7 @@ fn translate_change_column(
             column,
             check_constraints: btree.check_constraints.to_vec(),
             foreign_keys: btree.foreign_keys.to_vec(),
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2209,7 +2208,7 @@ fn translate_add_constraint(
         }
     }
     // The schema gets the constraints as a load of the new table SQL reads them
-    // (`Schema::handle_schema_row`). Then the schema does not change at the
+    // (`Catalog::add_stored_row`). Then the schema does not change at the
     // next load. The load parses the SQL and then resolves the types. When it
     // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
     // the rowid.
@@ -2218,14 +2217,12 @@ fn translate_add_constraint(
         statement: &statement,
         names: stored_names,
     };
-    btree.rewrite_dialect_sql(resolver.catalog.dialect.as_ref(), &stored_change)?;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let catalog = dialect.catalog();
+    catalog.change_table_definition(dialect, &mut btree, &stored_change)?;
     let stored_table_name = resolver.mangle_name(namespace, btree.name.as_str());
-    let table_sql = btree.stored_sql_as(&stored_table_name);
     let loaded = resolver.with_schema(database_id, |schema| {
-        resolver
-            .catalog
-            .dialect
-            .parse_table_sql(schema, &table_sql, btree.root_page)
+        catalog.table_as_loaded(dialect, schema, &btree, &stored_table_name)
     })?;
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -2258,7 +2255,7 @@ fn translate_add_constraint(
             foreign_keys: loaded.foreign_keys,
             check_constraints: loaded.check_constraints,
             automatic_index: automatic_index_data,
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2309,11 +2306,10 @@ fn emit_unique_index_of_added_set(
     // load reads them. In that list, a PRIMARY KEY that becomes the rowid
     // because of its type is still a constraint.
     let stored_table_name = resolver.mangle_name(namespace, table.name.as_str());
-    let table_sql = table.stored_sql_as(&stored_table_name);
-    let loaded = resolver
-        .catalog
-        .dialect
-        .parse_table_sql(schema, &table_sql, table.root_page)?;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let loaded = dialect
+        .catalog()
+        .table_as_loaded(dialect, schema, table, &stored_table_name)?;
     if loaded
         .unique_sets
         .iter()

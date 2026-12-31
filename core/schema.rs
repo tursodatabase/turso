@@ -207,7 +207,7 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
-mod stored_text;
+pub mod stored_text;
 pub mod view;
 
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
@@ -254,8 +254,8 @@ impl SchemaRowsPart {
     }
 }
 
-/// The indexes and views that [`Schema::handle_schema_row`] met in the schema
-/// rows. They are built after all rows are read, by
+/// The indexes and views that the catalog met in the schema rows. They are built
+/// after all rows are read, by
 /// [`Schema::populate_views_then_indices`].
 #[derive(Clone)]
 pub struct UnbuiltViewsAndIndexes {
@@ -272,6 +272,66 @@ impl Default for UnbuiltViewsAndIndexes {
             from_sql_indexes: crate::alloc::vec![],
             automatic_indices: HashMap::default(),
             views: UnbuiltViews::default(),
+        }
+    }
+}
+
+impl UnbuiltViewsAndIndexes {
+    /// Notes the index of the `sqlite_schema` row with the name `name`, on the table
+    /// `table_name`, with the root page `root_page`. `sql` is the `CREATE INDEX`
+    /// statement of the row. It is None for an automatic index, which a PRIMARY KEY or
+    /// a UNIQUE constraint of the table describes.
+    pub(crate) fn add_stored_index(
+        &mut self,
+        name: &str,
+        table_name: &str,
+        root_page: i64,
+        sql: Option<&str>,
+    ) {
+        match sql {
+            Some(sql) => {
+                self.from_sql_indexes.push(UnparsedFromSqlIndex {
+                    table_name: table_name.to_string(),
+                    root_page,
+                    sql: sql.to_string(),
+                });
+            }
+            None => {
+                // Automatic index on primary key and/or unique constraint, e.g.
+                // table|foo|foo|2|CREATE TABLE foo (a text PRIMARY KEY, b)
+                // index|sqlite_autoindex_foo_1|foo|3|
+                let index_name = name.to_string();
+                let table_name = table_name.to_string();
+
+                // Check if this is an index for a DBSP state table
+                if table_name.starts_with(DBSP_TABLE_PREFIX) {
+                    // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
+                    let suffix = table_name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
+
+                    // Parse version and view name (format: "<version>_<viewname>")
+                    if let Some(underscore_pos) = suffix.find('_') {
+                        let version_str = &suffix[..underscore_pos];
+                        let view_name = &suffix[underscore_pos + 1..];
+
+                        // Record the root regardless of version, for the same reason
+                        // as [Schema::add_stored_table] does for the state table's root.
+                        if version_str.parse::<u32>().is_ok() {
+                            self.views
+                                .dbsp_state_index_roots
+                                .insert(view_name.to_string(), root_page);
+                        }
+                    }
+                } else {
+                    match self.automatic_indices.entry(table_name) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(vec![(index_name, root_page)]);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            e.get_mut().push((index_name, root_page));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2436,12 +2496,14 @@ impl Schema {
 
     /// Populate indices parsed from the schema.
     /// from_sql_indexes: indices explicitly created with CREATE INDEX
+    /// read_index_sql: how the catalog reads the text of such an index into its statement
     /// automatic_indices: indices created automatically for primary key and unique constraints
     pub fn populate_indices(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         syms: &SymbolTable,
         from_sql_indexes: Vec<UnparsedFromSqlIndex>,
+        read_index_sql: &dyn Fn(&str) -> Result<Option<Cmd>>,
         automatic_indices: HashMap<String, Vec<(String, i64)>>,
         mvcc_enabled: bool,
     ) -> Result<()> {
@@ -2586,10 +2648,10 @@ impl Schema {
                     unparsed_sql_from_index.sql
                 ))
             })?;
-            let mut index = Index::from_sql(
+            let mut index = Index::from_statement(
                 dialect,
                 syms,
-                &unparsed_sql_from_index.sql,
+                read_index_sql(&unparsed_sql_from_index.sql)?,
                 unparsed_sql_from_index.root_page,
                 table.as_ref(),
                 self,
@@ -2811,7 +2873,7 @@ impl Schema {
                 has_generated_columns,
                 logical_to_physical_map,
                 schema_order: None,
-                dialect_sql: None,
+                stored_definition: stored_text::StoredDefinition::printed_by_engine(),
                 constraint_index_name: ConstraintIndexName::TableAndNumber,
                 column_dependencies: Default::default(),
             })));
@@ -2926,7 +2988,8 @@ impl Schema {
     }
 
     /// Populate materialized views and then indices from rows collected while
-    /// loading or reparsing `sqlite_schema`. Refuses a schema with custom types.
+    /// loading or reparsing `sqlite_schema`. `read_index_sql` reads the text of a
+    /// `CREATE INDEX` row into its statement. Refuses a schema with custom types.
     /// Then binds the stored expressions, with `bind` as the kind of error. With None, a
     /// later load step binds them.
     ///
@@ -2940,6 +3003,7 @@ impl Schema {
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
         unbuilt: UnbuiltViewsAndIndexes,
+        read_index_sql: &dyn Fn(&str) -> Result<Option<Cmd>>,
         mvcc_enabled: bool,
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
@@ -2963,6 +3027,7 @@ impl Schema {
                 &**dialect,
                 syms,
                 from_sql_indexes,
+                read_index_sql,
                 automatic_indices,
                 mvcc_enabled,
             )?;
@@ -2972,6 +3037,7 @@ impl Schema {
                 &**dialect,
                 syms,
                 from_sql_indexes,
+                read_index_sql,
                 automatic_indices,
                 mvcc_enabled,
             )?;
@@ -3597,264 +3663,212 @@ impl Schema {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub fn handle_schema_row(
+    /// Adds the view of the `sqlite_schema` row with the name `name` and the root page
+    /// `root_page`. `sql` is the text of the row, which the view keeps. `statement` is
+    /// the statement that the catalog read from it, or None if the text gives no
+    /// statement. A materialized view, and a view that waits for the names of the
+    /// namespaces, goes to `unbuilt`.
+    pub(crate) fn add_stored_view(
         &mut self,
-        ty: &str,
         name: &str,
-        table_name: &str,
         root_page: i64,
-        maybe_sql: Option<&str>,
-        syms: &SymbolTable,
+        sql: &str,
+        statement: Option<Stmt>,
         unbuilt: &mut UnbuiltViewsAndIndexes,
-        // Resolves an attached database name (case-insensitive) to its
-        // connection-local database id. Used when reparsing temp trigger
-        // SQL that qualifies its target with an attached db name like
-        // `CREATE TEMP TRIGGER tr ON aux.x ...`. Callers without a
-        // connection (tests, offline schema loading) can pass
-        // `&|_| None`; unresolvable names become `Some(INVALID_DB_ID)`
-        // so the trigger never fires against a real db.
-        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
-        dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         let rules = self.ident_rules;
-        match ty {
-            "table" => {
-                let sql = maybe_sql.expect("sql should be present for table");
-                // In the SQLite file format a `type='table'` row describes a
-                // virtual table iff its rootpage is 0: virtual tables have no
-                // B-tree, while every real table stores a nonzero root (MVCC
-                // uses negative logical ids, which are still B-tree tables).
-                // Classify on the root page before touching the SQL text so
-                // only the B-tree arm needs to parse the row's stored SQL.
-                if root_page == 0 {
-                    let create_vtab = match crate::dialect::parse_statement(dialect, sql)? {
-                        Some(Cmd::Stmt(Stmt::CreateVirtualTable(create_vtab))) => create_vtab,
-                        other => {
-                            return Err(LimboError::Corrupt(format!(
-                                "sqlite_schema table row {name} with root page 0 has unexpected SQL {sql:?}: parsed as {other:?}"
-                            )));
-                        }
-                    };
+        let (namespace, view_name) = self.demangle_name(name);
+        let view_name = view_name.to_string();
+        if !namespace.is_root() {
+            self.add_namespace_of_object(namespace);
+        }
 
-                    // a virtual table is found in the sqlite_schema, but it's no
-                    // longer in the in-memory schema. We need to recreate it if
-                    // the module is loaded in the symbol table.
-                    let vtab = if let Some(vtab) = syms.vtabs.get(name) {
-                        vtab.clone()
-                    } else {
-                        // Like SQLite, the module receives the argument text exactly
-                        // as written, the same as when the table was created.
-                        let args = create_vtab
-                            .args
-                            .into_iter()
-                            .map(crate::Value::from_text)
-                            .collect();
-                        crate::VirtualTable::table(
-                            dialect,
-                            Some(name),
-                            create_vtab.module_name.as_str(),
-                            args,
-                            syms,
-                        )?
-                    };
-                    self.add_virtual_table(NamespaceId::ROOT, vtab)?;
-                } else {
-                    let table = dialect.parse_table_sql(self, sql, root_page)?;
-                    self.add_stored_table(table, name, root_page, unbuilt)?;
-                }
+        let Some(statement) = statement else {
+            // Tolerate view rows whose stored SQL no longer parses
+            // (e.g. older versions wrote view column lists without
+            // identifier quoting). The database stays usable; the
+            // name is tracked so DROP VIEW can remove the row.
+            tracing::warn!(
+                "view '{view_name}' has unparseable SQL in sqlite_schema; \
+                 it is unavailable but can be removed with DROP VIEW: {sql}"
+            );
+            self.namespace_mut(namespace)
+                .view_maps_mut()
+                .broken_views
+                .insert(view_name);
+            return Ok(());
+        };
+        match statement {
+            Stmt::CreateMaterializedView { .. } => {
+                // The view is built in a later pass, when the
+                // root pages of its hidden state tables are known.
+                // Its key is the row's name, namespace and all,
+                // normalized as the keys of its state tables are:
+                // the row keeps the case that CREATE gave the name.
+                unbuilt.views.view_info.insert(
+                    normalize_ident(rules, name),
+                    (namespace, sql.to_string(), root_page),
+                );
             }
-            "index" => {
-                match maybe_sql {
-                    Some(sql) => {
-                        unbuilt.from_sql_indexes.push(UnparsedFromSqlIndex {
-                            table_name: table_name.to_string(),
-                            root_page,
-                            sql: sql.to_string(),
-                        });
-                    }
-                    None => {
-                        // Automatic index on primary key and/or unique constraint, e.g.
-                        // table|foo|foo|2|CREATE TABLE foo (a text PRIMARY KEY, b)
-                        // index|sqlite_autoindex_foo_1|foo|3|
-                        let index_name = name.to_string();
-                        let table_name = table_name.to_string();
-
-                        // Check if this is an index for a DBSP state table
-                        if table_name.starts_with(DBSP_TABLE_PREFIX) {
-                            // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
-                            let suffix = table_name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
-
-                            // Parse version and view name (format: "<version>_<viewname>")
-                            if let Some(underscore_pos) = suffix.find('_') {
-                                let version_str = &suffix[..underscore_pos];
-                                let view_name = &suffix[underscore_pos + 1..];
-
-                                // Record the root regardless of version, for the
-                                // same reason as the state table's own root above.
-                                if version_str.parse::<u32>().is_ok() {
-                                    unbuilt
-                                        .views
-                                        .dbsp_state_index_roots
-                                        .insert(view_name.to_string(), root_page);
-                                }
-                            }
-                        } else {
-                            match unbuilt.automatic_indices.entry(table_name) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    e.insert(vec![(index_name, root_page)]);
-                                }
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    e.get_mut().push((index_name, root_page));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            "view" => {
-                use crate::ast::{Cmd, Stmt};
-
-                let sql = maybe_sql.expect("sql should be present for view");
-                let (namespace, view_name) = self.demangle_name(name);
-                let view_name = view_name.to_string();
-                if !namespace.is_root() {
-                    self.add_namespace_of_object(namespace);
-                }
-
-                // Parse the SQL to determine if it's a regular or materialized view
-                let parsed = crate::dialect::parse_statement(dialect, sql);
-                if !matches!(&parsed, Ok(Some(Cmd::Stmt(_)))) {
-                    // Tolerate view rows whose stored SQL no longer parses
-                    // (e.g. older versions wrote view column lists without
-                    // identifier quoting). The database stays usable; the
-                    // name is tracked so DROP VIEW can remove the row.
-                    tracing::warn!(
-                        "view '{view_name}' has unparseable SQL in sqlite_schema; \
-                         it is unavailable but can be removed with DROP VIEW: {sql}"
+            Stmt::CreateView {
+                view_name: _,
+                columns: column_names,
+                select,
+                ..
+            } => {
+                if !self.namespace_names_loaded {
+                    // Normalized like the key of a materialized
+                    // view, so the dependencies of views match.
+                    unbuilt.views.view_info.insert(
+                        normalize_ident(rules, name),
+                        (namespace, sql.to_string(), root_page),
                     );
-                    self.namespace_mut(namespace)
-                        .view_maps_mut()
-                        .broken_views
-                        .insert(view_name);
-                } else if let Ok(Some(Cmd::Stmt(stmt))) = parsed {
-                    match stmt {
-                        Stmt::CreateMaterializedView { .. } => {
-                            // The view is built in a later pass, when the
-                            // root pages of its hidden state tables are known.
-                            // Its key is the row's name, namespace and all,
-                            // normalized as the keys of its state tables are:
-                            // the row keeps the case that CREATE gave the name.
-                            unbuilt.views.view_info.insert(
-                                normalize_ident(rules, name),
-                                (namespace, sql.to_string(), root_page),
-                            );
-                        }
-                        Stmt::CreateView {
-                            view_name: _,
-                            columns: column_names,
-                            select,
-                            ..
-                        } => {
-                            if !self.namespace_names_loaded {
-                                // Normalized like the key of a materialized
-                                // view, so the dependencies of views match.
-                                unbuilt.views.view_info.insert(
-                                    normalize_ident(rules, name),
-                                    (namespace, sql.to_string(), root_page),
-                                );
-                            } else {
-                                self.populate_view(
-                                    namespace,
-                                    view_name,
-                                    sql.to_string(),
-                                    &column_names,
-                                    select,
-                                )?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "trigger" => {
-                use crate::ast::{Cmd, Stmt};
-
-                let sql = maybe_sql.expect("sql should be present for trigger");
-                let (namespace, trigger_name) = self.demangle_name(name);
-                // The schema row keeps the case that CREATE TRIGGER gave the
-                // name. The schema looks up triggers by normalized name.
-                let trigger_name = normalize_ident(rules, trigger_name);
-                if !namespace.is_root() {
-                    self.add_namespace_of_object(namespace);
-                }
-
-                let Ok(Some(Cmd::Stmt(Stmt::CreateTrigger {
-                    temporary,
-                    if_not_exists: _,
-                    trigger_name: _,
-                    time,
-                    event,
-                    tbl_name,
-                    for_each_row,
-                    when_clause,
-                    commands,
-                }))) = crate::dialect::parse_statement(dialect, sql)
-                else {
-                    return Err(crate::LimboError::ParseError(format!(
-                        "invalid trigger sql: {sql}"
-                    )));
-                };
-                // Resolve the target database from the SQL qualifier:
-                // CREATE TEMP TRIGGER ... ON main.tbl → target is MAIN_DB_ID
-                // CREATE TEMP TRIGGER ... ON tbl     → target is None (unqualified)
-                // CREATE TEMP TRIGGER ... ON aux.tbl → resolve `aux` via the
-                //     attached catalog; if the name is unknown to this
-                //     connection use `INVALID_DB_ID` so the trigger never
-                //     fires on a mismatched db. Using `None` (the old
-                //     behaviour) would treat an unresolved attached name
-                //     the same as an unqualified reference, causing the
-                //     trigger to fire on every table with a matching name.
-                let target_database_id = tbl_name.namespace.as_ref().map(|db_name| {
-                    let db = db_name.as_str();
-                    if db.eq_ignore_ascii_case("main") {
-                        crate::MAIN_DB_ID
-                    } else if db.eq_ignore_ascii_case("temp") {
-                        crate::TEMP_DB_ID
-                    } else {
-                        resolve_attached_db(db).unwrap_or(crate::INVALID_DB_ID)
-                    }
-                });
-                let (_, table_name) = self.demangle_name(tbl_name.name.as_str());
-                self.add_trigger(
-                    namespace,
-                    Trigger::new(
-                        trigger_name,
+                } else {
+                    self.populate_view(
+                        namespace,
+                        view_name,
                         sql.to_string(),
-                        // Store the bare (unquoted) table name. `Name::to_string()`
-                        // renders the quoted form (`"t1"`), which then fails every
-                        // schema lookup since `normalize_ident` does not strip quotes.
-                        // This must match the bucket key used in `add_trigger` below.
-                        table_name.to_string(),
-                        time,
-                        event,
-                        for_each_row,
-                        when_clause.map(|e| *e),
-                        commands,
-                        temporary,
-                        target_database_id,
-                    ),
-                    table_name,
-                )?;
+                        &column_names,
+                        select,
+                    )?;
+                }
             }
             _ => {}
-        };
-
+        }
         Ok(())
     }
 
-    /// Adds the table of a `sqlite_schema` row.
-    fn add_stored_table(
+    /// Adds the trigger of the `sqlite_schema` row with the name `name`. `sql` is the
+    /// text of the row, which the trigger keeps. `statement` is the statement that the
+    /// catalog read from it, or None if the text gives no statement. A row without a
+    /// `CREATE TRIGGER` statement is an error. `resolve_attached_db` gives the id of the attached database that a
+    /// name is for (case-insensitive). The target of a temp trigger can name one, as
+    /// in `CREATE TEMP TRIGGER tr ON aux.x ...`. A caller without a connection passes
+    /// `&|_| None`: an unknown name becomes `Some(INVALID_DB_ID)`, so the trigger
+    /// never fires against a real database.
+    pub(crate) fn add_stored_trigger(
+        &mut self,
+        name: &str,
+        sql: &str,
+        statement: Option<Stmt>,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+    ) -> Result<()> {
+        let rules = self.ident_rules;
+        let (namespace, trigger_name) = self.demangle_name(name);
+        // The schema row keeps the case that CREATE TRIGGER gave the
+        // name. The schema looks up triggers by normalized name.
+        let trigger_name = normalize_ident(rules, trigger_name);
+        if !namespace.is_root() {
+            self.add_namespace_of_object(namespace);
+        }
+
+        let Some(Stmt::CreateTrigger {
+            temporary,
+            if_not_exists: _,
+            trigger_name: _,
+            time,
+            event,
+            tbl_name,
+            for_each_row,
+            when_clause,
+            commands,
+        }) = statement
+        else {
+            return Err(crate::LimboError::ParseError(format!(
+                "invalid trigger sql: {sql}"
+            )));
+        };
+        // Resolve the target database from the SQL qualifier:
+        // CREATE TEMP TRIGGER ... ON main.tbl → target is MAIN_DB_ID
+        // CREATE TEMP TRIGGER ... ON tbl     → target is None (unqualified)
+        // CREATE TEMP TRIGGER ... ON aux.tbl → resolve `aux` via the
+        //     attached catalog; if the name is unknown to this
+        //     connection use `INVALID_DB_ID` so the trigger never
+        //     fires on a mismatched db. Using `None` (the old
+        //     behaviour) would treat an unresolved attached name
+        //     the same as an unqualified reference, causing the
+        //     trigger to fire on every table with a matching name.
+        let target_database_id = tbl_name.namespace.as_ref().map(|db_name| {
+            let db = db_name.as_str();
+            if db.eq_ignore_ascii_case("main") {
+                crate::MAIN_DB_ID
+            } else if db.eq_ignore_ascii_case("temp") {
+                crate::TEMP_DB_ID
+            } else {
+                resolve_attached_db(db).unwrap_or(crate::INVALID_DB_ID)
+            }
+        });
+        let (_, table_name) = self.demangle_name(tbl_name.name.as_str());
+        self.add_trigger(
+            namespace,
+            Trigger::new(
+                trigger_name,
+                sql.to_string(),
+                // Store the bare (unquoted) table name. `Name::to_string()`
+                // renders the quoted form (`"t1"`), which then fails every
+                // schema lookup since `normalize_ident` does not strip quotes.
+                // This must match the bucket key used in `add_trigger` below.
+                table_name.to_string(),
+                time,
+                event,
+                for_each_row,
+                when_clause.map(|e| *e),
+                commands,
+                temporary,
+                target_database_id,
+            ),
+            table_name,
+        )
+    }
+
+    /// Adds the virtual table of the `sqlite_schema` row with the name `name`. `sql` is
+    /// the `CREATE VIRTUAL TABLE` statement of the row. In the SQLite file format a
+    /// `type='table'` row describes a virtual table iff its root page is 0: a virtual
+    /// table has no B-tree.
+    pub(crate) fn add_stored_virtual_table(
+        &mut self,
+        name: &str,
+        sql: &str,
+        syms: &SymbolTable,
+        dialect: &dyn crate::dialect::Dialect,
+    ) -> Result<()> {
+        let create_vtab = match crate::dialect::parse_statement(dialect, sql)? {
+            Some(Cmd::Stmt(Stmt::CreateVirtualTable(create_vtab))) => create_vtab,
+            other => {
+                return Err(LimboError::Corrupt(format!(
+                    "sqlite_schema table row {name} with root page 0 has unexpected SQL {sql:?}: parsed as {other:?}"
+                )));
+            }
+        };
+
+        // a virtual table is found in the sqlite_schema, but it's no
+        // longer in the in-memory schema. We need to recreate it if
+        // the module is loaded in the symbol table.
+        let vtab = if let Some(vtab) = syms.vtabs.get(name) {
+            vtab.clone()
+        } else {
+            // Like SQLite, the module receives the argument text exactly
+            // as written, the same as when the table was created.
+            let args = create_vtab
+                .args
+                .into_iter()
+                .map(crate::Value::from_text)
+                .collect();
+            crate::VirtualTable::table(
+                dialect,
+                Some(name),
+                create_vtab.module_name.as_str(),
+                args,
+                syms,
+            )?
+        };
+        self.add_virtual_table(NamespaceId::ROOT, vtab)
+    }
+
+    /// Adds the B-tree table `table` of the `sqlite_schema` row with the name `name`
+    /// and the root page `root_page`. The catalog builds `table` from what it stores
+    /// for the row.
+    pub(crate) fn add_stored_table(
         &mut self,
         mut table: BTreeTable,
         name: &str,
@@ -4672,7 +4686,7 @@ impl TryClone for BTreeTable {
             has_generated_columns: self.has_generated_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             schema_order: self.schema_order,
-            dialect_sql: self.dialect_sql.clone(),
+            stored_definition: self.stored_definition.clone(),
             constraint_index_name: self.constraint_index_name,
             column_dependencies: Default::default(),
         })
@@ -5452,12 +5466,9 @@ pub struct BTreeTable {
     /// table (see [Schema::resolved_fks_referencing]). `None` for a table that
     /// has no row in `sqlite_schema`.
     schema_order: Option<NonZeroU64>,
-    /// Workaround: the PostgreSQL text of the table, because core can print only SQLite
-    /// text ([`BTreeTable::to_sql_as`]). `ALTER TABLE` edits this text. None for SQLite.
-    // FIXME(pg-stored-text): keep the text in the frontend's own state (needs the
-    // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
-    // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
-    pub dialect_sql: Option<Arc<str>>,
+    /// Workaround: what the dialect stores as the definition of the table, because core
+    /// can print only SQLite text ([`BTreeTable::to_sql_as`]). `ALTER TABLE` changes it.
+    pub stored_definition: stored_text::StoredDefinition,
     /// How the indexes of the PRIMARY KEY and UNIQUE constraints of the table
     /// are named. The dialect whose statement made the table decides it
     /// ([crate::dialect::SchemaFacts::constraint_index_name]). A database of
@@ -5555,7 +5566,7 @@ impl BTreeTable {
             has_generated_columns,
             logical_to_physical_map,
             schema_order: None,
-            dialect_sql: None,
+            stored_definition: stored_text::StoredDefinition::printed_by_engine(),
             constraint_index_name: ConstraintIndexName::TableAndNumber,
             column_dependencies: Default::default(),
         }
@@ -6902,7 +6913,7 @@ pub fn create_table(
         has_generated_columns: false,
         logical_to_physical_map: vec![],
         schema_order: None,
-        dialect_sql: None,
+        stored_definition: stored_text::StoredDefinition::printed_by_engine(),
         constraint_index_name,
         column_dependencies: Default::default(),
     };
@@ -8192,7 +8203,7 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
         has_generated_columns: false,
         logical_to_physical_map,
         schema_order: None,
-        dialect_sql: None,
+        stored_definition: stored_text::StoredDefinition::printed_by_engine(),
         constraint_index_name: ConstraintIndexName::TableAndNumber,
         column_dependencies: Default::default(),
     })
@@ -8415,15 +8426,16 @@ fn written_automatic_index_name(name: &str, table: &BTreeTable) -> String {
 }
 
 impl Index {
-    pub fn from_sql(
+    /// Builds the index of `table` that the `CREATE INDEX` statement `cmd` describes.
+    /// The catalog reads `cmd` from what it stores for the index.
+    pub fn from_statement(
         dialect: &dyn crate::dialect::Dialect,
         syms: &SymbolTable,
-        sql: &str,
+        cmd: Option<Cmd>,
         root_page: i64,
         table: &BTreeTable,
         schema: &Schema,
     ) -> Result<Index> {
-        let cmd = dialect.parse_index_sql(sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateIndex {
                 idx_name,
@@ -9073,7 +9085,7 @@ mod tests {
             has_generated_columns: false,
             logical_to_physical_map,
             schema_order: None,
-            dialect_sql: None,
+            stored_definition: stored_text::StoredDefinition::printed_by_engine(),
             constraint_index_name: ConstraintIndexName::TableAndNumber,
             column_dependencies: Default::default(),
         };
