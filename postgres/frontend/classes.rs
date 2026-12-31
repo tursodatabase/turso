@@ -2798,6 +2798,20 @@ impl<'a> ClassRowWriter<'a> {
         else {
             return Ok(());
         };
+        let dropped = ClassDropped::EngineName {
+            namespace,
+            name: name.to_string(),
+        };
+        self.dropped_class(program, class, dropped)
+    }
+
+    /// Emits the deletion of the rows of `class`, a relation that the statement drops.
+    fn dropped_class(
+        &self,
+        program: &mut ProgramBuilder,
+        class: &RelationClass,
+        dropped: ClassDropped,
+    ) -> turso_core::Result<()> {
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
         attributes::emit_drop_attributes(program, self.schema, class.oid)?;
         if class.relkind == ClassKind::Sequence {
@@ -2840,15 +2854,7 @@ impl<'a> ClassRowWriter<'a> {
             ClassKind::MaterializedView => {}
         }
         crate::user_types::emit_drop_row_type(program, self.schema, class.oid)?;
-        emit_class_row_delete(
-            program,
-            &self.writer,
-            class,
-            ClassDropped::EngineName {
-                namespace,
-                name: name.to_string(),
-            },
-        )
+        emit_class_row_delete(program, &self.writer, class, dropped)
     }
 
     /// Deletes the class row of the primary key index of the rowid table
