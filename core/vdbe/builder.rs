@@ -2427,6 +2427,12 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
+    /// Whether the statement registered a write on a database, and none of them
+    /// is main.
+    pub(crate) fn writes_only_databases_other_than_main(&self) -> bool {
+        !self.write_databases.is_empty() && !self.write_databases.get(crate::MAIN_DB_ID)
+    }
+
     /// Starts a write on `database_id`. Returns the schema cookie of the database
     /// at prepare time. The `Transaction` instruction of the epilogue compares
     /// this cookie with the cookie in the database file.
