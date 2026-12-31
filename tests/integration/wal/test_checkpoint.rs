@@ -19,7 +19,7 @@ use turso_sqlite::SqliteDialect;
 /// On Windows the default `PlatformIO` (`WindowsIO`) lacks the byte-locking
 /// and mapping primitives, so the experimental IOCP backend is used when
 /// the `experimental_win_iocp` feature is enabled.
-fn shared_wal_test_io() -> Arc<dyn IO> {
+pub(super) fn shared_wal_test_io() -> Arc<dyn IO> {
     #[cfg(all(target_os = "windows", feature = "win_iocp"))]
     {
         Arc::new(turso_core::WindowsIOCP::new().unwrap())

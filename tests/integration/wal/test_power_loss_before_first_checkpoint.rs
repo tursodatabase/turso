@@ -27,6 +27,7 @@ use turso_core::storage::sqlite3_ondisk::{checksum_wal, WalHeader, WAL_HEADER_SI
 use turso_core::{ConnectOpts, Database, DatabaseOpts, OpenFlags, PlatformIO, IO};
 use turso_sqlite::SqliteDialect;
 
+use super::test_checkpoint::shared_wal_test_io;
 use crate::common::limbo_exec_rows;
 use crate::unreliable_io::UnreliableIo;
 use turso_core::SessionRole;
@@ -298,6 +299,73 @@ fn test_invalid_wal_of_an_empty_database_is_discarded_like_sqlite() {
             .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1, "{name}");
+    }
+}
+
+/// A WAL that has a valid header but no committed frame has no content. The
+/// next write must start a new WAL with the page size of the database file and
+/// not with the page size of the old header, as in SQLite.
+#[test]
+fn test_wal_without_committed_frames_does_not_set_the_page_size() {
+    // The bytes after the header are not a valid frame.
+    for trailing_bytes in [0, 9000] {
+        for wal_page_size in [512, 4096, 8192] {
+            for multiprocess in [false, true] {
+                let io: Arc<dyn IO> = if multiprocess {
+                    shared_wal_test_io()
+                } else {
+                    Arc::new(PlatformIO::new().unwrap())
+                };
+                // On Windows, only the IOCP backend supports multiprocess access.
+                if multiprocess && !io.supports_shared_wal_coordination() {
+                    continue;
+                }
+                let name = format!(
+                    "page size {wal_page_size}, {trailing_bytes} bytes after the header, \
+                     multiprocess {multiprocess}"
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let db_path = dir.path().join("test.db");
+                let wal_path = dir.path().join("test.db-wal");
+                let sqlite = rusqlite::Connection::open(&db_path).unwrap();
+                sqlite
+                    .execute_batch(
+                        "PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
+                         CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+                    )
+                    .unwrap();
+                drop(sqlite);
+                let mut wal = wal_header_with_page_size(wal_page_size).to_vec();
+                wal.resize(wal.len() + trailing_bytes, 0xab);
+                std::fs::write(&wal_path, wal).unwrap();
+
+                let db = Database::open_file_with_flags(
+                    io,
+                    db_path.to_str().unwrap(),
+                    OpenFlags::default(),
+                    DatabaseOpts::new().with_multiprocess_wal(multiprocess),
+                    None,
+                    Arc::new(SqliteDialect),
+                )
+                .unwrap();
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                limbo_exec_rows(&conn, "CREATE TABLE z(y)");
+                limbo_exec_rows(&conn, "INSERT INTO z SELECT x FROM t");
+
+                let copy = dir.path().join("copy.db");
+                std::fs::copy(&db_path, &copy).unwrap();
+                std::fs::copy(&wal_path, dir.path().join("copy.db-wal")).unwrap();
+                let sqlite = rusqlite::Connection::open(&copy).unwrap();
+                let count: i64 = sqlite
+                    .query_row("SELECT count(*) FROM z JOIN t ON x = y", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 1, "{name}");
+            }
+        }
     }
 }
 

@@ -1696,7 +1696,6 @@ struct StreamingState {
     pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 2]>>,
     page_size: usize,
     use_native_endian: bool,
-    header_valid: bool,
 }
 
 impl StreamingWalReader {
@@ -1722,7 +1721,6 @@ impl StreamingWalReader {
                 pending_frames: FxHashMap::default(),
                 page_size: 0,
                 use_native_endian: false,
-                header_valid: false,
             }),
         }
     }
@@ -1842,7 +1840,6 @@ impl StreamingWalReader {
             st.use_native_endian = use_native;
             st.cumulative_checksum = (c1, c2);
             st.last_valid_checksum = (c1, c2);
-            st.header_valid = true;
         }
         self.off_atomic
             .store(WAL_HEADER_SIZE as u64, Ordering::Release);
@@ -1993,10 +1990,9 @@ impl StreamingWalReader {
         let mut wfs = self.wal_shared.write();
         let st = self.state.read();
         tracing::debug!(
-            "WAL_SCAN finalize last_valid_frame={} pending_pages={} header_valid={}",
+            "WAL_SCAN finalize last_valid_frame={} pending_pages={}",
             st.last_valid_frame,
             st.pending_frames.len(),
-            st.header_valid
         );
 
         let max_frame = st.last_valid_frame;
@@ -2013,16 +2009,20 @@ impl StreamingWalReader {
                 header.salt_2,
                 max_frame,
             );
+            wfs.metadata.initialized.store(true, Ordering::SeqCst);
         } else {
             wfs.runtime.overflow_fallback_coverage.lock().clear();
+            // A WAL without a committed frame has no content, so its page size
+            // can differ from the page size of the database. As in SQLite, the
+            // next write writes a new header. Keep the checkpoint sequence and
+            // the salts: they show whether the shared WAL state of another
+            // process belongs to the same WAL.
+            wfs.metadata.wal_header.lock().page_size = 0;
         }
 
         wfs.metadata.max_frame.store(max_frame, Ordering::SeqCst);
         // use checksum of last valid commit frame, not necessarily the last frame
         wfs.metadata.last_checksum = st.last_valid_checksum;
-        if st.header_valid {
-            wfs.metadata.initialized.store(true, Ordering::SeqCst);
-        }
         wfs.metadata.nbackfills.store(0, Ordering::SeqCst);
         wfs.metadata.loaded.store(true, Ordering::SeqCst);
 
