@@ -3,9 +3,10 @@
 
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -13,12 +14,17 @@ use super::engine::{Engine, Outcome, PostgresEngine, StepResult, TursoEngine, Tx
 use super::introspect::{
     Catalog, DEFAULT_SCHEMA, SCHEMAS, catalog_to_schema, compare_catalogs, quote, read_catalog,
 };
-use super::oracle::{Verdict, compare_row_multisets, compare_steps};
+use super::oracle::{Verdict, compare_steps, row_multiset_difference};
+use crate::divergence::{Divergence, Failure, error_class};
+use crate::findings::{Findings, KnownFailures, Origin};
 use crate::fk_coverage::{FkCoverage, check_required_shapes};
 use crate::generate::{
     GeneratedStatement, SqlGenBackend, SqlGenOptions, SqlGenerator, WeightProfile,
 };
+use crate::oracle::with_ties_broken;
 use crate::runner::{SimConfig, SimStats, generated_sql_is_too_large};
+use crate::shrinker::{Lab, Ran, RanRows, Repro};
+use crate::tokens::{render, tokenize};
 use sql_gen::{AvoidedGaps, Dialect, KnownGap};
 
 /// Configuration of a PostgreSQL mode run.
@@ -48,6 +54,13 @@ pub struct PgSimConfig {
     /// The known gaps that generation steers around and the comparison
     /// accepts.
     pub avoided_gaps: AvoidedGaps,
+    /// The time to shrink one failure.
+    pub shrink_time_per_failure: Duration,
+    /// The time to shrink all failures of the run.
+    pub shrink_time_for_run: Duration,
+    /// The directory of the known failures. The run marks them in the
+    /// findings that it writes after each failure.
+    pub known_failures: PathBuf,
 }
 
 impl PgSimConfig {
@@ -63,15 +76,25 @@ impl PgSimConfig {
             dsn,
             aborted_transaction_statement_probability: 0.2,
             avoided_gaps: AvoidedGaps::all(),
+            shrink_time_per_failure: Duration::from_secs(60),
+            shrink_time_for_run: Duration::from_secs(300),
+            known_failures: PathBuf::new(),
         }
     }
 }
 
-/// The name of the PostgreSQL database of one run. The process id keeps
-/// parallel runs with the same seed apart.
+/// The name of a PostgreSQL database of one run. The process id keeps
+/// parallel runs with the same seed apart. The number keeps the databases
+/// of one run apart: the run starts again with a new database after a
+/// failure, and each replay of a failure has its own database.
 fn database_name(seed: u64) -> String {
-    format!("dfz_{seed}_{}", std::process::id())
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("dfz_{seed}_{}_{number}", std::process::id())
 }
+
+/// The engine mode of PostgreSQL mode, as findings name it.
+pub const MODE: &str = "postgres";
 
 /// The statements that prepare both databases before the first generated
 /// statement.
@@ -85,22 +108,33 @@ fn setup_statements() -> Vec<String> {
 
 /// Run the PostgreSQL mode. Always writes `test.sql` and, when the schema is
 /// known, `schema.json` to `out_dir`.
+///
+/// The run does not stop at a failure. After a failure of a query that
+/// left both engines with the same state, the run goes on with the same
+/// databases. After any other failure it starts again with empty databases,
+/// a new generator seed, and the statements that are left. An `Err` is an
+/// error of the fuzzer itself.
 pub fn run(config: &PgSimConfig, out_dir: &Path) -> Result<SimStats> {
     std::fs::create_dir_all(out_dir)?;
     tracing::info!("Starting PostgreSQL mode with config: {config:?}");
-    let mut stats = SimStats::default();
+    let findings = Findings::new(config.shrink_time_per_failure, config.shrink_time_for_run)
+        .saved_to(
+            out_dir.to_path_buf(),
+            KnownFailures::load(&config.known_failures)?,
+        );
+    let mut stats = SimStats::with_findings(findings);
     let mut history = History::new(config);
     let result = run_inner(config, &mut stats, &mut history);
-    // A run that stopped on a failure reports the failure, not missing
-    // coverage.
+    // A run with a new failure reports the failure, not missing coverage.
     let (result, schema) = match result {
+        Ok(schema) if stats.findings.has_new() => (Ok(()), Some(schema)),
         Ok(schema) => (
             check_required_shapes(stats.fk_coverage.as_ref(), config.require_fk_shapes),
             Some(schema),
         ),
-        Err(failure) => {
-            history.fail(&failure.message);
-            (Err(failure.error), failure.schema)
+        Err(harness) => {
+            history.comment(&format!("harness error: {:#}", harness.error));
+            (Err(harness.error), harness.schema)
         }
     };
     if let Err(e) = history.write(&out_dir.join("test.sql")) {
@@ -125,28 +159,17 @@ pub fn run(config: &PgSimConfig, out_dir: &Path) -> Result<SimStats> {
     result.map(|()| stats)
 }
 
-/// A failed run: the error to return, the message for `test.sql`, and the
-/// last schema.
-struct Failure {
+/// An error of the fuzzer itself that ends the run, and the last schema.
+struct HarnessError {
     error: anyhow::Error,
-    message: String,
     schema: Option<sql_gen::Schema>,
 }
 
-fn run_inner(
-    config: &PgSimConfig,
-    stats: &mut SimStats,
-    history: &mut History,
-) -> std::result::Result<sql_gen::Schema, Box<Failure>> {
-    let harness = |error: anyhow::Error, schema: Option<sql_gen::Schema>| {
-        Box::new(Failure {
-            message: format!("harness error: {error:#}"),
-            error,
-            schema,
-        })
-    };
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut generator = SqlGenBackend::new_with_options(
+/// A generator with the next seed of `rng`. The run makes a new one after
+/// each restart, so that it does not repeat the statements that led to the
+/// failure.
+fn new_generator(config: &PgSimConfig, rng: &mut ChaCha8Rng) -> SqlGenBackend {
+    SqlGenBackend::new_with_options(
         rng.next_u64(),
         SqlGenOptions {
             window_function_probability: 0.0,
@@ -157,19 +180,33 @@ fn run_inner(
             avoided_gaps: config.avoided_gaps.clone(),
             mvcc: false,
         },
-    );
+    )
+}
+
+fn run_inner(
+    config: &PgSimConfig,
+    stats: &mut SimStats,
+    history: &mut History,
+) -> std::result::Result<sql_gen::Schema, Box<HarnessError>> {
+    let harness = |error: anyhow::Error, schema: Option<sql_gen::Schema>| {
+        Box::new(HarnessError { error, schema })
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut generator = new_generator(config, &mut rng);
 
     if config.foreign_keys {
         stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Postgres));
     }
 
-    let mut session = PgSession::start(
-        &config.dsn,
-        &database_name(config.seed),
-        config.avoided_gaps.clone(),
-        history,
-    )
-    .map_err(|e| harness(e, None))?;
+    let start = |history: &mut History| {
+        PgSession::start(
+            &config.dsn,
+            &database_name(config.seed),
+            config.avoided_gaps.clone(),
+            history,
+        )
+    };
+    let mut session = start(history).map_err(|e| harness(e, None))?;
 
     for i in 0..config.num_statements {
         let schema = session.schema().clone();
@@ -201,44 +238,281 @@ fn run_inner(
             tracing::info!("Statement {i}: {}", stmt.sql);
         }
 
-        let report = session
-            .step(&stmt, history, stats.fk_coverage.as_mut())
-            .map_err(|e| harness(e, Some(schema.clone())))?;
-        match report.verdict {
-            Verdict::Match => stats.statements_executed += 1,
-            Verdict::KnownGap(gap) => {
-                stats.statements_executed += 1;
-                *stats.accepted_gap_differences.entry(gap.gap).or_default() += 1;
-                history.comment(&format!(
-                    "KNOWN GAP {:?}: postgres {}, tursopg {}",
-                    gap.gap, gap.postgres, gap.turso
-                ));
+        // A panic of tursopg is a failure of the statement.
+        let (failure, states_agree) = match session.step(&stmt, history, stats.fk_coverage.as_mut())
+        {
+            Ok(report) => {
+                if matches!(report.postgres.outcome, Outcome::Error { .. }) {
+                    stats.errors += 1;
+                }
+                let same_transaction_state = report.postgres.tx == report.turso.tx;
+                match report.verdict {
+                    Verdict::Match => {
+                        stats.statements_executed += 1;
+                        continue;
+                    }
+                    Verdict::KnownGap(gap) => {
+                        stats.statements_executed += 1;
+                        *stats.accepted_gap_differences.entry(gap.gap).or_default() += 1;
+                        history.comment(&format!(
+                            "KNOWN GAP {:?}: postgres {}, tursopg {}",
+                            gap.gap, gap.postgres, gap.turso
+                        ));
+                        continue;
+                    }
+                    Verdict::Warning(reason) => {
+                        stats.statements_executed += 1;
+                        stats.warnings += 1;
+                        history.comment(&format!("WARNING: {reason}"));
+                        tracing::warn!("Oracle warning at statement {i}: {reason}");
+                        continue;
+                    }
+                    Verdict::Mismatch(failure) => {
+                        let failure = Failure::new(
+                            failure.divergence,
+                            format!(
+                                "statement {i}: {}\npostgres: {:?}\ntursopg:  {:?}\n{}",
+                                stmt.sql, report.postgres, report.turso, failure.reason
+                            ),
+                        );
+                        (failure, same_transaction_state)
+                    }
+                }
             }
-            Verdict::Warning(reason) => {
-                stats.statements_executed += 1;
-                stats.warnings += 1;
-                history.comment(&format!("WARNING: {reason}"));
-                tracing::warn!("Oracle warning at statement {i}: {reason}");
-            }
-            Verdict::Mismatch(reason) => {
-                stats.oracle_failures += 1;
-                let message = format!(
-                    "statement {i}: {}\npostgres: {:?}\ntursopg:  {:?}\n{reason}",
-                    stmt.sql, report.postgres, report.turso
-                );
-                tracing::error!("Oracle failure at {message}");
-                return Err(Box::new(Failure {
-                    error: anyhow::anyhow!("Oracle failure at {message}"),
-                    message,
-                    schema: Some(session.schema().clone()),
-                }));
-            }
+            Err(error) => match error.downcast::<TursoPanic>() {
+                Ok(panic) => (panic.failure(&stmt.sql), false),
+                Err(error) => return Err(harness(error, Some(schema.clone()))),
+            },
+        };
+
+        stats.oracle_failures += 1;
+        tracing::error!("Oracle failure at {failure}");
+        // The history without the statement is the setup of the failure.
+        history.fail(&failure.reason);
+        let starts: Vec<Repro> =
+            Repro::from_script(&format!("{}\n{};\n", history.script(), stmt.sql))
+                .into_iter()
+                .collect();
+        let mut lab = PgLab::new(config);
+        let finding = stats.findings.record(
+            &mut lab,
+            &starts,
+            &failure,
+            MODE,
+            Origin {
+                seed: config.seed,
+                statement: i,
+                sql: stmt.sql.clone(),
+            },
+        );
+        tracing::error!(
+            "Finding {} ({} time(s) in this run): {}\n{}",
+            finding.id,
+            finding.occurrences,
+            finding.signature,
+            finding.repro.script()
+        );
+
+        // A query changed nothing, so the databases are still good for the
+        // next statement when the engines agree on the transaction state.
+        if stmt.is_read_only() && states_agree && session.tx() != TxState::Aborted {
+            continue;
         }
-        if matches!(report.postgres.outcome, Outcome::Error { .. }) {
-            stats.errors += 1;
-        }
+        stats.restarts += 1;
+        history.restart();
+        // The server drops the old database when the old session goes.
+        session = start(history).map_err(|e| harness(e, Some(schema.clone())))?;
+        generator = new_generator(config, &mut rng);
     }
     Ok(session.schema().clone())
+}
+
+/// The error of a statement that made tursopg panic.
+#[derive(Debug)]
+struct TursoPanic(String);
+
+impl TursoPanic {
+    /// The panic as a failure of the statement `sql`.
+    fn failure(&self, sql: &str) -> Failure {
+        Failure::new(
+            Divergence::Panic(error_class(&self.0)),
+            format!("tursopg panicked: {}\n  SQL: {sql}", self.0),
+        )
+    }
+}
+
+impl std::fmt::Display for TursoPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tursopg panicked: {}", self.0)
+    }
+}
+
+impl std::error::Error for TursoPanic {}
+
+/// A [`Lab`] with tursopg and a PostgreSQL server.
+pub struct PgLab {
+    dsn: String,
+    seed: u64,
+    avoided_gaps: AvoidedGaps,
+    /// The PostgreSQL database of the last script, which the next script
+    /// empties and uses.
+    postgres: Option<PostgresEngine>,
+    /// The session of the last script, when its last statement was a query
+    /// outside a transaction. The next script with the same setup and such
+    /// a last statement runs on it, because the query changed nothing.
+    reusable: Option<(Vec<String>, PgSession)>,
+}
+
+impl PgLab {
+    pub fn new(config: &PgSimConfig) -> Self {
+        Self {
+            dsn: config.dsn.clone(),
+            seed: config.seed,
+            avoided_gaps: config.avoided_gaps.clone(),
+            postgres: None,
+            reusable: None,
+        }
+    }
+
+    /// Start a session and run the setup. Returns `None` when the setup
+    /// does not replay: a setup statement differs between the engines, or
+    /// their states differ after the setup.
+    fn build(&mut self, setup: &[String]) -> Option<PgSession> {
+        let postgres = match self.postgres.take() {
+            Some(mut postgres) => {
+                postgres.reset().ok()?;
+                postgres
+            }
+            None => PostgresEngine::create(
+                &self.dsn,
+                &database_name(self.seed),
+                self.avoided_gaps
+                    .contains(KnownGap::TursopgComparesTextAsBytes),
+            )
+            .ok()?,
+        };
+        let mut session =
+            PgSession::start_on(postgres, self.avoided_gaps.clone(), &mut History::empty()).ok()?;
+        if Self::replay(&mut session, setup) == Some(true) {
+            Some(session)
+        } else {
+            self.postgres = Some(session.into_postgres());
+            None
+        }
+    }
+
+    /// Run the setup. Returns whether the engines agree on every statement
+    /// and on the state after the last one, or `None` when a query of the
+    /// fuzzer fails.
+    fn replay(session: &mut PgSession, setup: &[String]) -> Option<bool> {
+        for sql in setup {
+            let report = session
+                .run_and_compare(&GeneratedStatement::replayed(sql), None)
+                .ok()?;
+            if matches!(report.verdict, Verdict::Mismatch(_)) {
+                return Some(false);
+            }
+        }
+        // In an aborted transaction no check can run. The last statement
+        // then shows whether the engines agree.
+        Some(session.tx() == TxState::Aborted || session.check_state().ok()?.is_none())
+    }
+}
+
+impl PgLab {
+    /// Run the setup of `repro`, then its last statement on both engines.
+    /// Returns `None` when the setup does not replay.
+    fn step(&mut self, repro: &Repro) -> Option<Result<StepReport>> {
+        let mut stmt = GeneratedStatement::replayed(&repro.statement);
+        let mut session = match self.reusable.take() {
+            Some((setup, session)) if stmt.is_read_only() && setup == repro.setup => session,
+            other => {
+                if let Some((_, session)) = other {
+                    self.postgres = Some(session.into_postgres());
+                }
+                self.build(&repro.setup)?
+            }
+        };
+        let was_idle = session.tx() == TxState::Idle;
+        // A statement from a script does not say whether its LIMIT has a
+        // unique order, so PostgreSQL shows it.
+        if stmt.is_read_only() && was_idle {
+            stmt.has_unordered_limit = session.limit_depends_on_row_order(&stmt.sql);
+        }
+        let step = session.step(&stmt, &mut History::empty(), None);
+        let still_idle = step.as_ref().is_ok_and(|report| {
+            report.postgres.tx == TxState::Idle && report.turso.tx == TxState::Idle
+        });
+        if stmt.is_read_only() && was_idle && still_idle {
+            self.reusable = Some((repro.setup.clone(), session));
+        } else {
+            self.postgres = Some(session.into_postgres());
+        }
+        Some(step)
+    }
+}
+
+impl Lab for PgLab {
+    fn failure(&mut self, repro: &Repro) -> Option<Failure> {
+        match self.step(repro)? {
+            Ok(report) => match report.verdict {
+                Verdict::Mismatch(failure) => Some(failure),
+                Verdict::Match | Verdict::KnownGap(_) | Verdict::Warning(_) => None,
+            },
+            Err(error) => error
+                .downcast::<TursoPanic>()
+                .ok()
+                .map(|panic| panic.failure(&repro.statement)),
+        }
+    }
+
+    fn runtime_errors(&mut self, repro: &Repro) -> Option<(String, String)> {
+        let report = self.step(repro)?.ok()?;
+        match (&report.turso.outcome, &report.postgres.outcome) {
+            (
+                Outcome::Error {
+                    sqlstate: turso,
+                    message: turso_message,
+                },
+                Outcome::Error { sqlstate, message },
+                // Class 22 is "data exception": a value makes a valid
+                // statement fail.
+            ) if sqlstate.starts_with("22") => Some((
+                format!("{turso} {}", error_class(turso_message)),
+                format!("{sqlstate} {}", error_class(message)),
+            )),
+            (Outcome::Command | Outcome::Rows(_) | Outcome::Error { .. }, _) => None,
+        }
+    }
+
+    fn results(&mut self, repro: &Repro) -> Option<(Ran, Ran)> {
+        if !GeneratedStatement::replayed(&repro.statement).is_read_only() {
+            return None;
+        }
+        let report = self.step(repro)?.ok()?;
+        let ran = |outcome: &Outcome| match outcome {
+            // PostgreSQL gives each value as text, so the text of a row
+            // has no second form.
+            Outcome::Rows(rows) => Ran::Rows(RanRows::new(rows.iter().map(|row| {
+                let text = format!("{row:?}");
+                (text.clone(), text)
+            }))),
+            Outcome::Command => Ran::Done,
+            Outcome::Error { sqlstate, message } => {
+                Ran::Error(format!("{sqlstate} {}", error_class(message)))
+            }
+        };
+        Some((ran(&report.turso.outcome), ran(&report.postgres.outcome)))
+    }
+
+    fn forget_engines(&mut self) {
+        self.reusable = None;
+        self.postgres = None;
+    }
+
+    fn replays_on_a_server(&self) -> bool {
+        true
+    }
 }
 
 /// A statement that ends an aborted transaction or returns it to a
@@ -303,13 +577,22 @@ impl PgSession {
         avoided_gaps: AvoidedGaps,
         history: &mut History,
     ) -> Result<Self> {
-        let turso = TursoEngine::open()?;
         let postgres = PostgresEngine::create(
             dsn,
             database,
             avoided_gaps.contains(KnownGap::TursopgComparesTextAsBytes),
         )?;
         tracing::info!("Created PostgreSQL database {}", postgres.database());
+        Self::start_on(postgres, avoided_gaps, history)
+    }
+
+    /// Like [`Self::start`], on a PostgreSQL database that is empty.
+    fn start_on(
+        postgres: PostgresEngine,
+        avoided_gaps: AvoidedGaps,
+        history: &mut History,
+    ) -> Result<Self> {
+        let turso = TursoEngine::open()?;
         let mut session = Self {
             postgres,
             turso,
@@ -330,10 +613,15 @@ impl PgSession {
                 }
             }
         }
-        session
-            .check_state()
-            .context("the engines differ after setup")?;
+        if let Some(failure) = session.check_state()? {
+            anyhow::bail!("the engines differ after setup: {failure}");
+        }
         Ok(session)
+    }
+
+    /// End the session and keep its PostgreSQL database for another one.
+    fn into_postgres(self) -> PostgresEngine {
+        self.postgres
     }
 
     /// The generator's schema, as PostgreSQL reported it last.
@@ -363,8 +651,32 @@ impl PgSession {
         coverage: Option<&mut FkCoverage>,
     ) -> Result<StepReport> {
         history.statement(&stmt.sql);
+        let mut report = self.run_and_compare(stmt, coverage)?;
+        // In an aborted transaction every query fails with 25P02, so the
+        // checks wait until the transaction is rolled back.
+        if !matches!(report.verdict, Verdict::Mismatch(_)) && self.tx != TxState::Aborted {
+            match self.check_state() {
+                Ok(None) => {}
+                Ok(Some(failure)) => report.verdict = Verdict::Mismatch(failure),
+                Err(e) => {
+                    report.verdict =
+                        Verdict::Mismatch(Failure::new(Divergence::Harness, format!("{e:#}")));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Run `stmt` on both engines and compare the results, without the
+    /// checks of the state. The checks run with the next [`Self::step`] or
+    /// [`Self::check_state`].
+    fn run_and_compare(
+        &mut self,
+        stmt: &GeneratedStatement,
+        coverage: Option<&mut FkCoverage>,
+    ) -> Result<StepReport> {
         let (postgres, turso) = self.run_on_both(&stmt.sql)?;
-        let mut verdict = compare_steps(
+        let verdict = compare_steps(
             &stmt.sql,
             &postgres,
             &turso,
@@ -407,18 +719,37 @@ impl PgSession {
         }
         self.schema_unchecked |= stmt.is_ddl || undid_aborted_transaction;
         self.data_unchecked |= stmt.is_ddl || stmt.mutates_data || undid_aborted_transaction;
-        // In an aborted transaction every query fails with 25P02, so the
-        // checks wait until the transaction is rolled back.
-        if self.tx != TxState::Aborted {
-            if let Err(e) = self.check_state() {
-                verdict = Verdict::Mismatch(format!("{e:#}"));
-            }
-        }
         Ok(StepReport {
             postgres,
             turso,
             verdict,
         })
+    }
+
+    /// Whether the LIMIT of the query `sql` takes other rows when the rows
+    /// that its ORDER BY does not order come in another order. PostgreSQL
+    /// runs the query with such rows in ascending and in descending order
+    /// (see [`with_ties_broken`]), and the two results show it. A statement
+    /// that can write is not run.
+    fn limit_depends_on_row_order(&mut self, sql: &str) -> bool {
+        let tokens = tokenize(sql);
+        let has = |keyword: &str| tokens.iter().any(|token| token.is_keyword(keyword));
+        if !has("LIMIT") || ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().any(has) {
+            return false;
+        }
+        let mut rows = |direction: &str| {
+            let sql = render(&with_ties_broken(&tokens, direction)?);
+            match self.postgres.run(&sql).ok()?.outcome {
+                Outcome::Rows(rows) => Some(rows),
+                Outcome::Command | Outcome::Error { .. } => None,
+            }
+        };
+        match (rows("ASC"), rows("DESC")) {
+            (Some(ascending), Some(descending)) => {
+                row_multiset_difference(&ascending, &descending).is_some()
+            }
+            _ => false,
+        }
     }
 
     /// Run `sql` on both engines. A panic in tursopg is an outcome, so the
@@ -433,34 +764,43 @@ impl PgSession {
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "unknown panic".to_string());
-                anyhow::bail!("tursopg panicked: {message}");
+                return Err(TursoPanic(message).into());
             }
         };
         Ok((postgres, turso))
     }
 
     /// Compare the schemas and the data, as far as they may have changed.
-    fn check_state(&mut self) -> Result<()> {
+    /// Returns the difference, if there is one. `Err` is a query that
+    /// failed.
+    fn check_state(&mut self) -> Result<Option<Failure>> {
         if self.schema_unchecked {
             let postgres = read_catalog(&mut self.postgres, &self.avoided_gaps)?;
             let turso = read_catalog(&mut self.turso, &self.avoided_gaps)?;
             if let Some(diff) = compare_catalogs(&postgres, &turso, &self.avoided_gaps) {
-                anyhow::bail!("the schemas differ:\n{diff}");
+                return Ok(Some(Failure::new(
+                    Divergence::Schema,
+                    format!("the schemas differ:\n{diff}"),
+                )));
             }
             self.schema = catalog_to_schema(&postgres)?;
             self.catalog = postgres;
             self.schema_unchecked = false;
         }
         if self.data_unchecked {
-            self.check_tables()?;
-            self.check_orphans()?;
+            if let Some(failure) = self.check_tables()? {
+                return Ok(Some(failure));
+            }
+            if let Some(failure) = self.check_orphans()? {
+                return Ok(Some(failure));
+            }
             self.data_unchecked = false;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Compare the rows of every table as multisets.
-    fn check_tables(&mut self) -> Result<()> {
+    fn check_tables(&mut self) -> Result<Option<Failure>> {
         for table in &self.catalog.tables {
             let columns = table
                 .columns
@@ -471,29 +811,35 @@ impl PgSession {
             let sql = format!("SELECT {columns} FROM {}", table.sql_name());
             let postgres = self.postgres.query(&sql)?;
             let turso = self.turso.query(&sql)?;
-            if let Some(diff) = compare_row_multisets(&postgres, &turso) {
-                anyhow::bail!("table {}.{} differs: {diff}", table.schema, table.name);
+            if let Some(diff) = row_multiset_difference(&postgres, &turso) {
+                return Ok(Some(Failure::new(
+                    Divergence::Tables(diff.class()),
+                    format!("table {}.{} differs: {diff}", table.schema, table.name),
+                )));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Check that no child row of any foreign key lacks its parent in
     /// tursopg. PostgreSQL needs no check: the generator makes no deferrable
     /// key in PostgreSQL mode, so PostgreSQL checks every key at the end of
     /// each statement.
-    fn check_orphans(&mut self) -> Result<()> {
+    fn check_orphans(&mut self) -> Result<Option<Failure>> {
         for fk in &self.catalog.foreign_keys {
             let rows = self.turso.query(&fk.orphan_count_query())?;
             if rows != [vec![Some("0".to_string())]] {
-                anyhow::bail!(
-                    "{} has orphan rows for foreign key {}: {rows:?}",
-                    self.turso.name(),
-                    fk.label()
-                );
+                return Ok(Some(Failure::new(
+                    Divergence::ForeignKeys,
+                    format!(
+                        "{} has orphan rows for foreign key {}: {rows:?}",
+                        self.turso.name(),
+                        fk.label()
+                    ),
+                )));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -501,15 +847,19 @@ impl PgSession {
 /// `test.sql` that `psql` can replay on an empty database.
 pub struct History {
     lines: Vec<String>,
+    /// The index of the first line of the current databases: the run starts
+    /// again with empty databases after a failure.
+    start: usize,
 }
 
 impl History {
     fn new(config: &PgSimConfig) -> Self {
-        let mut history = Self { lines: Vec::new() };
+        let mut history = Self::empty();
         history.comment(&reproduce_command(config));
-        history
-            .comment("PostgreSQL mode has no shrinker: this file is the full statement history.");
-        history.comment("Replay it on an empty database, e.g. psql -f test.sql.");
+        history.comment("The statement history of the run. findings/<id>.sql has each failure as a shrunk script.");
+        history.comment(
+            "Replay a part between two RESTART lines on an empty database, e.g. with psql -f.",
+        );
         if config
             .avoided_gaps
             .contains(KnownGap::TursopgComparesTextAsBytes)
@@ -523,7 +873,10 @@ impl History {
 
     /// An empty history, for callers that run statements of their own.
     pub fn empty() -> Self {
-        Self { lines: Vec::new() }
+        Self {
+            lines: Vec::new(),
+            start: 0,
+        }
     }
 
     fn statement(&mut self, sql: &str) {
@@ -536,10 +889,24 @@ impl History {
         }
     }
 
-    /// Mark the last statement as the failing one.
+    /// Mark the last statement as the failing one. It becomes a comment,
+    /// so that a replay of the history is the state before it.
     fn fail(&mut self, message: &str) {
-        self.comment("FAILED: the statement above diverged.");
+        if let Some(statement) = self.lines.pop() {
+            self.comment(&format!("FAILED: {statement}"));
+        }
         self.comment(message);
+    }
+
+    /// Mark the start of new, empty databases.
+    fn restart(&mut self) {
+        self.comment("RESTART: the statements below ran on new, empty databases.");
+        self.start = self.lines.len();
+    }
+
+    /// The statements of the current databases as a script.
+    fn script(&self) -> String {
+        self.lines[self.start..].join("\n")
     }
 
     fn write(&self, path: &Path) -> Result<()> {

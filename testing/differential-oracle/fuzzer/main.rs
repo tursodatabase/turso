@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use differential_fuzzer::findings::{Findings, KnownFailures, Origin, Shrunk};
-use differential_fuzzer::pg::PgSimConfig;
+use differential_fuzzer::pg::{PgLab, PgSimConfig};
 use differential_fuzzer::shrinker::{Lab, Repro};
 use differential_fuzzer::sqlite_lab::SqliteLab;
 use differential_fuzzer::{GeneratorKind, SimConfig, SimStats, TreeMode, WeightProfile};
@@ -461,10 +461,11 @@ fn report_findings(args: &Args, findings: &Findings) -> Result<Vec<String>> {
 }
 
 /// The lab that replays a script of the mode `mode`. `reexecution` and
-/// `integrity` turn those checks on. PostgreSQL mode has no lab.
-fn lab(mode: &str, reexecution: bool, integrity: bool) -> Result<Box<dyn Lab>> {
-    if mode == POSTGRES_MODE {
-        bail!("PostgreSQL mode has no shrinker");
+/// `integrity` turn those checks on for a script of SQLite. The mode
+/// `postgres` needs a PostgreSQL server.
+fn lab(args: &Args, mode: &str, reexecution: bool, integrity: bool) -> Result<Box<dyn Lab>> {
+    if mode == differential_fuzzer::pg::runner::MODE {
+        return Ok(Box::new(PgLab::new(&postgres_config(args)?)));
     }
     Ok(Box::new(SqliteLab::for_flags(
         mode == "mvcc",
@@ -473,13 +474,10 @@ fn lab(mode: &str, reexecution: bool, integrity: bool) -> Result<Box<dyn Lab>> {
     )))
 }
 
-/// The mode of a script of PostgreSQL mode.
-const POSTGRES_MODE: &str = "postgres";
-
 /// The mode of the scripts that a run with the flags of `args` shrinks.
 fn mode(args: &Args) -> &'static str {
     match args.dialect {
-        DialectArg::Postgres => POSTGRES_MODE,
+        DialectArg::Postgres => differential_fuzzer::pg::runner::MODE,
         DialectArg::Sqlite if args.mvcc => "mvcc",
         DialectArg::Sqlite => "",
     }
@@ -494,7 +492,12 @@ fn shrink_script(args: &Args, script: &Path) -> Result<()> {
     // A finding file says in which mode its script fails.
     let mode = differential_fuzzer::findings::header(&text, "mode:")
         .unwrap_or_else(|| mode(args).to_string());
-    let mut lab = lab(&mode, !args.no_reexecution_check, !args.no_integrity_check)?;
+    let mut lab = lab(
+        args,
+        &mode,
+        !args.no_reexecution_check,
+        !args.no_integrity_check,
+    )?;
     let Some(failure) = lab.failure(&repro) else {
         bail!(
             "the last statement of {} does not fail: both engines agree on it, \
@@ -575,7 +578,7 @@ impl KnownCheck {
         for failure in known.iter() {
             // A file fails in its mode with every check on. The flags of
             // the command do not change which files are stale.
-            let mut lab = match lab(&failure.mode, true, true) {
+            let mut lab = match lab(args, &failure.mode, true, true) {
                 Ok(lab) => lab,
                 Err(why) => {
                     check.not_checked += 1;
@@ -704,6 +707,9 @@ fn postgres_config(args: &Args) -> Result<PgSimConfig> {
         foreign_keys: foreign_keys_enabled(args),
         require_fk_shapes: args.require_fk_shapes,
         avoided_gaps: avoided_gaps(args),
+        shrink_time_per_failure: Duration::from_secs(args.shrink_seconds),
+        shrink_time_for_run: Duration::from_secs(args.shrink_seconds_total),
+        known_failures: args.known_failures.clone(),
         ..PgSimConfig::new(args.seed, args.num_statements, dsn)
     })
 }
