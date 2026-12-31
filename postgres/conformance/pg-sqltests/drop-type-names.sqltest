@@ -1,0 +1,296 @@
+# DROP TYPE and DROP DOMAIN of a name with array bounds or a type modifier, and
+# of several types in one statement. The expected values come from
+# PostgreSQL 18.6.
+
+@database :memory:
+
+test drop-type-of-an-array-of-a-missing-type {
+    DROP TYPE nosuch[];
+}
+@sqlstate 42704
+expect error {
+    type "nosuch\[\]" does not exist
+}
+
+test drop-type-of-an-array-of-a-missing-type-of-a-schema {
+    DROP TYPE pg_catalog.nosuch[];
+}
+@sqlstate 42704
+expect error {
+    type "pg_catalog.nosuch\[\]" does not exist
+}
+
+test drop-type-of-the-array-of-a-built-in-type {
+    DROP TYPE int4[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type integer\[\] because it is required by the database system
+}
+
+test drop-type-of-the-array-of-a-domain-names-the-domain {
+    CREATE DOMAIN d AS int;
+    DROP TYPE d[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type d\[\] because type d requires it
+}
+
+test drop-domain-of-the-array-of-a-domain-names-the-array {
+    CREATE DOMAIN d AS int;
+    DROP DOMAIN d[];
+}
+@sqlstate 42809
+expect error {
+    "d\[\]" is not a domain
+}
+
+test drop-type-with-a-modifier-names-the-type {
+    CREATE DOMAIN d AS int;
+    DROP TYPE d(5);
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "d"
+}
+
+test drop-type-with-a-modifier-on-a-built-in-type-without-modifiers {
+    DROP TYPE int4(3);
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "int4"
+}
+
+test drop-type-with-a-modifier-on-a-built-in-type-with-modifiers {
+    DROP TYPE varchar(3);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type character varying because it is required by the database system
+}
+
+test drop-type-with-a-modifier-that-the-type-refuses {
+    DROP TYPE varchar(0);
+}
+@sqlstate 22023
+expect error {
+    length for type varchar must be at least 1
+}
+
+test drop-type-of-a-domain-and-its-array {
+    CREATE DOMAIN d AS int;
+    DROP TYPE d, d[];
+    SELECT count(*) FROM pg_type WHERE typname IN ('d', '_d');
+}
+expect {
+    0
+}
+
+test drop-type-of-an-array-and-its-domain {
+    CREATE DOMAIN d AS int;
+    DROP TYPE d[], d;
+    SELECT count(*) FROM pg_type WHERE typname IN ('d', '_d');
+}
+expect {
+    0
+}
+
+test drop-type-of-an-enum-and-the-domain-over-it {
+    CREATE TYPE m AS ENUM ('x');
+    CREATE DOMAIN dm AS m;
+    DROP TYPE m, dm;
+    SELECT count(*) FROM pg_type WHERE typname IN ('m', 'dm');
+}
+expect {
+    0
+}
+
+test drop-of-two-domains-that-columns-use {
+    CREATE DOMAIN a AS int;
+    CREATE DOMAIN b AS int;
+    CREATE TABLE t (x a, y b);
+    DROP DOMAIN a, b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+# Each name is looked up before a dependency is checked.
+test drop-type-of-an-array-and-a-missing-type {
+    CREATE DOMAIN a AS int;
+    DROP TYPE a[], nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+test drop-type-of-a-built-in-type-and-a-missing-type {
+    DROP TYPE int4, nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+# PostgreSQL names the type in the error only when the statement has one name.
+test drop-type-of-a-type-and-its-array-that-a-column-uses {
+    CREATE DOMAIN d AS int;
+    CREATE TABLE t (x d);
+    DROP TYPE d, d[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-domain-with-the-same-name-twice-that-a-column-uses {
+    CREATE DOMAIN d AS int;
+    CREATE TABLE t (x d);
+    DROP DOMAIN d, d;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-domain-with-the-same-name-twice {
+    CREATE DOMAIN d AS int;
+    DROP DOMAIN d, d;
+    SELECT count(*) FROM pg_type WHERE typname = 'd';
+}
+expect {
+    0
+}
+
+test drop-type-of-an-enum-and-the-array-of-a-domain-over-it {
+    CREATE TYPE m AS ENUM ('x');
+    CREATE DOMAIN b AS m;
+    DROP TYPE m, b[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-type-of-the-array-of-a-domain-and-its-base-enum {
+    CREATE TYPE m AS ENUM ('x');
+    CREATE DOMAIN b AS m;
+    DROP TYPE b[], m;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type b\[\] because type b requires it
+}
+
+test drop-domain-of-a-built-in-domain {
+    DROP DOMAIN information_schema.cardinal_number;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type information_schema.cardinal_number because other objects depend on it
+}
+
+test drop-domain-of-two-built-in-domains {
+    DROP DOMAIN information_schema.yes_or_no, information_schema.time_stamp;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-type-of-the-array-of-a-built-in-domain {
+    DROP TYPE information_schema.cardinal_number[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type information_schema.cardinal_number\[\] because type information_schema.cardinal_number requires it
+}
+
+test drop-type-of-a-built-in-domain-and-its-array {
+    DROP TYPE information_schema.cardinal_number, information_schema.cardinal_number[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-type-of-the-row-type-of-a-built-in-view {
+    DROP TYPE information_schema.tables;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type information_schema.tables because view information_schema.tables requires it
+}
+
+test drop-type-of-the-row-type-of-a-built-in-table {
+    DROP TYPE information_schema.sql_features;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type information_schema.sql_features because table information_schema.sql_features requires it
+}
+
+test drop-type-of-the-array-of-the-row-type-of-a-built-in-view {
+    DROP TYPE information_schema.tables[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type information_schema.tables\[\] because type information_schema.tables requires it
+}
+
+test drop-type-of-a-built-in-domain-before-a-type-of-the-system {
+    DROP TYPE information_schema.cardinal_number, int4;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type integer because it is required by the database system
+}
+
+test drop-type-of-the-row-type-of-a-built-in-view-before-a-type-of-the-system {
+    DROP TYPE information_schema.tables, int4;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type information_schema.tables because view information_schema.tables requires it
+}
+
+test drop-type-of-a-catalog-row-type {
+    DROP TYPE pg_catalog.pg_class;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pg_class because it is required by the database system
+}
+
+test drop-type-of-the-array-of-a-domain-of-another-role {
+    CREATE DOMAIN dt_owned AS int;
+    CREATE ROLE dt_dropper;
+    SET ROLE dt_dropper;
+    DROP TYPE dt_owned[];
+}
+@sqlstate 42501
+expect error {
+    must be owner of type dt_owned$
+}
+
+test drop-type-with-setof-drops-the-type {
+    CREATE TYPE e AS ENUM ('a');
+    DROP TYPE SETOF e;
+    SELECT count(*) FROM pg_type WHERE typname = 'e';
+}
+expect {
+    0
+}
+
+test drop-domain-with-setof-drops-the-domain {
+    CREATE DOMAIN d AS int;
+    DROP DOMAIN SETOF d;
+    SELECT count(*) FROM pg_type WHERE typname = 'd';
+}
+expect {
+    0
+}

@@ -361,6 +361,28 @@ impl TyperState {
         .into())
     }
 
+    /// Port of `LookupTypeName`. With `missing_ok`, None for a missing type or schema.
+    /// Without it, fails with 42704 for a missing type.
+    pub(crate) fn type_of_name(
+        &self,
+        type_name: &ast::Type,
+        missing_ok: bool,
+    ) -> Result<Option<TypeRow>> {
+        let missing_schema = |schema: &str| self.catalog.namespace_by_name(schema).is_none();
+        if missing_ok && type_name.namespace.as_deref().is_some_and(missing_schema) {
+            return Ok(None);
+        }
+        match self.lookup_type_name(type_name)? {
+            Some((tup, _)) => Ok(Some(tup)),
+            None if missing_ok => Ok(None),
+            None => Err(Report::new(
+                errcodes::ERRCODE_UNDEFINED_OBJECT,
+                format!("type \"{}\" does not exist", type_name_to_string(type_name)),
+            )
+            .into()),
+        }
+    }
+
     /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name.
     pub(super) fn lookup_type_name(&self, type_name: &ast::Type) -> Result<Option<(TypeRow, i32)>> {
         let typoid = match &type_name.namespace {
@@ -534,7 +556,7 @@ impl TyperState {
 }
 
 /// Port of `TypeNameToString`.
-fn type_name_to_string(type_name: &ast::Type) -> String {
+pub(crate) fn type_name_to_string(type_name: &ast::Type) -> String {
     let mut string = match &type_name.namespace {
         Some(schema) => format!("{schema}.{}", type_name.name),
         None => type_name.name.clone(),

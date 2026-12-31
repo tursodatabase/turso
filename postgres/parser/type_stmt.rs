@@ -37,7 +37,7 @@ pub enum PgTypeStmt {
     },
     /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`.
     DropType {
-        names: Vec<PgTypeName>,
+        names: Vec<ast::Type>,
         if_exists: bool,
         cascade: bool,
         domain: bool,
@@ -105,6 +105,18 @@ pub enum PgDomainElement {
 pub struct PgTypeName {
     pub schema: Option<String>,
     pub name: String,
+}
+
+impl PgTypeName {
+    /// The name as a type name with no modifier and no array bounds.
+    pub fn type_name(&self) -> ast::Type {
+        ast::Type {
+            namespace: self.schema.clone(),
+            name: self.name.clone(),
+            size: None,
+            array_dimensions: 0,
+        }
+    }
 }
 
 /// The statement if it is about a user-defined type.
@@ -214,7 +226,15 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                     .objects
                     .iter()
                     .map(|object| match &object.node {
-                        Some(Node::TypeName(name)) => type_name_of_type_name(name),
+                        // LookupTypeName does not read SETOF.
+                        Some(Node::TypeName(name)) => {
+                            let name = pg_query::protobuf::TypeName {
+                                setof: false,
+                                ..name.clone()
+                            };
+                            crate::translator::PostgreSQLTranslator::new()
+                                .translate_type_name(&name)
+                        }
                         _ => Err(ParseError::internal_error("DROP TYPE names no type")),
                     })
                     .collect::<Result<_, _>>()?,
@@ -491,17 +511,6 @@ fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
     })
 }
 
-/// The type name of DROP TYPE. The grammar allows `%TYPE` and `SETOF`, which PostgreSQL
-/// refuses later.
-fn type_name_of_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgTypeName, ParseError> {
-    if name.pct_type || name.setof || !name.array_bounds.is_empty() || !name.typmods.is_empty() {
-        return Err(ParseError::not_supported(
-            "DROP TYPE of a type name with %TYPE, SETOF, array bounds or modifiers",
-        ));
-    }
-    type_name_of_names(&name.names)
-}
-
 /// A type name from a list of names: the type, or the schema and the type.
 fn type_name_of_names(names: &[pg_query::protobuf::Node]) -> Result<PgTypeName, ParseError> {
     match extract_key_columns(names)?.as_slice() {
@@ -622,13 +631,17 @@ mod tests {
             parse_type_statement("DROP TYPE IF EXISTS mood, s.other CASCADE").unwrap(),
             PgTypeStmt::DropType {
                 names: vec![
-                    PgTypeName {
-                        schema: None,
-                        name: "mood".into()
+                    ast::Type {
+                        namespace: None,
+                        name: "mood".into(),
+                        size: None,
+                        array_dimensions: 0,
                     },
-                    PgTypeName {
-                        schema: Some("s".into()),
-                        name: "other".into()
+                    ast::Type {
+                        namespace: Some("s".into()),
+                        name: "other".into(),
+                        size: None,
+                        array_dimensions: 0,
                     },
                 ],
                 if_exists: true,
@@ -688,6 +701,18 @@ mod tests {
             parse_type_statement("DROP DOMAIN d").unwrap(),
             PgTypeStmt::DropType { domain: true, .. }
         ));
+        let PgTypeStmt::DropType { names, .. } =
+            parse_type_statement("DROP TYPE s.mood[3][], mood(5)").unwrap()
+        else {
+            panic!("DROP TYPE is a type statement");
+        };
+        assert_eq!(
+            names
+                .iter()
+                .map(|name| (name.array_dimensions, name.size.is_some()))
+                .collect::<Vec<_>>(),
+            [(1, false), (0, true)]
+        );
     }
 
     #[test]

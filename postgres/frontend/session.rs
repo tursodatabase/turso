@@ -4010,7 +4010,8 @@ impl SchemaObject {
                     names: vec![PgTypeName {
                         schema: Some(schema.to_string()),
                         name: name.clone(),
-                    }],
+                    }
+                    .type_name()],
                     if_exists: false,
                     cascade: false,
                     domain: false,

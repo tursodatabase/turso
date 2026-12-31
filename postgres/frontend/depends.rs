@@ -759,17 +759,24 @@ pub(crate) fn refuse_drop_with_dependents(
     if dependents.normal.is_empty() {
         return Ok(());
     }
-    let lines = dependent_lines(conn, state, dependents)?;
+    Err(dependents_error(
+        dropped,
+        dependent_lines(conn, state, dependents)?,
+    ))
+}
+
+/// The error of `reportDependentObjects` for a DROP of `dropped` with the DETAIL `lines`.
+pub(crate) fn dependents_error(dropped: &[String], lines: Vec<String>) -> LimboError {
     let message = match dropped {
         [only] => format!("cannot drop {only} because other objects depend on it"),
         _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
     };
-    Err(dialect_error(
+    dialect_error(
         ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
         message,
-        Some(lines.join("\n")),
+        (!lines.is_empty()).then(|| lines.join("\n")),
         Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-    ))
+    )
 }
 
 /// The DETAIL lines of PostgreSQL's `reportDependentObjects`, such as
