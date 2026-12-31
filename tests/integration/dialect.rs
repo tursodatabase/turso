@@ -4624,17 +4624,26 @@ mod typing {
             Ok(chosen(function.id, CallKind::Scalar, function.result))
         }
 
-        fn window_frame(
+        fn check_window_frame(
             &mut self,
-            frame: &mut turso_core::ast::FrameClause,
+            frame: &turso_core::ast::FrameClause,
             order_by: &[&Expr],
-            context: &dyn ColumnTypes,
+            _context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            Ok(())
+        }
+
+        fn cast_frame_offset(
+            &mut self,
+            offset: &mut Expr,
+            mode: turso_core::ast::FrameMode,
+            _order_by: &[&Expr],
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!("frame_offset {mode:?}"));
             // An offset with no type, such as `?`, is an integer.
-            for offset in frame.offsets_mut() {
-                self.settle(offset, INT, context);
-            }
+            self.settle(offset, INT, context);
             Ok(())
         }
 
@@ -6102,30 +6111,31 @@ fn typer_chooses_aggregates() {
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    // Core binds a window after all clauses, so WHERE comes before its key.
     check(
-        "SELECT rank() OVER (ORDER BY a) FROM t",
+        "SELECT rank() OVER (ORDER BY a) FROM t WHERE a = 1",
         &[
             "call rank() over",
+            "finish Result",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
             "type_node Column",
             "finish SortOrGroup",
-            "finish Result",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",
         ],
         None,
     );
-    // Core asks for the code of a window function while it binds the window.
+    // Core asks for the code of a window function when it binds the call.
     check(
         "SELECT nocode_window() OVER (ORDER BY a) FROM t",
-        &[
-            "call nocode_window() over",
-            "type_node Column",
-            "finish SortOrGroup",
-        ],
+        &["call nocode_window() over"],
         Some("the test dialect has no implementation for window function 9133"),
     );
-    // An aggregate with OVER is finished like a normal aggregate, after its window is bound.
+    // An aggregate with OVER is finished like a normal aggregate.
     check(
         "SELECT sum(a) OVER () FROM t",
         &[
@@ -6138,20 +6148,21 @@ fn typer_chooses_window_calls() {
         ],
         None,
     );
-    // Core binds the WINDOW clause first, and only once, also when a call builds on it. The typer
-    // gives the offset its type.
+    // Core binds the WINDOW clause only once, also when a call builds on it. The typer checks the
+    // frame, and then gives the offset its type.
     check(
         "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
         &[
             "type_node Column",
-            "finish SortOrGroup",
-            "type_node Column",
-            "finish SortOrGroup",
-            "type_node Column",
             "call sum(integer) over",
-            "type_node Literal",
-            "window_frame Rows 1",
             "finish Result",
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_frame Rows 1",
+            "type_node Literal",
+            "frame_offset Rows",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",

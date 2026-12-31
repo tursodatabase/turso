@@ -665,13 +665,23 @@ impl StatementTyper for PgStatementTyper {
         self.0.resolve_call(call, context)
     }
 
-    fn window_frame(
+    fn check_window_frame(
         &mut self,
-        frame: &mut ast::FrameClause,
+        frame: &ast::FrameClause,
         order_by: &[&ast::Expr],
         context: &dyn ast::ColumnTypes,
     ) -> Result<()> {
-        self.0.window_frame(frame, order_by, context)
+        self.0.check_window_frame(frame, order_by, context)
+    }
+
+    fn cast_frame_offset(
+        &mut self,
+        offset: &mut ast::Expr,
+        mode: ast::FrameMode,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.cast_frame_offset(offset, mode, order_by, context)
     }
 
     fn enter_sql_body(&mut self, function: ast::FunctionId) {

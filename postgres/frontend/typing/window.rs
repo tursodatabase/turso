@@ -18,21 +18,14 @@ use crate::typing::typer::{ParseState, StatementTyperState, TyperState};
 use turso_core::Result;
 
 impl StatementTyperState {
-    /// Checks a frame and casts its offsets, as `transformWindowDefinitions` and
-    /// `transformFrameOffset` do. Example: `GROUPS 1 PRECEDING` with no ORDER BY fails with
-    /// 42P20.
-    /// FIXME(pg-window): when a frame has two mistakes, we can report the other one. In `ROWS
-    /// BETWEEN a PRECEDING AND true FOLLOWING`, PostgreSQL complains about the column a and we
-    /// complain about true. We cannot tell here if a belongs to this query or to an outer one, so
-    /// core checks that later (`check_row_count_column`).
-    pub(crate) fn window_frame(
+    /// The checks of a frame in `transformWindowDefinitions`. Example: `GROUPS 1 PRECEDING` with
+    /// no ORDER BY fails with 42P20.
+    pub(crate) fn check_window_frame(
         &mut self,
-        frame: &mut FrameClause,
+        frame: &FrameClause,
         order_by: &[&Expr],
         context: &dyn ColumnTypes,
     ) -> Result<()> {
-        let mut parse = self.parse_state(context);
-        let mut range_family = None;
         if frame.mode == FrameMode::Range && frame.offsets().next().is_some() {
             let [key] = order_by else {
                 return Err(Report::new(
@@ -41,7 +34,8 @@ impl StatementTyperState {
                 )
                 .into());
             };
-            range_family = Some(parse.ordering_family_of_type(parse.expr_type(key)?)?);
+            let parse = self.parse_state(context);
+            parse.ordering_family_of_type(parse.expr_type(key)?)?;
         }
         if frame.mode == FrameMode::Groups && order_by.is_empty() {
             return Err(Report::new(
@@ -50,13 +44,27 @@ impl StatementTyperState {
             )
             .into());
         }
-        let mode = frame.mode;
-        for offset in frame.offsets_mut() {
-            let node = std::mem::take(offset);
-            *offset = parse.transform_frame_offset(mode, range_family, node)?;
-            parse.assign_expr_collations(offset)?;
-        }
         Ok(())
+    }
+
+    /// Port of `transformFrameOffset` for an offset that is bound.
+    pub(crate) fn cast_frame_offset(
+        &mut self,
+        offset: &mut Expr,
+        mode: FrameMode,
+        order_by: &[&Expr],
+        context: &dyn ColumnTypes,
+    ) -> Result<()> {
+        let mut parse = self.parse_state(context);
+        let range_family = match (mode, order_by) {
+            (FrameMode::Range, [key]) => {
+                Some(parse.ordering_family_of_type(parse.expr_type(key)?)?)
+            }
+            _ => None,
+        };
+        let node = std::mem::take(offset);
+        *offset = parse.transform_frame_offset(mode, range_family, node)?;
+        parse.assign_expr_collations(offset)
     }
 }
 

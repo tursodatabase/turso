@@ -17,7 +17,7 @@ use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, bind_typed_window_clause,
+    bind_and_rewrite_expr, bind_names_and_subqueries, bind_window_definitions,
     column_reference_name, contains_over_clause, expr_is_volatile, expr_vector_size,
     skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, QueryBindContext, WalkControl,
 };
@@ -765,7 +765,7 @@ fn bind_expanded_select(
         limit,
         order_by,
         query_destination,
-        query,
+        mut query,
     } = *head;
     let result_columns = Vec::with_capacity(columns.len());
     let mut plan = SelectPlan {
@@ -832,29 +832,18 @@ fn bind_expanded_select(
             .catalog
             .dialect
             .exists_drops_result_columns(&exists_query);
-    query.windows.borrow_mut().1 =
-        bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
+    if resolver.facts().names.checks_window_clause {
+        query.set_window_clause(window_clause, resolver);
+    } else {
+        query.windows.borrow_mut().1 =
+            bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
+    }
     let outer_scope = scope;
     let scope = &BindScope {
         query: Some(&query),
         allows_aggregates: true,
         ..*outer_scope
     };
-
-    if resolver.facts().names.checks_window_clause {
-        bind_typed_window_clause(
-            &mut plan.table_references,
-            &query,
-            &BindScope {
-                clause: SubqueryOrigin::SelectList,
-                computes_aggregates: true,
-                ..*scope
-            },
-            resolver,
-            binder,
-            connection,
-        )?;
-    }
 
     bind_result_columns(
         columns,
@@ -1121,6 +1110,19 @@ fn bind_select_clauses(
                 connection,
             )
         })?;
+
+        bind_window_definitions(
+            &mut plan.table_references,
+            &query,
+            &BindScope {
+                clause: SubqueryOrigin::SelectList,
+                computes_aggregates: true,
+                ..*scope
+            },
+            resolver,
+            binder,
+            connection,
+        )?;
 
         // FIXME(pg-project-set): PostgreSQL runs set-returning calls in the select list after
         // grouping, aggregates and windows. Our call scan is a join table that runs before them.
@@ -1725,8 +1727,8 @@ fn bind_result_columns(
     Ok(())
 }
 /// The named windows of `window_clause` that a result column or an ORDER BY
-/// term of the query uses, with their bases resolved. All of them for a dialect
-/// that checks the whole clause ([bind_typed_window_clause]).
+/// term of the query uses, with their bases resolved. A dialect with
+/// [crate::dialect::NameFacts::checks_window_clause] uses [bind_window_definitions] instead.
 ///
 /// [bind_expanded_select] is on the stack one time for each level of nested
 /// subquery. This function is not inlined, so that its values are not in that
@@ -1761,22 +1763,15 @@ fn bind_window_clause(
                 )
             })
             .collect();
-        let checks_clause = resolver.facts().names.checks_window_clause;
-        if checks_clause && named_windows.iter().any(|def| def.name == name) {
-            return Err(resolver
-                .catalog
-                .dialect
-                .refusal_error(Refusal::DuplicateWindow { name: &name }));
-        }
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar
         // only chains within the WINDOW clause, so:
         // - only EARLIER definitions are candidates, and
         // - the first definition is never chained — its base
         //   name (or a forward reference) is silently ignored,
-        //   not an error. PostgreSQL has no such exception.
+        //   not an error.
         if let Some(base) = &window_def.window.base {
-            if checks_clause || !named_windows.is_empty() {
+            if !named_windows.is_empty() {
                 let base_def = find_named_window(base, &named_windows, resolver)?;
                 let base_bound = base_def
                     .bound
@@ -1804,9 +1799,6 @@ fn bind_window_clause(
             }),
             names_bound: false,
         });
-    }
-    if resolver.facts().names.checks_window_clause {
-        return Ok(named_windows);
     }
     // SQLite resolves the names in a named window only when a call uses
     // the window: sqlite3WindowUpdate copies the window into the call,

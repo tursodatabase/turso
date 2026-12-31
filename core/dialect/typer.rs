@@ -288,11 +288,21 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// Checks a frame and casts its offsets to the right type. `order_by` has no repeated keys.
+    /// Checks a frame before its offsets have types. `order_by` has no repeated keys.
     /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
-    fn window_frame(
+    fn check_window_frame(
         &mut self,
-        frame: &mut ast::FrameClause,
+        frame: &ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
+
+    /// Casts an offset of a frame that [StatementTyper::check_window_frame] accepted.
+    /// Example: `ROWS '1' PRECEDING` in PostgreSQL has an int8 offset.
+    fn cast_frame_offset(
+        &mut self,
+        offset: &mut ast::Expr,
+        mode: ast::FrameMode,
         order_by: &[&ast::Expr],
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
