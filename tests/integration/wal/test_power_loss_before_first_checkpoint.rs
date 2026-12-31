@@ -10,7 +10,7 @@
 //! to a database file with at least one page, because page 1 is fsync'd to
 //! the main file before the first WAL commit can fsync frames. So the crash
 //! image always has a non-empty main file, and ordinary WAL replay recovers
-//! the committed data. The flip side is that a WAL holding frames next to an
+//! the committed data. The flip side is that a WAL next to an
 //! *empty* database file does not belong to it, and is thrown away on open
 //! the way SQLite throws it away.
 //!
@@ -23,6 +23,7 @@
 use asserting::prelude::*;
 use std::sync::Arc;
 
+use turso_core::storage::sqlite3_ondisk::{checksum_wal, WalHeader, WAL_HEADER_SIZE, WAL_MAGIC_LE};
 use turso_core::{ConnectOpts, Database, DatabaseOpts, OpenFlags, PlatformIO, IO};
 use turso_sqlite::SqliteDialect;
 
@@ -246,4 +247,74 @@ fn test_orphan_wal_of_an_empty_database_is_discarded_like_sqlite() {
     // SQLite also opens the database empty and deletes the orphan WAL.
     assert_that!(count).is_zero();
     assert_that!(sqlite_wal_path.exists()).is_false();
+}
+
+/// SQLite deletes a WAL next to a database file with zero pages and does not
+/// look into it. Turso must also discard such a WAL if it has no valid frame.
+/// A WAL that has only a header is important: if its page size stays in use,
+/// the first write of the new database panics.
+#[test]
+fn test_invalid_wal_of_an_empty_database_is_discarded_like_sqlite() {
+    let header_with_page_size_512 = wal_header_with_page_size(512);
+    for (name, wal) in [
+        ("header", &header_with_page_size_512[..]),
+        ("garbage", &[0xab; 100][..]),
+        ("short", &[0xab; 5][..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = |engine: &str| {
+            let db_path = dir.path().join(format!("{engine}.db"));
+            let wal_path = dir.path().join(format!("{engine}.db-wal"));
+            std::fs::write(&db_path, b"").unwrap();
+            std::fs::write(&wal_path, wal).unwrap();
+            (db_path, wal_path)
+        };
+
+        let (sqlite_db_path, sqlite_wal_path) = files("sqlite");
+        let sqlite = rusqlite::Connection::open(&sqlite_db_path).unwrap();
+        let count: i64 = sqlite
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{name}");
+        assert!(!sqlite_wal_path.exists(), "{name}");
+
+        let (db_path, wal_path) = files("turso");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db =
+            Database::open_file(io, db_path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0, "{name}");
+
+        limbo_exec_rows(&conn, "CREATE TABLE t(x)");
+        limbo_exec_rows(&conn, "INSERT INTO t VALUES (1)");
+        // SQLite must be able to read the new database and its new WAL.
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&db_path, &copy).unwrap();
+        std::fs::copy(&wal_path, dir.path().join("copy.db-wal")).unwrap();
+        let sqlite = rusqlite::Connection::open(&copy).unwrap();
+        let count: i64 = sqlite
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "{name}");
+    }
+}
+
+/// A valid WAL header without frames.
+fn wal_header_with_page_size(page_size: u32) -> [u8; WAL_HEADER_SIZE] {
+    let mut header = [0u8; WAL_HEADER_SIZE];
+    header[0..4].copy_from_slice(&WAL_MAGIC_LE.to_be_bytes());
+    header[4..8].copy_from_slice(&3007000u32.to_be_bytes());
+    header[8..12].copy_from_slice(&page_size.to_be_bytes());
+    header[16..24].copy_from_slice(b"saltsalt");
+    let (c1, c2) = checksum_wal(
+        &header[..24],
+        &WalHeader::default(),
+        (0, 0),
+        cfg!(target_endian = "little"),
+    );
+    header[24..28].copy_from_slice(&c1.to_be_bytes());
+    header[28..32].copy_from_slice(&c2.to_be_bytes());
+    header
 }
