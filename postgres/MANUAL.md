@@ -475,6 +475,11 @@ SELECT gen_random_bytes(8);
 - `DROP SCHEMA` fails for a schema that has an extension, also with `CASCADE`. `DROP FUNCTION`
   fails for a function of an extension, and `CREATE OR REPLACE FUNCTION` fails with `0A000` for
   one.
+- A `CHECK` or `DEFAULT` of a domain that calls a function of an extension without the schema of
+  the function fails with `0A000`, because tursodb stores the text of a domain check. Write
+  `public.uuid_nil()`. A table, a generated column, an index and a policy keep the schema. A
+  default of a table fails the same way when an SQL function that it calls has a body with such
+  a call.
 
 ### `CREATE ROLE` — create a role
 

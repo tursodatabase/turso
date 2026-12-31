@@ -998,7 +998,7 @@ fn wrap_calls_of_stored_analysis(
     })?;
     // The saved tree says exactly which function each call means. So it does not matter
     // in which schema the call was written.
-    wrap_as_inlinable_call(binding, expr, true, scope, resolver, typing)
+    wrap_as_inlinable_call(binding, expr, None, true, scope, resolver, typing)
 }
 
 /// Stage 1 of binding an expression of `table`'s schema. Returns the table it is bound to.
@@ -1366,7 +1366,7 @@ fn bind_and_type(
     }
     typing.type_node(expr, binding.tables.as_deref())?;
     // The operator is not written with a schema prefix, so `written_with_schema` is false.
-    wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
+    wrap_as_inlinable_call(binding, expr, None, false, scope, resolver, typing)
 }
 
 fn is_name(expr: &Expr) -> bool {
@@ -1448,6 +1448,7 @@ fn field_selection_base(expr: &mut Expr) -> Option<&mut Expr> {
 fn wrap_as_inlinable_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
+    written_name: Option<&str>,
     written_with_schema: bool,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
@@ -1457,13 +1458,33 @@ fn wrap_as_inlinable_call(
         return Ok(());
     };
     let typer = resolver.catalog.typer();
-    let sql_call = match &**typed {
-        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => typer
-            .sql_function_body(*function)?
-            .map(|sql| (*function, args, sql)),
+    let called = match &**typed {
+        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
+            Some((*function, args))
+        }
         _ => None,
     };
+    let sql_call = match called {
+        Some((function, args)) => typer
+            .sql_function_body(function)?
+            .map(|sql| (function, args, sql)),
+        None => None,
+    };
     let Some((function, args, sql)) = sql_call else {
+        if let Some((function, _)) = called {
+            refuse_call_that_a_stored_definition_cannot_keep(
+                &CallInDefinition {
+                    function,
+                    name: written_name,
+                    inlines_body: false,
+                    written_with_schema,
+                },
+                binding,
+                scope,
+                resolver,
+                typing,
+            )?;
+        }
         if typed_node_volatility(typed, typer) == crate::dialect::FunctionVolatility::Volatile {
             typing.count_volatile_call();
         }
@@ -1480,49 +1501,18 @@ fn wrap_as_inlinable_call(
     if binding.inlined_functions.contains(&function) {
         return Err(not_inlined("that calls itself"));
     }
-    let stored_definition = scope
-        .self_reference
-        .and_then(SelfReference::schema_expr_kind)
-        .or_else(|| {
-            scope
-                .column_default
-                .then_some(ast::SchemaExprKind::ColumnDefault)
-        })
-        .filter(|_| !scope.stored_schema && !written_with_schema)
-        .filter(|_| {
-            typer
-                .call_schema_qualifier(crate::dialect::CallTarget::Function(function))
-                .is_some()
-        })
-        // Allowed: the stored CHECK, DEFAULT or index text gets the function's schema.
-        .filter(|kind| {
-            !(typing.keeps_written_calls()
-                && binding.inlined_functions.is_empty()
-                && matches!(
-                    kind,
-                    ast::SchemaExprKind::Check
-                        | ast::SchemaExprKind::ColumnDefault
-                        | ast::SchemaExprKind::IndexExpression
-                        | ast::SchemaExprKind::PartialIndexWhere
-                ))
-        });
-    if let Some(kind) = stored_definition {
-        // FIXME(pg-search-path): a stored definition is parsed again with only the dialect's own
-        // schema on the search path, so a user function must be called as `app.f(a)`. Storing the
-        // schema or an oid with the text, as PostgreSQL does for CHECK and DEFAULT, replaces this.
-        let place = match kind {
-            ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => {
-                "an index"
-            }
-            ast::SchemaExprKind::GeneratedColumn => "a generated column",
-            ast::SchemaExprKind::Check => "a CHECK constraint",
-            ast::SchemaExprKind::ColumnDefault => "a DEFAULT",
-        };
-        return Err(LimboError::NotSupported(format!(
-            "function {} is not supported in {place}",
-            sql.name
-        )));
-    }
+    refuse_call_that_a_stored_definition_cannot_keep(
+        &CallInDefinition {
+            function,
+            name: Some(&sql.name),
+            inlines_body: true,
+            written_with_schema,
+        },
+        binding,
+        scope,
+        resolver,
+        typing,
+    )?;
     let call_type = typing.value_type(expr, binding.tables.as_deref());
     let info = typer.function_info(function);
     // Each body parameter becomes a Param of its argument's type. When the typer assigns
@@ -1665,6 +1655,81 @@ fn wrap_as_inlinable_call(
     let call = std::mem::take(expr);
     *expr = Expr::Typed(Box::new(ast::Typed::InlinableCall { call, body }));
     Ok(())
+}
+
+/// Fails with 0A000 for a call that the text of a new stored CHECK, DEFAULT or index cannot keep:
+/// a function that the dialect gives a schema, written without one, in a text that is not
+/// qualified when it is stored.
+fn refuse_call_that_a_stored_definition_cannot_keep(
+    call: &CallInDefinition<'_>,
+    binding: &NameBinding<'_, '_, '_>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let CallInDefinition {
+        function,
+        name,
+        inlines_body,
+        written_with_schema,
+    } = *call;
+    let typer = resolver.catalog.typer();
+    let call_target = crate::dialect::CallTarget::Function(function);
+    let stored_definition = scope
+        .self_reference
+        .and_then(SelfReference::schema_expr_kind)
+        .or_else(|| {
+            scope
+                .column_default
+                .then_some(ast::SchemaExprKind::ColumnDefault)
+        })
+        .filter(|_| !scope.stored_schema && !written_with_schema)
+        .filter(|_| typer.call_schema_qualifier(call_target).is_some())
+        // Allowed: the stored CHECK, DEFAULT or index text gets the function's schema.
+        .filter(|kind| {
+            !(typing.keeps_written_calls()
+                && binding.inlined_functions.is_empty()
+                && (matches!(
+                    kind,
+                    ast::SchemaExprKind::Check
+                        | ast::SchemaExprKind::ColumnDefault
+                        | ast::SchemaExprKind::IndexExpression
+                        | ast::SchemaExprKind::PartialIndexWhere
+                ) || (matches!(kind, ast::SchemaExprKind::GeneratedColumn) && !inlines_body)))
+        });
+    let Some(kind) = stored_definition else {
+        return Ok(());
+    };
+    // FIXME(pg-search-path): a stored definition is parsed again with only the dialect's own
+    // schema on the search path, so a user function must be called as `app.f(a)`. Storing the
+    // schema or an oid with the text, as PostgreSQL does for CHECK and DEFAULT, replaces this.
+    let place = match kind {
+        ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => "an index",
+        ast::SchemaExprKind::GeneratedColumn => "a generated column",
+        ast::SchemaExprKind::Check => "a CHECK constraint",
+        ast::SchemaExprKind::ColumnDefault => "a DEFAULT",
+    };
+    let function = match name {
+        Some(name) => format!("function {name}"),
+        None => format!(
+            "a function of the schema {}",
+            typer
+                .call_schema_qualifier(call_target)
+                .expect("the refusal applies to a call that has a schema")
+        ),
+    };
+    Err(LimboError::NotSupported(format!(
+        "{function} is not supported in {place}"
+    )))
+}
+
+/// A call that the text of a stored definition has.
+#[derive(Clone, Copy)]
+struct CallInDefinition<'a> {
+    function: ast::FunctionId,
+    name: Option<&'a str>,
+    inlines_body: bool,
+    written_with_schema: bool,
 }
 
 /// The number of expressions that `expr` holds after stage 2 inlines each call in it.
@@ -2067,7 +2132,7 @@ fn bind_typed_call(
         && !written_with_schema
         && !scope.stored_schema
         && binding.inlined_functions.is_empty())
-    .then_some((name, arg_count));
+    .then(|| (name.clone(), arg_count));
     let chosen = typing.resolve_call(expr, binding.tables.as_deref())?;
     if let Some((name, args)) = written {
         typing.add_written_call(crate::dialect::WrittenCall {
@@ -2116,7 +2181,15 @@ fn bind_typed_call(
                 // calls.
                 return Ok(());
             }
-            wrap_as_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
+            wrap_as_inlinable_call(
+                binding,
+                expr,
+                Some(name.as_str()),
+                written_with_schema,
+                scope,
+                resolver,
+                typing,
+            )
         }
         crate::dialect::CallKind::Aggregate => {
             assert!(
