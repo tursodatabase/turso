@@ -324,57 +324,24 @@ pub(super) fn bind_insert_statement(
     // RETURNING. The order decides which error comes first, and in PostgreSQL also which use of a
     // parameter types it. Example: `INSERT INTO t VALUES ($1), (2) RETURNING concat($1, 'x')` gives
     // `$1` the column's type.
-    let has_column_list = !columns.is_empty();
-    let mut targets = bind_insert_columns(&table, columns, dialect)?;
+    let mut targets = InsertTargets::bind(&table, columns, dialect)?;
     let upsert = match &mut body {
         InsertBody::Select(_, upsert) => upsert.take(),
         InsertBody::DefaultValues => None,
     };
-    let check_count =
-        |values| check_insert_value_count(&table, targets.len(), has_column_list, values, dialect);
     let BoundInsertSource {
         source,
         values,
         value_subqueries,
-    } = bind_insert_source(
-        body,
-        &table,
-        &targets,
-        &|num_values, position| {
-            check_count(num_values)?;
-            // The row computes a generated column. The source has a NULL there, which a domain can
-            // refuse.
-            Ok(targets
-                .get(position)
-                .and_then(|target| target.column(&table))
-                .filter(|column| !column.is_generated()))
-        },
-        binder,
-        resolver,
-        connection,
-        &scope,
-    )?;
+    } = bind_insert_source(body, &targets, binder, resolver, connection, &scope)?;
     let num_values = match &source {
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
         InsertSource::SingleRow => values.len(),
     };
-    check_count(num_values)?;
+    targets.check_value_count(num_values, dialect)?;
     // With fewer values than columns, the other columns get their defaults.
-    targets.truncate(num_values);
-    for (position, target) in targets.iter().enumerate() {
-        let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
-            continue;
-        };
-        if column.is_generated() {
-            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn {
-                column: &column.name,
-            }));
-        }
-        if !overriding_system_value && !connection.writes_stored_values() {
-            column.ensure_insert_value_allowed()?;
-        }
-    }
-    let rowid = BoundRowid::bind(&table, &targets, resolver);
+    targets.list.truncate(num_values);
+    let rowid = BoundRowid::bind(&table, &targets.list, resolver);
     let mut upsert_actions = bind_upsert_targets(
         upsert,
         binder,
@@ -503,6 +470,12 @@ pub(super) fn bind_insert_statement(
         &table_references.joined_tables()[0],
         resolver,
     )?;
+    targets.check_values_allowed(
+        &is_default,
+        overriding_system_value || connection.writes_stored_values(),
+        dialect,
+    )?;
+    let targets = targets.list;
     roles::require_write_privileges(
         resolver,
         namespace,
@@ -2395,29 +2368,6 @@ fn positions_of_only_defaults(table: &Table, body: &InsertBody) -> Vec<bool> {
         .collect()
 }
 
-/// Resolve `Expr::Default` in a VALUES row by replacing it with the column's
-/// default expression from the schema.
-fn resolve_defaults_in_row(
-    row: &mut [Box<Expr>],
-    table: &Table,
-    targets: &[InsertTarget],
-    resolver: &Resolver,
-) -> Result<()> {
-    for (i, expr) in row.iter_mut().enumerate() {
-        if !matches!(expr.as_ref(), Expr::Default) {
-            continue;
-        }
-        // An omitted column gets the DEFAULT as the schema bound it. Like PostgreSQL,
-        // the statement needs no USAGE on what the DEFAULT names.
-        *expr = match targets.get(i).and_then(|target| target.column(table)) {
-            Some(col) if !col.is_generated() => column_default_expr(col, resolver)?,
-            // The row computes a generated column, and nothing reads this NULL.
-            _ => Box::new(ast::Expr::Literal(ast::Literal::Null)),
-        };
-    }
-    Ok(())
-}
-
 /// The columns that the values of an INSERT without a column list go to, in order, each with
 /// its position in the table.
 fn positional_columns<'a>(
@@ -2497,13 +2447,10 @@ struct BoundInsertSource {
 /// Binds the source of an INSERT, and converts each value to the type of its column. A source
 /// with more than one row, or with a SELECT, uses a coroutine whose registers are assigned during
 /// compilation.
-#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert_source(
     body: InsertBody,
-    table: &Table,
-    targets: &[InsertTarget],
-    target_column: InsertTargetColumn<'_, '_>,
+    targets: &InsertTargets,
     binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -2512,8 +2459,9 @@ fn bind_insert_source(
     let mut select = match body {
         InsertBody::DefaultValues => {
             let values = targets
+                .list
                 .iter()
-                .filter_map(|target| target.column(table))
+                .filter_map(|target| target.column(targets.table))
                 .map(|column| column_default_expr(column, resolver))
                 .collect::<Result<_>>()?;
             return Ok(BoundInsertSource {
@@ -2524,11 +2472,19 @@ fn bind_insert_source(
         }
         InsertBody::Select(select, _) => select,
     };
+    let target_column = |num_values, position| {
+        targets.check_value_count(num_values, &*resolver.catalog.dialect)?;
+        Ok(targets.stored_column(position))
+    };
     // DEFAULT is a value only in a VALUES list that is the source itself. In a compound SELECT it
     // stays, and binding refuses it.
     if let (OneSelect::Values(rows), []) = (&mut select.body.select, &*select.body.compounds) {
         for row in rows.iter_mut() {
-            resolve_defaults_in_row(row, table, targets, resolver)?;
+            for (position, value) in row.iter_mut().enumerate() {
+                if matches!(**value, Expr::Default) {
+                    *value = targets.default_value(position, resolver)?;
+                }
+            }
         }
         if rows.len() <= 1 {
             let Some(row) = rows.pop() else {
@@ -2541,7 +2497,7 @@ fn bind_insert_source(
             return bind_insert_row(
                 row,
                 select.with,
-                target_column,
+                &target_column,
                 binder,
                 resolver,
                 connection,
@@ -2556,7 +2512,7 @@ fn bind_insert_source(
         QueryDestination::Unset,
         connection,
         scope,
-        QueryUse::InsertSource(target_column),
+        QueryUse::InsertSource(&target_column),
     )?;
     Ok(BoundInsertSource {
         source: InsertSource::Query(Box::new(query)),
@@ -2986,64 +2942,122 @@ impl InsertTarget {
     }
 }
 
-/// Finds the columns that an INSERT gives values to: those of its column list `names`, or without
-/// a list each column that takes a value.
-fn bind_insert_columns(
-    table: &Table,
-    names: Vec<ast::Name>,
-    dialect: &dyn crate::Dialect,
-) -> Result<Vec<InsertTarget>> {
-    if names.is_empty() {
-        return Ok(positional_columns(table, dialect)
-            .map(|(index, _)| InsertTarget::Column(index))
-            .collect());
-    }
-    names
-        .into_iter()
-        .map(|name| {
-            let key = table.ident_rules().key(name.as_str());
-            if let Some((index, column)) = table.get_column_by_name(&key) {
-                // In PostgreSQL a generated column can have DEFAULT as its value.
-                let takes_default = dialect.facts().writes.insert_counts_generated_columns;
-                if column.is_generated() && !takes_default {
-                    return Err(
-                        dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
-                    );
-                }
-                Ok(InsertTarget::Column(index))
-            } else if names_row_id(dialect, &key) {
-                Ok(InsertTarget::Rowid(name))
-            } else {
-                Err(dialect.refusal_error(Refusal::MissingInsertColumn {
-                    table,
-                    column: &key,
-                }))
-            }
-        })
-        .collect()
+/// The columns that an INSERT writes, in the order of its values.
+struct InsertTargets<'a> {
+    table: &'a Table,
+    list: Vec<InsertTarget>,
+    /// The statement has a column list.
+    are_named: bool,
 }
 
-/// Refuses a source with `num_values` values for an INSERT into `num_columns` columns. Without a
-/// column list, PostgreSQL accepts fewer values.
-fn check_insert_value_count(
-    table: &Table,
-    num_columns: usize,
-    has_column_list: bool,
-    num_values: usize,
-    dialect: &dyn crate::Dialect,
-) -> Result<()> {
-    if num_columns == num_values {
-        return Ok(());
+impl<'a> InsertTargets<'a> {
+    /// The columns of the column list `names`, or without a list each column that takes a value.
+    fn bind(table: &'a Table, names: Vec<ast::Name>, dialect: &dyn crate::Dialect) -> Result<Self> {
+        let are_named = !names.is_empty();
+        let list = if are_named {
+            names
+                .into_iter()
+                .map(|name| Self::find_named(table, name, dialect))
+                .collect::<Result<_>>()?
+        } else {
+            positional_columns(table, dialect)
+                .map(|(index, _)| InsertTarget::Column(index))
+                .collect()
+        };
+        Ok(Self {
+            table,
+            list,
+            are_named,
+        })
     }
-    let refusal = Refusal::InsertValueCount {
-        table,
-        columns: num_columns,
-        values: num_values,
-    };
-    if has_column_list || num_values > num_columns {
-        return Err(dialect.refusal_error(refusal));
+
+    fn find_named(
+        table: &Table,
+        name: ast::Name,
+        dialect: &dyn crate::Dialect,
+    ) -> Result<InsertTarget> {
+        let key = table.ident_rules().key(name.as_str());
+        if let Some((index, column)) = table.get_column_by_name(&key) {
+            // In PostgreSQL a generated column can have DEFAULT as its value, see
+            // [Self::check_values_allowed].
+            let takes_default = dialect.facts().writes.insert_counts_generated_columns;
+            if column.is_generated() && !takes_default {
+                return Err(
+                    dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
+                );
+            }
+            Ok(InsertTarget::Column(index))
+        } else if names_row_id(dialect, &key) {
+            Ok(InsertTarget::Rowid(name))
+        } else {
+            Err(dialect.refusal_error(Refusal::MissingInsertColumn {
+                table,
+                column: &key,
+            }))
+        }
     }
-    dialect.checks().check_insert_fewer_values(refusal)
+
+    /// The column that stores the value at `position`. None for a generated column: the row
+    /// computes it, and the source has a NULL there, which a domain can refuse.
+    fn stored_column(&self, position: usize) -> Option<&'a Column> {
+        self.list
+            .get(position)
+            .and_then(|target| target.column(self.table))
+            .filter(|column| !column.is_generated())
+    }
+
+    /// The value of DEFAULT at `position`. The schema bound it, so the statement needs no USAGE on
+    /// what the DEFAULT names, as in PostgreSQL.
+    fn default_value(&self, position: usize, resolver: &Resolver) -> Result<Box<Expr>> {
+        match self.stored_column(position) {
+            Some(column) => column_default_expr(column, resolver),
+            None => Ok(Box::new(Expr::Literal(ast::Literal::Null))),
+        }
+    }
+
+    /// Refuses a source with `values` values. Without a column list, PostgreSQL accepts fewer
+    /// values than columns.
+    fn check_value_count(&self, values: usize, dialect: &dyn crate::Dialect) -> Result<()> {
+        let columns = self.list.len();
+        if values == columns {
+            return Ok(());
+        }
+        let refusal = Refusal::InsertValueCount {
+            table: self.table,
+            columns,
+            values,
+        };
+        if self.are_named || values > columns {
+            return Err(dialect.refusal_error(refusal));
+        }
+        dialect.checks().check_insert_fewer_values(refusal)
+    }
+
+    /// Refuses a value for a column that takes only DEFAULT: a generated column, and a
+    /// `GENERATED ALWAYS AS IDENTITY` column if not `overrides_identity`. `is_default` tells for
+    /// the position of a value whether every row has DEFAULT there. PostgreSQL checks this after
+    /// it binds the whole statement (rewriteTargetListIU).
+    fn check_values_allowed(
+        &self,
+        is_default: &dyn Fn(usize) -> bool,
+        overrides_identity: bool,
+        dialect: &dyn crate::Dialect,
+    ) -> Result<()> {
+        for (position, target) in self.list.iter().enumerate() {
+            let Some(column) = target.column(self.table).filter(|_| !is_default(position)) else {
+                continue;
+            };
+            if column.is_generated() {
+                return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn {
+                    column: &column.name,
+                }));
+            }
+            if !overrides_identity {
+                column.ensure_insert_value_allowed()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Assign registers to the columns of a bound INSERT.

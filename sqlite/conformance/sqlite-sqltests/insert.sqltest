@@ -2626,6 +2626,14 @@ expect error {
     no such column: in_source
 }
 
+test insert-reports-the-error-of-the-second-row-before-the-number-of-values {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1, 2), (in_source, 3);
+}
+expect error {
+    no such column: in_source
+}
+
 test insert-reports-the-error-of-do-update-before-returning {
     CREATE TABLE t(a INTEGER PRIMARY KEY, b);
     INSERT INTO t VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = in_set RETURNING in_returning;
