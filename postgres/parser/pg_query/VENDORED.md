@@ -97,8 +97,9 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   Thus tursopg reports the SQLSTATE and the HINT of PostgreSQL for SQL that
   the parser refuses.
 - The tree of the PL/pgSQL compiler keeps no type modifier, no alias and no
-  collation of a declaration, so a function that tursopg runs without them
-  could give another value than PostgreSQL. Three places in
+  collation of a declaration, and joins the names of a %TYPE with dots. So a
+  function that tursopg runs without them could give another value than
+  PostgreSQL. Four places in
   `libpg_query/src/postgres/` refuse such a declaration with
   `ERRCODE_FEATURE_NOT_SUPPORTED` and a fixed text. The SQLSTATE reaches
   tursopg in `sqlerrcode`:
@@ -109,6 +110,9 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   - `src_backend_catalog_namespace.c`, the stub `get_collation_oid`, whose
     only callers are the actions of `decl_collate` in
     `src_pl_plpgsql_src_pl_gram.c`: `COLLATE`.
+  - `src_pl_plpgsql_src_pl_comp.c`, the stubs `plpgsql_parse_wordtype` and
+    `plpgsql_parse_cwordtype`: a %TYPE of a name in quotes with a dot, such
+    as `"a.b".c%TYPE`.
 
   A comment that starts with `turso:` marks each change. A new copy of these
   files must make the changes again.

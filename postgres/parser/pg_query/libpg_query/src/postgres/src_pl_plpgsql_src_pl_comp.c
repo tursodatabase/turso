@@ -1271,6 +1271,14 @@ plpgsql_parse_wordtype(char *ident)
 {
 	PLpgSQL_type *typ;
 
+	/*
+	 * turso: the type name joins the names with dots, so a name with a dot
+	 * would read as two names, and it is refused.
+	 */
+	if (strchr(ident, '.') != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a name in quotes with a dot before %%TYPE in a PL/pgSQL function is not supported")));
 	typ = (PLpgSQL_type *) palloc0(sizeof(PLpgSQL_type));
 	typ->typname = psprintf("%s%%TYPE", ident);
 	typ->ttype = PLPGSQL_TTYPE_SCALAR;
@@ -1292,7 +1300,16 @@ PLpgSQL_type *
 plpgsql_parse_cwordtype(List *idents)
 {
 	PLpgSQL_type *typ;
+	ListCell   *l;
 
+	/* turso: as in plpgsql_parse_wordtype */
+	foreach(l, idents)
+	{
+		if (strchr(strVal(lfirst(l)), '.') != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("a name in quotes with a dot before %%TYPE in a PL/pgSQL function is not supported")));
+	}
 	typ = (PLpgSQL_type *) palloc0(sizeof(PLpgSQL_type));
 	typ->typname = psprintf("%s%%TYPE", NameListToString(idents));
 	typ->ttype = PLPGSQL_TTYPE_SCALAR;

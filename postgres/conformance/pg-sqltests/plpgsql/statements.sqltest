@@ -1990,7 +1990,6 @@ expect {
     20
 }
 
-@compat-gap "syntax:plpgsql-declare"
 test variable-of-column-type {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION copy_a() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2008,9 +2007,6 @@ test variable-of-column-type {
 }
 expect {
     1|2
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 test nested-block-hides-variable {
@@ -2722,6 +2718,399 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     an assignment to an element of an array in a PL/pgSQL function is not supported
+}
+
+# %TYPE gives the type of a column, with its type modifier, or of a
+# variable.
+test variable-types-with-percent-type {
+    CREATE TABLE t (a int, s text, n numeric(5,2));
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x t.n%TYPE := 1.234;
+        y t.a%type;
+        z x%TYPE := 2.345;
+        w tg_op%TYPE := 'w';
+    BEGIN
+        y := NEW.a + 1;
+        NEW.s := concat_ws(' ', x, y, z, w, pg_typeof(x), pg_typeof(w));
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    1.23 2 2.35 w numeric text
+}
+
+# PostgreSQL finds the missing table when CREATE FUNCTION runs, and tursopg
+# when it prepares the statement that fires the trigger.
+test percent-type-of-missing-table {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x nosuch.n%TYPE; BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+# As in PostgreSQL, %TYPE of two names reads a variable of a block with
+# the label first, and then a column of a table.
+test percent-type-of-variable-with-label {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ <<t>> DECLARE a numeric; y t.a%TYPE := 1.6; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    1.6
+}
+
+# The TG_ variables have built-in types of pg_catalog.
+test trigger-variable-types-with-schema-before-pg-catalog {
+    CREATE SCHEMA zz;
+    CREATE DOMAIN zz.text AS int;
+    SET search_path = zz, pg_catalog;
+    CREATE TABLE t (a int, s pg_catalog.text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y tg_op%TYPE := 'abc'; BEGIN tg_when := 'w'; NEW.s := y || ' ' || tg_when; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    abc w
+}
+
+# The type of TG_NAME is name, which keeps 63 bytes.
+test percent-type-of-trigger-variable-with-name-of-function {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y set_s.tg_name%TYPE := repeat('x', 70); BEGIN NEW.s := length(y); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    63
+}
+
+# A name in quotes keeps its capitals.
+test percent-type-of-column-in-quotes {
+    CREATE TABLE t (a int, s text, "A" numeric);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y t."A"%TYPE := 1.6; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    1.6
+}
+
+test percent-type-of-table-in-quotes {
+    CREATE TABLE t (a int, s text);
+    CREATE TABLE "T" ("A" date);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y "T"."A"%TYPE := '2024-01-02'; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    2024-01-02
+}
+
+# libpg_query joins the names of %TYPE with dots, so tursopg cannot read a
+# name in quotes with a dot.
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-name-in-quotes-with-dot {
+    CREATE TABLE t (a int, s text);
+    CREATE TABLE "a.b" (c numeric);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y "a.b".c%TYPE := 1.6; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    1.6
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a name in quotes with a dot before %TYPE in a PL/pgSQL function is not supported
+}
+
+# A variable without a default gets NULL as a value of its domain.
+test percent-type-of-column-of-not-null-domain {
+    CREATE DOMAIN d AS int NOT NULL;
+    CREATE TABLE u (n d);
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y u.n%TYPE; BEGIN NEW.s := y IS NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 23502
+expect error {
+    domain d does not allow null values
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-system-column {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y t.tableoid%TYPE := 1; z t.ctid%TYPE := '(0,1)'; BEGIN NEW.s := y || ' ' || z; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    1 (0,1)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of the system column tableoid with %TYPE in a PL/pgSQL function is not supported
+}
+
+# The table t has no column t, so t.t%TYPE does not read its whole row.
+test percent-type-of-missing-column {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y t.t%TYPE; BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    column "t" of relation "t" does not exist
+}
+
+# PostgreSQL finds the type of a column without a privilege on its table.
+test percent-type-of-column-without-select-privilege {
+    CREATE ROLE pt_insert_only;
+    CREATE TABLE t (a int, s text);
+    GRANT INSERT ON t TO pt_insert_only;
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x t.a%TYPE := 2.4; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    SET ROLE pt_insert_only;
+    INSERT INTO t (a) VALUES (1);
+    RESET ROLE;
+    SELECT s FROM t;
+}
+expect {
+    2
+}
+
+test percent-type-of-column-of-schema-without-usage {
+    CREATE ROLE pt_usage_1;
+    CREATE SCHEMA p;
+    CREATE TABLE p.sec (v int);
+    CREATE TABLE t (a int, s text);
+    GRANT INSERT ON t TO pt_usage_1;
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x p.sec.v%TYPE := 2.4; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    SET ROLE pt_usage_1;
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema p
+}
+
+# NEW is a record, so new.a%TYPE names the column a of the table new.
+test percent-type-of-column-of-table-named-new {
+    CREATE TABLE new (a numeric);
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE b new.a%TYPE := 1.5; c "new".a%TYPE := 2.5; BEGIN NEW.s := b || ' ' || c; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    1.5 2.5
+}
+
+test percent-type-of-column-of-new-without-table {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE b new.a%TYPE := 1.5; BEGIN NEW.s := b; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42P01
+expect error {
+    relation "new" does not exist
+}
+
+# FOUND is a boolean variable of the outermost block.
+test percent-type-of-found {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE b found%TYPE := 'yes'; c set_s.found%TYPE := 'no'; BEGIN NEW.s := b || ' ' || c; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    true false
+}
+
+# A relation that is not a table, such as a sequence, has columns too.
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-column-of-sequence {
+    CREATE SEQUENCE sq;
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE b sq.last_value%TYPE := 7; BEGIN NEW.s := b || ' ' || pg_typeof(b); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    7 bigint
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of a column of sq with %TYPE in a PL/pgSQL function is not supported
+}
+
+# tursopg cannot type the columns of a catalog relation, with and without
+# its schema.
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-column-of-catalog-relation {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x pg_class.relname%TYPE := 'z'; BEGIN NEW.s := x || ' ' || pg_typeof(x); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    z name
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of a column of pg_class with %TYPE in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-column-of-catalog-relation-with-schema {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x pg_catalog.pg_class.relname%TYPE := 'z'; BEGIN NEW.s := x || ' ' || pg_typeof(x); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    z name
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of a column of pg_class with %TYPE in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-missing-column-of-catalog-relation {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x pg_class.nosuch%TYPE; BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "pg_class" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of a column of pg_class with %TYPE in a PL/pgSQL function is not supported
+}
+
+# libpg_query cannot make the array type of a %TYPE.
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-array {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x t.a%TYPE[] := '{1,2}'; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    {1,2}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a PL/pgSQL function with DECLARE that does not compile .* is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test rowtype-variable {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN NEW.s := 'r'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    r
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type t%rowtype in a PL/pgSQL function is not supported
+}
+
+# As in PostgreSQL, the first relation of any kind on the search path hides
+# the later ones: here the index s1.i hides the table s2.i.
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-index-before-table {
+    CREATE SCHEMA s1;
+    CREATE SCHEMA s2;
+    CREATE TABLE s1.q (a int);
+    CREATE INDEX i ON s1.q (a);
+    CREATE TABLE s2.i (a numeric(3,1));
+    SET search_path = public, s1, s2;
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y i.a%TYPE := 2.66; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of a column of i with %TYPE in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test percent-type-of-column-of-index {
+    CREATE TABLE u (a int);
+    CREATE INDEX ui ON u (a);
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y ui.a%TYPE := 2.66; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the type of a column of ui with %TYPE in a PL/pgSQL function is not supported
+}
+
+test percent-type-of-table-of-missing-schema {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y nq.u.a%TYPE; BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 3F000
+expect error {
+    schema "nq" does not exist
+}
+
+test percent-type-of-missing-variable {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y nosuch%TYPE; BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42704
+expect error {
+    variable "nosuch" does not exist
 }
 
 # SELECT INTO, PERFORM and FOUND

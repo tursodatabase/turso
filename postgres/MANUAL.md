@@ -506,6 +506,15 @@ when the statement that fires the trigger is prepared. PostgreSQL finds it
 one time in a session, when it first compiles the function, so after a
 change of `search_path` tursopg can give the variable another type than
 PostgreSQL. A key word, such as `int`, names a type of `pg_catalog`.
+`x t.c%TYPE` gives `x` the type of the column `c` of the table `t`, with
+its type modifier, and `y x%TYPE` the type of the variable `x`. As in
+PostgreSQL, `b.x%TYPE` names the variable `x` of the block with the label
+`b`, or the TG_ variable `x` when `b` is the name of the function, before
+the column `x` of the table `b`. `new.a%TYPE` names the table `new`, and
+`found%TYPE` is `boolean`. The table of `%TYPE` is found on the search
+path, and the role needs no privilege on it. tursopg finds the table and
+the column when it prepares the statement that fires the trigger, where
+PostgreSQL finds them when `CREATE FUNCTION` runs.
 
 A statement that fires the trigger fails with `0A000` when it is prepared
 for these assignments, for these conditions of `IF` and `CASE`, for these
@@ -542,9 +551,13 @@ These are errors with SQLSTATE `0A000`:
   and `RETURN NULL`.
 - A declaration that libpg_query does not keep whole: `ALIAS FOR`, a type
   with a modifier, such as `varchar(3)`, `numeric(5,2)` or `char`, which is
-  `char(1)`, and `COLLATE`. Also a variable of a type written with `%TYPE`,
-  of `record` or of a type that is not built in, such as a domain, a
-  cursor, and a variable named `new` or `old`.
+  `char(1)`, and `COLLATE`. Also a variable of `record`, of a row type,
+  such as `t%ROWTYPE`, or of a type that is not built in, such as a domain,
+  a cursor, and a variable named `new` or `old`.
+- A `%TYPE` of a name in quotes with a dot, such as `"a.b".c%TYPE`, of a
+  system column, such as `t.ctid%TYPE`, or of a column of a relation that
+  is not a table, such as an index, a sequence or `pg_class`, and an array
+  of a `%TYPE`, such as `t.a%TYPE[]`.
 - A `RAISE` of another level, such as `RAISE NOTICE`, because the server
   cannot send the notice. A `RAISE` of the name of a condition, such as
   `RAISE unique_violation`, because tursopg does not have the names of the
