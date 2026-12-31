@@ -61,6 +61,13 @@ impl TyperHandle {
         self.0.is_some()
     }
 
+    /// Calls [StatementTyper::prepare_set_operation_sort_term] when the statement has a typer.
+    pub(super) fn prepare_set_operation_sort_term(&self, term: &mut Expr) {
+        if let Some(typing) = self.0.as_deref() {
+            typing.typer.borrow().prepare_set_operation_sort_term(term);
+        }
+    }
+
     /// Returns the typer. Panics for SQLite, so call it only for a typed node or column.
     #[track_caller]
     pub(super) fn typer(&self) -> &StatementTypingState {
@@ -781,6 +788,52 @@ impl StatementTypingState {
             kind,
         };
         self.coerce_to_column(expr, &target, tables)
+    }
+
+    /// Calls [StatementTyper::unify_set_operation] for column `column` of `arms`. The rows of a
+    /// VALUES arm already have the type of the arm's column. `finished` is the type of the column of
+    /// a set operation to the left of `arms` that has its type already.
+    pub(super) fn unify_set_operation(
+        &self,
+        finished: Option<ast::ValueType>,
+        arms: &mut [&mut SelectPlan],
+        column: usize,
+        operations: &[ast::CompoundOperator],
+    ) -> Result<Vec<ast::ValueType>> {
+        use crate::dialect::{SetOperationArm, SetOperationColumn};
+
+        let finished =
+            finished.map(|ty| (SetOperationColumn::Finished(ty), self.bound_names(None)));
+        let (columns, names): (Vec<_>, Vec<BoundNames<'_>>) = finished
+            .into_iter()
+            .chain(arms.iter_mut().map(|arm| {
+                let SelectPlan {
+                    result_columns,
+                    values,
+                    table_references,
+                    ..
+                } = &mut **arm;
+                let result_column = &mut result_columns[column];
+                let column = if values.is_empty() {
+                    SetOperationColumn::Select(&mut result_column.expr)
+                } else {
+                    let ty = result_column
+                        .value_type
+                        .expect("unify_values_columns gave the column of a VALUES list its type");
+                    let values = values.iter_mut().map(|row| &mut *row[column]).collect();
+                    SetOperationColumn::Values { values, ty }
+                };
+                (column, self.bound_names(Some(&*table_references)))
+            }))
+            .unzip();
+        let mut arms: Vec<SetOperationArm<'_>> = columns
+            .into_iter()
+            .zip(&names)
+            .map(|(column, context)| SetOperationArm { column, context })
+            .collect();
+        self.typer
+            .borrow_mut()
+            .unify_set_operation(&mut arms, operations)
     }
 
     /// Calls [StatementTyper::unify]. Input `i` is bound to `tables[i]`.

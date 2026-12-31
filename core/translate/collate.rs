@@ -590,8 +590,7 @@ pub(super) fn compound_column_collation(
 }
 
 /// Sets the types of a compound query's result columns in a typed dialect: each column is
-/// cast to the common type of the SELECTs. Resolves the common type left to right:
-/// the first two arms, then that type and the third arm, and so on.
+/// cast to the common type of the SELECTs.
 /// Example: `SELECT 1::int8 UNION SELECT 2.5::float8` has a double precision column.
 pub(super) fn unify_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
@@ -628,30 +627,18 @@ pub(super) fn unify_compound_columns(
                     .map(Into::into)
             })
             .collect();
-        let mut common = None;
+        let types = unify_set_operation_column(None, &mut arms, &operators, column, typing)?;
+        let common = *types.last().expect("a set operation has two arms or more");
         // The column type at each UNION, INTERSECT or EXCEPT that removes duplicates.
-        let mut key_types: Vec<ast::ValueType> = Vec::new();
-        for last in 1..arms.len() {
-            let place = unify_place(operators[last - 1]);
-            let mut inputs: Vec<&mut Expr> = Vec::new();
-            let mut tables: Vec<Option<&TableReferences>> = Vec::new();
-            for arm in arms[..=last].iter_mut() {
-                push_column_inputs(arm, column, &mut inputs, &mut tables);
-            }
-            let ty = typing.unify(&mut inputs, &tables, place)?;
-            if operators[last - 1] != ast::CompoundOperator::UnionAll {
-                key_types.push(ty);
-            }
-            common = Some(ty);
-        }
-        let common = common.expect("a set operation has two arms or more");
+        let mut key_types = operators
+            .iter()
+            .zip(&types)
+            .filter(|(operation, _)| **operation != ast::CompoundOperator::UnionAll)
+            .map(|(_, ty)| ty);
         // FIXME(pg-setop-tree): PostgreSQL removes duplicates in each operation's own column type.
         // We convert every arm to the last type first, so two different values can become equal:
         // `bigint UNION bigint UNION ALL double precision`. A plan node per operation fixes this.
-        if key_types
-            .iter()
-            .any(|key| (key.ty.id, key.collation) != (common.ty.id, common.collation))
-        {
+        if key_types.any(|key| (key.ty.id, key.collation) != (common.ty.id, common.collation)) {
             return Err(LimboError::NotSupported(
                 "a set operation that removes duplicates before a later set operation changes the type of the column"
                     .to_string(),
@@ -664,7 +651,6 @@ pub(super) fn unify_compound_columns(
                 ..
             } = &mut **arm;
             let result_column = &mut result_columns[column];
-            result_column.value_type = Some(common);
             // A column that is cast to the common type keeps its name.
             // Example: `SELECT a FROM t UNION SELECT 1.5` has a column `a`.
             if result_column.name(table_references) != name.as_deref() {
@@ -676,40 +662,23 @@ pub(super) fn unify_compound_columns(
     Ok(())
 }
 
-/// Returns the [crate::dialect::StatementTyper::unify] kind for the inputs of `operator`.
-pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyKind {
-    use crate::dialect::UnifyKind;
-    match operator {
-        ast::CompoundOperator::Union => UnifyKind::Union,
-        ast::CompoundOperator::UnionAll => UnifyKind::UnionAll,
-        ast::CompoundOperator::Intersect => UnifyKind::Intersect,
-        ast::CompoundOperator::Except => UnifyKind::Except,
-    }
-}
-
-/// Adds the expressions that give column `column` of `select` its values to `inputs`, and
-/// their tables to `tables`. A VALUES list adds the value of each row.
-pub(super) fn push_column_inputs<'a>(
-    select: &'a mut SelectPlan,
+/// Casts column `column` of `arms`, the SELECTs of a set operation, to its type, and sets the type
+/// of the result column of each. `finished` is the type of the column of a set operation to the
+/// left of `arms` that has its type already. `operators[i]` is between input `i` and input `i + 1`.
+/// Returns the type of the column after each operation. The last one is the type of the column.
+pub(super) fn unify_set_operation_column(
+    finished: Option<ast::ValueType>,
+    arms: &mut [&mut SelectPlan],
+    operators: &[ast::CompoundOperator],
     column: usize,
-    inputs: &mut Vec<&'a mut Expr>,
-    tables: &mut Vec<Option<&'a TableReferences>>,
-) {
-    let SelectPlan {
-        result_columns,
-        table_references,
-        values,
-        ..
-    } = select;
-    if values.is_empty() {
-        inputs.push(&mut result_columns[column].expr);
-        tables.push(Some(&*table_references));
-    } else {
-        for row in values.iter_mut() {
-            inputs.push(&mut *row[column]);
-            tables.push(Some(&*table_references));
-        }
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<Vec<ast::ValueType>> {
+    let types = typing.unify_set_operation(finished, arms, column, operators)?;
+    let common = *types.last().expect("a set operation has two arms or more");
+    for arm in arms {
+        arm.result_columns[column].value_type = Some(common);
     }
+    Ok(types)
 }
 
 /// Casts each VALUES column to the common type of its values, with the typer.

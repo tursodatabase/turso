@@ -3,7 +3,8 @@
 //! The checks of a frame in `transformWindowDefinitions` and `transformFrameOffset`. Core does the
 //! binding and the checks of a window that builds on another window.
 
-use turso_ast::{ColumnTypes, Expr, FrameClause, FrameMode};
+use turso_ast::{ColumnTypes, Expr, FrameClause, FrameMode, Over, Window};
+use turso_core::{walk_expr_mut, WalkControl};
 use turso_pg_catalog::PG_AMPROC;
 use turso_pg_parser::errcodes;
 
@@ -17,6 +18,32 @@ use crate::typing::coerce::CoercionContext;
 use crate::typing::expr::contain_vars_of_level;
 use crate::typing::typer::{ParseState, StatementTyperState, TyperState};
 use turso_core::Result;
+
+/// Empties each `OVER (...)` in `term`, an ORDER BY term of a set operation. PostgreSQL reads what is
+/// in it after all the clauses of the query (`transformWindowDefinitions`), and refuses a window call
+/// in this ORDER BY before that. So `row_number() OVER (ORDER BY nosuch)` does not report the missing
+/// column. A subquery in the term is a query of its own, so its windows stay.
+///
+/// FIXME(pg-window): core binds a window together with its call. If it binds the windows after the
+/// clauses, this function is not necessary.
+pub(crate) fn empty_window_definitions(term: &mut Expr) {
+    walk_expr_mut(term, &mut |node: &mut Expr| {
+        if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+            node
+        {
+            if let Some(Over::Window(window)) = filter_over.over_clause.as_deref_mut() {
+                *window = Window {
+                    base: None,
+                    partition_by: Vec::new(),
+                    order_by: Vec::new(),
+                    frame_clause: None,
+                };
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("the walk does not fail");
+}
 
 impl StatementTyperState {
     /// Port of the checks of a frame in `transformWindowDefinitions`. Example: `GROUPS 1 PRECEDING`

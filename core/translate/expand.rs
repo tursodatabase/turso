@@ -1014,26 +1014,32 @@ pub(super) fn unify_recursive_cte_columns(
             "a recursive term that is a set operation",
         ));
     };
-    let place = crate::translate::collate::unify_place(operator);
-    let mut initial = selects_of_recursive_cte_query(initial_query);
-    for index in 0..recursive.result_columns.len() {
-        let declared = initial[0].result_columns[index]
-            .value_type
-            .expect("a finished typed result list has its types");
-        // The initial query already has one type, so the typer changes nothing when the recursive
-        // query matches it. Another common type fails the check below.
-        let mut inputs = Vec::new();
-        let mut tables = Vec::new();
-        for select in initial.iter_mut() {
-            crate::translate::collate::push_column_inputs(select, index, &mut inputs, &mut tables);
-        }
-        crate::translate::collate::push_column_inputs(recursive, index, &mut inputs, &mut tables);
-        let overall = typing.unify(&mut inputs, &tables, place)?;
+    let declared: Vec<ast::ValueType> = initial_query
+        .select_result_columns()
+        .iter()
+        .map(|column| {
+            column
+                .value_type
+                .expect("a finished typed result list has its types")
+        })
+        .collect();
+    // An initial query that is a set operation is one input, which has its type already. Another
+    // common type with the recursive query fails the check below.
+    let (initial_is_finished, mut selects) = match initial_query {
+        Plan::Select(select) => (false, vec![&mut **select]),
+        _ => (true, Vec::new()),
+    };
+    selects.push(recursive);
+    for (index, declared) in declared.into_iter().enumerate() {
+        let types = crate::translate::collate::unify_set_operation_column(
+            initial_is_finished.then_some(declared),
+            &mut selects,
+            &[operator],
+            index,
+            typing,
+        )?;
+        let overall = *types.last().expect("a recursive CTE has two queries");
         typing.check_recursive_column(cte_name, index, declared, overall)?;
-        for select in initial.iter_mut() {
-            select.result_columns[index].value_type = Some(overall);
-        }
-        recursive.result_columns[index].value_type = Some(overall);
     }
     Ok(())
 }
@@ -1094,8 +1100,9 @@ fn finish_recursive_cte_binding(
         &select.order_by,
         &initial_query,
         &recursive_query,
-        &body_scope.root(),
+        body_scope,
         resolver,
+        (&mut *binder, connection),
     )?;
     // The emitter of a recursive CTE has no place to evaluate a subquery.
     if let Some(limit) = &select.limit {

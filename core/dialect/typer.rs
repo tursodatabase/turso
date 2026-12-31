@@ -254,6 +254,26 @@ pub(crate) fn typer_gap_error(part: &str) -> crate::LimboError {
     crate::LimboError::NotSupported(format!("the dialect's typer does not type {part} yet"))
 }
 
+/// One column of an arm of a set operation.
+pub struct SetOperationArm<'a> {
+    pub column: SetOperationColumn<'a>,
+    pub context: &'a dyn ast::ColumnTypes,
+}
+
+pub enum SetOperationColumn<'a> {
+    /// The column of a SELECT.
+    Select(&'a mut ast::Expr),
+    /// The values of the column of a VALUES list, one for each row. The operation sees them as one
+    /// column of type `ty`, which each value already has.
+    Values {
+        values: Vec<&'a mut ast::Expr>,
+        ty: ast::ValueType,
+    },
+    /// The column of a set operation that has its type already, such as the non-recursive term
+    /// `SELECT 1 UNION ALL SELECT 5` of a recursive CTE. Nothing casts it again.
+    Finished(ast::ValueType),
+}
+
 /// Types the expressions of one statement. It also infers the types of `$n` parameters.
 pub trait StatementTyper {
     /// Replaces `node` with an [ast::Typed] node. Its children are already typed.
@@ -271,6 +291,13 @@ pub trait StatementTyper {
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
+
+    /// Empties the parts of `term`, an ORDER BY term of a set operation, that the dialect does not
+    /// read before it refuses the term. Core calls it before it looks up the names in the term, and
+    /// only for [super::CompoundOrderByTerms::FirstArmName]. It must not change which result column
+    /// a term is. A dialect that reads the whole term does nothing here.
+    /// Example: PostgreSQL refuses `row_number() OVER (ORDER BY nosuch)` and does not report `nosuch`.
+    fn prepare_set_operation_sort_term(&self, term: &mut ast::Expr);
 
     /// Checks a frame before its offsets have names and types. `order_by` has no repeated keys.
     /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
@@ -349,15 +376,24 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// Finds one common type for `inputs` and casts each to it.
-    /// Example: `SELECT 1 UNION SELECT 2.5` makes both columns numeric. Also used for VALUES
-    /// rows and JOIN USING columns.
+    /// Finds one common type for `inputs`, the values of a VALUES column or the two columns of
+    /// JOIN USING, and casts each to it. Example: `VALUES (1), (2.5)` has a numeric column.
     fn unify(
         &mut self,
         inputs: &mut [&mut ast::Expr],
         contexts: &[&dyn ast::ColumnTypes],
         place: UnifyKind,
     ) -> Result<ast::ValueType>;
+
+    /// Casts one column of the arms of a set operation to its type, and returns the type of the
+    /// column after each operation. The operations run from left to right.
+    /// Example: `SELECT 1 UNION SELECT 2 UNION SELECT 2.5` returns [int4, numeric].
+    /// - `operations`: `operations[i]` is between `arms[i]` and `arms[i + 1]`.
+    fn unify_set_operation(
+        &mut self,
+        arms: &mut [SetOperationArm<'_>],
+        operations: &[ast::CompoundOperator],
+    ) -> Result<Vec<ast::ValueType>>;
 
     /// Applies the rules of a SELECT list or a RETURNING list.
     /// Example: `SELECT 'abc'` returns a text column, because a query cannot return `unknown`.

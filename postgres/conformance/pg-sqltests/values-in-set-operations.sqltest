@@ -224,3 +224,90 @@ test values-of-string-literals-with-a-collation-next-to-an-integer {
 expect error {
     UNION types text and integer cannot be matched
 }
+
+test except-of-values-rows-with-another-type {
+    SELECT 1 EXCEPT VALUES ('x'::text), ('y');
+}
+@sqlstate 42804
+expect error {
+    EXCEPT types integer and text cannot be matched
+}
+
+test intersect-of-values-rows-with-another-type {
+    SELECT 1 INTERSECT VALUES ('x'::text), ('y');
+}
+@sqlstate 42804
+expect error {
+    INTERSECT types integer and text cannot be matched
+}
+
+# The set operation sees a VALUES list as one column with an implicit collation,
+# also when its rows have a COLLATE clause.
+test union-of-a-column-and-values-rows-with-another-collation {
+    CREATE TABLE vc (p text COLLATE "POSIX");
+    SELECT p FROM vc UNION VALUES ('b' COLLATE "C"), ('c' COLLATE "C");
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "POSIX" and "C"
+}
+
+test union-of-a-column-and-one-values-row-with-another-collation {
+    CREATE TABLE vc (p text COLLATE "POSIX");
+    SELECT p FROM vc UNION VALUES ('b' COLLATE "C");
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "POSIX" and "C"
+}
+
+test union-all-of-a-collate-and-a-values-row-with-another-collate {
+    SELECT 'x' COLLATE "C" AS k UNION ALL VALUES ('y' COLLATE "POSIX") ORDER BY k;
+}
+expect {
+    x
+    y
+}
+
+test union-of-two-values-lists-with-different-collations {
+    VALUES ('b' COLLATE "POSIX") UNION VALUES ('c' COLLATE "C");
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "POSIX" and "C"
+}
+
+test union-all-converts-each-row-of-a-values-list {
+    VALUES (1), (2) UNION ALL SELECT 2.5 UNION ALL VALUES (3), (4) ORDER BY 1;
+}
+expect {
+    1
+    2
+    2.5
+    3
+    4
+}
+
+# The first part of the recursive query is one column with no collation, so it has no conflict with n.
+test recursive-cte-after-a-union-all-of-different-implicit-collations {
+    CREATE TABLE posix_text (p text COLLATE "POSIX");
+    INSERT INTO posix_text VALUES ('a');
+    WITH RECURSIVE r(n) AS (
+        SELECT p FROM posix_text UNION ALL VALUES ('z' COLLATE "C")
+        UNION ALL SELECT n FROM r WHERE false
+    ) SELECT * FROM r;
+}
+expect {
+    a
+    z
+}
+
+test recursive-cte-after-a-union-all-with-another-type-in-the-recursive-part {
+    WITH RECURSIVE r(n) AS (
+        SELECT 1 UNION ALL SELECT 5 UNION ALL SELECT n + 1.5 FROM r WHERE n < 3
+    ) SELECT * FROM r;
+}
+@sqlstate 42804
+expect error {
+    recursive query "r" column 1 has type integer in non-recursive term but type numeric overall
+}

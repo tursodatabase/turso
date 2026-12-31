@@ -1,6 +1,6 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
-use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::error::{dialect_error, sqlstate_error, sqlstate_error_with_hint};
 use turso_core::dialect::{DropOfColumnReason, Refusal, SelfReference, WindowPart};
 use turso_core::LimboError;
 use turso_pg_parser::errcodes::{
@@ -59,6 +59,15 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             ERRCODE_INVALID_COLUMN_REFERENCE,
             format!("{clause} position {position} is not in select list"),
             None,
+        ),
+        Refusal::SetOperationSortTerm => dialect_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
+            Some("Only result column names can be used, not expressions or functions.".to_string()),
+            Some(
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause."
+                    .to_string(),
+            ),
         ),
         Refusal::AggregateNotAllowed { clause, .. }
         | Refusal::WindowCallNotAllowed { clause, .. } => {

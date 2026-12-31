@@ -4077,6 +4077,31 @@ impl JoinedTable {
         }
     }
 
+    /// The result columns of `query`, for name lookup only: no plan reads it. Each column has the
+    /// name that the query gave it, also when two columns have the same name. No SQL name is empty,
+    /// so no expression can name the table.
+    pub(super) fn new_result_column_names(
+        query: &Plan,
+        internal_id: TableInternalId,
+        resolver: &Resolver,
+    ) -> Result<Self> {
+        let mut columns =
+            query_output_columns(query, None, OutputColumnNames::AsWritten, resolver)?;
+        let names = output_column_names_in_query(query, None, &columns);
+        for (column, name) in columns.iter_mut().zip(names) {
+            column.name = name;
+        }
+        Ok(Self::of_recursive_cte_input(
+            RecursiveCteInput {
+                name: String::new(),
+                columns,
+                renamed_columns: alloc::vec![],
+                rules: resolver.schema().ident_rules(),
+            },
+            internal_id,
+        ))
+    }
+
     pub(super) fn new_recursive_cte_input(
         identifier: String,
         query: &Plan,
@@ -4097,17 +4122,25 @@ impl JoinedTable {
         for column in columns.iter_mut() {
             column.override_affinity(Affinity::Blob);
         }
-        let table = Table::RecursiveCteInput(Arc::new(RecursiveCteInput {
-            name: identifier.clone(),
-            columns,
-            renamed_columns,
-            rules: resolver.schema().ident_rules(),
-        }));
-        Ok(Self {
+        Ok(Self::of_recursive_cte_input(
+            RecursiveCteInput {
+                name: identifier,
+                columns,
+                renamed_columns,
+                rules: resolver.schema().ident_rules(),
+            },
+            internal_id,
+        ))
+    }
+
+    fn of_recursive_cte_input(input: RecursiveCteInput, internal_id: TableInternalId) -> Self {
+        let identifier = input.name.as_str().into();
+        let table = Table::RecursiveCteInput(Arc::new(input));
+        Self {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier: identifier.into(),
+            identifier,
             has_alias: false,
             internal_id,
             join_info: None,
@@ -4119,7 +4152,7 @@ impl JoinedTable {
             plan_estimate: None,
             row_filter: None,
             permissions: None,
-        })
+        }
     }
 
     pub(super) fn columns(&self) -> &[Column] {

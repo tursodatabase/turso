@@ -237,14 +237,8 @@ pub enum AssignKind {
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.
-/// A chain of set operations calls the hook once per operation, from the left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnifyKind {
-    Union,
-    /// Its inputs can have different collations, and the column then has none.
-    UnionAll,
-    Intersect,
-    Except,
     Values,
     JoinUsing,
 }

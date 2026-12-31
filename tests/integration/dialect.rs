@@ -3798,6 +3798,54 @@ mod typing {
     }
 
     impl MockStatement {
+        /// Casts `inputs` to their common type. `label` says in the log and in the error what
+        /// the inputs are.
+        fn unify_inputs(
+            &mut self,
+            inputs: &mut [&mut Expr],
+            contexts: &[&dyn ColumnTypes],
+            label: &str,
+        ) -> Result<ValueType> {
+            assert_eq!(inputs.len(), contexts.len());
+            let types: Vec<TypeId> = inputs
+                .iter()
+                .zip(contexts)
+                .map(|(input, context)| self.type_of(input, *context))
+                .collect();
+            self.log(format!(
+                "unify {label} {}",
+                types
+                    .iter()
+                    .map(|ty| type_name(*ty))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            let mut common = UNKNOWN;
+            for ty in types.iter().copied().filter(|ty| *ty != UNKNOWN) {
+                // An integer converts to ABSINT, as for an operator.
+                if matches!((common, ty), (INT, ABS) | (ABS, INT)) {
+                    common = ABS;
+                    continue;
+                }
+                if common != UNKNOWN && common != ty {
+                    return Err(type_error(format!(
+                        "{label} types {} and {} cannot be matched",
+                        type_name(common),
+                        type_name(ty)
+                    )));
+                }
+                common = ty;
+            }
+            if common == UNKNOWN {
+                common = TEXT;
+            }
+            for (input, context) in inputs.iter_mut().zip(contexts) {
+                self.convert(input, common, *context)
+                    .expect("each input converts to the common type");
+            }
+            Ok(plain(common))
+        }
+
         fn log(&self, entry: String) {
             self.log.lock().unwrap().push(entry);
         }
@@ -4704,6 +4752,8 @@ mod typing {
             Ok(chosen(function.id, CallKind::Scalar, function.result))
         }
 
+        fn prepare_set_operation_sort_term(&self, _term: &mut Expr) {}
+
         fn check_window_frame(
             &mut self,
             frame: &turso_core::ast::FrameClause,
@@ -4851,6 +4901,66 @@ mod typing {
             Ok(())
         }
 
+        fn unify_set_operation(
+            &mut self,
+            arms: &mut [SetOperationArm<'_>],
+            operations: &[ast::CompoundOperator],
+        ) -> Result<Vec<ValueType>> {
+            assert_eq!(arms.len(), operations.len() + 1);
+            let label = operations
+                .iter()
+                .map(|operation| format!("{operation:?}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let types: Vec<TypeId> =
+                arms.iter()
+                    .map(|arm| match &arm.column {
+                        SetOperationColumn::Select(expr) => self.type_of(expr, arm.context),
+                        SetOperationColumn::Values { ty, .. }
+                        | SetOperationColumn::Finished(ty) => ty.ty.id,
+                    })
+                    .collect();
+            // A node with the type of each finished column.
+            let mut finished: Vec<Expr> = arms
+                .iter()
+                .map(|arm| match &arm.column {
+                    SetOperationColumn::Finished(ty) => Expr::Typed(Box::new(Typed::Const {
+                        value: Datum::Null,
+                        ty: ty.ty,
+                        collation: ty.collation,
+                    })),
+                    _ => Expr::Literal(ast::Literal::Null),
+                })
+                .collect();
+            let (mut inputs, contexts): (Vec<&mut Expr>, Vec<&dyn ColumnTypes>) = arms
+                .iter_mut()
+                .zip(&mut finished)
+                .flat_map(|(arm, finished)| {
+                    let context = arm.context;
+                    let exprs: Vec<&mut Expr> = match &mut arm.column {
+                        SetOperationColumn::Select(expr) => vec![&mut **expr],
+                        SetOperationColumn::Values { values, .. } => {
+                            values.iter_mut().map(|value| &mut **value).collect()
+                        }
+                        SetOperationColumn::Finished(_) => vec![finished],
+                    };
+                    exprs.into_iter().map(move |expr| (expr, context))
+                })
+                .unzip();
+            let common = self.unify_inputs(&mut inputs, &contexts, &label)?;
+            // Only an integer changes its type, to ABSINT, at the first input of that type.
+            Ok((0..operations.len())
+                .map(|operation| {
+                    let inputs = &types[..operation + 2];
+                    if common.ty.id == ABS && !inputs.contains(&ABS) {
+                        plain(INT)
+                    } else {
+                        common
+                    }
+                })
+                .collect())
+        }
+
         fn unify(
             &mut self,
             inputs: &mut [&mut Expr],
@@ -4858,43 +4968,7 @@ mod typing {
             place: UnifyKind,
         ) -> Result<ValueType> {
             assert_eq!(inputs.len(), contexts.len());
-            let types: Vec<TypeId> = inputs
-                .iter()
-                .zip(contexts)
-                .map(|(input, context)| self.type_of(input, *context))
-                .collect();
-            self.log(format!(
-                "unify {place:?} {}",
-                types
-                    .iter()
-                    .map(|ty| type_name(*ty))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            let mut common = UNKNOWN;
-            for ty in types.iter().copied().filter(|ty| *ty != UNKNOWN) {
-                // An integer converts to ABSINT, as for an operator.
-                if matches!((common, ty), (INT, ABS) | (ABS, INT)) {
-                    common = ABS;
-                    continue;
-                }
-                if common != UNKNOWN && common != ty {
-                    return Err(type_error(format!(
-                        "{place:?} types {} and {} cannot be matched",
-                        type_name(common),
-                        type_name(ty)
-                    )));
-                }
-                common = ty;
-            }
-            if common == UNKNOWN {
-                common = TEXT;
-            }
-            for (input, context) in inputs.iter_mut().zip(contexts) {
-                self.convert(input, common, *context)
-                    .expect("each input converts to the common type");
-            }
-            Ok(plain(common))
+            self.unify_inputs(inputs, contexts, &format!("{place:?}"))
         }
 
         fn finish_result_list(
@@ -5333,8 +5407,7 @@ fn typer_unifies_set_operations_and_values() {
             "finish_result_list SetOperationArm 1",
             "finish Result",
             "finish_result_list SetOperationArm 1",
-            "unify Union integer, integer",
-            "unify Except integer, integer, integer",
+            "unify Union Except integer, integer, integer",
             "finish_statement",
         ],
         None,
@@ -5352,8 +5425,7 @@ fn typer_unifies_set_operations_and_values() {
             "finish_result_list SetOperationArm 1",
             "finish Result",
             "finish_result_list SetOperationArm 1",
-            "unify UnionAll integer, integer",
-            "unify Union integer, integer, integer",
+            "unify UnionAll Union integer, integer, integer",
             "finish_statement",
         ],
         None,
@@ -5855,6 +5927,29 @@ fn typer_checks_the_columns_of_a_recursive_cte() {
             "finish Result",
             "finish_result_list SetOperationArm 1",
             "unify UnionAll unknown, text",
+            "check_recursive_column r 0",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    // The first part is a set operation, and one input of the recursive one.
+    check(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 5 UNION ALL SELECT n FROM r) SELECT n FROM r",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, integer",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, integer",
             "check_recursive_column r 0",
             "type_node Column",
             "finish Result",
@@ -8614,12 +8709,12 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         // A column name of the second SELECT.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
-            "column \"y\" does not exist",
+            "no such column: y",
         ),
         // A table column name that the result column does not have.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
-            "column \"a\" does not exist",
+            "no such column: a",
         ),
         (
             "SELECT a AS x, a AS x FROM t UNION ALL SELECT 0, 0 ORDER BY x",
@@ -8627,11 +8722,11 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         ),
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY x + 1",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            "ORDER BY term does not match any column in the result set",
         ),
         (
             "SELECT b AS x FROM t UNION ALL SELECT 'q' ORDER BY x COLLATE nocase",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            "ORDER BY term does not match any column in the result set",
         ),
     ] {
         let found = typed_error(&conn, sql).to_string();

@@ -20,11 +20,13 @@ use turso_ast::typed::{
     SqlValueFunction, UnifyKind,
 };
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, ColumnTypes, Datum, DialectType, Distinctness, Expr,
-    FunctionTail, Literal, Name, Operator, OperatorName, Parameter, SortOrder, SortedColumn,
-    SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
+    self as ast, CoercionForm, CollationId, ColumnTypes, CompoundOperator, Datum, DialectType,
+    Distinctness, Expr, FunctionTail, Literal, Name, Operator, OperatorName, Parameter, SortOrder,
+    SortedColumn, SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved,
+    ValueType,
 };
 use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
+use turso_core::dialect::{SetOperationArm, SetOperationColumn};
 use turso_core::{LimboError, Numeric, Value, ValueBlob};
 use turso_pg_catalog::PgProc;
 
@@ -1175,20 +1177,18 @@ impl T {
     }
 
     /// The query `sql`, whose first column has the values `inputs`.
-    /// - `steps`: one kind for VALUES or JOIN USING. For a set operation, the kind of each
-    ///   operation from the left, so `a UNION ALL b UNION c` is `[UnionAll, Union]`.
     ///
     /// A set operation and JOIN USING print only the column's type. PostgreSQL's planner, not
     /// its parse analysis, converts the arms of a set operation, and its merged USING column
     /// reads the subquery's output column, which the test has no node for.
-    pub(super) fn query(&self, sql: &str, steps: &[UnifyKind], mut inputs: Vec<Expr>) {
+    pub(super) fn query(&self, sql: &str, combine: Combine<'_>, mut inputs: Vec<Expr>) {
         let mut typer = self.typer.statement();
         let result = (|| {
             for input in &mut inputs {
                 bind(&mut typer, input, &CX)?;
             }
-            match steps {
-                [UnifyKind::Values] => {
+            match combine {
+                Combine::Values => {
                     // Core's unify_values_columns: unify, then finish each value.
                     let mut refs: Vec<&mut Expr> = inputs.iter_mut().collect();
                     let contexts: Vec<&dyn ColumnTypes> = refs.iter().map(|_| &CX as _).collect();
@@ -1202,7 +1202,7 @@ impl T {
                         render_value_type(ty)
                     ))
                 }
-                [UnifyKind::JoinUsing] => {
+                Combine::JoinUsing => {
                     // PostgreSQL types the equality of the two columns before it merges them, so
                     // the equality's error comes first. Core's typed_using_equality at #13887 does
                     // the same.
@@ -1216,17 +1216,11 @@ impl T {
                     )?;
                     Ok(render_value_type(ty))
                 }
-                steps => {
-                    assert_eq!(steps.len() + 1, inputs.len(), "one kind per set operation");
-                    // Core's unify_compound_columns: each operation unifies all arms to its left.
-                    let mut ty = None;
-                    for (index, step) in steps.iter().enumerate() {
-                        let mut refs: Vec<&mut Expr> = inputs[..index + 2].iter_mut().collect();
-                        let contexts: Vec<&dyn ColumnTypes> =
-                            refs.iter().map(|_| &CX as _).collect();
-                        ty = Some(typer.unify(&mut refs, &contexts, *step)?);
-                    }
-                    Ok(render_value_type(ty.expect("a set operation has two arms")))
+                Combine::SetOperation(operations) => {
+                    let mut arms: Vec<_> = inputs.iter_mut().map(select_arm).collect();
+                    let types = typer.unify_set_operation(&mut arms, operations)?;
+                    let ty = *types.last().expect("a set operation has two arms");
+                    Ok(render_value_type(ty))
                 }
             }
         })();
@@ -1257,11 +1251,11 @@ impl T {
             bind(&mut typer, &mut second, &CX)?;
             typer.finish_expr(&mut second, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut second], ResultListUse::SetOperationArm, &CX)?;
-            let overall = typer.unify(
-                &mut [&mut first, &mut second],
-                &[&CX, &CX],
-                UnifyKind::UnionAll,
+            let types = typer.unify_set_operation(
+                &mut [select_arm(&mut first), select_arm(&mut second)],
+                &[CompoundOperator::UnionAll],
             )?;
+            let overall = types[0];
             typer.check_recursive_column("r", 0, declared, overall)?;
             Ok(render_value_type(overall))
         })();
@@ -1782,5 +1776,21 @@ fn in_subquery(left: Expr) -> Expr {
             tests: Vec::new(),
             scan: false,
         },
+    }
+}
+
+/// How [T::query] combines its inputs.
+pub(super) enum Combine<'a> {
+    Values,
+    JoinUsing,
+    /// The operations from the left: `a UNION ALL b UNION c` is `[UnionAll, Union]`.
+    SetOperation(&'a [CompoundOperator]),
+}
+
+/// An arm of a set operation that is a SELECT.
+fn select_arm(column: &mut Expr) -> SetOperationArm<'_> {
+    SetOperationArm {
+        column: SetOperationColumn::Select(column),
+        context: &CX,
     }
 }

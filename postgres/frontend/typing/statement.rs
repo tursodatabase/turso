@@ -8,7 +8,8 @@ use turso_ast::typed::{
     FunctionVolatility, ResultListUse, UnifyKind,
 };
 use turso_ast::{
-    CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
+    CoercionForm, ColumnTypes, CompoundOperator, DialectType, Expr, FunctionId, TypeId, Typed,
+    ValueType,
 };
 use turso_pg_parser::errcodes;
 
@@ -26,6 +27,7 @@ use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, dialect_type, select_common_typmod, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{StatementTyperState, TyperState};
+use turso_core::dialect::{SetOperationArm, SetOperationColumn};
 use turso_core::Result;
 
 impl TyperState {
@@ -293,7 +295,7 @@ impl StatementTyperState {
     }
 
     /// Picks the common type of `inputs` and converts each to it.
-    /// Example: the column of `SELECT 1 UNION SELECT 2.5` is numeric.
+    /// Example: the column of `VALUES (1), (2.5)` is numeric.
     /// - `contexts`: the typing context of each input.
     pub(crate) fn unify(
         &mut self,
@@ -309,10 +311,6 @@ impl StatementTyperState {
         );
         match place {
             UnifyKind::Values => self.unify_values(inputs, contexts),
-            UnifyKind::Union => self.unify_set_operation(inputs, contexts, "UNION", false),
-            UnifyKind::UnionAll => self.unify_set_operation(inputs, contexts, "UNION", true),
-            UnifyKind::Intersect => self.unify_set_operation(inputs, contexts, "INTERSECT", false),
-            UnifyKind::Except => self.unify_set_operation(inputs, contexts, "EXCEPT", false),
             UnifyKind::JoinUsing => self.unify_join_using(inputs, contexts),
         }
     }
@@ -347,86 +345,60 @@ impl StatementTyperState {
 
     /// Port of the part of `transformSetOperationTree` that types one column of a set operation.
     /// Types it as a left-deep tree of two-input operations, as PostgreSQL does.
-    /// - `inputs`: one input per arm, up to the last operation. The caller makes one call per
-    ///   operation, from the left, as core does. Only the call of an operation checks its
-    ///   collations. Example: in `tc UNION tp UNION t` the first call fails with 42P21.
-    /// - `all`: whether the last operation is UNION ALL.
-    fn unify_set_operation(
+    /// Returns the type of the column after each operation. `operations[i]` is between `arms[i]`
+    /// and `arms[i + 1]`.
+    pub(crate) fn unify_set_operation(
         &mut self,
-        inputs: &mut [&mut Expr],
-        contexts: &[&dyn ColumnTypes],
-        context_name: &str,
-        all: bool,
-    ) -> Result<ValueType> {
-        if inputs.len() == 1 {
-            let parse = self.parse_state(contexts[0]);
-            parse.assign_expr_collations(inputs[0])?;
-            return Ok(value_type(
-                parse.expr_type(inputs[0])?,
-                parse.expr_typmod(inputs[0])?,
-                parse.expr_collation(inputs[0])?,
-            ));
-        }
-        // The column's type after the operations to the left of `index`.
-        let mut left: Option<ValueType> = None;
-        for index in 1..inputs.len() {
-            let (done, rest) = inputs.split_at_mut(index);
-            let rcolnode = &mut *rest[0];
-            let rcontext = contexts[index];
-            let mut placeholder = left.map(|left| {
-                typed(Typed::CaseTest {
-                    ty: left.ty,
-                    collation: left.collation,
-                })
-            });
-            let lcoltype = match &placeholder {
-                Some(placeholder) => self.parse_state(contexts[0]).expr_type(placeholder)?,
-                None => self.parse_state(contexts[0]).expr_type(done[0])?,
+        arms: &mut [SetOperationArm<'_>],
+        operations: &[CompoundOperator],
+    ) -> Result<Vec<ValueType>> {
+        assert_eq!(
+            arms.len(),
+            operations.len() + 1,
+            "an operation is between two arms"
+        );
+        // PostgreSQL's node for an input that is a set operation or a VALUES list: a Var, which
+        // has the type and an implicit collation. The input of a SELECT is its expression.
+        let var = |ty: ValueType| {
+            typed(Typed::CaseTest {
+                ty: ty.ty,
+                collation: ty.collation,
+            })
+        };
+        let column_node = |arm: &SetOperationArm<'_>| match arm.column {
+            SetOperationColumn::Select(_) => None,
+            SetOperationColumn::Values { ty, .. } | SetOperationColumn::Finished(ty) => {
+                Some(var(ty))
+            }
+        };
+        let mut types = Vec::with_capacity(operations.len());
+        let mut left = column_node(&arms[0]);
+        for (index, operation) in operations.iter().enumerate() {
+            let context_name = match operation {
+                CompoundOperator::Union | CompoundOperator::UnionAll => "UNION",
+                CompoundOperator::Intersect => "INTERSECT",
+                CompoundOperator::Except => "EXCEPT",
             };
+            let (done, rest) = arms.split_at_mut(index + 1);
+            let next = &mut rest[..1];
+            let mut right = column_node(&next[0]);
+
+            let (lcontext, lcolnode) = set_operation_input(done, &mut left);
+            let lcoltype = self.parse_state(lcontext).expr_type(lcolnode)?;
+            let (rcontext, rcolnode) = set_operation_input(next, &mut right);
             let rcoltype = self.parse_state(rcontext).expr_type(rcolnode)?;
             let rescoltype = self
                 .typer
                 .select_common_type(&[lcoltype, rcoltype], Some(context_name))?;
+            self.convert_set_operation_input(done, &mut left, rescoltype, context_name)?;
+            self.convert_set_operation_input(next, &mut right, rescoltype, context_name)?;
 
-            // PostgreSQL's planner converts the other inputs later (generate_setop_tlist).
-            // Core has no such step, so convert every input here.
-            match &mut placeholder {
-                None => self.convert_set_operation_input(
-                    done[0],
-                    contexts[0],
-                    rescoltype,
-                    context_name,
-                )?,
-                Some(placeholder) => {
-                    self.convert_set_operation_input(
-                        placeholder,
-                        contexts[0],
-                        rescoltype,
-                        context_name,
-                    )?;
-                    if lcoltype != rescoltype {
-                        for (input, context) in done.iter_mut().zip(contexts) {
-                            self.convert_set_operation_input(
-                                input,
-                                *context,
-                                rescoltype,
-                                context_name,
-                            )?;
-                            self.parse_state(*context).assign_expr_collations(input)?;
-                        }
-                    }
-                }
-            }
-            self.convert_set_operation_input(rcolnode, rcontext, rescoltype, context_name)?;
-
-            let lcolnode: &mut Expr = match &mut placeholder {
-                Some(placeholder) => placeholder,
-                None => &mut *done[0],
-            };
             let mut state = CollationState::new();
-            let lparse = self.parse_state(contexts[0]);
+            let (lcontext, lcolnode) = set_operation_input(done, &mut left);
+            let lparse = self.parse_state(lcontext);
             let (ltype, ltypmod) = (lparse.expr_type(lcolnode)?, lparse.expr_typmod(lcolnode)?);
             lparse.merge_expr_collation(lcolnode, &mut state)?;
+            let (rcontext, rcolnode) = set_operation_input(next, &mut right);
             let rparse = self.parse_state(rcontext);
             let (rtype, rtypmod) = (rparse.expr_type(rcolnode)?, rparse.expr_typmod(rcolnode)?);
             rparse.merge_expr_collation(rcolnode, &mut state)?;
@@ -436,24 +408,47 @@ impl StatementTyperState {
                 -1
             };
             // Only UNION ALL accepts different implicit collations, and then the column has none.
-            // The earlier call of an operation to the left checked it, with its own kind.
-            let none_ok = all || index + 1 < inputs.len();
+            let none_ok = *operation == CompoundOperator::UnionAll;
             let rescolcoll = state.common_collation(&self.typer, none_ok)?;
-            left = Some(value_type(rescoltype, rescoltypmod, rescolcoll));
+            let ty = value_type(rescoltype, rescoltypmod, rescolcoll);
+            left = Some(var(ty));
+            types.push(ty);
         }
-        Ok(left.expect("the loop ran for two or more inputs"))
+        Ok(types)
     }
 
+    /// Converts an input of a set operation, the column of `arms`, to `rescoltype`. `column` stands
+    /// for the column when it is not the expression of one SELECT.
     fn convert_set_operation_input(
         &mut self,
-        input: &mut Expr,
-        context: &dyn ColumnTypes,
+        arms: &mut [SetOperationArm<'_>],
+        column: &mut Option<Expr>,
         rescoltype: Oid,
         context_name: &str,
     ) -> Result<()> {
+        let (context, node) = set_operation_input(arms, column);
         let mut parse = self.parse_state(context);
-        let node = std::mem::take(input);
-        *input = parse.coerce_to_common_type(node, rescoltype, context_name)?;
+        let coltype = parse.expr_type(node)?;
+        *node = parse.coerce_to_common_type(std::mem::take(node), rescoltype, context_name)?;
+        if column.is_none() || coltype == rescoltype {
+            return Ok(());
+        }
+        // PostgreSQL's planner converts the rows of the input later (generate_setop_tlist).
+        // Core has no such step, so convert them here.
+        for arm in arms {
+            let mut parse = self.parse_state(arm.context);
+            let exprs = match &mut arm.column {
+                SetOperationColumn::Select(expr) => std::slice::from_mut(expr),
+                SetOperationColumn::Values { values, .. } => values.as_mut_slice(),
+                // The caller refuses a recursive CTE whose column gets another type.
+                SetOperationColumn::Finished(_) => &mut [],
+            };
+            for expr in exprs {
+                let node = std::mem::take(&mut **expr);
+                **expr = parse.coerce_to_common_type(node, rescoltype, context_name)?;
+                parse.assign_expr_collations(expr)?;
+            }
+        }
         Ok(())
     }
 
@@ -716,6 +711,23 @@ impl crate::typing::typer::ParseState<'_> {
         });
         found
     }
+}
+
+/// The node of an input of a set operation, with its context: `column`, or the expression of the
+/// only SELECT of `arms`.
+fn set_operation_input<'a>(
+    arms: &'a mut [SetOperationArm<'_>],
+    column: &'a mut Option<Expr>,
+) -> (&'a dyn ColumnTypes, &'a mut Expr) {
+    let arm = &mut arms[0];
+    let node = match (column, &mut arm.column) {
+        (Some(column), _) => column,
+        (None, SetOperationColumn::Select(expr)) => &mut **expr,
+        (None, SetOperationColumn::Values { .. } | SetOperationColumn::Finished(_)) => {
+            unreachable!("a node stands for the column of an input that is not a SELECT")
+        }
+    };
+    (arm.context, node)
 }
 
 /// Sets `read[n - 1]` for each parameter n that an SQL function body reads outside a subquery.

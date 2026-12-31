@@ -12,7 +12,8 @@ use turso_core::dialect::{
     DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc, DialectTableFunc,
     DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
     FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, NodeProperties,
-    OperatorFamily, ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    OperatorFamily, ResultListUse, ScalarRequest, SetOperationArm, SqlFunctionBody, StatementTyper,
+    UnifyKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -657,6 +658,10 @@ impl StatementTyper for PgStatementTyper {
         self.0.resolve_call(call, context)
     }
 
+    fn prepare_set_operation_sort_term(&self, term: &mut ast::Expr) {
+        crate::typing::empty_window_definitions(term);
+    }
+
     fn check_window_frame(
         &mut self,
         frame: &ast::FrameClause,
@@ -734,6 +739,14 @@ impl StatementTyper for PgStatementTyper {
         place: UnifyKind,
     ) -> Result<ast::ValueType> {
         self.0.unify(inputs, contexts, place)
+    }
+
+    fn unify_set_operation(
+        &mut self,
+        arms: &mut [SetOperationArm<'_>],
+        operations: &[ast::CompoundOperator],
+    ) -> Result<Vec<ast::ValueType>> {
+        self.0.unify_set_operation(arms, operations)
     }
 
     fn finish_result_list(

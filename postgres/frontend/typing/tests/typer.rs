@@ -8,7 +8,8 @@ use super::common;
 use crate::error::PgError;
 
 use common::*;
-use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
+use turso_ast::typed::{BooleanTest, SqlValueFunction};
+use turso_ast::CompoundOperator;
 use turso_pg_parser::errcodes;
 
 #[test]
@@ -1721,174 +1722,158 @@ fn set_operations_and_values() {
     let t = T::new("set_operations_and_values");
     t.query(
         "SELECT 1 UNION SELECT 2.5",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![num("1"), num("2.5")],
     );
     t.query(
         "SELECT 1 UNION SELECT NULL",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![num("1"), null()],
     );
     t.query(
         "SELECT NULL UNION SELECT NULL",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![null(), null()],
     );
     t.query(
         "SELECT NULL UNION SELECT 1",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![null(), num("1")],
     );
     t.query(
         "SELECT 'a' UNION SELECT 'b'",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![s("a"), s("b")],
     );
     t.query(
         "SELECT 'a' UNION SELECT 1",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![s("a"), num("1")],
     );
     t.query(
         "SELECT '1' UNION SELECT 1",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![s("1"), num("1")],
     );
     t.query(
         "SELECT i4 FROM t UNION SELECT t FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("i4"), col("t")],
     );
     t.query(
         "SELECT n2 FROM t UNION SELECT n2 FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("n2"), col("n2")],
     );
     t.query(
         "SELECT n2 FROM t UNION SELECT n FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("n2"), col("n")],
     );
     t.query(
         "SELECT vc FROM t UNION SELECT bc FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("vc"), col("bc")],
     );
     t.query(
         "SELECT vc FROM t UNION SELECT vc FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("vc"), col("vc")],
     );
     t.query(
         "SELECT vc FROM t UNION SELECT 'x'",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("vc"), s("x")],
     );
     t.query(
         "SELECT 1 UNION SELECT 2 UNION SELECT 3.5",
-        &[UnifyKind::Union, UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union, CompoundOperator::Union]),
         vec![num("1"), num("2"), num("3.5")],
     );
     t.query(
         "SELECT i2 FROM t UNION SELECT i4 FROM t UNION SELECT i8 FROM t",
-        &[UnifyKind::Union, UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union, CompoundOperator::Union]),
         vec![col("i2"), col("i4"), col("i8")],
     );
     t.query(
         "SELECT i4 FROM t INTERSECT SELECT i8 FROM t",
-        &[UnifyKind::Intersect],
+        Combine::SetOperation(&[CompoundOperator::Intersect]),
         vec![col("i4"), col("i8")],
     );
     t.query(
         "SELECT i4 FROM t INTERSECT SELECT b FROM t",
-        &[UnifyKind::Intersect],
+        Combine::SetOperation(&[CompoundOperator::Intersect]),
         vec![col("i4"), col("b")],
     );
     t.query(
         "SELECT tc FROM t EXCEPT SELECT tp FROM t",
-        &[UnifyKind::Except],
+        Combine::SetOperation(&[CompoundOperator::Except]),
         vec![col("tc"), col("tp")],
     );
     // Only UNION ALL accepts two implicit collations, and then its column has none.
     // A later operation takes the collation of its other input.
     t.query(
         "SELECT tc FROM t UNION SELECT tp FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("tc"), col("tp")],
     );
     t.query(
         "SELECT tc FROM t UNION SELECT tp FROM t UNION SELECT t FROM t",
-        &[UnifyKind::Union, UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union, CompoundOperator::Union]),
         vec![col("tc"), col("tp"), col("t")],
     );
     t.query(
         "SELECT tc FROM t UNION ALL SELECT tp FROM t UNION SELECT t FROM t",
-        &[UnifyKind::UnionAll, UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::UnionAll, CompoundOperator::Union]),
         vec![col("tc"), col("tp"), col("t")],
     );
     t.query(
         "SELECT tc FROM t UNION ALL SELECT tp FROM t UNION ALL SELECT tc FROM t",
-        &[UnifyKind::UnionAll, UnifyKind::UnionAll],
+        Combine::SetOperation(&[CompoundOperator::UnionAll, CompoundOperator::UnionAll]),
         vec![col("tc"), col("tp"), col("tc")],
     );
     t.query(
         "SELECT d FROM t EXCEPT SELECT ts FROM t",
-        &[UnifyKind::Except],
+        Combine::SetOperation(&[CompoundOperator::Except]),
         vec![col("d"), col("ts")],
     );
     t.query(
         "SELECT t FROM t UNION SELECT tc FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("t"), col("tc")],
     );
     t.query(
         "SELECT tc FROM t UNION SELECT t COLLATE \"POSIX\" FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("tc"), collate(col("t"), "POSIX")],
     );
     t.query(
         "SELECT f4 FROM t UNION SELECT n FROM t",
-        &[UnifyKind::Union],
+        Combine::SetOperation(&[CompoundOperator::Union]),
         vec![col("f4"), col("n")],
     );
     t.query(
         "VALUES (1), (2.5)",
-        &[UnifyKind::Values],
+        Combine::Values,
         vec![num("1"), num("2.5")],
     );
-    t.query(
-        "VALUES ('a'), ('b')",
-        &[UnifyKind::Values],
-        vec![s("a"), s("b")],
-    );
-    t.query(
-        "VALUES (1), ('2')",
-        &[UnifyKind::Values],
-        vec![num("1"), s("2")],
-    );
+    t.query("VALUES ('a'), ('b')", Combine::Values, vec![s("a"), s("b")]);
+    t.query("VALUES (1), ('2')", Combine::Values, vec![num("1"), s("2")]);
     t.query(
         "VALUES (NULL), (NULL)",
-        &[UnifyKind::Values],
+        Combine::Values,
         vec![null(), null()],
     );
-    t.query(
-        "VALUES (1), ('x')",
-        &[UnifyKind::Values],
-        vec![num("1"), s("x")],
-    );
-    t.query(
-        "VALUES (1), (true)",
-        &[UnifyKind::Values],
-        vec![num("1"), tru()],
-    );
+    t.query("VALUES (1), ('x')", Combine::Values, vec![num("1"), s("x")]);
+    t.query("VALUES (1), (true)", Combine::Values, vec![num("1"), tru()]);
     t.query(
         "VALUES (1::int8), (2), (NULL)",
-        &[UnifyKind::Values],
+        Combine::Values,
         vec![cast(num("1"), ty("int8")), num("2"), null()],
     );
     t.query(
         "VALUES ('a'::varchar(5)), ('b'::varchar(5))",
-        &[UnifyKind::Values],
+        Combine::Values,
         vec![
             cast(s("a"), ty1("varchar", 5)),
             cast(s("b"), ty1("varchar", 5)),
@@ -1896,7 +1881,7 @@ fn set_operations_and_values() {
     );
     t.query(
         "VALUES ('a'::varchar(5)), ('b'::varchar(6))",
-        &[UnifyKind::Values],
+        Combine::Values,
         vec![
             cast(s("a"), ty1("varchar", 5)),
             cast(s("b"), ty1("varchar", 6)),
@@ -1904,11 +1889,11 @@ fn set_operations_and_values() {
     );
     t.query(
         "VALUES ('a' COLLATE \"C\"), ('b' COLLATE \"POSIX\")",
-        &[UnifyKind::Values],
+        Combine::Values,
         vec![collate(s("a"), "C"), collate(s("b"), "POSIX")],
     );
-    t.query("VALUES (1)", &[UnifyKind::Values], vec![num("1")]);
-    t.query("VALUES ('a')", &[UnifyKind::Values], vec![s("a")]);
+    t.query("VALUES (1)", Combine::Values, vec![num("1")]);
+    t.query("VALUES ('a')", Combine::Values, vec![s("a")]);
     t.done();
 }
 
@@ -1917,47 +1902,47 @@ fn join_using_columns() {
     let t = T::new("join_using_columns");
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i8 AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("i4"), col("i8")],
     );
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i4 AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("i4"), col("i4")],
     );
     t.query(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("vc"), col("t")],
     );
     t.query(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vcu AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("vc"), col("vcu")],
     );
     t.query(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vc AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("vc"), col("vc")],
     );
     t.query(
         "SELECT x FROM (SELECT n2 AS x FROM t) a JOIN (SELECT n AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("n2"), col("n")],
     );
     t.query(
         "SELECT x FROM (SELECT d AS x FROM t) a JOIN (SELECT tz AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("d"), col("tz")],
     );
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("i4"), col("t")],
     );
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT b AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
+        Combine::JoinUsing,
         vec![col("i4"), col("b")],
     );
     t.done();

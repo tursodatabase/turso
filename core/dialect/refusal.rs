@@ -37,6 +37,10 @@ pub enum Refusal<'a> {
         columns: usize,
         compound: bool,
     },
+    /// A valid ORDER BY term of a set operation that is not one of its columns, in a dialect with
+    /// [super::CompoundOrderByTerms::FirstArmName]. Example: `SELECT a FROM t UNION SELECT 9 ORDER
+    /// BY a + 1`.
+    SetOperationSortTerm,
     /// An aggregate in a clause that cannot compute it, such as `WHERE sum(a) > 1`.
     /// - `clause`: such as `WHERE` or `FILTER`, when the caller knows it.
     AggregateNotAllowed {
@@ -202,6 +206,7 @@ impl Refusal<'_> {
             | Self::InsertValueCount { .. }
             | Self::InsertIntoGeneratedColumn { .. }
             | Self::DuplicateWindow { .. }
+            | Self::SetOperationSortTerm
             | Self::WindowOverride { .. }
             | Self::WindowCallNotAllowed { .. } => LimboError::ParseError,
             Self::DropOfColumn {
@@ -244,6 +249,9 @@ impl Refusal<'_> {
             } => format!(
                 "{position} ORDER BY term out of range - should be between 1 and {columns}"
             ),
+            Self::SetOperationSortTerm => {
+                "ORDER BY term does not match any column in the result set".to_string()
+            }
             Self::AggregateNotAllowed {
                 clause: Some("GROUP BY"),
                 ..
