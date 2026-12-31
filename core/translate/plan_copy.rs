@@ -296,7 +296,6 @@ impl PlanCopy<'_, '_> {
                 order_by_errors: _,
                 order_by_codegen_error: _,
                 windows,
-                aggregates_before_order_by: _,
                 columns_never_evaluated: _,
                 exists_query: _,
             } = &mut **clauses;

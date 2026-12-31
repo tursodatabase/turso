@@ -948,7 +948,6 @@ fn bind_select_clauses(
     };
     let mut having_predicates = None;
     let mut key = Vec::with_capacity(order_by.len());
-    let aggregates_before_order_by;
     let order_by_codegen_error = std::cell::RefCell::new(None);
     // The error that the code of each ORDER BY term reports, in the order of
     // `key`.
@@ -959,14 +958,13 @@ fn bind_select_clauses(
         // an aggregate in WHERE, ON and HAVING. One in WHERE or ON is an error
         // too, but a later one.
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
-        let having_makes_query_grouped = has_having
-            && resolver
-                .facts()
-                .queries
-                .having_or_sort_aggregate_makes_query_grouped;
+        let having_or_sort_aggregate_makes_query_grouped = resolver
+            .facts()
+            .queries
+            .having_or_sort_aggregate_makes_query_grouped;
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
-            || having_makes_query_grouped;
+            || (has_having && having_or_sort_aggregate_makes_query_grouped);
         if !allows_aggregates && has_having {
             crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
@@ -1047,19 +1045,6 @@ fn bind_select_clauses(
             break_predicate_at_and_boundaries(*having, &mut predicates);
             having_predicates = Some(predicates);
         }
-        // FIXME(pg-having-group): PostgreSQL groups all rows into one group
-        // when the query has HAVING, even when no aggregate is computed
-        // (parse_agg.c, parseCheckAggregates). Turso plans a query without
-        // GROUP BY as one group only when the query computes an aggregate,
-        // so it refuses the other queries. A plan that makes one group for
-        // HAVING alone would replace this check.
-        if having_makes_query_grouped
-            && group_by.as_ref().is_some_and(|g| g.exprs.is_empty())
-            && query.aggregates.borrow().is_empty()
-        {
-            crate::bail_parse_error!("HAVING clause on a non-aggregate query");
-        }
-        aggregates_before_order_by = query.aggregates.borrow().len();
         // Like SQLite's sqlite3Select, only an aggregate query computes the
         // aggregates of its ORDER BY (select.c, sqlite3ExprAnalyzeAggList).
         // SQLite drops the ORDER BY of an EXISTS query before it resolves the
@@ -1070,7 +1055,9 @@ fn bind_select_clauses(
             held_error: Some(&order_by_codegen_error),
             clause: SubqueryOrigin::SelectOrderBy,
             never_evaluated: bind_as_never_evaluated,
-            computes_aggregates: allows_aggregates && !bind_as_never_evaluated,
+            computes_aggregates: (allows_aggregates
+                || having_or_sort_aggregate_makes_query_grouped)
+                && !bind_as_never_evaluated,
             allows_windows: true,
             ..*scope
         };
@@ -1191,7 +1178,6 @@ fn bind_select_clauses(
         order_by_errors,
         order_by_codegen_error: order_by_codegen_error.into_inner(),
         windows,
-        aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
     }));
@@ -1210,7 +1196,6 @@ pub(super) struct BoundSelectClauses {
     pub(super) order_by_errors: Vec<Option<crate::LimboError>>,
     pub(super) order_by_codegen_error: Option<crate::LimboError>,
     pub(super) windows: Vec<crate::translate::plan::Window>,
-    pub(super) aggregates_before_order_by: usize,
     pub(super) columns_never_evaluated: bool,
     pub(super) exists_query: ExistsQuery,
 }
@@ -1243,7 +1228,6 @@ pub(super) fn plan_bound_select(
         mut order_by_errors,
         order_by_codegen_error,
         mut windows,
-        aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
     } = *clauses;
@@ -1390,18 +1374,8 @@ pub(super) fn plan_bound_select(
     {
         trace_stack!("process_order_by");
         let is_aggregate_query = has_group_by
-            || aggregates_before_order_by > 0
+            || plan.has_one_group()
             || plan.result_columns.iter().any(|c| c.contains_aggregates);
-        if !is_aggregate_query {
-            for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
-                if first_aggregate_without_over_clause(expr, resolver)?.is_some() {
-                    crate::bail_error!(
-                        NotSupported,
-                        "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported"
-                    );
-                }
-            }
-        }
         let has_from = !plan.table_references.joined_tables().is_empty();
         // A query without FROM makes one row, so SQLite's sqlite3WhereBegin
         // finds every ORDER BY term satisfied and never evaluates one. The
@@ -1416,9 +1390,7 @@ pub(super) fn plan_bound_select(
     // produce exactly one row, so ORDER BY is meaningless. Clearing it here also avoids
     // eagerly validating subqueries in ORDER BY that SQLite would skip due to optimization.
     // Note: HAVING without GROUP BY sets group_by to Some with empty exprs, still single-row.
-    let is_single_row_aggregate = !plan.aggregates.is_empty()
-        && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
-        && windows.is_empty();
+    let is_single_row_aggregate = plan.has_one_group() && windows.is_empty();
     if is_single_row_aggregate {
         let keys_are_aggregate_calls = plan
             .order_by

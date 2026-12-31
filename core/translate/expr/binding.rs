@@ -4407,20 +4407,6 @@ fn add_aggregate_of_query<'s>(
     // code that reads another one reports the misuse.
     match owner_clause.clause {
         _ if owner_clause.computes_aggregates => {}
-        // DISTINCT ON terms are bound with the ORDER BY clause.
-        // FIXME(pg-sort-term-aggregate): PostgreSQL makes the query an
-        // aggregate query when ORDER BY or DISTINCT ON calls an aggregate
-        // (analyze.c, parseCheckAggregates). tursopg does not compute such an
-        // aggregate, so the code that reads it reports the misuse (42803).
-        // Adding the aggregate to this query would replace this arm.
-        SubqueryOrigin::SelectOrderBy
-            if resolver
-                .facts()
-                .queries
-                .having_or_sort_aggregate_makes_query_grouped =>
-        {
-            return Ok(owner_clause);
-        }
         // SQLite also reports an aggregate in GROUP BY at once.
         clause
             if clause == SubqueryOrigin::SelectGroupBy
