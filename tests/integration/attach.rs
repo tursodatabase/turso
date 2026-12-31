@@ -1470,3 +1470,40 @@ fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// The load orders the views of an attached database by their dependencies
+/// also when a view names another view with the name of its database, as
+/// `aux.z`. Before, the load did not see such a dependency, so the view `a`,
+/// whose name comes first, was built before the view `z` that it reads, and
+/// got one column named `*`.
+#[test]
+fn attached_view_that_names_its_database_gets_the_columns_of_the_view_that_it_reads(
+) -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let aux_path = dir.path().join("aux.db");
+    let sqlite_path = dir.path().join("sqlite_main.db");
+    RusqliteConnection::open(&sqlite_path)?.execute_batch(&format!(
+        "ATTACH '{}' AS aux;
+         CREATE TABLE aux.t(a INT);
+         CREATE VIEW aux.z AS SELECT * FROM aux.t;
+         CREATE VIEW aux.a AS SELECT * FROM aux.z;",
+        aux_path.display()
+    ))?;
+
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    use rusqlite::types::Value;
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA aux.table_info(a)"),
+        vec![vec![
+            Value::Integer(0),
+            Value::Text("a".into()),
+            Value::Text("INT".into()),
+            Value::Integer(0),
+            Value::Null,
+            Value::Integer(0),
+        ]]
+    );
+    Ok(())
+}

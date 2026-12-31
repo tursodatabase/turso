@@ -212,9 +212,23 @@ pub mod view;
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
 pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
 
-/// A view the loader met, before it is built: its namespace,
-/// its SQL text and its root page.
-type StoredView = (NamespaceId, String, i64);
+/// A view row that the loader met, before the view is built.
+#[derive(Debug, Clone)]
+struct StoredView {
+    namespace: NamespaceId,
+    /// The name of the view, without its namespace, with the case that
+    /// CREATE gave it.
+    name: String,
+    /// The position of the row among the view rows, in the order of
+    /// `sqlite_schema`.
+    row: usize,
+    sql: String,
+    /// The statement of `sql`: a CREATE VIEW or a CREATE MATERIALIZED VIEW.
+    /// The load parses the text of a row once, and orders and builds the
+    /// views with this statement.
+    statement: Stmt,
+    root_page: i64,
+}
 
 /// Which rows of `sqlite_schema` a read of it builds.
 ///
@@ -366,12 +380,72 @@ impl StoredBindFailure {
 /// Views met in the schema rows, with the roots of their state tables.
 #[derive(Debug, Clone, Default)]
 struct UnbuiltViews {
-    /// The views, by view key: namespace, SQL and root page.
+    /// The views, by view key: the normalized name of the row, namespace and
+    /// all.
     view_info: HashMap<String, StoredView>,
     /// DBSP state table root pages: view_name -> dbsp_state_root_page
     dbsp_state_roots: HashMap<String, i64>,
     /// DBSP state table index root pages: view_name -> dbsp_state_index_root_page
     dbsp_state_index_roots: HashMap<String, i64>,
+}
+
+impl UnbuiltViews {
+    /// Adds the view of a row, after the views that are already here. Its key
+    /// is the normalized name of the row, namespace and all.
+    fn add_row(
+        &mut self,
+        view_key: String,
+        namespace: NamespaceId,
+        name: &str,
+        sql: &str,
+        statement: Stmt,
+        root_page: i64,
+    ) -> Result<()> {
+        let row = self.view_info.len();
+        self.insert(
+            view_key,
+            StoredView {
+                namespace,
+                name: name.to_string(),
+                row,
+                sql: sql.to_string(),
+                statement,
+                root_page,
+            },
+        )
+    }
+
+    /// Adds the views of `later`, which a later read of the rows met, after
+    /// the views that are already here.
+    fn append(&mut self, later: UnbuiltViews) -> Result<()> {
+        let UnbuiltViews {
+            view_info,
+            dbsp_state_roots,
+            dbsp_state_index_roots,
+        } = later;
+        let first_row = self.view_info.len();
+        for (view_key, mut view) in view_info {
+            view.row += first_row;
+            self.insert(view_key, view)?;
+        }
+        self.dbsp_state_roots.extend(dbsp_state_roots);
+        self.dbsp_state_index_roots.extend(dbsp_state_index_roots);
+        Ok(())
+    }
+
+    /// As in SQLite, a second row with the name of a view makes the schema
+    /// malformed.
+    fn insert(&mut self, view_key: String, view: StoredView) -> Result<()> {
+        match self.view_info.entry(view_key) {
+            std::collections::hash_map::Entry::Occupied(_) => Err(LimboError::DuplicateTable(
+                format!("view {} already exists", view.name),
+            )),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(view);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Phase tracking for async schema loading
@@ -1808,7 +1882,7 @@ impl Schema {
             pending.try_extend(dependents_of(&view_key))?;
         }
 
-        dependency_order(&reachable, dependents_of)?.ok_or_else(|| {
+        dependency_order(&reachable, dependents_of, |_| false)?.ok_or_else(|| {
             LimboError::InternalError("circular materialized-view dependency".to_string())
         })
     }
@@ -2665,21 +2739,20 @@ impl Schema {
 
     fn order_persisted_views(
         &self,
-        dialect: &dyn crate::dialect::Dialect,
         view_info: HashMap<String, StoredView>,
     ) -> Result<Vec<(String, StoredView)>> {
         let mut view_info = view_info;
         let keys = view_info.keys().cloned().collect::<HashSet<_>>();
         let mut dependents: HashMap<String, Vec<String>> = HashMap::default();
+        let mut ordinary_views: HashSet<String> = HashSet::default();
 
-        for (view_key, (namespace, sql, _)) in &view_info {
-            let cmd = crate::dialect::parse_statement(dialect, sql)?.ok_or_else(|| {
-                LimboError::Corrupt(format!("view {view_key} has an empty schema definition"))
-            })?;
-            let select = match cmd {
-                Cmd::Stmt(
-                    Stmt::CreateMaterializedView { select, .. } | Stmt::CreateView { select, .. },
-                ) => select,
+        for (view_key, view) in &view_info {
+            let select = match &view.statement {
+                Stmt::CreateMaterializedView { select, .. } => select,
+                Stmt::CreateView { select, .. } => {
+                    ordinary_views.insert(view_key.clone());
+                    select
+                }
                 _ => {
                     return Err(LimboError::Corrupt(format!(
                         "view {view_key} has a non-view schema definition"
@@ -2687,7 +2760,7 @@ impl Schema {
                 }
             };
             for (table_namespace, table_name) in
-                self.materialized_view_dependencies(*namespace, &select)
+                self.materialized_view_dependencies(view.namespace, select)
             {
                 let dependency = mangle_name(table_namespace, &table_name);
                 if keys.contains(&dependency) {
@@ -2699,9 +2772,14 @@ impl Schema {
             }
         }
 
-        let order = dependency_order(&keys, |view_key| {
-            dependents.get(view_key).into_iter().flatten().cloned()
-        })?
+        // As in SQLite, ordinary views can read each other in a cycle: such
+        // a view fails only when a statement reads it. So a cycle is broken
+        // at an ordinary view. A materialized view needs its inputs first.
+        let order = dependency_order(
+            &keys,
+            |view_key| dependents.get(view_key).into_iter().flatten().cloned(),
+            |view_key| ordinary_views.contains(view_key),
+        )?
         .ok_or_else(|| LimboError::Corrupt("circular view dependency in schema".to_string()))?;
         order
             .into_iter()
@@ -2728,17 +2806,33 @@ impl Schema {
             dbsp_state_roots,
             dbsp_state_index_roots,
         } = views;
-        for (view_key, (namespace, sql, main_root)) in
-            self.order_persisted_views(dialect, view_info)?
-        {
-            let view_name = self.demangle_name(&view_key).1.to_string();
-            if let Some(Cmd::Stmt(Stmt::CreateView {
+        let ordered = self.order_persisted_views(view_info)?;
+        // The row of each view, by its namespace and its key in `view_order`.
+        let mut rows: HashMap<NamespaceId, HashMap<String, usize>> = HashMap::default();
+        for (_, view) in &ordered {
+            rows.entry(view.namespace)
+                .or_default()
+                .insert(normalize_ident(self.ident_rules, &view.name), view.row);
+        }
+        for (view_key, view) in ordered {
+            let StoredView {
+                namespace,
+                name,
+                sql,
+                statement,
+                root_page: main_root,
+                ..
+            } = view;
+            if let Stmt::CreateView {
                 columns, select, ..
-            })) = crate::dialect::parse_statement(dialect, &sql)?
+            } = statement
             {
-                self.populate_view(namespace, view_name, sql, &columns, select)?;
+                // An ordinary view keeps the case that CREATE VIEW gave its
+                // name.
+                self.populate_view(namespace, name, sql, &columns, select)?;
                 continue;
             }
+            let view_name = self.demangle_name(&view_key).1.to_string();
 
             // The marker is mandatory even when the circuit has no stateful
             // operators, so absence and mismatched operator storage are both
@@ -2884,7 +2978,29 @@ impl Schema {
                 self.add_materialized_view_dependency(*table_namespace, table_name, &view_key);
             }
         }
+        self.sort_new_views_by_row(&rows);
         Ok(())
+    }
+
+    /// Puts the views that the load added in the order of their rows. `rows`
+    /// holds the row of each view of the load. The load adds the views in the
+    /// order of their dependencies, but ALTER TABLE tests them in the order of
+    /// their rows, as SQLite does (see `NamespaceSchema::view_order`). A view
+    /// from before the load has no row there, so it stays first, in its
+    /// order.
+    fn sort_new_views_by_row(&mut self, rows: &HashMap<NamespaceId, HashMap<String, usize>>) {
+        for (id, objects) in &mut self.namespaces {
+            let Some(rows) = rows.get(id) else {
+                continue;
+            };
+            // A sort calls the key function for each comparison, and a key
+            // here is a lookup of a name in a map, so the sort looks up each
+            // name once.
+            objects
+                .view_order
+                .make_contiguous()
+                .sort_by_cached_key(|name| rows.get(name).copied());
+        }
     }
 
     /// Builds an ordinary view after its source relations and namespaces are known.
@@ -2979,8 +3095,10 @@ impl Schema {
     }
 
     /// The tables `select` reads, with the namespace each resolves to when
-    /// the select is the body of a view of `namespace`. A table of a
-    /// namespace the schema does not know is left out.
+    /// the select is the body of a view of `namespace`. A namespace is named
+    /// by its name. Any other qualifier names a database, as `aux` in
+    /// `aux.t` names an attached database, and since a view only reads its
+    /// own database, that is the root namespace of this schema.
     pub fn referenced_tables_of(
         &self,
         namespace: NamespaceId,
@@ -2990,11 +3108,7 @@ impl Schema {
         for (qualifier, name) in view::referenced_tables(self.ident_rules, select) {
             let table_namespace = match qualifier.as_deref() {
                 None => namespace,
-                Some("main") => NamespaceId::ROOT,
-                Some(qualifier) => match self.namespace_named(qualifier) {
-                    Some(table_namespace) => table_namespace,
-                    None => continue,
-                },
+                Some(qualifier) => self.namespace_named(qualifier).unwrap_or(NamespaceId::ROOT),
             };
             tables.push((table_namespace, name));
         }
@@ -3031,12 +3145,9 @@ impl Schema {
             // A view body names tables by their namespace, so the views wait
             // for the names of the namespaces. No index is on a view: CREATE
             // INDEX refuses views.
-            let pending = self.pending_views.get_or_insert_with(Box::default);
-            pending.view_info.extend(views.view_info);
-            pending.dbsp_state_roots.extend(views.dbsp_state_roots);
-            pending
-                .dbsp_state_index_roots
-                .extend(views.dbsp_state_index_roots);
+            self.pending_views
+                .get_or_insert_with(Box::default)
+                .append(views)?;
             self.populate_indices(
                 &**dialect,
                 syms,
@@ -3680,8 +3791,8 @@ impl Schema {
     /// Adds the view of the `sqlite_schema` row with the name `name` and the root page
     /// `root_page`. `sql` is the text of the row, which the view keeps. `statement` is
     /// the statement that the catalog read from it, or None if the text gives no
-    /// statement. A materialized view, and a view that waits for the names of the
-    /// namespaces, goes to `unbuilt`.
+    /// statement. The view goes to `unbuilt`, and the load builds it after it reads
+    /// all rows.
     pub(crate) fn add_stored_view(
         &mut self,
         name: &str,
@@ -3712,42 +3823,26 @@ impl Schema {
                 .insert(view_name);
             return Ok(());
         };
-        match statement {
-            Stmt::CreateMaterializedView { .. } => {
-                // The view is built in a later pass, when the
-                // root pages of its hidden state tables are known.
-                // Its key is the row's name, namespace and all,
-                // normalized as the keys of its state tables are:
-                // the row keeps the case that CREATE gave the name.
-                unbuilt.views.view_info.insert(
-                    normalize_ident(rules, name),
-                    (namespace, sql.to_string(), root_page),
-                );
-            }
-            Stmt::CreateView {
-                view_name: _,
-                columns: column_names,
-                select,
-                ..
-            } => {
-                if !self.namespace_names_loaded {
-                    // Normalized like the key of a materialized
-                    // view, so the dependencies of views match.
-                    unbuilt.views.view_info.insert(
-                        normalize_ident(rules, name),
-                        (namespace, sql.to_string(), root_page),
-                    );
-                } else {
-                    self.populate_view(
-                        namespace,
-                        view_name,
-                        sql.to_string(),
-                        &column_names,
-                        select,
-                    )?;
-                }
-            }
-            _ => {}
+        if matches!(
+            statement,
+            Stmt::CreateMaterializedView { .. } | Stmt::CreateView { .. }
+        ) {
+            // The view is built after all rows, in the order of the
+            // dependencies of the views: a table or a view that it
+            // reads can have a later row, as after DROP TABLE and
+            // CREATE TABLE of the table. A materialized view also
+            // needs the root pages of its hidden state tables. The key
+            // is the row's name, namespace and all, normalized as the
+            // keys of the state tables are: the row keeps the case
+            // that CREATE gave the name.
+            unbuilt.views.add_row(
+                normalize_ident(rules, name),
+                namespace,
+                &view_name,
+                sql,
+                statement,
+                root_page,
+            )?;
         }
         Ok(())
     }
@@ -4552,15 +4647,20 @@ impl Schema {
 /// Orders `nodes` so that each node comes before the nodes that
 /// `dependents_of` returns for it. Among the nodes that can come next, the
 /// smallest comes first, so the order does not depend on the order of a hash
-/// set. A dependent that is not in `nodes` is ignored. None when the
-/// dependencies have a cycle.
+/// set. A dependent that is not in `nodes` is ignored. When no node can come
+/// next, each node that is left is in a cycle or depends on one. Then the
+/// smallest of them that `may_break` accepts comes next, before the nodes
+/// that it depends on. None when `may_break` accepts none of them.
 fn dependency_order<I>(
     nodes: &HashSet<String>,
     dependents_of: impl Fn(&str) -> I,
+    may_break: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<String>>, TryReserveError>
 where
     I: IntoIterator<Item = String>,
 {
+    // The number of dependencies of each node that are not in `order` yet.
+    // A node leaves the map when it goes into `order`.
     let mut indegree = nodes
         .iter()
         .map(|node| (node.clone(), 0usize))
@@ -4577,17 +4677,34 @@ where
         .filter_map(|(node, degree)| (*degree == 0).then_some(node.clone()))
         .collect::<std::collections::BTreeSet<_>>();
     let mut order = Vec::try_with_capacity_ext(nodes.len())?;
-    while let Some(node) = ready.pop_first() {
-        for dependent in dependents_of(&node) {
-            let Some(degree) = indegree.get_mut(&dependent) else {
-                continue;
-            };
-            *degree -= 1;
-            if *degree == 0 {
-                ready.insert(dependent);
+    loop {
+        while let Some(node) = ready.pop_first() {
+            indegree.remove(&node);
+            for dependent in dependents_of(&node) {
+                let Some(degree) = indegree.get_mut(&dependent) else {
+                    continue;
+                };
+                // A node that a broken cycle made ready has no count left.
+                if *degree > 0 {
+                    *degree -= 1;
+                    if *degree == 0 {
+                        ready.insert(dependent);
+                    }
+                }
             }
+            order.push(node);
         }
-        order.push(node);
+        // The nodes that are left are in a cycle or depend on one.
+        let Some(next) = indegree
+            .keys()
+            .filter(|node| may_break(node))
+            .min()
+            .cloned()
+        else {
+            break;
+        };
+        indegree.insert(next.clone(), 0);
+        ready.insert(next);
     }
     Ok((order.len() == nodes.len()).then_some(order))
 }
@@ -8714,19 +8831,16 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialect::cannot_parse::DialectThatCannotParse;
 
     #[test]
     fn persisted_materialized_views_are_loaded_in_dependency_order() {
-        let (views, dialect) = stored_views_selecting_from(&[
+        let views = stored_views_selecting_from(&[
             ("third", "second", 5),
             ("first", "base", 3),
             ("second", "first", 4),
         ]);
 
-        let ordered = Schema::new()
-            .order_persisted_views(&dialect, views)
-            .unwrap();
+        let ordered = Schema::new().order_persisted_views(views).unwrap();
         assert_eq!(
             ordered
                 .into_iter()
@@ -8738,32 +8852,15 @@ mod tests {
 
     #[test]
     fn ordinary_and_materialized_views_share_dependency_order() {
-        let (views, mut dialect) = stored_views_selecting_from(&[
+        let mut views = stored_views_selecting_from(&[
             ("third", "second", 0),
             ("first", "base", 0),
             ("second", "first", 4),
         ]);
-        for index in [0, 1] {
-            let Stmt::CreateMaterializedView {
-                view_name,
-                columns,
-                select,
-                ..
-            } = dialect.views[index].1.clone()
-            else {
-                unreachable!()
-            };
-            dialect.views[index].1 = Stmt::CreateView {
-                temporary: false,
-                if_not_exists: false,
-                view_name,
-                columns,
-                select,
-            };
+        for name in ["third", "first"] {
+            make_ordinary(views.get_mut(name).unwrap());
         }
-        let ordered = Schema::new()
-            .order_persisted_views(&dialect, views)
-            .unwrap();
+        let ordered = Schema::new().order_persisted_views(views).unwrap();
         assert_eq!(
             ordered
                 .into_iter()
@@ -8775,36 +8872,77 @@ mod tests {
 
     #[test]
     fn persisted_materialized_view_cycle_is_corrupt() {
-        let (views, dialect) = stored_views_selecting_from(&[
+        let views = stored_views_selecting_from(&[
             ("left_view", "right_view", 3),
             ("right_view", "left_view", 4),
         ]);
 
-        let error = Schema::new()
-            .order_persisted_views(&dialect, views)
-            .unwrap_err();
+        let error = Schema::new().order_persisted_views(views).unwrap_err();
         assert!(matches!(error, LimboError::Corrupt(_)));
     }
 
+    /// As SQLite does, a schema keeps ordinary views that read each other in
+    /// a cycle. The order breaks the cycle at its smallest view, and a view
+    /// that reads the cycle comes after it.
+    #[test]
+    fn persisted_ordinary_view_cycle_is_broken() {
+        let mut views = stored_views_selecting_from(&[
+            ("left_view", "right_view", 0),
+            ("right_view", "left_view", 0),
+            ("reader", "right_view", 0),
+        ]);
+        for view in views.values_mut() {
+            make_ordinary(view);
+        }
+        let ordered = Schema::new().order_persisted_views(views).unwrap();
+        assert_eq!(
+            ordered
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<std::vec::Vec<_>>(),
+            vec!["left_view", "right_view", "reader"]
+        );
+    }
+
     /// Materialized views as stored in `sqlite_schema`, given as
-    /// `(view, table it selects every row of, root page)`, and a dialect
-    /// that reads their SQL.
-    fn stored_views_selecting_from(
-        views: &[(&str, &str, i64)],
-    ) -> (HashMap<String, StoredView>, StoredViewsDialect) {
+    /// `(view, table it selects every row of, root page)`.
+    fn stored_views_selecting_from(views: &[(&str, &str, i64)]) -> HashMap<String, StoredView> {
         let mut stored = HashMap::default();
-        let mut dialect = StoredViewsDialect { views: vec![] };
         for &(view, table, root_page) in views {
-            let sql = format!("CREATE MATERIALIZED VIEW {view} AS SELECT * FROM {table}");
             stored.insert(
                 view.to_string(),
-                (NamespaceId::ROOT, sql.clone(), root_page),
+                StoredView {
+                    namespace: NamespaceId::ROOT,
+                    name: view.to_string(),
+                    row: stored.len(),
+                    sql: format!("CREATE MATERIALIZED VIEW {view} AS SELECT * FROM {table}"),
+                    statement: create_materialized_view_selecting_from(view, table),
+                    root_page,
+                },
             );
-            dialect
-                .views
-                .push((sql, create_materialized_view_selecting_from(view, table)));
         }
-        (stored, dialect)
+        stored
+    }
+
+    /// Makes `view`, a view of [stored_views_selecting_from], an ordinary
+    /// view.
+    fn make_ordinary(view: &mut StoredView) {
+        let Stmt::CreateMaterializedView {
+            view_name,
+            columns,
+            select,
+            ..
+        } = view.statement.clone()
+        else {
+            unreachable!("stored_views_selecting_from gives materialized views")
+        };
+        view.statement = Stmt::CreateView {
+            temporary: false,
+            if_not_exists: false,
+            view_name,
+            columns,
+            select,
+        };
     }
 
     /// `CREATE MATERIALIZED VIEW <view> AS SELECT * FROM <table>`
@@ -8833,30 +8971,6 @@ mod tests {
                 order_by: std::vec![],
                 limit: None,
             },
-        }
-    }
-
-    /// A dialect that reads only the SQL of the views it holds, each given
-    /// with the statement it reads as.
-    struct StoredViewsDialect {
-        views: Vec<(String, Stmt)>,
-    }
-
-    #[turso_macros::delegate(to = DialectThatCannotParse)]
-    impl crate::dialect::Dialect for StoredViewsDialect {
-        fn name(&self) -> &'static str {
-            "stored-views"
-        }
-
-        fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-            self.parse_internal(sql)
-        }
-
-        fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-            match self.views.iter().find(|(view_sql, _)| view_sql == sql) {
-                Some((_, stmt)) => Ok((Some(Cmd::Stmt(stmt.clone())), sql.len())),
-                None => DialectThatCannotParse.parse_internal(sql),
-            }
         }
     }
 
