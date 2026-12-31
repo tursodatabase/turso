@@ -32,7 +32,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
-use turso_core::{DependentObject, NamespaceId, NamespaceRef};
+use turso_core::{NamespaceId, NamespaceRef};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::errcodes::{
     ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -3845,15 +3845,9 @@ fn namespace_with_relation(
 fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool) -> Vec<Relation> {
     let mut order: Vec<Relation> = Vec::new();
     for relation in relations {
-        for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
-            let view = match dependent.object {
-                DependentObject::View { namespace, name } => (namespace, name),
-                // A foreign key that references a dropped table is not
-                // dropped. It refuses the DROP of that table, also with
-                // CASCADE.
-                DependentObject::ForeignKey { .. } => continue,
-            };
-
+        // A foreign key that references a dropped table is not dropped. It refuses the DROP of
+        // that table, also with CASCADE.
+        for view in crate::catalog::views_reading(schema, relation.0, &relation.1) {
             if (with_dependents || relations.contains(&view)) && !order.contains(&view) {
                 order.push(view);
             }

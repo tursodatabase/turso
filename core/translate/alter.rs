@@ -620,10 +620,6 @@ pub(super) fn translate_alter_table(
                 LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
 
-            // The objects that depend on the column give the error of PostgreSQL, which names
-            // all of them: a foreign key of another table, a generated column and a policy.
-            // This check must come before the refusals below, which have another error for
-            // the same column.
             let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
             let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
             let owned_sequences = if database_id == crate::MAIN_DB_ID {
@@ -636,34 +632,17 @@ pub(super) fn translate_alter_table(
             } else {
                 Vec::new()
             };
-            let dropped = crate::dialect::DroppedRelation::Column {
-                table: &table_name_norm,
-                column: &col_normalized,
-            };
-            connection.dialect().checks().check_drop_of_used_relation(
+            // The dialect names each object that needs the column, such as a foreign key of another
+            // table. This check must come before the refusals below, which have another error for
+            // the same column.
+            connection.dialect().checks().check_removal(
                 connection,
                 namespace,
-                dropped,
-                &|| {
-                    let sequences = &owned_sequences;
-                    schema::refuse_drop_of_used_sequences(
-                        resolver, connection, namespace, sequences, dropped,
-                    )
+                crate::dialect::Removal::Column {
+                    table: &table_name_norm,
+                    column: &col_normalized,
                 },
             )?;
-
-            // PostgreSQL can drop the only column of a table, but the dialect can refuse to
-            // drop a column that a foreign key references. That refusal must come before the
-            // refusal below.
-            resolver.with_schema(database_id, |schema| {
-                connection.dialect().checks().check_column_removal(
-                    connection,
-                    schema,
-                    namespace.id,
-                    &btree,
-                    dropped_index,
-                )
-            })?;
 
             // Core's error for a column that it cannot remove from the table.
             let refuse_drop = |reason: DropOfColumnReason<'_>| {

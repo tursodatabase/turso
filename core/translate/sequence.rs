@@ -1372,16 +1372,19 @@ pub(super) fn translate_drop_sequence(
             name: normalized_name,
         });
     };
-    let dropped = crate::dialect::DroppedRelation::Sequence(&normalized_name);
-    let sequences = std::slice::from_ref(&normalized_name);
-    connection.dialect().checks().check_drop_of_used_relation(
+    connection.dialect().checks().check_removal(
         connection,
         namespace,
-        dropped,
-        &|| {
-            schema::refuse_drop_of_used_sequences(
-                resolver, connection, namespace, sequences, dropped,
-            )
+        crate::dialect::Removal::Sequence {
+            name: &normalized_name,
+            check_calls: &|| {
+                schema::refuse_drop_of_called_sequence(
+                    resolver,
+                    connection,
+                    namespace,
+                    &normalized_name,
+                )
+            },
         },
     )?;
     let database_id = namespace.database_id;

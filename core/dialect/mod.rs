@@ -38,12 +38,12 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, BoundExpressions,
     Catalog, CatalogApply, CatalogCmd, CatalogEffect, ChangeColumn, CmdContext, CmdOrigin,
     CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger,
-    CreateView, CreateVirtualTable, Dependent, DependentObject, DropColumn, DropIndex, DropSchema,
-    DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn,
-    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression,
-    StateRows, StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
+    CreateView, CreateVirtualTable, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression, StateRows, StoredSchema,
+    StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use checks::{DialectChecks, Removal, RowCountColumn};
 pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
@@ -364,32 +364,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// Example: `INSERT INTO t (nope) VALUES (1)` is "table t has no column named nope" in
     /// SQLite and 42703 `column "nope" of relation "t" does not exist` in PostgreSQL.
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError;
-
-    /// The name that a message gives the relation `name` of `namespace`.
-    fn relation_name_in_messages(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> String;
-
-    /// The objects that depend on the table or view `name` of `namespace`,
-    /// directly or through other objects, which DROP without CASCADE refuses
-    /// to leave without it: views and the foreign keys of other tables. Each
-    /// object comes before the objects that it depends on, so they can be
-    /// dropped in this order.
-    ///
-    /// SQLite records no dependencies: it drops the relation, a view that
-    /// reads it fails when it is read, and its foreign keys are handled as
-    /// for a `DELETE` of every row
-    /// ([ForeignKeyFacts::table_removal_runs_actions]).
-    fn relation_dependents(
-        &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Vec<Dependent>;
 
     /// Whether `name` is a relation of the namespace that
     /// [SchemaFacts::catalog_namespace_name] names. The engine's tables of the root namespace,
