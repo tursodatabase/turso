@@ -4128,6 +4128,68 @@ mod tests {
         }
     }
 
+    /// As in SQLite, a function that the application registers replaces a
+    /// built-in function with the same name for the same number of arguments.
+    /// The built-in function stays for the other numbers of arguments.
+    #[test]
+    fn user_function_replaces_builtin_function() {
+        unsafe extern "C" fn forty_two(
+            ctx: *mut libc::c_void,
+            _argc: i32,
+            _argv: *mut *mut libc::c_void,
+        ) {
+            sqlite3_result_int64(ctx, 42);
+        }
+        unsafe extern "C" fn seven(
+            ctx: *mut libc::c_void,
+            _argc: i32,
+            _argv: *mut *mut libc::c_void,
+        ) {
+            sqlite3_result_int64(ctx, 7);
+        }
+
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            for (name, arg_count, func) in [
+                (c"abs", 1, forty_two as unsafe extern "C" fn(_, _, _)),
+                (c"length", 2, seven),
+            ] {
+                assert_eq!(
+                    sqlite3_create_function_v2(
+                        db,
+                        name.as_ptr(),
+                        arg_count,
+                        SQLITE_UTF8,
+                        ptr::null_mut(),
+                        Some(func),
+                        None,
+                        None,
+                        None,
+                    ),
+                    SQLITE_OK
+                );
+            }
+
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT abs(-1), length('abc'), length('a', 'b'), ABS(-5)".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            let row: Vec<i64> = (0..4).map(|i| sqlite3_column_int64(stmt, i)).collect();
+            assert_eq!(row, [42, 3, 7, 42]);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
     #[test]
     fn test_sqlite3_stricmp_and_strnicmp() {
         unsafe {
