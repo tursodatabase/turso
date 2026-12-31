@@ -418,6 +418,8 @@ SELECT * FROM employees ORDER BY salary DESC LIMIT 10 OFFSET 20;
 Always use ORDER BY with LIMIT and OFFSET. Without ORDER BY, the set of rows skipped or returned is arbitrary.
 </Info>
 
+As in SQLite, LIMIT and OFFSET name no column. When double-quoted strings are on (`.dbconfig dqs_dml on`, the default), a name in double quotes there is a string, as `"10"` in `LIMIT "10"`. When they are off, such a name fails with `no such column`.
+
 In the PostgreSQL frontend, a LIMIT or OFFSET that names a column of the query's own tables fails with 42P10, as in PostgreSQL. A column of an enclosing query fails with 0A000 (not supported), but PostgreSQL accepts it.
 
 ```sql
