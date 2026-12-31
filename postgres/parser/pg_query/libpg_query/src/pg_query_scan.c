@@ -153,6 +153,8 @@ PgQueryScanResult pg_query_scan(const char* input)
     error->context   = NULL;
     error->lineno    = error_data->lineno;
     error->cursorpos = error_data->cursorpos;
+    error->sqlerrcode = error_data->sqlerrcode;
+    error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
     result.error = error;
     FlushErrorState();
@@ -214,6 +216,8 @@ PgQueryScanTokensResult pg_query_scan_tokens(const char* input)
     error->context   = NULL;
     error->lineno    = error_data->lineno;
     error->cursorpos = error_data->cursorpos;
+    error->sqlerrcode = error_data->sqlerrcode;
+    error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
     result.error = error;
     FlushErrorState();

@@ -38,7 +38,6 @@ pub const ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION: SqlState = SqlState::new(
 pub const ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION: SqlState = SqlState::new("2201G");
 pub const ERRCODE_INVALID_DATETIME_FORMAT: SqlState = SqlState::new("22007");
 pub const ERRCODE_INVALID_ESCAPE_SEQUENCE: SqlState = SqlState::new("22025");
-pub const ERRCODE_NONSTANDARD_USE_OF_ESCAPE_CHARACTER: SqlState = SqlState::new("22P06");
 pub const ERRCODE_INVALID_PARAMETER_VALUE: SqlState = SqlState::new("22023");
 pub const ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE: SqlState = SqlState::new("22013");
 pub const ERRCODE_INVALID_REGULAR_EXPRESSION: SqlState = SqlState::new("2201B");

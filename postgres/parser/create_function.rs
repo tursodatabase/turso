@@ -10,8 +10,7 @@
 use crate::cmdtag::CommandTag;
 use crate::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
-    ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_TOO_MANY_ARGUMENTS, ERRCODE_UNDEFINED_OBJECT,
 };
 use crate::names::extract_key_columns;
 use crate::pg_query;
@@ -337,15 +336,7 @@ fn function_body<'a>(
 }
 
 fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
-    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
-        ParseError::sqlstate(
-            ERRCODE_SYNTAX_ERROR,
-            match error {
-                pg_query::Error::Parse(message) => message,
-                error => error.to_string(),
-            },
-        )
-    })
+    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(crate::parse_error)
 }
 
 /// Rejects a body that is not a single query.

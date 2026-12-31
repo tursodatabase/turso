@@ -4077,6 +4077,31 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     }
 }
 
+/// A parse error keeps the HINT of PostgreSQL (PG 18.7).
+#[test]
+fn parse_errors_have_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    for (sql, sqlstate, hint) in [
+        (
+            r"SELECT U&'\zz'",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+        (
+            r"SELECT E'\u12'",
+            "22025",
+            r"Unicode escapes must be \uXXXX or \UXXXXXXXX.",
+        ),
+    ] {
+        let error = exec_err(&conn, sql);
+        assert_eq!(
+            (error.sqlstate.as_str(), error.hint.as_deref()),
+            (sqlstate, Some(hint)),
+            "{sql}"
+        );
+    }
+}
+
 /// Core reserves the sqlite_ and __turso_ prefixes. PostgreSQL accepts them, so tursopg
 /// fails with 0A000.
 #[test]

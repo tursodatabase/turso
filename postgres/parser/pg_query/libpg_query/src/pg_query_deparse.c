@@ -78,6 +78,8 @@ pg_query_deparse_protobuf_opts(PgQueryProtobuf parse_tree, PostgresDeparseOpts o
 		error->context = NULL;
 		error->lineno = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();
