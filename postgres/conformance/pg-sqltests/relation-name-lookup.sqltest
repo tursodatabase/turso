@@ -453,6 +453,62 @@ test drop-policy-on-an-index-of-another-role-checks-the-kind {
 expect error {
 }
 
+# pg_catalog comes first when the search path does not list it. The name of a catalog table
+# then means that table, not an index of a schema on the search path.
+test lock-table-of-a-catalog-table-goes-past-an-index-of-the-same-name {
+    CREATE SCHEMA rn_lcat;
+    CREATE TABLE rn_lcat.rn_lcat_t (i int);
+    CREATE INDEX pg_class ON rn_lcat.rn_lcat_t (i);
+    SET search_path TO rn_lcat;
+    BEGIN;
+    LOCK TABLE pg_class IN ACCESS SHARE MODE;
+    COMMIT;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+# A role without USAGE on the schema learns that before the kind of the relation.
+test drop-table-of-an-index-in-a-schema-without-usage-is-denied {
+    CREATE SCHEMA rn_dnu;
+    CREATE TABLE rn_dnu.rn_dnu_t (i int);
+    CREATE INDEX rn_dnu_x ON rn_dnu.rn_dnu_t (i);
+    CREATE ROLE rn_dnu_role;
+    SET ROLE rn_dnu_role;
+    DROP TABLE rn_dnu.rn_dnu_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema rn_dnu
+}
+
+test drop-table-if-exists-of-a-sequence-in-a-schema-without-usage-is-denied {
+    CREATE SCHEMA rn_dnq;
+    CREATE SEQUENCE rn_dnq.rn_dnq_s;
+    CREATE ROLE rn_dnq_role;
+    SET ROLE rn_dnq_role;
+    DROP TABLE IF EXISTS rn_dnq.rn_dnq_s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema rn_dnq
+}
+
+test lock-table-takes-the-first-relation-on-the-search-path {
+    CREATE SCHEMA rn_lock_a;
+    CREATE SCHEMA rn_lock_b;
+    CREATE TABLE rn_lock_a.rn_lock_t (i int);
+    CREATE INDEX rn_lock_x ON rn_lock_a.rn_lock_t (i);
+    CREATE TABLE rn_lock_b.rn_lock_x (i int);
+    SET search_path TO rn_lock_a, rn_lock_b;
+    BEGIN;
+    LOCK TABLE rn_lock_x IN ACCESS SHARE MODE;
+}
+@sqlstate 42809
+expect error {
+}
+
 # The lookup of COPY, LOCK TABLE and DROP TABLE finds a relation of any kind for a name
 # with a schema too.
 test drop-table-if-exists-of-an-index-with-a-schema-is-rejected {
@@ -460,6 +516,14 @@ test drop-table-if-exists-of-an-index-with-a-schema-is-rejected {
     CREATE TABLE rn_qdt_a.rn_qdt_t (i int);
     CREATE INDEX rn_qdt_x ON rn_qdt_a.rn_qdt_t (i);
     DROP TABLE IF EXISTS rn_qdt_a.rn_qdt_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test drop-table-if-exists-of-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sdt_s;
+    DROP TABLE IF EXISTS rn_sdt_s;
 }
 @sqlstate 42809
 expect error {
@@ -589,4 +653,15 @@ test drop-index-does-not-pass-the-index-of-a-primary-key {
 }
 @sqlstate 0A000
 expect error {
+}
+
+# The statement of the first name fails first, as in PostgreSQL.
+test drop-table-reports-a-missing-name-before-an-index-that-comes-later {
+    CREATE TABLE rn_miss_t (i int);
+    CREATE INDEX rn_miss_x ON rn_miss_t (i);
+    DROP TABLE rn_miss_none, rn_miss_x;
+}
+@sqlstate 42P01
+expect error {
+    rn_miss_none
 }
