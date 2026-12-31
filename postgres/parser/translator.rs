@@ -8389,6 +8389,7 @@ pub enum PgCommentObject {
         column: String,
     },
     Schema(String),
+    Extension(String),
     Function(PgFunctionTarget),
     /// A kind of object whose comments are not stored, named as the
     /// statement names it, such as `TYPE`.
@@ -8443,6 +8444,9 @@ fn try_extract_comment_on(parse_result: &ParseResult) -> Option<PgCommentOnStmt>
             }
         }
         (None, Some(ObjectType::ObjectSchema), [schema]) => PgCommentObject::Schema(schema.clone()),
+        (None, Some(ObjectType::ObjectExtension), [name]) => {
+            PgCommentObject::Extension(name.clone())
+        }
         (None, Some(ObjectType::ObjectFunction), [_] | [_, _]) => {
             let Some(pg_query::NodeEnum::ObjectWithArgs(function)) =
                 comment.object.as_ref().and_then(|node| node.node.as_ref())
@@ -8460,7 +8464,6 @@ fn try_extract_comment_on(parse_result: &ParseResult) -> Option<PgCommentOnStmt>
             Some(ObjectType::ObjectFunction) => "FUNCTION",
             Some(ObjectType::ObjectTabconstraint | ObjectType::ObjectDomconstraint) => "CONSTRAINT",
             Some(ObjectType::ObjectDatabase) => "DATABASE",
-            Some(ObjectType::ObjectExtension) => "EXTENSION",
             Some(ObjectType::ObjectRole) => "ROLE",
             Some(ObjectType::ObjectTrigger) => "TRIGGER",
             Some(ObjectType::ObjectPolicy) => "POLICY",
@@ -11787,6 +11790,10 @@ mod tests {
             (
                 "COMMENT ON SCHEMA sc IS 'x'",
                 PgCommentObject::Schema("sc".to_string()),
+            ),
+            (
+                "COMMENT ON EXTENSION pgcrypto IS 'x'",
+                PgCommentObject::Extension("pgcrypto".to_string()),
             ),
             (
                 "COMMENT ON CONSTRAINT c ON t IS 'x'",

@@ -482,6 +482,8 @@ SELECT gen_random_bytes(8);
   `public.uuid_nil()`. A table, a generated column, an index and a policy keep the schema. A
   default of a table fails the same way when an SQL function that it calls has a body with such
   a call.
+- `COMMENT ON EXTENSION name IS 'text'` sets the comment of an installed extension, as `pg_dump`
+  writes it. `COMMENT ON EXTENSION plpgsql` fails with `0A000`.
 
 ### `DROP EXTENSION` — remove an extension
 

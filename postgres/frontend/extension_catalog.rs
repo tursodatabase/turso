@@ -247,11 +247,7 @@ fn emit_drop_extension(
                 // skipping`. The frontend sends no notices.
                 continue;
             }
-            return Err(sqlstate_error(
-                ERRCODE_UNDEFINED_OBJECT,
-                format!("extension \"{name}\" does not exist"),
-                None,
-            ));
+            return Err(undefined_extension(name));
         };
         if dropped.iter().any(|other| other.oid == installed.oid) {
             continue;
@@ -321,6 +317,32 @@ fn emit_drop_extension(
     }
     emit_catalog_apply(program, ExtensionsDropped { oids }, vec![]);
     Ok(())
+}
+
+/// The oid of the extension that a COMMENT ON statement names.
+pub(crate) fn extension_to_comment(
+    conn: &Connection,
+    schema: &Schema,
+    name: &str,
+) -> turso_core::Result<i64> {
+    let installed = schema_state(schema).and_then(|state| state.extensions.get(name).cloned());
+    if let Some(installed) = installed {
+        check_owner(conn, schema, installed.owner, "extension", name)?;
+        return Ok(installed.oid);
+    }
+    PG_EXTENSION
+        .iter()
+        .find(|row| row.extname == name)
+        .map(|row| i64::from(row.oid))
+        .ok_or_else(|| undefined_extension(name))
+}
+
+fn undefined_extension(name: &str) -> LimboError {
+    sqlstate_error(
+        ERRCODE_UNDEFINED_OBJECT,
+        format!("extension \"{name}\" does not exist"),
+        None,
+    )
 }
 
 fn emit_create_extension(

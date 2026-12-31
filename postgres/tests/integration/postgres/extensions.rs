@@ -257,6 +257,25 @@ fn an_extension_survives_a_reopen(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn a_comment_on_an_extension_survives_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE EXTENSION pgcrypto").unwrap();
+    conn.execute("COMMENT ON EXTENSION pgcrypto IS 'kept'")
+        .unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query(
+            &conn,
+            "SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'pgcrypto'"
+        ),
+        [[Value::build_text("kept")]]
+    );
+}
+
+#[turso_macros::test(mvcc)]
 fn another_connection_sees_an_extension_once_it_is_committed(db: TempDatabase) {
     let writer = db.connect_postgres();
     let reader = db.connect_postgres();

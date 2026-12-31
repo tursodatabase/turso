@@ -3,7 +3,7 @@
 //! A row names its object as PostgreSQL does: `objoid` is the oid of the
 //! object, `classoid` the oid of the catalog that lists it, and `objsubid`
 //! the number of a column, 0 for the object itself. Relations, their columns,
-//! schemas and functions have comments. `COMMENT ON` any other kind of object is
+//! schemas, functions and extensions have comments. `COMMENT ON` any other kind of object is
 //! refused.
 //!
 //! `pg_description` is a catalog table (see [`crate::catalog_table`]): a
@@ -237,6 +237,11 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 objsubid: 0,
             })
         }
+        PgCommentObject::Extension(name) => Ok(DescribedObject {
+            objoid: crate::extension_catalog::extension_to_comment(conn, &schema, name)?,
+            classoid: PG_EXTENSION_OID,
+            objsubid: 0,
+        }),
         PgCommentObject::Function(target) => {
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
