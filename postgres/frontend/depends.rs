@@ -47,7 +47,7 @@
 //! A statement that drops a column of a table deletes the rows that name
 //! the column. The other columns keep their numbers ([`AttrNumber`]).
 
-use turso_core::schema::{Column, Schema};
+use turso_core::schema::Schema;
 use turso_core::{
     ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
 };
@@ -357,23 +357,18 @@ pub(crate) fn column_dependencies(
     })
 }
 
-/// The dependencies of the columns `columns` of the table `table_oid` on
-/// their types. Each column comes with its number.
-pub(crate) fn column_type_dependencies<'a>(
+/// The dependencies of the columns of the relation `table_oid` on their types. Each column comes
+/// with its number and its type.
+pub(crate) fn column_type_dependencies(
     table_oid: Oid,
-    columns: impl IntoIterator<Item = (AttrNumber, &'a Column)>,
+    columns: impl IntoIterator<Item = (AttrNumber, ast::TypeId)>,
 ) -> Vec<Dependency> {
     columns
         .into_iter()
-        .map(|(number, column)| {
-            let ty = column
-                .value_type()
-                .expect("the typer gives each column of a PostgreSQL table its type");
-            Dependency {
-                dependent: ObjectAddress::column(table_oid, number),
-                referenced: ObjectAddress::of_type(Oid::Value(i64::from(ty.ty.id.0))),
-                kind: DependencyKind::Normal,
-            }
+        .map(|(number, ty)| Dependency {
+            dependent: ObjectAddress::column(table_oid, number),
+            referenced: ObjectAddress::of_type(Oid::Value(i64::from(ty.0))),
+            kind: DependencyKind::Normal,
         })
         .collect()
 }

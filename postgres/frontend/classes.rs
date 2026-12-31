@@ -1590,7 +1590,17 @@ impl Catalog for PostgresCatalog {
                     depends::emit_dependencies(
                         program,
                         ctx.schema,
-                        depends::column_type_dependencies(Oid::Value(class.oid), [(number, added)]),
+                        depends::column_type_dependencies(
+                            Oid::Value(class.oid),
+                            [(
+                                number,
+                                added
+                                    .value_type()
+                                    .expect("the typer gives each column its type")
+                                    .ty
+                                    .id,
+                            )],
+                        ),
                     )?;
                     // PostgreSQL stores the default before it makes the
                     // NOT NULL constraint.
@@ -2013,21 +2023,16 @@ fn emit_new_table_rows(
     else {
         return Ok(());
     };
-    attributes::emit_new_attributes(
+    let of_types = emit_new_columns(
         program,
         rows.schema,
         table_oid_reg,
-        AttrNumber::FIRST,
         &attributes::table_attributes(btree)?,
     )?;
     let table_address = ObjectAddress::relation(Oid::Register(table_oid_reg));
     // PostgreSQL records no dependency on the access method heap, which
     // is pinned.
     let of_namespace = Dependency::on_schema(table_address, table.namespace);
-    let of_types = depends::column_type_dependencies(
-        Oid::Register(table_oid_reg),
-        columns.numbers().zip(btree.columns()),
-    );
     depends::emit_dependencies(
         program,
         rows.schema,
@@ -2148,6 +2153,24 @@ fn emit_new_table_rows(
         &constraint_keys,
         &not_null_names,
     )
+}
+
+/// Writes the rows of `pg_attribute` of the columns of the new relation whose oid is in `oid_reg`,
+/// and returns the dependencies of the columns on their types.
+fn emit_new_columns(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid_reg: usize,
+    columns: &[attributes::Attribute],
+) -> turso_core::Result<Vec<Dependency>> {
+    attributes::emit_new_attributes(program, schema, oid_reg, AttrNumber::FIRST, columns)?;
+    let numbers = ColumnNumbers::of_new_table(columns.len())?;
+    Ok(depends::column_type_dependencies(
+        Oid::Register(oid_reg),
+        numbers
+            .numbers()
+            .zip(columns.iter().map(|column| column.ty.ty.id)),
+    ))
 }
 
 /// What `pg_index` says about the index of the constraint `set` of `table`.
