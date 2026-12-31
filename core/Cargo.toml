@@ -61,7 +61,7 @@ nanosecond-bench = ["bench"]
 fts = ["dep:tantivy", "dep:tantivy-common", "dep:serde", "dep:serde_json", "dep:crc32fast"]
 codspeed = ["bench"]
 optimizer_params = ["serde", "dep:serde_json"]
-stacker = ["dep:stacker"]
+stacker = ["dep:stacker", "turso_ast/stacker"]
 percentile = []
 simd = ["dep:simsimd"]
 
