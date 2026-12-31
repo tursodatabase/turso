@@ -669,7 +669,12 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
             table(&alter.relation)
         }
         NodeRef::IndexStmt(index) => table(&index.relation),
-        NodeRef::CreatePolicyStmt(policy) => table(&policy.table),
+        // PostgreSQL refuses the clauses before it looks for the table. The translation does it.
+        NodeRef::CreatePolicyStmt(policy)
+            if translator::refused_policy_clause(policy).is_none() =>
+        {
+            table(&policy.table)
+        }
         _ => None,
     }
 }

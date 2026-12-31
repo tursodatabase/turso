@@ -438,6 +438,14 @@ expect error {
     WITH CHECK cannot be applied to SELECT or DELETE
 }
 
+test with-check-on-select-policy-is-rejected-before-the-table-is-looked-up {
+    CREATE POLICY p ON rp_missing_29 FOR SELECT WITH CHECK (true);
+}
+@sqlstate 42601
+expect error {
+    WITH CHECK cannot be applied to SELECT or DELETE
+}
+
 test using-on-insert-policy-is-rejected {
     CREATE TABLE rp_docs_28 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_28 FOR INSERT USING (true);

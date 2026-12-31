@@ -1295,6 +1295,9 @@ impl PostgreSQLTranslator {
                 )))
             }
         };
+        if let Some(message) = refused_policy_clause(policy) {
+            return Err(ParseError::sqlstate(ERRCODE_SYNTAX_ERROR, message));
+        }
         let applied = |condition: &pg_query::protobuf::Node| {
             let mut condition = condition.clone();
             crate::policy_condition::applied_condition(&mut condition)?;
@@ -6682,6 +6685,19 @@ fn role_option_keyword(elem: &pg_query::protobuf::DefElem) -> String {
         keyword.to_string()
     } else {
         format!("NO{keyword}")
+    }
+}
+
+/// PostgreSQL's error for a clause that the command of the policy does not allow (`CreatePolicy`).
+pub(crate) fn refused_policy_clause(
+    policy: &pg_query::protobuf::CreatePolicyStmt,
+) -> Option<&'static str> {
+    match policy.cmd_name.as_str() {
+        "select" | "delete" if policy.with_check.is_some() => {
+            Some("WITH CHECK cannot be applied to SELECT or DELETE")
+        }
+        "insert" if policy.qual.is_some() => Some("only WITH CHECK expression allowed for INSERT"),
+        _ => None,
     }
 }
 
