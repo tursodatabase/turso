@@ -10,6 +10,7 @@ use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
+use crate::storage::sqlite3_ondisk::DatabaseHeader;
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
@@ -1846,20 +1847,16 @@ impl Connection {
         }
     }
 
-    /// Non-blocking variant of [`Self::read_current_schema_cookie`]. The MVCC
+    /// The database header that the current transaction sees. The MVCC
     /// path reads an in-memory header (never yields); the pager path may yield
     /// while reading page 1. Idempotent across re-entry.
-    fn read_current_schema_cookie_nonblock(&self) -> crate::types::IOResultOr<u32> {
-        use crate::types::IOResult;
+    fn read_current_header_nonblock(&self) -> crate::types::IOResultOr<DatabaseHeader> {
         if let Some(mv_store) = self.mv_store().as_ref() {
             let tx_id = self.get_mv_tx_id();
-            let cookie =
-                mv_store.with_header(|header| header.schema_cookie.get(), tx_id.as_ref())?;
-            Ok(crate::types::IOResult::Done(cookie))
+            let header = mv_store.with_header(|header| *header, tx_id.as_ref())?;
+            Ok(crate::types::IOResult::Done(header))
         } else {
-            let pager = self.pager.load();
-            let cookie = crate::return_if_io!(pager.with_header(|header| header.schema_cookie));
-            Ok(crate::types::IOResult::Done(cookie.get()))
+            self.pager.load().with_header(|header| *header)
         }
     }
 
