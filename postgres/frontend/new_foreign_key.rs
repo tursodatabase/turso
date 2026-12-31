@@ -17,7 +17,7 @@ use crate::catalog::{
     catalog_indexes_of, is_catalog_relation_name, is_catalog_view_name, referenced_columns,
     stored_relation_oid,
 };
-use crate::error::{not_supported, sqlstate_error};
+use crate::error::{cannot_open_relation, not_supported, sqlstate_error};
 
 /// [turso_core::DialectChecks::check_new_foreign_key].
 pub(crate) fn check_new_foreign_key(
@@ -134,11 +134,7 @@ fn referenced_table(
             Err(not_a_table())
         }
         // PostgreSQL fails to open an index as a table before it checks the relation kind.
-        Some(RelationKind::Index) => Err(sqlstate_error(
-            ERRCODE_WRONG_OBJECT_TYPE,
-            format!("cannot open relation \"{name}\""),
-            Some("This operation is not supported for indexes.".to_owned()),
-        )),
+        Some(RelationKind::Index) => Err(cannot_open_relation(name, RelationKind::Index)),
         None => Err(sqlstate_error(
             ERRCODE_UNDEFINED_TABLE,
             format!("relation \"{name}\" does not exist"),

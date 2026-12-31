@@ -1,3 +1,4 @@
+use turso_core::schema::RelationKind;
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
     ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
@@ -189,6 +190,23 @@ pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -
         )),
     }
     .encode()
+}
+
+/// PostgreSQL's error when a function that opens a relation of one kind, such as
+/// `table_open` or `sequence_open`, gets `name`, a relation of `kind`.
+pub(crate) fn cannot_open_relation(name: &str, kind: RelationKind) -> LimboError {
+    let kinds = match kind {
+        RelationKind::Table => "tables",
+        RelationKind::View => "views",
+        RelationKind::MaterializedView => "materialized views",
+        RelationKind::Sequence => "sequences",
+        RelationKind::Index => "indexes",
+    };
+    sqlstate_error(
+        ERRCODE_WRONG_OBJECT_TYPE,
+        format!("cannot open relation \"{name}\""),
+        Some(format!("This operation is not supported for {kinds}.")),
+    )
 }
 
 /// The engine error for SQL that `turso_pg_parser` refuses, which keeps the
