@@ -133,7 +133,7 @@ enum MultiIdxBranchAccess {
 /// grouping parentheses at every level.
 ///
 /// For example, `(a OR (b OR c)) OR d` becomes `[a, b, c, d]`.
-fn flatten_or_expr(expr: &ast::Expr) -> Vec<&ast::Expr> {
+pub(super) fn flatten_or_expr(expr: &ast::Expr) -> Vec<&ast::Expr> {
     let expr = crate::translate::expr::unwrap_parens(expr).unwrap_or(expr);
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::Or, rhs) => {
@@ -152,7 +152,7 @@ fn flatten_or_expr(expr: &ast::Expr) -> Vec<&ast::Expr> {
 /// planner has already rewritten into `x >= lo AND x <= hi` keeps the
 /// parentheses it was written with, so `(x BETWEEN lo AND hi) AND y = 1`
 /// arrives here as `(x >= lo AND x <= hi) AND y = 1`.
-fn flatten_and_expr(expr: &ast::Expr) -> Vec<&ast::Expr> {
+pub(super) fn flatten_and_expr(expr: &ast::Expr) -> Vec<&ast::Expr> {
     let expr = crate::translate::expr::unwrap_parens(expr).unwrap_or(expr);
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {

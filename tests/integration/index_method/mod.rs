@@ -4406,6 +4406,38 @@ fn test_fts_join_order_optimization(tmp_db: TempDatabase) {
         .has_length(5);
 }
 
+/// A query with `fts_score` needs the FTS index of its table. The row
+/// estimate of the match term is the same for each plan, so the plan with
+/// the FTS index is also the cheapest plan of a join.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_score_in_join_uses_the_fts_index(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE authors(id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE articles(id INTEGER PRIMARY KEY, body TEXT, author_id INTEGER)")
+        .unwrap();
+    conn.execute("CREATE INDEX fts_articles ON articles USING fts (body)")
+        .unwrap();
+    conn.execute("INSERT INTO authors VALUES (1, 'Alice'), (2, 'Bob')")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO articles VALUES (1, 'a database', 1), (2, 'a garden', 2), (3, 'database database', 2)",
+    )
+    .unwrap();
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT u.name FROM articles a JOIN authors u ON u.id = a.author_id
+         WHERE fts_match(a.body, 'database')
+         ORDER BY fts_score(a.body, 'database') DESC LIMIT 10",
+    );
+    assert_that!(rows)
+        .named("authors of the articles about databases, best match first")
+        .column(0)
+        .contains_exactly([Cell::from("Bob"), Cell::from("Alice")]);
+}
+
 /// Test FTS with multiple joins to verify cost-based optimization works
 /// with more complex join patterns.
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]

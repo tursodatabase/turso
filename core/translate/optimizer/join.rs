@@ -10,6 +10,7 @@ use crate::ast::{Operator, SubqueryType, TableInternalId};
 
 use super::{
     access_method::{add_where_cost, AccessMethod, AccessMethodSearch},
+    cardinality::JoinCardinality,
     constraints::{usable_constraints_for_lhs_mask, TableConstraints},
     cost_params::CostModelParams,
     multi_index::MultiIndexTableWork,
@@ -71,29 +72,13 @@ pub(crate) struct JoinPlanningContext<'a> {
 // This is a safety limit, not a cost tuning parameter.
 const MAX_MATERIALIZED_BUILD_ROWS: f64 = 200_000.0;
 
-/// Estimate how much the remaining `WHERE` terms cut the row count.
+/// Estimate how much the `WHERE` terms cut the row count: the terms that give
+/// a constraint to a table, and for which `include` is true. `selectivity_of`
+/// gives the selectivity of a constraint.
 ///
 /// Some callers skip a term because they need the count before that term runs.
-fn constraint_output_multipliers(
-    planning_context: &JoinPlanningContext,
-    rhs_constraints: &TableConstraints,
-    lhs_mask: &TableMask,
-    rhs_self_mask: TableMask,
-    consumed_where_terms: &BitSet<usize>,
-    skipped_where_terms: &BitSet<usize>,
-) -> f64 {
-    constraint_output_multipliers_for(
-        planning_context,
-        rhs_constraints,
-        lhs_mask,
-        rhs_self_mask,
-        consumed_where_terms,
-        skipped_where_terms,
-        |_| true,
-    )
-}
-
-fn constraint_output_multipliers_for(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn constraint_output_multipliers_for(
     planning_context: &JoinPlanningContext,
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
@@ -101,6 +86,7 @@ fn constraint_output_multipliers_for(
     consumed_where_terms: &BitSet<usize>,
     skipped_where_terms: &BitSet<usize>,
     include: impl Fn(&super::constraints::Constraint) -> bool,
+    selectivity_of: impl Fn(&super::constraints::Constraint) -> f64,
 ) -> f64 {
     let JoinPlanningContext {
         where_clause,
@@ -134,7 +120,7 @@ fn constraint_output_multipliers_for(
             && !where_clause[constraint.where_clause_pos.0].consumed
             && include(constraint)
     }) {
-        multiplier *= constraint.selectivity;
+        multiplier *= selectivity_of(constraint);
 
         let dominated_col = constraint.table_col_pos;
         let is_lower = matches!(
@@ -157,42 +143,28 @@ fn constraint_output_multipliers_for(
     multiplier
 }
 
-/// Return the row count after one table and its ready filters.
-fn rows_after_join(
+/// The number of rows that the outer join of `rhs_table` gives for each row
+/// of the join of the tables of `lhs_mask`.
+///
+/// `rows_before_on_terms` is the number of rows of the table that match an
+/// input row before the ON terms of the join, except for the terms of
+/// `consumed_where_terms`: this number has their selectivity. The function
+/// uses a constraint of a term that is not an ON term of the join only if
+/// `counts_where_term` is true for it. `selectivity_of` gives the selectivity
+/// of a constraint.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn outer_join_rows_per_input(
     planning_context: &JoinPlanningContext,
-    input_cardinality: f64,
-    method: &AccessMethod,
+    rows_before_on_terms: f64,
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
     rhs_mask: TableMask,
     rhs_table: &JoinedTable,
+    consumed_where_terms: &BitSet<usize>,
+    counts_where_term: impl Fn(&super::constraints::Constraint) -> bool,
+    selectivity_of: impl Fn(&super::constraints::Constraint) -> f64 + Copy,
 ) -> f64 {
     let where_clause = planning_context.where_clause;
-    if rhs_table
-        .join_info
-        .as_ref()
-        .is_some_and(|join_info| join_info.is_semi_or_anti())
-    {
-        return input_cardinality;
-    }
-    let is_outer_join = rhs_table
-        .join_info
-        .as_ref()
-        .is_some_and(|join_info| join_info.is_outer());
-    if !is_outer_join {
-        let remaining_filter_selectivity = constraint_output_multipliers(
-            planning_context,
-            rhs_constraints,
-            lhs_mask,
-            rhs_mask,
-            &method.consumed_where_terms,
-            &Default::default(),
-        );
-        return input_cardinality
-            * method.estimated_rows_per_outer_row
-            * remaining_filter_selectivity;
-    }
-
     let is_on_term = |constraint: &super::constraints::Constraint| {
         where_clause[constraint.where_clause_pos.0]
             .origin
@@ -204,11 +176,12 @@ fn rows_after_join(
         rhs_constraints,
         lhs_mask,
         rhs_mask.clone(),
-        &method.consumed_where_terms,
+        consumed_where_terms,
         &Default::default(),
         is_on_term,
+        selectivity_of,
     );
-    let matching_rows_per_input = method.estimated_rows_per_outer_row * on_selectivity;
+    let matching_rows_per_input = rows_before_on_terms * on_selectivity;
     // Statistics give an average match count, but not its distribution.
     // A Poisson model estimates the chance that an input row has no match.
     let unmatched_probability = (-matching_rows_per_input).exp();
@@ -231,9 +204,7 @@ fn rows_after_join(
         })
     };
     let selects_only_unmatched_rows = rhs_constraints.constraints.iter().any(|constraint| {
-        !method
-            .consumed_where_terms
-            .get(constraint.where_clause_pos.0)
+        !consumed_where_terms.get(constraint.where_clause_pos.0)
             && selects_unmatched_rows(constraint)
     });
     let where_selectivity = constraint_output_multipliers_for(
@@ -241,27 +212,30 @@ fn rows_after_join(
         rhs_constraints,
         lhs_mask,
         rhs_mask,
-        &method.consumed_where_terms,
+        consumed_where_terms,
         &Default::default(),
-        |constraint| !is_on_term(constraint) && !selects_unmatched_rows(constraint),
+        |constraint| {
+            !is_on_term(constraint)
+                && !selects_unmatched_rows(constraint)
+                && counts_where_term(constraint)
+        },
+        selectivity_of,
     );
     let rows_per_input = if selects_only_unmatched_rows {
         unmatched_probability
     } else {
         outer_join_rows_per_input
     };
-    input_cardinality * rows_per_input * where_selectivity
+    rows_per_input * where_selectivity
 }
 
 /// Count calls to each subquery when all of its outer tables have been read.
 fn count_subquery_calls_after_join(
     planning_context: &JoinPlanningContext,
+    cardinality: &JoinCardinality,
     prior_tables: &TableMask,
     new_table_number: usize,
-    outer_rows: f64,
     method: &AccessMethod,
-    new_table_constraints: &TableConstraints,
-    new_table_mask: TableMask,
 ) -> Result<SmallVec<[(TableInternalId, f64); 2]>> {
     let JoinPlanningContext {
         table_references,
@@ -272,7 +246,6 @@ fn count_subquery_calls_after_join(
     let mut current_tables = prior_tables.clone();
     current_tables.set(new_table_number)?;
 
-    let rows_before_filters = outer_rows * method.estimated_rows_per_outer_row;
     let mut subquery_calls = SmallVec::new();
 
     for subquery in subqueries.iter().filter(|subquery| subquery.correlated) {
@@ -304,21 +277,23 @@ fn count_subquery_calls_after_join(
             expr_references_subquery_id(&term.expr, subquery.internal_id).then_some(index)
         });
         // A WHERE term cannot cut the call count for a subquery in that term
-        // or in an earlier term. Terms before it may cut the count.
-        let skipped_where_terms: BitSet<usize> = if let Some(first) = first_subquery_term {
-            (first..where_clause.len()).try_collect()?
-        } else {
-            Default::default()
-        };
-        let multiplier = constraint_output_multipliers(
-            planning_context,
-            new_table_constraints,
-            prior_tables,
-            new_table_mask.clone(),
-            &method.consumed_where_terms,
-            &skipped_where_terms,
-        );
-        let rows = rows_before_filters * multiplier;
+        // or in an earlier term. Terms before it may cut the count. Two kinds
+        // of later terms also cut it: the loops of the earlier tables apply
+        // the terms that do not read the new table, and the access method of
+        // the new table applies the terms that it uses before the loop reads
+        // a row.
+        let mut skipped_where_terms = BitSet::default();
+        if let Some(first) = first_subquery_term {
+            for (index, term) in where_clause.iter().enumerate().skip(first) {
+                if !method.consumed_where_terms.get(index)
+                    && table_mask_from_expr(&term.expr, table_references, subqueries)?
+                        .get(new_table_number)
+                {
+                    skipped_where_terms.set(index)?;
+                }
+            }
+        }
+        let rows = cardinality.rows_without(&current_tables, &skipped_where_terms)?;
         subquery_calls.push((subquery.internal_id, rows.max(1.0)));
     }
 
@@ -335,10 +310,10 @@ pub(super) struct CorrelatedSubqueryEstimate {
 /// Count subquery calls for the chosen join plan.
 pub(super) fn count_subquery_calls_for_plan(
     planning_context: &JoinPlanningContext,
+    cardinality: &JoinCardinality,
     plan: &JoinN,
     access_methods: &[AccessMethod],
     constraints: &[TableConstraints],
-    initial_input_cardinality: f64,
 ) -> Result<SmallVec<[CorrelatedSubqueryEstimate; 2]>> {
     let JoinPlanningContext {
         table_references,
@@ -353,20 +328,15 @@ pub(super) fn count_subquery_calls_for_plan(
 
     let mut estimates = SmallVec::<[CorrelatedSubqueryEstimate; 2]>::new();
     let mut prior_tables = TableMask::default();
-    let mut input_cardinality = initial_input_cardinality;
 
     for (loop_index, (table_number, access_method_index)) in plan.data.iter().enumerate() {
         let method = &access_methods[*access_method_index];
-        let mut table_mask = TableMask::default();
-        table_mask.set(*table_number)?;
         let calls = count_subquery_calls_after_join(
             planning_context,
+            cardinality,
             &prior_tables,
             *table_number,
-            input_cardinality,
             method,
-            &constraints[*table_number],
-            table_mask.clone(),
         )?;
         for (subquery_id, calls) in calls {
             let mut estimate = CorrelatedSubqueryEstimate {
@@ -421,15 +391,6 @@ pub(super) fn count_subquery_calls_for_plan(
             }
             estimates.push(estimate);
         }
-        input_cardinality = rows_after_join(
-            planning_context,
-            input_cardinality,
-            method,
-            &constraints[*table_number],
-            &prior_tables,
-            table_mask,
-            &joined_tables[*table_number],
-        );
         prior_tables.set(*table_number)?;
     }
     Ok(estimates)
@@ -470,7 +431,7 @@ pub struct JoinN {
 /// The number of tables for which a [JoinN] keeps its data without a heap
 /// allocation. The join search makes a [JoinN] for each join order that it
 /// tries, and most joins have at most this many tables.
-const JOIN_TABLES_INLINE: usize = 8;
+pub(super) const JOIN_TABLES_INLINE: usize = 8;
 
 struct WhereTermInfo {
     table_mask: TableMask,
@@ -538,6 +499,8 @@ struct JoinSearch<'a, 'p> {
     multi_index_work: &'a [MultiIndexTableWork<'p>],
     where_terms: &'a WhereTermsInfo,
     index_method_candidates: &'a [IndexMethodCandidate],
+    /// The estimate of the rows of each join of the tables.
+    cardinality: &'a JoinCardinality<'a, 'p>,
 }
 
 /// The inputs of a join of the tables of `lhs_mask` with a right table that do
@@ -549,6 +512,9 @@ struct JoinStep<'a> {
     /// The terms that [ready_where_work] gives for these tables and the right
     /// table.
     ready_where: &'a [(usize, usize)],
+    /// The estimate of [JoinCardinality] for the rows of the join of these
+    /// tables and the right table.
+    output_rows: f64,
 }
 
 /// Join n-1 tables with the n'th table, which is the last table of `join_order`.
@@ -586,6 +552,7 @@ fn join_lhs_and_rhs(
         multi_index_work,
         where_terms,
         index_method_candidates,
+        cardinality,
     } = *search;
     let JoinPlanningContext {
         table_references,
@@ -597,6 +564,7 @@ fn join_lhs_and_rhs(
     let JoinStep {
         lhs_mask,
         ready_where,
+        output_rows,
     } = step;
     // The input cardinality for this join is the output cardinality of the previous join.
     // For example, in a 2-way join, if the left table has 1000 rows, and the right table will return 2 rows for each of the left table's rows,
@@ -644,22 +612,11 @@ fn join_lhs_and_rhs(
         params,
     );
 
-    // Reuse for hash cost and output cardinality computation
-    // Self-constraints are conditions comparing columns within the same table
-    // (e.g., t.col1 < t.col2). Include them in selectivity since they filter rows.
-    let rhs_self_mask = {
-        let mut m = TableMask::default();
-        m.set(rhs_table_number)?;
-        m
-    };
-
     let has_join_constraint = lhs.is_some()
         && tables_are_connected(lhs_mask, rhs_table_number, &where_terms.table_connections);
     if lhs.is_some() && !has_join_constraint {
-        let rhs_self_constraint_selectivity =
-            build_self_constraint_selectivity(rhs_constraints, rhs_table_number);
         // Penalize cross products so we don't introduce a table before it can join.
-        let effective_rhs_rows = (*rhs_base_rows) * rhs_self_constraint_selectivity;
+        let effective_rhs_rows = cardinality.rows_of_table(rhs_table_number)?;
         let cross_cost = (input_cardinality) * effective_rhs_rows;
         best_access_method.cost = best_access_method.cost + Cost(cross_cost);
     }
@@ -763,9 +720,10 @@ fn join_lhs_and_rhs(
                 .get(build_table_idx)
                 .copied()
                 .unwrap_or_else(|| RowCountEstimate::hardcoded_fallback(params));
-            let build_self_selectivity =
-                build_self_constraint_selectivity(build_constraints, build_table_idx);
-            let build_cardinality = (*build_base_rows) * build_self_selectivity;
+            // The estimate of a join has the rows of the build table that its
+            // own conditions keep. With this number, the cost of the hash join
+            // and the cost of the other access methods count the same rows.
+            let build_cardinality = cardinality.rows_of_table(build_table_idx)?;
             let probe_cardinality = *rhs_base_rows;
 
             let prior_mask = {
@@ -1179,31 +1137,8 @@ fn join_lhs_and_rhs(
     if cost < cost_upper_bound && cost >= replace_cost {
         return Ok(None);
     }
-    // ============================================================================
-    // OUTPUT CARDINALITY CALCULATION
-    // ============================================================================
-    //
-    // Formula: output_rows = input_rows × rows_from_access_path × remaining_filter_selectivity.
-    //
-    // Each access method provides its own per-outer-row row estimate for:
-    // - full BTree scans and full index scans
-    // - rowid seeks
-    // - ordinary secondary-index seeks
-    // - multi-index OR/AND scans
-    // - index-method access such as FTS
-    //
-    // Join planning only applies the selectivity of WHERE terms that the chosen
-    // access path did not already consume.
-    //
-    let output_cardinality = rows_after_join(
-        planning_context,
-        input_cardinality,
-        &best_access_method,
-        rhs_constraints,
-        lhs_mask,
-        rhs_self_mask,
-        &joined_tables[rhs_table_number],
-    );
+    // The rows of a join do not depend on the access methods of its plan.
+    let output_cardinality = output_rows;
 
     access_methods_arena.push(best_access_method);
 
@@ -1339,30 +1274,6 @@ fn build_prior_constraint_selectivity(
     selectivity.clamp(0.0, 1.0)
 }
 
-/// Estimates selectivity from build-side constraints that reference only the build table.
-fn build_self_constraint_selectivity(
-    build_constraints: &TableConstraints,
-    build_table_idx: usize,
-) -> f64 {
-    let build_only_mask: TableMask = [build_table_idx]
-        .into_iter()
-        .try_collect()
-        .expect("does not heap allocate with just a single value");
-    let mut selectivity = 1.0;
-    let mut saw_constraint = false;
-    for constraint in build_constraints.constraints.iter() {
-        if !build_only_mask.contains_all_set_bits_of(&constraint.lhs_mask) {
-            continue;
-        }
-        selectivity *= constraint.selectivity;
-        saw_constraint = true;
-    }
-    if !saw_constraint {
-        return 1.0;
-    }
-    selectivity.clamp(0.0, 1.0)
-}
-
 /// The result of [compute_best_join_order].
 #[derive(Debug)]
 pub(super) struct BestJoinOrderResult {
@@ -1393,33 +1304,45 @@ fn compute_best_join_order<'a>(
     schema: &Schema,
     resolver: &Resolver,
 ) -> Result<Option<BestJoinOrderResult>> {
+    let planning_context = JoinPlanningContext {
+        maybe_order_target,
+        cost_limit: None,
+        allow_automatic_index: resolver.automatic_index,
+        resolver,
+        schema,
+        analyze_stats,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+    };
+    let cardinality = JoinCardinality::new(
+        planning_context,
+        joined_tables,
+        constraints,
+        base_table_rows,
+        index_method_candidates,
+        initial_input_cardinality,
+    )?;
     compute_best_join_order_with_context(
         joined_tables,
         initial_input_cardinality,
-        JoinPlanningContext {
-            maybe_order_target,
-            cost_limit: None,
-            allow_automatic_index: resolver.automatic_index,
-            resolver,
-            schema,
-            analyze_stats,
-            available_indexes,
-            table_references,
-            subqueries,
-            where_clause,
-            params,
-        },
+        planning_context,
         constraints,
         base_table_rows,
         access_methods_arena,
         index_method_candidates,
+        &cardinality,
     )
 }
 
 /// Enumerate join orders and return the best plan. `planning_context` holds the
 /// inputs of the statement, and the choices that change the cost of a table
 /// read, such as an order target for sort elimination or simple MIN/MAX
-/// planning.
+/// planning. `cardinality` is the estimate of the rows of each join of the
+/// tables.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compute_best_join_order_with_context<'a>(
     joined_tables: &[JoinedTable],
     initial_input_cardinality: f64,
@@ -1428,6 +1351,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
     base_table_rows: &[RowCountEstimate],
     access_methods_arena: &'a mut Vec<AccessMethod>,
     index_method_candidates: &[IndexMethodCandidate],
+    cardinality: &JoinCardinality<'_, '_>,
 ) -> Result<Option<BestJoinOrderResult>> {
     // Skip work if we have no tables to consider.
     if joined_tables.is_empty() {
@@ -1478,6 +1402,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
         multi_index_work: &multi_index_work,
         where_terms: &where_terms,
         index_method_candidates,
+        cardinality,
     };
     if num_tables > GREEDY_JOIN_THRESHOLD {
         return compute_greedy_join_order(&search, access_methods_arena);
@@ -1597,6 +1522,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
             JoinStep {
                 lhs_mask: &TableMask::default(),
                 ready_where: &ready_where,
+                output_rows: cardinality.rows(&mask)?,
             },
             &join_order,
             access_methods_arena,
@@ -1648,6 +1574,11 @@ pub(super) fn compute_best_join_order_with_context<'a>(
             }) {
                 continue;
             }
+            // Each plan of this subset of tables has the same number of rows:
+            // the estimate does not depend on the join order. Many subsets
+            // get no plan, because no plan of their tables joins them, so
+            // the estimate is made for the first plan.
+            let mut output_rows: Option<f64> = None;
             // Keep track of the best way to join this subset of tables per possible last table.
             // This preserves alternative join orders that may be more expensive for the subset
             // but enable cheaper joins when adding more tables.
@@ -1700,6 +1631,10 @@ pub(super) fn compute_best_join_order_with_context<'a>(
                 let Some(lhs_variants) = best_plan_memo.get(&lhs_mask) else {
                     continue;
                 };
+                let output_rows = match output_rows {
+                    Some(rows) => rows,
+                    None => *output_rows.insert(cardinality.rows(&mask)?),
+                };
                 // The terms that become ready are the same for each plan of the
                 // LHS, so they are found once for all these plans.
                 let ready_where = ready_where_work(
@@ -1711,6 +1646,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
                 let step = JoinStep {
                     lhs_mask: &lhs_mask,
                     ready_where: &ready_where,
+                    output_rows,
                 };
 
                 // Stable iteration keeps tie-breaks consistent across runs.
@@ -1967,6 +1903,7 @@ fn compute_greedy_join_order(
                 first_idx,
                 first_table.internal_id,
             )?,
+            output_rows: search.rows_after_join(&no_tables, first_idx)?,
         },
         &join_order,
         access_methods_arena,
@@ -2022,6 +1959,7 @@ fn compute_greedy_join_order(
                         idx,
                         table.internal_id,
                     )?,
+                    output_rows: search.rows_after_join(&current_mask, idx)?,
                 },
                 &join_order,
                 access_methods_arena,
@@ -2395,6 +2333,7 @@ fn compute_naive_left_deep_plan(
                 0,
                 joined_tables[0].internal_id,
             )?,
+            output_rows: search.rows_after_join(&lhs_mask, 0)?,
         },
         &join_order[..1],
         access_methods_arena,
@@ -2419,6 +2358,7 @@ fn compute_naive_left_deep_plan(
                     i,
                     joined_tables[i].internal_id,
                 )?,
+                output_rows: search.rows_after_join(&lhs_mask, i)?,
             },
             &join_order[..=i],
             access_methods_arena,
@@ -2431,6 +2371,16 @@ fn compute_naive_left_deep_plan(
     }
 
     Ok(best_plan)
+}
+
+impl JoinSearch<'_, '_> {
+    /// The [JoinStep::output_rows] of the join of the tables of `lhs_mask`
+    /// with the table `rhs_table_number`.
+    fn rows_after_join(&self, lhs_mask: &TableMask, rhs_table_number: usize) -> Result<f64> {
+        let mut tables = lhs_mask.try_clone()?;
+        tables.set(rhs_table_number)?;
+        self.cardinality.rows(&tables)
+    }
 }
 
 impl WhereTermsInfo {
@@ -2591,7 +2541,7 @@ fn generate_join_bitmasks(table_number_max_exclusive: usize, how_many: usize) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{collections::VecDeque, sync::Arc};
 
     use crate::ast::{self, Expr, Operator, SortOrder, TableInternalId};
@@ -4568,14 +4518,17 @@ mod tests {
         })
     }
 
-    fn _create_column_list(names: &[&str], ty: Type) -> Vec<Column> {
+    pub(in crate::translate::optimizer) fn _create_column_list(
+        names: &[&str],
+        ty: Type,
+    ) -> Vec<Column> {
         names
             .iter()
             .map(|name| _create_column_of_type(name, ty))
             .collect()
     }
 
-    fn _create_column_rowid_alias(name: &str) -> Column {
+    pub(in crate::translate::optimizer) fn _create_column_rowid_alias(name: &str) -> Column {
         _create_column(&TestColumn {
             name: name.to_string(),
             ty: Type::Integer,
@@ -4584,7 +4537,10 @@ mod tests {
     }
 
     /// Creates a BTreeTable with the given name and columns
-    fn _create_btree_table(name: &str, columns: Vec<Column>) -> Arc<BTreeTable> {
+    pub(in crate::translate::optimizer) fn _create_btree_table(
+        name: &str,
+        columns: Vec<Column>,
+    ) -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
             1, // root_page, doesn't matter for tests
@@ -4633,7 +4589,7 @@ mod tests {
     }
 
     /// Creates a TableReference for a BTreeTable
-    fn _create_table_reference(
+    pub(in crate::translate::optimizer) fn _create_table_reference(
         table: Arc<BTreeTable>,
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
@@ -4660,7 +4616,11 @@ mod tests {
     }
 
     /// Creates a column expression
-    fn _create_column_expr(table: TableInternalId, column: usize, is_rowid_alias: bool) -> Expr {
+    pub(in crate::translate::optimizer) fn _create_column_expr(
+        table: TableInternalId,
+        column: usize,
+        is_rowid_alias: bool,
+    ) -> Expr {
         Expr::Column {
             database: None,
             table,
@@ -4670,7 +4630,11 @@ mod tests {
     }
 
     /// Creates a binary expression for a WHERE clause
-    fn _create_binary_expr(lhs: Expr, op: Operator, rhs: Expr) -> WhereTerm {
+    pub(in crate::translate::optimizer) fn _create_binary_expr(
+        lhs: Expr,
+        op: Operator,
+        rhs: Expr,
+    ) -> WhereTerm {
         WhereTerm {
             expr: Expr::Binary(Box::new(lhs), op, Box::new(rhs)),
             origin: WhereTermOrigin::Where,
@@ -4679,7 +4643,7 @@ mod tests {
     }
 
     /// Creates a numeric literal expression
-    fn _create_numeric_literal(value: &str) -> Expr {
+    pub(in crate::translate::optimizer) fn _create_numeric_literal(value: &str) -> Expr {
         Expr::Literal(ast::Literal::Numeric(value.to_string()))
     }
 

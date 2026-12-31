@@ -43,10 +43,11 @@ info:
 ---
 QUERY PLAN
 |--SCAN profit
+|  |--MATERIALIZE hash build input for partsupp
+|  |  |--SCAN part
+|  |  `--SEARCH partsupp USING INDEX sqlite_autoindex_PARTSUPP_1 (ps_partkey=?)
 |  |--HASH JOIN lineitem
-|  |--SEARCH supplier USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH nation USING INTEGER PRIMARY KEY (rowid=?)
 |  |--SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH partsupp USING INDEX sqlite_autoindex_PARTSUPP_1 (ps_partkey=? AND ps_suppkey=?)
-|  `--SCAN part
+|  |--SEARCH supplier USING INTEGER PRIMARY KEY (rowid=?)
+|  `--SEARCH nation USING INTEGER PRIMARY KEY (rowid=?)
 `--USE SORTER FOR GROUP BY
