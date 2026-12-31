@@ -1458,6 +1458,10 @@ SELECT ARRAY[$1, $1]::int[]	int4	ok
 SELECT ($1, 2) = (1, 2)	int4	ok
 SELECT $1 COLLATE "C"	text	ok
 SELECT $1 COLLATE "C", $1	text	ok
+SELECT EXISTS (SELECT $1 COLLATE "C")	text	ok
+SELECT EXISTS (SELECT $1 COLLATE "C"), $1 + 1	42883 operator does not exist: text + integer	
+SELECT EXISTS (SELECT count(*) OVER (), $1, 'a')	text	ok
+SELECT EXISTS (SELECT 1 / 0, $1)	text	ok
 SELECT t.b = $1 COLLATE "C" FROM t	text	ok
 SELECT $1 COLLATE "C" = t.b FROM t	text	ok
 SELECT ($1) IS NULL, (($1)) + 1	42P08 could not determine data type of parameter $1	
