@@ -5240,7 +5240,10 @@ mod tests {
             calls
         };
         // The bound form that INSERT runs has no call: the body is inlined.
-        assert_eq!(calls(column.bound_default().unwrap()), [] as [&str; 0]);
+        assert_eq!(
+            calls(&column.bound_default().unwrap().unwrap()),
+            [] as [&str; 0]
+        );
         let analyzed = conn
             .inner()
             .analyze_stored_expression(

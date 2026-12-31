@@ -2068,8 +2068,7 @@ fn emit_notnulls(
         // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
         // or if the column has no default value, then the ABORT algorithm is used
         if on_replace {
-            if let Some(default_expr) = column_mapping.column.bound_default() {
-                let default_expr = crate::translate::expr::default_for_row(default_expr)?;
+            if let Some(default_expr) = column_mapping.column.bound_default()? {
                 let skip_label = program.allocate_label();
 
                 program.emit_insn(Insn::NotNull {
@@ -2484,8 +2483,8 @@ pub(super) fn bound_column_default<'a>(
     column: &'a Column,
     resolver: &Resolver,
 ) -> Result<Option<Cow<'a, Expr>>> {
-    if let Some(default) = column.bound_default() {
-        return Ok(Some(crate::translate::expr::default_for_row(default)?));
+    if let Some(default) = column.bound_default()? {
+        return Ok(Some(default));
     }
     Ok(resolver
         .typing
@@ -2984,7 +2983,7 @@ impl InsertColumns {
         for (input, column) in record.iter_mut().zip(table.columns()) {
             // A generated column and a hidden column take no default.
             let takes_default = !column.is_generated() && !column.hidden();
-            if input.value_index.is_none() && takes_default && column.bound_default().is_none() {
+            if input.value_index.is_none() && takes_default && column.bound_default()?.is_none() {
                 if let Some(default) = bound_column_default(column, resolver)? {
                     input.type_default = Some(Box::new(default.into_owned()));
                 }
@@ -3433,8 +3432,8 @@ fn translate_column_default(
     resolver: &Resolver,
     default_load: DefaultLoad,
 ) -> Result<()> {
-    let default_expr = match column.bound_default() {
-        Some(default) => Some(crate::translate::expr::default_for_row(default)?),
+    let default_expr = match column.bound_default()? {
+        Some(default) => Some(default),
         None => type_default.map(Cow::Borrowed),
     };
     let Some(default_expr) = default_expr.as_deref() else {

@@ -665,8 +665,7 @@ fn emit_notnull_constraint_check(
             });
         }
         ResolveType::Replace => {
-            if let Some(default_expr) = table_column.bound_default() {
-                let default_expr = crate::translate::expr::default_for_row(default_expr)?;
+            if let Some(default_expr) = table_column.bound_default()? {
                 let continue_label = program.allocate_label();
                 program.emit_insn(Insn::NotNull {
                     reg: target_reg,
