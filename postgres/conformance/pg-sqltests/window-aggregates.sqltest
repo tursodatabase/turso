@@ -492,9 +492,7 @@ expect {
     3|5
 }
 
-# PostgreSQL computes the argument again only when the first row of the frame changes. We do it for
-# each output row, so we refuse a volatile argument here.
-@compat-gap "syntax:window-function"
+# The argument is computed again only when the first row of the frame changes.
 test window-aggregate-with-nextval-over-a-moving-frame {
     CREATE SEQUENCE moving;
     SELECT a, sum(nextval('moving')) OVER (ORDER BY a ROWS 1 PRECEDING) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
@@ -504,12 +502,7 @@ expect {
     2|3
     3|7
 }
-@sqlstate 0A000
-expect @tursopg error {
-    an aggregate with a volatile argument over a frame whose start moves is not supported
-}
 
-@compat-gap "syntax:window-function"
 test window-aggregate-with-nextval-over-a-moving-frame-that-excludes-no-others {
     CREATE SEQUENCE moving_peers;
     SELECT a, sum(nextval('moving_peers')) OVER (ORDER BY a GROUPS CURRENT ROW EXCLUDE NO OTHERS) FROM (VALUES (1), (1), (2), (2)) t(a) ORDER BY a;
@@ -520,9 +513,21 @@ expect {
     2|7
     2|7
 }
-@sqlstate 0A000
-expect @tursopg error {
-    an aggregate with a volatile argument over a frame whose start moves is not supported
+
+# sum(a) can take a row out, and the count with nextval cannot. So only the count starts again.
+test window-aggregate-with-nextval-in-its-filter-over-a-moving-frame {
+    CREATE SEQUENCE moving_filter;
+    SELECT a, count(*) FILTER (WHERE nextval('moving_filter') % 2 = 0) OVER w, sum(a) OVER w FROM generate_series(1, 6) t(a) WINDOW w AS (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) ORDER BY a;
+    SELECT nextval('moving_filter');
+}
+expect {
+    1|1|5
+    2|1|7
+    3|1|9
+    4|1|11
+    5|0|6
+    6|0|
+    10
 }
 
 test window-aggregate-with-nextval-over-a-frame-with-a-fixed-start {

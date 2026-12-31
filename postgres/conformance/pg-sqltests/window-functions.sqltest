@@ -592,6 +592,19 @@ expect @tursopg error {
     division by zero
 }
 
+# PostgreSQL filters on a PARTITION BY column before the window call, so ntile never gets 0.
+@compat-gap "syntax:window-function"
+test filter-on-a-partition-key-after-the-window-call {
+    SELECT * FROM (SELECT g, ntile(g) OVER (PARTITION BY g) FROM (VALUES (0), (1)) v(g)) q WHERE g = 1;
+}
+expect {
+    1|1
+}
+@sqlstate 22014
+expect @tursopg error {
+    argument of ntile must be greater than zero
+}
+
 # All eleven window functions. The engine's functions run them, so these compare the values and the
 # types with PostgreSQL's.
 setup oracle {
