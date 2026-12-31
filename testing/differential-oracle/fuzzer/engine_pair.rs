@@ -969,7 +969,7 @@ fn walk_from_sites(
 
 /// All simplified renderings of `sql`, structural (clause) edits first, then
 /// expression edits in pre-order so outer nodes are tried before inner ones.
-fn candidates(sql: &str) -> Vec<String> {
+pub(crate) fn candidates(sql: &str) -> Vec<String> {
     let Some(stmt) = parse_one(sql) else {
         return vec![];
     };

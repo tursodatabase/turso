@@ -13,6 +13,8 @@ pub mod pg;
 pub mod printf_gen;
 pub mod runner;
 pub mod schema;
+pub mod shrinker;
+mod signature;
 mod token_edits;
 mod tokens;
 

@@ -32,6 +32,45 @@ pub struct GeneratedStatement {
     pub turso_overflow_gap: Option<KnownGap>,
 }
 
+impl GeneratedStatement {
+    /// A statement that did not come from the generator: a statement of a
+    /// replayed script, or a candidate of the shrinker. The oracle gets no
+    /// analysis of it, so it treats every statement that is not a query as
+    /// a write that can also change the schema, and compares all tables
+    /// after it.
+    pub(crate) fn replayed(sql: &str) -> Self {
+        let tokens = crate::tokens::tokenize(sql);
+        let nesting = crate::tokens::Nesting::of(&tokens);
+        let starts_with = |keyword: &str| tokens.first().is_some_and(|t| t.is_keyword(keyword));
+        // A WITH clause can start an INSERT, an UPDATE or a DELETE.
+        let writes_after_with = tokens.iter().enumerate().any(|(index, token)| {
+            nesting.depth(index) == 0
+                && ["INSERT", "REPLACE", "UPDATE", "DELETE"]
+                    .iter()
+                    .any(|keyword| token.is_keyword(keyword))
+        });
+        let is_query = starts_with("SELECT")
+            || starts_with("VALUES")
+            || starts_with("EXPLAIN")
+            || (starts_with("WITH") && !writes_after_with);
+        Self {
+            sql: sql.to_string(),
+            is_ddl: !is_query,
+            mutates_data: !is_query,
+            has_unordered_limit: false,
+            unordered_limit_reason: None,
+            check_unnesting_invariant: false,
+            written_table: None,
+            turso_overflow_gap: None,
+        }
+    }
+
+    /// Whether the statement is a query that changes nothing.
+    pub(crate) fn is_read_only(&self) -> bool {
+        !self.is_ddl && !self.mutates_data
+    }
+}
+
 impl std::fmt::Display for GeneratedStatement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.sql)
