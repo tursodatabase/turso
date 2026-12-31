@@ -99,6 +99,8 @@ The script links with the LLD linker that comes with the Rust toolchain, so you 
 to install a linker. On a machine with 4 cores, LLD links a debug build of `tursodb` in 1.4
 seconds. GNU ld needs 10 seconds.
 
+The devcontainer also uses this script on arm64 Linux.
+
 To use the `mold` linker, install it:
 
 ```console
