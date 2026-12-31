@@ -56,6 +56,7 @@ pub(super) fn emit_rename_table_rows(
         ctx,
         AlterTableFunc::RenameTable,
         &[old_name_argument.to_string(), new_name_argument.clone()],
+        None,
         table.written_old_name,
     );
     if table.is_virtual {
@@ -143,6 +144,7 @@ pub(super) fn emit_rename_column_rows(
             column.written_old_name.to_string(),
             new_definition.to_string(),
         ],
+        Some(table_has_row_id(resolver, namespace, column.table)),
         column.written_table_name,
     );
 
@@ -201,9 +203,23 @@ pub(super) fn emit_alter_column_rows(
             column.written_old_name.to_string(),
             column.definition.to_string(),
         ],
+        Some(table_has_row_id(ctx.resolver, namespace, column.table)),
         column.written_table_name,
     );
     Ok(())
+}
+
+/// Whether the table `table` of `namespace`, which a statement renames or
+/// alters a column of, has a row id, see [rename_identifiers].
+///
+/// [rename_identifiers]: crate::schema::alter_table::rename_identifiers
+fn table_has_row_id(resolver: &Resolver, namespace: NamespaceRef, table: &str) -> bool {
+    resolver.with_schema(namespace.database_id, |schema| {
+        schema
+            .get_btree_table(namespace.id, table)
+            .expect("table whose column is renamed should be in the schema")
+            .has_rowid
+    })
 }
 
 /// Stores the `CREATE TABLE` text of a table with its new column.
@@ -277,8 +293,9 @@ pub(super) fn emit_add_constraint_rows(
 }
 
 /// Emits a loop over every row of `sqlite_schema` of the database the
-/// statement changes. `func` gets the five columns of a row and then
-/// `arguments`, and gives the five columns to store in place of the row.
+/// statement changes. `func` gets the five columns of a row, then
+/// `arguments`, and then `table_has_row_id` as an integer when it is given,
+/// and gives the five columns to store in place of the row.
 /// `written_table_name` is the table the statement alters, as the statement
 /// spells it.
 fn emit_rewrite_of_every_row(
@@ -286,6 +303,7 @@ fn emit_rewrite_of_every_row(
     ctx: &CmdContext<'_>,
     func: AlterTableFunc,
     arguments: &[String],
+    table_has_row_id: Option<bool>,
     written_table_name: &str,
 ) {
     let cursor_id = ctx.sqlite_schema_cursor(program);
@@ -298,6 +316,11 @@ fn emit_rewrite_of_every_row(
             program.emit_string8_new_reg(argument.clone());
             program.mark_last_insn_constant();
         }
+        if let Some(has_row_id) = table_has_row_id {
+            let register = program.alloc_register();
+            program.emit_bool(has_row_id, register);
+            program.mark_last_insn_constant();
+        }
 
         let out = program.alloc_registers(SQLITE_SCHEMA_COLUMN_COUNT);
         program.emit_insn(Insn::Function {
@@ -306,7 +329,9 @@ fn emit_rewrite_of_every_row(
             dest: crate::vdbe::insn::to_u32(out),
             func: FuncCtx::new(
                 Func::AlterTable(func),
-                SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),
+                SQLITE_SCHEMA_COLUMN_COUNT
+                    + arguments.len()
+                    + usize::from(table_has_row_id.is_some()),
             ),
         });
 

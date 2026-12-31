@@ -16492,6 +16492,7 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
                             &target_db_name,
                             &old_column_name,
                             &new_name,
+                            conn.get_dqs_dml(),
                         )?
                         .into_iter()
                         .map(|(view_name, rewritten)| (view_namespace, view_name, rewritten))
@@ -16543,6 +16544,13 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
+                // A name of the row id in double quotes is no string when the table has a
+                // row id, see [rename_identifiers].
+                let row_id_names: &[&str] = if btree.has_rowid {
+                    dialect.facts().names.row_id_names
+                } else {
+                    &[]
+                };
                 // Rename the key column before columns_mut(), whose drop rebuilds the
                 // WITHOUT ROWID key order from primary_key_columns by name.
                 for (pk_name, _ord) in &mut btree.primary_key_columns {
@@ -16555,6 +16563,8 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
                     }
                 }
 
+                // SQLite reads no row id in a generated column or an index
+                // expression.
                 for column in btree.columns_mut().iter_mut() {
                     if let Some(expr) = column.generated_expr_mut() {
                         rename_identifiers(
@@ -16562,6 +16572,7 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
                             expr,
                             &old_column_name,
                             &new_name,
+                            &[],
                         );
                     }
                 }
@@ -16592,6 +16603,7 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
                                 expr.as_mut(),
                                 &old_column_name,
                                 &new_name,
+                                &[],
                             );
                             if ic.pos_in_table == crate::schema::EXPR_INDEX_SENTINEL {
                                 ic.name = expr.to_string();
@@ -16616,6 +16628,7 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
                             wc,
                             &old_column_name,
                             &new_name,
+                            row_id_names,
                         );
                     }
                     if let Some((_, attachment)) = renamed_index_methods
@@ -16636,6 +16649,7 @@ fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> cr
                         &mut check.expr,
                         &old_column_name,
                         &new_name,
+                        row_id_names,
                     );
                     // The captured source text no longer matches the rewritten
                     // expression.
