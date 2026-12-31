@@ -74,9 +74,9 @@ expect {
     1|1
     2|2
 }
-@sqlstate 42P01
+@sqlstate 0A000
 expect @tursopg error {
-    no such table: s
+    ALTER SEQUENCE \.\.\. RENAME is not supported
 }
 
 test drop-sequence-used-by-function-body {
@@ -172,11 +172,12 @@ test rename-sequence-with-alter-table-used-by-function-body {
 expect {
     g|SELECT nextval('s')
 }
-@sqlstate 42P01
+@sqlstate 0A000
 expect @tursopg error {
-    no such table: s
+    ALTER SEQUENCE \.\.\. RENAME is not supported
 }
 
+@compat-gap "syntax:alter-table"
 test rename-sequence-with-alter-table-used-by-function-body-then-call {
     CREATE SEQUENCE s;
     CREATE FUNCTION g() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''s'')';
@@ -187,9 +188,9 @@ test rename-sequence-with-alter-table-used-by-function-body-then-call {
 expect error {
     relation "s" does not exist
 }
-@sqlstate 42P01
+@sqlstate 0A000
 expect @tursopg error {
-    no such table: s
+    ALTER SEQUENCE \.\.\. RENAME is not supported
 }
 
 test drop-sequence-of-serial-column {

@@ -229,6 +229,8 @@ relation too. Turso has no index for a PRIMARY KEY of one integer column. A stat
 that accepts an index, such as `DROP INDEX t_pkey`, `GRANT ... ON t_pkey` or
 `ALTER TABLE t_pkey OWNER TO`, cannot run on the index of such a key, and fails with
 SQLSTATE `0A000`.
+`ALTER TABLE x RENAME` fails with SQLSTATE `0A000` when `x` is an index or a sequence.
+PostgreSQL renames it.
 
 `current_setting(name, true)` returns NULL for unknown parameters.
 

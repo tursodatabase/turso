@@ -11,7 +11,7 @@ use crate::catalog_functions::{
 };
 use crate::catalog_statement::CatalogStatement;
 use crate::classes::resolve_policy_role;
-use crate::descriptions::check_relation_owner;
+use crate::descriptions::{check_relation_owner, owned_relation_kind};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
     sqlstate_error_with_hint,
@@ -29,7 +29,7 @@ use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole, Warnin
 use turso_core::ast::{self};
 use turso_core::dialect::RelationScope;
 use turso_core::schema::ident::Ident;
-use turso_core::schema::{RelationKinds, Schema, Table};
+use turso_core::schema::{RelationKind, RelationKinds, Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
@@ -603,6 +603,7 @@ fn translate_parsed<'a>(
     };
 
     check_statement_target(pg_conn, &parse_result)?;
+    check_renamed_relation(&pg_conn.conn, &parse_result)?;
     if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
@@ -845,6 +846,26 @@ fn check_statement_target(
             }
             check_relation_owner(conn, schema.as_deref(), &table)
         }
+    }
+}
+
+/// Refuses ALTER TABLE ... RENAME of an index or a sequence. PostgreSQL renames a
+/// relation of any kind with ALTER TABLE, and a column of an index too. Core renames a
+/// table and its columns only. As in PostgreSQL, a role that does not own the relation
+/// learns that first. Core reports a name that means no relation.
+fn check_renamed_relation(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some(renamed) = turso_pg_parser::renamed_relation(parse_result) else {
+        return Ok(());
+    };
+    let kind = owned_relation_kind(conn, renamed.schema.as_deref(), &renamed.name)?;
+    match kind.map(|kind| (kind, renamed.renames_column)) {
+        Some((RelationKind::Index, false)) => Err(not_supported("ALTER INDEX ... RENAME")),
+        Some((RelationKind::Index, true)) => Err(not_supported("ALTER INDEX ... RENAME COLUMN")),
+        Some((RelationKind::Sequence, false)) => Err(not_supported("ALTER SEQUENCE ... RENAME")),
+        _ => Ok(()),
     }
 }
 
@@ -2770,7 +2791,7 @@ pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
             .into_iter()
             .take_while(|namespace| !namespace.id.is_root())
             .filter_map(|namespace| schema.relation_kind(namespace.id, name))
-            .any(|kind| kind != turso_core::schema::RelationKind::Index)
+            .any(|kind| kind != RelationKind::Index)
 }
 
 /// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).

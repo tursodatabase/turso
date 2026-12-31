@@ -357,6 +357,105 @@ test create-index-on-an-index-with-a-schema-is-rejected {
 expect error {
 }
 
+# PostgreSQL renames an index or a sequence with ALTER TABLE too, and a column of an
+# index. This frontend renames a table and its columns only. It refuses the others, and
+# does not rename the table in the later schema.
+@skip-if postgres "PostgreSQL renames the index"
+test alter-table-rename-of-an-index-that-comes-first-is-not-supported {
+    CREATE SCHEMA rn_rni_a;
+    CREATE SCHEMA rn_rni_b;
+    CREATE TABLE rn_rni_a.rn_rni_t (i int);
+    CREATE INDEX rn_rni_x ON rn_rni_a.rn_rni_t (i);
+    CREATE TABLE rn_rni_b.rn_rni_x (i int);
+    SET search_path TO rn_rni_a, rn_rni_b;
+    ALTER TABLE rn_rni_x RENAME TO rn_rni_y;
+}
+@sqlstate 0A000
+expect error {
+    ALTER INDEX ... RENAME is not supported
+}
+
+@skip-if postgres "PostgreSQL renames the column of the index"
+test alter-table-rename-column-of-an-index-is-not-supported {
+    CREATE TABLE rn_rnc_t (i int);
+    CREATE INDEX rn_rnc_x ON rn_rnc_t (i);
+    ALTER TABLE rn_rnc_x RENAME COLUMN i TO j;
+}
+@sqlstate 0A000
+expect error {
+    ALTER INDEX ... RENAME COLUMN is not supported
+}
+
+# The statement with IF EXISTS is refused before the lookup of its relation.
+@skip-if postgres "PostgreSQL skips a relation that does not exist, with a notice"
+test alter-table-if-exists-rename-in-a-missing-schema-is-not-supported {
+    ALTER TABLE IF EXISTS rn_rnm_nosuch.rn_rnm_t RENAME TO rn_rnm_y;
+}
+@sqlstate 0A000
+expect error {
+    ALTER ... IF EXISTS ... RENAME is not supported
+}
+
+# As in PostgreSQL, a role that does not own the relation learns that first.
+test alter-table-rename-of-an-index-of-another-role-checks-the-owner {
+    CREATE TABLE rn_rno_t (i int);
+    CREATE INDEX rn_rno_x ON rn_rno_t (i);
+    CREATE ROLE rn_rno_role;
+    SET ROLE rn_rno_role;
+    ALTER TABLE rn_rno_x RENAME TO rn_rno_y;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index rn_rno_x
+}
+
+test alter-table-rename-of-a-sequence-of-another-role-checks-the-owner {
+    CREATE SEQUENCE rn_rnq_s;
+    CREATE ROLE rn_rnq_role;
+    SET ROLE rn_rnq_role;
+    ALTER TABLE rn_rnq_s RENAME TO rn_rnq_y;
+}
+@sqlstate 42501
+expect error {
+    must be owner of sequence rn_rnq_s
+}
+
+test alter-table-rename-of-an-index-in-a-schema-without-usage-is-denied {
+    CREATE SCHEMA rn_rnu;
+    CREATE TABLE rn_rnu.rn_rnu_t (i int);
+    CREATE INDEX rn_rnu_x ON rn_rnu.rn_rnu_t (i);
+    CREATE ROLE rn_rnu_role;
+    SET ROLE rn_rnu_role;
+    ALTER TABLE rn_rnu.rn_rnu_x RENAME TO rn_rnu_y;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema rn_rnu
+}
+
+# pg_catalog comes first when the search path does not list it.
+test alter-table-rename-of-a-catalog-table-goes-past-an-index-of-the-same-name {
+    CREATE SCHEMA rn_rcat;
+    CREATE TABLE rn_rcat.rn_rcat_t (i int);
+    CREATE INDEX pg_am ON rn_rcat.rn_rcat_t (i);
+    SET search_path TO rn_rcat;
+    ALTER TABLE pg_am RENAME TO rn_rcat_y;
+}
+@sqlstate 42501
+expect error {
+    "pg_am" is a system catalog
+}
+
+@skip-if postgres "PostgreSQL renames the sequence"
+test alter-table-rename-of-a-sequence-is-not-supported {
+    CREATE SEQUENCE rn_rns_s;
+    ALTER TABLE rn_rns_s RENAME TO rn_rns_s2;
+}
+@sqlstate 0A000
+expect error {
+    ALTER SEQUENCE ... RENAME is not supported
+}
+
 # A sequence can be in FROM, so it is the relation that the name means. PostgreSQL reads
 # its state row. This frontend cannot, and does not read the table in the later schema.
 @skip-if postgres "PostgreSQL reads the state row of the sequence"
