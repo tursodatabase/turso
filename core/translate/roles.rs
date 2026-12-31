@@ -349,7 +349,11 @@ fn table_owner(resolver: &Resolver, name: &ast::QualifiedName) -> Option<RoleId>
 
 /// The role that owns relation `name` of `namespace`, as the dialect stores
 /// it. Only relations of the main database have an owner.
-fn relation_owner(resolver: &Resolver, namespace: NamespaceRef, name: &str) -> Option<RoleId> {
+pub(super) fn relation_owner(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+) -> Option<RoleId> {
     if namespace.database_id != MAIN_DB_ID {
         return None;
     }

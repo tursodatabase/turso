@@ -24,6 +24,7 @@ use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::ColumnMask;
+use crate::translate::roles::relation_owner;
 use crate::translate::subprogram::emit_subprogram_call;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
@@ -212,8 +213,9 @@ impl TriggerRow {
 /// compiles a trigger body. It compiles each body the first time that the
 /// top-level statement needs it, and gives back the same body after that.
 /// The bodies are keyed by the trigger, the database that the trigger came
-/// from, the conflict override, the namespace of the table and the role that
-/// the resolver compiles for.
+/// from, the conflict override, the namespace of the table, the role that
+/// the resolver compiles for, and whether they run with more rights than the
+/// owner of the table.
 pub(super) struct TriggerFactory<'r> {
     /// Keeps the bodies, and compiles them.
     resolver: &'r Resolver<'r>,
@@ -281,6 +283,8 @@ impl<'r> TriggerFactory<'r> {
             conflict_override: statement.conflict_override,
             namespace: statement.namespace,
             role: self.resolver.row_security_role,
+            more_rights_than_owner: bodies.in_fk_action()
+                && owner_is_not_superuser(self.resolver, statement.namespace, statement.table),
         };
         if let Some(body) = bodies.find(&key) {
             return Ok(body);
@@ -292,6 +296,21 @@ impl<'r> TriggerFactory<'r> {
         let compiled = compile_body(self.resolver, &key, statement.table, depth);
         Ok(bodies.finish(compiled))
     }
+}
+
+/// Whether the owner of `table`, of `namespace`, is not a superuser. A table
+/// without an owner, as each table of SQLite, has no such owner.
+fn owner_is_not_superuser(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+) -> bool {
+    let Some(owner) = relation_owner(resolver, namespace, table.name.as_str()) else {
+        return false;
+    };
+    resolver.with_schema(crate::MAIN_DB_ID, |schema| {
+        !resolver.catalog.dialect.role_is_superuser(schema, owner)
+    })
 }
 
 /// Compiles the body of `key`, the trigger on `table` that a statement fires,
@@ -381,6 +400,13 @@ struct BodyKey {
     /// all rows. The same trigger that the statement fires reads only the
     /// rows of the role of the statement.
     role: RoleId,
+    /// Whether the body runs with more rights than the owner of the table
+    /// (see TriggerBodyBuilder::runs_with_more_rights_than_owner). A foreign
+    /// key action compiles as the superuser, also for a statement of the
+    /// superuser, where `role` is the same. The dialect can compile such a
+    /// body in another way, so a body of the statement is not used again in
+    /// an action on a table whose owner is not a superuser.
+    more_rights_than_owner: bool,
 }
 
 impl BodyKey {
@@ -393,12 +419,14 @@ impl BodyKey {
             conflict_override,
             namespace,
             role,
+            more_rights_than_owner,
         } = self;
         Arc::ptr_eq(trigger, &other.trigger)
             && *database_id == other.database_id
             && *conflict_override == other.conflict_override
             && *namespace == other.namespace
             && *role == other.role
+            && *more_rights_than_owner == other.more_rights_than_owner
     }
 }
 
@@ -586,6 +614,13 @@ impl TriggerBodies {
         let body = compiled.firing_body();
         state.compiled.push(compiled);
         body
+    }
+
+    /// Whether the statement compiles a foreign key action now. It compiles
+    /// the action, and the triggers that the action fires, as the superuser
+    /// (see [Resolver::as_superuser] in emit_fk_action_subprogram).
+    fn in_fk_action(&self) -> bool {
+        self.0.borrow().fk_actions > 0
     }
 
     /// Records that the statement starts to compile a foreign key action.

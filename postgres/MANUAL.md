@@ -447,6 +447,10 @@ for these assignments:
 - A value with a set-returning function, such as `generate_series(1, 3)`.
   PostgreSQL gives `NULL` when the function returns no row, and fails with
   `21000` when it returns more than one row.
+- A value with a subquery in a trigger that a foreign key action, such as
+  `ON UPDATE CASCADE`, fires, when the owner of the child table is not a
+  superuser. PostgreSQL runs the action and its triggers as that owner, and
+  tursopg runs them as the superuser.
 - A value with a subquery in a function that is `STABLE` or `IMMUTABLE`.
   Such a function reads the tables as the statement found them, and does not
   see the rows that the statement wrote before. In tursopg, the subquery

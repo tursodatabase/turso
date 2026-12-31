@@ -158,7 +158,13 @@ fn write_assignment(
     let table = builder.table();
     // PostgreSQL reads the target before the value.
     let column = field_of(table, Row::New, &assignment.column)?;
-    check_expression(&assignment.value, volatility, trigger, table)?;
+    check_expression(
+        &assignment.value,
+        volatility,
+        trigger,
+        table,
+        builder.runs_with_more_rights_than_owner(),
+    )?;
     // In PostgreSQL, NEW is a NULL row in a DELETE trigger, and an
     // assignment to a field makes it a row that is not NULL. The body of a
     // DELETE trigger in core has no NEW row.
@@ -176,15 +182,19 @@ fn write_assignment(
 
 /// Checks `expression`, an expression of the body of `trigger`, whose
 /// function has the volatility `volatility`, when core compiles the body for
-/// a statement that fires the trigger. Each expression of the body goes
-/// through this check. PostgreSQL finds a field that NEW or OLD does not have
-/// when the expression runs. tursopg finds it when it prepares the
-/// statement, so that statement fails also when no row fires the trigger.
+/// a statement that fires the trigger. `more_rights_than_owner` says whether
+/// the body runs with more rights than the owner of the table (see
+/// TriggerBodyBuilder::runs_with_more_rights_than_owner). Each expression of
+/// the body goes through
+/// this check. PostgreSQL finds a field that NEW or OLD does not have when
+/// the expression runs. tursopg finds it when it prepares the statement, so
+/// that statement fails also when no row fires the trigger.
 fn check_expression(
     expression: &Expression,
     volatility: FunctionVolatility,
     trigger: &Trigger,
     table: &BTreeTable,
+    more_rights_than_owner: bool,
 ) -> Result<()> {
     let reads = expression
         .reads
@@ -232,6 +242,20 @@ fn check_expression(
     if let Some(volatility) = volatility.filter(|_| expression.has_subquery) {
         return Err(not_supported(format!(
             "a subquery in trigger \"{}\", whose function is {volatility},",
+            trigger.name
+        )));
+    }
+    // FIXME(pg-security-context): PostgreSQL runs a foreign key action, such
+    // as ON UPDATE CASCADE, and the triggers that it fires as the owner of the
+    // child table (SetUserIdAndSecContext in ri_triggers.c). Core compiles
+    // them as the superuser. So when the owner is not a superuser, a subquery
+    // would read any table, without the checks of privileges and row-level
+    // security. When the owner is a superuser, both read as the superuser.
+    // Compiling the action as the owner of the child table replaces this
+    // refusal.
+    if more_rights_than_owner && expression.has_subquery {
+        return Err(not_supported(format!(
+            "a subquery in trigger \"{}\", which a foreign key action fires,",
             trigger.name
         )));
     }

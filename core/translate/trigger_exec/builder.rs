@@ -66,6 +66,8 @@ pub struct TriggerBodyBuilder<'a> {
     /// The cursors from here on can still be open: the next statement closes
     /// them.
     first_open_cursor: CursorID,
+    /// See [Self::runs_with_more_rights_than_owner].
+    more_rights_than_owner: bool,
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
@@ -155,6 +157,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             database,
             may_abort: false,
             first_open_cursor: 0,
+            more_rights_than_owner: key.more_rights_than_owner,
         }))
     }
 
@@ -394,6 +397,16 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// main or the temp database.
     pub fn trigger_database(&self) -> Option<&ast::Name> {
         self.database.as_ref()
+    }
+
+    /// Whether the body runs with more rights than the owner of the table of
+    /// the trigger: a foreign key action, such as ON UPDATE CASCADE, fires the
+    /// trigger, core compiles the action and its triggers as the superuser
+    /// ([Resolver::as_superuser]), and the owner is not a superuser. The body
+    /// then reads its tables without the checks of privileges and row-level
+    /// security that the owner would get.
+    pub fn runs_with_more_rights_than_owner(&self) -> bool {
+        self.more_rights_than_owner
     }
 
     /// Ends the body. This function is not inlined, so that its values are not
