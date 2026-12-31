@@ -1881,17 +1881,9 @@ fn collect_autoindexes<'a>(
     Ok(sets)
 }
 
-/// Checks the key columns of the PRIMARY KEY and UNIQUE table constraints
-/// `constraints` of the new table `table`. `checks` decides about a key that
-/// the table does not have, and about a key that its constraint names a
-/// second time. Then a key that the table does not have is an error. `name`
-/// is the name of the table as the statement wrote it.
-///
-/// The order is the order of PostgreSQL's transformIndexConstraint for
-/// CREATE TABLE: it takes the constraints in the order of the statement and
-/// the keys of a constraint in order. It looks for the key in the table, and
-/// then compares the key with the earlier keys.
-/// Example: `UNIQUE (a, b, a, b)` without a column `b` fails for `b`.
+/// Lets the dialect check each PRIMARY KEY and UNIQUE constraint of a new table, in the order of
+/// the statement. Then a key that the table does not have is an error. `name` is the name of the
+/// table as the statement wrote it.
 fn check_key_columns(
     table: &BTreeTable,
     name: &str,
@@ -1908,14 +1900,7 @@ fn check_key_columns(
             continue;
         }
         let set = crate::schema::UniqueSet::from_table_constraint(constraint)?;
-        for (position, key) in set.columns.iter().enumerate() {
-            if table.get_column(&key.name).is_none() {
-                checks.check_missing_key_column(&key.name)?;
-            }
-            if set.names_before(position, table.name.rules()) {
-                checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
-            }
-        }
+        checks.check_key_columns(table, true, &set)?;
     }
     for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
         if table.get_column(&key.name).is_none() {

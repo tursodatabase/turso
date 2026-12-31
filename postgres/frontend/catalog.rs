@@ -1044,30 +1044,44 @@ impl DialectChecks for PostgresDialect {
         )))
     }
 
-    fn check_missing_key_column(&self, column: &str) -> Result<()> {
-        // FIXME(pg-system-columns): PostgreSQL finds a system column in each
-        // table, and refuses an index on it later with 0A000, "index creation
-        // on system columns is not supported". A table of tursopg has no such
-        // columns, so core fails with 42703 after the check of the repeated
-        // columns. Tables with the system columns of PostgreSQL would replace
-        // this test of the name.
-        if turso_pg_parser::translator::is_system_column(column) {
-            return Ok(());
+    /// Port of the loop of `transformIndexConstraint` over the keys. For CREATE TABLE it looks for
+    /// each key in the table, and then compares the key with the earlier keys. So
+    /// `UNIQUE (a, b, a, b)` without a column `b` fails for `b`. For ALTER TABLE it does not look
+    /// in the table, because DefineIndex does that later. So `ADD UNIQUE (zz, zz)` without a
+    /// column `zz` fails for the repeated name.
+    fn check_key_columns(
+        &self,
+        table: &BTreeTable,
+        table_is_new: bool,
+        key: &turso_core::schema::UniqueSet,
+    ) -> Result<()> {
+        for (position, column) in key.columns.iter().enumerate() {
+            let name = &column.name;
+            // FIXME(pg-system-columns): PostgreSQL finds a system column in each
+            // table, and refuses an index on it later with 0A000, "index creation
+            // on system columns is not supported". A table of tursopg has no such
+            // columns, so core fails with 42703 after this check. Tables with the
+            // system columns of PostgreSQL would replace this test of the name.
+            if table_is_new
+                && table.get_column(name).is_none()
+                && !turso_pg_parser::translator::is_system_column(name)
+            {
+                return Err(LimboError::UndefinedColumn(format!(
+                    "column \"{name}\" named in key does not exist"
+                )));
+            }
+            if key.names_before(position, table.name.rules()) {
+                let constraint = if key.is_primary_key {
+                    "primary key"
+                } else {
+                    "unique"
+                };
+                return Err(LimboError::DuplicateColumn(format!(
+                    "column \"{name}\" appears twice in {constraint} constraint"
+                )));
+            }
         }
-        Err(LimboError::UndefinedColumn(format!(
-            "column \"{column}\" named in key does not exist"
-        )))
-    }
-
-    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()> {
-        let constraint = if is_primary_key {
-            "primary key"
-        } else {
-            "unique"
-        };
-        Err(LimboError::DuplicateColumn(format!(
-            "column \"{column}\" appears twice in {constraint} constraint"
-        )))
+        Ok(())
     }
 }
 

@@ -2,7 +2,7 @@
 
 use super::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, ForeignKey, Index, Schema};
+use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
@@ -85,24 +85,19 @@ pub trait DialectChecks {
     /// views and indexes in core.
     fn check_taken_relation_name(&self, name: &str) -> Result<()>;
 
-    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE names `column`, and the
-    /// new table has no column with that name. A dialect that accepts here leaves the error
-    /// to core, which fails with [crate::LimboError::UndefinedColumn] after it made
-    /// [Self::check_repeated_key_column] for all the keys.
+    /// Checks the columns that `key`, a PRIMARY KEY or UNIQUE constraint, names. Core calls it
+    /// for each constraint in the order of the statement. If `table_is_new` is true, CREATE
+    /// TABLE makes `table`. If it is false, ALTER TABLE adds `key` to it. Core refuses a missing
+    /// column after the dialect accepts all the constraints.
     ///
-    /// PostgreSQL fails with [crate::LimboError::UndefinedColumn], except for a system
-    /// column such as `ctid`, which each table has. Example:
-    /// `CREATE TABLE t (a int, UNIQUE (ctid, ctid))` fails for the repeated column.
-    /// SQLite accepts here.
-    fn check_missing_key_column(&self, column: &str) -> Result<()>;
-
-    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE or ALTER TABLE names
-    /// `column` a second time. `is_primary_key` says which of the two the constraint is.
-    ///
-    /// PostgreSQL fails with [crate::LimboError::DuplicateColumn]. Example:
-    /// `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes an index with the
-    /// column twice.
-    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()>;
+    /// PostgreSQL refuses `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes
+    /// an index with the column twice.
+    fn check_key_columns(
+        &self,
+        table: &BTreeTable,
+        table_is_new: bool,
+        key: &UniqueSet,
+    ) -> Result<()>;
 
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column

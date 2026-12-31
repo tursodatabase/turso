@@ -389,11 +389,12 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_missing_key_column(&self, _column: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_repeated_key_column(&self, _column: &str, _is_primary_key: bool) -> Result<()> {
+    fn check_key_columns(
+        &self,
+        _table: &BTreeTable,
+        _table_is_new: bool,
+        _key: &turso_core::schema::UniqueSet,
+    ) -> Result<()> {
         Ok(())
     }
 

@@ -7067,7 +7067,7 @@ impl UniqueSet {
 
     /// Whether a column before `position` has the name of the column at
     /// `position`. `rules` compare the column names.
-    pub(crate) fn names_before(&self, position: usize, rules: &dyn IdentRules) -> bool {
+    pub fn names_before(&self, position: usize, rules: &dyn IdentRules) -> bool {
         let name = &self.columns[position].name;
         self.columns[..position]
             .iter()
