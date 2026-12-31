@@ -943,6 +943,7 @@ fn transform_match_to_fts_match(
         })?;
     }
 
+    // SQLite refuses such a MATCH only when it runs the query.
     if match_without_fts {
         return Err(LimboError::ParseError(
             "unable to use function MATCH in the requested context".to_string(),
@@ -2966,6 +2967,7 @@ fn where_term_rejects_null_row(
 /// Enforce INDEXED BY / NOT INDEXED hints by validating index existence and
 /// filtering constraint candidates accordingly.
 fn enforce_indexed_by_hints(
+    resolver: &Resolver,
     table_references: &TableReferences,
     available_indexes: &AvailableIndexes,
     where_clause: &[WhereTerm],
@@ -2998,7 +3000,9 @@ fn enforce_indexed_by_hints(
                     idx_name,
                 );
                 let Some(forced_index) = forced_index else {
-                    crate::bail_parse_error!("no such index: {}", idx_name);
+                    return Err(resolver.rename_test_error(LimboError::ParseError(format!(
+                        "no such index: {idx_name}"
+                    ))));
                 };
                 // A partial index can omit rows that a later RIGHT or FULL JOIN must keep.
                 // SQLite treats that forced index as unusable, even if its predicate matches WHERE.
@@ -3349,6 +3353,7 @@ fn find_table_access_plan(
     // a null-rejecting WHERE term can turn a LEFT JOIN into an INNER JOIN and
     // then safely prove a forced partial index.
     enforce_indexed_by_hints(
+        resolver,
         table_references,
         available_indexes,
         where_clause,

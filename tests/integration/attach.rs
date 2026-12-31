@@ -493,6 +493,49 @@ fn test_ddl_in_one_transaction_changes_the_schema_in_place() -> anyhow::Result<(
     Ok(())
 }
 
+/// DROP COLUMN fails after it changed the schema of temp or of an attached
+/// database, because a view uses the column. Inside BEGIN only the statement
+/// rolls back, and the connection loads that schema again from the pages: the
+/// next statements work, and COMMIT keeps the INSERT from before the failed
+/// statement, as in SQLite.
+#[test]
+fn failed_drop_column_in_transaction_reloads_temp_and_attached_schema() -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("attach_failed_drop_column.db");
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+
+    for name in ["temp", "aux"] {
+        conn.execute(format!("CREATE TABLE {name}.t(a, b)"))?;
+        conn.execute(format!("CREATE VIEW {name}.v AS SELECT b FROM t"))?;
+        conn.execute("BEGIN")?;
+        conn.execute(format!("INSERT INTO {name}.t VALUES (1, 2)"))?;
+        let err = conn
+            .execute(format!("ALTER TABLE {name}.t DROP COLUMN b"))
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot drop column"), "{err}");
+        conn.execute(format!("CREATE TABLE {name}.u(x)"))
+            .context(format!("{name} create"))?;
+        conn.execute("COMMIT").context(format!("{name} commit"))?;
+        assert_eq!(
+            limbo_exec_rows(&conn, &format!("SELECT b FROM {name}.v")),
+            vec![vec![rusqlite::types::Value::Integer(2)]]
+        );
+        assert_eq!(
+            limbo_exec_rows(
+                &conn,
+                &format!("SELECT name FROM {name}.sqlite_schema ORDER BY name")
+            ),
+            vec![
+                vec![rusqlite::types::Value::Text("t".into())],
+                vec![rusqlite::types::Value::Text("u".into())],
+                vec![rusqlite::types::Value::Text("v".into())]
+            ]
+        );
+    }
+    Ok(())
+}
+
 #[turso_macros::test]
 fn test_attach_rejects_initialized_page_size_mismatch(_tmp_db: TempDatabase) -> anyhow::Result<()> {
     let db = attach_enabled_db(DatabaseOpts::new());
@@ -1542,4 +1585,83 @@ fn rename_of_an_attached_table_renames_main_t_in_a_view_of_the_file() -> anyhow:
         vec![vec![Value::Integer(2)]]
     );
     Ok(())
+}
+
+/// A statement that creates or drops a sequence can stop at any step inside a
+/// transaction. The statement then rolls back, and the sequences of its
+/// database must be as before the statement: in the main, the temp and an
+/// attached database, also for another connection after COMMIT.
+#[test]
+fn stopped_sequence_statement_keeps_the_sequences() {
+    for (mvcc, database) in [false, true]
+        .into_iter()
+        .flat_map(|mvcc| ["main", "temp", "aux"].map(|database| (mvcc, database)))
+    {
+        for statement in [
+            format!("DROP SEQUENCE {database}.s"),
+            format!("CREATE SEQUENCE {database}.s2"),
+        ] {
+            let mut stopped = 0;
+            for stop_at in 1u64.. {
+                let db = attach_enabled_db(DatabaseOpts::new());
+                let aux_path = db.path.with_extension("aux.db");
+                let attach = format!("ATTACH '{}' AS aux", aux_path.display());
+                let conn = db.connect_limbo();
+                if mvcc {
+                    conn.pragma_update("journal_mode", "'mvcc'").unwrap();
+                }
+                conn.execute(&attach).unwrap();
+                conn.execute(format!("CREATE SEQUENCE {database}.s"))
+                    .unwrap();
+                assert_eq!(next_value(&conn, &format!("{database}.s")), Ok(1));
+                conn.execute("BEGIN").unwrap();
+                // The handler stops only the statement at that step. Unlike
+                // `interrupt()`, it does not also stop the statements that
+                // load the schema again after the rollback of the statement.
+                let steps = std::sync::atomic::AtomicU64::new(0);
+                conn.set_progress_handler(
+                    1,
+                    Some(Box::new(move || {
+                        steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == stop_at
+                    })),
+                );
+                let result = conn.execute(&statement);
+                conn.set_progress_handler(0, None);
+                if result.is_ok() {
+                    break;
+                }
+                stopped += 1;
+                let at = format!("{statement} (mvcc: {mvcc}): stop at step {stop_at}");
+                if !conn.get_auto_commit() {
+                    conn.execute("COMMIT").unwrap();
+                }
+                assert_eq!(next_value(&conn, &format!("{database}.s")), Ok(2), "{at}");
+                // A temp database belongs to one connection.
+                if database != "temp" {
+                    let other = db.connect_limbo();
+                    other.execute(&attach).unwrap();
+                    assert_eq!(next_value(&other, &format!("{database}.s")), Ok(3), "{at}");
+                }
+                // The sequence that the statement created is gone.
+                let created = conn.execute(format!("CREATE SEQUENCE {database}.s2"));
+                assert!(created.is_ok(), "{at}: {created:?}");
+                assert_eq!(next_value(&conn, &format!("{database}.s2")), Ok(1), "{at}");
+            }
+            assert!(stopped > 0, "{statement} (mvcc: {mvcc})");
+        }
+    }
+}
+
+/// The next value of the sequence `name`, or the error.
+fn next_value(conn: &Arc<turso_core::Connection>, name: &str) -> Result<i64, String> {
+    let mut value = None;
+    conn.prepare(format!("SELECT nextval('{name}')"))
+        .and_then(|mut stmt| {
+            stmt.run_with_row_callback(|row| {
+                value = Some(row.get::<i64>(0)?);
+                Ok(())
+            })
+        })
+        .map_err(|err| err.to_string())?;
+    value.ok_or_else(|| "no row".to_string())
 }

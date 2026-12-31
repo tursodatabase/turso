@@ -16,7 +16,7 @@ use crate::{turso_assert, Result};
 /// code carries the value and cannot read it: only this module can.
 // FIXME(pg-stored-text): keep the definition in the frontend's own state (needs the
 // FIXME(pg-schema-load) order). Then delete this type, `stored_sql_as`,
-// `rewrite_dialect_sql`, `read_dialect_sql` and the `stored_definition` fields.
+// `rewrite_dialect_sql`, `read_dialect_sql` and the `stored_definition` field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredDefinition(Option<Arc<str>>);
 

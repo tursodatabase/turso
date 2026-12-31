@@ -17,7 +17,9 @@ use crate::connection::CompiledSetting;
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
-use crate::schema::{BTreeTable, Index, IndexColumn, Schema, Table, EXPR_INDEX_SENTINEL};
+use crate::schema::{
+    BTreeTable, Column, Index, IndexColumn, Schema, Table, View, EXPR_INDEX_SENTINEL,
+};
 use crate::storage::pager::AutoVacuumMode;
 use crate::storage::pager::Pager;
 use crate::storage::sqlite3_ondisk::CacheSize;
@@ -154,8 +156,10 @@ fn foreign_key_action_name(action: ast::RefAct) -> &'static str {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn emit_table_list_rows_for_schema(
     program: &mut ProgramBuilder,
+    resolver: &Resolver,
     schema: &Schema,
     namespace: NamespaceId,
     database_id: usize,
@@ -202,7 +206,7 @@ fn emit_table_list_rows_for_schema(
                 program,
                 &view.name,
                 "view",
-                view.columns.len(),
+                view_columns(resolver, database_id, namespace, &view).len(),
                 false,
                 false,
             );
@@ -228,11 +232,35 @@ fn emit_table_list_rows_for_schema(
             program,
             &view.name,
             "view",
-            view.columns.len(),
+            view_columns(resolver, database_id, namespace, view).len(),
             false,
             false,
         );
     }
+}
+
+/// The columns of `view`, a view of `namespace` of the database
+/// `database_id`, as its body gives them. [View::columns] has the columns
+/// that the schema of the view alone gave when the view was built. As in
+/// SQLite, a TEMP view finds its tables in temp, then in main, then in the
+/// attached databases, so there it has no columns of a table of another
+/// database. When the body gives no columns, as when a table that it reads
+/// does not exist, these are [View::columns].
+fn view_columns<'v>(
+    resolver: &Resolver,
+    database_id: usize,
+    namespace: NamespaceId,
+    view: &'v View,
+) -> std::borrow::Cow<'v, [Column]> {
+    if database_id != crate::TEMP_DB_ID {
+        return std::borrow::Cow::Borrowed(&view.columns);
+    }
+    super::alter::with_source_schemas(resolver, database_id, |schemas| {
+        crate::schema::view::columns_of_view(namespace, view, schemas)
+    })
+    .map_or(std::borrow::Cow::Borrowed(&view.columns[..]), |columns| {
+        std::borrow::Cow::Owned(columns.into_iter().collect())
+    })
 }
 
 /// SQLite matches PRAGMA names without regard to case.
@@ -1405,6 +1433,7 @@ fn query_pragma(
                     for namespace in schema.namespace_ids() {
                         emit_table_list_rows_for_schema(
                             program,
+                            resolver,
                             schema,
                             namespace,
                             current_database_id,
@@ -1477,7 +1506,12 @@ fn query_pragma(
                     {
                         emit_columns_for_table_info(
                             program,
-                            &view.columns,
+                            &view_columns(
+                                resolver,
+                                table_namespace.database_id,
+                                table_namespace.id,
+                                &view,
+                            ),
                             // Views are query definitions, not tables; pk is always 0.
                             None,
                             base_reg,
@@ -1548,7 +1582,12 @@ fn query_pragma(
                     {
                         emit_columns_for_table_info(
                             program,
-                            &view.columns,
+                            &view_columns(
+                                resolver,
+                                table_namespace.database_id,
+                                table_namespace.id,
+                                &view,
+                            ),
                             // Views are query definitions, not tables; pk is always 0.
                             None,
                             base_reg,

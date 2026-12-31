@@ -113,6 +113,7 @@ pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache, ReturningBufferCtx,
 };
+pub(in crate::translate) use metadata::supports_row_value_binary_comparison;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
@@ -128,6 +129,7 @@ pub(crate) use utils::{
     as_typed_any_of_list, as_typed_operator, column_reference_name, default_for_row,
     in_list_operands, in_operand_columns,
 };
+pub(crate) use vectors::compares_row_values_of_different_sizes;
 pub use vectors::expr_vector_size;
 pub(in crate::translate) use walk::expr_contains;
 pub use walk::{

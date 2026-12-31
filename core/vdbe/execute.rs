@@ -12,17 +12,9 @@ use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
 use crate::mvcc::MvccClock;
-use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
+use crate::namespace::{mangle_name, NamespaceId};
 use crate::numeric::Numeric;
-use crate::schema::alter_table::{
-    names_trigger_row, on_clause_names_renamed_table, on_clause_qualifiers, rename_identifiers,
-    rewrite_check_expr_table_refs, rewrite_trigger_table_refs, rewrite_view_for_table_rename,
-    rewrite_views_in_schemas, table_qualifiers, RewrittenView, TablesWithOldName,
-    TriggerRowColumns,
-};
-use crate::schema::ident::Ident;
-use crate::schema::view::{SourceSchemas, ViewBodyColumns};
-use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
+use crate::schema::{Index, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -53,7 +45,8 @@ use crate::vdbe::affinity::{
 };
 use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
+    CheckViewsData, ColumnChange, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags,
+    Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -151,7 +144,6 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, Name, QualifiedName};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -1532,8 +1524,13 @@ pub(super) fn op_vopen(
             "the slot of cursor id {cursor_id} belongs to one virtual table in a program"
         ),
         _ => {
-            let cursor =
-                virtual_table.open(connection.clone(), || state.times_of_statement(connection))?;
+            // The cursor reads the table object of this connection. It keeps
+            // the id of the table of the statement, for the check above.
+            let cursor = virtual_table.connected(connection)?.open_for(
+                connection.clone(),
+                virtual_table.id(),
+                || state.times_of_statement(connection),
+            )?;
             state.cursors[*cursor_id].replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
@@ -1548,41 +1545,18 @@ pub(super) fn op_vcreate(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        VCreate {
-            module_name,
-            table_name,
-            args_reg,
-        },
-        insn
-    );
-    let module_name = state.registers[*module_name].get_value().to_string();
-    let table_name = state.registers[*table_name].get_value().to_string();
-    let args = if let Some(args_reg) = args_reg {
-        if let Register::Record(rec) = &state.registers[*args_reg] {
-            rec.iter()?
-                .map(|v| Ok::<_, LimboError>(v?.to_owned()?))
-                .collect::<Result<_, _>>()?
-        } else {
-            mark_unlikely();
-            return Err(
-                LimboError::InternalError("VCreate: args_reg is not a record".to_string()).into(),
-            );
-        }
-    } else {
-        vec![]
-    };
-    let conn = connection.clone();
-    let table = crate::VirtualTable::table(
-        conn.dialect().as_ref(),
-        Some(&table_name),
-        &module_name,
-        args,
-        &conn.syms.read(),
-    )?;
-    {
-        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
-    }
+    load_insn!(VCreate { db, table_name }, insn);
+    let vtab = connection
+        .with_schema(*db, |schema| {
+            schema
+                .get_table(NamespaceId::ROOT, table_name)
+                .and_then(|table| table.virtual_table())
+        })
+        .expect("the ParseSchema before VCreate loads the new virtual table");
+    // The connection keeps this object until the table changes or the
+    // connection closes. So a later statement of this connection, such as
+    // DROP TABLE, works also when the module can no longer connect the table.
+    vtab.connected(connection)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -1735,7 +1709,9 @@ pub(super) fn op_vupdate(
             unreachable!("sqlite_dbpage writes require cli_only feature");
         }
     } else {
-        virtual_table.update(&argv, &mut state.extension_state)
+        virtual_table
+            .connected(connection)?
+            .update(&argv, &mut state.extension_state)
     };
     // Like SQLite's OP_VUpdate, an INSERT (argv[0] is NULL) sets
     // last_insert_rowid() to the rowid the module returns, and every write
@@ -1798,52 +1774,64 @@ pub(super) fn op_vdestroy(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(VDestroy { db: _, table_name }, insn);
-    let conn = connection.clone();
-    {
-        let Some(vtab) = Arc::make_mut(&mut conn.syms.write().vtabs).remove(table_name) else {
-            mark_unlikely();
-            return Err(crate::LimboError::InternalError(
-                "Could not find Virtual Table to Destroy".to_string(),
-            )
-            .into());
-        };
-        vtab.destroy()?;
+    load_insn!(VDestroy { db, table_name }, insn);
+    // The table is in the schema until the DROP removes its row.
+    let vtab = connection.with_schema(*db, |schema| {
+        schema
+            .get_table(NamespaceId::ROOT, table_name)
+            .and_then(|table| table.virtual_table())
+    });
+    let Some(vtab) = vtab else {
+        mark_unlikely();
+        return Err(crate::LimboError::InternalError(format!(
+            "VDestroy: no virtual table {table_name} in the schema"
+        ))
+        .into());
+    };
+    let object = vtab.connected(connection)?;
+    let destroyed = object.destroy();
+    // The module frees the object in xDestroy, also when xDestroy fails, so
+    // nothing may use the object again: COMMIT and ROLLBACK skip it, and the
+    // next use connects again. Like the separate schemas of SQLite's
+    // connections, other connections keep their objects.
+    if let Some(txns) = connection.vtab_txn_states.write().as_deref_mut() {
+        txns.remove(&object.id());
     }
+    vtab.disconnect(connection.vtab_owner_id);
+    destroyed?;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_vbegin(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VBegin { cursor_id }, insn);
-    let cursor = state.get_cursor(*cursor_id);
-    let cursor = cursor.as_virtual_mut();
-    let vtab_id = cursor
-        .vtab_id()
-        .expect("VBegin on non ext-virtual table cursor");
+    let (_, CursorType::VirtualTable(vtab)) = &program.cursor_ref[*cursor_id] else {
+        panic!("VBegin on non-virtual table cursor");
+    };
+    let vtab = vtab.connected(connection)?;
     let mut states = connection.vtab_txn_states.write();
-    if states.get_or_insert_with(Box::default).insert(vtab_id) {
-        // Only begin a new transaction if one is not already active for this virtual table module
-        let vtabs = &connection.syms.read().vtabs;
-        let vtab = vtabs
-            .iter()
-            .find(|p| p.1.id().eq(&vtab_id))
-            .expect("Could not find virtual table for VBegin");
-        vtab.1.begin()?;
+    // Begin only once per table object in a transaction. The map keeps the
+    // object, so COMMIT and ROLLBACK reach it even if a later schema load
+    // replaced it in the schema.
+    if let std::collections::hash_map::Entry::Vacant(entry) =
+        states.get_or_insert_with(Box::default).entry(vtab.id())
+    {
+        vtab.begin()?;
+        entry.insert(vtab.clone());
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_vrename(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -1857,18 +1845,10 @@ pub(super) fn op_vrename(
         insn
     );
     let name = state.registers[*new_name_reg].get_value().to_string();
-    let cursor = state.get_cursor(*cursor_id);
-    let cursor = cursor.as_virtual_mut();
-    let vtabs = &connection.syms.read().vtabs;
-    let vtab = vtabs
-        .iter()
-        .find(|p| {
-            p.1.id().eq(&cursor
-                .vtab_id()
-                .expect("non ext-virtual table used in VRollback"))
-        })
-        .expect("Could not find virtual table for VRollback");
-    vtab.1.rename(&name)?;
+    let (_, CursorType::VirtualTable(vtab)) = &program.cursor_ref[*cursor_id] else {
+        panic!("VRename on non-virtual table cursor");
+    };
+    vtab.connected(connection)?.rename(&name)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -3385,13 +3365,8 @@ pub(super) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
     let Some(set) = set.as_deref_mut().filter(|set| !set.is_empty()) else {
         return Ok(());
     };
-    let reg = &conn.syms.read().vtabs;
-    for id in set.drain() {
-        let vtab = reg
-            .iter()
-            .find(|(_, vtab)| vtab.id() == id)
-            .expect("vtab must exist");
-        vtab.1.commit()?;
+    for (_, vtab) in set.drain() {
+        vtab.commit()?;
     }
     Ok(())
 }
@@ -3662,13 +3637,8 @@ pub(super) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
     let Some(set) = set.as_deref_mut().filter(|set| !set.is_empty()) else {
         return Ok(());
     };
-    let reg = &conn.syms.read().vtabs;
-    for id in set.drain() {
-        let vtab = reg
-            .iter()
-            .find(|(_, vtab)| vtab.id() == id)
-            .expect("vtab must exist");
-        vtab.1.rollback()?;
+    for (_, vtab) in set.drain() {
+        vtab.rollback()?;
     }
     Ok(())
 }
@@ -4622,6 +4592,14 @@ fn op_transaction_inner(
                 let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
                 let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
+                if statement_writes_db {
+                    // Each Transaction of the statement comes here. The first
+                    // one comes before any change of the statement. Two reads
+                    // of counters are cheap enough for each write statement.
+                    state
+                        .schema_changes_at_start
+                        .get_or_insert_with(|| connection.schema_changes());
+                }
                 if needs_stmt_journal {
                     if is_main_db {
                         let res = state.begin_statement(connection, &pager, statement_writes_db)?;
@@ -5194,14 +5172,44 @@ pub(super) fn op_savepoint(
             // consistent across tables / indexes / sequences without any
             // I/O.
             if let Some(info) = frame_info {
+                // SQLite loads the schema again here when the transaction
+                // changed it, and the load connects each virtual table again.
+                // If the main schema did not change after the savepoint, the
+                // connection already has the schema of the savepoint. Then
+                // the objects of the connection stay, with the rows that a
+                // module keeps in them.
+                let main_schema_changed =
+                    !Arc::ptr_eq(&*conn.schema.read(), &info.main_schema_snapshot);
                 *conn.schema.write() = info.main_schema_snapshot;
+                if main_schema_changed {
+                    conn.schema
+                        .read()
+                        .disconnect_virtual_tables(conn.vtab_owner_id);
+                }
                 if let Some(temp_db) = conn.temp.database.read().as_ref() {
                     match info.temp_schema_snapshot {
                         Some(snap) => *temp_db.db.schema.lock() = snap,
                         None => *temp_db.db.schema.lock() = conn.empty_temp_schema(),
                     }
                 }
+                // The same holds for the schema of each attached database. A
+                // change after the savepoint copied the schema of the
+                // savepoint, or made the first copy of the transaction.
+                let changed_attached: Vec<usize> = conn
+                    .database_schemas()
+                    .read()
+                    .iter()
+                    .filter(|(id, schema)| {
+                        info.staged_schema_snapshot
+                            .get(id)
+                            .is_none_or(|snapshot| !Arc::ptr_eq(snapshot, schema))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
                 *conn.database_schemas().write() = info.staged_schema_snapshot;
+                for database_id in changed_attached {
+                    conn.disconnect_attached_virtual_tables(database_id);
+                }
                 conn.bump_prepare_context_generation();
                 if let (Some(hooks), Some(memo)) = (conn.hooks(), &info.hooks_memo) {
                     hooks.rolled_back_to_savepoint(&conn, memo);
@@ -5212,12 +5220,7 @@ pub(super) fn op_savepoint(
             // have been rolled back. Next header read repopulates them from
             // the restored on-disk pages — which now match the in-memory
             // snapshot we just installed.
-            conn.with_all_attached_pagers_with_index(|pagers| {
-                for (_db_id, attached_pager) in pagers {
-                    attached_pager.set_schema_cookie(None);
-                }
-            });
-            pager.set_schema_cookie(None);
+            conn.forget_cached_schema_cookies(pager);
             conn.index_methods_on_savepoint_rolled_back();
 
             state.pc += 1;
@@ -13863,6 +13866,8 @@ pub(super) struct OpParseSchemaInner {
     trigger_target_database_id: Option<usize>,
     db: usize,
     previous_auto_commit: bool,
+    /// Whether the rows replace the whole schema of `db`, as after ALTER TABLE.
+    reload_all: bool,
 }
 
 /// A row of `sqlite_schema` read by ParseSchema.
@@ -13907,55 +13912,25 @@ pub(super) fn op_parse_schema(
         return op_parse_schema_step(state, &conn);
     }
 
+    // ALTER TABLE reloads temp too, which has no schema until it is used.
+    if *db == crate::TEMP_DB_ID && where_clause.is_none() && conn.temp.database.read().is_none() {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     // set auto commit to false in order for parse schema to not commit changes as transaction state is stored in connection,
     // and we use the same connection for nested query.
     let previous_auto_commit = conn.auto_commit.load(Ordering::SeqCst);
     conn.auto_commit.store(false, Ordering::SeqCst);
 
-    // For attached databases, qualify the sqlite_schema table with the database name.
-    // The name is quoted, because the alias of ATTACH can be any name, such as "my db".
-    let schema_table = if *db != crate::MAIN_DB_ID {
-        let db_name = conn
-            .namespace_name(*db)
-            .unwrap_or_else(|| "main".to_string());
-        format!("{}.sqlite_schema", quote_identifier(&db_name))
-    } else {
-        SCHEMA_TABLE_NAME.to_string()
+    let stmt = match prepare_schema_rows_statement(&conn, *db, where_clause.as_deref()) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            conn.auto_commit
+                .store(previous_auto_commit, Ordering::SeqCst);
+            return Err(err.into());
+        }
     };
-    let sql = if let Some(where_clause) = where_clause {
-        format!("SELECT * FROM {schema_table} WHERE {where_clause}")
-    } else {
-        format!("SELECT * FROM {schema_table}")
-    };
-    let mut stmt = conn.prepare_internal(sql)?;
-    // ParseSchema runs as a nested helper statement inside the parent schema
-    // mutation. It only reads sqlite_schema, so a statement subtransaction is
-    // unnecessary and can contend with the parent's subjournal on temp/attached
-    // pagers, surfacing as SQLITE_BUSY during temp DDL.
-    stmt.program
-        .prepared
-        .needs_stmt_subtransactions
-        .store(false, Ordering::Relaxed);
-
-    if *db != crate::MAIN_DB_ID
-        && *db != crate::TEMP_DB_ID
-        && !conn
-            .attached_databases
-            .read()
-            .index_to_data
-            .contains_key(db)
-    {
-        conn.auto_commit
-            .store(previous_auto_commit, Ordering::SeqCst);
-        return Err(LimboError::InternalError(format!(
-            "stale reference to detached database (index {db})"
-        ))
-        .into());
-    }
-
-    // Set up MVCC transaction for the nested statement
-    let mv_tx = connection.get_mv_tx();
-    stmt.set_mv_tx(mv_tx);
 
     // Store state for resumption across IO boundaries
     *state.active_op_state.parse_schema() = Some(Box::new(OpParseSchemaInner {
@@ -13964,6 +13939,7 @@ pub(super) fn op_parse_schema(
         trigger_target_database_id: *trigger_target_database_id,
         db: *db,
         previous_auto_commit,
+        reload_all: where_clause.is_none(),
     }));
 
     // Now begin stepping through the schema rows
@@ -13990,14 +13966,8 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     .parse_schema()
                     .as_mut()
                     .expect("parse schema state should exist");
-                let row = inner.stmt.row().expect("row should be present");
-                inner.rows.try_push(SchemaRow {
-                    ty: row.get::<&str>(0)?.to_string(),
-                    name: row.get::<&str>(1)?.to_string(),
-                    tbl_name: row.get::<&str>(2)?.to_string(),
-                    root_page: row.get::<i64>(3)?,
-                    sql: row.get::<&str>(4).ok().map(str::to_string),
-                })?;
+                let row = schema_row(inner.stmt.row().expect("row should be present"))?;
+                inner.rows.try_push(row)?;
                 continue;
             }
             StepResult::Done => {
@@ -14007,6 +13977,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     trigger_target_database_id,
                     db,
                     previous_auto_commit,
+                    reload_all,
                 } = *state
                     .active_op_state
                     .parse_schema()
@@ -14016,12 +13987,6 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 drop(stmt);
                 conn.auto_commit
                     .store(previous_auto_commit, Ordering::SeqCst);
-                // The rows are added only after the nested `sqlite_schema` scan
-                // finishes, so the schema is changed in place and copied only when
-                // another owner (the committed schema or a savepoint) still shares it.
-                // The qualifiers are read before `with_database_schema_mut` locks the
-                // schema: reading them takes the main schema lock, which that call may hold.
-                let qualifiers = conn.current_qualifiers();
                 // SetCookie has already run for the current temp DDL, so the temp pager's
                 // header cookie is the new schema version. Without it the cached version
                 // can differ from the header on later temp DDL in the same transaction,
@@ -14036,51 +14001,15 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 } else {
                     None
                 };
-                let syms = conn.syms.read();
-                let dialect = conn.dialect();
-                conn.with_database_schema_mut(db, |schema| {
-                    let attached_resolver = |alias: &str| {
-                        qualifiers
-                            .database_id(&crate::util::normalize_ident(conn.ident_rules(), alias))
-                    };
-                    let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
-                    for row in &rows {
-                        dialect.catalog().add_stored_row(
-                            schema,
-                            &crate::dialect::StoredSchemaRow {
-                                kind: &row.ty,
-                                name: &row.name,
-                                table_name: &row.tbl_name,
-                                root_page: row.root_page,
-                                definition: row.sql.as_deref(),
-                            },
-                            &syms,
-                            &mut unbuilt,
-                            &attached_resolver,
-                            dialect.as_ref(),
-                        )?;
-                        if row.ty == "trigger" {
-                            if let Some(target_database_id) = trigger_target_database_id {
-                                schema.set_trigger_target_database_id(
-                                    NamespaceId::ROOT,
-                                    &row.name,
-                                    target_database_id,
-                                )?;
-                            }
-                        }
-                    }
-                    if let Some(cookie) = temp_schema_cookie {
-                        schema.schema_version = cookie;
-                    }
-                    dialect.catalog().build_views_and_indexes(
-                        schema,
-                        &dialect,
-                        &syms,
-                        unbuilt,
-                        has_mv_store,
-                        Some(crate::schema::StoredBindFailure::OfStatement),
-                    )
-                })??;
+                install_schema_rows(
+                    conn,
+                    db,
+                    &rows,
+                    trigger_target_database_id,
+                    reload_all,
+                    has_mv_store,
+                    temp_schema_cookie,
+                )?;
 
                 state.pc += 1;
                 state.active_op_state.clear();
@@ -14118,6 +14047,216 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
             }
         }
     }
+}
+
+/// Loads the whole schema of database `db` again from the rows of its
+/// `sqlite_schema`, as ParseSchema with no WHERE clause does, and gives it
+/// the schema cookie in the header of `db`. It blocks on I/O. The caller
+/// runs it inside an explicit transaction, so the nested statement does not
+/// commit.
+pub(crate) fn reload_schema_from_rows(conn: &Arc<Connection>, db: usize) -> Result<()> {
+    turso_assert!(
+        !conn.auto_commit.load(Ordering::SeqCst),
+        "a schema reload from rows needs an explicit transaction"
+    );
+    let pager = conn.get_pager_from_database_index(&db)?;
+    let mv_store = conn.mv_store_for_db(db);
+    let cookie = pager.io.block(|| {
+        with_header(&pager, mv_store.as_ref(), conn, db, |header| {
+            header.schema_cookie.get()
+        })
+    })?;
+    // The nested statement checks the version of the schema against the
+    // cookie in the header.
+    conn.with_database_schema_mut(db, |schema| schema.schema_version = cookie)?;
+    let mut stmt = prepare_schema_rows_statement(conn, db, None)?;
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(schema_row(row)?);
+        Ok(())
+    })?;
+    let has_mv_store = stmt.mv_store().is_some();
+    drop(stmt);
+    install_schema_rows(conn, db, &rows, None, true, has_mv_store, None)
+}
+
+/// Prepares the nested statement that reads the rows of the `sqlite_schema`
+/// of database `db`: all rows, or the rows that `where_clause` selects.
+fn prepare_schema_rows_statement(
+    conn: &Arc<Connection>,
+    db: usize,
+    where_clause: Option<&str>,
+) -> Result<crate::Statement> {
+    if db != crate::MAIN_DB_ID
+        && db != crate::TEMP_DB_ID
+        && !conn
+            .attached_databases
+            .read()
+            .index_to_data
+            .contains_key(&db)
+    {
+        return Err(LimboError::InternalError(format!(
+            "stale reference to detached database (index {db})"
+        )));
+    }
+    // For attached databases, qualify the sqlite_schema table with the database name.
+    // The name is quoted, because the alias of ATTACH can be any name, such as "my db".
+    let schema_table = if db != crate::MAIN_DB_ID {
+        let db_name = conn
+            .namespace_name(db)
+            .unwrap_or_else(|| "main".to_string());
+        format!("{}.sqlite_schema", quote_identifier(&db_name))
+    } else {
+        SCHEMA_TABLE_NAME.to_string()
+    };
+    let sql = if let Some(where_clause) = where_clause {
+        format!("SELECT * FROM {schema_table} WHERE {where_clause}")
+    } else {
+        format!("SELECT * FROM {schema_table}")
+    };
+    let mut stmt = conn.prepare_internal(sql)?;
+    // ParseSchema runs as a nested helper statement inside the parent schema
+    // mutation. It only reads sqlite_schema, so a statement subtransaction is
+    // unnecessary and can contend with the parent's subjournal on temp/attached
+    // pagers, surfacing as SQLITE_BUSY during temp DDL.
+    stmt.program
+        .prepared
+        .needs_stmt_subtransactions
+        .store(false, Ordering::Relaxed);
+    stmt.set_mv_tx(conn.get_mv_tx());
+    Ok(stmt)
+}
+
+/// Reads a row of the statement from [`prepare_schema_rows_statement`].
+fn schema_row(row: &crate::Row) -> Result<SchemaRow> {
+    Ok(SchemaRow {
+        ty: row.get::<&str>(0)?.to_string(),
+        name: row.get::<&str>(1)?.to_string(),
+        tbl_name: row.get::<&str>(2)?.to_string(),
+        root_page: row.get::<i64>(3)?,
+        sql: row.get::<&str>(4).ok().map(str::to_string),
+    })
+}
+
+/// Adds the schema `rows` of database `db` to its schema. With `reload_all`,
+/// the rows replace the whole schema. `schema_version`, if given, becomes the
+/// version of the schema.
+fn install_schema_rows(
+    conn: &Arc<Connection>,
+    db: usize,
+    rows: &[SchemaRow],
+    trigger_target_database_id: Option<usize>,
+    reload_all: bool,
+    has_mv_store: bool,
+    schema_version: Option<u32>,
+) -> Result<()> {
+    // The rows are added only after the nested `sqlite_schema` scan
+    // finishes, so the schema is changed in place and copied only when
+    // another owner (the committed schema or a savepoint) still shares it.
+    // The qualifiers are read before `with_database_schema_mut` locks the
+    // schema: reading them takes the main schema lock, which that call may hold.
+    let qualifiers = conn.current_qualifiers();
+    let fresh = if reload_all {
+        Some(conn.get_source_database(db).new_schema()?)
+    } else {
+        None
+    };
+    let syms = conn.syms.read();
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(db, |schema| -> Result<()> {
+        // A TEMP trigger's target database is not in its row: keep it by name.
+        // A failed statement puts back the row of a trigger that it removed,
+        // so the targets of the removed triggers come first, and the target
+        // of a trigger in the schema replaces the target of a removed trigger
+        // of the same name.
+        let mut trigger_targets = Vec::new();
+        if fresh.is_some() {
+            for (name, target) in schema.removed_trigger_targets() {
+                trigger_targets.push((name.clone(), *target));
+            }
+            for trigger in schema.triggers(NamespaceId::ROOT) {
+                if let Some(target) = trigger.target_database_id {
+                    trigger_targets.push((trigger.name.clone(), target));
+                }
+            }
+        }
+        // A load of all rows finds the module of each virtual table of the
+        // old schema, which the connection uses also without its own module,
+        // and keeps a table that its module refuses to connect again.
+        let reload_syms = fresh.is_some().then(|| {
+            // SQLite connects each virtual table again when it loads the
+            // schema. So the connection drops its table objects, also the
+            // objects of a table that the load keeps.
+            schema.disconnect_virtual_tables(conn.vtab_owner_id);
+            syms.with_virtual_tables_of(schema)
+        });
+        let syms: &crate::SymbolTable = reload_syms.as_ref().unwrap_or(&syms);
+        // The rows go into a new schema, which replaces the old one only
+        // when every row loads. If a row fails, the statement fails and
+        // the old schema stays, as it matches the rows after the rollback.
+        let mut reloaded = fresh
+            .map(|fresh| schema.emptied_for_reload(fresh))
+            .transpose()?;
+        let target = match reloaded.as_mut() {
+            Some(reloaded) => reloaded,
+            None => &mut *schema,
+        };
+        let attached_resolver = |alias: &str| {
+            qualifiers.database_id(&crate::util::normalize_ident(conn.ident_rules(), alias))
+        };
+        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
+        for row in rows {
+            dialect.catalog().add_stored_row(
+                target,
+                &crate::dialect::StoredSchemaRow {
+                    kind: &row.ty,
+                    name: &row.name,
+                    table_name: &row.tbl_name,
+                    root_page: row.root_page,
+                    definition: row.sql.as_deref(),
+                },
+                syms,
+                &mut unbuilt,
+                &attached_resolver,
+                dialect.as_ref(),
+            )?;
+            if row.ty == "trigger" {
+                if let Some(target_database_id) = trigger_target_database_id {
+                    target.set_trigger_target_database_id(
+                        NamespaceId::ROOT,
+                        &row.name,
+                        target_database_id,
+                    )?;
+                }
+            }
+        }
+        for (name, target_database_id) in trigger_targets {
+            // A trigger can have no row: a statement that removed it
+            // succeeded, or a failed statement created it.
+            if target.get_trigger(NamespaceId::ROOT, &name).is_some() {
+                target.set_trigger_target_database_id(
+                    NamespaceId::ROOT,
+                    &name,
+                    target_database_id,
+                )?;
+            }
+        }
+        if let Some(cookie) = schema_version {
+            target.schema_version = cookie;
+        }
+        dialect.catalog().build_views_and_indexes(
+            target,
+            &dialect,
+            syms,
+            unbuilt,
+            has_mv_store,
+            Some(crate::schema::StoredBindFailure::OfStatement),
+        )?;
+        if let Some(reloaded) = reloaded {
+            *schema = reloaded;
+        }
+        Ok(())
+    })?
 }
 
 /// Phases of the multi-statement state machine driven by [`op_init_cdc_version`].
@@ -15678,97 +15817,6 @@ pub(super) fn op_cast(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Regenerate trigger SQL from its in-memory fields to keep trigger.sql
-/// in sync after table/column renames. `table_qualifier` is the `db.` of the
-/// trigger's `ON db.t` as its SQL wrote it, which the new SQL has to keep.
-fn regenerate_trigger_sql(
-    trigger: &crate::schema::Trigger,
-    table_qualifier: Option<Name>,
-) -> String {
-    use crate::translate::trigger::create_trigger_to_sql;
-
-    let trigger_name = QualifiedName {
-        namespace: None,
-        name: Name::from_string(&trigger.name),
-        alias: None,
-    };
-    let tbl_name = QualifiedName {
-        namespace: table_qualifier,
-        name: Name::from_string(&trigger.table_name),
-        alias: None,
-    };
-    create_trigger_to_sql(
-        trigger.temporary,
-        false, // IF NOT EXISTS is stripped from stored schema SQL
-        &trigger_name,
-        Some(trigger.time),
-        &trigger.event,
-        &tbl_name,
-        trigger.for_each_row,
-        trigger.when_clause.as_ref(),
-        &trigger.commands,
-    )
-}
-
-fn sql_might_reference_identifier(sql: &str, ident: &str) -> bool {
-    if ident.is_empty() {
-        return true;
-    }
-
-    let ident = ident.as_bytes();
-    sql.as_bytes()
-        .windows(ident.len())
-        .any(|window| window.eq_ignore_ascii_case(ident))
-}
-
-/// Renames the table `normalized_from` to `normalized_to` in a trigger of
-/// the database `trigger_database_id`. `unqualified_names_table` says
-/// whether a name without a qualifier names the table,
-/// `unqualified_targets_table` whether the table that a command changes
-/// does, and `table_qualifiers` are the qualifiers that name the table's
-/// database or namespace, see [table_qualifiers].
-#[expect(clippy::too_many_arguments)]
-fn rewrite_trigger_for_table_rename(
-    conn: &Connection,
-    trigger: &mut crate::schema::Trigger,
-    trigger_database_id: usize,
-    row_columns: &RowColumnsOfTriggers,
-    normalized_from: &str,
-    normalized_to: &str,
-    unqualified_names_table: bool,
-    unqualified_targets_table: bool,
-    table_qualifiers: Option<&[String]>,
-) {
-    let old_sql = trigger.sql.clone();
-    // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
-    let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
-    let trigger_table_columns = row_columns
-        .trigger_tables
-        .get(&(trigger_database_id, trigger.name.clone()));
-    let kept_name = rewrite_trigger_table_refs(
-        conn.ident_rules(),
-        trigger.when_clause.as_mut(),
-        &mut trigger.commands,
-        normalized_from,
-        normalized_to,
-        unqualified_names_table,
-        unqualified_targets_table,
-        table_qualifiers,
-        Some(TriggerRowColumns {
-            event: &trigger.event,
-            trigger_table: trigger_table_columns.map(Vec::as_slice),
-        }),
-        Some(row_columns.tables_of(trigger_database_id)),
-    );
-    // ALTER TABLE refuses such a rename before this program runs, see
-    // rewrite_trigger_sql_for_table_rename.
-    turso_assert!(kept_name.is_none(), "the rename breaks a name of a trigger");
-    let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
-    if new_sql != old_sql {
-        trigger.sql = new_sql;
-    }
-}
-
 pub(super) fn op_rename_table(
     _program: &Program,
     state: &mut ProgramState,
@@ -15782,232 +15830,14 @@ pub(super) fn op_rename_table(
         namespace,
         from,
         to,
-        unqualified_temp_names_table,
     } = data.as_ref();
-
     let normalized_from = normalize_ident(connection.ident_rules(), from.as_str());
     let normalized_to = normalize_ident(connection.ident_rules(), to.as_str());
 
-    let conn = connection.clone();
-    let database_name = conn.namespace_name(*db).ok_or_else(|| {
-        LimboError::InternalError(format!("unknown database id {} during ALTER TABLE", *db))
-    })?;
-    // The qualifiers that name the table in a view or trigger of the table's
-    // database and in a TEMP view or trigger, as the rewrite of the stored
-    // rows has them.
-    let (qualifiers, temp_qualifiers) = conn.with_schema(crate::MAIN_DB_ID, |schema| {
-        (
-            table_qualifiers(schema, *namespace, &database_name, *db == crate::TEMP_DB_ID),
-            table_qualifiers(schema, *namespace, &database_name, true),
-        )
-    });
-    let ident_rules = conn.ident_rules();
-    // A qualifier `new` or `old` of a trigger can name the renamed table or
-    // the row of the trigger, see [TriggerRowColumns]. Read the columns
-    // before the schemas change.
-    let row_columns = RowColumnsOfTriggers::read(&conn, *db, *namespace, &normalized_from);
-
-    // Automatic indexes are named after the table's mangled name, as in its schema row.
-    let mangled_from = crate::namespace::mangle_name(*namespace, &normalized_from);
-    // The new name is as the statement wrote it.
-    let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
-    let dialect = conn.dialect();
-    let constraint_index_name = dialect.facts().schema.constraint_index_name;
-    let stored_change = crate::dialect::TableChange::RenameTable {
-        from: &mangled_from,
-        to: &mangled_to,
-    };
-
-    conn.with_database_schema_mut(*db, |schema| -> crate::Result<()> {
-        if let Some(mut indexes) = schema.take_indices(*namespace, &normalized_from) {
-            indexes.iter_mut().for_each(|index| {
-                let index = Arc::make_mut(index);
-                normalized_to.clone_into(&mut index.table_name);
-                // Keep the partial index WHERE the same as its stored SQL.
-                if let Some(expr) = index.where_clause.as_deref_mut() {
-                    rewrite_check_expr_table_refs(
-                        connection.ident_rules(),
-                        expr,
-                        &normalized_from,
-                        &normalized_to,
-                    );
-                }
-                if constraint_index_name == crate::dialect::ConstraintIndexName::TableAndNumber {
-                    if let Some(name) = crate::util::renamed_automatic_index_name(
-                        index.name.as_str(),
-                        &mangled_from,
-                        &mangled_to,
-                    ) {
-                        index.name = Ident::with_rules(name, index.name.rules());
-                    }
-                }
-            });
-
-            schema.insert_indices(*namespace, normalized_to.to_owned(), indexes);
-        };
-
-        let mut table = schema
-            .take_table(*namespace, &normalized_from)
-            .expect("table being renamed should be in schema");
-        #[cfg(feature = "conn_raw_api")]
-        schema.unregister_table_root_page(table.as_ref());
-        match Arc::make_mut(&mut table) {
-            Table::BTree(btree) => {
-                let btree = Arc::make_mut(btree);
-                // update this table's own foreign keys
-                for fk_arc in &mut btree.foreign_keys {
-                    let fk = Arc::make_mut(fk_arc);
-                    if fk.parent_namespace == *namespace
-                        && crate::schema::ident::same(
-                            connection.ident_rules(),
-                            fk.parent_table.as_str(),
-                            &normalized_from,
-                        )
-                    {
-                        fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
-                    }
-                }
-
-                // Rewrite table-qualified refs in CHECK constraints
-                for check in &mut btree.check_constraints {
-                    rewrite_check_expr_table_refs(
-                        connection.ident_rules(),
-                        &mut check.expr,
-                        &normalized_from,
-                        &normalized_to,
-                    );
-                    // The captured source text no longer matches the
-                    // rewritten expression.
-                    check.source = None;
-                }
-                // The same for generated columns. Only the PostgreSQL
-                // frontend accepts a table name in such an expression.
-                for column in btree.columns_mut().iter_mut() {
-                    if let Some(expr) = column.generated_expr_mut() {
-                        rewrite_check_expr_table_refs(
-                            connection.ident_rules(),
-                            expr,
-                            &normalized_from,
-                            &normalized_to,
-                        );
-                    }
-                }
-
-                // The name keeps the case that the statement gave the new
-                // name, as the schema row does.
-                btree.name = Ident::with_rules(to.clone(), btree.name.rules());
-                dialect.catalog().change_table_definition(
-                    dialect.as_ref(),
-                    btree,
-                    &stored_change,
-                )?;
-            }
-            Table::Virtual(vtab) => {
-                Arc::make_mut(vtab).name.clone_from(&normalized_to);
-            }
-            _ => panic!("only btree and virtual tables can be renamed"),
-        }
-
-        #[cfg(feature = "conn_raw_api")]
-        schema.register_table_root_page(&normalized_to, table.as_ref());
-        schema.insert_table(*namespace, normalized_to.to_owned(), table);
-
-        let references_renamed_table = |fk: &ForeignKey| {
-            fk.parent_namespace == *namespace
-                && crate::schema::ident::same(
-                    connection.ident_rules(),
-                    fk.parent_table.as_str(),
-                    &normalized_from,
-                )
-        };
-        for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
-            // skip the table we just renamed
-            if child_namespace == *namespace
-                && crate::schema::ident::same(connection.ident_rules(), tname, &normalized_to)
-            {
-                continue;
-            }
-            // Copy only the tables that change, because other schemas share them.
-            if !matches!(t_arc.as_ref(), Table::BTree(child_btree)
-                if child_btree.foreign_keys.iter().any(|fk| references_renamed_table(fk)))
-            {
-                continue;
-            }
-            if let Table::BTree(ref mut child_btree_arc) = Arc::make_mut(t_arc) {
-                let child_btree = Arc::make_mut(child_btree_arc);
-                for fk_arc in &mut child_btree.foreign_keys {
-                    if references_renamed_table(fk_arc) {
-                        let fk = Arc::make_mut(fk_arc);
-                        fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
-                    }
-                }
-                dialect.catalog().change_table_definition(
-                    dialect.as_ref(),
-                    child_btree,
-                    &stored_change,
-                )?;
-            }
-        }
-
-        // Update triggers: move from old table name key to new, and update
-        // each trigger's table_name field and body commands. A TEMP trigger
-        // on a table of another database with the same name, as `ON main.t`,
-        // keeps its table. The rewrite of the trigger's row decides with
-        // the same rule.
-        if let Some(triggers) = schema.take_triggers(*namespace, &normalized_from) {
-            let on_qualifiers =
-                on_clause_qualifiers(*db == crate::TEMP_DB_ID, qualifiers.as_deref());
-            let (mut triggers, triggers_on_other_table): (
-                std::collections::VecDeque<_>,
-                std::collections::VecDeque<_>,
-            ) = triggers.into_iter().partition(|trigger| {
-                on_clause_names_renamed_table(
-                    ident_rules,
-                    &trigger.written_table(dialect.as_ref()),
-                    &normalized_from,
-                    true,
-                    on_qualifiers,
-                )
-            });
-            for trigger_arc in &mut triggers {
-                let trigger = Arc::make_mut(trigger_arc);
-                normalized_to.clone_into(&mut trigger.table_name);
-                rewrite_trigger_for_table_rename(
-                    &conn,
-                    trigger,
-                    *db,
-                    &row_columns,
-                    &normalized_from,
-                    &normalized_to,
-                    true,
-                    true,
-                    qualifiers.as_deref(),
-                );
-            }
-            if !triggers_on_other_table.is_empty() {
-                schema.insert_triggers(
-                    *namespace,
-                    normalized_from.to_owned(),
-                    triggers_on_other_table,
-                );
-            }
-            if !triggers.is_empty() {
-                schema.insert_triggers(*namespace, normalized_to.to_owned(), triggers);
-            }
-        }
-
-        // If the renamed table owned an implicit AUTOINCREMENT sequence,
-        // the sequence's name (`__turso_internal_autoincrement_<old>`) and
-        // its backing table's name (`__turso_internal_seq_<…>`) are both
-        // derived from the parent table. The bytecode-side rewrite in
-        // `emit_rename_autoincrement_backing_table_entry` already updated
-        // the persistent sqlite_schema row; here we mirror the rename in
-        // the in-memory `schema.sequences` and `schema.tables` maps so a
-        // subsequent INSERT under MVCC can find the sequence via
-        // `autoincrement_sequence_name(<new>)`. Without this, every
-        // INSERT into the renamed table would error with "missing
-        // implicit sequence for AUTOINCREMENT table" until the next
-        // schema reparse.
+    // The schema rows were loaded again, but a sequence has no row of its own.
+    // An implicit AUTOINCREMENT sequence is named after its table, so it moves
+    // to the new name.
+    connection.with_database_schema_mut(*db, |schema| {
         let old_seq_name =
             crate::schema::autoincrement_sequence_name(&mangle_name(*namespace, &normalized_from));
         if let Some(mut seq_arc) = schema.take_sequence(NamespaceId::ROOT, &old_seq_name) {
@@ -16015,300 +15845,13 @@ pub(super) fn op_rename_table(
                 *namespace,
                 &normalized_to,
             ));
-            // Mutate the Sequence's `name` field so its internal identity
-            // tracks the new table. `seq.name` is used by the exhaustion
-            // error message in `op_sequence_compute_next` and by the
-            // `AUTOINCREMENT_SEQ_PREFIX` strip-check in
-            // `emit_autoincrement_sqlite_sequence_sync` — keeping it in
-            // sync with the map key avoids a misleading error and a
-            // missed sqlite_sequence mirror.
             Arc::make_mut(&mut seq_arc).name.clone_from(&new_seq_name);
-            let old_backing_table =
-                crate::translate::sequence::sequence_backing_table_name(&old_seq_name);
-            let new_backing_table =
-                crate::translate::sequence::sequence_backing_table_name(&new_seq_name);
             schema.insert_sequence(NamespaceId::ROOT, new_seq_name, seq_arc);
-            if let Some(mut backing_arc) = schema.take_table(NamespaceId::ROOT, &old_backing_table)
-            {
-                if let Table::BTree(btree_arc) = Arc::make_mut(&mut backing_arc) {
-                    let btree = Arc::make_mut(btree_arc);
-                    btree.name = Ident::with_rules(new_backing_table.clone(), btree.name.rules());
-                }
-                schema.insert_table(NamespaceId::ROOT, new_backing_table, backing_arc);
-            }
         }
-
-        // Also update triggers on OTHER tables that reference the renamed table
-        // in their body commands (e.g., INSERT INTO old_name in a trigger on another table).
-        // A trigger of another namespace names the table with a qualifier.
-        let trigger_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
-        for trigger_namespace in trigger_namespaces {
-            for trigger_arc in schema.triggers_mut(trigger_namespace) {
-                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
-                    continue;
-                }
-                let trigger = Arc::make_mut(trigger_arc);
-                rewrite_trigger_for_table_rename(
-                    &conn,
-                    trigger,
-                    *db,
-                    &row_columns,
-                    &normalized_from,
-                    &normalized_to,
-                    trigger_namespace == *namespace,
-                    trigger_namespace == *namespace,
-                    qualifiers.as_deref(),
-                );
-            }
-        }
-
-        rename_table_in_views(
-            &conn,
-            schema,
-            &normalized_from,
-            to,
-            &|view_namespace| view_namespace == *namespace,
-            qualifiers.as_deref(),
-            row_columns.tables_of(*db),
-        )
-    })??;
-
-    if *db != crate::TEMP_DB_ID && conn.temp.database.read().is_some() {
-        conn.with_database_schema_mut(crate::TEMP_DB_ID, |schema| -> crate::Result<()> {
-            // A TEMP trigger may run on a table in another database. Triggers
-            // are found by the name of that table. When the table is renamed,
-            // move its TEMP triggers to the new name. Changing only the stored
-            // SQL would leave them under the old name, so they would no longer
-            // run.
-            if let Some(triggers) = schema.take_triggers(NamespaceId::ROOT, &normalized_from) {
-                let mut triggers_to_keep = std::collections::VecDeque::new();
-                let mut triggers_to_rename = std::collections::VecDeque::new();
-                for mut trigger_arc in triggers {
-                    // The rewrite of the trigger's row decides with the same
-                    // rule.
-                    if on_clause_names_renamed_table(
-                        ident_rules,
-                        &trigger_arc.written_table(dialect.as_ref()),
-                        &normalized_from,
-                        *unqualified_temp_names_table,
-                        temp_qualifiers.as_deref(),
-                    ) {
-                        let trigger = Arc::make_mut(&mut trigger_arc);
-                        normalized_to.clone_into(&mut trigger.table_name);
-                        rewrite_trigger_for_table_rename(
-                            &conn,
-                            trigger,
-                            crate::TEMP_DB_ID,
-                            &row_columns,
-                            &normalized_from,
-                            &normalized_to,
-                            *unqualified_temp_names_table,
-                            true,
-                            temp_qualifiers.as_deref(),
-                        );
-                        triggers_to_rename.push_back(trigger_arc);
-                    } else {
-                        triggers_to_keep.push_back(trigger_arc);
-                    }
-                }
-                if !triggers_to_keep.is_empty() {
-                    schema.insert_triggers(
-                        NamespaceId::ROOT,
-                        normalized_from.to_owned(),
-                        triggers_to_keep,
-                    );
-                }
-                schema.append_triggers(
-                    NamespaceId::ROOT,
-                    normalized_to.to_owned(),
-                    triggers_to_rename,
-                );
-            }
-
-            for trigger_arc in schema.triggers_mut(NamespaceId::ROOT) {
-                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
-                    continue;
-                }
-                let trigger = Arc::make_mut(trigger_arc);
-                rewrite_trigger_for_table_rename(
-                    &conn,
-                    trigger,
-                    crate::TEMP_DB_ID,
-                    &row_columns,
-                    &normalized_from,
-                    &normalized_to,
-                    *unqualified_temp_names_table,
-                    true,
-                    temp_qualifiers.as_deref(),
-                );
-            }
-
-            // As in SQLite, a TEMP view that reads the table reads it with
-            // the new name. The statement writes the same text to the rows
-            // of temp.
-            rename_table_in_views(
-                &conn,
-                schema,
-                &normalized_from,
-                to,
-                &|_| *unqualified_temp_names_table,
-                temp_qualifiers.as_deref(),
-                row_columns.tables_of(crate::TEMP_DB_ID),
-            )
-        })??;
-    }
+    })?;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-/// Renames the table `normalized_from` to `to` in the views of `schema` that
-/// name it. A view of the namespace `n` names the table without a qualifier
-/// when `unqualified_names_table(n)`, and `table_qualifiers` are the
-/// qualifiers that name the table, see [table_qualifiers]. `tables` are the
-/// tables and views with the old name that the views can read, see
-/// [rewrite_view_for_table_rename].
-fn rename_table_in_views(
-    conn: &Connection,
-    schema: &mut Schema,
-    normalized_from: &str,
-    to: &str,
-    unqualified_names_table: &dyn Fn(NamespaceId) -> bool,
-    table_qualifiers: Option<&[String]>,
-    tables: &TablesWithOldName,
-) -> crate::Result<()> {
-    let mut view_rewrites = Vec::new();
-    let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
-    for view_namespace in view_namespaces {
-        for (view_name, view) in schema.views(view_namespace) {
-            if !sql_might_reference_identifier(&view.sql, normalized_from) {
-                continue;
-            }
-            let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
-                continue;
-            };
-            if let Some(rewrite) = rewrite_view_for_table_rename(
-                conn.ident_rules(),
-                stmt,
-                normalized_from,
-                to,
-                unqualified_names_table(view_namespace),
-                table_qualifiers,
-                Some(tables),
-            ) {
-                view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
-            }
-        }
-    }
-    for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
-        let view = Arc::make_mut(
-            schema
-                .view_mut(view_namespace, &view_name)
-                .expect("view being rewritten should be in schema"),
-        );
-        view.sql = new_sql;
-        view.select_stmt = new_select;
-    }
-    Ok(())
-}
-
-/// The columns that decide what a qualifier `new` or `old` of each trigger
-/// names when RENAME TO renames a table with that name, and what a
-/// qualifier with the old name names when it also names another FROM item,
-/// read before the rename changes the schemas in memory, see
-/// [TriggerRowColumns] and [rewrite_trigger_table_refs].
-#[derive(Default)]
-struct RowColumnsOfTriggers {
-    /// The tables and views with the old name that a view or a trigger of
-    /// the database of the renamed table can read, see [TablesWithOldName].
-    tables_of_database: TablesWithOldName,
-    /// The tables and views with the old name that a TEMP view or trigger can
-    /// read.
-    tables_of_temp: TablesWithOldName,
-    /// The columns of the table of each trigger of the database of the
-    /// renamed table and of temp, by the database of the trigger and its
-    /// name.
-    trigger_tables: rustc_hash::FxHashMap<(usize, String), Vec<String>>,
-}
-
-impl RowColumnsOfTriggers {
-    /// Reads the columns for RENAME TO of the table `name` of the namespace
-    /// `namespace` of the database `database_id`. The columns of the tables
-    /// of the triggers only when the name is `new` or `old`.
-    fn read(
-        connection: &Connection,
-        database_id: usize,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Self {
-        let names_row = names_trigger_row(connection.ident_rules(), name);
-        let dialect = connection.dialect();
-        let trigger_databases = if database_id == crate::TEMP_DB_ID {
-            vec![crate::TEMP_DB_ID]
-        } else {
-            vec![database_id, crate::TEMP_DB_ID]
-        };
-        with_alter_resolver(connection, |resolver| {
-            let mut trigger_tables = rustc_hash::FxHashMap::default();
-            for trigger_database_id in trigger_databases.into_iter().filter(|_| names_row) {
-                let triggers: Vec<_> = resolver.with_schema(trigger_database_id, |schema| {
-                    schema
-                        .namespace_ids()
-                        .flat_map(|namespace| schema.triggers(namespace))
-                        .map(|trigger| {
-                            (
-                                trigger.name.clone(),
-                                trigger.written_table_qualifier(dialect.as_ref()),
-                                trigger.table_name.clone(),
-                            )
-                        })
-                        .collect()
-                });
-                for (trigger_name, written_db, table_name) in triggers {
-                    if let Some(columns) = crate::translate::alter::trigger_row_column_names(
-                        resolver,
-                        trigger_database_id,
-                        &table_name,
-                        written_db.as_ref().map(|database| database.as_str()),
-                    ) {
-                        trigger_tables.insert((trigger_database_id, trigger_name), columns);
-                    }
-                }
-            }
-            let table = crate::namespace::NamespaceRef {
-                database_id,
-                id: namespace,
-            };
-            let tables_with_old_name = |view_database_id| {
-                crate::translate::alter::tables_with_old_name(
-                    resolver,
-                    connection,
-                    view_database_id,
-                    table,
-                    name,
-                )
-            };
-            Self {
-                tables_of_database: tables_with_old_name(database_id),
-                tables_of_temp: if connection.temp.database.read().is_some() {
-                    tables_with_old_name(crate::TEMP_DB_ID)
-                } else {
-                    TablesWithOldName::default()
-                },
-                trigger_tables,
-            }
-        })
-    }
-
-    /// The tables and views with the old name that a view or a trigger of the
-    /// database `database_id` can read.
-    fn tables_of(&self, database_id: usize) -> &TablesWithOldName {
-        if database_id == crate::TEMP_DB_ID {
-            &self.tables_of_temp
-        } else {
-            &self.tables_of_database
-        }
-    }
 }
 
 /// Runs `f` with a resolver over the schemas of `connection`, as they are
@@ -16337,222 +15880,184 @@ pub(crate) fn with_alter_resolver<T>(
     f(&resolver)
 }
 
-pub(super) fn op_drop_column(
+/// Prepares each view of a namespace after ALTER TABLE loaded the schema
+/// again, and each view of temp, because a TEMP view can read a table of any
+/// database. A view that the change of the column broke cannot be prepared,
+/// and the statement fails.
+pub(super) fn op_check_views(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(DropColumn { data }, insn);
-    let crate::vdbe::insn::DropColumnData {
+    load_insn!(CheckViews { data }, insn);
+    let CheckViewsData {
         db,
         namespace,
-        table,
-        column_index,
-        stored_definition,
-        schema_version,
+        change,
+        before_change,
     } = data.as_ref();
 
     let conn = connection.clone();
-
-    let normalized_table_name = normalize_ident(connection.ident_rules(), table.as_str());
-
-    let column_name = conn.with_schema(*db, |schema| {
-        let table = schema
-            .get_table(*namespace, &normalized_table_name)
-            .expect("table being ALTERed should be in schema");
-        table
-            .get_column_at(*column_index)
-            .expect("column being ALTERed should be in schema")
-            .name
-            .clone()
-    });
-
-    // A refused drop puts back the schema in memory. In a transaction, the error rolls back
-    // only this statement, which puts back the cookie on disk but not the schema in memory,
-    // and each later statement would then fail with "Database schema changed".
-    let schema_before = conn.database_schema(*db);
-    let dropped = drop_column_from_schema(
-        &conn,
-        *db,
-        *namespace,
-        &normalized_table_name,
-        *column_index,
-        &column_name,
-        stored_definition,
-    );
-    if let Err(error) = dropped {
-        restore_schema_of_refused_change(&conn, *db, &schema_before, *schema_version)?;
-        return Err(error.into());
+    let mut view_namespaces = vec![(*db, *namespace)];
+    if *db != crate::TEMP_DB_ID {
+        view_namespaces.push((crate::TEMP_DB_ID, NamespaceId::ROOT));
+    }
+    if *before_change {
+        let mut unprepared = Vec::new();
+        for &(view_db, view_namespace) in &view_namespaces {
+            if matches!(change, ColumnChange::Drop { .. }) && view_db == *db {
+                continue;
+            }
+            conn.with_schema(view_db, |schema| {
+                conn.check_views(|| {
+                    unprepared.extend(schema.views(view_namespace).filter_map(|(view_name, _)| {
+                        let view_select_sql =
+                            select_from_view_sql(&conn, view_db, schema, view_namespace, view_name);
+                        let error = conn.prepare_sqlite(view_select_sql.as_str()).err()?;
+                        Some((view_db, view_name.to_string(), error.to_string()))
+                    }));
+                })
+            });
+        }
+        state.views_unprepared_before_change = unprepared;
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    let (action, column) = match change {
+        ColumnChange::Drop { table, column } => {
+            conn.with_schema(*db, |schema| -> crate::Result<()> {
+                let table = normalize_ident(conn.ident_rules(), table.as_str());
+                let dropped = format!(
+                    "column {column} of table {}",
+                    conn.dialect()
+                        .relation_name_in_messages(&conn, schema, *namespace, &table)
+                );
+                let dependents = conn.check_views(|| {
+                    views_broken_by_dropped_column(&conn, schema, *db, *namespace, &table, &dropped)
+                });
+                if !dependents.is_empty() {
+                    return Err(LimboError::dependent_objects(dropped, dependents));
+                }
+                Ok(())
+            })?;
+            ("drop", column)
+        }
+        ColumnChange::Rename { column } => ("rename", column),
+    };
+    let unprepared_before = &state.views_unprepared_before_change;
+    for &(view_db, view_namespace) in &view_namespaces {
+        check_views_after_change(
+            &conn,
+            view_db,
+            view_namespace,
+            change,
+            action,
+            column,
+            unprepared_before,
+        )?;
     }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Drops column `column_index`, named `column_name`, of `table` in the schema of database `db`
-/// in memory, and refuses the drop when an index or a view reads the column.
-fn drop_column_from_schema(
+/// Prepares each view of `namespace` of the database `db` after the change
+/// `change`, the `action` of `column`, as [op_check_views] does, and fails
+/// for a view that the change broke. `unprepared_before` has the views that
+/// could not be prepared before the change, with the messages of their
+/// errors (see [CheckViewsData::before_change]).
+fn check_views_after_change(
     conn: &Arc<Connection>,
     db: usize,
     namespace: NamespaceId,
-    table: &str,
-    column_index: usize,
-    column_name: &str,
-    stored_definition: &crate::schema::stored_text::StoredDefinition,
+    change: &ColumnChange,
+    action: &str,
+    column: &str,
+    unprepared_before: &[(usize, String, String)],
 ) -> crate::Result<()> {
     conn.with_schema(db, |schema| -> crate::Result<()> {
-        for index in schema.indices_including_backing(namespace, table) {
-            if index
-                .columns
-                .iter()
-                .any(|column| column.pos_in_table == column_index)
-            {
+        // As in SQLite, the check does not refuse a view whose column list
+        // and body have different numbers of columns.
+        conn.check_views(|| -> crate::Result<()> {
+            for (view_name, view) in schema.views(namespace) {
+                let view_select_sql = select_from_view_sql(conn, db, schema, namespace, view_name);
+                let Some((e, passes_rename_test)) =
+                    conn.prepare_checked_view(view_select_sql.as_str())
+                else {
+                    continue;
+                };
+                // SQLite's rename test resolves the names of a view, but it
+                // does not check a call or the window of a call, and it does
+                // not code the view. While the connection checks the views,
+                // the binder resolves each name of a view, also after a call
+                // that it refuses, after a window name that no WINDOW clause
+                // defines, and in a window that no call uses, and then the
+                // statement fails with the error of the call. So such a call,
+                // or an error after the names of the view resolve, does not
+                // stop a drop of a column, but a view whose names do not
+                // resolve stops it. Of the errors after the names, SQLite's
+                // rename test finds an INDEXED BY of an index that does not
+                // exist (Resolver::rename_test_error), so it stops a drop too,
+                // as any other error of a view does, because the names after
+                // the error are not resolved. The binder finds a comparison of
+                // row values of different sizes while it resolves the names. A rename refuses only a view that
+                // it broke, as main did not check the views in a rename: a
+                // view that it could prepare before, or one with a name that
+                // no longer resolves after another error before the rename.
+                // A view whose column name fails before and after the rename
+                // with the same error is not broken by it. A view whose table
+                // does not exist stops the rename, as in SQLite.
+                //
+                // A drop does not refuse a TEMP view of another database with
+                // a name that did not resolve before the drop either, with the
+                // same error (see CheckViewsData::before_change). Turso stores
+                // the text of a view with its own spacing, so some names of a
+                // view that resolve in SQLite do not resolve in Turso, as
+                // `z."a+1"` for the column `a+1` of `(SELECT a+1 FROM t) z`,
+                // which the stored text writes as `a + 1`. So such an error
+                // does not show that SQLite refuses the drop. Before the drop
+                // checked the TEMP views, such a view did not stop it. Another
+                // error, as an ORDER BY term 0, stops the drop as in SQLite.
+                let error_before = unprepared_before
+                    .iter()
+                    .find(|(view_db, name, _)| *view_db == db && name == view_name)
+                    .map(|(_, _, error)| error);
+                let same_name_error = error_before.is_some_and(|error| {
+                    is_name_error(&e)
+                        && !matches!(e, LimboError::UndefinedTable(_))
+                        && *error == e.to_string()
+                });
+                let skip = match change {
+                    ColumnChange::Drop { .. } => passes_rename_test || same_name_error,
+                    ColumnChange::Rename { .. } => {
+                        error_before.is_some() && (!is_name_error(&e) || same_name_error)
+                    }
+                };
+                if skip {
+                    continue;
+                }
                 return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": indexed"
+                    "cannot {action} column \"{column}\": referenced in VIEW {view_name}: {}. {e}",
+                    view.sql,
                 )));
             }
-        }
-        Ok(())
-    })?;
-
-    // As in SQLite, the check after the drop also reads the TEMP views, since
-    // a TEMP view can read a table of each database. A TEMP view that fails
-    // before the drop does not stop it, so the check reads only those that
-    // work now.
-    let temp_views = if db == crate::TEMP_DB_ID {
-        Vec::new()
-    } else {
-        temp_views_that_prepare(conn)
-    };
-
-    let dialect = conn.dialect();
-    conn.with_database_schema_mut(db, |schema| {
-        schema.alter_table(
-            namespace,
-            table,
-            &dialect,
-            &conn.syms.read(),
-            |btree, indexes| {
-                btree.stored_definition.clone_from(stored_definition);
-                btree.columns_mut().remove(column_index);
-                // Remove column-level CHECK constraints for the dropped column
-                btree.check_constraints.retain(|c| {
-                    c.column.as_ref().is_none_or(|col| {
-                        !crate::schema::ident::same(conn.ident_rules(), col, column_name)
-                    })
-                });
-                btree.drop_foreign_keys_of_column(column_name);
-
-                // Shift left pos_in_table in all indexes to account for the dropped column.
-                // For example, if the dropped column had index 2, then anything that was
-                // indexed on column 3 or higher should be decremented by 1. The expressions
-                // of an index are as written, and alter_table binds them again.
-                for index in indexes {
-                    let index = Arc::make_mut(index);
-                    for index_column in index.columns.iter_mut() {
-                        if index_column.pos_in_table != EXPR_INDEX_SENTINEL
-                            && index_column.pos_in_table > column_index
-                        {
-                            index_column.pos_in_table -= 1;
-                        }
-                    }
-                }
-                Ok(())
-            },
-        )
-    })??;
-
-    conn.with_schema(db, |schema| -> crate::Result<()> {
-        let dropped = format!(
-            "column {column_name} of table {}",
-            conn.dialect()
-                .relation_name_in_messages(conn, schema, namespace, table)
-        );
-        conn.check_views(|| -> crate::Result<()> {
-            let dependents =
-                views_broken_by_dropped_column(conn, schema, db, namespace, table, &dropped);
-            if !dependents.is_empty() {
-                return Err(LimboError::dependent_objects(dropped, dependents));
-            }
-            refuse_drop_that_breaks_views(conn, db, schema, namespace, None, column_name)
-        })
-    })?;
-
-    if !temp_views.is_empty() {
-        let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
-        conn.with_schema(crate::TEMP_DB_ID, |schema| {
-            conn.check_views(|| {
-                refuse_drop_that_breaks_views(
-                    conn,
-                    crate::TEMP_DB_ID,
-                    schema,
-                    temp.id,
-                    Some(temp_views.as_slice()),
-                    column_name,
-                )
-            })
-        })?;
-    }
-    Ok(())
-}
-
-/// The names of the TEMP views of `conn` that can be read now.
-fn temp_views_that_prepare(conn: &Arc<Connection>) -> Vec<String> {
-    let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
-    conn.with_schema(crate::TEMP_DB_ID, |schema| {
-        conn.check_views(|| {
-            schema
-                .views(temp.id)
-                .filter(|(view_name, _)| {
-                    let view_select_sql =
-                        select_from_view_sql(conn, crate::TEMP_DB_ID, schema, temp.id, view_name);
-                    conn.prepare_sqlite(view_select_sql.as_str()).is_ok()
-                })
-                .map(|(view_name, _)| view_name.to_string())
-                .collect()
+            Ok(())
         })
     })
 }
 
-/// Prepares each view of `namespace` in database `db`, or only those that `views` names when
-/// it is given, and refuses the drop of column `column_name` when one of them fails.
-fn refuse_drop_that_breaks_views(
-    conn: &Arc<Connection>,
-    db: usize,
-    schema: &crate::schema::Schema,
-    namespace: NamespaceId,
-    views: Option<&[String]>,
-    column_name: &str,
-) -> crate::Result<()> {
-    for (view_name, view) in schema.views(namespace) {
-        if views.is_some_and(|names| !names.iter().any(|name| name == view_name)) {
-            continue;
-        }
-        let view_select_sql = select_from_view_sql(conn, db, schema, namespace, view_name);
-        let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-            LimboError::ParseError(format!(
-                "cannot drop column \"{column_name}\": referenced in VIEW {view_name}: {}. {e}",
-                view.sql,
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-/// Puts back `before` as the schema of database `db` after a refused change, with
-/// `schema_version`: SetCookie gave the schema the version of the change, and the rollback
-/// of the statement puts back the old cookie on disk.
-fn restore_schema_of_refused_change(
-    conn: &Arc<Connection>,
-    db: usize,
-    before: &crate::schema::Schema,
-    schema_version: u32,
-) -> crate::Result<()> {
-    let mut schema = before.try_clone()?;
-    schema.schema_version = schema_version;
-    conn.with_database_schema_mut(db, |current| *current = schema)
+/// Whether `error` says that a name of a statement does not resolve: a table
+/// or a column that does not exist, or a column name that more than one table
+/// has.
+fn is_name_error(error: &LimboError) -> bool {
+    matches!(
+        error,
+        LimboError::UndefinedTable(_)
+            | LimboError::UndefinedColumn(_)
+            | LimboError::AmbiguousColumn(_)
+    )
 }
 
 /// A description of each view that the dialect says depends on `table` of
@@ -16620,598 +16125,6 @@ fn select_from_view_sql(
         qualifier.replace('"', "\"\""),
         view_name.replace('"', "\"\"")
     )
-}
-
-pub(super) fn op_set_column(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(SetColumn { data }, insn);
-
-    let conn = connection.clone();
-    let new_check_constraints = data.check_constraints.try_to_vec()?;
-    let new_foreign_keys = data.foreign_keys.try_to_vec()?;
-
-    let dialect = conn.dialect();
-    conn.with_database_schema_mut(data.db, |schema| {
-        schema.alter_table(
-            data.namespace,
-            &data.table,
-            &dialect,
-            &conn.syms.read(),
-            |btree, _| {
-                btree.stored_definition.clone_from(&data.stored_definition);
-                let mut columns = btree.columns_mut();
-                if data.column_index == columns.len() {
-                    columns.try_push(data.column.clone())?;
-                } else {
-                    columns[data.column_index] = data.column.clone();
-                }
-                drop(columns);
-                // Update CHECK constraints to include any constraints from the new column
-                btree.check_constraints = new_check_constraints;
-                // Update foreign keys to include any FK constraints from the new column
-                btree.foreign_keys = new_foreign_keys;
-
-                // Resolve generated column expressions and update virtual column metadata
-                btree.prepare_generated_columns()
-            },
-        )
-    })??;
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-pub(super) fn op_alter_column(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(AlterColumn { data }, insn);
-    let conn = connection.clone();
-    // A change that fails puts back the schemas in memory: those of the database of the
-    // table, and of temp, whose views and triggers can read the table, when the connection has
-    // a temp database. In a transaction, the error rolls back only this statement, which puts
-    // back the cookie on disk but not the schemas in memory, and each later statement would
-    // then fail with "Database schema changed".
-    let schemas_before: Vec<(usize, Arc<Schema>)> = std::iter::once(data.db)
-        .chain(
-            (data.db != crate::TEMP_DB_ID && conn.has_temp_database()).then_some(crate::TEMP_DB_ID),
-        )
-        .map(|db| (db, conn.database_schema(db)))
-        .collect();
-    if let Err(error) = alter_column_in_schemas(&conn, data.as_ref()) {
-        for (db, before) in &schemas_before {
-            // SetCookie gave each schema whose cookie the statement sets the version of the
-            // change.
-            let schema_version = if *db == data.db {
-                data.schema_version
-            } else {
-                data.temp_schema_version.unwrap_or(before.schema_version)
-            };
-            restore_schema_of_refused_change(&conn, *db, before, schema_version)?;
-        }
-        return Err(error.into());
-    }
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Applies the change of `data`, an AlterColumn instruction, to the schemas in memory: to the
-/// table, and for a rename, to the triggers and views that read the column. Refuses a rename
-/// that leaves a view of an attached or TEMP database that cannot be prepared.
-fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> crate::Result<()> {
-    let connection = conn;
-    let AlterColumnData {
-        db,
-        namespace,
-        table: table_name,
-        column_index,
-        definition,
-        rename,
-        rewritten_triggers,
-        renamed_index_methods,
-        schema_version: _,
-        temp_schema_version: _,
-    } = data;
-
-    let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
-    // Use the connection's search order, as the statement did when it checked the column.
-    let search_order = conn.search_order_with_catalog();
-    let (old_column_name, new_column) = conn.with_schema(*db, |schema| {
-        let table = schema
-            .get_table(*namespace, table_name)
-            .expect("table being ALTERed should be in schema");
-        let old_column_name = table
-            .get_column_at(*column_index)
-            .expect("column being ALTERed should be in schema")
-            .name
-            .clone();
-        // RENAME COLUMN keeps the column and changes only its name. Its
-        // definition is only the new name, which is not the definition of a
-        // column. A typed dialect refuses a column with no type.
-        let new_column = (!*rename).then(|| {
-            table
-                .btree()
-                .expect("only btree tables can be altered")
-                .column_for_alter(
-                    *column_index,
-                    definition,
-                    crate::schema::ColumnTyping {
-                        typer: conn.dialect().typer(Some(schema)),
-                        search_order: &search_order,
-                        // The statement already checked USAGE for its role.
-                        usage_role: &crate::UsageRole::none(),
-                    },
-                )
-        });
-        (old_column_name, new_column)
-    });
-    let new_column = new_column.transpose()?;
-    let new_name = definition.col_name.as_str().to_owned();
-
-    let view_rewrites: Vec<(NamespaceRef, String, RewrittenView)> = if *rename {
-        let target_db_name = conn.namespace_name(*db).ok_or_else(|| {
-            LimboError::InternalError(format!("unknown database id {} during ALTER TABLE", *db))
-        })?;
-        // The views of `view_namespace`, a namespace of the database
-        // `view_database`, that the rename changes. As in SQLite, a TEMP
-        // view finds a table without a database qualifier in temp, else in
-        // main, else in the first attached database that has it.
-        let rewrite_views_of = |view_namespace: NamespaceRef, view_database: &str| {
-            conn.with_schema(
-                view_namespace.database_id,
-                |schema| -> crate::Result<Vec<(NamespaceRef, String, RewrittenView)>> {
-                    let rewrite = |schemas: SourceSchemas| {
-                        Ok(rewrite_views_in_schemas(
-                            conn.dialect().as_ref(),
-                            schemas,
-                            view_namespace.id,
-                            view_database,
-                            table_name.as_str(),
-                            &target_db_name,
-                            &old_column_name,
-                            &new_name,
-                            conn.get_dqs_dml(),
-                        )?
-                        .into_iter()
-                        .map(|(view_name, rewritten)| (view_namespace, view_name, rewritten))
-                        .collect())
-                    };
-                    if view_namespace.database_id == crate::TEMP_DB_ID {
-                        let attached = conn.attached_schemas();
-                        conn.with_schema(crate::MAIN_DB_ID, |main| {
-                            let temp_views = ViewBodyColumns::default();
-                            rewrite(SourceSchemas::of_temp(schema, main, &attached, &temp_views))
-                        })
-                    } else {
-                        rewrite(SourceSchemas::of(schema))
-                    }
-                },
-            )
-        };
-        let mut all_rewrites = rewrite_views_of(
-            NamespaceRef {
-                database_id: *db,
-                id: *namespace,
-            },
-            &target_db_name,
-        )?;
-        // The TEMP views too, since a TEMP view can read a table of any
-        // database.
-        if *db != crate::TEMP_DB_ID {
-            all_rewrites.extend(rewrite_views_of(
-                NamespaceRef::root_of(crate::TEMP_DB_ID),
-                "temp",
-            )?);
-        }
-        all_rewrites
-    } else {
-        Vec::new()
-    };
-
-    let dialect = conn.dialect();
-    let stored_table_name = crate::namespace::mangle_name(*namespace, &normalized_table_name);
-    let stored_rename = crate::dialect::TableChange::RenameColumn {
-        table: &stored_table_name,
-        from: &old_column_name,
-        to: &new_name,
-    };
-    conn.with_database_schema_mut(*db, |schema| -> Result<()> {
-        schema.alter_table(
-            *namespace,
-            table_name,
-            &dialect,
-            &conn.syms.read(),
-            |btree, indexes| {
-                // A name of the row id in double quotes is no string when the table has a
-                // row id, see [rename_identifiers].
-                let row_id_names: &[&str] = if btree.has_rowid {
-                    dialect.facts().names.row_id_names
-                } else {
-                    &[]
-                };
-                // Rename the key column before columns_mut(), whose drop rebuilds the
-                // WITHOUT ROWID key order from primary_key_columns by name.
-                for (pk_name, _ord) in &mut btree.primary_key_columns {
-                    if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &pk_name,
-                        &old_column_name,
-                    ) {
-                        pk_name.clone_from(&new_name);
-                    }
-                }
-
-                // SQLite reads no row id in a generated column or an index
-                // expression.
-                for column in btree.columns_mut().iter_mut() {
-                    if let Some(expr) = column.generated_expr_mut() {
-                        rename_identifiers(
-                            connection.ident_rules(),
-                            expr,
-                            &old_column_name,
-                            &new_name,
-                            &[],
-                        );
-                    }
-                }
-                match &new_column {
-                    None => {
-                        btree.columns_mut()[*column_index]
-                            .name
-                            .clone_from(&new_name);
-                    }
-                    Some(new_column) => {
-                        turso_assert!(
-                            !btree.stored_definition.is_dialect_text(),
-                            "ALTER COLUMN is refused for a table whose text the dialect wrote"
-                        );
-                        btree.columns_mut()[*column_index] = new_column.clone();
-                    }
-                }
-
-                btree.prepare_generated_columns()?;
-
-                // Update this table's indexes that reference the old column.
-                for idx in indexes {
-                    let idx = Arc::make_mut(idx);
-                    for ic in &mut idx.columns {
-                        if let Some(expr) = &mut ic.expr {
-                            rename_identifiers(
-                                connection.ident_rules(),
-                                expr.as_mut(),
-                                &old_column_name,
-                                &new_name,
-                                &[],
-                            );
-                            if ic.pos_in_table == crate::schema::EXPR_INDEX_SENTINEL {
-                                ic.name = expr.to_string();
-                            }
-                        }
-                        if ic.pos_in_table != crate::schema::EXPR_INDEX_SENTINEL {
-                            let table_column = btree
-                                .columns()
-                                .get(ic.pos_in_table)
-                                .expect("indexed column position should exist");
-                            ic.name.clone_from(&table_column.name);
-                            ic.default.clone_from(&table_column.default);
-                            ic.expr = table_column
-                                .generated_expr()
-                                .map(|expr| Box::new(expr.clone()));
-                        }
-                    }
-                    // Update partial index WHERE clause column references
-                    if let Some(ref mut wc) = idx.where_clause {
-                        rename_identifiers(
-                            connection.ident_rules(),
-                            wc,
-                            &old_column_name,
-                            &new_name,
-                            row_id_names,
-                        );
-                    }
-                    if let Some((_, attachment)) = renamed_index_methods
-                        .iter()
-                        .find(|(name, _)| name == idx.name.as_str())
-                    {
-                        idx.index_method = Some(attachment.clone());
-                    }
-                }
-
-                // Update the UNIQUE/PRIMARY KEY lists and this table's FOREIGN KEY child columns
-                btree.rename_column_in_keys(&old_column_name, &new_name);
-
-                // Update CHECK constraint expressions to reference the new column name
-                for check in &mut btree.check_constraints {
-                    rename_identifiers(
-                        connection.ident_rules(),
-                        &mut check.expr,
-                        &old_column_name,
-                        &new_name,
-                        row_id_names,
-                    );
-                    // The captured source text no longer matches the rewritten
-                    // expression.
-                    check.source = None;
-                    if let Some(ref mut col) = check.column {
-                        if crate::schema::ident::same(
-                            connection.ident_rules(),
-                            &col,
-                            &old_column_name,
-                        ) {
-                            col.clone_from(&new_name);
-                        }
-                    }
-                }
-
-                // Maintain rowid-alias bit after change/rename (INTEGER PRIMARY KEY)
-                if let Some(new_column) = &new_column {
-                    // recompute alias from `new_column`
-                    btree.columns_mut()[*column_index].set_rowid_alias(new_column.is_rowid_alias());
-
-                    btree
-                        .check_constraints
-                        .retain(|check| check.column.as_deref() != Some(new_name.as_str()));
-                    for constraint in &definition.constraints {
-                        if let ast::ColumnConstraint::Check { expr, source } =
-                            &constraint.constraint
-                        {
-                            btree
-                                .check_constraints
-                                .push(crate::schema::CheckConstraint::new(
-                                    constraint.name.as_ref(),
-                                    expr,
-                                    source.as_deref(),
-                                    Some(&new_name),
-                                ));
-                        }
-                    }
-
-                    // The REFERENCES clauses of the new definition replace
-                    // those of the old one, as in the stored SQL. Do this
-                    // before the loop below. A new clause can name the old
-                    // column of this table, as in `a TO a2 REFERENCES c(a)`,
-                    // and the loop renames that column to a2, as ALTER COLUMN
-                    // does in the stored SQL.
-                    btree.replace_column_foreign_keys(
-                        &new_name,
-                        &definition.constraints,
-                        conn.dialect().facts().schema.supports_namespaces,
-                    )?;
-                }
-
-                // Update this table's OWN foreign keys: if self-referencing, rename the
-                // parent column too (child columns were renamed above)
-                for fk_arc in &mut btree.foreign_keys {
-                    if fk_arc.parent_namespace != *namespace
-                        || !crate::schema::ident::same(
-                            connection.ident_rules(),
-                            fk_arc.parent_table.as_str(),
-                            table_name,
-                        )
-                    {
-                        continue;
-                    }
-                    let fk = Arc::make_mut(fk_arc);
-                    for pc in &mut fk.parent_columns {
-                        if crate::schema::ident::same(
-                            connection.ident_rules(),
-                            &pc,
-                            &old_column_name,
-                        ) {
-                            pc.clone_from(&new_name);
-                        }
-                    }
-                }
-
-                // The catalog gets the table when all its parts have the new name.
-                if new_column.is_none() {
-                    dialect.catalog().change_table_definition(
-                        dialect.as_ref(),
-                        btree,
-                        &stored_rename,
-                    )?;
-                }
-                Ok(())
-            },
-        )?;
-
-        // fix OTHER tables, of any namespace, that reference this table as parent
-        let references_altered_table = |fk: &ForeignKey| {
-            fk.parent_namespace == *namespace
-                && crate::schema::ident::same(
-                    connection.ident_rules(),
-                    fk.parent_table.as_str(),
-                    table_name,
-                )
-        };
-        for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
-            if child_namespace == *namespace
-                && crate::schema::ident::same(connection.ident_rules(), tname, table_name)
-            {
-                continue;
-            }
-            // Copy only the tables that change, because other schemas share them.
-            if !matches!(t_arc.as_ref(), Table::BTree(child_btree)
-                if child_btree.foreign_keys.iter().any(|fk| references_altered_table(fk)))
-            {
-                continue;
-            }
-            if let Table::BTree(ref mut child_btree_arc) = Arc::make_mut(t_arc) {
-                let child_btree = Arc::make_mut(child_btree_arc);
-                for fk_arc in &mut child_btree.foreign_keys {
-                    if !references_altered_table(fk_arc) {
-                        continue;
-                    }
-                    let fk = Arc::make_mut(fk_arc);
-                    for pc in &mut fk.parent_columns {
-                        if crate::schema::ident::same(
-                            connection.ident_rules(),
-                            &pc,
-                            &old_column_name,
-                        ) {
-                            pc.clone_from(&new_name);
-                        }
-                    }
-                }
-                // The schema row of the child names the new column, so its text in memory
-                // does too.
-                if *rename {
-                    dialect.catalog().change_table_definition(
-                        dialect.as_ref(),
-                        child_btree,
-                        &stored_rename,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    })??;
-
-    if *rename {
-        for (trigger_namespace, trigger_name, sql) in rewritten_triggers {
-            conn.with_database_schema_mut(trigger_namespace.database_id, |schema| {
-                replace_trigger_sql(
-                    conn.dialect().as_ref(),
-                    schema,
-                    trigger_namespace.id,
-                    trigger_name,
-                    sql,
-                )
-            })??;
-        }
-
-        for (view_namespace, view_name, rewritten) in view_rewrites {
-            conn.with_database_schema_mut(
-                view_namespace.database_id,
-                move |schema| -> crate::Result<()> {
-                    if let Some(view_arc) = schema.view_mut(view_namespace.id, &view_name) {
-                        let view = Arc::make_mut(view_arc);
-                        view.sql = rewritten.sql;
-                        view.select_stmt = rewritten.select_stmt;
-                        view.columns = rewritten.columns;
-                    }
-                    Ok(())
-                },
-            )??;
-        }
-
-        if *db != crate::MAIN_DB_ID {
-            conn.with_schema(*db, |schema| -> crate::Result<()> {
-                let table = schema
-                    .get_table(*namespace, table_name)
-                    .expect("table being ALTERed should be in schema");
-                let _column = table
-                    .get_column_at(*column_index)
-                    .expect("column being ALTERed should be in schema");
-                conn.check_views(|| -> crate::Result<()> {
-                    for (view_name, view) in schema.views(NamespaceId::ROOT) {
-                        let view_select_sql =
-                            select_from_view_sql(conn, *db, schema, NamespaceId::ROOT, view_name);
-                        let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                            LimboError::ParseError(format!(
-                            "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                            old_column_name, view.sql,
-                        ))
-                        })?;
-                    }
-                    Ok(())
-                })
-            })?;
-        }
-    }
-
-    Ok(())
-}
-
-fn replace_trigger_sql(
-    dialect: &dyn crate::dialect::Dialect,
-    schema: &mut Schema,
-    namespace: NamespaceId,
-    trigger_name: &str,
-    sql: &str,
-) -> Result<()> {
-    let Some(ast::Cmd::Stmt(ast::Stmt::CreateTrigger {
-        event,
-        when_clause,
-        commands,
-        ..
-    })) = crate::dialect::parse_statement(dialect, sql)?
-    else {
-        return Err(LimboError::ParseError(format!(
-            "invalid trigger sql: {sql}"
-        )));
-    };
-    let trigger = schema
-        .trigger_mut(namespace, trigger_name)
-        .expect("rewritten trigger should be in schema");
-    let trigger = Arc::make_mut(trigger);
-    trigger.sql = sql.to_string();
-    trigger.event = event;
-    trigger.when_clause = when_clause.map(|expr| *expr);
-    trigger.commands = commands;
-    Ok(())
-}
-
-pub(super) fn op_add_constraint(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(AddConstraint { data }, insn);
-    let new_index = match &data.automatic_index {
-        Some((index, root_page_reg)) => {
-            let mut index = crate::schema::Index::clone(index);
-            index.root_page = state.registers[*root_page_reg]
-                .get_value()
-                .as_int()
-                .ok_or_else(|| {
-                    LimboError::InternalError(
-                        "AddConstraint: the value in root_page is not an integer".into(),
-                    )
-                })?;
-            Some(Arc::new(index))
-        }
-        None => None,
-    };
-    let unique_sets = data.unique_sets.try_to_vec()?;
-    let foreign_keys = data.foreign_keys.try_to_vec()?;
-    let check_constraints = data.check_constraints.try_to_vec()?;
-
-    let dialect = connection.dialect();
-    connection.with_database_schema_mut(data.db, |schema| -> Result<()> {
-        // Add the index first, so that alter_table binds it with the other
-        // indexes of the table.
-        if let Some(index) = new_index {
-            schema.add_index(data.namespace, index)?;
-        }
-        schema.alter_table(
-            data.namespace,
-            &data.table,
-            &dialect,
-            &connection.syms.read(),
-            |btree, _| {
-                btree.stored_definition.clone_from(&data.stored_definition);
-                btree.unique_sets = unique_sets;
-                btree.foreign_keys = foreign_keys;
-                btree.check_constraints = check_constraints;
-                Ok(())
-            },
-        )
-    })??;
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_if_neg(

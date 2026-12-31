@@ -687,6 +687,11 @@ impl Connection {
             pager.rollback_attached();
         }
 
+        // As SQLite drops the schema of the database, the connection drops
+        // its virtual table objects. Another connection can keep the database
+        // open, and ATTACH again would find the same schema with them.
+        self.disconnect_attached_virtual_tables(database_id);
+
         // Remove from catalog. The write lock must be released before
         // acquiring database_schemas.write() to maintain consistent lock
         // ordering (attached_databases before database_schemas).

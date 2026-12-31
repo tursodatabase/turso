@@ -1337,6 +1337,16 @@ pub struct ProgramState {
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations
     /// are reset to this value.
     fk_deferred_violations_when_stmt_started: crate::connection::DeferredFkViolations,
+    /// For a write statement, the schema changes of the connection when the
+    /// statement began. If a statement with a statement journal fails inside
+    /// an explicit transaction, its rollback puts back the pages with the old
+    /// schema cookie, and then the connection loads again from them the
+    /// schemas that the statement changed. SQLite loads a schema again when
+    /// the next statement finds that the cookie in the file differs from the
+    /// cookie of the schema in memory (OP_Transaction). If the whole
+    /// transaction rolls back, the schemas that the statement changed are
+    /// marked as changed first (see [Program::rollback_current_txn]).
+    schema_changes_at_start: Option<crate::connection::SchemaChanges>,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
@@ -1369,6 +1379,10 @@ pub struct ProgramState {
     /// the error path rolls back the MVCC tx and restores `Pending` so the
     /// snapshot is taken at the first SUCCESSFUL statement instead.
     pub(crate) pending_fresh_tx: Option<(usize, bool)>,
+    /// The views that the CheckViews instruction before a RENAME COLUMN
+    /// could not prepare, each with the index of its database and the
+    /// message of its error, for the CheckViews after it.
+    views_unprepared_before_change: Vec<(usize, String, String)>,
 }
 
 /// Lets an `arc_swap::Cache` follow the MvStore slot of a database.
@@ -1460,6 +1474,7 @@ impl ProgramState {
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: Default::default(),
+            schema_changes_at_start: None,
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
             dialect_array_loops: None,
@@ -1484,6 +1499,7 @@ impl ProgramState {
             subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
+            views_unprepared_before_change: Vec::new(),
         }
     }
 
@@ -1711,6 +1727,7 @@ impl ProgramState {
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
         self.fk_deferred_violations_when_stmt_started = Default::default();
+        self.schema_changes_at_start = None;
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
@@ -1745,6 +1762,7 @@ impl ProgramState {
             subprogram_stmt_cache.clear();
         }
         self.pending_fresh_tx = None;
+        self.views_unprepared_before_change.clear();
     }
 
     /// The sequence counter of cursor `cursor_id`. The first call makes a
@@ -2170,7 +2188,7 @@ impl ProgramState {
     /// while FK bookkeeping still needs cleanup.
     fn end_statement(
         &mut self,
-        connection: &Connection,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
@@ -2188,10 +2206,21 @@ impl ProgramState {
             );
         }
         // If begin_statement was never called, no savepoint/FK cleanup needed.
+        // The statement then keeps its schema changes, which a rollback of the
+        // whole transaction reads.
         if !self.has_stmt_transaction {
             return Ok(());
         }
         self.has_stmt_transaction = false;
+        // Outside an explicit transaction, the rollback of the whole
+        // transaction after a failed statement gives back the committed
+        // schemas, so the statement keeps its schema changes for it. A load of
+        // the schemas here would also need an explicit transaction.
+        let schema_changes_at_start = if connection.auto_commit.load(Ordering::SeqCst) {
+            None
+        } else {
+            self.schema_changes_at_start.take()
+        };
 
         // The change log was empty when this write statement started (see
         // `Program::maintain_views_for_kept_changes`), so everything in it now
@@ -2290,6 +2319,15 @@ impl ProgramState {
                 // Mirrors SQLite's vdbeCloseStatement (vdbeaux.c:3243-3246).
                 connection
                     .restore_deferred_fk_violations(self.fk_deferred_violations_when_stmt_started);
+
+                // This comes after the counters are restored: a load that
+                // fails rolls back the transaction, which clears them.
+                let pager_err = match (pager_err, schema_changes_at_start) {
+                    (None, Some(at_start)) => connection
+                        .reload_schemas_after_statement_rollback(pager, at_start)
+                        .err(),
+                    (pager_err, _) => pager_err,
+                };
 
                 match pager_err {
                     Some(e) => Err(e),
@@ -4523,7 +4561,7 @@ impl Program {
 
                     match action {
                         ErrorAction::Rollback => {
-                            self.rollback_current_txn(connection, pager);
+                            self.rollback_current_txn(connection, pager, state);
                             // All deferred FK violations are undone by the
                             // full rollback.
                             connection.clear_deferred_fk_violations();
@@ -4554,7 +4592,7 @@ impl Program {
                         }
                         ErrorAction::Abort => {
                             if must_rollback_tx_if_needed {
-                                self.rollback_current_txn(connection, pager);
+                                self.rollback_current_txn(connection, pager, state);
                             }
                         }
                     }
@@ -4615,7 +4653,7 @@ impl Program {
                         );
                     }
 
-                    self.rollback_current_txn(connection, pager);
+                    self.rollback_current_txn(connection, pager, state);
                     connection.set_changes(0);
                 }
                 Some(LimboError::RaiseIgnore) => {
@@ -4630,7 +4668,7 @@ impl Program {
                 _ => match state.auto_txn_cleanup {
                     TxnCleanup::RollbackTxn => {
                         if must_rollback_tx_if_needed {
-                            self.rollback_current_txn(connection, pager);
+                            self.rollback_current_txn(connection, pager, state);
                         }
                     }
                     TxnCleanup::RollbackSavepoint => {
@@ -4642,7 +4680,7 @@ impl Program {
                         let io_error = matches!(err, Some(LimboError::CompletionError(_)));
 
                         if can_autocommit_now || io_error {
-                            self.rollback_current_txn(connection, pager);
+                            self.rollback_current_txn(connection, pager, state);
                         } else if err.is_none() && !pager.is_checkpointing() {
                             if let Err(end_stmt_err) = state.end_statement(
                                 connection,
@@ -4704,7 +4742,7 @@ impl Program {
                         }
 
                         if can_autocommit_now || forces_rollback || wrote_without_savepoint {
-                            self.rollback_current_txn(connection, pager);
+                            self.rollback_current_txn(connection, pager, state);
                         }
                     }
                 },
@@ -4733,7 +4771,21 @@ impl Program {
         Ok(())
     }
 
-    fn rollback_current_txn(&self, connection: &Arc<Connection>, pager: &Arc<Pager>) {
+    /// Rolls back the transaction of `connection`, after a failure of the
+    /// statement with the state `state`. The rollback gives back the committed
+    /// schema of main and of temp only when they are marked as changed, which
+    /// SetCookie does. A statement can change a schema in memory before its
+    /// SetCookie, as DROP TABLE and DROP VIEW do, and then stop. So the
+    /// schemas that the statement changed are marked first.
+    fn rollback_current_txn(
+        &self,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+        state: &ProgramState,
+    ) {
+        if let Some(at_start) = state.schema_changes_at_start {
+            connection.mark_schemas_changed_since(at_start);
+        }
         connection.rollback_current_txn_state(pager, true);
         connection.set_cdc_transaction_id(-1);
     }
