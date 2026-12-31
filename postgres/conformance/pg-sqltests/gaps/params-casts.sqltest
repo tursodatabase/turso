@@ -917,3 +917,25 @@ test having-names-and-in-its-type-error {
 expect error {
     argument of AND must be type boolean, not type bigint
 }
+
+test parameter-typed-by-an-operand-of-and-in-on {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS SELECT pt.a FROM pt JOIN pu ON $1 AND concat($1, 'x') = 'tx' AND pt.a = pu.a;
+    EXECUTE p(true);
+    EXECUTE p(false);
+}
+expect {
+    3
+}
+
+test on-names-and-in-its-type-error {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    SELECT 1 FROM pt JOIN pt x ON pt.a AND true;
+}
+@sqlstate 42804
+expect error {
+    argument of AND must be type boolean, not type integer
+}
