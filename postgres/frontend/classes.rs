@@ -941,17 +941,38 @@ pub(crate) fn resolve_relation(
     name: &str,
     kinds: RelationKinds,
 ) -> turso_core::Result<Option<Relation>> {
-    let Some(relation) = scope.first_relation(name, RelationKinds::all()) else {
+    // The relation of the engine, or else the kind of a relation that only pg_class has.
+    let found = scope.first(|schema, namespace| {
+        if let Some(relation) = schema.relation(namespace, name, RelationKinds::all()) {
+            return Some(Ok(relation));
+        }
+        // pg_class has a row for each relation. The engine has no index for a PRIMARY KEY
+        // that is the row ID of its table, so only pg_class has that `t_pkey`.
+        let class = class_catalog(schema)?.get_by_relname(namespace.id, name)?;
+        Some(Err(class.relkind))
+    });
+    let Some(found) = found else {
         return Ok(None);
     };
-    if !kinds.accepts(relation.kind) {
+    let kind = match &found {
+        Ok(relation) => relation.kind,
+        Err(kind) => *kind,
+    };
+    if !kinds.accepts(kind) {
         return Err(LimboError::WrongRelationKind(Box::new(WrongRelationKind {
             name: name.to_string(),
-            kind: relation.kind,
+            kind,
             accepted: kinds,
         })));
     }
-    Ok(Some(relation))
+    // FIXME(pg-catalog): PostgreSQL finds the index of each constraint in pg_class, and,
+    // for example, DROP INDEX fails because the constraint needs the index. The engine has
+    // no index for this name, so a statement that accepts an index cannot run on it.
+    found.map(Some).map_err(|_| {
+        not_supported(format!(
+            "a statement that names \"{name}\", the index of a constraint,"
+        ))
+    })
 }
 
 /// [`turso_core::Dialect::relation_owner`] for the PostgreSQL frontend.

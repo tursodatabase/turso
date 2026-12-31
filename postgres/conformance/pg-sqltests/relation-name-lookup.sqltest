@@ -476,6 +476,22 @@ test lock-table-of-an-index-with-a-schema-is-rejected {
 expect error {
 }
 
+# The index of a PRIMARY KEY or UNIQUE constraint is a relation too. The engine has no
+# index for a PRIMARY KEY of one integer column, and pg_class has a row for it.
+test delete-takes-the-index-of-a-primary-key-that-comes-first {
+    CREATE SCHEMA rn_pk_a;
+    CREATE SCHEMA rn_pk_b;
+    CREATE TABLE rn_pk_a.rn_pk_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pk_b.rn_pk_t_pkey (i int);
+    INSERT INTO rn_pk_b.rn_pk_t_pkey VALUES (1);
+    SET search_path TO rn_pk_a, rn_pk_b;
+    DELETE FROM rn_pk_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "rn_pk_t_pkey"
+}
+
 test select-takes-the-index-of-a-unique-constraint-that-comes-first {
     CREATE SCHEMA rn_uq_a;
     CREATE SCHEMA rn_uq_b;
@@ -487,4 +503,90 @@ test select-takes-the-index-of-a-unique-constraint-that-comes-first {
 @sqlstate 42809
 expect error {
     cannot open relation "rn_uq_t_i_key"
+}
+
+test drop-table-takes-the-index-of-a-primary-key-that-comes-first {
+    CREATE SCHEMA rn_pkd_a;
+    CREATE SCHEMA rn_pkd_b;
+    CREATE TABLE rn_pkd_a.rn_pkd_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pkd_b.rn_pkd_t_pkey (i int);
+    SET search_path TO rn_pkd_a, rn_pkd_b;
+    DROP TABLE rn_pkd_t_pkey;
+}
+@sqlstate 42809
+expect error {
+}
+
+test truncate-takes-the-index-of-a-primary-key-that-comes-first {
+    CREATE SCHEMA rn_pkt_a;
+    CREATE SCHEMA rn_pkt_b;
+    CREATE TABLE rn_pkt_a.rn_pkt_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pkt_b.rn_pkt_t_pkey (i int);
+    SET search_path TO rn_pkt_a, rn_pkt_b;
+    TRUNCATE rn_pkt_t_pkey;
+}
+@sqlstate 42809
+expect error {
+}
+
+test drop-sequence-takes-the-index-of-a-primary-key-that-comes-first {
+    CREATE SCHEMA rn_pks_a;
+    CREATE SCHEMA rn_pks_b;
+    CREATE TABLE rn_pks_a.rn_pks_t (i int PRIMARY KEY);
+    CREATE SEQUENCE rn_pks_b.rn_pks_t_pkey;
+    SET search_path TO rn_pks_a, rn_pks_b;
+    DROP SEQUENCE rn_pks_t_pkey;
+}
+@sqlstate 42809
+expect error {
+    "rn_pks_t_pkey" is not a sequence
+}
+
+# GRANT and ALTER ... OWNER TO accept an index as the relation that they name, and then
+# answer for it: PostgreSQL fails GRANT with 42809, and for OWNER TO it warns and changes
+# nothing. The engine has no index for this name, so the frontend refuses both statements.
+# It does not take the table in the later schema.
+@skip-if postgres "PostgreSQL fails with 42809"
+test grant-does-not-pass-the-index-of-a-primary-key {
+    CREATE SCHEMA rn_pkg_a;
+    CREATE SCHEMA rn_pkg_b;
+    CREATE TABLE rn_pkg_a.rn_pkg_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pkg_b.rn_pkg_t_pkey (i int);
+    CREATE ROLE rn_pkg_role;
+    SET search_path TO rn_pkg_a, rn_pkg_b;
+    GRANT SELECT ON rn_pkg_t_pkey TO rn_pkg_role;
+}
+@sqlstate 0A000
+expect error {
+}
+
+@skip-if postgres "PostgreSQL warns and changes nothing"
+test alter-table-owner-does-not-pass-the-index-of-a-primary-key {
+    CREATE SCHEMA rn_pko_a;
+    CREATE SCHEMA rn_pko_b;
+    CREATE TABLE rn_pko_a.rn_pko_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pko_b.rn_pko_t_pkey (i int);
+    CREATE ROLE rn_pko_role;
+    SET search_path TO rn_pko_a, rn_pko_b;
+    ALTER TABLE rn_pko_t_pkey OWNER TO rn_pko_role;
+}
+@sqlstate 0A000
+expect error {
+}
+
+# PostgreSQL fails with 2BP01, because the constraint needs the index. The key is the
+# row ID, so the engine has no index for it. The frontend refuses the statement, and
+# does not take the index in the later schema.
+@skip-if postgres "PostgreSQL fails with 2BP01"
+test drop-index-does-not-pass-the-index-of-a-primary-key {
+    CREATE SCHEMA rn_pki_a;
+    CREATE SCHEMA rn_pki_b;
+    CREATE TABLE rn_pki_a.rn_pki_t (i int PRIMARY KEY);
+    CREATE TABLE rn_pki_b.rn_pki_u (i int);
+    CREATE INDEX rn_pki_t_pkey ON rn_pki_b.rn_pki_u (i);
+    SET search_path TO rn_pki_a, rn_pki_b;
+    DROP INDEX rn_pki_t_pkey;
+}
+@sqlstate 0A000
+expect error {
 }
