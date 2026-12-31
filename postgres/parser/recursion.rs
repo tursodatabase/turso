@@ -13,8 +13,11 @@ use crate::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_RECURSION};
 use crate::ParseError;
 
 /// Checks the queries of a `WITH RECURSIVE`, as PostgreSQL does before it analyzes them.
-/// Returns for each query whether it reads itself.
-pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool>, ParseError> {
+/// Returns the index of each query in the order in which PostgreSQL analyzes them, each query
+/// after the queries that it reads, and whether the query reads itself.
+pub(crate) fn check_recursive_with(
+    ctes: &[&CommonTableExpr],
+) -> Result<Vec<(usize, bool)>, ParseError> {
     let names: Vec<&str> = ctes.iter().map(|cte| cte.ctename.as_str()).collect();
     let queries: Vec<Value> = ctes
         .iter()
@@ -65,7 +68,10 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
             )));
         }
     }
-    Ok(recursive)
+    Ok(order
+        .into_iter()
+        .map(|item| (item, recursive[item]))
+        .collect())
 }
 
 /// Whether a WITH RECURSIVE in `value` gives the name `name` to a query.
