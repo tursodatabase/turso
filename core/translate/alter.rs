@@ -2588,7 +2588,12 @@ pub(super) fn owned_relation(
             .ok()
             .flatten()
             .or_else(|| resolver.find_existing_index(qualified_name).ok().flatten())
-            .or_else(|| resolver.find_existing_sequence(normalized_name))?
+            .or_else(|| {
+                resolver
+                    .find_existing_sequence(normalized_name)
+                    .ok()
+                    .flatten()
+            })?
     };
     resolver
         .with_schema(namespace.database_id, |schema| {

@@ -12,10 +12,12 @@ use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, DialectFacts,
-    DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext, SqliteCatalog,
-    TriggerCondition, Visibility, SQLITE_FACTS,
+    DialectTyper, ExistsQuery, Refusal, RelationScope, Removal, ResultAliases, ScalarFuncContext,
+    SqliteCatalog, TriggerCondition, Visibility, SQLITE_FACTS,
 };
-use turso_core::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
+use turso_core::schema::{
+    BTreeTable, ForeignKey, Relation, RelationKinds, Schema, SqliteTriggerData, Trigger,
+};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::trigger_body::{FiringEvent, TriggerBodyBuilder};
 use turso_core::{
@@ -200,6 +202,15 @@ impl Dialect for SqliteDialect {
 
     fn role_has_privileges_of(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool {
         member == role || self.role_is_superuser(schema, member)
+    }
+
+    fn resolve_relation(
+        &self,
+        scope: &RelationScope<'_>,
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<Option<Relation>> {
+        Ok(scope.first_relation(name, kinds))
     }
 
     fn relation_owner(

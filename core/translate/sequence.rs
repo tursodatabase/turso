@@ -1468,7 +1468,7 @@ pub(super) fn sequence_namespace(
     let namespace = if seq_name.namespace.is_some() {
         resolver.resolve_namespace(seq_name)?
     } else {
-        match resolver.find_existing_sequence(seq_name.name.as_str()) {
+        match resolver.find_existing_sequence(seq_name.name.as_str())? {
             Some(namespace) => namespace,
             None => return Ok(None),
         }
@@ -1619,9 +1619,12 @@ pub(super) fn resolve_sequence_name(
         return None;
     };
     let bare_name = normalize_ident(rules, bare_name);
-    resolver
-        .sequence_of_mangled_name(&bare_name)
-        .or_else(|| Some((resolver.find_existing_sequence(&bare_name)?, bare_name)))
+    resolver.sequence_of_mangled_name(&bare_name).or_else(|| {
+        Some((
+            resolver.find_existing_sequence(&bare_name).ok()??,
+            bare_name,
+        ))
+    })
 }
 
 /// The namespace and bare name of the sequence that `expr` calls `nextval`,

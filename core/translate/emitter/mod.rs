@@ -882,7 +882,7 @@ impl<'a> Resolver<'a> {
         self.catalog.sequence_of_mangled_name(mangled)
     }
 
-    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
+    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Result<Option<NamespaceRef>> {
         self.catalog.find_existing_sequence(seq_name)
     }
 

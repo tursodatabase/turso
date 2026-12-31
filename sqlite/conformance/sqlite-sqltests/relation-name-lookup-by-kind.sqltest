@@ -1,0 +1,32 @@
+# SQLite looks up a table name among the tables of each database, and an index name
+# among the indexes. A relation of the other kind with the same name in an earlier
+# database does not stop the lookup.
+
+@database :memory:
+
+test table-behind-a-temp-index-of-the-same-name-is-found {
+    CREATE TEMP TABLE t(a);
+    CREATE INDEX temp.x ON t(a);
+    CREATE TABLE main.x(b);
+    INSERT INTO main.x VALUES (42);
+    SELECT * FROM x;
+    DELETE FROM x;
+    SELECT count(*) FROM main.x;
+}
+expect {
+    42
+    0
+}
+
+test index-behind-a-temp-table-of-the-same-name-is-found {
+    CREATE TABLE main.t2(a);
+    CREATE INDEX main.x2 ON t2(a);
+    CREATE TEMP TABLE x2(b);
+    DROP INDEX x2;
+    SELECT count(*) FROM main.sqlite_schema WHERE name = 'x2';
+    SELECT count(*) FROM temp.sqlite_schema WHERE name = 'x2';
+}
+expect {
+    0
+    1
+}

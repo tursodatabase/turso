@@ -24,6 +24,7 @@ mod expression;
 mod facts;
 pub mod funcs;
 mod refusal;
+mod relation;
 pub mod stored_sql;
 pub mod typer;
 
@@ -56,6 +57,7 @@ pub use funcs::{
     ScalarRequest, TableFuncRows,
 };
 pub use refusal::{DropOfColumnReason, Refusal, WindowPart};
+pub use relation::RelationScope;
 pub use stored_sql::StoredSql;
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
@@ -69,7 +71,7 @@ use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{BTreeTable, Schema, Trigger},
+    schema::{BTreeTable, Relation, RelationKinds, Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
     trigger_body::{FiringEvent, TriggerBodyBuilder},
     vdbe::Register,
@@ -364,6 +366,23 @@ pub trait Dialect: Send + Sync + 'static {
     /// Example: `INSERT INTO t (nope) VALUES (1)` is "table t has no column named nope" in
     /// SQLite and 42703 `column "nope" of relation "t" does not exist` in PostgreSQL.
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError;
+
+    /// The relation that `name` means for a statement that accepts a relation of one of
+    /// `kinds`. `scope` has the namespaces that the statement looks the name up in, in
+    /// order. None when the name means no relation there.
+    ///
+    /// In SQLite the name means the first relation of one of `kinds`
+    /// ([RelationScope::first_relation]). Example: an index `temp.x` and a table
+    /// `main.x`; `SELECT * FROM x` reads `main.x`. In PostgreSQL the name means the first
+    /// relation with that name, of any kind, and a statement that does not accept that
+    /// kind fails. Example: an index `a.x`, a table `b.x` and the search path `a, b`;
+    /// `DELETE FROM x` fails, and does not delete the rows of `b.x`.
+    fn resolve_relation(
+        &self,
+        scope: &RelationScope<'_>,
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<Option<Relation>>;
 
     /// Whether `name` is a relation of the namespace that
     /// [SchemaFacts::catalog_namespace_name] names. The engine's tables of the root namespace,
