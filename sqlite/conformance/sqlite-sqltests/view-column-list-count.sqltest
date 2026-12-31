@@ -184,6 +184,21 @@ expect {
     b
 }
 
+# As in SQLite, the view with the list has only the columns of its list also
+# when the check reads it without the test of the count. So `b` names only
+# the column of `o` in the view `w` too.
+test drop-column-keeps-a-view-that-reads-a-name-that-only-the-body-of-a-listed-view-has {
+    CREATE TABLE t(a, b);
+    CREATE TABLE o(b, z);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT b FROM v, o;
+    ALTER TABLE o DROP COLUMN z;
+    SELECT name FROM pragma_table_info('o');
+}
+expect {
+    b
+}
+
 # The check still finds a dropped column that a view reads, also when the
 # view reads a view whose list and body differ.
 test drop-column-fails-for-a-view-that-reads-the-column-and-a-view-whose-list-and-body-differ {
