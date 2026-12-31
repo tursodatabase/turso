@@ -469,7 +469,9 @@ SELECT gen_random_bytes(8);
   functions of these extensions are not made.
 - An extension that this build does not have fails with `0A000`, `extension "x" is not
   available`.
-- Only the default version installs. Another version fails with `22023`.
+- Only the default version installs. A version that PostgreSQL installs and this build does not,
+  such as `pgcrypto` 1.3, fails with `0A000`. A version that PostgreSQL does not install fails with
+  `22023`. A name or a version that PostgreSQL refuses as invalid fails with `22023` and its detail.
 - Only a superuser installs an extension. PostgreSQL also lets a role with CREATE on the database
   install a trusted extension.
 - `DROP SCHEMA` fails for a schema that has an extension, also with `CASCADE`. `DROP FUNCTION`

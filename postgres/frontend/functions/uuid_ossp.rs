@@ -15,6 +15,7 @@ use crate::functions::{ports, Extension, Port, C_LANGUAGE};
 pub(super) const EXTENSION: Extension = Extension {
     name: "uuid-ossp",
     default_version: "1.1",
+    other_versions: &[],
     comment: "generate universally unique identifiers (UUIDs)",
     relocatable: true,
     members: MEMBERS,

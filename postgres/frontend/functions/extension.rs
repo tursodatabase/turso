@@ -17,6 +17,7 @@ pub(crate) const EXTENSIONS: &[Extension] = &[
     Extension {
         name: "plpgsql",
         default_version: "1.0",
+        other_versions: &[],
         comment: "PL/pgSQL procedural language",
         relocatable: false,
         members: &[],

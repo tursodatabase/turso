@@ -31,7 +31,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::emit_extension_comment;
-use crate::error::{dialect_error, sqlstate_error, sqlstate_error_with_hint};
+use crate::error::{dialect_error, not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::extensions::extension;
 use crate::function_catalog::{
     check_signature_is_free, function_dependencies, Function, NativeFunction,
@@ -225,6 +225,7 @@ fn emit_create_extension(
     if_not_exists: bool,
     options: &[CreateExtensionOption],
 ) -> turso_core::Result<()> {
+    check_valid_name("extension", "Extension", name)?;
     let installed = schema_state(ctx.schema)
         .is_some_and(|state| state.extensions.get(name).is_some())
         || PG_EXTENSION.iter().any(|row| row.extname == name);
@@ -252,15 +253,8 @@ fn emit_create_extension(
             ),
         ));
     };
-    if let Some(version) = version.filter(|version| *version != extension.default_version) {
-        return Err(dialect_error(
-            ERRCODE_INVALID_PARAMETER_VALUE,
-            format!(
-                "extension \"{name}\" has no installation script nor update path for version \"{version}\""
-            ),
-            None,
-            None,
-        ));
+    if let Some(version) = version {
+        check_version(extension, version)?;
     }
     let (_, namespace) = creation_namespace(ctx.connection, schema_name, "an extension")?;
     // FIXME(pg-database-acl): PostgreSQL lets a role with CREATE on the database install a
@@ -364,6 +358,51 @@ fn refuse_taken_members(
         check_signature_is_free(taken, member.proname, member.proargtypes, false)?;
     }
     Ok(())
+}
+
+/// Refuses a version of `extension` that this build does not install.
+fn check_version(extension: &Extension, version: &str) -> turso_core::Result<()> {
+    check_valid_name("extension version", "Version", version)?;
+    if version == extension.default_version {
+        return Ok(());
+    }
+    if extension.other_versions.contains(&version) {
+        return Err(not_supported(format!(
+            "version \"{version}\" of extension \"{}\"",
+            extension.name
+        )));
+    }
+    Err(dialect_error(
+        ERRCODE_INVALID_PARAMETER_VALUE,
+        format!(
+            "extension \"{}\" has no installation script nor update path for version \"{version}\"",
+            extension.name
+        ),
+        None,
+        None,
+    ))
+}
+
+/// PostgreSQL's `check_valid_extension_name` and `check_valid_version_name`: `what` names the
+/// thing in the message and `subject` starts the detail.
+fn check_valid_name(what: &str, subject: &str, name: &str) -> turso_core::Result<()> {
+    let detail = if name.is_empty() {
+        format!("{subject} names must not be empty.")
+    } else if name.contains("--") {
+        format!("{subject} names must not contain \"--\".")
+    } else if name.starts_with('-') || name.ends_with('-') {
+        format!("{subject} names must not begin or end with \"-\".")
+    } else if name.contains('/') {
+        format!("{subject} names must not contain directory separator characters.")
+    } else {
+        return Ok(());
+    };
+    Err(dialect_error(
+        ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("invalid {what} name: \"{name}\""),
+        Some(detail),
+        None,
+    ))
 }
 
 /// Emits the row of `pg_extension` for `extension`, and returns the register of its oid.

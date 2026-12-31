@@ -864,7 +864,7 @@ Upgrade is not supported.
 | Feature | Status | Notes |
 |---------|--------|-------|
 | CREATE EXTENSION .. CASCADE | 🟡 Partial | Accepted. The extensions that this build has require no other extension |
-| Extension installation | 🟡 Partial | Only extensions that this build has, in their default version only. The function of an extension that this build has no port of is not made |
+| Extension installation | 🟡 Partial | Only extensions that this build has, in their default version only. The function of an extension that this build has no port of is not made. A version that PostgreSQL installs and this build does not, such as pgcrypto 1.3, fails with 0A000 |
 | Trusted extensions | 🟡 Partial | Only a superuser installs an extension: tursodb has no privileges on a database |
 | Function of an extension in a domain | 🟡 Partial | A `CHECK` or `DEFAULT` of a domain that calls one without its schema fails with 0A000. The same call with the schema, `public.uuid_nil()`, works |
 | ALTER EXTENSION | ❌ Not supported | |

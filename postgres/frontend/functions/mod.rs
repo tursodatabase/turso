@@ -252,6 +252,8 @@ pub(crate) const C_LANGUAGE: Oid = 13;
 pub(crate) struct Extension {
     pub(crate) name: &'static str,
     pub(crate) default_version: &'static str,
+    /// The versions that PostgreSQL 18 installs and this build does not.
+    pub(crate) other_versions: &'static [&'static str],
     pub(crate) comment: &'static str,
     pub(crate) relocatable: bool,
     pub(crate) members: &'static [PgProc],

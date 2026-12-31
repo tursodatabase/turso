@@ -18,6 +18,7 @@ use crate::functions::{ports, Extension, Port, C_LANGUAGE};
 pub(super) const EXTENSION: Extension = Extension {
     name: "pgcrypto",
     default_version: "1.4",
+    other_versions: &["1.3"],
     comment: "cryptographic functions",
     relocatable: true,
     members: MEMBERS,

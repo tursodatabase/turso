@@ -300,3 +300,69 @@ fn a_default_that_calls_an_extension_function_works_after_a_reopen(db: TempDatab
         ]
     );
 }
+
+#[turso_macros::test(mvcc)]
+fn a_version_name_that_postgres_refuses_has_its_detail(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for (version, detail) in [
+        ("", "Version names must not be empty."),
+        ("1--2", "Version names must not contain \"--\"."),
+        ("-1", "Version names must not begin or end with \"-\"."),
+        ("1-", "Version names must not begin or end with \"-\"."),
+        (
+            "1/2",
+            "Version names must not contain directory separator characters.",
+        ),
+    ] {
+        let error = error_of(
+            &conn,
+            &format!("CREATE EXTENSION pgcrypto VERSION '{version}'"),
+        );
+        assert_eq!(error.sqlstate, "22023", "{version}");
+        assert_eq!(
+            error.message,
+            format!("invalid extension version name: \"{version}\"")
+        );
+        assert_eq!(error.detail.as_deref(), Some(detail), "{version}");
+    }
+    assert_eq!(installed(&conn), Vec::<Vec<Value>>::new());
+}
+
+#[turso_macros::test(mvcc)]
+fn a_version_that_postgres_installs_and_this_build_does_not_is_not_supported(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for (statement, sqlstate) in [
+        ("CREATE EXTENSION pgcrypto VERSION '1.3'", "0A000"),
+        ("CREATE EXTENSION pgcrypto VERSION 'a b'", "22023"),
+        ("CREATE EXTENSION pgcrypto VERSION '1.2'", "22023"),
+    ] {
+        assert_eq!(sqlstate_of(&conn, statement), sqlstate, "{statement}");
+    }
+    conn.execute("CREATE EXTENSION pgcrypto VERSION '1.4'")
+        .unwrap();
+    assert_eq!(installed(&conn), [[Value::build_text("pgcrypto")]]);
+}
+
+#[turso_macros::test(mvcc)]
+fn an_extension_name_that_postgres_refuses_has_its_detail(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for (name, detail) in [
+        ("a--b", "Extension names must not contain \"--\"."),
+        ("-a", "Extension names must not begin or end with \"-\"."),
+        ("a-", "Extension names must not begin or end with \"-\"."),
+        (
+            "a/b",
+            "Extension names must not contain directory separator characters.",
+        ),
+    ] {
+        for if_not_exists in ["", "IF NOT EXISTS "] {
+            let error = error_of(
+                &conn,
+                &format!("CREATE EXTENSION {if_not_exists}\"{name}\""),
+            );
+            assert_eq!(error.sqlstate, "22023", "{name}");
+            assert_eq!(error.message, format!("invalid extension name: \"{name}\""));
+            assert_eq!(error.detail.as_deref(), Some(detail), "{name}");
+        }
+    }
+}
