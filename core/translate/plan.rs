@@ -3733,6 +3733,13 @@ fn subquery_output_columns(
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<RenamedColumn>)> {
     let mut columns = query_output_columns(plan, explicit_columns, names, resolver)?;
+    // As in SQLite, a subquery with a list of column names, as a view with a
+    // column list, has only the columns of the list. Its body can have more
+    // columns only where the reader does not test the count, see
+    // check_view_column_list.
+    if let Some(explicit_columns) = explicit_columns {
+        columns.truncate(explicit_columns.len());
+    }
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(
         resolver.schema().ident_rules(),

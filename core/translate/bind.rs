@@ -9,6 +9,9 @@ pub(crate) struct BindContext<'a> {
     pub(super) table_reference_counter: &'a mut TableRefIdCounter,
     next_cte_id: &'a mut usize,
     views_being_expanded: Vec<(usize, String)>,
+    /// The number of subqueries of expressions, as `EXISTS (SELECT ...)`,
+    /// around the query that is bound.
+    expression_subqueries: usize,
 }
 
 impl<'a> BindContext<'a> {
@@ -24,6 +27,7 @@ impl<'a> BindContext<'a> {
             table_reference_counter,
             next_cte_id,
             views_being_expanded: Vec::new(),
+            expression_subqueries: 0,
         }
     }
 
@@ -57,5 +61,23 @@ impl<'a> BindContext<'a> {
         self.views_being_expanded.pop();
 
         result
+    }
+
+    /// Binds the query of a subquery of an expression, as the query of
+    /// `EXISTS (SELECT ...)`. Restores the count of these subqueries even
+    /// when binding returns an error.
+    pub(super) fn with_expression_subquery<T>(
+        &mut self,
+        bind: impl FnOnce(&mut Self) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        self.expression_subqueries += 1;
+        let result = bind(self);
+        self.expression_subqueries -= 1;
+        result
+    }
+
+    /// True when the query that is bound is in a subquery of an expression.
+    pub(super) fn in_expression_subquery(&self) -> bool {
+        self.expression_subqueries > 0
     }
 }

@@ -36,6 +36,7 @@ A view is a virtual table defined by a SELECT statement. It does not store data 
 - If a table referenced by the view is dropped or altered in an incompatible way, queries against the view produce an error.
 - As in SQLite, a column of a view that reads the rowid has the name of the INTEGER PRIMARY KEY of the table, else `rowid`, and the type INTEGER. So with `k(id INTEGER PRIMARY KEY, x)`, the view `SELECT rowid FROM k` has the column `id`.
 - As in SQLite, CREATE VIEW does not check the joins of the view. A view whose NATURAL join finds two columns of one name, or whose `USING` column a table does not have, is created, and a database that has such a view opens. Only a query against the view produces the error.
+- A view with a column list, such as `CREATE VIEW v(x) AS SELECT * FROM t`, has the columns of the list. When a table that the body reads gets more or fewer columns, the list and the body differ. As in SQLite, a query that reads the view in a FROM clause then fails with an error such as `expected 1 columns for 'v' but got 2`. This is also true when the query reads the view through another view, a CTE or a subquery in FROM. SQLite does not generate code for some subqueries in expressions, as the subquery in `WHERE 1 OR EXISTS (SELECT * FROM v)`. A read in a subquery in an expression thus does not fail, and the view then has the columns of its body. ALTER TABLE does not check the column lists.
 
 ## Examples
 
