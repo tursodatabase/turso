@@ -165,7 +165,8 @@ fn deparse_expressions(
         | AnalyzedExpression::Policy(table)
         | AnalyzedExpression::PolicySubqueryValue(table)
         | AnalyzedExpression::IndexKey(table)
-        | AnalyzedExpression::IndexPredicate(table) => Some(table),
+        | AnalyzedExpression::IndexPredicate(table)
+        | AnalyzedExpression::TriggerWhen(table) => Some(table),
         AnalyzedExpression::Default(_) | AnalyzedExpression::DomainCheck => None,
     };
     let mut sublinks = vec![];

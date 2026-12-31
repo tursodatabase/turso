@@ -572,13 +572,20 @@ pub trait Dialect: Send + Sync + 'static {
 }
 
 /// The WHEN condition of a trigger, as the catalog of the dialect keeps it
-/// ([Dialect::trigger_condition]). A column of the NEW or OLD row is its name,
-/// qualified with `new` or `old`.
+/// ([Dialect::trigger_condition]).
 #[derive(Debug, Clone)]
 pub enum TriggerCondition {
     /// The condition as the SQL of the trigger writes it. Core resolves its
     /// names and plans its subqueries in each statement that fires the trigger.
+    /// A column of the NEW or OLD row is its name, qualified with `new` or `old`.
     Written(ast::Expr),
+    /// The typed tree that a typed dialect made when it created the trigger
+    /// ([CmdContext::analyze_new_expression] with
+    /// [crate::AnalyzedExpression::TriggerWhen]), with the positions that the
+    /// columns have now. It has no subquery, and a call of an SQL function is
+    /// only the call. The statement that fires the trigger finishes the tree,
+    /// as core finishes a saved CHECK.
+    Analyzed(ast::Expr),
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result
