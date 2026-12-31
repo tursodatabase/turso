@@ -979,38 +979,38 @@ fn bind_select_clauses(
             connection,
         )?;
 
-        if let Some(having) = group_by
+        if let Some(mut having) = group_by
             .as_mut()
             .and_then(|group_by| group_by.having.take())
         {
+            let names = clause_visibility(
+                resolver,
+                ClauseKind::Having,
+                bare_name(&having).is_some(),
+                &plan.result_columns,
+            );
+            bind_names_and_subqueries(
+                &mut having,
+                Some(&mut plan.table_references),
+                &BindScope {
+                    clause: SubqueryOrigin::SelectHaving,
+                    completion: crate::translate::expr::FinishMode::Place(
+                        crate::dialect::ExprClauseKind::Condition { clause: "HAVING" },
+                    ),
+                    allows_aggregates,
+                    computes_aggregates: true,
+                    aliases: names.aliases,
+                    hides_enclosing_queries: names.hides_enclosing_queries,
+                    ..*scope
+                },
+                resolver,
+                binder,
+                connection,
+            )?;
+            // As in WHERE, the split comes after the binding, because AND itself has a type
+            // rule: `HAVING 1 AND true` names AND in its error.
             let mut predicates = vec![];
             break_predicate_at_and_boundaries(*having, &mut predicates);
-            for expr in predicates.iter_mut() {
-                let names = clause_visibility(
-                    resolver,
-                    ClauseKind::Having,
-                    bare_name(expr).is_some(),
-                    &plan.result_columns,
-                );
-                bind_names_and_subqueries(
-                    expr,
-                    Some(&mut plan.table_references),
-                    &BindScope {
-                        clause: SubqueryOrigin::SelectHaving,
-                        completion: crate::translate::expr::FinishMode::Place(
-                            crate::dialect::ExprClauseKind::Condition { clause: "HAVING" },
-                        ),
-                        allows_aggregates,
-                        computes_aggregates: true,
-                        aliases: names.aliases,
-                        hides_enclosing_queries: names.hides_enclosing_queries,
-                        ..*scope
-                    },
-                    resolver,
-                    binder,
-                    connection,
-                )?;
-            }
             having_predicates = Some(predicates);
         }
         // Like SQLite's sqlite3Select, only an aggregate query computes the

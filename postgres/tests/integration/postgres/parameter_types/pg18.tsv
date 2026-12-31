@@ -1004,6 +1004,339 @@ SELECT CASE WHEN true THEN $1::int ELSE $1 END FROM t	int4	ok
 SELECT CASE WHEN true THEN $1::int ELSE concat($1, 'x') END FROM t	42804 CASE types text and integer cannot be matched	
 SELECT CASE WHEN true THEN $1::int ELSE $1 + 1 END FROM t	int4	ok
 SELECT CASE WHEN true THEN $1::int ELSE $1::int END FROM t	int4	ok
+SELECT $1 AND $1 AND true FROM t	bool	22P02
+SELECT $1 AND concat($1, 'x') = 'tx' AND true FROM t	bool	22P02
+SELECT $1 AND t.a = $1 AND true FROM t	42883 operator does not exist: integer = boolean	
+SELECT concat($1, 'x') = 'tx' AND $1 AND true FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') = 'tx' AND concat($1, 'x') = 'tx' AND true FROM t	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x') = 'tx' AND t.a = $1 AND true FROM t	42P08 could not determine data type of parameter $1	
+SELECT t.a = $1 AND $1 AND true FROM t	42804 argument of AND must be type boolean, not type integer	
+SELECT t.a = $1 AND concat($1, 'x') = 'tx' AND true FROM t	int4	ok
+SELECT t.a = $1 AND t.a = $1 AND true FROM t	int4	ok
+SELECT $1 AND true AND $1 FROM t	bool	22P02
+SELECT $1 AND true AND concat($1, 'x') = 'tx' FROM t	bool	22P02
+SELECT $1 AND true AND t.a = $1 FROM t	42883 operator does not exist: integer = boolean	
+SELECT concat($1, 'x') = 'tx' AND true AND $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') = 'tx' AND true AND concat($1, 'x') = 'tx' FROM t	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x') = 'tx' AND true AND t.a = $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT t.a = $1 AND true AND $1 FROM t	42804 argument of AND must be type boolean, not type integer	
+SELECT t.a = $1 AND true AND concat($1, 'x') = 'tx' FROM t	int4	ok
+SELECT t.a = $1 AND true AND t.a = $1 FROM t	int4	ok
+SELECT true AND $1 AND $1 FROM t	bool	22P02
+SELECT true AND $1 AND concat($1, 'x') = 'tx' FROM t	bool	22P02
+SELECT true AND $1 AND t.a = $1 FROM t	42883 operator does not exist: integer = boolean	
+SELECT true AND concat($1, 'x') = 'tx' AND $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT true AND concat($1, 'x') = 'tx' AND concat($1, 'x') = 'tx' FROM t	42P18 could not determine data type of parameter $1	
+SELECT true AND concat($1, 'x') = 'tx' AND t.a = $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT true AND t.a = $1 AND $1 FROM t	42804 argument of AND must be type boolean, not type integer	
+SELECT true AND t.a = $1 AND concat($1, 'x') = 'tx' FROM t	int4	ok
+SELECT true AND t.a = $1 AND t.a = $1 FROM t	int4	ok
+SELECT $1 OR $1 FROM t	bool	22P02
+SELECT $1 OR concat($1, 'x') = 'tx' FROM t	bool	22P02
+SELECT $1 OR t.a = $1 FROM t	42883 operator does not exist: integer = boolean	
+SELECT concat($1, 'x') = 'tx' OR $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT concat($1, 'x') = 'tx' OR concat($1, 'x') = 'tx' FROM t	42P18 could not determine data type of parameter $1	
+SELECT concat($1, 'x') = 'tx' OR t.a = $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT t.a = $1 OR $1 FROM t	42804 argument of OR must be type boolean, not type integer	
+SELECT t.a = $1 OR concat($1, 'x') = 'tx' FROM t	int4	ok
+SELECT t.a = $1 OR t.a = $1 FROM t	int4	ok
+SELECT (NOT $1) AND $1, 'x' FROM t	bool	22P02
+SELECT (NOT $1) AND concat($1, 'x') = 'tx', 'x' FROM t	bool	22P02
+SELECT (NOT $1) AND t.a = $1, 'x' FROM t	42883 operator does not exist: integer = boolean	
+SELECT (NOT concat($1, 'x') = 'tx') AND $1, 'x' FROM t	42P08 could not determine data type of parameter $1	
+SELECT (NOT concat($1, 'x') = 'tx') AND concat($1, 'x') = 'tx', 'x' FROM t	42P18 could not determine data type of parameter $1	
+SELECT (NOT concat($1, 'x') = 'tx') AND t.a = $1, 'x' FROM t	42P08 could not determine data type of parameter $1	
+SELECT (NOT t.a = $1) AND $1, 'x' FROM t	42804 argument of AND must be type boolean, not type integer	
+SELECT (NOT t.a = $1) AND concat($1, 'x') = 'tx', 'x' FROM t	int4	ok
+SELECT (NOT t.a = $1) AND t.a = $1, 'x' FROM t	int4	ok
+SELECT (NOT $1) AND true, $1 FROM t	bool	22P02
+SELECT (NOT $1) AND true, concat($1, 'x') FROM t	bool	22P02
+SELECT (NOT concat($1, 'x') = 'tx') AND true, $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT (NOT concat($1, 'x') = 'tx') AND true, concat($1, 'x') FROM t	42P18 could not determine data type of parameter $1	
+SELECT (NOT t.a = $1) AND true, $1 FROM t	int4	ok
+SELECT (NOT t.a = $1) AND true, concat($1, 'x') FROM t	int4	ok
+SELECT (NOT true) AND $1, $1 FROM t	bool	22P02
+SELECT (NOT true) AND $1, concat($1, 'x') FROM t	bool	22P02
+SELECT (NOT true) AND concat($1, 'x') = 'tx', $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT (NOT true) AND concat($1, 'x') = 'tx', concat($1, 'x') FROM t	42P18 could not determine data type of parameter $1	
+SELECT (NOT true) AND t.a = $1, $1 FROM t	int4	ok
+SELECT (NOT true) AND t.a = $1, concat($1, 'x') FROM t	int4	ok
+SELECT CASE WHEN $1 THEN $1 WHEN true THEN 'x' ELSE 'x' END FROM t	22P02 invalid input syntax for type boolean: "x"	
+SELECT CASE WHEN $1 THEN concat($1, 'x') WHEN true THEN 'x' ELSE 'x' END FROM t	bool	22P02
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN $1 WHEN true THEN 'x' ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN concat($1, 'x') WHEN true THEN 'x' ELSE 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN t.a = $1 THEN $1 WHEN true THEN 'x' ELSE 'x' END FROM t	22P02 invalid input syntax for type integer: "x"	
+SELECT CASE WHEN t.a = $1 THEN concat($1, 'x') WHEN true THEN 'x' ELSE 'x' END FROM t	int4	ok
+SELECT CASE WHEN $1 THEN 'x' WHEN $1 THEN 'x' ELSE 'x' END FROM t	bool	22P02
+SELECT CASE WHEN $1 THEN 'x' WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE 'x' END FROM t	bool	22P02
+SELECT CASE WHEN $1 THEN 'x' WHEN t.a = $1 THEN 'x' ELSE 'x' END FROM t	42883 operator does not exist: integer = boolean	
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN $1 THEN 'x' ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN t.a = $1 THEN 'x' ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN $1 THEN 'x' ELSE 'x' END FROM t	42804 argument of CASE/WHEN must be type boolean, not type integer	
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE 'x' END FROM t	int4	ok
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN t.a = $1 THEN 'x' ELSE 'x' END FROM t	int4	ok
+SELECT CASE WHEN $1 THEN 'x' WHEN true THEN $1 ELSE 'x' END FROM t	22P02 invalid input syntax for type boolean: "x"	
+SELECT CASE WHEN $1 THEN 'x' WHEN true THEN concat($1, 'x') ELSE 'x' END FROM t	bool	22P02
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN true THEN $1 ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN true THEN concat($1, 'x') ELSE 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN true THEN $1 ELSE 'x' END FROM t	22P02 invalid input syntax for type integer: "x"	
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN true THEN concat($1, 'x') ELSE 'x' END FROM t	int4	ok
+SELECT CASE WHEN $1 THEN 'x' WHEN true THEN 'x' ELSE $1 END FROM t	22P02 invalid input syntax for type boolean: "x"	
+SELECT CASE WHEN $1 THEN 'x' WHEN true THEN 'x' ELSE concat($1, 'x') END FROM t	bool	22P02
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN true THEN 'x' ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN concat($1, 'x') = 'tx' THEN 'x' WHEN true THEN 'x' ELSE concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN true THEN 'x' ELSE $1 END FROM t	22P02 invalid input syntax for type integer: "x"	
+SELECT CASE WHEN t.a = $1 THEN 'x' WHEN true THEN 'x' ELSE concat($1, 'x') END FROM t	int4	ok
+SELECT CASE WHEN true THEN $1 WHEN $1 THEN 'x' ELSE 'x' END FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT CASE WHEN true THEN $1 WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN $1 WHEN t.a = $1 THEN 'x' ELSE 'x' END FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN $1 THEN 'x' ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN t.a = $1 THEN 'x' ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN $1 WHEN true THEN $1 ELSE 'x' END FROM t	text	ok
+SELECT CASE WHEN true THEN $1 WHEN true THEN concat($1, 'x') ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN true THEN $1 ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN true THEN concat($1, 'x') ELSE 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN $1 WHEN true THEN 'x' ELSE $1 END FROM t	text	ok
+SELECT CASE WHEN true THEN $1 WHEN true THEN 'x' ELSE concat($1, 'x') END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN true THEN 'x' ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN concat($1, 'x') WHEN true THEN 'x' ELSE concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN $1 THEN $1 ELSE 'x' END FROM t	22P02 invalid input syntax for type boolean: "x"	
+SELECT CASE WHEN true THEN 'x' WHEN $1 THEN concat($1, 'x') ELSE 'x' END FROM t	bool	22P02
+SELECT CASE WHEN true THEN 'x' WHEN concat($1, 'x') = 'tx' THEN $1 ELSE 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN concat($1, 'x') = 'tx' THEN concat($1, 'x') ELSE 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN t.a = $1 THEN $1 ELSE 'x' END FROM t	22P02 invalid input syntax for type integer: "x"	
+SELECT CASE WHEN true THEN 'x' WHEN t.a = $1 THEN concat($1, 'x') ELSE 'x' END FROM t	int4	ok
+SELECT CASE WHEN true THEN 'x' WHEN $1 THEN 'x' ELSE $1 END FROM t	22P02 invalid input syntax for type boolean: "x"	
+SELECT CASE WHEN true THEN 'x' WHEN $1 THEN 'x' ELSE concat($1, 'x') END FROM t	bool	22P02
+SELECT CASE WHEN true THEN 'x' WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN concat($1, 'x') = 'tx' THEN 'x' ELSE concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN t.a = $1 THEN 'x' ELSE $1 END FROM t	22P02 invalid input syntax for type integer: "x"	
+SELECT CASE WHEN true THEN 'x' WHEN t.a = $1 THEN 'x' ELSE concat($1, 'x') END FROM t	int4	ok
+SELECT CASE WHEN true THEN 'x' WHEN true THEN $1 ELSE $1 END FROM t	text	ok
+SELECT CASE WHEN true THEN 'x' WHEN true THEN $1 ELSE concat($1, 'x') END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN true THEN concat($1, 'x') ELSE $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE WHEN true THEN 'x' WHEN true THEN concat($1, 'x') ELSE concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE $1 WHEN $1 THEN 'x' WHEN 'x' THEN 'x' END FROM t	text	ok
+SELECT CASE $1 WHEN concat($1, 'x') THEN 'x' WHEN 'x' THEN 'x' END FROM t	text	ok
+SELECT CASE concat($1, 'x') WHEN $1 THEN 'x' WHEN 'x' THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE concat($1, 'x') WHEN concat($1, 'x') THEN 'x' WHEN 'x' THEN 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE $1 WHEN 'x' THEN $1 WHEN 'x' THEN 'x' END FROM t	text	ok
+SELECT CASE $1 WHEN 'x' THEN concat($1, 'x') WHEN 'x' THEN 'x' END FROM t	text	ok
+SELECT CASE concat($1, 'x') WHEN 'x' THEN $1 WHEN 'x' THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE concat($1, 'x') WHEN 'x' THEN concat($1, 'x') WHEN 'x' THEN 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE $1 WHEN 'x' THEN 'x' WHEN $1 THEN 'x' END FROM t	text	ok
+SELECT CASE $1 WHEN 'x' THEN 'x' WHEN concat($1, 'x') THEN 'x' END FROM t	text	ok
+SELECT CASE concat($1, 'x') WHEN 'x' THEN 'x' WHEN $1 THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE concat($1, 'x') WHEN 'x' THEN 'x' WHEN concat($1, 'x') THEN 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE $1 WHEN 'x' THEN 'x' WHEN 'x' THEN $1 END FROM t	text	ok
+SELECT CASE $1 WHEN 'x' THEN 'x' WHEN 'x' THEN concat($1, 'x') END FROM t	text	ok
+SELECT CASE concat($1, 'x') WHEN 'x' THEN 'x' WHEN 'x' THEN $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE concat($1, 'x') WHEN 'x' THEN 'x' WHEN 'x' THEN concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN $1 THEN $1 WHEN 'x' THEN 'x' END FROM t	text	ok
+SELECT CASE 'x' WHEN $1 THEN concat($1, 'x') WHEN 'x' THEN 'x' END FROM t	text	ok
+SELECT CASE 'x' WHEN concat($1, 'x') THEN $1 WHEN 'x' THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN concat($1, 'x') THEN concat($1, 'x') WHEN 'x' THEN 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN $1 THEN 'x' WHEN $1 THEN 'x' END FROM t	text	ok
+SELECT CASE 'x' WHEN $1 THEN 'x' WHEN concat($1, 'x') THEN 'x' END FROM t	text	ok
+SELECT CASE 'x' WHEN concat($1, 'x') THEN 'x' WHEN $1 THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN concat($1, 'x') THEN 'x' WHEN concat($1, 'x') THEN 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN $1 THEN 'x' WHEN 'x' THEN $1 END FROM t	text	ok
+SELECT CASE 'x' WHEN $1 THEN 'x' WHEN 'x' THEN concat($1, 'x') END FROM t	text	ok
+SELECT CASE 'x' WHEN concat($1, 'x') THEN 'x' WHEN 'x' THEN $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN concat($1, 'x') THEN 'x' WHEN 'x' THEN concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN $1 WHEN $1 THEN 'x' END FROM t	text	ok
+SELECT CASE 'x' WHEN 'x' THEN $1 WHEN concat($1, 'x') THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN concat($1, 'x') WHEN $1 THEN 'x' END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN concat($1, 'x') WHEN concat($1, 'x') THEN 'x' END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN $1 WHEN 'x' THEN $1 END FROM t	text	ok
+SELECT CASE 'x' WHEN 'x' THEN $1 WHEN 'x' THEN concat($1, 'x') END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN concat($1, 'x') WHEN 'x' THEN $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN concat($1, 'x') WHEN 'x' THEN concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN 'x' WHEN $1 THEN $1 END FROM t	text	ok
+SELECT CASE 'x' WHEN 'x' THEN 'x' WHEN $1 THEN concat($1, 'x') END FROM t	text	ok
+SELECT CASE 'x' WHEN 'x' THEN 'x' WHEN concat($1, 'x') THEN $1 END FROM t	42P08 could not determine data type of parameter $1	
+SELECT CASE 'x' WHEN 'x' THEN 'x' WHEN concat($1, 'x') THEN concat($1, 'x') END FROM t	42P18 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE $1 AND $1), 'x' FROM t	bool	22P02
+SELECT count(*) FILTER (WHERE $1 AND concat($1, 'x') = 'tx'), 'x' FROM t	bool	22P02
+SELECT count(*) FILTER (WHERE $1 AND t.a = $1), 'x' FROM t	42883 operator does not exist: integer = boolean	
+SELECT count(*) FILTER (WHERE concat($1, 'x') = 'tx' AND $1), 'x' FROM t	42P08 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE concat($1, 'x') = 'tx' AND concat($1, 'x') = 'tx'), 'x' FROM t	42P18 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE concat($1, 'x') = 'tx' AND t.a = $1), 'x' FROM t	42P08 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE t.a = $1 AND $1), 'x' FROM t	42804 argument of AND must be type boolean, not type integer	
+SELECT count(*) FILTER (WHERE t.a = $1 AND concat($1, 'x') = 'tx'), 'x' FROM t	int4	ok
+SELECT count(*) FILTER (WHERE t.a = $1 AND t.a = $1), 'x' FROM t	int4	ok
+SELECT count(*) FILTER (WHERE $1 AND true), $1 FROM t	bool	22P02
+SELECT count(*) FILTER (WHERE $1 AND true), concat($1, 'x') FROM t	bool	22P02
+SELECT count(*) FILTER (WHERE concat($1, 'x') = 'tx' AND true), $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE concat($1, 'x') = 'tx' AND true), concat($1, 'x') FROM t	42P18 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE t.a = $1 AND true), $1 FROM t	int4	ok
+SELECT count(*) FILTER (WHERE t.a = $1 AND true), concat($1, 'x') FROM t	int4	ok
+SELECT count(*) FILTER (WHERE true AND $1), $1 FROM t	bool	22P02
+SELECT count(*) FILTER (WHERE true AND $1), concat($1, 'x') FROM t	bool	22P02
+SELECT count(*) FILTER (WHERE true AND concat($1, 'x') = 'tx'), $1 FROM t	42P08 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE true AND concat($1, 'x') = 'tx'), concat($1, 'x') FROM t	42P18 could not determine data type of parameter $1	
+SELECT count(*) FILTER (WHERE true AND t.a = $1), $1 FROM t	int4	ok
+SELECT count(*) FILTER (WHERE true AND t.a = $1), concat($1, 'x') FROM t	int4	ok
+SELECT string_agg($1, $1 ORDER BY 'x') FILTER (WHERE true) FROM t	text	ok
+SELECT string_agg($1, concat($1, 'x') ORDER BY 'x') FILTER (WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg(concat($1, 'x'), $1 ORDER BY 'x') FILTER (WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg(concat($1, 'x'), concat($1, 'x') ORDER BY 'x') FILTER (WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT string_agg($1, 'x' ORDER BY $1) FILTER (WHERE true) FROM t	text	ok
+SELECT string_agg($1, 'x' ORDER BY concat($1, 'x')) FILTER (WHERE true) FROM t	text	ok
+SELECT string_agg(concat($1, 'x'), 'x' ORDER BY $1) FILTER (WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg(concat($1, 'x'), 'x' ORDER BY concat($1, 'x')) FILTER (WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT string_agg($1, 'x' ORDER BY 'x') FILTER (WHERE $1) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT string_agg($1, 'x' ORDER BY 'x') FILTER (WHERE concat($1, 'x') = 'tx') FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg($1, 'x' ORDER BY 'x') FILTER (WHERE t.a = $1) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT string_agg(concat($1, 'x'), 'x' ORDER BY 'x') FILTER (WHERE $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg(concat($1, 'x'), 'x' ORDER BY 'x') FILTER (WHERE concat($1, 'x') = 'tx') FROM t	42P18 could not determine data type of parameter $1	
+SELECT string_agg(concat($1, 'x'), 'x' ORDER BY 'x') FILTER (WHERE t.a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg('x', $1 ORDER BY $1) FILTER (WHERE true) FROM t	text	ok
+SELECT string_agg('x', $1 ORDER BY concat($1, 'x')) FILTER (WHERE true) FROM t	text	ok
+SELECT string_agg('x', concat($1, 'x') ORDER BY $1) FILTER (WHERE true) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg('x', concat($1, 'x') ORDER BY concat($1, 'x')) FILTER (WHERE true) FROM t	42P18 could not determine data type of parameter $1	
+SELECT string_agg('x', $1 ORDER BY 'x') FILTER (WHERE $1) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT string_agg('x', $1 ORDER BY 'x') FILTER (WHERE concat($1, 'x') = 'tx') FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg('x', $1 ORDER BY 'x') FILTER (WHERE t.a = $1) FROM t	42P08 inconsistent types deduced for parameter $1	
+SELECT string_agg('x', concat($1, 'x') ORDER BY 'x') FILTER (WHERE $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg('x', concat($1, 'x') ORDER BY 'x') FILTER (WHERE concat($1, 'x') = 'tx') FROM t	42P18 could not determine data type of parameter $1	
+SELECT string_agg('x', concat($1, 'x') ORDER BY 'x') FILTER (WHERE t.a = $1) FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg('x', 'x' ORDER BY $1) FILTER (WHERE $1) FROM t	bool	22P02
+SELECT string_agg('x', 'x' ORDER BY $1) FILTER (WHERE concat($1, 'x') = 'tx') FROM t	42P08 could not determine data type of parameter $1	
+SELECT string_agg('x', 'x' ORDER BY $1) FILTER (WHERE t.a = $1) FROM t	int4	ok
+SELECT string_agg('x', 'x' ORDER BY concat($1, 'x')) FILTER (WHERE $1) FROM t	bool	22P02
+SELECT string_agg('x', 'x' ORDER BY concat($1, 'x')) FILTER (WHERE concat($1, 'x') = 'tx') FROM t	42P18 could not determine data type of parameter $1	
+SELECT string_agg('x', 'x' ORDER BY concat($1, 'x')) FILTER (WHERE t.a = $1) FROM t	int4	ok
+SELECT t.a FROM t WHERE $1 GROUP BY t.a HAVING $1 AND true	bool	22P02
+SELECT t.a FROM t WHERE $1 GROUP BY t.a HAVING concat($1, 'x') = 'tx' AND true	bool	22P02
+SELECT t.a FROM t WHERE $1 GROUP BY t.a HAVING t.a = $1 AND true	42883 operator does not exist: integer = boolean	
+SELECT t.a FROM t WHERE concat($1, 'x') = 'tx' GROUP BY t.a HAVING $1 AND true	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE concat($1, 'x') = 'tx' GROUP BY t.a HAVING concat($1, 'x') = 'tx' AND true	42P18 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE concat($1, 'x') = 'tx' GROUP BY t.a HAVING t.a = $1 AND true	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE t.a = $1 GROUP BY t.a HAVING $1 AND true	42804 argument of AND must be type boolean, not type integer	
+SELECT t.a FROM t WHERE t.a = $1 GROUP BY t.a HAVING concat($1, 'x') = 'tx' AND true	int4	ok
+SELECT t.a FROM t WHERE t.a = $1 GROUP BY t.a HAVING t.a = $1 AND true	int4	ok
+SELECT t.a FROM t WHERE $1 GROUP BY t.a HAVING true AND $1	bool	22P02
+SELECT t.a FROM t WHERE $1 GROUP BY t.a HAVING true AND concat($1, 'x') = 'tx'	bool	22P02
+SELECT t.a FROM t WHERE $1 GROUP BY t.a HAVING true AND t.a = $1	42883 operator does not exist: integer = boolean	
+SELECT t.a FROM t WHERE concat($1, 'x') = 'tx' GROUP BY t.a HAVING true AND $1	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE concat($1, 'x') = 'tx' GROUP BY t.a HAVING true AND concat($1, 'x') = 'tx'	42P18 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE concat($1, 'x') = 'tx' GROUP BY t.a HAVING true AND t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE t.a = $1 GROUP BY t.a HAVING true AND $1	42804 argument of AND must be type boolean, not type integer	
+SELECT t.a FROM t WHERE t.a = $1 GROUP BY t.a HAVING true AND concat($1, 'x') = 'tx'	int4	ok
+SELECT t.a FROM t WHERE t.a = $1 GROUP BY t.a HAVING true AND t.a = $1	int4	ok
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING $1 AND $1	bool	22P02
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING $1 AND concat($1, 'x') = 'tx'	bool	22P02
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING $1 AND t.a = $1	42883 operator does not exist: integer = boolean	
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING concat($1, 'x') = 'tx' AND $1	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING concat($1, 'x') = 'tx' AND concat($1, 'x') = 'tx'	42P18 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING concat($1, 'x') = 'tx' AND t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING t.a = $1 AND $1	42804 argument of AND must be type boolean, not type integer	
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING t.a = $1 AND concat($1, 'x') = 'tx'	int4	ok
+SELECT t.a FROM t WHERE true GROUP BY t.a HAVING t.a = $1 AND t.a = $1	int4	ok
+SELECT 1 FROM t JOIN u ON $1 AND $1 WHERE true AND true	bool	22P02
+SELECT 1 FROM t JOIN u ON $1 AND concat($1, 'x') = 'tx' WHERE true AND true	bool	22P02
+SELECT 1 FROM t JOIN u ON $1 AND t.a = $1 WHERE true AND true	42883 operator does not exist: integer = boolean	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND $1 WHERE true AND true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND concat($1, 'x') = 'tx' WHERE true AND true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND t.a = $1 WHERE true AND true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON t.a = $1 AND concat($1, 'x') = 'tx' WHERE true AND true	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = $1 AND t.a = $1 WHERE true AND true	int4	ok
+SELECT 1 FROM t JOIN u ON $1 AND true WHERE $1 AND true	bool	22P02
+SELECT 1 FROM t JOIN u ON $1 AND true WHERE concat($1, 'x') = 'tx' AND true	bool	22P02
+SELECT 1 FROM t JOIN u ON $1 AND true WHERE t.a = $1 AND true	42883 operator does not exist: integer = boolean	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND true WHERE $1 AND true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND true WHERE concat($1, 'x') = 'tx' AND true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND true WHERE t.a = $1 AND true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON t.a = $1 AND true WHERE $1 AND true	42804 argument of AND must be type boolean, not type integer	
+SELECT 1 FROM t JOIN u ON t.a = $1 AND true WHERE concat($1, 'x') = 'tx' AND true	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = $1 AND true WHERE t.a = $1 AND true	int4	ok
+SELECT 1 FROM t JOIN u ON $1 AND true WHERE true AND $1	bool	22P02
+SELECT 1 FROM t JOIN u ON $1 AND true WHERE true AND concat($1, 'x') = 'tx'	bool	22P02
+SELECT 1 FROM t JOIN u ON $1 AND true WHERE true AND t.a = $1	42883 operator does not exist: integer = boolean	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND true WHERE true AND $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND true WHERE true AND concat($1, 'x') = 'tx'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON concat($1, 'x') = 'tx' AND true WHERE true AND t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON t.a = $1 AND true WHERE true AND $1	42804 argument of AND must be type boolean, not type integer	
+SELECT 1 FROM t JOIN u ON t.a = $1 AND true WHERE true AND concat($1, 'x') = 'tx'	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = $1 AND true WHERE true AND t.a = $1	int4	ok
+SELECT 1 FROM t JOIN u ON true AND $1 WHERE $1 AND true	bool	22P02
+SELECT 1 FROM t JOIN u ON true AND $1 WHERE concat($1, 'x') = 'tx' AND true	bool	22P02
+SELECT 1 FROM t JOIN u ON true AND $1 WHERE t.a = $1 AND true	42883 operator does not exist: integer = boolean	
+SELECT 1 FROM t JOIN u ON true AND concat($1, 'x') = 'tx' WHERE $1 AND true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND concat($1, 'x') = 'tx' WHERE concat($1, 'x') = 'tx' AND true	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND concat($1, 'x') = 'tx' WHERE t.a = $1 AND true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND t.a = $1 WHERE $1 AND true	42804 argument of AND must be type boolean, not type integer	
+SELECT 1 FROM t JOIN u ON true AND t.a = $1 WHERE concat($1, 'x') = 'tx' AND true	int4	ok
+SELECT 1 FROM t JOIN u ON true AND t.a = $1 WHERE t.a = $1 AND true	int4	ok
+SELECT 1 FROM t JOIN u ON true AND $1 WHERE true AND $1	bool	22P02
+SELECT 1 FROM t JOIN u ON true AND $1 WHERE true AND concat($1, 'x') = 'tx'	bool	22P02
+SELECT 1 FROM t JOIN u ON true AND $1 WHERE true AND t.a = $1	42883 operator does not exist: integer = boolean	
+SELECT 1 FROM t JOIN u ON true AND concat($1, 'x') = 'tx' WHERE true AND $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND concat($1, 'x') = 'tx' WHERE true AND concat($1, 'x') = 'tx'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND concat($1, 'x') = 'tx' WHERE true AND t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND t.a = $1 WHERE true AND $1	42804 argument of AND must be type boolean, not type integer	
+SELECT 1 FROM t JOIN u ON true AND t.a = $1 WHERE true AND concat($1, 'x') = 'tx'	int4	ok
+SELECT 1 FROM t JOIN u ON true AND t.a = $1 WHERE true AND t.a = $1	int4	ok
+SELECT 1 FROM t JOIN u ON true AND true WHERE $1 AND $1	bool	22P02
+SELECT 1 FROM t JOIN u ON true AND true WHERE $1 AND concat($1, 'x') = 'tx'	bool	22P02
+SELECT 1 FROM t JOIN u ON true AND true WHERE $1 AND t.a = $1	42883 operator does not exist: integer = boolean	
+SELECT 1 FROM t JOIN u ON true AND true WHERE concat($1, 'x') = 'tx' AND $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND true WHERE concat($1, 'x') = 'tx' AND concat($1, 'x') = 'tx'	42P18 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND true WHERE concat($1, 'x') = 'tx' AND t.a = $1	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON true AND true WHERE t.a = $1 AND $1	42804 argument of AND must be type boolean, not type integer	
+SELECT 1 FROM t JOIN u ON true AND true WHERE t.a = $1 AND concat($1, 'x') = 'tx'	int4	ok
+SELECT 1 FROM t JOIN u ON true AND true WHERE t.a = $1 AND t.a = $1	int4	ok
+SELECT $1 BETWEEN $1 AND 1	42883 operator does not exist: text <= integer	
+SELECT $1 BETWEEN length(concat($1, 'x')) AND 1	42P08 could not determine data type of parameter $1	
+SELECT length(concat($1, 'x')) BETWEEN $1 AND 1	42P08 could not determine data type of parameter $1	
+SELECT length(concat($1, 'x')) BETWEEN length(concat($1, 'x')) AND 1	42P18 could not determine data type of parameter $1	
+SELECT $1 BETWEEN 1 AND $1	int4	ok
+SELECT $1 BETWEEN 1 AND length(concat($1, 'x'))	int4	ok
+SELECT length(concat($1, 'x')) BETWEEN 1 AND $1	42P08 could not determine data type of parameter $1	
+SELECT length(concat($1, 'x')) BETWEEN 1 AND length(concat($1, 'x'))	42P18 could not determine data type of parameter $1	
+SELECT 1 BETWEEN $1 AND $1	int4	ok
+SELECT 1 BETWEEN $1 AND length(concat($1, 'x'))	int4	ok
+SELECT 1 BETWEEN length(concat($1, 'x')) AND $1	42P08 could not determine data type of parameter $1	
+SELECT 1 BETWEEN length(concat($1, 'x')) AND length(concat($1, 'x'))	42P18 could not determine data type of parameter $1	
+SELECT $1 NOT BETWEEN SYMMETRIC $1 AND 1	42883 operator does not exist: text > integer	
+SELECT $1 NOT BETWEEN SYMMETRIC length(concat($1, 'x')) AND 1	42P08 could not determine data type of parameter $1	
+SELECT length(concat($1, 'x')) NOT BETWEEN SYMMETRIC $1 AND 1	42P08 could not determine data type of parameter $1	
+SELECT length(concat($1, 'x')) NOT BETWEEN SYMMETRIC length(concat($1, 'x')) AND 1	42P18 could not determine data type of parameter $1	
+SELECT $1 NOT BETWEEN SYMMETRIC 1 AND $1	int4	ok
+SELECT $1 NOT BETWEEN SYMMETRIC 1 AND length(concat($1, 'x'))	int4	ok
+SELECT length(concat($1, 'x')) NOT BETWEEN SYMMETRIC 1 AND $1	42P08 could not determine data type of parameter $1	
+SELECT length(concat($1, 'x')) NOT BETWEEN SYMMETRIC 1 AND length(concat($1, 'x'))	42P18 could not determine data type of parameter $1	
+SELECT 1 NOT BETWEEN SYMMETRIC $1 AND $1	int4	ok
+SELECT 1 NOT BETWEEN SYMMETRIC $1 AND length(concat($1, 'x'))	int4	ok
+SELECT 1 NOT BETWEEN SYMMETRIC length(concat($1, 'x')) AND $1	42P08 could not determine data type of parameter $1	
+SELECT 1 NOT BETWEEN SYMMETRIC length(concat($1, 'x')) AND length(concat($1, 'x'))	42P18 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[$1][$1], (ARRAY[1, 2])[1:1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[$1][length(concat($1, 'x'))], (ARRAY[1, 2])[1:1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[length(concat($1, 'x'))][$1], (ARRAY[1, 2])[1:1]	42P08 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[length(concat($1, 'x'))][length(concat($1, 'x'))], (ARRAY[1, 2])[1:1]	42P18 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[$1][1], (ARRAY[1, 2])[$1:1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[$1][1], (ARRAY[1, 2])[length(concat($1, 'x')):1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[length(concat($1, 'x'))][1], (ARRAY[1, 2])[$1:1]	42P08 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[length(concat($1, 'x'))][1], (ARRAY[1, 2])[length(concat($1, 'x')):1]	42P18 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[$1][1], (ARRAY[1, 2])[1:$1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[$1][1], (ARRAY[1, 2])[1:length(concat($1, 'x'))]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[length(concat($1, 'x'))][1], (ARRAY[1, 2])[1:$1]	42P08 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[length(concat($1, 'x'))][1], (ARRAY[1, 2])[1:length(concat($1, 'x'))]	42P18 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[1][$1], (ARRAY[1, 2])[$1:1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[1][$1], (ARRAY[1, 2])[length(concat($1, 'x')):1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[1][length(concat($1, 'x'))], (ARRAY[1, 2])[$1:1]	42P08 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[1][length(concat($1, 'x'))], (ARRAY[1, 2])[length(concat($1, 'x')):1]	42P18 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[1][$1], (ARRAY[1, 2])[1:$1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[1][$1], (ARRAY[1, 2])[1:length(concat($1, 'x'))]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[1][length(concat($1, 'x'))], (ARRAY[1, 2])[1:$1]	42P08 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[1][length(concat($1, 'x'))], (ARRAY[1, 2])[1:length(concat($1, 'x'))]	42P18 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[1][1], (ARRAY[1, 2])[$1:$1]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[1][1], (ARRAY[1, 2])[$1:length(concat($1, 'x'))]	int4	ok
+SELECT (ARRAY[[1, 2], [3, 4]])[1][1], (ARRAY[1, 2])[length(concat($1, 'x')):$1]	42P08 could not determine data type of parameter $1	
+SELECT (ARRAY[[1, 2], [3, 4]])[1][1], (ARRAY[1, 2])[length(concat($1, 'x')):length(concat($1, 'x'))]	42P18 could not determine data type of parameter $1	
 SELECT ARRAY[$1]::int[], $1	int4	ok
 SELECT ARRAY[$1, $1]::int[]	int4	ok
 SELECT ($1, 2) = (1, 2)	int4	ok
@@ -1023,6 +1356,22 @@ SELECT a FROM t WHERE ($1 IS NULL AND b = 'z') OR a = $1	42P08 could not determi
 SELECT a FROM t WHERE $1::int IS NULL OR a = $1	int4	ok
 SELECT concat($1, 'x') FROM generate_series(1, $1) g	int4	ok
 SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1 JOIN (SELECT concat($1, 'y')) s ON true	int4	ok
+SELECT 1 FROM t JOIN u ON concat($1, 'x') <> 'q' JOIN (SELECT $1::int AS x) s ON true	42P08 could not determine data type of parameter $1	
+SELECT 1 FROM t JOIN u ON t.a = $1, (SELECT concat($1, 'y') AS x) s	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = $1 JOIN generate_series(1, $1) g ON true	int4	ok
+SELECT 1 FROM (t JOIN u ON t.a = $1) JOIN (SELECT concat($1, 'y') AS x) s ON true	int4	ok
+SELECT 1 FROM t JOIN u ON t.a = (SELECT count(*) FROM u WHERE a = $1) JOIN (SELECT concat($1, 'y') AS x) s ON true	int4	ok
+UPDATE t SET b = 'q' FROM u JOIN t t2 ON t2.a = $1 JOIN (SELECT concat($1, 'y') AS x) s ON true WHERE t.a = u.a	int4	ok
+WITH c AS (SELECT a FROM t WHERE a = $1) SELECT concat($1, 'x')	int4	ok
+WITH c AS (SELECT $1 IS NULL) SELECT $1 + 1	42P08 could not determine data type of parameter $1	
+WITH c AS (SELECT a FROM t WHERE a = $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c), (SELECT max(a) FROM c)	int4	ok
+WITH c AS (SELECT a FROM t WHERE a = $1), d AS (SELECT c.a FROM c, c c2) SELECT concat($1, 'x'), (SELECT count(*) FROM d, d d2)	int4	ok
+WITH RECURSIVE a AS (SELECT concat($1, 'x'), (SELECT x FROM b)), b AS (SELECT $1::int AS x) SELECT count(*) FROM a	int4	ok
+WITH RECURSIVE a AS (SELECT $1::int AS x FROM b), b AS (SELECT concat($1, 'x')) SELECT count(*) FROM a	42P08 could not determine data type of parameter $1	
+SELECT t.a, (WITH c AS (SELECT t.a + $1 AS x) SELECT max(p.x + q.x) FROM c p, c q) FROM t	int4	ok
+INSERT INTO t WITH c AS (SELECT a + 10 AS a FROM t WHERE a = $1) SELECT a, concat($1, 'x') FROM c	int4	ok
+INSERT INTO t WITH c AS (SELECT a + 10 AS a FROM t WHERE a = $1) VALUES ((SELECT a FROM c), concat($1, 'x'))	int4	ok
+INSERT INTO t WITH c AS (SELECT a + 10 AS a FROM t WHERE a = $1) VALUES ((SELECT a FROM c), concat($1, 'x')), (9, 'y')	int4	ok
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c)	int4	ok
 WITH RECURSIVE c(n) AS (SELECT $1::int UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT count(*), $1 FROM c GROUP BY $1	int4	ok
 WITH d AS (WITH c AS (SELECT a FROM t WHERE a = $1) SELECT a FROM c) SELECT concat($1, 'x'), (SELECT count(*) FROM d)	int4	ok

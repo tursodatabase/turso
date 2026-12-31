@@ -884,7 +884,6 @@ impl Expr {
                 | Unresolved::NullIf { .. }
                 | Unresolved::Coalesce(..)
                 | Unresolved::MinMax { .. }
-                | Unresolved::BetweenSymmetric { .. }
                 | Unresolved::Row(..)
                 | Unresolved::Array(..)
                 | Unresolved::WholeRow(..)

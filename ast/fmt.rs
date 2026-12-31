@@ -2692,22 +2692,6 @@ impl WriteSql for crate::Unresolved {
                 comma(args, s, context)?;
                 s.punct(")")
             }
-            Unresolved::BetweenSymmetric {
-                lhs,
-                not,
-                start,
-                end,
-            } => {
-                lhs.write_sql(s, context)?;
-                if *not {
-                    s.keyword("NOT")?;
-                }
-                s.keyword("BETWEEN")?;
-                s.keyword("SYMMETRIC")?;
-                start.write_sql(s, context)?;
-                s.keyword("AND")?;
-                end.write_sql(s, context)
-            }
             Unresolved::Row(args) => {
                 s.keyword("ROW")?;
                 s.punct("(")?;

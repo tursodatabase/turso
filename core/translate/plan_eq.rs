@@ -633,7 +633,6 @@ fn for_each_table_id_mut(expr: &mut Expr, visit: &mut dyn FnMut(&mut TableIntern
                 | Unresolved::Subscript { .. }
                 | Unresolved::FieldSelect { .. }
                 | Unresolved::ArraySubLink(..)
-                | Unresolved::BetweenSymmetric { .. }
                 | Unresolved::SqlSyntaxCall(..) => {}
             },
             Expr::Between { .. }

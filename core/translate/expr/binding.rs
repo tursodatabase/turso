@@ -1343,9 +1343,7 @@ fn bind_and_type(
             bind_and_type(binding, arg, scope, resolver, typing)?;
         }
     } else if matches!(control, WalkControl::Continue) {
-        for_each_child_mut(expr, &mut |child| {
-            bind_and_type(binding, child, scope, resolver, typing)
-        })?;
+        bind_operands(binding, expr, scope, resolver, typing)?;
     }
     if let Expr::Parameter(ast::Parameter {
         kind: ast::ParameterKind::CallerColumn {
@@ -1371,6 +1369,31 @@ fn bind_and_type(
     typing.type_node(expr, binding.tables.as_deref())?;
     // The operator is not written with a schema prefix, so `written_with_schema` is false.
     wrap_as_inlinable_call(binding, expr, None, false, scope, resolver, typing)
+}
+
+/// Binds and types the children of `parent` from left to right. The typer can convert each one
+/// before the next one is typed.
+fn bind_operands(
+    binding: &mut NameBinding<'_, '_, '_>,
+    parent: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let mut operands = smallvec::SmallVec::<[Expr; 2]>::new();
+    for_each_child_mut(parent, &mut |child| {
+        operands.push(std::mem::take(child));
+        Ok(())
+    })?;
+    for last in 0..operands.len() {
+        bind_and_type(binding, &mut operands[last], scope, resolver, typing)?;
+        typing.coerce_operand(parent, &mut operands[..=last], binding.tables.as_deref())?;
+    }
+    let mut operands = operands.into_iter();
+    for_each_child_mut(parent, &mut |child| {
+        *child = operands.next().expect("each child was taken out");
+        Ok(())
+    })
 }
 
 fn is_name(expr: &Expr) -> bool {
@@ -2019,8 +2042,9 @@ fn array_literal_elements(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     }
 }
 
-/// Binds and types a function call: the arguments first, then the typer chooses the function from
-/// their types. Only the chosen function tells whether the call is an aggregate.
+/// Binds and types a function call in PostgreSQL's order: the arguments and WITHIN GROUP, then
+/// FILTER, then the typer chooses the function and casts the arguments, then ORDER BY. Only the
+/// chosen function tells whether the call is an aggregate.
 fn bind_typed_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -2097,16 +2121,11 @@ fn bind_typed_call(
     for argument in arguments {
         bind_and_type(binding, argument, &arguments_scope, resolver, typing)?;
     }
-    for term in order_by {
-        bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
-        // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
-        if !within_group {
-            typing.finish_expr(
-                term,
-                crate::dialect::ExprClauseKind::SortOrGroup,
-                binding.tables.as_deref(),
-            )?;
+    // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
+    // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+    if within_group {
+        for key in order_by {
+            bind_and_type(binding, key, &parts_scope, resolver, typing)?;
         }
     }
     if let Some(filter) = filter {
@@ -2145,6 +2164,20 @@ fn bind_typed_call(
             args,
             target: chosen.target,
         });
+    }
+    if chosen.kind == crate::dialect::CallKind::Aggregate {
+        if !within_group {
+            let (parts, _) = function_call_parts(expr);
+            for term in parts.order_by {
+                bind_and_type(binding, term, &parts_scope, resolver, typing)?;
+                typing.finish_expr(
+                    term,
+                    crate::dialect::ExprClauseKind::SortOrGroup,
+                    binding.tables.as_deref(),
+                )?;
+            }
+        }
+        typing.finish_aggregate(expr, binding.tables.as_deref())?;
     }
     let reads = reads.into_inner();
     if (binding.checks_function_body || !binding.inlined_functions.is_empty())
