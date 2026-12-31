@@ -5873,6 +5873,7 @@ fn typer_types_subqueries_in_every_clause() {
             "type_node Column",
             "type_node Binary",
             "finish Condition { clause: \"WHERE\" }",
+            "finish_result_list Query 1",
             "type_node Literal",
             "finish Result",
             "finish_result_list Query 1",

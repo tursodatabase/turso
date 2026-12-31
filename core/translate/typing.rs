@@ -829,12 +829,14 @@ impl StatementTypingState {
         tables: &TableReferences,
         mut keep_evaluated_parts: impl FnMut(&mut Expr) -> Result<()>,
     ) -> Result<()> {
+        // A column with no type is text, as in any other result list. This gives a parameter in
+        // the column its type.
+        self.typer.borrow_mut().finish_result_list(
+            &mut columns.iter_mut().map(|c| &mut c.expr).collect::<Vec<_>>(),
+            ResultListUse::Query,
+            &self.bound_names(Some(tables)),
+        )?;
         for column in columns.iter_mut() {
-            // An untyped parameter is text, as in any other result list.
-            if matches!(&column.expr, Expr::Typed(node) if matches!(**node, ast::Typed::Param { .. }))
-            {
-                self.finish_result_exprs(&mut [&mut column.expr], ResultListUse::Query, tables)?;
-            }
             keep_evaluated_parts(&mut column.expr)?;
             if matches!(column.expr, Expr::Literal(ast::Literal::Null)) {
                 self.type_node(&mut column.expr, Some(tables))?;
