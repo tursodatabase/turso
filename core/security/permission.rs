@@ -366,10 +366,50 @@ struct RequiredPermissionsState {
     /// The queries that are being planned one inside the other, outermost
     /// first, each by its number. Each SELECT plans at least one query, and
     /// few nest more than four, so the path keeps four queries inline.
-    query_path: smallvec::SmallVec<[u32; 4]>,
+    query_path: QueryPath,
     /// How many queries were planned.
     queries: u32,
+    /// The CTEs of the statement. A CTE comes after the CTEs that its body reads or defines.
+    ctes: Vec<CtePlace>,
+    cte_uses: Vec<CteUse>,
 }
+
+/// A CTE of a statement, by its index in [`RequiredPermissionsState::ctes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CteId(usize);
+
+/// Where the planner of PostgreSQL puts the query of a CTE (`SS_process_ctes`). It drops a CTE that
+/// no query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtePlanning {
+    /// In a plan of its own, also when only a dropped CTE reads it.
+    Separate,
+    /// In the query that reads it, when there is only one. Otherwise as `Separate`.
+    InOneUse,
+    /// In each query that reads it.
+    InEachUse,
+}
+
+#[derive(Debug)]
+struct CtePlace {
+    /// The CTE whose body has the WITH clause.
+    definer: Option<CteId>,
+    /// The length of the query path at the WITH clause.
+    depth: usize,
+    planning: CtePlanning,
+}
+
+/// A FROM clause that names a CTE.
+#[derive(Debug)]
+struct CteUse {
+    cte: CteId,
+    query_path: QueryPath,
+    /// The CTE whose body has the FROM clause.
+    user: Option<CteId>,
+}
+
+/// The queries around a relation, as [`RequiredPermissionsState::query_path`] has them.
+type QueryPath = smallvec::SmallVec<[u32; 4]>;
 
 #[derive(Debug)]
 struct RecordedRelation {
@@ -377,7 +417,9 @@ struct RecordedRelation {
     is_target: bool,
     /// The [`RequiredPermissionsState::query_path`] of the query that uses
     /// the relation. Empty for the table that the statement writes.
-    query_path: smallvec::SmallVec<[u32; 4]>,
+    query_path: QueryPath,
+    /// The CTE whose body uses the relation.
+    cte: Option<CteId>,
     permissions: RelationPermissions,
 }
 
@@ -392,17 +434,62 @@ impl RequiredPermissions {
         }
     }
 
-    /// Runs `bind`, which binds a query that the statement does not run, and then drops the
-    /// relations of that query. A column that the query reads from a query around it stays, as in
-    /// PostgreSQL.
-    pub(crate) fn without_relations_of<T>(&self, bind: impl FnOnce() -> T) -> T {
-        let count = |list: &Mutex<RequiredPermissionsState>| list.lock().relations.len();
-        let before = self.0.as_deref().map(count);
-        let result = bind();
-        if let (Some(list), Some(before)) = (&self.0, before) {
-            list.lock().relations.truncate(before);
+    /// Runs `bind`, which binds the body of a CTE, and returns the CTE, if the statement records
+    /// privileges. The statement needs the privileges of the body only as [Self::use_cte] and
+    /// `planning` say. `planning` is called after `bind`.
+    pub(crate) fn in_cte<T>(
+        &self,
+        bind: impl FnOnce() -> T,
+        planning: impl FnOnce() -> CtePlanning,
+    ) -> (T, Option<CteId>) {
+        let Some(list) = &self.0 else {
+            return (bind(), None);
+        };
+        let (first_relation, first_use, first_cte, depth) = {
+            let state = list.lock();
+            (
+                state.relations.len(),
+                state.cte_uses.len(),
+                state.ctes.len(),
+                state.query_path.len(),
+            )
+        };
+        let bound = bind();
+        let mut state = list.lock();
+        let cte = CteId(state.ctes.len());
+        for nested in &mut state.ctes[first_cte..] {
+            nested.definer.get_or_insert(cte);
         }
-        result
+        state.ctes.push(CtePlace {
+            definer: None,
+            depth,
+            planning: planning(),
+        });
+        // The body of a nested CTE has the rest.
+        for relation in &mut state.relations[first_relation..] {
+            relation.cte.get_or_insert(cte);
+        }
+        for cte_use in &mut state.cte_uses[first_use..] {
+            cte_use.user.get_or_insert(cte);
+        }
+        (bound, Some(cte))
+    }
+
+    /// Records that the query that is being planned reads `cte`.
+    pub(crate) fn use_cte(&self, cte: CteId) {
+        let list = self
+            .0
+            .as_ref()
+            .expect("in_cte gives a CTE only with a list");
+        let mut state = list.lock();
+        state.queries += 1;
+        let mut query_path = state.query_path.clone();
+        query_path.push(state.queries);
+        state.cte_uses.push(CteUse {
+            cte,
+            query_path,
+            user: None,
+        });
     }
 
     /// Records that the statement needs `privilege` on relation `name` of
@@ -424,7 +511,7 @@ impl RequiredPermissions {
             .expect("a statement records privileges only after start_recording");
         let mut state = list.lock();
         let query_path = if is_target {
-            smallvec::SmallVec::new()
+            QueryPath::new()
         } else {
             state.query_path.clone()
         };
@@ -447,6 +534,7 @@ impl RequiredPermissions {
                 state.relations.push(RecordedRelation {
                     is_target,
                     query_path,
+                    cte: None,
                     permissions: RelationPermissions {
                         namespace,
                         name: name.to_string(),
@@ -508,16 +596,80 @@ impl RequiredPermissions {
         let Some(list) = &self.0 else {
             return Vec::new();
         };
-        let mut relations = std::mem::take(&mut list.lock().relations);
-        relations.sort_by(|a, b| {
-            b.is_target
-                .cmp(&a.is_target)
-                .then_with(|| a.query_path.cmp(&b.query_path))
-        });
+        let mut state = list.lock();
+        let cte_positions = state.cte_positions();
+        let mut relations: Vec<_> = std::mem::take(&mut state.relations)
+            .into_iter()
+            .filter_map(|relation| {
+                let position =
+                    state.position(&cte_positions, relation.cte, &relation.query_path)?;
+                Some((!relation.is_target, position, relation.permissions))
+            })
+            .collect();
+        relations.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         relations
             .into_iter()
-            .map(|relation| relation.permissions)
+            .map(|(_, _, permissions)| permissions)
             .collect()
+    }
+}
+
+/// The place of a query in the flat range table. The query of the statement is plan 0. PostgreSQL
+/// adds the plans of separate CTEs after it.
+///
+/// FIXME(pg-flat-range-table): PostgreSQL also gives a scalar subquery a plan, after the separate
+/// CTEs. We keep it in plan 0. Example: when the role can read neither table, the error of
+/// `WITH c AS (SELECT * FROM s1) SELECT (SELECT max(a) FROM s2) FROM c x, c y` names `s2`, and in
+/// PostgreSQL it names `s1`. The planner's range table would give the order.
+type FlatPosition = (usize, QueryPath);
+
+impl RequiredPermissionsState {
+    /// The place of each CTE, or None for a CTE that PostgreSQL drops.
+    fn cte_positions(&self) -> Vec<Option<FlatPosition>> {
+        let mut positions = vec![None; self.ctes.len()];
+        // The body that reads a CTE has a larger index, so its place is known first.
+        for (index, cte) in self.ctes.iter().enumerate().rev() {
+            let uses = || {
+                self.cte_uses
+                    .iter()
+                    .filter(|cte_use| cte_use.cte.0 == index)
+            };
+            let is_separate = match cte.planning {
+                CtePlanning::Separate => uses().next().is_some(),
+                CtePlanning::InOneUse => uses().nth(1).is_some(),
+                CtePlanning::InEachUse => false,
+            };
+            let is_dropped = cte
+                .definer
+                .is_some_and(|definer| positions[definer.0].is_none());
+            positions[index] = if is_dropped {
+                None
+            } else if is_separate {
+                Some((index + 1, QueryPath::new()))
+            } else {
+                uses()
+                    .filter_map(|cte_use| {
+                        self.position(&positions, cte_use.user, &cte_use.query_path)
+                    })
+                    .min()
+            };
+        }
+        positions
+    }
+
+    /// The place of the query `path`, which is in the body of `cte`.
+    fn position(
+        &self,
+        cte_positions: &[Option<FlatPosition>],
+        cte: Option<CteId>,
+        path: &[u32],
+    ) -> Option<FlatPosition> {
+        let Some(cte) = cte else {
+            return Some((0, path.into()));
+        };
+        let (plan, mut position) = cte_positions[cte.0].clone()?;
+        position.extend_from_slice(&path[self.ctes[cte.0].depth..]);
+        Some((plan, position))
     }
 }
 

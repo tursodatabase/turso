@@ -1204,15 +1204,15 @@ fn bind_select_clauses(
 pub(super) struct BoundSelectClauses {
     pub(super) sequence: Option<(crate::namespace::NamespaceRef, Box<crate::schema::Sequence>)>,
     // The enclosing SELECT scopes have closed by the time we plan windows.
-    remaining_query_depth: usize,
-    distinctness: Option<ast::SelectDistinctness>,
+    pub(super) remaining_query_depth: usize,
+    pub(super) distinctness: Option<ast::SelectDistinctness>,
     /// Errors follow the original ORDER BY terms until the planner drops unused terms.
-    order_by_errors: Vec<Option<crate::LimboError>>,
-    order_by_codegen_error: Option<crate::LimboError>,
+    pub(super) order_by_errors: Vec<Option<crate::LimboError>>,
+    pub(super) order_by_codegen_error: Option<crate::LimboError>,
     pub(super) windows: Vec<crate::translate::plan::Window>,
-    aggregates_before_order_by: usize,
-    columns_never_evaluated: bool,
-    exists_query: ExistsQuery,
+    pub(super) aggregates_before_order_by: usize,
+    pub(super) columns_never_evaluated: bool,
+    pub(super) exists_query: ExistsQuery,
 }
 
 impl BoundSelectClauses {

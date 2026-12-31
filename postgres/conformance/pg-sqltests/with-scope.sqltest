@@ -234,3 +234,77 @@ test private-table-read-before-the-with-query-is-named-first {
 expect error {
     permission denied for table ws_before
 }
+
+# PostgreSQL plans a WITH query on its own when it is MATERIALIZED, or when two FROM clauses name
+# it. Then it checks the tables of the query also when only an unused WITH query reads it.
+@setup private_tables
+test materialized-with-query-that-an-unused-one-reads {
+    CREATE ROLE ws_reader_5;
+    SET ROLE ws_reader_5;
+    WITH c AS MATERIALIZED (SELECT a FROM ws_private), d AS (SELECT a FROM c) SELECT 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ws_private
+}
+
+@setup private_tables
+test with-query-that-an-unused-one-reads-twice {
+    CREATE ROLE ws_reader_6;
+    SET ROLE ws_reader_6;
+    WITH c AS (SELECT a FROM ws_private), d AS (SELECT x.a FROM c x, c y) SELECT 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ws_private
+}
+
+@setup private_tables
+test with-queries-that-postgres-drops-need-no-privilege {
+    CREATE ROLE ws_reader_7;
+    SET ROLE ws_reader_7;
+    WITH c AS MATERIALIZED (SELECT a FROM ws_private) SELECT 1;
+    WITH c AS NOT MATERIALIZED (SELECT a FROM ws_private), d AS (SELECT x.a FROM c x, c y) SELECT 2;
+    WITH d AS (WITH c AS MATERIALIZED (SELECT a FROM ws_private) SELECT a FROM c) SELECT 3;
+}
+expect {
+    1
+    2
+    3
+}
+
+# The tables of a WITH query with a plan of its own come after the tables of the main query.
+@setup private_tables
+test table-of-a-with-query-used-twice-is-checked-last {
+    CREATE TABLE ws_other (a int);
+    CREATE ROLE ws_reader_8;
+    SET ROLE ws_reader_8;
+    WITH c AS (SELECT a FROM ws_other), d AS (SELECT a FROM ws_private) SELECT 1 FROM d x, d y, c;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ws_other
+}
+
+# The two uses are open at the same time, and each has the subqueries and aggregates of the body.
+@setup tables
+test with-query-with-subqueries-and-aggregates-joined-with-itself {
+    WITH c AS (SELECT a AS x, (SELECT max(w.a) FROM wy w WHERE w.a <= wy.a) AS m, sum(a) FILTER (WHERE a > 0) AS s FROM wy GROUP BY a) SELECT p.x, p.m, p.s, q.x, q.m, q.s FROM c p, c q ORDER BY 1, 4;
+}
+expect {
+    1|1|1|1|1|1
+    1|1|1|2|2|2
+    2|2|2|1|1|1
+    2|2|2|2|2|2
+}
+
+@setup tables
+test with-query-with-a-function-scan-joined-with-itself {
+    WITH c AS (SELECT wy.a, g FROM wy, generate_series(1, wy.a) g) SELECT p.g, q.g FROM c p, c q WHERE p.a = 2 AND q.a = 2 ORDER BY 1, 2;
+}
+expect {
+    1|1
+    1|2
+    2|1
+    2|2
+}

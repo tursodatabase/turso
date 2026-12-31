@@ -33,6 +33,11 @@ impl TableRefIdCounter {
         }
     }
 
+    /// The ID that [Self::next] gives next.
+    pub(crate) fn peek(&self) -> ast::TableInternalId {
+        self.next_free
+    }
+
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> ast::TableInternalId {
         let id = self.next_free;
