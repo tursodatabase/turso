@@ -3834,6 +3834,10 @@ struct TableRenameScope<'a> {
     /// that the INSERT did not insert: in the DO UPDATE clause of an upsert,
     /// see [Self::inside_do_update].
     excluded_names_row: bool,
+    /// Whether such a qualifier `excluded` names the row of a command table
+    /// that gets the new name by its name ([ReadsRenamedTable::ByNameOnly]),
+    /// see [Self::note_excluded_column_of_kept_table].
+    excluded_reads_kept_target: bool,
     /// Whether the scope is an expression of a trigger command outside its
     /// subqueries, where [Self::note_column_of_kept_table] checks the column
     /// names without a table name.
@@ -3850,6 +3854,18 @@ struct ItemFrame<'a> {
 }
 
 impl ItemFrame<'_> {
+    /// Whether an item of this frame or of a frame around it, also an item of
+    /// a group in parentheses, has the normalized qualifier `qualifier`.
+    fn has_item_named(&self, qualifier: &str) -> bool {
+        self.items
+            .iter()
+            .flat_map(item_and_nested)
+            .any(|item| item.qualifier.as_deref() == Some(qualifier))
+            || self
+                .outer
+                .is_some_and(|outer| outer.has_item_named(qualifier))
+    }
+
     /// What the column name `qualifier.column`, both normalized, names among
     /// the items of the frame, as [find_from_item] finds it. A view or a
     /// trigger resolved each of its names before the rename, as SQLite
@@ -3909,6 +3925,7 @@ impl<'a> TableRenameScope<'a> {
             ctes: None,
             ctes_known: true,
             excluded_names_row: false,
+            excluded_reads_kept_target: false,
             in_command_expression: false,
         }
     }
@@ -4095,8 +4112,15 @@ impl<'a> TableRenameScope<'a> {
     /// keeps the old name while the table of the command gets the new name
     /// names that row after the rename, and does not break.
     fn inside_do_update(self) -> Self {
+        // The frame of the command has its table first, see
+        // [Self::command_frame].
+        let excluded_reads_kept_target = self
+            .frame
+            .and_then(|frame| frame.items.first())
+            .is_some_and(|target| target.renamed_table == ReadsRenamedTable::ByNameOnly);
         let scope = Self {
             excluded_names_row: true,
+            excluded_reads_kept_target,
             ..self
         };
         if same(self.rules, self.old_tbl, "excluded") {
@@ -4766,6 +4790,43 @@ impl<'a> TableRenameScope<'a> {
         }
     }
 
+    /// Notes the column name `excluded.column` in the DO UPDATE of an upsert
+    /// whose table gets the new name by its name
+    /// ([Self::excluded_reads_kept_target]), when the renamed table does not
+    /// have the column. `excluded` names the row of that table. So as SQLite
+    /// checks the trigger after the rename, the name then names no column,
+    /// and the rename fails. As in SQLite's lookupName, a FROM item in scope
+    /// with the name `excluded`, as `z AS excluded` in a subquery, hides the
+    /// row, so the name then names that item.
+    fn note_excluded_column_of_kept_table(&self, tbl: &ast::Name, column: &ast::Name) {
+        if !self.excluded_reads_kept_target || !same(self.rules, tbl.as_str(), "excluded") {
+            return;
+        }
+        let qualifier = normalize_ident(self.rules, tbl.as_str());
+        if self
+            .frame
+            .is_some_and(|frame| frame.has_item_named(&qualifier))
+        {
+            return;
+        }
+        let Some(renamed) = self.tables.and_then(TablesWithOldName::renamed) else {
+            return;
+        };
+        let Some(renamed_columns) = renamed.columns.as_ref() else {
+            return;
+        };
+        let column_name = normalize_ident(self.rules, column.as_str());
+        let names_row_id =
+            renamed.row_id && crate::translate::planner::ROWID_STRS.contains(&column_name.as_str());
+        if !names_row_id && !renamed_columns.contains(&column_name) {
+            self.note_broken_name(format!(
+                "no such column: {}.{}",
+                tbl.as_str(),
+                column.as_str()
+            ));
+        }
+    }
+
     /// Notes `error`, the error of a name that the rename breaks, when the
     /// walk has noted no other one, see [rewrite_trigger_table_refs].
     fn note_broken_name(&self, error: String) {
@@ -5016,6 +5077,7 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
                     if !scope.rename_by_frames(None, tbl, column) {
                         scope.rename_column_table(None, tbl, column);
                         scope.note_kept_name(None, tbl, column);
+                        scope.note_excluded_column_of_kept_table(tbl, column);
                     }
                 }
                 ast::Expr::DoublyQualified(schema, tbl, column) => {

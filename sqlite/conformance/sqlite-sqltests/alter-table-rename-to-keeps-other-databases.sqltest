@@ -239,6 +239,65 @@ expect error {
     error in trigger g after rename: no such column: t.b
 }
 
+# `excluded` in the DO UPDATE of such an upsert names the row of the table
+# that the command then changes. As in SQLite, the rename fails when that
+# table has no column of the name.
+test rename-table-of-main-refuses-a-temp-trigger-upsert-whose-excluded-column-the-table-lacks {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    CREATE TEMP TABLE t(a PRIMARY KEY, b, c);
+    CREATE TABLE f(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET b = excluded.c; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: excluded.c
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-upsert-whose-excluded-column-in-a-subquery-the-table-lacks {
+    CREATE TABLE t(a PRIMARY KEY, b, d);
+    CREATE TEMP TABLE t(a PRIMARY KEY, b, c);
+    CREATE TABLE f(x);
+    CREATE TABLE z(e);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET b = (SELECT max(e) FROM z WHERE excluded.c > 0); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: excluded.c
+}
+
+# As in SQLite's lookupName, a FROM item with the name `excluded` hides the
+# row, so `excluded.c` names the column of that item, and the rename keeps
+# the trigger.
+test rename-table-of-main-keeps-a-temp-trigger-upsert-with-a-from-item-named-excluded {
+    CREATE TABLE t(a PRIMARY KEY, b, d);
+    CREATE TEMP TABLE t(a PRIMARY KEY, b, c);
+    CREATE TABLE f(x);
+    CREATE TABLE z(c);
+    INSERT INTO z VALUES (7);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET b = (SELECT excluded.c FROM z AS excluded); END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO f VALUES (1);
+    INSERT INTO f VALUES (1);
+    SELECT * FROM main.u;
+}
+expect {
+    1|7|3
+}
+
+test rename-table-of-main-keeps-a-temp-trigger-upsert-whose-excluded-column-the-table-has {
+    CREATE TABLE t(a PRIMARY KEY, b, c);
+    CREATE TEMP TABLE t(a PRIMARY KEY, b, c);
+    CREATE TABLE f(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET b = excluded.c + excluded.rowid; END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO f VALUES (1);
+    INSERT INTO f VALUES (1);
+    SELECT * FROM main.u;
+}
+expect {
+    1|5|3
+}
+
 # A name of the row id of an item of a group in parentheses, as
 # `temp.t.rowid` for the item `t AS t` of `(t AS t JOIN z AS q)`, names that
 # item by its alias, so it keeps its name, and the view and the trigger still
