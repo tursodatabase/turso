@@ -5,8 +5,8 @@
 
 use turso_ast::typed::{CallKind, CallResolution, CallTarget};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, ColumnTypes, Distinctness, Expr, FunctionId, SortOrder,
-    TypeId, Typed, ValueType,
+    self as ast, CoercionForm, CollationId, ColumnTypes, Distinctness, Expr, FunctionId,
+    NullsOrder, SortOrder, SortedColumn, TypeId, Typed, ValueType,
 };
 use turso_pg_parser::errcodes;
 
@@ -638,6 +638,15 @@ impl ParseState<'_> {
                 }
                 for arg in &mut fargs {
                     self.add_distinct_aggregate_argument(arg)?;
+                }
+                // The input is sorted by the argument, NULLs last: `array_agg(DISTINCT x)`
+                // returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
+                if let ([arg], true) = (fargs.as_slice(), order_by.is_empty()) {
+                    order_by.push(SortedColumn {
+                        expr: Box::new(arg.clone()),
+                        order: None,
+                        nulls: Some(NullsOrder::Last),
+                    });
                 }
             }
         }

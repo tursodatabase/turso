@@ -2366,16 +2366,6 @@ fn bind_typed_aggregate(
     }
     let is_within_group = !within_group.is_empty();
     let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
-    let mut order_by = order_by;
-    if let ([arg], true, true) = (args.as_slice(), distinct, order_by.is_empty()) {
-        // PostgreSQL sorts a DISTINCT aggregate's input by the argument, NULLs last:
-        // `array_agg(DISTINCT x)` returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
-        order_by.push(ast::SortedColumn {
-            expr: arg.clone(),
-            order: None,
-            nulls: Some(ast::NullsOrder::Last),
-        });
-    }
     let crate::dialect::CallTarget::Function(function) = chosen.target else {
         unreachable!("the typer resolves an aggregate call to a function");
     };

@@ -4494,6 +4494,16 @@ mod typing {
                 }
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
+                    // The values of a DISTINCT call come in the order of the type.
+                    if let Expr::FunctionCall { args, order_by, .. } = &mut *call {
+                        if distinct && !ordered {
+                            order_by.push(ast::SortedColumn {
+                                expr: args[0].clone(),
+                                order: None,
+                                nulls: Some(ast::NullsOrder::Last),
+                            });
+                        }
+                    }
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
                 }
                 ("joined", [TEXT | UNKNOWN]) if within_group => {
