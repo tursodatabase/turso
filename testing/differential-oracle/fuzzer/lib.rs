@@ -4,6 +4,7 @@
 
 mod divergence;
 pub mod engine_pair;
+pub mod findings;
 pub mod fk_coverage;
 pub mod generate;
 pub mod ivm;
