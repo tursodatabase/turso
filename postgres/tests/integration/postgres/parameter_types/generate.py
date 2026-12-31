@@ -91,6 +91,8 @@ TEMPLATES = [
      dict(w=OPERANDS, p=OPERANDS, q=OPERANDS)),
     ("SELECT 1 FROM t JOIN u ON {p} AND {q} WHERE {w} AND {x}",
      dict(p=OPERANDS, q=OPERANDS, w=OPERANDS, x=OPERANDS)),
+    ("SELECT {p} FROM t LIMIT {q} OFFSET {r}", dict(p=TEXTS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT DISTINCT {p} FROM t LIMIT {q} OFFSET {r}", dict(p=TEXTS, q=INTEGERS, r=INTEGERS)),
     ("SELECT {p} BETWEEN {q} AND {r}", dict(p=INTEGERS, q=INTEGERS, r=INTEGERS)),
     ("SELECT {p} NOT BETWEEN SYMMETRIC {q} AND {r}", dict(p=INTEGERS, q=INTEGERS, r=INTEGERS)),
     ("SELECT (ARRAY[[1, 2], [3, 4]])[{p}][{q}], (ARRAY[1, 2])[{r}:{x}]",

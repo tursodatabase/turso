@@ -923,21 +923,20 @@ impl DialectChecks for PostgresDialect {
         clauses: &[&str],
         column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
     ) -> Result<()> {
-        // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), and `clauses` has
-        // the LIMIT first. Only a clause that PostgreSQL accepts can give 0A000, so that
-        // error waits until every clause is checked.
+        // Only a clause that PostgreSQL accepts can give 0A000, so that error waits until
+        // every clause is checked.
         let mut enclosing_column_in = None;
-        for i in (0..clauses.len()).rev() {
+        for (i, clause) in clauses.iter().enumerate() {
             match column(i)? {
                 turso_core::dialect::RowCountColumn::OfQuery => {
                     return Err(sqlstate_error(
                         ERRCODE_INVALID_COLUMN_REFERENCE,
-                        format!("argument of {} must not contain variables", clauses[i]),
+                        format!("argument of {clause} must not contain variables"),
                         None,
                     ))
                 }
                 turso_core::dialect::RowCountColumn::OfEnclosingQuery => {
-                    enclosing_column_in = enclosing_column_in.or(Some(clauses[i]));
+                    enclosing_column_in = enclosing_column_in.or(Some(clause));
                 }
             }
         }

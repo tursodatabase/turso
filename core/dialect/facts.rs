@@ -102,6 +102,11 @@ pub struct QueryFacts {
     /// Example: `SELECT a FROM t LIMIT -1` returns all rows in SQLite. PostgreSQL fails.
     pub limit_offset_evaluation: LimitOffsetEvaluation,
 
+    /// Whether binding reads OFFSET before LIMIT. The order decides which error comes first, and
+    /// which use of a parameter types it. Example: `SELECT 1 LIMIT nope1 OFFSET nope2` names
+    /// `nope2` in PostgreSQL and `nope1` in SQLite.
+    pub binds_offset_before_limit: bool,
+
     /// How to compute a frame offset, such as the 2 in `ROWS 2 PRECEDING`. PostgreSQL allows
     /// `RANGE '1 day' PRECEDING` on a date. SQLite allows only numbers.
     pub frame_offset_evaluation: FrameOffsetEvaluation,
@@ -303,6 +308,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
+        binds_offset_before_limit: false,
         frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
         window_argument_evaluation: WindowArgumentEvaluation::EachRow,
         rejects_scalar_subquery_with_several_rows: false,
