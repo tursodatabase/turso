@@ -330,8 +330,7 @@ impl DialectChecks for DialectThatCannotParse {
         _schema: &Schema,
         _key: &ForeignKey,
         _table: &BTreeTable,
-        _table_is_new: bool,
-        _namespace: NamespaceId,
+        _references_new_table: bool,
         _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
         Ok(())
@@ -368,8 +367,7 @@ impl DialectChecks for DialectThatCannotParse {
 
     fn check_key_columns(
         &self,
-        _table: &BTreeTable,
-        _table_is_new: bool,
+        _new_table: Option<&BTreeTable>,
         _key: &crate::schema::UniqueSet,
     ) -> Result<()> {
         Ok(())

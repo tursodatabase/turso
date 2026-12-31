@@ -1,7 +1,7 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
 use super::Refusal;
-use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
@@ -47,9 +47,10 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Checks the new foreign key `key` of `table`, of `namespace`: the table and the columns that
-    /// it references, the privilege on them, and the types. If `table_is_new` is true, the
-    /// statement makes `table`, and `key` can reference it before `schema` has it.
+    /// Checks the new foreign key `key` of `table`: the table and the columns that it references,
+    /// the privilege on them, and the types.
+    /// - `references_new_table`: whether CREATE TABLE makes `table` and `key` references it.
+    ///   `schema` does not have the table yet.
     /// - `check_privilege`: fails when the role may not reference these columns of the parent
     ///   table, which `schema` has.
     ///
@@ -61,8 +62,7 @@ pub trait DialectChecks {
         schema: &Schema,
         key: &ForeignKey,
         table: &BTreeTable,
-        table_is_new: bool,
-        namespace: NamespaceId,
+        references_new_table: bool,
         check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()>;
 
@@ -89,18 +89,13 @@ pub trait DialectChecks {
     fn check_taken_relation_name(&self, name: &str) -> Result<()>;
 
     /// Checks the columns that `key`, a PRIMARY KEY or UNIQUE constraint, names. Core calls it
-    /// for each constraint in the order of the statement. If `table_is_new` is true, CREATE
-    /// TABLE makes `table`. If it is false, ALTER TABLE adds `key` to it. Core refuses a missing
-    /// column after the dialect accepts all the constraints.
+    /// for each constraint in the order of the statement. Core refuses a missing column after the
+    /// dialect accepts all the constraints.
+    /// - `new_table`: the table that CREATE TABLE makes. None when ALTER TABLE adds `key`.
     ///
     /// PostgreSQL refuses `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes
     /// an index with the column twice.
-    fn check_key_columns(
-        &self,
-        table: &BTreeTable,
-        table_is_new: bool,
-        key: &UniqueSet,
-    ) -> Result<()>;
+    fn check_key_columns(&self, new_table: Option<&BTreeTable>, key: &UniqueSet) -> Result<()>;
 
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column

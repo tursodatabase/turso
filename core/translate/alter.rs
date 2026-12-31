@@ -2247,7 +2247,7 @@ fn emit_unique_index_of_added_set(
     }
     let schema = resolver.schema();
     let checks = resolver.catalog.dialect.checks();
-    checks.check_key_columns(table, false, set)?;
+    checks.check_key_columns(None, set)?;
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {

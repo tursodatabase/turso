@@ -878,8 +878,7 @@ impl DialectChecks for PostgresDialect {
         schema: &Schema,
         key: &ForeignKey,
         table: &BTreeTable,
-        table_is_new: bool,
-        namespace: NamespaceId,
+        references_new_table: bool,
         check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
         crate::new_foreign_key::check_new_foreign_key(
@@ -888,8 +887,7 @@ impl DialectChecks for PostgresDialect {
             schema,
             key,
             table,
-            table_is_new,
-            namespace,
+            references_new_table,
             check_privilege,
         )
     }
@@ -1055,8 +1053,7 @@ impl DialectChecks for PostgresDialect {
     /// column `zz` fails for the repeated name.
     fn check_key_columns(
         &self,
-        table: &BTreeTable,
-        table_is_new: bool,
+        new_table: Option<&BTreeTable>,
         key: &turso_core::schema::UniqueSet,
     ) -> Result<()> {
         for (position, column) in key.columns.iter().enumerate() {
@@ -1066,15 +1063,17 @@ impl DialectChecks for PostgresDialect {
             // on system columns is not supported". A table of tursopg has no such
             // columns, so core fails with 42703 after this check. Tables with the
             // system columns of PostgreSQL would replace this test of the name.
-            if table_is_new
-                && table.get_column(name).is_none()
+            if new_table.is_some_and(|table| table.get_column(name).is_none())
                 && !turso_pg_parser::translator::is_system_column(name)
             {
                 return Err(LimboError::UndefinedColumn(format!(
                     "column \"{name}\" named in key does not exist"
                 )));
             }
-            if key.names_before(position, table.name.rules()) {
+            if key.columns[..position]
+                .iter()
+                .any(|earlier| earlier.name == *name)
+            {
                 let constraint = if key.is_primary_key {
                     "primary key"
                 } else {

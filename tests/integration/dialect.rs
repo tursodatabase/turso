@@ -3192,8 +3192,7 @@ mod typing {
             schema: &turso_core::schema::Schema,
             key: &turso_core::schema::ForeignKey,
             table: &BTreeTable,
-            _table_is_new: bool,
-            _namespace: turso_core::NamespaceId,
+            _references_new_table: bool,
             _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
         ) -> Result<()> {
             let parent = schema.get_btree_table(key.parent_namespace, key.parent_table.as_str());

@@ -817,7 +817,8 @@ fn validate(
 }
 
 /// Lets the dialect check the new foreign key `fk` of `table`
-/// ([crate::dialect::DialectChecks::check_new_foreign_key]).
+/// ([crate::dialect::DialectChecks::check_new_foreign_key]). If `table_is_new` is true, CREATE
+/// TABLE makes `table`. If it is false, ALTER TABLE adds `fk` to it.
 pub(super) fn check_new_foreign_key(
     fk: &ForeignKey,
     table: &BTreeTable,
@@ -830,12 +831,13 @@ pub(super) fn check_new_foreign_key(
         database_id: namespace.database_id,
         id: fk.parent_namespace,
     };
+    let references_new_table =
+        table_is_new && parent.id == namespace.id && fk.parent_table.is(table.name.as_str());
     resolver.catalog.dialect.checks().check_new_foreign_key(
         resolver.schema(),
         fk,
         table,
-        table_is_new,
-        namespace.id,
+        references_new_table,
         &|columns| {
             roles::check_privilege_on_columns(
                 resolver,
@@ -1821,7 +1823,7 @@ fn check_key_columns(
             continue;
         }
         let set = crate::schema::UniqueSet::from_table_constraint(constraint)?;
-        checks.check_key_columns(table, true, &set)?;
+        checks.check_key_columns(Some(table), &set)?;
     }
     for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
         if table.get_column(&key.name).is_none() {

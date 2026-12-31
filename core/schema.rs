@@ -7065,15 +7065,6 @@ impl UniqueSet {
             .expect("the dialect names each PRIMARY KEY and UNIQUE constraint")
     }
 
-    /// Whether a column before `position` has the name of the column at
-    /// `position`. `rules` compare the column names.
-    pub fn names_before(&self, position: usize, rules: &dyn IdentRules) -> bool {
-        let name = &self.columns[position].name;
-        self.columns[..position]
-            .iter()
-            .any(|earlier| ident::same(rules, &earlier.name, name))
-    }
-
     /// Whether `other` has the same columns as this set, in the same order.
     /// `rules` compare the column names. This function does not compare the
     /// sort orders. A table keeps only the first of two such sets.

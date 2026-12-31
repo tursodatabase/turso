@@ -21,15 +21,12 @@ pub(crate) fn check_new_foreign_key(
     schema: &Schema,
     fk: &ForeignKey,
     table: &BTreeTable,
-    table_is_new: bool,
-    namespace: NamespaceId,
+    references_new_table: bool,
     check_privilege: &dyn Fn(&[&str]) -> Result<()>,
 ) -> Result<()> {
     let name = fk.parent_table.as_str();
-    let references_itself =
-        table_is_new && fk.parent_namespace == namespace && fk.parent_table.is(table.name.as_str());
     let existing;
-    let parent = if references_itself {
+    let parent = if references_new_table {
         table
     } else {
         existing = referenced_table(schema, fk.parent_namespace, name)?;
@@ -75,7 +72,7 @@ pub(crate) fn check_new_foreign_key(
         ));
     }
     // The length check keeps a key that repeats a column, such as (a, a), from matching (a).
-    let mut keys = unique_keys(parent, references_itself, schema, fk.parent_namespace);
+    let mut keys = unique_keys(parent, references_new_table, schema, fk.parent_namespace);
     keys.retain(|key| {
         key.len() == columns.len() && key.iter().copied().collect::<BTreeSet<_>>() == column_set
     });
@@ -89,7 +86,7 @@ pub(crate) fn check_new_foreign_key(
         ));
     }
     // The role owns the new table.
-    if !references_itself {
+    if !references_new_table {
         let names: Vec<&str> = columns
             .iter()
             .map(|column| parent.columns()[*column].name.as_str())
