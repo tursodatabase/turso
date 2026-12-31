@@ -192,6 +192,7 @@ impl CatalogLookup for ConnectionSession<'_> {
                         attname: attribute.name,
                         atttypid: attribute.ty.ty.id.0,
                         attcollation: attribute.ty.collation.0,
+                        atttypmod: attribute.ty.ty.modifier.0,
                         attisdropped: false,
                     })
                     .collect())
@@ -1688,6 +1689,7 @@ impl DialectScalarFunc for RowConstructor {
                         attname: name.clone(),
                         atttypid: column.ty.id.0,
                         attcollation: column.collation.0,
+                        atttypmod: column.ty.modifier.0,
                         attisdropped: false,
                     })
                     .collect();
