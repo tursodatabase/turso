@@ -398,10 +398,11 @@ fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Resul
     } else {
         "FOR EACH STATEMENT "
     });
-    if trigrec.tgqual.is_some() {
-        return Err(crate::error::not_supported(
-            "pg_get_triggerdef of a trigger with a WHEN condition",
-        ));
+    // If the trigger has a WHEN qualification, add that.
+    if let Some(tgqual) = &trigrec.tgqual {
+        buf.push_str("WHEN (");
+        buf.push_str(&session.deparse_trigger_qual(trigrec.tgrelid, tgqual, pretty)?);
+        buf.push_str(") ");
     }
     let function = session.generate_function_name(trigrec.tgfoid)?;
     buf.push_str(&format!("EXECUTE FUNCTION {function}("));

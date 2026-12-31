@@ -209,6 +209,16 @@ impl CatalogLookup for ConnectionSession<'_> {
         }))
     }
 
+    // The printer reads the names of the columns in the schema of the engine.
+    fn deparse_trigger_qual(
+        &self,
+        relid: Oid,
+        tgqual: &crate::node_tree::NodeTree,
+        pretty: bool,
+    ) -> Result<String> {
+        crate::trigger_when::when_text(self.connection, i64::from(relid), tgqual, pretty)
+    }
+
     fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
         self.state.record_type_attributes(typmod)
     }

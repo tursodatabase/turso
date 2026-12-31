@@ -12,7 +12,9 @@ use std::sync::Arc;
 use turso_core::ast::{self, Expr, TableInternalId};
 use turso_core::dialect::Refusal;
 use turso_core::schema::{BTreeTable, Table};
-use turso_core::{AnalyzedExpression, CmdContext, LimboError, Result, WalkControl, MAIN_DB_ID};
+use turso_core::{
+    AnalyzedExpression, CmdContext, Connection, LimboError, Result, WalkControl, MAIN_DB_ID,
+};
 use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_UNDEFINED_PARAMETER,
     ERRCODE_UNDEFINED_TABLE,
@@ -47,6 +49,10 @@ pub(crate) fn check_when(
     )?;
     check_reads(event, &table, &analyzed)?;
     let stored = NodeTree::of_analyzed(analyzed, table.columns(), &class.columns)?;
+    // pg_get_triggerdef, and thus pg_dump, must give the statement of each
+    // trigger. A condition that the port of ruleutils cannot print fails here
+    // with 0A000, and not later.
+    when_text(ctx.connection, class.oid, &stored, false)?;
     let uses = ExpressionUses::of(&stored);
     Ok((stored, uses))
 }
@@ -260,4 +266,25 @@ fn check_row(event: &ast::TriggerEvent, row: TableInternalId) -> Result<()> {
         message,
         None,
     ))
+}
+
+/// The text of the saved WHEN condition `when` of a trigger on the table
+/// with the oid `relid`, as pg_get_triggerdef prints it: each column has the
+/// name that it has now, after `new.` or `old.`.
+pub(crate) fn when_text(
+    conn: &Connection,
+    relid: i64,
+    when: &NodeTree,
+    pretty: bool,
+) -> Result<String> {
+    let schema = conn.current_schema();
+    let class = crate::classes::class_catalog(&schema)
+        .and_then(|classes| classes.get_by_oid(relid))
+        .expect("the table of a trigger has a class row");
+    let table = class
+        .engine_name
+        .as_deref()
+        .and_then(|name| schema.get_btree_table(class.relnamespace, name))
+        .expect("the schema has the table of a trigger");
+    crate::ruleutils::print_trigger_when(conn, when, &Table::BTree(table), &class.columns, pretty)
 }

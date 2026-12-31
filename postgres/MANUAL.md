@@ -490,10 +490,9 @@ generated column of `NEW`, and it cannot have a subquery, an aggregate, a
 window function or a set-returning function. A column without `NEW` or `OLD`
 is ambiguous. The trigger depends on each column that the condition reads and
 on each function that it calls: `DROP COLUMN` and `DROP FUNCTION` fail with
-`2BP01`. `RENAME COLUMN` keeps the condition on its columns.
-`pg_trigger.tgqual` has the condition as the typed tree of tursopg, not as
-the node tree of PostgreSQL. `pg_get_triggerdef` of a trigger with a `WHEN`
-condition fails with `0A000`.
+`2BP01`. `RENAME COLUMN` keeps the condition on its columns, and
+`pg_get_triggerdef` gives the new names. `pg_trigger.tgqual` has the
+condition as the typed tree of tursopg, not as the node tree of PostgreSQL.
 
 A statement that fires the trigger runs the function for each row, before
 it writes or deletes the row. The triggers of a row run in the order of

@@ -155,6 +155,21 @@ expect error {
     expression contains variables of more than one relation
 }
 
+# pg_get_expr prints the row with the name of its table.
+test definition-of-trigger-that-reads-whole-rows {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr1 BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.* AND OLD::text <> 'x') EXECUTE FUNCTION f();
+    CREATE TRIGGER tr2 BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD IS NOT NULL) EXECUTE FUNCTION f();
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname IN ('tr1', 'tr2') ORDER BY tgname;
+    SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger WHERE tgname = 'tr2';
+}
+expect {
+    CREATE TRIGGER tr1 BEFORE UPDATE ON t FOR EACH ROW WHEN (old.* IS DISTINCT FROM new.* AND old.*::text <> 'x'::text) EXECUTE FUNCTION f()
+    CREATE TRIGGER tr2 BEFORE UPDATE ON t FOR EACH ROW WHEN (old.* IS NOT NULL) EXECUTE FUNCTION f()
+    (t.* IS NOT NULL)
+}
+
 test pg-get-expr-of-tgqual-that-reads-whole-row-without-relation {
     CREATE TABLE t (a int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -284,7 +299,6 @@ expect {
     t|t
 }
 
-@compat-gap "function:pg_get_triggerdef"
 test pg-get-triggerdef {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -294,11 +308,7 @@ test pg-get-triggerdef {
 expect {
     CREATE TRIGGER tr BEFORE UPDATE OF b ON public.t FOR EACH ROW WHEN ((new.b > 0)) EXECUTE FUNCTION f('x', '1')
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "function:pg_get_triggerdef"
 test pg-get-triggerdef-pretty {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -308,8 +318,91 @@ test pg-get-triggerdef-pretty {
 expect {
     CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (new.b > 0) EXECUTE FUNCTION f('x', '1')
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# pg_get_triggerdef prints the condition as PostgreSQL's deparser does: with
+# the types of the constants, and with the parentheses of the form that is
+# not pretty.
+test pg-get-triggerdef-of-when-forms {
+    CREATE TABLE t (a int, b int, s text, flag bool);
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.positive(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 0 $$;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER w1 BEFORE UPDATE ON t FOR EACH ROW WHEN (new.a IS NOT NULL AND new.s = 'x') EXECUTE FUNCTION f();
+    CREATE TRIGGER w2 BEFORE UPDATE ON t FOR EACH ROW WHEN (new.a IN (1, 2) OR new.a BETWEEN 5 AND 9) EXECUTE FUNCTION f();
+    CREATE TRIGGER w3 BEFORE UPDATE ON t FOR EACH ROW WHEN (coalesce(new.a, 0) + 1 > 2 * old.b) EXECUTE FUNCTION f();
+    CREATE TRIGGER w4 BEFORE UPDATE ON t FOR EACH ROW WHEN (new.a::text = '1' AND new.b = -1) EXECUTE FUNCTION f();
+    CREATE TRIGGER w5 BEFORE UPDATE ON t FOR EACH ROW WHEN (null) EXECUTE FUNCTION f();
+    CREATE TRIGGER w6 BEFORE UPDATE ON t FOR EACH ROW WHEN (app.positive(new.a) AND NOT new.flag) EXECUTE FUNCTION f();
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname;
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname;
+}
+expect {
+    CREATE TRIGGER w1 BEFORE UPDATE ON public.t FOR EACH ROW WHEN (((new.a IS NOT NULL) AND (new.s = 'x'::text))) EXECUTE FUNCTION f()
+    CREATE TRIGGER w2 BEFORE UPDATE ON public.t FOR EACH ROW WHEN (((new.a = ANY (ARRAY[1, 2])) OR ((new.a >= 5) AND (new.a <= 9)))) EXECUTE FUNCTION f()
+    CREATE TRIGGER w3 BEFORE UPDATE ON public.t FOR EACH ROW WHEN (((COALESCE(new.a, 0) + 1) > (2 * old.b))) EXECUTE FUNCTION f()
+    CREATE TRIGGER w4 BEFORE UPDATE ON public.t FOR EACH ROW WHEN ((((new.a)::text = '1'::text) AND (new.b = '-1'::integer))) EXECUTE FUNCTION f()
+    CREATE TRIGGER w5 BEFORE UPDATE ON public.t FOR EACH ROW WHEN (NULL::boolean) EXECUTE FUNCTION f()
+    CREATE TRIGGER w6 BEFORE UPDATE ON public.t FOR EACH ROW WHEN ((app.positive(new.a) AND (NOT new.flag))) EXECUTE FUNCTION f()
+    CREATE TRIGGER w1 BEFORE UPDATE ON t FOR EACH ROW WHEN (new.a IS NOT NULL AND new.s = 'x'::text) EXECUTE FUNCTION f()
+    CREATE TRIGGER w2 BEFORE UPDATE ON t FOR EACH ROW WHEN ((new.a = ANY (ARRAY[1, 2])) OR new.a >= 5 AND new.a <= 9) EXECUTE FUNCTION f()
+    CREATE TRIGGER w3 BEFORE UPDATE ON t FOR EACH ROW WHEN ((COALESCE(new.a, 0) + 1) > (2 * old.b)) EXECUTE FUNCTION f()
+    CREATE TRIGGER w4 BEFORE UPDATE ON t FOR EACH ROW WHEN (new.a::text = '1'::text AND new.b = '-1'::integer) EXECUTE FUNCTION f()
+    CREATE TRIGGER w5 BEFORE UPDATE ON t FOR EACH ROW WHEN (NULL::boolean) EXECUTE FUNCTION f()
+    CREATE TRIGGER w6 BEFORE UPDATE ON t FOR EACH ROW WHEN (app.positive(new.a) AND NOT new.flag) EXECUTE FUNCTION f()
+}
+
+# A column of NEW or OLD is a Var, so its subscript has no parentheses.
+test pg-get-triggerdef-of-when-with-subscripts {
+    CREATE TABLE t (arr int[]);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.arr[1] = 1 AND (OLD.arr)[2] = 2 AND NEW.arr[1:2] = OLD.arr) EXECUTE FUNCTION f();
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr';
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr BEFORE UPDATE ON public.t FOR EACH ROW WHEN (((new.arr[1] = 1) AND (old.arr[2] = 2) AND (new.arr[1:2] = old.arr))) EXECUTE FUNCTION f()
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (new.arr[1] = 1 AND old.arr[2] = 2 AND new.arr[1:2] = old.arr) EXECUTE FUNCTION f()
+}
+
+# PostgreSQL reads (NEW).a as the column a of NEW, and prints new.a.
+test pg-get-triggerdef-of-when-with-row-fields {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN ((OLD).a = (NEW).a) EXECUTE FUNCTION f();
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (old.a = new.a) EXECUTE FUNCTION f()
+}
+
+# A CASE expression is on more than one line, as in PostgreSQL.
+test pg-get-triggerdef-of-when-with-case {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (CASE WHEN new.a > 0 THEN true ELSE false END) EXECUTE FUNCTION f();
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect raw {
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (
+        CASE
+            WHEN new.a > 0 THEN true
+            ELSE false
+        END) EXECUTE FUNCTION f()
+}
+
+# pg_get_triggerdef prints each column of the condition with the name that it
+# has now. A dropped column keeps its number, so the condition finds a column
+# after the drop of a column before it.
+test pg-get-triggerdef-of-when-after-rename-and-drop-column {
+    CREATE TABLE t (a int, b int, c int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (new.c > old.b) EXECUTE FUNCTION f();
+    ALTER TABLE t DROP COLUMN a;
+    ALTER TABLE t RENAME COLUMN c TO "C c";
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (new."C c" > old.b) EXECUTE FUNCTION f()
 }
 
 @compat-gap "function:pg_get_triggerdef"

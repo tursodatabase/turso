@@ -288,6 +288,41 @@ fn print_analyzed(
     Ok(Deparsed { analyzed, text })
 }
 
+/// Prints the saved WHEN condition `when` of a trigger on `table`, as
+/// pg_get_triggerdef_worker does with get_rule_expr. `numbers` has the number
+/// of each column of the table.
+pub(crate) fn print_trigger_when(
+    conn: &Connection,
+    when: &NodeTree,
+    table: &Table,
+    numbers: &ColumnNumbers,
+    pretty: bool,
+) -> Result<String> {
+    let typer = crate::sql_functions::searching_typer(conn, &conn.current_schema());
+    let analyzed = when
+        .analyzed(numbers)
+        .expect("a column that a WHEN condition reads is not dropped");
+    let mut printer = Printer {
+        conn,
+        typer,
+        columns: Columns {
+            table: Some(table),
+            types: None,
+            names: Some(table),
+            numbers: None,
+        },
+        sublinks: &[],
+        buf: String::new(),
+        // The deparse context of pg_get_triggerdef_worker.
+        indent_level: PRETTYINDENT_STD,
+        varprefix: true,
+        pretty,
+        indent: true,
+    };
+    printer.get_rule_expr(&analyzed, false)?;
+    Ok(printer.buf)
+}
+
 /// Prints the saved tree `tree` as SQL text, as `pg_get_expr` does.
 ///
 /// `own` is the table of the expression, with the number of each of its

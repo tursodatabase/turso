@@ -174,6 +174,13 @@ fn when_triggers_load_again_after_a_reopen(db: TempDatabase) {
 
     let db = db.reopen();
     let conn = db.connect_postgres();
+    assert_eq!(
+        query(&conn, "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger"),
+        [[Value::build_text(
+            "CREATE TRIGGER skip_big BEFORE UPDATE ON t FOR EACH ROW \
+             WHEN (big(old.z) AND new.b <> old.b) EXECUTE FUNCTION skip_row()"
+        )]]
+    );
     // The trigger skips the row with z = 2. It does not run for the row
     // with z = 1.
     assert_eq!(row_count(&conn, "UPDATE t SET b = b + 10"), 1);
@@ -301,6 +308,13 @@ fn when_triggers_on_whole_rows_load_again_after_a_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
     assert_eq!(row_count(&conn, "UPDATE t SET c = 5"), 0);
     assert_eq!(row_count(&conn, "UPDATE t SET b = 1"), 1);
+    assert_eq!(
+        query(&conn, "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger"),
+        [[Value::build_text(
+            "CREATE TRIGGER skip_changed BEFORE UPDATE ON t FOR EACH ROW \
+             WHEN (old.* IS DISTINCT FROM new.*) EXECUTE FUNCTION skip_row()"
+        )]]
+    );
 }
 
 /// Runs on a database in the MVCC journal mode too.

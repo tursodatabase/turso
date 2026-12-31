@@ -282,8 +282,7 @@ PostgreSQL 18, such as `tgparentid` for parent-trigger lookup, and hidden
 exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.
 `pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` give the
-`CREATE TRIGGER` statement of a trigger, as PostgreSQL writes it. They fail
-with `0A000` for a trigger with a `WHEN` condition.
+`CREATE TRIGGER` statement of a trigger, as PostgreSQL writes it.
 `CREATE TRIGGER` sets `pg_class.relhastriggers` and `pg_tables.hastriggers` of
 the table, and `DROP TRIGGER` leaves them set, as in PostgreSQL. PostgreSQL
 clears them at `VACUUM` and `ANALYZE` of a table that has no trigger, and

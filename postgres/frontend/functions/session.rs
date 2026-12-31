@@ -111,6 +111,16 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// or None when the relation has no such column.
     fn get_attname(&self, relid: Oid, attnum: i16) -> Result<Option<String>>;
 
+    /// The text of the WHEN condition `tgqual` of a trigger on the relation
+    /// with the oid `relid`, as `get_rule_expr` prints it in the deparse
+    /// context of `pg_get_triggerdef_worker`.
+    fn deparse_trigger_qual(
+        &self,
+        relid: Oid,
+        tgqual: &crate::node_tree::NodeTree,
+        pretty: bool,
+    ) -> Result<String>;
+
     /// `SearchSysCacheExists1(STATEXTOID, statextid)`: whether pg_statistic_ext
     /// has a row with the oid `statextid`.
     fn statistics_object_exists(&self, statextid: Oid) -> Result<bool>;
@@ -551,6 +561,15 @@ impl CatalogLookup for FixedSession {
     }
 
     fn get_attname(&self, _relid: Oid, _attnum: i16) -> Result<Option<String>> {
+        Err(no_catalog())
+    }
+
+    fn deparse_trigger_qual(
+        &self,
+        _relid: Oid,
+        _tgqual: &crate::node_tree::NodeTree,
+        _pretty: bool,
+    ) -> Result<String> {
         Err(no_catalog())
     }
 
