@@ -678,39 +678,38 @@ fn bind_cte_at_with_clause(
     let first_table_id = binder.table_reference_counter.peek();
     let first_cte_id = binder.next_cte_id();
     let volatile_calls = resolver.typing.volatile_calls();
-    let (bound, privileges) = resolver.required_permissions.in_cte(|| {
-        resolver.measure_query_depth(|| {
-            bind_cte(
-                cte_definition,
-                defining_scope,
-                from_scope,
-                outer_query_refs,
-                resolver,
-                binder,
-                connection,
-            )
-        })
-    });
-    let (table, query_depth) = bound?;
-    let is_volatile = resolver.typing.volatile_calls() > volatile_calls;
-    if is_volatile {
-        cte_definition.reads.set_volatile();
-    }
-    if let Some(cte) = privileges {
+    let is_volatile = || resolver.typing.volatile_calls() > volatile_calls;
+    let (bound, privileges) = resolver.required_permissions.in_cte(
+        || {
+            resolver.measure_query_depth(|| {
+                bind_cte(
+                    cte_definition,
+                    defining_scope,
+                    from_scope,
+                    outer_query_refs,
+                    resolver,
+                    binder,
+                    connection,
+                )
+            })
+        },
         // SS_process_ctes.
-        let planning = if cte_definition.references_itself
-            || cte_definition.materialized == Materialized::Yes
-            || is_volatile
-        {
-            CtePlanning::Separate
-        } else if cte_definition.materialized == Materialized::No {
-            CtePlanning::InEachUse
-        } else {
-            CtePlanning::InOneUse
-        };
-        resolver
-            .required_permissions
-            .set_cte_planning(cte, planning);
+        || {
+            if cte_definition.references_itself
+                || cte_definition.materialized == Materialized::Yes
+                || is_volatile()
+            {
+                CtePlanning::Separate
+            } else if cte_definition.materialized == Materialized::No {
+                CtePlanning::InEachUse
+            } else {
+                CtePlanning::InOneUse
+            }
+        },
+    );
+    let (table, query_depth) = bound?;
+    if is_volatile() {
+        cte_definition.reads.set_volatile();
     }
     Ok(BoundCte {
         table,

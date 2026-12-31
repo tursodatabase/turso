@@ -436,8 +436,12 @@ impl RequiredPermissions {
 
     /// Runs `bind`, which binds the body of a CTE, and returns the CTE, if the statement records
     /// privileges. The statement needs the privileges of the body only as [Self::use_cte] and
-    /// [Self::set_cte_planning] say.
-    pub(crate) fn in_cte<T>(&self, bind: impl FnOnce() -> T) -> (T, Option<CteId>) {
+    /// `planning` say. `planning` is called after `bind`.
+    pub(crate) fn in_cte<T>(
+        &self,
+        bind: impl FnOnce() -> T,
+        planning: impl FnOnce() -> CtePlanning,
+    ) -> (T, Option<CteId>) {
         let Some(list) = &self.0 else {
             return (bind(), None);
         };
@@ -459,7 +463,7 @@ impl RequiredPermissions {
         state.ctes.push(CtePlace {
             definer: None,
             depth,
-            planning: CtePlanning::InOneUse,
+            planning: planning(),
         });
         // The body of a nested CTE has the rest.
         for relation in &mut state.relations[first_relation..] {
@@ -469,14 +473,6 @@ impl RequiredPermissions {
             cte_use.user.get_or_insert(cte);
         }
         (bound, Some(cte))
-    }
-
-    pub(crate) fn set_cte_planning(&self, cte: CteId, planning: CtePlanning) {
-        let list = self
-            .0
-            .as_ref()
-            .expect("in_cte gives a CTE only with a list");
-        list.lock().ctes[cte.0].planning = planning;
     }
 
     /// Records that the query that is being planned reads `cte`.
