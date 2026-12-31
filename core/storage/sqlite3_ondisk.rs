@@ -407,6 +407,8 @@ pub const WAL_FRAME_HEADER_SIZE: usize = 24;
 // counterpart is just the same number with LSB set to 1.
 pub const WAL_MAGIC_LE: u32 = 0x377f0682;
 pub const WAL_MAGIC_BE: u32 = 0x377f0683;
+/// The only WAL format version that exists. SQLite calls it `WAL_MAX_VERSION`.
+const WAL_FORMAT_VERSION: u32 = 3007000;
 
 /// The Write-Ahead Log (WAL) header.
 /// The first 32 bytes of a WAL file comprise the WAL header.
@@ -452,7 +454,7 @@ impl WalHeader {
         };
         WalHeader {
             magic,
-            file_format: 3007000,
+            file_format: WAL_FORMAT_VERSION,
             page_size: 0, // Signifies WAL header that is not persistent on disk yet.
             checkpoint_seq: 0, // TODO implement sequence number
             salt_1: 0,
@@ -2657,7 +2659,7 @@ mod tests {
 
         let mut wal_header = WalHeader {
             magic: WAL_MAGIC_LE,
-            file_format: 3007000,
+            file_format: WAL_FORMAT_VERSION,
             page_size: page_size as u32,
             checkpoint_seq: 0,
             salt_1: 0x1234_5678,
