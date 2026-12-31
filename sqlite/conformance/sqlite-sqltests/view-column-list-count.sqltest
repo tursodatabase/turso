@@ -151,6 +151,39 @@ expect {
     1|2
 }
 
+# ALTER TABLE reads a view whose list and body differ with the columns of
+# its list, as SQLite does. So a name that only the body of the view has
+# names a column of another FROM item: RENAME COLUMN renames it in a view
+# and in a trigger, and DROP COLUMN of another column keeps a trigger that
+# reads it.
+test rename-column-renames-a-name-that-only-the-body-of-a-listed-view-has {
+    CREATE TABLE t(a, b);
+    CREATE TABLE o(b, z);
+    CREATE TABLE log(y);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT b FROM v, o;
+    CREATE TRIGGER g AFTER INSERT ON log WHEN new.y = 0 BEGIN INSERT INTO log SELECT b FROM v, o; END;
+    ALTER TABLE o RENAME COLUMN b TO c;
+    SELECT sql FROM sqlite_schema WHERE name IN ('w', 'g') ORDER BY name;
+}
+expect {
+    CREATE TRIGGER g AFTER INSERT ON log WHEN new.y = 0 BEGIN INSERT INTO log SELECT c FROM v, o; END
+    CREATE VIEW w AS SELECT c FROM v, o
+}
+
+test drop-column-keeps-a-trigger-that-reads-a-name-that-only-the-body-of-a-listed-view-has {
+    CREATE TABLE t(a, b);
+    CREATE TABLE o(b, z);
+    CREATE TABLE log(y);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    CREATE TRIGGER g AFTER INSERT ON log WHEN new.y = 0 BEGIN INSERT INTO log SELECT b FROM v, o; END;
+    ALTER TABLE o DROP COLUMN z;
+    SELECT name FROM pragma_table_info('o');
+}
+expect {
+    b
+}
+
 # The check still finds a dropped column that a view reads, also when the
 # view reads a view whose list and body differ.
 test drop-column-fails-for-a-view-that-reads-the-column-and-a-view-whose-list-and-body-differ {

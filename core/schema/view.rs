@@ -118,19 +118,26 @@ impl ViewColumnSchema {
     }
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`,
-    /// or of a CTE `c(x, y)`. As in SQLite, the view then has the columns of
-    /// the list. When the body has another number of columns, as after a
-    /// table that it reads is made again with other columns, the columns of
-    /// the list have no type, as in SQLite's sqlite3ViewGetColumnNames.
+    /// or of a CTE `c(x, y)`, see [Self::name_columns].
     pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
-        if !names.is_empty() && names.len() != self.columns.len() {
+        // as_str: Display would render the quoted form, embedding literal
+        // quote characters in the name
+        self.name_columns(names.iter().map(|name| name.col_name.as_str()));
+    }
+
+    /// Name the view's columns with `names`, the names of a column list. As
+    /// in SQLite, the view then has the columns of the list. When the body
+    /// has another number of columns, as after a table that it reads is made
+    /// again with other columns, the columns of the list have no type, as in
+    /// SQLite's sqlite3ViewGetColumnNames.
+    fn name_columns<'a>(&mut self, names: impl ExactSizeIterator<Item = &'a str>) {
+        if names.len() != 0 && names.len() != self.columns.len() {
             let (ty, _) = type_from_name("");
             self.columns = names
-                .iter()
                 .map(|name| ViewColumn {
                     table_index: usize::MAX,
                     column: Column::new(
-                        name.col_name.as_str().to_string(),
+                        name.to_string(),
                         String::new(),
                         None,
                         None,
@@ -145,9 +152,7 @@ impl ViewColumnSchema {
             return;
         }
         for (view_column, name) in self.columns.iter_mut().zip(names) {
-            // as_str: Display would render the quoted form, embedding literal
-            // quote characters in the name
-            view_column.column.name = name.col_name.as_str().to_string();
+            view_column.column.name = name.to_string();
             view_column.named_by_source = false;
         }
     }
@@ -1539,11 +1544,7 @@ pub(crate) fn columns_of_view(
 ) -> Result<crate::alloc::Vec<Column>> {
     let mut columns =
         extract_view_columns_inner(namespace, &view.select_stmt, schemas, &HashMap::default())?;
-    // A column list names the columns, as [ViewColumnSchema::rename_columns]
-    // does.
-    for (view_column, name) in columns.columns.iter_mut().zip(&view.explicit_columns) {
-        view_column.column.name.clone_from(name);
-    }
+    columns.name_columns(view.explicit_columns.iter().map(String::as_str));
     columns.flat_columns()
 }
 
