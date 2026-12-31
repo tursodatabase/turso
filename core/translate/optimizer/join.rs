@@ -1507,6 +1507,46 @@ pub(super) fn compute_best_join_order_with_context<'a>(
         }
     }
 
+    // The plan of the greedy search gives a lower limit. A plan of all tables
+    // that costs more than a known plan is not the best plan, and each join
+    // adds cost, so the search can drop each plan of a part of the tables that
+    // costs more than the limit. Section 2.4 of "Extensible Query Optimizers
+    // in Practice" (Ding, Narasayya and Chaudhuri, 2024) and "Exploiting Upper
+    // and Lower Bounds in Top-Down Query Optimization" (Shapiro and others,
+    // IDEAS 2001) describe a first limit from a quick plan.
+    //
+    // The limit is above the cost of the greedy plan by
+    // [SAME_COST_TOLERANCE]. Thus the search keeps each plan that costs as
+    // much as the greedy plan, and its result is the same as without this
+    // limit. The greedy plan is the result only when the search finds no
+    // plan below the limit. This is possible: the search keeps one plan for
+    // each set of tables and last table, and the cost of a later join can
+    // also depend on the earlier joins of a plan, for example on the tables
+    // that a hash join built.
+    let greedy_plan = if num_tables >= GREEDY_COST_LIMIT_MIN_TABLES {
+        let arena_len = access_methods_arena.len();
+        match compute_greedy_join_order(&search, access_methods_arena) {
+            Ok(Some(BestJoinOrderResult { best_plan, .. })) => Some(best_plan),
+            // The dynamic programming search decides if the statement has a
+            // plan.
+            Ok(None) | Err(LimboError::PlanningError(_)) => {
+                access_methods_arena.truncate(arena_len);
+                None
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let greedy_cost_limit = greedy_plan
+        .as_ref()
+        .map(|plan| Cost(plan.cost.0 * (1.0 + SAME_COST_TOLERANCE)));
+    if let Some(limit) = greedy_cost_limit {
+        if limit < cost_upper_bound {
+            cost_upper_bound = limit;
+        }
+    }
+
     // Keep track of the best plan for a given subset of tables.
     // Consider this example: we have tables a,b,c,d to join.
     // if we find that 'b JOIN a' is better than 'a JOIN b', then we don't need to even try
@@ -1760,7 +1800,8 @@ pub(super) fn compute_best_join_order_with_context<'a>(
             if has_all_tables {
                 // Stable iteration, as for the plans of the LHS: between plans
                 // that cost the same, the plan with the first last table wins.
-                // The order of the map changes with the number of its plans.
+                // The order of the map changes with the number of its plans,
+                // and the cost limit changes that number.
                 let last_tables: TableMask = best_for_mask_by_last.keys().copied().try_collect()?;
                 for last_table in &last_tables {
                     let Some(rel) = best_for_mask_by_last.remove(&last_table) else {
@@ -1798,6 +1839,23 @@ pub(super) fn compute_best_join_order_with_context<'a>(
             }
         }
         best_plan_memo = plans_of_size;
+    }
+
+    if let (Some(greedy_plan), Some(limit)) = (greedy_plan, greedy_cost_limit) {
+        if best_plan.as_ref().is_none_or(|plan| limit < plan.cost) {
+            best_plan_is_also_ordered = match planning_context.maybe_order_target {
+                Some(order_target) => plan_satisfies_order_target(
+                    &greedy_plan,
+                    access_methods_arena,
+                    joined_tables,
+                    constraints,
+                    order_target,
+                    planning_context.resolver,
+                )?,
+                None => false,
+            };
+            best_plan = Some(greedy_plan);
+        }
     }
 
     match best_plan {
@@ -1859,6 +1917,23 @@ fn tables_are_connected(
 
 /// Above this threshold, use greedy O(n²) ordering instead of exhaustive O(2^n) DP.
 const GREEDY_JOIN_THRESHOLD: usize = 12;
+
+/// The dynamic programming search of a join of this many tables or more
+/// starts with the cost of the greedy plan as its cost limit. The greedy
+/// search does about `n * n / 2` join steps for `n` tables. For fewer tables
+/// than this number, that is more than the join steps that the limit saves.
+/// The number is a decision of this implementation. It comes from the
+/// planning work of the queries of the Join Order Benchmark and of TPC-H, in
+/// instructions of callgrind: with the limit, the queries with 4 tables did
+/// more work, and the queries of the Join Order Benchmark with 5 tables did
+/// less.
+const GREEDY_COST_LIMIT_MIN_TABLES: usize = 5;
+
+/// Two plans whose costs differ by less than this part of the cost have the
+/// same cost. Plans that add the same costs in a different order differ in
+/// the last digits of the sum, which is a part of about 10^-15. The number is
+/// a decision of this implementation.
+const SAME_COST_TOLERANCE: f64 = 1e-9;
 
 /// Greedy Operator Ordering (GOO) for join optimization. O(n²) time, O(n) space.
 ///

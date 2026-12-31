@@ -53,6 +53,15 @@ The plan in the written order then wins.
 Between two other plans, the plan whose final table comes first in the `FROM` clause wins.
 Thus the result does not depend on the other plans that the search keeps.
 
+The search drops each plan of a part of the tables that costs more than its cost limit.
+Such a plan cannot be the start of the best plan, because each join adds cost.
+The first limit is the cost of the plan in the written order.
+For a join of 5 tables or more, the search also makes the greedy plan, and its cost is the limit if it is lower.
+Section 2.4 of "Extensible Query Optimizers in Practice" (Ding, Narasayya and Chaudhuri, 2024) describes a first limit from a quick plan.
+This document calls that text the monograph.
+The limit changes no plan: the search keeps each plan that costs as much as the greedy plan.
+The greedy plan is the result only when the search finds no plan below the limit.
+
 Each prefix finishes an available connected component before it starts a cross join.
 This rule prevents repeated scans of unrelated small tables.
 The rule still permits a cross join after the current component is complete.
@@ -152,8 +161,7 @@ The number of rows of the join of a set of tables does not depend on the table o
 It also does not depend on the access method of each table.
 Thus the estimate is a property of the set of tables, and not of a plan.
 The search makes the estimate one time for each set of tables, and each plan of the set uses it.
-Sections 2.1 and 5.4 of "Extensible Query Optimizers in Practice" (Ding, Narasayya and Chaudhuri, 2024) describe this design for the groups of a Cascades memo.
-This document calls that text the monograph.
+Sections 2.1 and 5.4 of the monograph describe this design for the groups of a Cascades memo.
 
 The estimate has three assumptions:
 
