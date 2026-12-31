@@ -1313,17 +1313,18 @@ mod rename_column_view {
             same(rules, before, old_column_norm) && !same(rules, after, before)
         })
     }
-
-    fn normalized_names(rules: &dyn IdentRules, names: &[String]) -> HashSet<String> {
-        names
-            .iter()
-            .map(|name| normalize_ident(rules, name))
-            .collect()
-    }
 }
 
 pub(crate) use rename_column_view::rewrite_views_in_schemas;
 pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
+
+/// The names `names`, normalized, as the columns of a [RenameFromItem].
+pub(crate) fn normalized_names(rules: &dyn IdentRules, names: &[String]) -> HashSet<String> {
+    names
+        .iter()
+        .map(|name| normalize_ident(rules, name))
+        .collect()
+}
 
 /// Whether `message`, the message of an UndefinedColumn error of the rename
 /// of the names of a view or a trigger, says that the rename leaves a name

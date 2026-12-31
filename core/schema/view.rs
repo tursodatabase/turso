@@ -815,13 +815,7 @@ pub(crate) fn result_column_counts(
 ) -> Result<Option<Vec<usize>>> {
     let ctes = extract_cte_columns(namespace, &select.with, schemas, ctes)?;
     let mut counts = Vec::new();
-    for one_select in std::iter::once(&select.body.select).chain(
-        select
-            .body
-            .compounds
-            .iter()
-            .map(|compound| &compound.select),
-    ) {
+    for one_select in super::alter_table::one_selects(&select.body) {
         let alone = ast::Select {
             with: None,
             body: ast::SelectBody {

@@ -24,7 +24,7 @@ use super::{
 use crate::{
     schema::alter_table::{
         check_merged_name, check_name_of_new_column, check_renamed_name, find_from_item,
-        is_error_after_rename, item_qualifier, names_column_merged_in_group,
+        is_error_after_rename, item_qualifier, names_column_merged_in_group, normalized_names,
         order_by_term_looks_up_names, rename_identifiers, result_alias_item,
         rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
         FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
@@ -3950,7 +3950,9 @@ impl TriggerColumnRename<'_> {
         let table = RenameFromItem {
             qualifier: Some(self.normalize(tbl_name)),
             databases: self.database_names(found.as_ref().map(|(namespace, _)| *namespace)),
-            columns: found.map(|(_, columns)| self.normalized_names(&columns)),
+            columns: found.map(|(_, columns)| {
+                normalized_names(self.resolver.schema().ident_rules(), &columns)
+            }),
             renames_column,
             gains_new_name: renames_column,
             renames_through_query: false,
@@ -4215,7 +4217,9 @@ impl TriggerColumnRename<'_> {
                         .as_deref(),
                 ),
                 databases,
-                columns: columns.map(|columns| self.normalized_names(&columns)),
+                columns: columns.map(|columns| {
+                    normalized_names(self.resolver.schema().ident_rules(), &columns)
+                }),
                 renames_column,
                 gains_new_name,
                 renames_through_query: renames_column && !reads_renamed_table,
@@ -4250,10 +4254,6 @@ impl TriggerColumnRename<'_> {
             .map(|name| self.normalize(&name))
             .into_iter()
             .collect()
-    }
-
-    fn normalized_names(&self, names: &[String]) -> rustc_hash::FxHashSet<String> {
-        names.iter().map(|name| self.normalize(name)).collect()
     }
 
     fn normalize(&self, name: &str) -> String {
