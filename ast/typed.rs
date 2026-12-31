@@ -374,14 +374,6 @@ pub enum Unresolved {
     Coalesce(Vec<Expr>),
     /// `GREATEST(args)` or `LEAST(args)`.
     MinMax { greatest: bool, args: Vec<Expr> },
-    /// `lhs [NOT] BETWEEN SYMMETRIC start AND end`. Without SYMMETRIC the
-    /// parser writes [Expr::Between].
-    BetweenSymmetric {
-        lhs: Expr,
-        not: bool,
-        start: Expr,
-        end: Expr,
-    },
     /// `ROW(args)` or `(a, b)`.
     Row(Vec<Expr>),
     /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
@@ -1617,13 +1609,6 @@ impl Unresolved {
             Unresolved::WholeRow(WholeRow { row_id, fields, .. }) => {
                 row_id.iter().chain(fields).for_each(visit)
             }
-            Unresolved::BetweenSymmetric {
-                lhs, start, end, ..
-            } => {
-                visit(lhs);
-                visit(start);
-                visit(end);
-            }
             // The binder binds the subquery as a query of its own.
             Unresolved::BitString(_)
             | Unresolved::SqlValueFunction { .. }
@@ -1674,13 +1659,6 @@ impl Unresolved {
                     visit(arg)?;
                 }
             }
-            Unresolved::BetweenSymmetric {
-                lhs, start, end, ..
-            } => {
-                visit(lhs)?;
-                visit(start)?;
-                visit(end)?;
-            }
             Unresolved::BitString(_)
             | Unresolved::SqlValueFunction { .. }
             | Unresolved::ArraySubLink(_) => {}
@@ -1727,7 +1705,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1784,15 +1762,6 @@ mod tests {
                 Unresolved::MinMax {
                     greatest: true,
                     args: vec![m(1), m(2), m(3)],
-                },
-                3,
-            ),
-            (
-                Unresolved::BetweenSymmetric {
-                    lhs: m(1),
-                    not: false,
-                    start: m(2),
-                    end: m(3),
                 },
                 3,
             ),
@@ -1858,7 +1827,6 @@ mod tests {
             Unresolved::NullIf { .. } => "NullIf",
             Unresolved::Coalesce(_) => "Coalesce",
             Unresolved::MinMax { .. } => "MinMax",
-            Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
             Unresolved::Array(_) => "Array",
             Unresolved::WholeRow(_) => "WholeRow",

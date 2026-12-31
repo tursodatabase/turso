@@ -504,7 +504,7 @@ impl ParseState<'_> {
             name,
             distinctness,
             args,
-            mut order_by,
+            order_by,
             mut within_group,
             filter_over,
             schema_expr,
@@ -618,27 +618,6 @@ impl ParseState<'_> {
                 *sorted.expr = arg;
             }
         }
-        if kind == CallKind::Aggregate && !over {
-            for sorted in order_by.iter_mut().chain(&mut within_group) {
-                self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
-            }
-            if agg_distinct {
-                // With DISTINCT, each sort key must be an argument. The typed tree has no text
-                // location, as equal() ignores it.
-                if order_by
-                    .iter()
-                    .any(|sorted| !fargs.iter().any(|arg| *arg == *sorted.expr))
-                {
-                    return Err(Report::new(
-                        errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
-                        "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
-                    ).into());
-                }
-                for arg in &mut fargs {
-                    self.add_distinct_aggregate_argument(arg)?;
-                }
-            }
-        }
         // Core makes the Aggregate or WindowFunc node, after it has checked that the call is
         // allowed here.
         // FIXME(pg-typed-call): `SELECT generate_series(1, 3)` returns many rows. PostgreSQL has
@@ -663,6 +642,39 @@ impl ParseState<'_> {
             }
         };
         Ok(chosen)
+    }
+
+    /// The part of `transformAggregateCall` that types ORDER BY, WITHIN GROUP and DISTINCT.
+    pub(super) fn transform_aggregate_call(&mut self, call: &mut Expr) -> Result<()> {
+        let Expr::FunctionCall {
+            distinctness,
+            args,
+            order_by,
+            within_group,
+            ..
+        } = call
+        else {
+            // `count(*)` has no arguments and no ORDER BY.
+            return Ok(());
+        };
+        for sorted in order_by.iter_mut().chain(within_group) {
+            self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
+        }
+        if matches!(distinctness, Some(Distinctness::Distinct)) {
+            // With DISTINCT, each sort key must be an argument. The typed tree has no text
+            // location, as equal() ignores it.
+            if order_by.iter().any(|sorted| !args.contains(&sorted.expr)) {
+                return Err(Report::new(
+                    errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
+                    "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
+                )
+                .into());
+            }
+            for arg in args {
+                self.add_distinct_aggregate_argument(arg)?;
+            }
+        }
+        Ok(())
     }
 
     /// Port of `ParseFuncOrColumn` for a call in function syntax.

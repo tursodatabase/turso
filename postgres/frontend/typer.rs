@@ -645,6 +645,23 @@ impl StatementTyper for PgStatementTyper {
         self.0.type_node(node, context)
     }
 
+    fn coerce_operand(
+        &mut self,
+        parent: &ast::Expr,
+        operands: &mut [ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.coerce_operand(parent, operands, context)
+    }
+
+    fn finish_aggregate(
+        &mut self,
+        call: &mut ast::Expr,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.finish_aggregate(call, context)
+    }
+
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,

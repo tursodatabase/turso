@@ -20,42 +20,17 @@ use crate::typing::typer::ParseState;
 use turso_core::{LimboError, Result};
 
 impl ParseState<'_> {
-    /// Port of `transformContainerSubscripts` when the container is not an assignment target.
+    /// The end of `transformContainerSubscripts` when the container is not an assignment target.
+    /// [Self::coerce_subscript_operand] checked the container and cast each subscript.
     pub(super) fn transform_container_subscripts(
-        &mut self,
+        &self,
         container: Expr,
         indices: Vec<SubscriptIndex>,
     ) -> Result<Expr> {
-        let mut container_typmod = self.expr_typmod(&container)?;
-        let container_type =
-            self.transform_container_type(self.expr_type(&container)?, &mut container_typmod)?;
-
-        let row = existing_type_row(self, container_type)?;
-        let handler = row.typsubscript;
-        let element_type = row.typelem;
-        if !oid_is_valid(handler) {
-            return Err(cannot_subscript(&format_type_be(self, container_type)?));
-        }
-        let is_slice = indices.iter().any(|index| index.slice);
-        let (upper, lower, result_type) = match handler {
-            F_ARRAY_SUBSCRIPT_HANDLER | F_RAW_ARRAY_SUBSCRIPT_HANDLER => {
-                self.array_subscript_transform(indices, is_slice, container_type, element_type)?
-            }
-            // FIXME(pg-subscript): jsonb_subscript_transform makes each subscript int4 or text,
-            // and the fetch calls jsonb_get_element. A port of both replaces this refusal.
-            F_JSONB_SUBSCRIPT_HANDLER => {
-                return Err(Report::unsupported("subscripts of jsonb are not supported").into())
-            }
-            // FIXME(pg-subscript): PostgreSQL calls the type's typsubscript handler to type the
-            // subscripts. Core cannot call a C handler. A port of the handler replaces this.
-            _ => {
-                return Err(Report::unsupported(format!(
-                    "subscripts of type {} are not supported",
-                    format_type_be(self, container_type)?
-                ))
-                .into())
-            }
-        };
+        let (container_type, container_typmod, element_type) =
+            self.subscripted_container(&container)?;
+        let (upper, lower, result_type) =
+            array_subscript_transform(indices, container_type, element_type)?;
         // array_subscript_handler returns no type for a type with no typelem.
         if !oid_is_valid(result_type) {
             return Err(cannot_subscript(&format_type_be(self, container_type)?));
@@ -72,6 +47,61 @@ impl ParseState<'_> {
         }))
     }
 
+    /// Checks the container or casts a subscript of `transformContainerSubscripts`, the last of
+    /// `operands`. An array subscript gets an assignment cast to int4.
+    /// Example: `(ARRAY[10, 20, 30])[1.6]` rounds to 2 and returns 20.
+    pub(super) fn coerce_subscript_operand(&mut self, operands: &mut [Expr]) -> Result<()> {
+        let [_container, .., subscript] = operands else {
+            return self.subscripted_container(&operands[0]).map(|_| ());
+        };
+        let subscript_type = self.expr_type(subscript)?;
+        *subscript = self
+            .coerce_to_target_type(
+                std::mem::take(subscript),
+                subscript_type,
+                INT4OID,
+                -1,
+                CoercionContext::Assignment,
+                CoercionForm::ImplicitCast,
+            )?
+            .ok_or_else(|| {
+                Report::new(
+                    errcodes::ERRCODE_DATATYPE_MISMATCH,
+                    "array subscript must have type integer",
+                )
+            })?;
+        Ok(())
+    }
+
+    /// The type, the typmod and the element type of `container`. Fails when Turso has no
+    /// subscripts of that type.
+    fn subscripted_container(&self, container: &Expr) -> Result<(Oid, i32, Oid)> {
+        let mut container_typmod = self.expr_typmod(container)?;
+        let container_type =
+            self.transform_container_type(self.expr_type(container)?, &mut container_typmod)?;
+        let row = existing_type_row(self, container_type)?;
+        match row.typsubscript {
+            F_ARRAY_SUBSCRIPT_HANDLER | F_RAW_ARRAY_SUBSCRIPT_HANDLER => {
+                Ok((container_type, container_typmod, row.typelem))
+            }
+            handler if !oid_is_valid(handler) => {
+                Err(cannot_subscript(&format_type_be(self, container_type)?))
+            }
+            // FIXME(pg-subscript): jsonb_subscript_transform makes each subscript int4 or text,
+            // and the fetch calls jsonb_get_element. A port of both replaces this refusal.
+            F_JSONB_SUBSCRIPT_HANDLER => {
+                Err(Report::unsupported("subscripts of jsonb are not supported").into())
+            }
+            // FIXME(pg-subscript): PostgreSQL calls the type's typsubscript handler to type the
+            // subscripts. Core cannot call a C handler. A port of the handler replaces this.
+            _ => Err(Report::unsupported(format!(
+                "subscripts of type {} are not supported",
+                format_type_be(self, container_type)?
+            ))
+            .into()),
+        }
+    }
+
     /// Port of `transformContainerType`.
     fn transform_container_type(&self, container_type: Oid, typmod: &mut i32) -> Result<Oid> {
         let base;
@@ -84,84 +114,62 @@ impl ParseState<'_> {
             other => other,
         })
     }
+}
 
-    /// Port of `array_subscript_transform`. Returns the upper bounds, the lower bounds
-    /// (none for an element), and the result type.
-    fn array_subscript_transform(
-        &mut self,
-        indices: Vec<SubscriptIndex>,
-        is_slice: bool,
-        container_type: Oid,
-        element_type: Oid,
-    ) -> Result<(Bounds, Bounds, Oid)> {
-        let mut upper_indexpr = Vec::with_capacity(indices.len());
-        let mut lower_indexpr = Vec::new();
-        for index in indices {
-            if is_slice {
-                let lower = match index.lower {
-                    Some(lower) => Some(self.coerce_subscript(lower)?),
-                    // In a list with a slice, a single subscript means the slice from 1 to it:
-                    // `a[2][1:2]` reads as `a[1:2][1:2]`.
-                    None if !index.slice => Some(make_int4_const(1)),
-                    None => None,
-                };
-                lower_indexpr.push(lower);
-            } else {
-                assert!(
-                    index.lower.is_none() && !index.slice,
-                    "a list with no slice has no lower bound"
-                );
-            }
-            let upper = match index.upper {
-                Some(upper) => Some(self.coerce_subscript(upper)?),
-                None => {
-                    assert!(
-                        is_slice && index.slice,
-                        "only a slice omits its upper bound"
-                    );
-                    None
-                }
+/// Port of `array_subscript_transform`. Returns the upper bounds, the lower bounds
+/// (none for an element), and the result type. The subscripts are int4.
+fn array_subscript_transform(
+    indices: Vec<SubscriptIndex>,
+    container_type: Oid,
+    element_type: Oid,
+) -> Result<(Bounds, Bounds, Oid)> {
+    let is_slice = indices.iter().any(|index| index.slice);
+    let mut upper_indexpr = Vec::with_capacity(indices.len());
+    let mut lower_indexpr = Vec::new();
+    for index in indices {
+        if is_slice {
+            let lower = match index.lower {
+                Some(lower) => Some(lower),
+                // In a list with a slice, a single subscript means the slice from 1 to it:
+                // `a[2][1:2]` reads as `a[1:2][1:2]`.
+                None if !index.slice => Some(make_int4_const(1)),
+                None => None,
             };
-            upper_indexpr.push(upper);
-        }
-        if upper_indexpr.len() > MAXDIM {
-            return Err(Report::new(
-                errcodes::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-                format!(
-                    "number of array dimensions ({}) exceeds the maximum allowed ({MAXDIM})",
-                    upper_indexpr.len()
-                ),
-            )
-            .into());
-        }
-        let result_type = if is_slice {
-            container_type
+            lower_indexpr.push(lower);
         } else {
-            element_type
+            assert!(
+                index.lower.is_none() && !index.slice,
+                "a list with no slice has no lower bound"
+            );
+        }
+        let upper = match index.upper {
+            Some(upper) => Some(upper),
+            None => {
+                assert!(
+                    is_slice && index.slice,
+                    "only a slice omits its upper bound"
+                );
+                None
+            }
         };
-        Ok((upper_indexpr, lower_indexpr, result_type))
+        upper_indexpr.push(upper);
     }
-
-    /// Casts an array subscript to int4 with an assignment cast.
-    /// Example: `(ARRAY[10, 20, 30])[1.6]` rounds to 2 and returns 20.
-    fn coerce_subscript(&mut self, subscript: Expr) -> Result<Expr> {
-        let subscript_type = self.expr_type(&subscript)?;
-        self.coerce_to_target_type(
-            subscript,
-            subscript_type,
-            INT4OID,
-            -1,
-            CoercionContext::Assignment,
-            CoercionForm::ImplicitCast,
-        )?
-        .ok_or_else(|| {
-            Report::new(
-                errcodes::ERRCODE_DATATYPE_MISMATCH,
-                "array subscript must have type integer",
-            )
-            .into()
-        })
+    if upper_indexpr.len() > MAXDIM {
+        return Err(Report::new(
+            errcodes::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+            format!(
+                "number of array dimensions ({}) exceeds the maximum allowed ({MAXDIM})",
+                upper_indexpr.len()
+            ),
+        )
+        .into());
     }
+    let result_type = if is_slice {
+        container_type
+    } else {
+        element_type
+    };
+    Ok((upper_indexpr, lower_indexpr, result_type))
 }
 
 /// One bound per subscript. None for a bound that a slice leaves out.

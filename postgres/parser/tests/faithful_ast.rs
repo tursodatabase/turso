@@ -441,25 +441,25 @@ fn in_between_distinct_and_nullif_are_their_nodes() {
             }))
         )
     );
-    let between = |not: bool| Expr::Between {
-        lhs: Box::new(id("a")),
-        not,
-        start: Box::new(num("1")),
-        end: Box::new(num("9")),
-    };
-    assert_eq!(expr("a BETWEEN 1 AND 9"), between(false));
-    assert_eq!(expr("a NOT BETWEEN 1 AND 9"), between(true));
-    assert_eq!(expr("a BETWEEN ASYMMETRIC 1 AND 9"), between(false));
-    let symmetric = |not: bool| {
-        unresolved(Unresolved::BetweenSymmetric {
-            lhs: id("a"),
-            not,
-            start: num("9"),
-            end: num("1"),
-        })
-    };
-    assert_eq!(expr("a BETWEEN SYMMETRIC 9 AND 1"), symmetric(false));
-    assert_eq!(expr("a NOT BETWEEN SYMMETRIC 9 AND 1"), symmetric(true));
+    // PostgreSQL makes these trees in transformAExprBetween.
+    assert_eq!(expr("a BETWEEN 1 AND 9"), expr("a >= 1 AND a <= 9"));
+    assert_eq!(expr("a NOT BETWEEN 1 AND 9"), expr("a < 1 OR a > 9"));
+    assert_eq!(
+        expr("a BETWEEN ASYMMETRIC 1 AND 9"),
+        expr("a >= 1 AND a <= 9")
+    );
+    assert_eq!(
+        expr("a BETWEEN SYMMETRIC 9 AND 1"),
+        expr("(a >= 9 AND a <= 1) OR (a >= 1 AND a <= 9)")
+    );
+    assert_eq!(
+        expr("a NOT BETWEEN SYMMETRIC 9 AND 1"),
+        expr("(a < 9 OR a > 1) AND (a < 1 OR a > 9)")
+    );
+    assert_eq!(
+        expr("a + 1 BETWEEN 1 AND 9 IS TRUE"),
+        expr("(a + 1 >= 1 AND a + 1 <= 9) IS TRUE")
+    );
     assert_eq!(
         expr("a IS DISTINCT FROM b"),
         Expr::Binary(Box::new(id("a")), ast::Operator::IsNot, Box::new(id("b")))

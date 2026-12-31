@@ -96,6 +96,74 @@ impl ParseState<'_> {
         Ok(())
     }
 
+    /// Converts the last of `operands`, the children of `parent` that are typed so far, where
+    /// `transformExprRecurse` converts a child before it transforms the next one. The other kinds
+    /// of nodes convert their children after the last one is typed.
+    pub(super) fn coerce_operand(&mut self, parent: &Expr, operands: &mut [Expr]) -> Result<()> {
+        match parent {
+            Expr::Binary(_, operator @ (Operator::And | Operator::Or), _) => {
+                let opname = if *operator == Operator::Or {
+                    "OR"
+                } else {
+                    "AND"
+                };
+                let operand = operands.last_mut().expect("core typed one operand");
+                *operand = self.coerce_to_boolean(std::mem::take(operand), opname)?;
+            }
+            Expr::Case {
+                base,
+                when_then_pairs,
+                else_expr: _else_expr,
+            } => self.coerce_case_operand(base.is_some(), when_then_pairs.len(), operands)?,
+            Expr::Unresolved(node) => {
+                if let Unresolved::Subscript { .. } = &**node {
+                    self.coerce_subscript_operand(operands)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Converts the test value or a WHEN of `transformCaseExpr`.
+    fn coerce_case_operand(
+        &mut self,
+        has_arg: bool,
+        whens: usize,
+        operands: &mut [Expr],
+    ) -> Result<()> {
+        let (arg, operands) = operands.split_at_mut(usize::from(has_arg));
+        let Some(position) = operands.len().checked_sub(1) else {
+            let [test] = arg else {
+                unreachable!("the test value of a CASE is its first operand");
+            };
+            // An untyped test value is text, so each `=` has a typed operand.
+            if self.expr_type(test)? == UNKNOWNOID {
+                *test = self.coerce_to_common_type(std::mem::take(test), TEXTOID, "CASE")?;
+            }
+            // The comparisons read the value through a placeholder, which needs its collation.
+            return self.assign_expr_collations(test);
+        };
+        // The operands are WHEN, THEN, WHEN, THEN, .., ELSE.
+        if position % 2 != 0 || position >= 2 * whens {
+            return Ok(());
+        }
+        let mut condition = std::mem::take(&mut operands[position]);
+        if let [test] = arg {
+            let placeholder = typed(Typed::CaseTest {
+                ty: dialect_type(self.expr_type(test)?, self.expr_typmod(test)?),
+                collation: CollationId(self.expr_collation(test)?),
+            });
+            condition = self.transform_a_expr_op(
+                &OperatorName::unqualified("="),
+                Some(placeholder),
+                condition,
+            )?;
+        }
+        operands[position] = self.coerce_to_boolean(condition, "CASE/WHEN")?;
+        Ok(())
+    }
+
     fn transform_node(&mut self, expr: Expr) -> Result<Expr> {
         match expr {
             Expr::Literal(literal) => self.make_const(&literal),
@@ -142,11 +210,9 @@ impl ParseState<'_> {
                 Ok(*exprs.pop().expect("the list has one expression"))
             }
             Expr::Unresolved(node) => self.transform_unresolved(*node),
-            Expr::Binary(left, Operator::And, right) => {
-                self.transform_bool_expr(false, *left, *right)
-            }
-            Expr::Binary(left, Operator::Or, right) => {
-                self.transform_bool_expr(true, *left, *right)
+            // `coerce_operand` made both operands boolean.
+            Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) => {
+                Ok(make_bool_expr(operator == Operator::Or, *left, *right))
             }
             // `Is` is IS NOT DISTINCT FROM, and `IsNot` is IS DISTINCT FROM.
             Expr::Binary(left, Operator::Is, right) => {
@@ -164,12 +230,6 @@ impl ParseState<'_> {
             Expr::InList { lhs, not, rhs } => {
                 self.transform_a_expr_in(*lhs, not, rhs.into_iter().map(|expr| *expr).collect())
             }
-            Expr::Between {
-                lhs,
-                not,
-                start,
-                end,
-            } => self.transform_a_expr_between(&lhs, not, false, &start, &end),
             Expr::Case {
                 base,
                 when_then_pairs,
@@ -237,12 +297,6 @@ impl ParseState<'_> {
                 }))
             }
             Unresolved::MinMax { greatest, args } => self.transform_min_max_expr(greatest, args),
-            Unresolved::BetweenSymmetric {
-                lhs,
-                not,
-                start,
-                end,
-            } => self.transform_a_expr_between(&lhs, not, true, &start, &end),
             Unresolved::Array(elements) => {
                 self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)
             }
@@ -911,66 +965,6 @@ impl ParseState<'_> {
         Ok(result.expect("PostgreSQL's grammar gives IN at least one value"))
     }
 
-    /// Port of `transformAExprBetween`.
-    fn transform_a_expr_between(
-        &mut self,
-        aexpr: &Expr,
-        not: bool,
-        symmetric: bool,
-        bexpr: &Expr,
-        cexpr: &Expr,
-    ) -> Result<Expr> {
-        // BETWEEN is `a >= b AND a <= c`. NOT BETWEEN is `a < b OR a > c`.
-        let inner_or = not;
-        let sub1 = self.between_pair(aexpr, not, bexpr, cexpr)?;
-        if !symmetric {
-            return Ok(sub1);
-        }
-        let outer = if inner_or { "AND" } else { "OR" };
-        let sub1 = self.coerce_to_boolean(sub1, outer)?;
-        let sub2 = self.between_pair(aexpr, not, cexpr, bexpr)?;
-        let sub2 = self.coerce_to_boolean(sub2, outer)?;
-        Ok(make_bool_expr(!inner_or, sub1, sub2))
-    }
-
-    /// Returns `a >= low AND a <= high`, or `a < low OR a > high` with `not`.
-    fn between_pair(&mut self, aexpr: &Expr, not: bool, low: &Expr, high: &Expr) -> Result<Expr> {
-        let (first, second, name) = if not {
-            ("<", ">", "OR")
-        } else {
-            (">=", "<=", "AND")
-        };
-        let cmp1 = self.between_comparison(first, aexpr, low)?;
-        let cmp1 = self.coerce_to_boolean(cmp1, name)?;
-        let cmp2 = self.between_comparison(second, aexpr, high)?;
-        let cmp2 = self.coerce_to_boolean(cmp2, name)?;
-        Ok(make_bool_expr(not, cmp1, cmp2))
-    }
-
-    fn between_comparison(&mut self, opname: &str, left: &Expr, right: &Expr) -> Result<Expr> {
-        // FIXME(pg-typer-hooks): PostgreSQL types the operand again here. A call inside it
-        // keeps its first resolution, even if a parameter now has a type. Typing the
-        // operand's syntax again replaces this.
-        let (mut left, mut right) = (left.clone(), right.clone());
-        for operand in [&mut left, &mut right] {
-            self.refresh_coerced_param(operand);
-            self.refresh_params(operand);
-        }
-        self.transform_a_expr_op(&OperatorName::unqualified(opname), Some(left), right)
-    }
-
-    /// Sets on each untyped parameter node inside `expr` the type that the statement found for it
-    /// since. The use in the first copy of `expr` stays untyped, so `($1 IS NULL) BETWEEN true AND
-    /// $1 = 1` still fails.
-    fn refresh_params(&self, expr: &mut Expr) {
-        let mut visit = |child: &mut Expr| -> Result<()> {
-            self.set_found_type(child);
-            self.refresh_params(child);
-            Ok(())
-        };
-        for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
-    }
-
     /// Gives `expr`, a parameter that `coerce_type` changes in place, the type that the statement
     /// found for it since.
     fn refresh_coerced_param(&mut self, expr: &mut Expr) {
@@ -1004,14 +998,6 @@ impl ParseState<'_> {
         }
     }
 
-    /// Port of `transformBoolExpr` for AND and OR.
-    fn transform_bool_expr(&mut self, or: bool, left: Expr, right: Expr) -> Result<Expr> {
-        let opname = if or { "OR" } else { "AND" };
-        let left = self.coerce_to_boolean(left, opname)?;
-        let right = self.coerce_to_boolean(right, opname)?;
-        Ok(make_bool_expr(or, left, right))
-    }
-
     /// Port of the NullTest case of `transformExprRecurse`. A row tests each field.
     fn transform_null_test(&mut self, arg: Expr, is_null: bool) -> Result<Expr> {
         if type_is_rowtype(self, self.expr_type(&arg)?)? {
@@ -1024,67 +1010,36 @@ impl ParseState<'_> {
         })
     }
 
-    /// Port of `transformCaseExpr`.
+    /// The end of `transformCaseExpr`: converts the results to their common type.
+    /// [Self::coerce_case_operand] converted `arg` and the conditions.
     fn transform_case_expr(
         &mut self,
         arg: Option<Expr>,
         whens: Vec<(Expr, Expr)>,
         defresult: Option<Expr>,
     ) -> Result<Expr> {
-        let mut arg = arg;
-        let mut placeholder = None;
-        if let Some(test) = arg.take() {
-            let mut test = test;
-            // An untyped test value is text, so each `=` has a typed operand.
-            if self.expr_type(&test)? == UNKNOWNOID {
-                test = self.coerce_to_common_type(test, TEXTOID, "CASE")?;
-            }
-            // The comparisons read the value through a placeholder, which needs its collation.
-            self.assign_expr_collations(&mut test)?;
-            placeholder = Some(Typed::CaseTest {
-                ty: dialect_type(self.expr_type(&test)?, self.expr_typmod(&test)?),
-                collation: CollationId(self.expr_collation(&test)?),
-            });
-            arg = Some(test);
-        }
-
-        let mut newargs = Vec::with_capacity(whens.len());
-        let mut results = Vec::with_capacity(whens.len());
-        for (warg, wresult) in whens {
-            let condition = match &placeholder {
-                Some(placeholder) => self.transform_a_expr_op(
-                    &OperatorName::unqualified("="),
-                    Some(typed(placeholder.clone())),
-                    warg,
-                )?,
-                None => warg,
-            };
-            newargs.push(self.coerce_to_boolean(condition, "CASE/WHEN")?);
-            results.push(wresult);
-        }
-
         let defresult =
             defresult.unwrap_or_else(|| make_const_node(UNKNOWNOID, -1, INVALID_OID, Datum::Null));
 
         // ELSE goes first, so its type wins a tie.
         // Example: `CASE WHEN c THEN 'a'::varchar ELSE 'b'::char END` is bpchar.
         let mut resulttypes = vec![self.expr_type(&defresult)?];
-        for result in &results {
+        for (_, result) in &whens {
             resulttypes.push(self.expr_type(result)?);
         }
         let ptype = self.select_common_type(&resulttypes, Some("CASE"))?;
         assert!(oid_is_valid(ptype), "select_common_type returns a type");
         let defresult = self.coerce_to_common_type(defresult, ptype, "CASE/ELSE")?;
-        let mut whens = Vec::with_capacity(newargs.len());
-        for (condition, result) in newargs.into_iter().zip(results) {
+        let mut newargs = Vec::with_capacity(whens.len());
+        for (condition, result) in whens {
             let result = self.coerce_to_common_type(result, ptype, "CASE/WHEN")?;
-            whens.push((condition, result));
+            newargs.push((condition, result));
         }
         Ok(typed(Typed::Case {
             ty: TypeId(ptype),
             collation: CollationId::NONE,
             arg,
-            whens,
+            whens: newargs,
             default: Some(defresult),
         }))
     }
