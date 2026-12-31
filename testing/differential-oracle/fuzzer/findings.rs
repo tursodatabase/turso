@@ -33,8 +33,9 @@ pub enum Shrunk {
     /// The time ran out. A smaller script can exist, and the id can differ
     /// from that of another failure with the same cause.
     Partial,
-    /// The failure did not show again on fresh engines, so there is no
-    /// script. The id comes from the statement as the run generated it.
+    /// The run had no time left to shrink the failure, or the failure did
+    /// not show again on fresh engines, so there is no script. The id
+    /// comes from the statement as the run generated it.
     No,
 }
 
@@ -78,7 +79,10 @@ impl Finding {
             match self.shrunk {
                 Shrunk::Complete => "complete",
                 Shrunk::Partial => "partial (the time ran out)",
-                Shrunk::No => "no (the failure did not show again on fresh engines)",
+                Shrunk::No => {
+                    "no (the run had no time left for it, or the failure did not show again on \
+                     fresh engines)"
+                }
             }
         ));
         out.push_str(&format!(
@@ -392,10 +396,18 @@ impl KnownFailure {
              or why the difference is accepted",
             )?;
         let repro = Repro::from_script(text).context("the file has no statement")?;
+        let mode = header("mode:").unwrap_or_default();
+        if !["", "mvcc", crate::pg::runner::MODE].contains(&mode.as_str()) {
+            bail!(
+                "the file has the mode `{mode}`. The modes are `mvcc` and `{}`, and a file \
+                 of the default mode has no `-- mode:` line",
+                crate::pg::runner::MODE
+            );
+        }
         Ok(Self {
             id,
             status,
-            mode: header("mode:").unwrap_or_default(),
+            mode,
             repro,
         })
     }
@@ -788,6 +800,13 @@ mod tests {
         assert_eq!(known.status, "accepted: SQLite rounds here");
         assert_eq!(known.repro, finding.repro);
         assert!(KnownFailure::parse("dfz-other", &text).is_err());
+        let wrong_mode = text.replacen('\n', "\n-- mode: postgresql\n", 1);
+        assert!(
+            KnownFailure::parse(&id, &wrong_mode)
+                .unwrap_err()
+                .to_string()
+                .contains("the mode `postgresql`"),
+        );
 
         let known = KnownFailures {
             by_id: BTreeMap::from([(id, known)]),
