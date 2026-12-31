@@ -125,16 +125,29 @@ impl Dialect for PostgresDialect {
 
     fn trigger_condition(
         &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _table: &BTreeTable,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
         trigger: &turso_core::schema::Trigger,
     ) -> Result<Option<turso_core::dialect::TriggerCondition>> {
-        // CREATE TRIGGER refuses WHEN.
-        match crate::triggers::PgTriggerData::of(trigger) {
-            Some(_) => Ok(None),
-            None => Err(sqlite_trigger_error()),
-        }
+        let Some(data) = crate::triggers::PgTriggerData::of(trigger) else {
+            return Err(sqlite_trigger_error());
+        };
+        let Some(when) = &data.when else {
+            return Ok(None);
+        };
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table.name.as_str()))
+            .expect("the table of a trigger of pg_trigger has a class row");
+        // The load of the schema state checks that the table has the columns.
+        // The trigger depends on them, so the table keeps them while it has
+        // the trigger.
+        let condition = when
+            .analyzed(&class.columns)
+            .expect("the table has the columns that the WHEN condition reads");
+        Ok(Some(turso_core::dialect::TriggerCondition::Analyzed(
+            condition,
+        )))
     }
 
     fn parse_internal_column_definition(

@@ -191,6 +191,7 @@ impl CatalogLookup for ConnectionSession<'_> {
                     .map(|attribute| Attribute {
                         attname: attribute.name,
                         atttypid: attribute.ty.ty.id.0,
+                        attcollation: attribute.ty.collation.0,
                         attisdropped: false,
                     })
                     .collect())
@@ -1676,6 +1677,7 @@ impl DialectScalarFunc for RowConstructor {
                     .map(|(name, column)| Attribute {
                         attname: name.clone(),
                         atttypid: column.ty.id.0,
+                        attcollation: column.collation.0,
                         attisdropped: false,
                     })
                     .collect();

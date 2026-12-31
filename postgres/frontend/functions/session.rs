@@ -221,12 +221,13 @@ pub(crate) trait CatalogLookup: TypeLookup {
 pub(crate) struct Attribute {
     pub(crate) attname: String,
     pub(crate) atttypid: Oid,
+    pub(crate) attcollation: Oid,
     pub(crate) attisdropped: bool,
 }
 
 /// The columns of a row of pg_trigger that `pg_get_triggerdef_worker`
-/// reads. tursopg stores no trigger with `tgconstraint`, transition tables
-/// or `tgqual`, so the row has none of these columns.
+/// reads. tursopg stores no trigger with `tgconstraint` or transition
+/// tables, so the row has none of these columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerRow {
     pub(crate) tgname: String,
@@ -237,6 +238,8 @@ pub(crate) struct TriggerRow {
     pub(crate) tgattr: Vec<i16>,
     /// The arguments in `tgargs`, without the 0 byte after each one.
     pub(crate) tgargs: Vec<String>,
+    /// The WHEN condition.
+    pub(crate) tgqual: Option<crate::node_tree::NodeTree>,
 }
 
 /// A function that [Session::funcname_get_candidates] finds: a part of

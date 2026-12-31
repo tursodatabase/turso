@@ -332,7 +332,7 @@ fn pg_get_triggerdef_ext(call: &Call<'_>) -> Result<Value> {
 
 /// `pg_get_triggerdef_worker`: the text of the trigger `trigid`, or NULL
 /// when no trigger has the oid. tursopg stores no trigger with a
-/// constraint, transition tables or WHEN (see
+/// constraint or transition tables (see
 /// [`crate::functions::session::TriggerRow`]), so the text has none of
 /// these parts.
 fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Result<Value> {
@@ -398,6 +398,11 @@ fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Resul
     } else {
         "FOR EACH STATEMENT "
     });
+    if trigrec.tgqual.is_some() {
+        return Err(crate::error::not_supported(
+            "pg_get_triggerdef of a trigger with a WHEN condition",
+        ));
+    }
     let function = session.generate_function_name(trigrec.tgfoid)?;
     buf.push_str(&format!("EXECUTE FUNCTION {function}("));
     for (i, argument) in trigrec.tgargs.iter().enumerate() {

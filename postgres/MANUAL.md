@@ -437,17 +437,17 @@ dropped: the statement fails with `2BP01`, as in PostgreSQL, also with
 `IF EXISTS`. A function that does not exist is reported before the role is
 checked, as in PostgreSQL.
 
-`DROP FUNCTION` fails with `2BP01` while a default, a `CHECK` constraint or
-a default or a `CHECK` constraint calls the function, as in PostgreSQL. The error names each object
-that calls it. With `CASCADE`, PostgreSQL
+`DROP FUNCTION` fails with `2BP01` while a default or a `CHECK` constraint
+calls the function, as in PostgreSQL. The error names each object that calls
+it. With `CASCADE`, PostgreSQL
 drops that default or constraint too; tursopg fails with `0A000`.
 Drop the object that calls the function first. The body of another function
 that calls the function does not keep it: as in PostgreSQL, the function is
 dropped, and a call of the other function then fails.
 
-A trigger that executes the function also makes `DROP FUNCTION` fail with
-`2BP01`. With `CASCADE`, the trigger is dropped with the function, as in
-PostgreSQL, but without a NOTICE.
+A trigger that executes the function, or whose `WHEN` condition calls it,
+also makes `DROP FUNCTION` fail with `2BP01`. With `CASCADE`, the trigger is
+dropped with the function, as in PostgreSQL, but without a NOTICE.
 
 `DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
 `0A000` while an object of another schema calls one of them. A trigger of a
@@ -458,6 +458,7 @@ table in another schema that executes one of them is dropped.
 ```sql
 CREATE TRIGGER name BEFORE { INSERT | UPDATE [ OF column_name [, ...] ] | DELETE }
     ON table_name FOR EACH ROW
+    [ WHEN ( condition ) ]
     EXECUTE { FUNCTION | PROCEDURE } function_name ( [ argument [, ...] ] )
 ```
 
@@ -478,6 +479,21 @@ RENAME COLUMN` keeps the trigger on its column, and `pg_get_triggerdef` gives
 the new name. `ALTER TABLE ... DROP COLUMN` of a column of the list fails with
 `2BP01`. With `CASCADE`, PostgreSQL drops the trigger too, and tursopg fails
 with `0A000`.
+
+A trigger with a `WHEN` condition runs the function only for a row where the
+condition is true. The condition reads the columns of the row as
+`NEW.column` and `OLD.column`. It runs after the earlier triggers of the row,
+and reads the row that they return. No condition runs for a row that an
+earlier trigger skips. As in PostgreSQL, the condition cannot read `OLD` in an
+`INSERT` trigger, `NEW` in a `DELETE` trigger, or a system column or a
+generated column of `NEW`, and it cannot have a subquery, an aggregate, a
+window function or a set-returning function. A column without `NEW` or `OLD`
+is ambiguous. The trigger depends on each column that the condition reads and
+on each function that it calls: `DROP COLUMN` and `DROP FUNCTION` fail with
+`2BP01`. `RENAME COLUMN` keeps the condition on its columns.
+`pg_trigger.tgqual` has the condition as the typed tree of tursopg, not as
+the node tree of PostgreSQL. `pg_get_triggerdef` of a trigger with a `WHEN`
+condition fails with `0A000`.
 
 A statement that fires the trigger runs the function for each row, before
 it writes or deletes the row. The triggers of a row run in the order of
@@ -516,12 +532,15 @@ a function without parameters that does not exist, `42P17` for a function
 that does not return `trigger`, `42710` for a name that a trigger of the
 table has, `42703` for a name in `UPDATE OF` that no column of the table has
 (also a system column, such as `ctid`), and `42701` for a column that
-`UPDATE OF` names twice. Only a role with the `TRIGGER` privilege on the
-table creates a trigger on it. These are errors with SQLSTATE `0A000`:
+`UPDATE OF` names twice. The errors of a `WHEN` condition are those of
+PostgreSQL too, such as `42P17` for `OLD` in an `INSERT` trigger and `42804`
+for a condition that is not boolean. Only a role with the `TRIGGER` privilege
+on the table creates a trigger on it. These are errors with SQLSTATE `0A000`:
 
 - `AFTER`, `INSTEAD OF`, `FOR EACH STATEMENT` (the default without `FOR
-  EACH`), `TRUNCATE`, more than one event, `WHEN`, `REFERENCING`,
+  EACH`), `TRUNCATE`, more than one event, `REFERENCING`,
   `CONSTRAINT TRIGGER` and `OR REPLACE`.
+- A `WHEN` condition that reads a system column of `OLD`.
 - A trigger on a temporary table.
 - A built-in trigger function of PostgreSQL, such as
   `suppress_redundant_updates_trigger()`.

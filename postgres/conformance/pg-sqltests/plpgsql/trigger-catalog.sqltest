@@ -8,13 +8,13 @@
 # with "gap fixed". Then delete only `@compat-gap` and the `expect @tursopg`
 # block, and keep the test.
 #
-# The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
-# the message. A change that adds part of PL/pgSQL must refuse the other parts
+# The `expect @tursopg` block of a gap test gives only the SQLSTATE, not the
+# message: 0A000, or 42P01 for a view of information_schema that tursopg does
+# not have. A change that adds part of PL/pgSQL must refuse the other parts
 # with 0A000. Then the gap tests of the other parts stay known gaps.
 
 @database :memory:
 
-@compat-gap "syntax:catalog"
 test pg-trigger-row {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -24,9 +24,6 @@ test pg-trigger-row {
 }
 expect {
     tr|t|f|19|O|2|2
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # tgtype has a bit for ROW, BEFORE and each event.
@@ -114,6 +111,93 @@ expect {
     pg_class|0|a
     pg_class|1|n
     pg_class|3|n
+    0
+}
+
+# tgqual is NULL for a trigger without WHEN. A condition without a column,
+# such as `true` or `null`, is in tgqual too.
+test pg-trigger-tgqual-of-when {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t1 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW WHEN (true) EXECUTE FUNCTION f();
+    CREATE TRIGGER t3 BEFORE INSERT ON t FOR EACH ROW WHEN (null) EXECUTE FUNCTION f();
+    CREATE TRIGGER t4 BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION f();
+    SELECT tgname, tgqual IS NULL FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname;
+}
+expect {
+    t1|t
+    t2|f
+    t3|f
+    t4|f
+}
+
+# OLD is the first relation of the condition, and pg_get_expr prints only the
+# columns of the first relation.
+test pg-get-expr-of-tgqual-that-reads-old {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (old.a > 0) EXECUTE FUNCTION f();
+    SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    (a > 0)
+}
+
+test pg-get-expr-of-tgqual-that-reads-new {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION f();
+    SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger WHERE tgname = 'tr';
+}
+@sqlstate 22023
+expect error {
+    expression contains variables of more than one relation
+}
+
+test pg-get-expr-of-tgqual-that-reads-whole-row-without-relation {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD IS NOT NULL) EXECUTE FUNCTION f();
+    SELECT pg_get_expr(tgqual, 0) FROM pg_trigger WHERE tgname = 'tr';
+}
+@sqlstate 22023
+expect error {
+    expression contains variables
+}
+
+test pg-get-expr-of-tgqual-that-reads-whole-new-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW IS NOT NULL) EXECUTE FUNCTION f();
+    SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger WHERE tgname = 'tr';
+}
+@sqlstate 22023
+expect error {
+    expression contains variables of more than one relation
+}
+
+# A WHEN condition depends on each column that it reads, also on a column of
+# UPDATE OF, and on each function of a user that it calls. A column that the
+# condition reads in OLD and in NEW has one row.
+test pg-depend-rows-of-when-condition {
+    CREATE TABLE t (a int, b int, c int);
+    CREATE FUNCTION positive(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 0 $$;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF c ON t FOR EACH ROW
+        WHEN (old.c > 0 AND positive(new.c) AND new.a <> old.a) EXECUTE FUNCTION f();
+    SELECT refclassid::regclass, refobjid = (SELECT oid FROM pg_proc WHERE proname = 'positive'), refobjsubid, deptype
+    FROM pg_depend WHERE classid = 'pg_trigger'::regclass ORDER BY refclassid, refobjsubid, 2;
+    DROP TRIGGER tr ON t;
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    pg_proc|f|0|n
+    pg_proc|t|0|n
+    pg_class|f|0|a
+    pg_class|f|1|n
+    pg_class|f|3|n
+    pg_class|f|3|n
     0
 }
 
@@ -243,7 +327,7 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:catalog"
+@compat-gap "syntax:information-schema"
 test information-schema-triggers {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -255,7 +339,7 @@ test information-schema-triggers {
 expect {
     public|tr|UPDATE|public|t|1|(new.b > 0)|EXECUTE FUNCTION f('x', '1')|ROW|BEFORE
 }
-@sqlstate 0A000
+@sqlstate 42P01
 expect @tursopg error {
 }
 
@@ -278,7 +362,7 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:catalog"
+@compat-gap "syntax:information-schema"
 test information-schema-triggered-update-columns {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -288,7 +372,7 @@ test information-schema-triggered-update-columns {
 expect {
     t|b|tr
 }
-@sqlstate 0A000
+@sqlstate 42P01
 expect @tursopg error {
 }
 

@@ -559,6 +559,10 @@ impl ClassCatalog {
                 return Err(corrupt("which does not have a column of its UPDATE OF"));
             }
             let table_name = table.engine_name.clone().unwrap_or_default();
+            if let Some(when) = &data.when {
+                when.analyzed(&table.columns)
+                    .ok_or_else(|| corrupt("which does not have a column of its WHEN"))?;
+            }
             table.reltriggers.push(name, event, data, &table_name);
         }
         Ok(())
