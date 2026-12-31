@@ -595,16 +595,12 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:plpgsql-declare"
 test plpgsql-nested-block {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN BEGIN RETURN NEW; END; END $$;
     SELECT count(*) FROM pg_proc WHERE proname = 'f';
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # PL/pgSQL statements that tursopg does not run yet. PostgreSQL compiles

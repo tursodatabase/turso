@@ -488,6 +488,22 @@ the statements of the first condition that is true, as `IF` does. A `CASE`
 without `ELSE` fails with `20000` (`case not found`) when no `WHEN` part
 matches.
 
+A block can declare variables, and can be in another block, with a label
+such as `<<outer>>`. `DECLARE x int := 1;` gives a variable its default
+when the block starts, in the order of the declarations, and a variable
+without one is `NULL`. `:=`, `=` and `DEFAULT` give a default, and
+`x := value` or `x = value` assigns a variable. A value is converted to the
+type of the variable as the value of an assignment to `NEW` is. A variable
+declared `NOT NULL` fails with `22004` when it gets `NULL`, and a variable
+declared `CONSTANT` cannot be assigned. An expression reads `x` from the
+innermost block that declares it, and `outer.x` from the block with the
+label `outer`. A variable hides the TG_ variable of the same name. The name
+of a type, such as `date`, finds the type on the search path, as in a cast,
+when the statement that fires the trigger is prepared. PostgreSQL finds it
+one time in a session, when it first compiles the function, so after a
+change of `search_path` tursopg can give the variable another type than
+PostgreSQL. A key word, such as `int`, names a type of `pg_catalog`.
+
 A statement that fires the trigger fails with `0A000` when it is prepared
 for these assignments, for these conditions of `IF` and `CASE`, for these
 selectors and values of `CASE`, and for these parameters and options of
@@ -518,9 +534,14 @@ These are errors with SQLSTATE `0A000`:
 - A function in `plpgsql` that does not return `trigger` or that has
   parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
   such a function.
-- A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than an assignment, `IF`, `CASE`, `RAISE EXCEPTION`,
-  `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+- An `EXCEPTION` section, and each statement other than a block, an
+  assignment, `IF`, `CASE`, `RAISE EXCEPTION`, `RETURN NEW`, `RETURN OLD`
+  and `RETURN NULL`.
+- A declaration that libpg_query does not keep whole: `ALIAS FOR`, a type
+  with a modifier, such as `varchar(3)`, `numeric(5,2)` or `char`, which is
+  `char(1)`, and `COLLATE`. Also a variable of a type written with `%TYPE`,
+  of `record` or of a type that is not built in, such as a domain, a
+  cursor, and a variable named `new` or `old`.
 - A `RAISE` of another level, such as `RAISE NOTICE`, because the server
   cannot send the notice. A `RAISE` of the name of a condition, such as
   `RAISE unique_violation`, because tursopg does not have the names of the
@@ -529,14 +550,15 @@ These are errors with SQLSTATE `0A000`:
   a format, which PostgreSQL refuses with `42601` when the `RAISE` runs. A
   bare `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
-  array, to a field of a field or to a variable, such as `TG_OP`. PostgreSQL
-  accepts an assignment to a TG_ variable.
-- A TG_ variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
+  array, to a field of a field or to a TG_ variable, such as `TG_OP`.
+  PostgreSQL accepts an assignment to a TG_ variable.
+- A variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
   TG_OP)`, where a column of a table of the query can have the same name.
 - A value of an assignment, a condition of an `IF` or a `CASE`, a selector
   or a value of a `CASE`, or a parameter or an option of a `RAISE`, that
-  reads a variable other than a field of `NEW` or `OLD` and a TG_ variable,
-  such as `FOUND`, that reads the whole row `NEW` or
+  reads a variable that the expression cannot read, such as `FOUND`, a
+  variable of a block that ended, or a variable declared after the default
+  that reads it, that reads the whole row `NEW` or
   `OLD`, a system column or a parameter, or that is a query with `FROM` or
   another clause, such as `NEW.b := v FROM t`. Also a query in the value
   that names a table or an alias `new` or `old` in any case, a qualifier

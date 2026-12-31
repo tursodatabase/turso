@@ -47,6 +47,20 @@ pub fn compile_stored_trigger_function(
     ))
 }
 
+/// A NULL of the type that the type name `type_name` of a declaration names,
+/// as a cast writes it. The typer finds a type name without a schema on the
+/// search path, as for a cast, and a key word such as int names a type of
+/// pg_catalog, as the grammar writes it.
+pub fn null_of_declared_type(
+    type_name: &pg_query::protobuf::TypeName,
+) -> Result<ast::Expr, ParseError> {
+    let ty = PostgreSQLTranslator::new().translate_type_name(type_name)?;
+    Ok(ast::Expr::Cast {
+        expr: Box::new(ast::Expr::Literal(ast::Literal::Null)),
+        type_name: Some(ty),
+    })
+}
+
 /// Refuses a RAISE in `body`, the text of a PL/pgSQL function, whose format
 /// is an empty string and that has options of USING, such as
 /// `RAISE EXCEPTION '' USING MESSAGE = 'm'`.

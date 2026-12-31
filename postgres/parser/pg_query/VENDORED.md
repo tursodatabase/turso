@@ -112,6 +112,13 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 
   A comment that starts with `turso:` marks each change. A new copy of these
   files must make the changes again.
+- `libpg_query/src/postgres/src_pl_plpgsql_src_pl_comp.c`, function
+  `build_datatype`: the type of a PL/pgSQL variable keeps `origtypname`, the
+  type name of its declaration, for every type and not only for a composite
+  type. The frontend reads the name, and finds the type on the search path,
+  as PostgreSQL does. The tree of libpg_query gives the built-in type of the
+  name, because its lookup does not read the search path. A comment that
+  starts with `turso:` marks the change.
 
 ## How to update the Rust files
 

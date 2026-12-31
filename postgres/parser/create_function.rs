@@ -148,8 +148,9 @@ fn check_plpgsql_function(
         // a variable that it does not find, such as a domain or an enum, for record, and a
         // %TYPE or %ROWTYPE type for a scalar without a type. Then it can refuse a body that
         // PostgreSQL compiles, such as `SELECT 1, 2 INTO x, y` when x has a domain type.
-        // tursopg cannot run a body with a DECLARE section. The word can also be in a comment
-        // or a string, and then the error is only less exact. A compiler that finds the types
+        // Only a DECLARE section declares such a variable, so this refusal takes each body
+        // with the word. The word can also be in a comment or a string, and then the error is
+        // only less exact. A compiler that finds the types
         // in the catalog of tursopg would give the errors of PostgreSQL.
         Err(error) if body.to_ascii_lowercase().contains("declare") => {
             Err(ParseError::not_supported(format!(
