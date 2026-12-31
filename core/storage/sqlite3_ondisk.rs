@@ -1826,59 +1826,24 @@ impl StreamingWalReader {
             });
         }
 
-        let (page_sz, c1, c2, use_native, ok) = {
-            let mut h = self.header.lock();
-            let s = buf.as_slice();
-            h.magic = u32::from_be_bytes(s[0..4].try_into().unwrap());
-            h.file_format = u32::from_be_bytes(s[4..8].try_into().unwrap());
-            h.page_size = u32::from_be_bytes(s[8..12].try_into().unwrap());
-            h.checkpoint_seq = u32::from_be_bytes(s[12..16].try_into().unwrap());
-            h.salt_1 = u32::from_be_bytes(s[16..20].try_into().unwrap());
-            h.salt_2 = u32::from_be_bytes(s[20..24].try_into().unwrap());
-            h.checksum_1 = u32::from_be_bytes(s[24..28].try_into().unwrap());
-            h.checksum_2 = u32::from_be_bytes(s[28..32].try_into().unwrap());
-            tracing::debug!("WAL header: {:?}", *h);
-
-            let use_native = cfg!(target_endian = "big") == ((h.magic & 1) != 0);
-            let calc = checksum_wal(&s[0..24], &h, (0, 0), use_native);
-            (
-                h.page_size,
-                h.checksum_1,
-                h.checksum_2,
-                use_native,
-                calc == (h.checksum_1, h.checksum_2),
-            )
-        };
-        #[cfg(debug_assertions)]
-        {
-            let header = self.header.lock();
-            tracing::debug!(
-                "WAL_SCAN header page_size={} checkpoint_seq={} salts=({}, {}) checksum=({}, {}) use_native={} valid={}",
-                page_sz,
-                header.checkpoint_seq,
-                header.salt_1,
-                header.salt_2,
-                c1,
-                c2,
-                use_native,
-                ok
-            );
-        }
-        if PageSize::new(page_sz).is_none() || !ok {
-            *self.header.lock() = WalHeader::default();
+        let Some(header) = WalHeader::parse(buf.as_slice()) else {
+            tracing::debug!("WAL_SCAN stop: the WAL header is not valid");
             self.finalize_loading();
             return None;
-        }
+        };
+        tracing::debug!("WAL_SCAN header: {header:?}");
+        *self.header.lock() = header;
         {
             let mut st = self.state.write();
-            st.page_size = page_sz as usize;
-            st.use_native_endian = use_native;
-            st.cumulative_checksum = (c1, c2);
-            st.last_valid_checksum = (c1, c2);
+            st.page_size = header.page_size as usize;
+            st.use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
+            st.cumulative_checksum = (header.checksum_1, header.checksum_2);
+            st.last_valid_checksum = st.cumulative_checksum;
         }
         self.off_atomic
             .store(WAL_HEADER_SIZE as u64, Ordering::Release);
-        self.page_atomic.store(page_sz as u64, Ordering::Release);
+        self.page_atomic
+            .store(header.page_size as u64, Ordering::Release);
         None
     }
 
