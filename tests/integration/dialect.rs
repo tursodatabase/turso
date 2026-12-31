@@ -4302,6 +4302,19 @@ mod typing {
             Ok(())
         }
 
+        fn coerce_operand(
+            &mut self,
+            _parent: &Expr,
+            _operands: &mut [Expr],
+            _context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish_aggregate(&mut self, _call: &mut Expr, _context: &dyn ColumnTypes) -> Result<()> {
+            Ok(())
+        }
+
         fn resolve_call(
             &mut self,
             call: &mut Expr,
@@ -5804,7 +5817,8 @@ fn typer_types_subqueries_in_every_clause() {
     );
 }
 
-/// The typer chooses an aggregate after its arguments, ORDER BY and FILTER are complete.
+/// The typer chooses an aggregate after its arguments and FILTER are complete, and before its
+/// ORDER BY.
 #[test]
 fn typer_chooses_aggregates() {
     let (dialect, _db, conn) = typing_db("typer_chooses_aggregates.db");
@@ -5830,12 +5844,12 @@ fn typer_chooses_aggregates() {
         &[
             "type_node Column",
             "type_node Column",
-            "finish SortOrGroup",
-            "type_node Column",
             "type_node Literal",
             "type_node Binary",
             "finish Condition { clause: \"FILTER\" }",
             "call sum(integer) ordered filter",
+            "type_node Column",
+            "finish SortOrGroup",
             "finish Result",
             "finish Result",
             "finish_result_list Query 1",

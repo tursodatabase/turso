@@ -241,7 +241,21 @@ pub trait StatementTyper {
     /// Aggregate and window calls go to [StatementTyper::resolve_call] instead.
     fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::ColumnTypes) -> Result<()>;
 
+    /// Converts the last of `operands`, which core just typed, when the dialect does so before it
+    /// types the next operand of `parent`. Core calls this for each operand, from left to right.
+    /// `parent` still has its shape, but holds an empty expression in place of each operand.
+    /// Example: PostgreSQL makes `$1` boolean in `$1 AND f($1)` before it types `f($1)`, so
+    /// the call gets a boolean argument.
+    fn coerce_operand(
+        &mut self,
+        parent: &ast::Expr,
+        operands: &mut [ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
+
     /// Picks the function that a call means from its argument types, and casts the arguments.
+    /// The ORDER BY of an aggregate is not typed yet, because the cast of an argument can give a
+    /// parameter in it a type.
     /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
     /// Core asks early in the bind, because only the picked function says if it is an aggregate.
     fn resolve_call(
@@ -249,6 +263,15 @@ pub trait StatementTyper {
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
+
+    /// Applies the rules of ORDER BY and DISTINCT of an aggregate call that
+    /// [StatementTyper::resolve_call] picked. The ORDER BY is typed.
+    /// Example: `sum(DISTINCT a ORDER BY b)` fails in PostgreSQL.
+    fn finish_aggregate(
+        &mut self,
+        call: &mut ast::Expr,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
 
     /// Applies the rule of the clause that the expression is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`

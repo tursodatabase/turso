@@ -604,6 +604,29 @@ impl StatementTypingState {
             .type_node(node, &self.bound_names(tables))
     }
 
+    /// Calls [StatementTyper::coerce_operand].
+    pub(super) fn coerce_operand(
+        &self,
+        parent: &Expr,
+        operands: &mut [Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .coerce_operand(parent, operands, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::finish_aggregate].
+    pub(super) fn finish_aggregate(
+        &self,
+        call: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .finish_aggregate(call, &self.bound_names(tables))
+    }
+
     /// Calls [StatementTyper::resolve_call].
     pub(super) fn resolve_call(
         &self,
