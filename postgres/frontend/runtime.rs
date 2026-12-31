@@ -355,9 +355,10 @@ fn port_fits(row: &PgProc, port: &PortFn) -> bool {
     match port {
         PortFn::Set(_) => row.proretset,
         PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
-        PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
-            !row.proretset && !returns_record
-        }
+        // `record_in` is a scalar that returns a record. A record that comes from OUT arguments
+        // is a row.
+        PortFn::Scalar(_) => !row.proretset && (!returns_record || row.proargmodes.is_none()),
+        PortFn::Backend(_) | PortFn::Sequence(_) => !row.proretset && !returns_record,
     }
 }
 

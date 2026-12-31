@@ -395,8 +395,7 @@ type of PostgreSQL that CREATE TABLE gives it, with its type modifier, such as
 `varchar(n)`, `numeric(p,s)`, `timestamp(p)` or `bit(n)`. CREATE TABLE,
 CREATE TABLE AS, ADD COLUMN and CREATE DOMAIN refuse with 0A000 a type whose
 input or output function tursopg does not have, such as xml, tsvector, tsquery,
-jsonpath, the range and multirange types and the row types of the catalog
-tables, and an array of such a type, because a column of it could hold only
+jsonpath, the range and multirange types, and an array of such a type, because a column of it could hold only
 NULL. PostgreSQL accepts these columns. A name of no type fails with 42704.
 
 The INPUT functions of float4 and float8 read text for
