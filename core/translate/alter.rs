@@ -5334,6 +5334,10 @@ struct CteScope {
     /// The CTEs of the clause and of the clauses around it, as the view code
     /// reads them. None when it cannot read the CTEs of the clause.
     columns: Option<rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>>,
+    /// For each CTE of `names`, the error of a FROM item that reads it, if
+    /// any: a CTE with a column list has as many result columns as names,
+    /// as SQLite's resolveFromTermToCte requires.
+    read_errors: Vec<Option<String>>,
 }
 
 /// The result aliases of a SELECT, for a check of its clauses after the
@@ -5430,19 +5434,55 @@ impl DropColumnCheck<'_> {
         // the SELECTs around the SELECT of the WITH clause, as a subquery in
         // a FROM clause does.
         self.push_ctes(&select.with);
-        let bad = with_clause
-            .ctes
-            .iter()
-            .try_fold(None, |bad, cte| match bad {
-                Some(bad) => Ok(Some(bad)),
-                None => self.select(&cte.select, outer_visible_columns),
-            })
-            .and_then(|bad| match bad {
-                Some(bad) => Ok(Some(bad)),
-                None => self.select_body(select, outer_visible_columns),
-            });
+        // As SQLite's selectExpander, the FROM items of a SELECT read their
+        // CTEs before the names resolve, so the error of a CTE that a FROM
+        // item reads comes before an error of the SELECT of a CTE.
+        let bad = match self.read_error_in_from_items(&select.body) {
+            Some(bad) => Ok(Some(bad)),
+            None => with_clause
+                .ctes
+                .iter()
+                .try_fold(None, |bad, cte| match bad {
+                    Some(bad) => Ok(Some(bad)),
+                    None => self.select(&cte.select, outer_visible_columns),
+                })
+                .and_then(|bad| match bad {
+                    Some(bad) => Ok(Some(bad)),
+                    None => self.select_body(select, outer_visible_columns),
+                }),
+        };
         self.ctes.borrow_mut().pop();
         bad
+    }
+
+    /// The error of a FROM item of `body`, or of a subquery or a group in
+    /// parentheses among its FROM items, that reads a CTE, see
+    /// [CteScope::read_errors]. A subquery with a WITH clause of its own is
+    /// left to [Self::select].
+    fn read_error_in_from_items(&self, body: &ast::SelectBody) -> Option<String> {
+        crate::schema::alter_table::one_selects(body).find_map(|one_select| {
+            let ast::OneSelect::Select {
+                from: Some(from), ..
+            } = one_select
+            else {
+                return None;
+            };
+            self.read_error_in_from(from)
+        })
+    }
+
+    /// [Self::read_error_in_from_items] for the FROM items of `from`.
+    fn read_error_in_from(&self, from: &ast::FromClause) -> Option<String> {
+        std::iter::once(from.select.as_ref())
+            .chain(from.joins.iter().map(|join| join.table.as_ref()))
+            .find_map(|item| match item {
+                ast::SelectTable::Table(name, ..) => self.read_error_of_cte(name),
+                ast::SelectTable::Select { select, .. } if select.with.is_none() => {
+                    self.read_error_in_from_items(&select.body)
+                }
+                ast::SelectTable::Sub(from, _) => self.read_error_in_from(from),
+                ast::SelectTable::Select { .. } | ast::SelectTable::TableCall(..) => None,
+            })
     }
 
     /// Makes the CTEs of `with`, a WITH clause, the innermost scope of CTEs.
@@ -5466,7 +5506,50 @@ impl DropColumnCheck<'_> {
             .iter()
             .map(|cte| normalize_ident(rules, cte.tbl_name.as_str()))
             .collect();
-        self.ctes.borrow_mut().push(CteScope { names, columns });
+        let read_errors = with_clause
+            .ctes
+            .iter()
+            .map(|cte| self.cte_read_error(cte, columns.as_ref().unwrap_or(&outer)))
+            .collect();
+        self.ctes.borrow_mut().push(CteScope {
+            names,
+            columns,
+            read_errors,
+        });
+    }
+
+    /// The error of a FROM item that reads `cte`, where its SELECT reads the
+    /// CTEs `ctes`: SQLite refuses a CTE with a column list whose SELECT has
+    /// another number of result columns, as `k(x, y, z)` when a `*` of its
+    /// SELECT reads a table that lost a column. None when the check does not
+    /// know the number of result columns.
+    fn cte_read_error(
+        &self,
+        cte: &ast::CommonTableExpr,
+        ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
+    ) -> Option<String> {
+        if cte.columns.is_empty() {
+            return None;
+        }
+        let counts = self
+            .with_altered_schemas(|schemas| {
+                crate::schema::view::result_column_counts(
+                    NamespaceId::ROOT,
+                    &cte.select,
+                    schemas,
+                    ctes,
+                )
+            })
+            .ok()
+            .flatten()?;
+        let values = *counts.first()?;
+        (values != cte.columns.len()).then(|| {
+            format!(
+                "table {} has {values} values for {} columns",
+                cte.tbl_name.as_str(),
+                cte.columns.len()
+            )
+        })
     }
 
     /// The CTEs of the innermost scope that the view code could read, with
@@ -5538,6 +5621,9 @@ impl DropColumnCheck<'_> {
                 return Ok(Some(bad));
             }
         }
+        if let Some(bad) = self.compound_column_count_error(select) {
+            return Ok(Some(bad));
+        }
 
         // As in SQLite, an ORDER BY term can name an alias of a result
         // column, and no column of a SELECT around it: resolveSelectStep
@@ -5601,6 +5687,32 @@ impl DropColumnCheck<'_> {
         }
 
         Ok(None)
+    }
+
+    /// The error of `select` when the SELECTs of its compound have different
+    /// numbers of result columns, as when a `*` of one of them reads a table
+    /// that lost a column. As SQLite's resolveSelectStep, the check compares
+    /// each SELECT with the SELECT on its right, from the right, and the error
+    /// names the operator between them. None when the check does not know
+    /// the number of result columns.
+    fn compound_column_count_error(&self, select: &ast::Select) -> Option<String> {
+        if select.body.compounds.is_empty() {
+            return None;
+        }
+        let ctes = self.cte_map();
+        let counts = self
+            .with_altered_schemas(|schemas| {
+                crate::schema::view::result_column_counts(NamespaceId::ROOT, select, schemas, &ctes)
+            })
+            .ok()
+            .flatten()?;
+        let right = (1..counts.len())
+            .rev()
+            .find(|&right| counts[right - 1] != counts[right])?;
+        Some(format!(
+            "SELECTs to the left and right of {} do not have the same number of result columns",
+            select.body.compounds[right - 1].operator
+        ))
     }
 
     /// Whether `term`, a term of the ORDER BY of a SELECT that is no compound
@@ -6096,8 +6208,24 @@ impl DropColumnCheck<'_> {
                 }
                 Ok(None)
             }
-            ast::SelectTable::Table(..) => Ok(None),
+            ast::SelectTable::Table(name, ..) => Ok(self.read_error_of_cte(name)),
         }
+    }
+
+    /// The error of a FROM item with the name `name` when it reads a CTE of a
+    /// WITH clause around the check, see [CteScope::read_errors].
+    fn read_error_of_cte(&self, name: &ast::QualifiedName) -> Option<String> {
+        if name.namespace.is_some() {
+            return None;
+        }
+        let name = normalize_ident(self.resolver.schema().ident_rules(), name.name.as_str());
+        let ctes = self.ctes.borrow();
+        let scope = ctes
+            .iter()
+            .rev()
+            .find(|scope| scope.names.contains(&name))?;
+        let index = scope.names.iter().position(|cte| *cte == name)?;
+        scope.read_errors[index].clone()
     }
 
     /// The names that the clauses of a SELECT with the FROM clause `from`

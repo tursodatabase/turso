@@ -802,6 +802,48 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     }
 }
 
+/// The number of result columns of each SELECT of `select`, a compound
+/// SELECT, from the left, as the view code finds them where the names of
+/// `select` find their tables and views in `schemas` and in the CTEs `ctes`
+/// around it. Each `*` gives the columns that it reads. None when a `*`
+/// reads no column that the view code knows ([ViewColumn::unresolved_star]).
+pub(crate) fn result_column_counts(
+    namespace: NamespaceId,
+    select: &ast::Select,
+    schemas: SourceSchemas,
+    ctes: &HashMap<String, ViewColumnSchema>,
+) -> Result<Option<Vec<usize>>> {
+    let ctes = extract_cte_columns(namespace, &select.with, schemas, ctes)?;
+    let mut counts = Vec::new();
+    for one_select in std::iter::once(&select.body.select).chain(
+        select
+            .body
+            .compounds
+            .iter()
+            .map(|compound| &compound.select),
+    ) {
+        let alone = ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: one_select.clone(),
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        };
+        let columns = extract_view_columns_with_source_names(namespace, &alone, schemas, &ctes)?;
+        if columns
+            .columns
+            .iter()
+            .any(|column| column.column.name == "*")
+        {
+            return Ok(None);
+        }
+        counts.push(columns.columns.len());
+    }
+    Ok(Some(counts))
+}
+
 fn extract_view_columns_inner(
     namespace: NamespaceId,
     select_stmt: &ast::Select,

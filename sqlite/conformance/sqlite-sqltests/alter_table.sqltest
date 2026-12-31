@@ -4174,6 +4174,78 @@ expect error {
     error in trigger g: no such column: nocol
 }
 
+# As in SQLite, a FROM item that reads a CTE with a column list needs as many
+# result columns in the CTE as names in the list, and the SELECTs of a
+# compound need the same number of result columns. A `*` that reads a table
+# that lost a column can break both, also in a SELECT of a compound in a CTE,
+# so the drop stops.
+test alter-table-drop-column-refuses-trigger-with-a-cte-column-list-longer-than-its-select {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM (WITH k(x, y, z) AS (SELECT * FROM u) SELECT x FROM k); END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: table k has 2 values for 3 columns
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-column-list-longer-than-its-first-select {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM log WHERE x IN (WITH k(x, y, z) AS (SELECT * FROM u UNION ALL SELECT 1, 2, 3) SELECT x FROM k); END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: table k has 2 values for 3 columns
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-compound-of-other-column-counts {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x, y, z);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT * FROM u UNION ALL SELECT 7, 8, 9; END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: SELECTs to the left and right of UNION ALL do not have the same number of result columns
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-compound-of-other-column-counts {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM (WITH k(x, y, z) AS (SELECT 1, 2, 3 UNION ALL SELECT * FROM u) SELECT x FROM k); END;
+    ALTER TABLE u DROP COLUMN e;
+}
+expect error {
+    error in trigger g after drop column: SELECTs to the left and right of UNION ALL do not have the same number of result columns
+}
+
+# A CTE that no FROM item reads has no such check in SQLite, and a CTE or a
+# compound that does not read the dropped column keeps its counts.
+test alter-table-drop-column-keeps-trigger-with-cte-column-lists-that-still-fit {
+    CREATE TABLE u(c, d, e);
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT x FROM (WITH k(x, y) AS (SELECT c, d FROM u) SELECT x FROM k);
+        INSERT INTO log SELECT c FROM u UNION ALL SELECT 9;
+        INSERT INTO log SELECT 4 FROM (WITH k(x, y, z) AS (SELECT * FROM u) SELECT 1);
+    END;
+    INSERT INTO u VALUES (1, 2, 3);
+    ALTER TABLE u DROP COLUMN e;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+    1
+    9
+    4
+}
+
 # As SQLite's name resolution does, the check of a trigger reads a name in
 # WHERE, GROUP BY, HAVING or ORDER BY that no FROM item has as an alias of a
 # result column, also in a subquery there. A term of a compound ORDER BY can
