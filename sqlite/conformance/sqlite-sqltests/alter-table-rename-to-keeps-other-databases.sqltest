@@ -239,6 +239,31 @@ expect error {
     error in trigger g after rename: no such column: t.b
 }
 
+# A name of the row id of an item of a group in parentheses, as
+# `temp.t.rowid` for the item `t AS t` of `(t AS t JOIN z AS q)`, names that
+# item by its alias, so it keeps its name, and the view and the trigger still
+# work, as on main. SQLite's rename does not find such a name, so SQLite
+# refuses the rename.
+@skip-if sqlite "sqlite refuses the rename, as its rename does not find a name of a group in parentheses"
+test rename-temp-table-keeps-the-row-id-of-an-aliased-item-of-a-group {
+    CREATE TABLE z(a);
+    CREATE TEMP TABLE t(a);
+    CREATE TABLE f(x);
+    CREATE TABLE lg(y);
+    INSERT INTO z VALUES (1);
+    INSERT INTO temp.t VALUES (2);
+    CREATE TEMP VIEW v AS SELECT temp.t.rowid FROM z JOIN (t AS t JOIN z AS q);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO lg SELECT temp.t.rowid FROM z JOIN (t AS t JOIN z AS q); END;
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM v;
+    SELECT * FROM lg;
+}
+expect {
+    1
+    1
+}
+
 # The conflict target of an upsert and its WHERE clause read the table of
 # the INSERT too.
 test rename-table-of-main-refuses-a-temp-trigger-upsert-target-where-that-names-the-old-table {

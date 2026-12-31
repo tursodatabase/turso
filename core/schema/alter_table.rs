@@ -4284,9 +4284,12 @@ impl<'a> TableRenameScope<'a> {
                 return Some(false);
             }
             if crate::translate::planner::ROWID_STRS.contains(&column_name.as_str()) {
+                // A group in parentheses has the row ids of its items
+                // ([RenameFromItem::nested]).
                 let mut row_ids = current
                     .items
                     .iter()
+                    .flat_map(item_and_nested)
                     .filter(|item| item.row_id && item.is_named(database, &qualifier));
                 match (row_ids.next(), row_ids.next()) {
                     (Some(item), None) => {
@@ -5065,6 +5068,12 @@ fn rewrite_upsert_table_refs(upsert: &mut ast::Upsert, scope: TableRenameScope) 
     if let Some(ref mut next) = upsert.next {
         rewrite_upsert_table_refs(next, scope);
     }
+}
+
+/// `item` and the items of the groups in parentheses in it, as
+/// [RenameFromItem::nested] has them.
+fn item_and_nested(item: &RenameFromItem) -> Box<dyn Iterator<Item = &RenameFromItem> + '_> {
+    Box::new(std::iter::once(item).chain(item.nested.iter().flat_map(item_and_nested)))
 }
 
 #[cfg(test)]
