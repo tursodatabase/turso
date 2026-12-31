@@ -6251,33 +6251,7 @@ fn read_validated_wal_header_from_file(
     let Some(bytes) = read_exact_bytes_from_file(io, file, 0, WAL_HEADER_SIZE)? else {
         return Ok(None);
     };
-    let header = WalHeader {
-        magic: u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-        file_format: u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-        page_size: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
-        checkpoint_seq: u32::from_be_bytes(bytes[12..16].try_into().unwrap()),
-        salt_1: u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
-        salt_2: u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
-        checksum_1: u32::from_be_bytes(bytes[24..28].try_into().unwrap()),
-        checksum_2: u32::from_be_bytes(bytes[28..32].try_into().unwrap()),
-    };
-    if !matches!(header.magic, WAL_MAGIC_LE | WAL_MAGIC_BE) {
-        return Ok(None);
-    }
-    if PageSize::new(header.page_size).is_none() {
-        return Ok(None);
-    }
-    let use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
-    let calc = checksum_wal(
-        &bytes[..WAL_HEADER_SIZE - 8],
-        &header,
-        (0, 0),
-        use_native_endian,
-    );
-    if calc != (header.checksum_1, header.checksum_2) {
-        return Ok(None);
-    }
-    Ok(Some(header))
+    Ok(WalHeader::parse(&bytes))
 }
 
 #[cfg(host_shared_wal)]

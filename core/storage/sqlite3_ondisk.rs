@@ -463,6 +463,39 @@ impl WalHeader {
             checksum_2: 0,
         }
     }
+
+    /// Decodes the header at the start of a WAL file. Returns `None` if the
+    /// magic number, the page size or the checksum is wrong: the WAL then has
+    /// no valid content.
+    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+        let header = WalHeader {
+            magic: read_u32(bytes, 0),
+            file_format: read_u32(bytes, 4),
+            page_size: read_u32(bytes, 8),
+            checkpoint_seq: read_u32(bytes, 12),
+            salt_1: read_u32(bytes, 16),
+            salt_2: read_u32(bytes, 20),
+            checksum_1: read_u32(bytes, 24),
+            checksum_2: read_u32(bytes, 28),
+        };
+        if !matches!(header.magic, WAL_MAGIC_LE | WAL_MAGIC_BE) {
+            return None;
+        }
+        if PageSize::new(header.page_size).is_none() {
+            return None;
+        }
+        let use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
+        let checksum = checksum_wal(
+            &bytes[..WAL_HEADER_SIZE - 8],
+            &header,
+            (0, 0),
+            use_native_endian,
+        );
+        if checksum != (header.checksum_1, header.checksum_2) {
+            return None;
+        }
+        Some(header)
+    }
 }
 
 impl Default for WalHeader {
