@@ -57,14 +57,14 @@ pub fn emit_literal(
             });
             Ok(target_register)
         }
-        ast::Literal::True => {
+        ast::Literal::True(_) => {
             program.emit_insn(Insn::Integer {
                 value: 1,
                 dest: target_register,
             });
             Ok(target_register)
         }
-        ast::Literal::False => {
+        ast::Literal::False(_) => {
             program.emit_insn(Insn::Integer {
                 value: 0,
                 dest: target_register,

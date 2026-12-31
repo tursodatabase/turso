@@ -2068,7 +2068,7 @@ fn emit_notnulls(
         // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
         // or if the column has no default value, then the ABORT algorithm is used
         if on_replace {
-            if let Some(default_expr) = column_mapping.column.bound_default() {
+            if let Some(default_expr) = column_mapping.column.bound_default()? {
                 let skip_label = program.allocate_label();
 
                 program.emit_insn(Insn::NotNull {
@@ -2079,7 +2079,7 @@ fn emit_notnulls(
                 translate_expr_no_constant_opt(
                     program,
                     None,
-                    default_expr,
+                    &default_expr,
                     column_mapping.register,
                     resolver,
                     NoConstantOptReason::RegisterReuse,
@@ -2361,8 +2361,9 @@ struct BoundInsertValues {
     inserting_multiple_rows: bool,
 }
 
-/// Check if an expression contains a subquery (Subquery, InSelect, Exists, or a typed
-/// dialect's ARRAY sublink).
+/// Check if an expression contains a subquery (Subquery, InSelect, InTable, Exists, or a
+/// typed dialect's ARRAY sublink). `x IN t` reads the table `t` with a subquery, as the
+/// binder plans it.
 /// This is used to detect when single-row VALUES should be routed through the
 /// multi-row path which has proper subquery handling.
 pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
@@ -2375,7 +2376,7 @@ pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
         if is_array_sublink
             || matches!(
                 e,
-                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
+                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::InTable { .. } | Expr::Exists(_)
             )
         {
             found_subquery = true;
@@ -2482,8 +2483,8 @@ pub(super) fn bound_column_default<'a>(
     column: &'a Column,
     resolver: &Resolver,
 ) -> Result<Option<Cow<'a, Expr>>> {
-    if let Some(default) = column.bound_default() {
-        return Ok(Some(Cow::Borrowed(default)));
+    if let Some(default) = column.bound_default()? {
+        return Ok(Some(default));
     }
     Ok(resolver
         .typing
@@ -2982,7 +2983,7 @@ impl InsertColumns {
         for (input, column) in record.iter_mut().zip(table.columns()) {
             // A generated column and a hidden column take no default.
             let takes_default = !column.is_generated() && !column.hidden();
-            if input.value_index.is_none() && takes_default && column.bound_default().is_none() {
+            if input.value_index.is_none() && takes_default && column.bound_default()?.is_none() {
                 if let Some(default) = bound_column_default(column, resolver)? {
                     input.type_default = Some(Box::new(default.into_owned()));
                 }
@@ -3431,8 +3432,11 @@ fn translate_column_default(
     resolver: &Resolver,
     default_load: DefaultLoad,
 ) -> Result<()> {
-    let default_expr = column.bound_default().or(type_default);
-    let Some(default_expr) = default_expr else {
+    let default_expr = match column.bound_default()? {
+        Some(default) => Some(default),
+        None => type_default.map(Cow::Borrowed),
+    };
+    let Some(default_expr) = default_expr.as_deref() else {
         program.emit_insn(Insn::Null {
             dest: column_register,
             dest_end: None,

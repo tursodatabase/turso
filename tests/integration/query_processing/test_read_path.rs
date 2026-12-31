@@ -1710,3 +1710,20 @@ fn terms_of_a_clause_compute_a_shared_operand_one_time(db: TempDatabase) {
             .has_calls_of_function("length", calls);
     }
 }
+
+/// The parser builds `x IN ()` as FALSE, where main built 0. As on main and in
+/// SQLite, a WHERE clause that is such a list is always false, so the program
+/// jumps to its end, and tests no condition on each row.
+#[turso_macros::test(init_sql = "CREATE TABLE t (a, b);")]
+fn test_where_on_an_empty_in_list_tests_no_condition(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "EXPLAIN SELECT b FROM t WHERE a IN ()",
+        "EXPLAIN SELECT b FROM t WHERE a NOT IN () AND b IN ()",
+    ] {
+        assert_that!(limbo_exec_rows(&conn, sql))
+            .named(sql)
+            .column(1)
+            .does_not_contain(Cell::from("IfNot"));
+    }
+}

@@ -242,14 +242,79 @@ pub(super) fn truth_test(expr: &ast::Expr) -> Option<TruthTest<'_>> {
 /// `sqlite3ExprSkipCollateAndLikely`). A unary `+` blocks the keyword there
 /// too, so `x IS +TRUE` stays an ordinary comparison with 1.
 ///
+/// The FALSE or TRUE of `f(a) IN ()` is no keyword for SQLite: its parser
+/// keeps an operand that calls a function and builds `false AND f(a)`, so
+/// `x IS (f(a) IN ())` compares x with 0.
+///
 /// Every place that decides "is this a truth test?" — the expression
 /// evaluator, the condition emitter, and the index-seek guard in the
 /// optimizer — must call this one function, so they cannot drift apart.
 pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
     match skip_parens_and_collate(expr) {
-        ast::Expr::Literal(ast::Literal::True) => Some(true),
-        ast::Expr::Literal(ast::Literal::False) => Some(false),
+        ast::Expr::Literal(ast::Literal::True(spelling) | ast::Literal::False(spelling))
+            if spelling.sqlite_keeps_operand() =>
+        {
+            None
+        }
+        ast::Expr::Literal(ast::Literal::True(_)) => Some(true),
+        ast::Expr::Literal(ast::Literal::False(_)) => Some(false),
         _ => None,
+    }
+}
+
+/// `default`, a column DEFAULT, as a statement computes it for a row. SQLite
+/// does not resolve the names of a DEFAULT, so there no IS tests the truth of
+/// a value (see [truth_test_rhs]): in `DEFAULT (2 IS TRUE)`, IS compares 2
+/// with TRUE, which is 1. So a TRUE or a FALSE on the right of IS or IS NOT,
+/// as a word or as the constant of `x IN ()`, is the number 1 or 0 here, as
+/// in SQLite.
+pub(crate) fn default_for_row(default: &ast::Expr) -> Result<std::borrow::Cow<'_, ast::Expr>> {
+    let mut compares_true_or_false = false;
+    walk_expr(default, &mut |expr: &ast::Expr| -> Result<WalkControl> {
+        if let ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, rhs) = expr {
+            compares_true_or_false |= matches!(
+                skip_parens_and_collate(rhs),
+                ast::Expr::Literal(ast::Literal::True(_) | ast::Literal::False(_))
+            );
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if !compares_true_or_false {
+        return Ok(std::borrow::Cow::Borrowed(default));
+    }
+    let mut default = default.clone();
+    walk_expr_mut(
+        &mut default,
+        &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, rhs) = expr {
+                let literal = skip_parens_and_collate_mut(rhs);
+                let number = match literal {
+                    ast::Expr::Literal(ast::Literal::True(_)) => "1",
+                    ast::Expr::Literal(ast::Literal::False(_)) => "0",
+                    _ => return Ok(WalkControl::Continue),
+                };
+                *literal = ast::Expr::Literal(ast::Literal::Numeric(number.to_string()));
+            }
+            Ok(WalkControl::Continue)
+        },
+    )?;
+    Ok(std::borrow::Cow::Owned(default))
+}
+
+/// [skip_parens_and_collate] of a mutable expression.
+fn skip_parens_and_collate_mut(expr: &mut ast::Expr) -> &mut ast::Expr {
+    let skips = match expr {
+        ast::Expr::Parenthesized(exprs) => exprs.len() == 1,
+        ast::Expr::Collate(..) => true,
+        _ => false,
+    };
+    if !skips {
+        return expr;
+    }
+    match expr {
+        ast::Expr::Parenthesized(exprs) => skip_parens_and_collate_mut(&mut exprs[0]),
+        ast::Expr::Collate(inner, _) => skip_parens_and_collate_mut(inner),
+        _ => unreachable!("only parentheses with one expression and COLLATE are skipped"),
     }
 }
 

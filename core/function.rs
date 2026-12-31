@@ -1832,6 +1832,19 @@ pub enum ResultType {
 }
 
 impl Func {
+    /// Whether the function gives one value for the same arguments in the
+    /// whole statement: a deterministic function, or a function that SQLite
+    /// marks SQLITE_FUNC_SLOCHNG: a date and time function, sqlite_version
+    /// or sqlite_source_id.
+    pub(crate) fn is_constant_in_statement(&self) -> bool {
+        self.is_deterministic()
+            || matches!(
+                self,
+                Self::Scalar(f) if f.is_date_time_function()
+                    || matches!(f, ScalarFunc::SqliteVersion | ScalarFunc::SqliteSourceId)
+            )
+    }
+
     /// How the type of the function's result follows from its arguments.
     /// Aggregate and window functions other than min and max don't declare a
     /// type yet, and neither do functions of C extensions, whose interface has

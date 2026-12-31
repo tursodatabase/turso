@@ -20,7 +20,7 @@ use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
-    function::{AggFunc, Deterministic, Func},
+    function::AggFunc,
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     namespace::NamespaceId,
     numeric::Numeric,
@@ -4710,8 +4710,8 @@ impl Optimizable for ast::Expr {
                 ast::Literal::Blob(_) => true,
                 ast::Literal::Keyword(_) => true,
                 ast::Literal::Null => false,
-                ast::Literal::True => true,
-                ast::Literal::False => true,
+                ast::Literal::True(_) => true,
+                ast::Literal::False(_) => true,
                 ast::Literal::CurrentDate => true,
                 ast::Literal::CurrentTime => true,
                 ast::Literal::CurrentTimestamp => true,
@@ -4781,12 +4781,9 @@ impl Optimizable for ast::Expr {
                 else {
                     return false;
                 };
-                // Like SQLite's SQLITE_FUNC_SLOCHNG functions, the date and time
-                // functions return the same value for the whole statement, so they
-                // can be computed once instead of on every row.
-                let same_for_whole_statement = func.is_deterministic()
-                    || matches!(func, Func::Scalar(f) if f.is_date_time_function());
-                same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
+                // A call that gives one value in the statement can be computed
+                // once instead of on every row.
+                func.is_constant_in_statement() && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
             // Only an immutable call is computed once. A stable call such as current_setting()
@@ -4892,6 +4889,16 @@ impl Optimizable for ast::Expr {
                         true => Ok(Some(AlwaysTrueOrFalse::AlwaysTrue)),
                         false => Ok(Some(AlwaysTrueOrFalse::AlwaysFalse)),
                     }
+                }
+                // The parser builds `x IN ()` as FALSE and `x NOT IN ()` as
+                // TRUE. These act as the numbers 0 and 1 (see
+                // `ast::BoolSpelling::is_of_empty_in_list`), so they fold as
+                // these numbers do.
+                ast::Literal::True(spelling) if spelling.is_of_empty_in_list() => {
+                    Ok(Some(AlwaysTrueOrFalse::AlwaysTrue))
+                }
+                ast::Literal::False(spelling) if spelling.is_of_empty_in_list() => {
+                    Ok(Some(AlwaysTrueOrFalse::AlwaysFalse))
                 }
                 _ => Ok(None),
             },

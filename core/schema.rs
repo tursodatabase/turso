@@ -6463,8 +6463,8 @@ pub fn create_table(
                         let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
                         let col_name = match expr {
                             Expr::Id(id) => normalize_ident(rules, id.as_str()),
-                            Expr::Literal(Literal::True) => "true".to_owned(),
-                            Expr::Literal(Literal::False) => "false".to_owned(),
+                            Expr::Literal(Literal::True(_)) => "true".to_owned(),
+                            Expr::Literal(Literal::False(_)) => "false".to_owned(),
                             Expr::Literal(Literal::String(value)) => {
                                 value.trim_matches('\'').to_owned()
                             }
@@ -7013,8 +7013,8 @@ impl UniqueSet {
             let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
             let col_name = match expr {
                 Expr::Id(id) => id.as_str().to_string(),
-                Expr::Literal(Literal::True) => "true".to_owned(),
-                Expr::Literal(Literal::False) => "false".to_owned(),
+                Expr::Literal(Literal::True(_)) => "true".to_owned(),
+                Expr::Literal(Literal::False(_)) => "false".to_owned(),
                 Expr::Literal(Literal::String(value)) => value.trim_matches('\'').to_owned(),
                 expr => {
                     bail_parse_error!("unsupported unique key expression: {}", expr)
@@ -7923,10 +7923,15 @@ impl Column {
         Ok(())
     }
 
-    /// The DEFAULT as a statement translates it: bound when the dialect binds
-    /// stored expressions at create, else as written.
-    pub fn bound_default(&self) -> Option<&Expr> {
-        self.default_bound.as_deref().or(self.default.as_deref())
+    /// The DEFAULT as a statement computes it for a row: bound when the
+    /// dialect binds stored expressions at create, else as written, with the
+    /// changes of [crate::translate::expr::default_for_row].
+    pub fn bound_default(&self) -> Result<Option<Cow<'_, Expr>>> {
+        self.default_bound
+            .as_deref()
+            .or(self.default.as_deref())
+            .map(crate::translate::expr::default_for_row)
+            .transpose()
     }
 
     /// The generation expression bound by [Schema::bind_schema_expressions].
