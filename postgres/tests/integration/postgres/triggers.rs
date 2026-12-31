@@ -99,6 +99,37 @@ fn stored_triggers_load_again_after_a_reopen(db: TempDatabase) {
     );
 }
 
+/// PL/pgSQL gives the outermost block of a function the name of the function
+/// as its label, so `set_s.tg_op` is TG_OP. The open of a database compiles
+/// the stored body again, under the name of the function, also for a name
+/// with a schema. The sqltest runner cannot open a database again, so this
+/// test is in Rust.
+#[test]
+fn a_stored_body_reads_the_label_of_its_function_after_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, s text)",
+        "CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN set_s.tg_op := 'k'; NEW.s := tg_op; RETURN NEW; END $$",
+        "CREATE FUNCTION public.set_a() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN set_a.tg_op := 'j'; NEW.a := length(set_a.tg_op); RETURN NEW; END $$",
+        "CREATE TRIGGER t_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s()",
+        "CREATE TRIGGER t_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_a()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("INSERT INTO t VALUES (7, 'x')").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT a, s FROM t"),
+        [[Value::from_i64(1), Value::build_text("k")]]
+    );
+}
+
 /// The load of a trigger of UPDATE OF reads the numbers of its columns in
 /// tgattr, and finds the names that the columns have now. A dropped column
 /// keeps its number, so the number of a column after it is not its position.

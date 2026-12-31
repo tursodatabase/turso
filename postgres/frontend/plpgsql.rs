@@ -29,7 +29,7 @@ use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as StatementNode;
 use turso_pg_parser::pg_query::protobuf::{
     Node as Tree, PLpgSqlCaseWhen, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
     PLpgSqlRaiseOptionType, PLpgSqlStmt, PLpgSqlStmtAssign, PLpgSqlStmtBlock, PLpgSqlStmtCase,
-    PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
+    PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn, PLpgSqlVar,
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
 use turso_pg_parser::SqlState;
@@ -660,22 +660,90 @@ fn keep_old_row(builder: &mut TriggerBodyBuilder<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Compiles the trigger function whose tree of the PL/pgSQL compiler is
-/// `function`. Refuses a function whose body tursopg cannot run. The parser
-/// checks the parts of the CREATE FUNCTION statement around the body.
-pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<TriggerFunction> {
+/// Compiles the trigger function `name` whose tree of the PL/pgSQL compiler
+/// is `function`. Refuses a function whose body tursopg cannot run. The
+/// parser checks the parts of the CREATE FUNCTION statement around the body.
+pub(crate) fn compile_trigger_function(
+    function: &PLpgSqlFunction,
+    name: &str,
+) -> Result<TriggerFunction> {
     let block = function
         .action
         .as_ref()
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL function without a body".into()))?;
-    let scope = Scope {
+    let mut scope = Scope {
         function,
+        name,
         variables: Vec::new(),
     };
-    let block = compile_block(&scope, block)?;
+    // PL/pgSQL keeps each TG_ variable in a variable of the outermost block,
+    // which an assignment can change. A block around the body declares each
+    // TG_ variable that the body assigns, with the value of the TG_ variable
+    // as its default. The other TG_ variables stay constants.
+    let mut variables = Vec::new();
+    let mut body = Vec::new();
+    for variable in assigned_trigger_variables(function, block)? {
+        // PL/pgSQL gives a TG_ variable a built-in type, by its oid.
+        let null = variable
+            .datatype
+            .as_ref()
+            .map(|datatype| null_of_builtin_type(&datatype.typname))
+            .ok_or_else(|| LimboError::InternalError("a TG_ variable without a type".into()))?;
+        let declared = Variable {
+            dno: variable.dno,
+            name: variable.refname.clone(),
+            null,
+            not_null: false,
+        };
+        // The default reads the constant value of the TG_ variable.
+        let id = ast::Expr::Id(ast::Name::exact(variable.refname.clone()));
+        let read = (
+            vec![variable.refname.clone()],
+            VariableRead::Trigger(variable.promise()),
+        );
+        body.push(Statement::AssignVariable {
+            variable: declared.clone(),
+            value: Expression::new(id, Vec::new(), false, vec![read]),
+        });
+        variables.push(declared.clone());
+        scope.variables.push((name, declared));
+    }
+    body.push(Statement::Block(compile_block(&scope, block)?));
     Ok(TriggerFunction {
-        body: vec![Statement::Block(block)],
+        body: vec![Statement::Block(Block { variables, body })],
     })
+}
+
+/// The TG_ variables that the statements of `block`, the body of `function`,
+/// assign, in the order of their datums.
+fn assigned_trigger_variables<'a>(
+    function: &'a PLpgSqlFunction,
+    block: &PLpgSqlStmtBlock,
+) -> Result<Vec<&'a PLpgSqlVar>> {
+    // An assignment can be in a statement of any kind, so the walk reads the
+    // tree as JSON.
+    let tree = serde_json::to_value(block).map_err(|error| {
+        LimboError::InternalError(format!("a PL/pgSQL block does not serialize: {error}"))
+    })?;
+    let mut targets = Vec::new();
+    for_each_field(&tree, &mut |name, field| {
+        if name == "StmtAssign" {
+            targets.extend(field["varno"].as_i64());
+        }
+    });
+    Ok(function
+        .datums
+        .iter()
+        .filter_map(|datum| match datum.node.as_ref()? {
+            Datum::Var(variable)
+                if variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone
+                    && targets.contains(&i64::from(variable.dno)) =>
+            {
+                Some(variable)
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// The variables that an expression of a trigger function can read at a
@@ -685,6 +753,9 @@ pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<Tri
 #[derive(Clone)]
 struct Scope<'a> {
     function: &'a PLpgSqlFunction,
+    /// The name of the function. PL/pgSQL gives it as the label of the
+    /// outermost block, which has the TG_ variables.
+    name: &'a str,
     /// The variables that the blocks around the place declare before it, from
     /// the outermost block, each with the label of its block.
     variables: Vec<(&'a str, Variable)>,
@@ -694,7 +765,8 @@ impl Scope<'_> {
     /// What the name `names` of an expression reads, when it reads a
     /// variable: `x` reads the variable x of the innermost block that
     /// declares one, else the TG_ variable x, and `b.x` reads the variable x
-    /// of the innermost block with the label b that declares one.
+    /// of the innermost block with the label b that declares one. The label
+    /// of the TG_ variables is the name of the function.
     fn read(&self, names: &[String]) -> Option<VariableRead> {
         let (label, name) = match names {
             [name] => (None, name),
@@ -707,7 +779,7 @@ impl Scope<'_> {
         if let Some((_, variable)) = declared {
             return Some(VariableRead::Declared(variable.dno));
         }
-        if label.is_some() {
+        if label.is_some_and(|label| label != self.name) {
             return None;
         }
         self.function
@@ -814,6 +886,22 @@ fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<(Variable, Expression
         not_null: variable.notnull,
     };
     Ok((variable, default))
+}
+
+/// A NULL of the type `name` of pg_catalog, as a cast writes it, such as
+/// `NULL::pg_catalog.text`. PL/pgSQL gives a TG_ variable its built-in type by
+/// its oid, whatever the search path.
+fn null_of_builtin_type(name: &str) -> ast::Expr {
+    let ty = ast::Type {
+        namespace: Some("pg_catalog".to_string()),
+        name: name.to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    ast::Expr::Cast {
+        expr: Box::new(ast::Expr::Literal(ast::Literal::Null)),
+        type_name: Some(ty),
+    }
 }
 
 /// Compiles `statements`, a list of statements in `scope`. Leaves out the
@@ -1531,11 +1619,9 @@ mod expression {
     pub(super) enum VariableRead {
         /// A variable that a block declares, with the number of its datum.
         Declared(i32),
-        /// The TG_ variable with this promise, whose value is a constant.
-        // FIXME(pg-plpgsql-variables): PostgreSQL keeps each TG_ variable in
-        // a variable of the function, which an assignment can change, and
-        // tursopg refuses such an assignment. Variables of the body of a
-        // trigger replace these constants.
+        /// The TG_ variable with this promise, whose value is a constant. A
+        /// TG_ variable that the body assigns is a variable that a block
+        /// around the body declares.
         Trigger(PLpgSqlPromiseType),
     }
 

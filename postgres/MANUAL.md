@@ -476,7 +476,10 @@ An expression can read the TG_ variables, which describe the trigger:
 `TG_RELNAME`, `TG_TABLE_SCHEMA`, `TG_NARGS` and `TG_ARGV`. They have the
 types and the values of PostgreSQL: `TG_ARGV` is the `text[]` of the
 arguments of the trigger, with the first index 0, and `NULL` without
-arguments. A table that `ALTER TABLE` renames gives its new name.
+arguments. A table that `ALTER TABLE` renames gives its new name. An
+assignment such as `TG_OP := 'X'` changes a TG_ variable, and the reads
+after it give the new value. The name of the function is the label of the
+TG_ variables, as in `my_function.TG_OP`.
 
 `CASE selector WHEN value, ... THEN ... ELSE ... END CASE` computes the
 selector one time, and runs the statements of the first `WHEN` part with a
@@ -550,8 +553,7 @@ These are errors with SQLSTATE `0A000`:
   a format, which PostgreSQL refuses with `42601` when the `RAISE` runs. A
   bare `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
-  array, to a field of a field or to a TG_ variable, such as `TG_OP`.
-  PostgreSQL accepts an assignment to a TG_ variable.
+  array, such as `TG_ARGV[0]`, or to a field of a field.
 - A variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
   TG_OP)`, where a column of a table of the query can have the same name.
 - A value of an assignment, a condition of an `IF` or a `CASE`, a selector

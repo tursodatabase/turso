@@ -295,7 +295,6 @@ expect @tursopg error {
     an assignment to a field of a field in a PL/pgSQL function is not supported
 }
 
-@compat-gap "syntax:plpgsql-trigger-variables"
 test assignment-to-trigger-variable {
     CREATE TABLE t (a int);
     CREATE FUNCTION set_tg_op() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN tg_op := 'x'; RETURN NEW; END $$;
@@ -305,10 +304,6 @@ test assignment-to-trigger-variable {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    an assignment to a variable in a PL/pgSQL function is not supported
 }
 
 # The value of an assignment is a query: NULL when it gives no row.
@@ -2646,6 +2641,87 @@ test variable-without-default-for-each-row {
 expect {
     1|
     2|
+}
+
+# An assignment to a TG_ variable changes the value that later reads give.
+test assignment-to-trigger-variable-is-read-later {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        TG_OP := 'X';
+        NEW.s := TG_OP || ' ' || tg_name;
+        TG_NARGS := 7;
+        NEW.s := NEW.s || ' ' || tg_nargs;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    X t_set_s 7
+}
+
+# The name of the function is the label of the outermost block, which has
+# the TG_ variables.
+test trigger-variables-with-name-of-function {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN tg_name := 'n'; NEW.s := concat_ws(' ', set_s.tg_op, set_s.tg_name); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    INSERT n
+}
+
+test assignment-with-name-of-function {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN set_s.tg_name := 'n'; NEW.s := tg_name; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    n
+}
+
+# The label is the name of the function without its schema.
+test trigger-variables-with-name-of-function-with-schema {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION public.set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN set_s.tg_op := 'q'; NEW.s := set_s.tg_op; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION public.set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    q
+}
+
+test trigger-variable-with-schema-of-function {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION public.set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN public.tg_op := 'q'; RETURN NEW; END $$;
+}
+@sqlstate 42601
+expect error {
+    "public.tg_op" is not a known variable
+}
+
+@compat-gap "syntax:plpgsql-trigger-variables"
+test assignment-to-element-of-tg-argv {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN TG_ARGV[0] := 'changed'; NEW.s := TG_ARGV[0]; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s('x');
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    changed
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to an element of an array in a PL/pgSQL function is not supported
 }
 
 # SELECT INTO, PERFORM and FOUND
