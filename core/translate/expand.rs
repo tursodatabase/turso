@@ -1891,6 +1891,7 @@ fn add_join_group_table(
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            view_namespace: None,
             rules: resolver.schema().ident_rules(),
         },
     );
@@ -1955,8 +1956,10 @@ fn parenthesized_join_output_columns(
             })
         };
 
-        let database_id = matches!(source_table.table, Table::BTree(_) | Table::Virtual(_))
-            .then_some(source_table.namespace.database_id);
+        let database_id = source_table
+            .table
+            .database_namespace(source_table.namespace)
+            .map(|namespace| namespace.database_id);
         let source_join_columns = source_table.table.parenthesized_join_columns();
         for (column_index, column) in source_table.columns().iter().enumerate() {
             let column_name = column.name.as_str();
@@ -2304,6 +2307,7 @@ fn parse_sequence_table(
         resolver,
         binder,
         &view,
+        namespace,
         view_plan,
         table_name,
         maybe_alias,
@@ -2605,6 +2609,7 @@ fn parse_view_table(
         resolver,
         binder,
         view,
+        namespace,
         view_plan,
         table_name,
         maybe_alias,
@@ -2651,11 +2656,13 @@ fn check_view_column_list(
 /// is not inlined, so that its large [JoinedTable] is not in the frame of
 /// [parse_view_table] while the view is bound.
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 fn add_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     view: &View,
+    namespace: NamespaceRef,
     view_plan: Plan,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
@@ -2676,6 +2683,10 @@ fn add_view_table(
         resolver,
     )?;
     joined_table.has_alias = has_alias;
+    let Table::FromClauseSubquery(subquery) = &mut joined_table.table else {
+        unreachable!("the plan of a view is a subquery");
+    };
+    Arc::make_mut(subquery).view_namespace = Some(namespace);
     table_references.add_joined_table(joined_table);
     Ok(())
 }
@@ -3287,9 +3298,9 @@ pub(super) fn expand_star(
             } else if parenthesized_star_source_match(tables, table_index, column_name)
                 == StarSourceMatch::Ambiguous
             {
-                if matches!(&table.table, Table::BTree(_) | Table::Virtual(_)) {
+                if let Some(namespace) = table.table.database_namespace(table.namespace) {
                     let database_name = resolver
-                        .namespace_name(table.namespace.database_id)
+                        .namespace_name(namespace.database_id)
                         .expect("the table database must exist while compiling a query");
                     crate::bail_error!(
                         AmbiguousColumn,
@@ -3474,8 +3485,10 @@ fn parenthesized_star_source_match(
 ) -> StarSourceMatch {
     let direct_table = &tables[direct_table_index];
     let rules = direct_table.table.ident_rules();
-    let database_id = matches!(&direct_table.table, Table::BTree(_) | Table::Virtual(_))
-        .then_some(direct_table.namespace.database_id);
+    let database_id = direct_table
+        .table
+        .database_namespace(direct_table.namespace)
+        .map(|namespace| namespace.database_id);
     let mut first_table_index = None;
     for (group_index, table) in tables.iter().enumerate() {
         let Some(columns) = table.table.parenthesized_join_columns() else {
