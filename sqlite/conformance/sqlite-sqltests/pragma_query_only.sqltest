@@ -46,6 +46,35 @@ expect error {
     readonly
 }
 
+# SQLite starts a write transaction for these pragmas even when they change
+# nothing, so a read-only database refuses them.
+@setup one_table
+test pragma-query-only-refuses-schema-version-assignment {
+    PRAGMA query_only = 1;
+    PRAGMA schema_version = 99;
+}
+expect error {
+    readonly
+}
+
+@setup one_table
+test pragma-query-only-refuses-incremental-vacuum {
+    PRAGMA query_only = 1;
+    PRAGMA incremental_vacuum;
+}
+expect error {
+    readonly
+}
+
+@setup one_table
+test pragma-query-only-refuses-incremental-vacuum-with-a-count {
+    PRAGMA query_only = 1;
+    PRAGMA incremental_vacuum(5);
+}
+expect error {
+    readonly
+}
+
 # BEGIN IMMEDIATE and BEGIN EXCLUSIVE start a write transaction, so query_only
 # refuses them. A deferred BEGIN starts none.
 test pragma-query-only-refuses-begin-immediate {

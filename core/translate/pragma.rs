@@ -517,9 +517,15 @@ fn update_pragma(
         PragmaName::SchemaVersion => {
             // SQLite allowing this to be set is an incredibly stupid idea in my view.
             // In "defensive mode", this is a silent nop. So let's emulate that always.
+            // Defensive mode still starts the write transaction, so a read-only
+            // database refuses the assignment.
             program.emit_insn(Insn::Noop {});
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Write)
         }
+        // SQLite starts a write transaction even when auto_vacuum is not
+        // incremental and there is nothing to remove. Turso does not remove
+        // freelist pages yet (#12951), so only the transaction is left.
+        PragmaName::IncrementalVacuum => Ok(TransactionMode::Write),
         PragmaName::TableInfo => {
             // because we need control over the write parameter for the transaction,
             // this should be unreachable. We have to force-call query_pragma before
@@ -1621,6 +1627,8 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
+        // `PRAGMA incremental_vacuum` with no argument; see update_pragma.
+        PragmaName::IncrementalVacuum => Ok(TransactionMode::Write),
         PragmaName::IntegrityCheck => {
             let max_errors = parse_max_errors_from_value(&value);
             translate_integrity_check(

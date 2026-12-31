@@ -85,6 +85,10 @@ PRAGMA schema_version;
 -- 5
 ```
 
+`PRAGMA schema_version = N` does not change the value, as in the defensive mode of SQLite.
+It still starts a write transaction, so a read-only database refuses it with
+`attempt to write a readonly database`.
+
 ### application_id
 
 Returns or sets the application ID stored in the database header. Applications can use this 32-bit integer to identify the database file format.
@@ -348,6 +352,18 @@ Like SQLite, the mode is fixed once page 1 of the database file exists: setting 
 pragma after the database has been initialized is silently ignored. Opening a database
 that already has auto-vacuum enabled without the flag logs a warning and opens the
 connection read-only.
+
+### incremental_vacuum
+
+In SQLite, removes up to N pages from the freelist when the auto-vacuum mode is
+`incremental`. Turso does not remove pages yet, so the pragma does nothing. As in SQLite, it
+starts a write transaction, so a read-only database refuses it with
+`attempt to write a readonly database`.
+
+```sql
+PRAGMA incremental_vacuum;
+PRAGMA incremental_vacuum(10);
+```
 
 ### cache_size
 
