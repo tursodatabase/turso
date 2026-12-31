@@ -387,11 +387,10 @@ fn emit_create_extension(
     let owner = ctx.connection.current_role();
     let extension_row = emit_extension_row(program, ctx, extension, namespace, owner)?;
     emit_extension_comment(program, ctx.schema, extension_row, extension.comment)?;
-    let mut dependencies = vec![Dependency {
-        dependent: ObjectAddress::extension(DependOid::Register(extension_row)),
-        referenced: ObjectAddress::namespace(namespace_oid(namespace)),
-        kind: DependencyKind::Normal,
-    }];
+    let mut dependencies = vec![Dependency::on_schema(
+        ObjectAddress::extension(DependOid::Register(extension_row)),
+        namespace,
+    )];
     let mut registers = vec![extension_row];
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgProc>())?;
     for member in extension.members {

@@ -1201,13 +1201,10 @@ impl Catalog for PostgresCatalog {
                         depends::emit_dependencies(
                             program,
                             ctx.schema,
-                            [Dependency {
-                                dependent: ObjectAddress::relation(Oid::Register(oid_reg)),
-                                referenced: ObjectAddress::namespace(
-                                    crate::namespace::namespace_oid(sequence.namespace),
-                                ),
-                                kind: DependencyKind::Normal,
-                            }],
+                            [Dependency::on_schema(
+                                ObjectAddress::relation(Oid::Register(oid_reg)),
+                                sequence.namespace,
+                            )],
                         )?;
                         crate::sequence_rows::emit_insert_sequence_row(
                             program,
@@ -1907,11 +1904,7 @@ fn emit_new_table_rows(
     let table_address = ObjectAddress::relation(Oid::Register(table_oid_reg));
     // PostgreSQL records no dependency on the access method heap, which
     // is pinned.
-    let of_namespace = Dependency {
-        dependent: table_address,
-        referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(table.namespace)),
-        kind: DependencyKind::Normal,
-    };
+    let of_namespace = Dependency::on_schema(table_address, table.namespace);
     let of_types = depends::column_type_dependencies(
         Oid::Register(table_oid_reg),
         columns.numbers().zip(btree.columns()),
@@ -2812,27 +2805,24 @@ fn translate_access_statement(
                 .as_ref()
                 .map(|owner| sequence_owner(schema, *namespace, owner))
                 .transpose()?;
-            // The row of the owner is the only dependency of a sequence.
+            let address = ObjectAddress::relation(Oid::Value(sequence.oid));
+            let mut dependencies = Vec::new();
             if sequence.relownedby.is_some() {
+                // This deletes the row of the schema with the row of the owner.
                 depends::emit_delete_dependencies_of(
                     program,
                     schema,
                     PG_CLASS_OID,
                     &[sequence.oid],
                 )?;
+                dependencies.push(Dependency::on_schema(address, *namespace));
             }
-            depends::emit_dependencies(
-                program,
-                schema,
-                owner.map(|owner| Dependency {
-                    dependent: ObjectAddress::relation(Oid::Value(sequence.oid)),
-                    referenced: ObjectAddress::column(
-                        Oid::Value(owner.table_oid),
-                        owner.column_number,
-                    ),
-                    kind: owner.kind,
-                }),
-            )?;
+            dependencies.extend(owner.map(|owner| Dependency {
+                dependent: address,
+                referenced: ObjectAddress::column(Oid::Value(owner.table_oid), owner.column_number),
+                kind: owner.kind,
+            }));
+            depends::emit_dependencies(program, schema, dependencies)?;
             OwnerColumnSet {
                 namespace: *namespace,
                 name: name.to_string(),

@@ -317,6 +317,17 @@ pub(crate) struct Dependency {
     pub(crate) kind: DependencyKind,
 }
 
+impl Dependency {
+    /// The dependency of `dependent` on `namespace`, the schema that it is in.
+    pub(crate) fn on_schema(dependent: ObjectAddress, namespace: NamespaceId) -> Self {
+        Self {
+            dependent,
+            referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(namespace)),
+            kind: DependencyKind::Normal,
+        }
+    }
+}
+
 /// The dependencies of `dependent` on each column of `columns` of the
 /// table `table_oid`: one for each number, or one on the whole table when
 /// there is no number. An expression, which has no number, also depends on

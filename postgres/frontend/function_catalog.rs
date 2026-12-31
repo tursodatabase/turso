@@ -506,11 +506,7 @@ pub(crate) fn function_dependencies(
     return_type: crate::typing::Oid,
 ) -> Vec<Dependency> {
     let address = ObjectAddress::function(oid);
-    let of_namespace = Dependency {
-        dependent: address,
-        referenced: ObjectAddress::namespace(namespace_oid(namespace)),
-        kind: DependencyKind::Normal,
-    };
+    let of_namespace = Dependency::on_schema(address, namespace);
     let mut types: Vec<i64> = Vec::new();
     for ty in argument_types.iter().chain([&return_type]) {
         if !types.contains(&i64::from(*ty)) {
