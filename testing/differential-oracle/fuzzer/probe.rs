@@ -22,8 +22,8 @@
 use std::io::Read;
 
 use anyhow::Result;
+use differential_fuzzer::engine_pair::{EnginePair, query_results_differ};
 use differential_fuzzer::oracle::QueryResult;
-use differential_fuzzer::shrink::{EnginePair, query_results_differ};
 
 fn brief(result: &QueryResult) -> String {
     match result {

@@ -598,7 +598,7 @@ impl Fuzzer {
     /// minimized.sql.
     fn shrink_and_write(&self, state_dump: &str, executed_sql: &[String], failing_sql: &str) {
         let history = replay_history(executed_sql);
-        match crate::shrink::shrink_statement(state_dump, &history, failing_sql) {
+        match crate::engine_pair::shrink_statement(state_dump, &history, failing_sql) {
             Ok(Some(minimized)) => {
                 let path = self.out_dir.join("minimized.sql");
                 let body = format!(
@@ -1404,7 +1404,7 @@ mod tests {
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
         let dump = build_state_dump(&sql_gen::Schema::default(), "SELECT 1", &query, false);
 
-        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        let pair = crate::engine_pair::EnginePair::build_strict(&dump).unwrap();
         for sql in ["DROP INDEX temp.idx_unique", "DROP INDEX temp.idx_plain"] {
             let (turso, sqlite) = pair.run_both(sql);
             assert!(
@@ -1431,7 +1431,7 @@ mod tests {
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
         let dump = build_state_dump(&schema, "SELECT 1", &query, true);
 
-        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        let pair = crate::engine_pair::EnginePair::build_strict(&dump).unwrap();
         let (turso, sqlite) = pair.run_both("DELETE FROM p");
         assert!(
             turso.is_error() && sqlite.is_error(),
@@ -1450,7 +1450,7 @@ mod tests {
         // Without the mode line the engines would differ here: the bundled
         // SQLite enforces foreign keys by default, and Turso does not.
         let history = replay_history(&executed);
-        let pair = crate::shrink::EnginePair::build_from_history(&history).unwrap();
+        let pair = crate::engine_pair::EnginePair::build_from_history(&history).unwrap();
         let (turso, sqlite) = pair.run_both("INSERT INTO c VALUES (1)");
         assert!(
             turso.is_error() && sqlite.is_error(),

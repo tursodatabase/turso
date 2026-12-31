@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn ordered_json_aggregates_accept_blob_columns() {
-        use crate::shrink::{EnginePair, query_results_differ};
+        use crate::engine_pair::{EnginePair, query_results_differ};
         use sql_gen::{ColumnDef, DataType, Schema, Table};
 
         let pair = EnginePair::build_strict(
@@ -789,8 +789,8 @@ mod tests {
 
     #[test]
     fn ordered_aggregates_match_sqlite_and_ignore_input_scan_order() {
+        use crate::engine_pair::{EnginePair, query_results_differ};
         use crate::oracle::QueryResult;
-        use crate::shrink::{EnginePair, query_results_differ};
         use sql_gen::{ColumnDef, DataType, Schema, Table};
 
         let rows = [
@@ -1008,7 +1008,7 @@ mod tests {
 
     #[test]
     fn foreign_key_triggers_write_to_the_other_key_table_in_sqlite() {
-        use crate::shrink::EnginePair;
+        use crate::engine_pair::EnginePair;
         use sql_gen::{ColumnDef, DataType, FkAction, ForeignKey, Schema, Table};
         let state = "PRAGMA foreign_keys=ON;
             CREATE TABLE p (id INTEGER PRIMARY KEY, v INTEGER);
