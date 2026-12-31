@@ -5,6 +5,8 @@
 //! which function runs and what type the result has. The typed nodes follow PostgreSQL's
 //! `primnodes.h`.
 
+use std::num::NonZeroU32;
+
 use crate::{Expr, Parameter, Select, SortedColumn, TableInternalId};
 
 /// A dialect's type id (a pg_type oid in PostgreSQL).
@@ -483,6 +485,9 @@ pub enum Typed {
         parameter: Parameter,
         ty: DialectType,
         collation: CollationId,
+        /// The number that the typer gave this use of a parameter that has no type yet. None when
+        /// the parameter has a type.
+        untyped_use: Option<NonZeroU32>,
     },
     /// A value that core already computed and keeps in `register`.
     /// Example: a foreign key check compares the parent key with the child's value in a register.
@@ -933,11 +938,13 @@ impl Typed {
                     parameter: p1,
                     ty: t1,
                     collation: c1,
+                    untyped_use: _,
                 },
                 Param {
                     parameter: p2,
                     ty: t2,
                     collation: c2,
+                    untyped_use: _,
                 },
             ) => p1 == p2 && t1 == t2 && c1 == c2,
             (

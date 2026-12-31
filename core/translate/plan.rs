@@ -2178,18 +2178,13 @@ pub struct TableReferences {
     records: Option<Box<ScopeRecords>>,
 }
 
-/// The records of a [TableReferences] that only scalar subqueries and joins
-/// that hide tables from their ON condition add. Each plan, program builder
-/// and prepared program keeps a [TableReferences], and most queries add no
-/// record, so the lists are boxed at the first record.
+/// The records of a [TableReferences] that only scalar subqueries add. Each
+/// plan, program builder and prepared program keeps a [TableReferences], and
+/// most queries add no record, so the list is boxed at the first record.
 #[derive(Debug, Clone, Default)]
 struct ScopeRecords {
     /// The affinity of each single-column scalar subquery in this query scope.
     scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
-    /// The right table of each join whose ON condition cannot name some joined
-    /// tables, with those tables. Subqueries in the ON condition are planned
-    /// after all tables are joined, so they read this to leave the tables out.
-    join_condition_hidden_tables: Vec<(TableInternalId, Vec<TableInternalId>)>,
 }
 
 impl Default for TableReferences {
@@ -2247,7 +2242,6 @@ impl TableReferences {
                 .map(|records| {
                     Box::new(ScopeRecords {
                         scalar_subquery_affinities: records.scalar_subquery_affinities.clone(),
-                        join_condition_hidden_tables: Vec::new(),
                     })
                 }),
         }
@@ -2323,33 +2317,6 @@ impl TableReferences {
             .iter()
             .find(|(id, _)| *id == subquery_id)
             .map(|(_, affinity)| *affinity)
-    }
-
-    /// Record that the ON condition of the join with `right_table` cannot name `hidden`.
-    pub(super) fn hide_tables_from_join_condition(
-        &mut self,
-        right_table: TableInternalId,
-        hidden: Vec<TableInternalId>,
-    ) {
-        self.records_mut()
-            .join_condition_hidden_tables
-            .push((right_table, hidden));
-    }
-
-    /// The tables that a WHERE term from `origin` cannot name.
-    pub(super) fn tables_hidden_from_term(&self, origin: WhereTermOrigin) -> &[TableInternalId] {
-        let WhereTermOrigin::Join(join) = origin else {
-            return &[];
-        };
-        self.records
-            .as_deref()
-            .and_then(|records| {
-                records
-                    .join_condition_hidden_tables
-                    .iter()
-                    .find(|(id, _)| *id == join.right_table())
-            })
-            .map_or(&[], |(_, hidden)| hidden)
     }
 
     /// The rare records, made if the references have none, for an insert.
@@ -2719,10 +2686,6 @@ impl TableReferences {
                 take_or_append(
                     &mut own.scalar_subquery_affinities,
                     std::mem::take(&mut records.scalar_subquery_affinities),
-                );
-                take_or_append(
-                    &mut own.join_condition_hidden_tables,
-                    std::mem::take(&mut records.join_condition_hidden_tables),
                 );
             } else {
                 self.records = Some(records);

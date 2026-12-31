@@ -248,6 +248,7 @@ fn cast_to_domain(connection: &Connection, domain: Oid) -> Result<ast::Expr> {
             modifier: ast::TypeMod(typmod),
         },
         collation: ast::CollationId(collation),
+        untyped_use: None,
     }));
     Ok(ast::Expr::Typed(Box::new(ast::Typed::CoerceToDomain {
         arg: value,
