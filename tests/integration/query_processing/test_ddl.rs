@@ -62,6 +62,169 @@ fn test_fail_drop_partial_index_column(tmp_db: TempDatabase) -> anyhow::Result<(
     Ok(())
 }
 
+#[turso_macros::test(mvcc)]
+fn test_drop_column_refused_by_a_temp_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE TEMP VIEW v AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_column_refused_by_a_view_in_a_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE VIEW v AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_column_of_an_attached_table_refused_by_a_temp_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "ATTACH ':memory:' AS aux;
+         CREATE TABLE aux.t(a, b);
+         INSERT INTO aux.t VALUES (1, 2);
+         CREATE TEMP VIEW v AS SELECT b FROM aux.t;",
+        "aux.t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_column_of_a_temp_table_refused_by_a_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TEMP TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE TEMP VIEW v AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+/// Runs `setup`, which creates the table `table` with the row (1, 2) and a view `v` that reads
+/// its column b. Then, in a transaction, a DROP COLUMN b that the view refuses, an UPDATE and
+/// the commit. As in SQLite, the error rolls back only the statement, and the connection keeps
+/// the table as it was, so the next statements and the commit work. Before, the connection kept
+/// the schema after the drop in memory, and each later statement failed with "Database schema
+/// changed".
+fn check_drop_column_refused_by_a_view_in_a_transaction(
+    tmp_db: &TempDatabase,
+    setup: &str,
+    table: &str,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(setup)?;
+    conn.execute("BEGIN")?;
+    assert_that!(conn.execute(format!("ALTER TABLE {table} DROP COLUMN b"))).is_err();
+    conn.execute(format!("UPDATE {table} SET a = a + 10"))?;
+    conn.execute("COMMIT")?;
+    let rows: Vec<(i64, i64)> = conn.exec_rows(&format!("SELECT * FROM {table}"));
+    assert_eq!(rows, vec![(11, 2)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT * FROM v");
+    assert_eq!(rows, vec![(2,)]);
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn test_rename_column_of_a_temp_table_refused_by_a_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_rename_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TEMP TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE TEMP TABLE x(y);
+         CREATE TEMP VIEW v AS SELECT b FROM t, x;
+         DROP TABLE x;
+         CREATE TEMP VIEW w AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_rename_column_of_an_attached_table_refused_by_a_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_rename_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "ATTACH ':memory:' AS aux;
+         CREATE TABLE aux.t(a, b);
+         INSERT INTO aux.t VALUES (1, 2);
+         CREATE TABLE aux.x(y);
+         CREATE VIEW aux.v AS SELECT b FROM t, x;
+         DROP TABLE aux.x;
+         CREATE TEMP VIEW w AS SELECT b FROM aux.t;",
+        "aux.t",
+    )
+}
+
+/// A refused RENAME COLUMN of an attached table puts back the schema of the attached database
+/// also when the connection has no temp database. Before, it put back the schema of temp too,
+/// which does not exist then, and the process panicked.
+#[turso_macros::test(mvcc)]
+fn test_rename_column_of_an_attached_table_refused_without_a_temp_database(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "ATTACH ':memory:' AS aux;
+         CREATE TABLE aux.t(a, b);
+         INSERT INTO aux.t VALUES (1, 2);
+         CREATE TABLE aux.x(y);
+         CREATE VIEW aux.v AS SELECT b FROM t, x;
+         DROP TABLE aux.x;",
+    )?;
+    assert_that!(conn.execute("ALTER TABLE aux.t RENAME COLUMN b TO c")).is_err();
+    conn.execute("BEGIN")?;
+    assert_that!(conn.execute("ALTER TABLE aux.t RENAME COLUMN b TO c")).is_err();
+    conn.execute("UPDATE aux.t SET a = a + 10")?;
+    conn.execute("COMMIT")?;
+    let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM aux.t");
+    assert_eq!(rows, vec![(11, 2)]);
+    Ok(())
+}
+
+/// Runs `setup`, which creates the table `table` with the row (1, 2), a view in the database
+/// of the table that reads a table that no longer exists, and a TEMP view `w` that reads the
+/// column b of the table. Then, in a transaction, a RENAME COLUMN b that the first view refuses, an UPDATE
+/// and the commit. As in SQLite, the error rolls back only the statement, and the connection
+/// keeps the table and `w` as they were, so the next statements and the commit work. Before,
+/// the connection kept the schemas after the rename in memory, and each later statement
+/// failed with "Database schema changed".
+fn check_rename_column_refused_by_a_view_in_a_transaction(
+    tmp_db: &TempDatabase,
+    setup: &str,
+    table: &str,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(setup)?;
+    conn.execute("BEGIN")?;
+    assert_that!(conn.execute(format!("ALTER TABLE {table} RENAME COLUMN b TO c"))).is_err();
+    conn.execute(format!("UPDATE {table} SET a = a + 10"))?;
+    conn.execute("COMMIT")?;
+    let rows: Vec<(i64, i64)> = conn.exec_rows(&format!("SELECT a, b FROM {table}"));
+    assert_eq!(rows, vec![(11, 2)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT * FROM w");
+    assert_eq!(rows, vec![(2,)]);
+    let rows: Vec<(String,)> =
+        conn.exec_rows("SELECT sql FROM sqlite_temp_schema WHERE name = 'w'");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].0.contains("SELECT b FROM"), "{}", rows[0].0);
+    Ok(())
+}
+
 #[test]
 fn test_drop_sqlite_created_mixed_case_index() -> anyhow::Result<()> {
     for drop_sql in [

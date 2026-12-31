@@ -80,6 +80,7 @@ fn rename_column_rewrites_a_view_against_the_table_of_its_namespace() {
         "main",
         "b",
         "x",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -104,6 +105,7 @@ fn test_rewrite_view_sql_select_table_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -125,6 +127,7 @@ fn test_rewrite_view_sql_sub_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -146,6 +149,7 @@ fn test_rewrite_view_sql_table_call_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -167,6 +171,7 @@ fn test_rewrite_view_sql_compound_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -190,6 +195,7 @@ fn test_rewrite_view_sql_cte_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -220,6 +226,7 @@ fn test_rewrite_view_sql_cte_branch_with_explicit_columns() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -343,6 +350,7 @@ fn test_rewrite_view_sql_join_on_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -369,6 +377,7 @@ fn test_rewrite_view_sql_join_using_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap_err();
     assert!(
@@ -391,6 +400,7 @@ fn test_rewrite_view_sql_group_by_having_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -418,6 +428,7 @@ fn test_rewrite_view_sql_window_clause_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
@@ -439,7 +450,10 @@ fn test_rewrite_view_sql_window_clause_branch() {
 #[test]
 fn test_rewrite_view_sql_limit_offset_branch() {
     let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT a FROM t LIMIT b OFFSET b";
+    // As in SQLite, LIMIT and OFFSET name no column of their SELECT, but a
+    // subquery in them names the columns of its own FROM clause.
+    let view_sql =
+        "CREATE VIEW v AS SELECT a FROM t LIMIT (SELECT b FROM t) OFFSET (SELECT b - 2 FROM t)";
 
     let rewritten = rewrite_view_sql_for_column_rename(
         &turso_sqlite::SqliteDialect,
@@ -450,14 +464,21 @@ fn test_rewrite_view_sql_limit_offset_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");
 
-    assert!(!rewritten.sql.contains("LIMIT b"), "{}", rewritten.sql);
-    assert!(!rewritten.sql.contains("OFFSET b"), "{}", rewritten.sql);
-    assert!(rewritten.sql.contains("LIMIT c"), "{}", rewritten.sql);
-    assert!(rewritten.sql.contains("OFFSET c"), "{}", rewritten.sql);
+    assert!(
+        rewritten.sql.contains("LIMIT (SELECT c FROM t)"),
+        "{}",
+        rewritten.sql
+    );
+    assert!(
+        rewritten.sql.contains("OFFSET (SELECT c - 2 FROM t)"),
+        "{}",
+        rewritten.sql
+    );
 }
 
 #[test]
@@ -474,6 +495,7 @@ fn test_rewrite_view_sql_values_branch() {
         "main",
         "b",
         "c",
+        true,
     )
     .unwrap()
     .expect("view should be rewritten");

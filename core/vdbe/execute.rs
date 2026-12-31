@@ -16110,6 +16110,7 @@ pub(super) fn op_drop_column(
         table,
         column_index,
         stored_definition,
+        schema_version,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -16127,12 +16128,45 @@ pub(super) fn op_drop_column(
             .clone()
     });
 
-    conn.with_schema(*db, |schema| -> crate::Result<()> {
-        for index in schema.indices_including_backing(*namespace, &normalized_table_name) {
+    // A refused drop puts back the schema in memory. In a transaction, the error rolls back
+    // only this statement, which puts back the cookie on disk but not the schema in memory,
+    // and each later statement would then fail with "Database schema changed".
+    let schema_before = conn.database_schema(*db);
+    let dropped = drop_column_from_schema(
+        &conn,
+        *db,
+        *namespace,
+        &normalized_table_name,
+        *column_index,
+        &column_name,
+        stored_definition,
+    );
+    if let Err(error) = dropped {
+        restore_schema_of_refused_change(&conn, *db, &schema_before, *schema_version)?;
+        return Err(error.into());
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Drops column `column_index`, named `column_name`, of `table` in the schema of database `db`
+/// in memory, and refuses the drop when an index or a view reads the column.
+fn drop_column_from_schema(
+    conn: &Arc<Connection>,
+    db: usize,
+    namespace: NamespaceId,
+    table: &str,
+    column_index: usize,
+    column_name: &str,
+    stored_definition: &crate::schema::stored_text::StoredDefinition,
+) -> crate::Result<()> {
+    conn.with_schema(db, |schema| -> crate::Result<()> {
+        for index in schema.indices_including_backing(namespace, table) {
             if index
                 .columns
                 .iter()
-                .any(|column| column.pos_in_table == *column_index)
+                .any(|column| column.pos_in_table == column_index)
             {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": indexed"
@@ -16142,23 +16176,33 @@ pub(super) fn op_drop_column(
         Ok(())
     })?;
 
+    // As in SQLite, the check after the drop also reads the TEMP views, since
+    // a TEMP view can read a table of each database. A TEMP view that fails
+    // before the drop does not stop it, so the check reads only those that
+    // work now.
+    let temp_views = if db == crate::TEMP_DB_ID {
+        Vec::new()
+    } else {
+        temp_views_that_prepare(conn)
+    };
+
     let dialect = conn.dialect();
-    conn.with_database_schema_mut(*db, |schema| {
+    conn.with_database_schema_mut(db, |schema| {
         schema.alter_table(
-            *namespace,
-            &normalized_table_name,
+            namespace,
+            table,
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
                 btree.stored_definition.clone_from(stored_definition);
-                btree.columns_mut().remove(*column_index);
+                btree.columns_mut().remove(column_index);
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
                     c.column.as_ref().is_none_or(|col| {
-                        !crate::schema::ident::same(connection.ident_rules(), col, &column_name)
+                        !crate::schema::ident::same(conn.ident_rules(), col, column_name)
                     })
                 });
-                btree.drop_foreign_keys_of_column(&column_name);
+                btree.drop_foreign_keys_of_column(column_name);
 
                 // Shift left pos_in_table in all indexes to account for the dropped column.
                 // For example, if the dropped column had index 2, then anything that was
@@ -16168,7 +16212,7 @@ pub(super) fn op_drop_column(
                     let index = Arc::make_mut(index);
                     for index_column in index.columns.iter_mut() {
                         if index_column.pos_in_table != EXPR_INDEX_SENTINEL
-                            && index_column.pos_in_table > *column_index
+                            && index_column.pos_in_table > column_index
                         {
                             index_column.pos_in_table -= 1;
                         }
@@ -16179,44 +16223,95 @@ pub(super) fn op_drop_column(
         )
     })??;
 
-    conn.with_schema(*db, |schema| -> crate::Result<()> {
+    conn.with_schema(db, |schema| -> crate::Result<()> {
         let dropped = format!(
             "column {column_name} of table {}",
-            conn.dialect().relation_name_in_messages(
-                &conn,
-                schema,
-                *namespace,
-                &normalized_table_name
-            )
+            conn.dialect()
+                .relation_name_in_messages(conn, schema, namespace, table)
         );
         conn.check_views(|| -> crate::Result<()> {
-            let dependents = views_broken_by_dropped_column(
-                &conn,
-                schema,
-                *db,
-                *namespace,
-                &normalized_table_name,
-                &dropped,
-            );
+            let dependents =
+                views_broken_by_dropped_column(conn, schema, db, namespace, table, &dropped);
             if !dependents.is_empty() {
                 return Err(LimboError::dependent_objects(dropped, dependents));
             }
-            for (view_name, view) in schema.views(*namespace) {
-                let view_select_sql =
-                    select_from_view_sql(&conn, *db, schema, *namespace, view_name);
-                let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                    LimboError::ParseError(format!(
-                        "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                        column_name, view.sql,
-                    ))
-                })?;
-            }
-            Ok(())
+            refuse_drop_that_breaks_views(conn, db, schema, namespace, None, column_name)
         })
     })?;
 
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    if !temp_views.is_empty() {
+        let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
+        conn.with_schema(crate::TEMP_DB_ID, |schema| {
+            conn.check_views(|| {
+                refuse_drop_that_breaks_views(
+                    conn,
+                    crate::TEMP_DB_ID,
+                    schema,
+                    temp.id,
+                    Some(temp_views.as_slice()),
+                    column_name,
+                )
+            })
+        })?;
+    }
+    Ok(())
+}
+
+/// The names of the TEMP views of `conn` that can be read now.
+fn temp_views_that_prepare(conn: &Arc<Connection>) -> Vec<String> {
+    let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
+    conn.with_schema(crate::TEMP_DB_ID, |schema| {
+        conn.check_views(|| {
+            schema
+                .views(temp.id)
+                .filter(|(view_name, _)| {
+                    let view_select_sql =
+                        select_from_view_sql(conn, crate::TEMP_DB_ID, schema, temp.id, view_name);
+                    conn.prepare_sqlite(view_select_sql.as_str()).is_ok()
+                })
+                .map(|(view_name, _)| view_name.to_string())
+                .collect()
+        })
+    })
+}
+
+/// Prepares each view of `namespace` in database `db`, or only those that `views` names when
+/// it is given, and refuses the drop of column `column_name` when one of them fails.
+fn refuse_drop_that_breaks_views(
+    conn: &Arc<Connection>,
+    db: usize,
+    schema: &crate::schema::Schema,
+    namespace: NamespaceId,
+    views: Option<&[String]>,
+    column_name: &str,
+) -> crate::Result<()> {
+    for (view_name, view) in schema.views(namespace) {
+        if views.is_some_and(|names| !names.iter().any(|name| name == view_name)) {
+            continue;
+        }
+        let view_select_sql = select_from_view_sql(conn, db, schema, namespace, view_name);
+        let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
+            LimboError::ParseError(format!(
+                "cannot drop column \"{column_name}\": referenced in VIEW {view_name}: {}. {e}",
+                view.sql,
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Puts back `before` as the schema of database `db` after a refused change, with
+/// `schema_version`: SetCookie gave the schema the version of the change, and the rollback
+/// of the statement puts back the old cookie on disk.
+fn restore_schema_of_refused_change(
+    conn: &Arc<Connection>,
+    db: usize,
+    before: &crate::schema::Schema,
+    schema_version: u32,
+) -> crate::Result<()> {
+    let mut schema = before.try_clone()?;
+    schema.schema_version = schema_version;
+    conn.with_database_schema_mut(db, |current| *current = schema)
 }
 
 /// A description of each view that the dialect says depends on `table` of
@@ -16338,6 +16433,41 @@ pub(super) fn op_alter_column(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AlterColumn { data }, insn);
+    let conn = connection.clone();
+    // A change that fails puts back the schemas in memory: those of the database of the
+    // table, and of temp, whose views and triggers can read the table, when the connection has
+    // a temp database. In a transaction, the error rolls back only this statement, which puts
+    // back the cookie on disk but not the schemas in memory, and each later statement would
+    // then fail with "Database schema changed".
+    let schemas_before: Vec<(usize, Arc<Schema>)> = std::iter::once(data.db)
+        .chain(
+            (data.db != crate::TEMP_DB_ID && conn.has_temp_database()).then_some(crate::TEMP_DB_ID),
+        )
+        .map(|db| (db, conn.database_schema(db)))
+        .collect();
+    if let Err(error) = alter_column_in_schemas(&conn, data.as_ref()) {
+        for (db, before) in &schemas_before {
+            // SetCookie gave each schema whose cookie the statement sets the version of the
+            // change.
+            let schema_version = if *db == data.db {
+                data.schema_version
+            } else {
+                data.temp_schema_version.unwrap_or(before.schema_version)
+            };
+            restore_schema_of_refused_change(&conn, *db, before, schema_version)?;
+        }
+        return Err(error.into());
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Applies the change of `data`, an AlterColumn instruction, to the schemas in memory: to the
+/// table, and for a rename, to the triggers and views that read the column. Refuses a rename
+/// that leaves a view of an attached or TEMP database that cannot be prepared.
+fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> crate::Result<()> {
+    let connection = conn;
     let AlterColumnData {
         db,
         namespace,
@@ -16347,9 +16477,9 @@ pub(super) fn op_alter_column(
         rename,
         rewritten_triggers,
         renamed_index_methods,
-    } = data.as_ref();
-
-    let conn = connection.clone();
+        schema_version: _,
+        temp_schema_version: _,
+    } = data;
 
     let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
     // Use the connection's search order, as the statement did when it checked the column.
@@ -16393,7 +16523,7 @@ pub(super) fn op_alter_column(
         // The views of `view_namespace`, a namespace of the database
         // `view_database`, that the rename changes. As in SQLite, a TEMP
         // view finds a table without a database qualifier in temp, else in
-        // main.
+        // main, else in the first attached database that has it.
         let rewrite_views_of = |view_namespace: NamespaceRef, view_database: &str| {
             conn.with_schema(
                 view_namespace.database_id,
@@ -16408,15 +16538,17 @@ pub(super) fn op_alter_column(
                             &target_db_name,
                             &old_column_name,
                             &new_name,
+                            conn.get_dqs_dml(),
                         )?
                         .into_iter()
                         .map(|(view_name, rewritten)| (view_namespace, view_name, rewritten))
                         .collect())
                     };
                     if view_namespace.database_id == crate::TEMP_DB_ID {
+                        let attached = conn.attached_schemas();
                         conn.with_schema(crate::MAIN_DB_ID, |main| {
                             let temp_views = ViewBodyColumns::default();
-                            rewrite(SourceSchemas::temp_then_main(schema, main, &temp_views))
+                            rewrite(SourceSchemas::of_temp(schema, main, &attached, &temp_views))
                         })
                     } else {
                         rewrite(SourceSchemas::of(schema))
@@ -16458,6 +16590,13 @@ pub(super) fn op_alter_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
+                // A name of the row id in double quotes is no string when the table has a
+                // row id, see [rename_identifiers].
+                let row_id_names: &[&str] = if btree.has_rowid {
+                    dialect.facts().names.row_id_names
+                } else {
+                    &[]
+                };
                 // Rename the key column before columns_mut(), whose drop rebuilds the
                 // WITHOUT ROWID key order from primary_key_columns by name.
                 for (pk_name, _ord) in &mut btree.primary_key_columns {
@@ -16470,6 +16609,8 @@ pub(super) fn op_alter_column(
                     }
                 }
 
+                // SQLite reads no row id in a generated column or an index
+                // expression.
                 for column in btree.columns_mut().iter_mut() {
                     if let Some(expr) = column.generated_expr_mut() {
                         rename_identifiers(
@@ -16477,6 +16618,7 @@ pub(super) fn op_alter_column(
                             expr,
                             &old_column_name,
                             &new_name,
+                            &[],
                         );
                     }
                 }
@@ -16507,6 +16649,7 @@ pub(super) fn op_alter_column(
                                 expr.as_mut(),
                                 &old_column_name,
                                 &new_name,
+                                &[],
                             );
                             if ic.pos_in_table == crate::schema::EXPR_INDEX_SENTINEL {
                                 ic.name = expr.to_string();
@@ -16531,6 +16674,7 @@ pub(super) fn op_alter_column(
                             wc,
                             &old_column_name,
                             &new_name,
+                            row_id_names,
                         );
                     }
                     if let Some((_, attachment)) = renamed_index_methods
@@ -16551,6 +16695,7 @@ pub(super) fn op_alter_column(
                         &mut check.expr,
                         &old_column_name,
                         &new_name,
+                        row_id_names,
                     );
                     // The captured source text no longer matches the rewritten
                     // expression.
@@ -16729,7 +16874,7 @@ pub(super) fn op_alter_column(
                 conn.check_views(|| -> crate::Result<()> {
                     for (view_name, view) in schema.views(NamespaceId::ROOT) {
                         let view_select_sql =
-                            select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
+                            select_from_view_sql(conn, *db, schema, NamespaceId::ROOT, view_name);
                         let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
                             LimboError::ParseError(format!(
                             "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
@@ -16743,8 +16888,7 @@ pub(super) fn op_alter_column(
         }
     }
 
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    Ok(())
 }
 
 fn replace_trigger_sql(

@@ -2764,6 +2764,46 @@ expect error {
     error in trigger g: no such table: q
 }
 
+# As in SQLite, the error names the database of the missing table: the
+# database of a trigger outside temp, whose names SQLite reads in that
+# database. A TEMP trigger reads its names in all databases, so its error
+# names only the table.
+test alter-table-refuses-trigger-that-reads-a-dropped-table-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 IN q; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such table: main.q
+}
+
+test alter-table-rename-to-refuses-trigger-that-reads-a-dropped-table-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 IN q; END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME TO t2;
+}
+expect error {
+    error in trigger g: no such table: main.q
+}
+
+test alter-table-rename-column-refuses-trigger-that-reads-a-dropped-table-in-from {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT * FROM q; END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g: no such table: main.q
+}
+
 # As in SQLite, DROP COLUMN checks the upsert of an INSERT of a trigger: its
 # conflict target and the SET and WHERE of its DO UPDATE. They read the
 # columns of the table of the INSERT, of the row `excluded`, and NEW and OLD.
@@ -2993,6 +3033,946 @@ test alter-table-drop-column-temp-trigger-select-surviving-column {
 }
 expect {
     2
+}
+
+# As in SQLite, DROP COLUMN reads the NEW and OLD references of a TEMP trigger
+# on the table, with or without a database name in its ON clause.
+test alter-table-drop-column-temp-trigger-on-the-table-reads-the-new-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.b
+}
+
+test alter-table-drop-column-temp-trigger-on-main-table-reads-the-new-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.b
+}
+
+# A TEMP table hides the table of main, so the TEMP trigger is on the TEMP
+# table, and the drop of the column of main does not stop at it.
+test alter-table-drop-column-of-main-ignores-temp-trigger-on-a-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE main.t DROP COLUMN b;
+    INSERT INTO main.t VALUES (7);
+    SELECT * FROM main.t;
+    SELECT count(*) FROM log;
+}
+expect {
+    7
+    0
+}
+
+# A TEMP trigger on `main.t` fires on the table of main, also when a TEMP
+# table `t` hides that table. So a rename or a drop of a column of main reads
+# the NEW references of the trigger with the columns of the table of main.
+test alter-table-temp-trigger-on-a-main-table-that-a-temp-table-hides {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(q);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT new.a; END;
+    ALTER TABLE main.t RENAME COLUMN a TO z;
+    ALTER TABLE main.t DROP COLUMN b;
+    INSERT INTO main.t VALUES (1);
+    SELECT * FROM main.t;
+}
+expect {
+    1
+}
+
+# As in SQLite, the check finds the table of a TEMP trigger by the name in its
+# ON clause when ALTER TABLE runs. A TEMP table made after the trigger hides
+# the table of main, so the check reads `new.a` with the TEMP table.
+test alter-table-drop-column-of-main-with-a-temp-table-made-after-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT new.a; END;
+    CREATE TEMP TABLE t(a, c);
+    ALTER TABLE main.t DROP COLUMN a;
+    SELECT * FROM main.t;
+}
+expect {
+    2
+}
+
+test alter-table-drop-column-of-a-temp-table-made-after-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT new.a; END;
+    CREATE TEMP TABLE t(a, c);
+    ALTER TABLE temp.t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.a
+}
+
+# A TEMP trigger on a table of main names a column of the table only with NEW
+# or OLD, as in SQLite, so a bare name stops the drop.
+test alter-table-drop-column-temp-trigger-with-a-bare-column-name {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT a; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: a
+}
+
+# The check reads the WHEN clause of a TEMP trigger on a table of main as the
+# other clauses of a trigger, as SQLite does. So a column of a view or of a
+# table-valued function there does not stop the drop.
+test alter-table-drop-column-temp-trigger-when-reads-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM u;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT count(c) FROM v) >= 0 BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+test alter-table-drop-column-temp-trigger-when-reads-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT value FROM json_each('[1]')) = 1 BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (6);
+    SELECT * FROM log;
+}
+expect {
+    6
+}
+
+# A name of the dropped column in a subquery of that WHEN clause stops the
+# drop, as in SQLite, also next to a column of a table-valued function.
+test alter-table-drop-column-temp-trigger-when-subquery-reads-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT max(b) FROM t) > 0 BEGIN INSERT INTO log VALUES (1); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-temp-trigger-when-reads-the-column-and-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN (SELECT value FROM json_each('[1]')) + (SELECT max(b) FROM t) > 0 BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# The check reads the WHEN clause of such a TEMP trigger with the rules of the
+# other clauses. So a result alias, a table-valued function that reads a
+# column of its query and a subquery in FROM that reads a column of the query
+# around it do not stop the drop or the rename, as in SQLite.
+test alter-table-drop-column-temp-trigger-when-subquery-reads-result-aliases {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t
+        WHEN new.a > (SELECT k + 1 AS m FROM u ORDER BY m LIMIT 1)
+        AND (SELECT count(*) AS n FROM u HAVING n > 0) > 0
+        AND (SELECT max(j.value) FROM u, json_each(k) AS j) > 0
+        AND (SELECT (SELECT y FROM (SELECT k AS y)) FROM u LIMIT 1) > 0
+        AND (SELECT k AS m FROM u UNION SELECT 0 ORDER BY m DESC LIMIT 1) > 0
+        AND EXISTS (SELECT u.k AS m FROM u JOIN u AS w ON m = w.k)
+    BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t RENAME COLUMN b TO d;
+    INSERT INTO t VALUES (5, 6);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+test alter-table-drop-column-temp-trigger-when-alias-of-the-dropped-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN new.a > (SELECT new.b AS m FROM u ORDER BY m) BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.b
+}
+
+test alter-table-drop-column-temp-trigger-when-groups-by-an-aggregate-alias {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON u WHEN EXISTS (SELECT sum(a) AS b FROM t GROUP BY b) BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: aggregate functions are not allowed in the GROUP BY clause
+}
+
+test alter-table-drop-column-temp-trigger-when-with-a-using-clause-of-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f WHEN (SELECT m FROM k JOIN t USING (a)) IS NULL BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: cannot join using column a - column not present in both tables
+}
+
+# As in SQLite, the check of a trigger reads a name in double quotes that names
+# no column as the trigger reads it when it runs: as a string when
+# double-quoted strings are on, else as an error. SQLite resolves the names of
+# the checks before and after the change with the setting of the connection.
+setup dqs_dml_on {
+    .dbconfig dqs_dml on
+}
+
+setup dqs_dml_off {
+    .dbconfig dqs_dml off
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-drop-column-temp-trigger-when-with-a-string-in-double-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN new.a = "str" BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES ('str');
+    INSERT INTO t VALUES ('other');
+    SELECT x FROM log;
+}
+expect {
+    str
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-drop-column-of-another-table-with-a-string-in-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, y);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN new.a = "str" BEGIN SELECT 1; END;
+    ALTER TABLE u DROP COLUMN y;
+    SELECT name FROM pragma_table_info('u');
+}
+expect {
+    x
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-drop-column-trigger-body-with-a-string-in-double-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES ("str"); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT x FROM log;
+}
+expect {
+    str
+}
+
+# So a name of the dropped column in double quotes becomes a string after the
+# drop, as in SQLite.
+@backend cli
+@setup dqs_dml_on
+test alter-table-drop-column-trigger-reads-the-column-in-double-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT "b" FROM t; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT x FROM log;
+}
+expect {
+    b
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-temp-trigger-with-a-string-in-double-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN new.a = "str" BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO t VALUES ('str', 5);
+    SELECT x FROM log;
+}
+expect {
+    5
+}
+
+# A name in double quotes that no FROM item has is a string when the trigger
+# runs, so RENAME COLUMN keeps it, as SQLite does. A name in double quotes
+# that a FROM item has names the column, and gets the new name.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-in-double-quotes-of-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES ("b");
+      INSERT INTO log SELECT "b" FROM t WHERE a = new.a;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO t VALUES (1, 2);
+    SELECT x FROM log;
+}
+expect {
+    b
+    2
+}
+
+# Before RENAME COLUMN, SQLite writes each name in double quotes that is a
+# string with single quotes (renameFixQuotes). So a string with the new name
+# of the column stays a string, and the renamed column does not read it.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-with-the-new-name-in-double-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TABLE l(k);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT "c" FROM t; END;
+    CREATE VIEW v AS SELECT "c" AS s FROM t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO l VALUES (1);
+    SELECT x FROM log;
+    SELECT s FROM v;
+    SELECT sql FROM sqlite_schema WHERE name IN ('g', 'v') ORDER BY name;
+}
+expect {
+    c
+    c
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT 'c' FROM t; END
+    CREATE VIEW v AS SELECT 'c' AS s FROM t
+}
+
+# LIMIT and OFFSET name no column, and outside its subqueries a WHEN clause
+# names a column only with NEW or OLD. So a name in double quotes there is a
+# string, which the rename writes with single quotes, as SQLite does.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-writes-strings-of-limit-offset-and-when-in-single-quotes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT a FROM t LIMIT "b";
+    CREATE TRIGGER g AFTER INSERT ON t WHEN "b" = 'b' BEGIN INSERT INTO log SELECT new.b FROM t LIMIT "1" OFFSET "0"; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO t VALUES (3, 4);
+    SELECT x FROM log;
+    SELECT sql FROM sqlite_schema WHERE name IN ('g', 'v') ORDER BY name;
+}
+expect {
+    4
+    CREATE TRIGGER g AFTER INSERT ON t WHEN 'b' = 'b' BEGIN INSERT INTO log SELECT new.c FROM t LIMIT '1' OFFSET '0'; END
+    CREATE VIEW v AS SELECT a FROM t LIMIT 'b'
+}
+
+# A name of a row id in double quotes, as "rowid" or "oid" of a table, names
+# the row id, so it is no string. SQLite keeps it, and after the rename it
+# names the renamed column.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-to-a-name-of-a-row-id-keeps-it-in-a-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (8, 2), (9, 1);
+    CREATE TABLE l(x);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN DELETE FROM t WHERE "rowid" = 1; END;
+    ALTER TABLE t RENAME COLUMN b TO rowid;
+    INSERT INTO l VALUES (0);
+    SELECT a, "rowid" FROM t;
+    SELECT sql FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    8|2
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN DELETE FROM t WHERE "rowid" = 1; END
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-to-a-name-of-a-row-id-keeps-it-in-a-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (8, 2), (9, 1);
+    CREATE VIEW v AS SELECT a, "oid" FROM t;
+    SELECT * FROM v;
+    ALTER TABLE t RENAME COLUMN b TO oid;
+    SELECT * FROM v;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    8|1
+    9|2
+    8|2
+    9|1
+    CREATE VIEW v AS SELECT a, "oid" FROM t
+}
+
+# As in SQLite, ORDER BY and GROUP BY name no FROM item of a SELECT around
+# their SELECT. So a name in double quotes there that no FROM item of its
+# SELECT has is a string, which the rename keeps.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-in-order-by-and-group-by-of-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    CREATE TABLE lg(x, y);
+    INSERT INTO u VALUES (5);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO lg SELECT (SELECT d FROM u ORDER BY "b"), (SELECT max(d) FROM u GROUP BY "b") FROM t; END;
+    CREATE VIEW v AS SELECT (SELECT d FROM u ORDER BY "b") AS x, (SELECT max(d) FROM u GROUP BY "b") AS y FROM t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO t VALUES (1, 2);
+    SELECT x, y FROM lg;
+    SELECT x, y FROM v;
+}
+expect {
+    5|5
+    5|5
+}
+
+# A string with the new name in ORDER BY or GROUP BY of a subquery stays a
+# string, also when a FROM item of a SELECT around it has a column with that
+# name.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-with-the-new-name-in-order-by-and-group-by-of-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    INSERT INTO t VALUES (1, 'b'), (2, 'x');
+    INSERT INTO u VALUES (0);
+    CREATE VIEW v AS SELECT (SELECT max(a) FROM t GROUP BY "c") AS m FROM u;
+    CREATE VIEW w AS SELECT (SELECT a FROM t ORDER BY "c" DESC, a) AS m FROM u;
+    SELECT m FROM v;
+    SELECT m FROM w;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT m FROM v;
+    SELECT m FROM w;
+}
+expect {
+    2
+    1
+    2
+    1
+}
+
+# A subquery that reads a CTE reads the SELECT of the CTE in place of the
+# CTE, so a name there can also name a FROM item of a SELECT around that
+# subquery, as the renamed table. So a string with the new name in a CTE
+# stays a string.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-with-the-new-name-in-a-cte {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    CREATE TABLE lg(x, y);
+    INSERT INTO t VALUES (1, 'b'), (2, 'x');
+    INSERT INTO u VALUES (0);
+    CREATE VIEW v AS WITH k AS (SELECT "c" FROM u) SELECT b IN k AS m, (SELECT * FROM k) AS n FROM t;
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO lg WITH k AS (SELECT "c" FROM u) SELECT b IN k, (SELECT * FROM k) FROM t; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT m, n FROM v;
+    INSERT INTO u VALUES (1);
+    SELECT x, y FROM lg;
+}
+expect {
+    0|c
+    0|c
+    0|c
+    0|c
+}
+
+# SQLite writes each string with the new name with single quotes in each
+# view, also in a view that does not read the table: such a view can be a
+# subquery of another view, of a trigger or of a statement that reads it.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-writes-a-string-of-a-view-that-does-not-read-the-table {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(d);
+    INSERT INTO u VALUES (5);
+    CREATE TABLE l(k);
+    CREATE TABLE log(x);
+    CREATE VIEW w AS SELECT "c" AS z FROM u;
+    CREATE VIEW v AS SELECT (SELECT z FROM w) AS m FROM t;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT (SELECT z FROM w) FROM t; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT m FROM v;
+    SELECT (SELECT z FROM w) FROM t;
+    INSERT INTO l VALUES (0);
+    SELECT x FROM log;
+    SELECT sql FROM sqlite_schema WHERE name = 'w';
+}
+expect {
+    c
+    c
+    c
+    CREATE VIEW w AS SELECT 'c' AS z FROM u
+}
+
+# A name of a row id in double quotes names the row id of the table, also
+# in a view that does not read the renamed table, so the rename keeps it.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-to-a-name-of-a-row-id-keeps-it-in-a-cte {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    INSERT INTO u VALUES ('x'), ('y');
+    CREATE VIEW v AS WITH k AS (SELECT "oid" AS i, d FROM u) SELECT i, d FROM k;
+    CREATE VIEW w AS SELECT "oid", d FROM u;
+    ALTER TABLE t RENAME COLUMN b TO oid;
+    SELECT * FROM v;
+    SELECT * FROM w;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v', 'w') ORDER BY name;
+}
+expect {
+    1|x
+    2|y
+    1|x
+    2|y
+    CREATE VIEW v AS WITH k AS (SELECT "oid" AS i, d FROM u) SELECT i, d FROM k
+    CREATE VIEW w AS SELECT "oid", d FROM u
+}
+
+# A FROM subquery or a CTE without a column list names a result column without
+# an alias by its text, so `"c"` of `SELECT "c" FROM u` is the column c. When the
+# rename writes such a column as the string 'c', the column takes the name 'c', as
+# in SQLite, which writes no alias. A name that read the column then names no
+# column, and the rename fails, as it does in SQLite. (SQLite writes each string
+# in single quotes, so it refuses each RENAME COLUMN while a view or a trigger
+# names such a column. Turso writes only the strings with the new name, the only
+# strings that the rename can give another meaning, so it refuses only a rename
+# to the name of the column.)
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-refuses-a-name-of-a-string-column-of-a-cte {
+    CREATE TABLE t(p);
+    CREATE TABLE u(a, b);
+    CREATE VIEW v AS WITH k AS (SELECT "c" FROM u) SELECT c FROM k;
+    ALTER TABLE t RENAME COLUMN p TO c;
+}
+expect error {
+    error in view v.*no such column: c
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-refuses-a-name-of-a-string-column-of-a-subquery-of-a-trigger {
+    CREATE TABLE t(p);
+    CREATE TABLE u(a, b);
+    CREATE TABLE lg(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO lg SELECT c FROM (SELECT "c" FROM u); END;
+    ALTER TABLE t RENAME COLUMN p TO c;
+}
+expect error {
+    error in trigger g.*no such column: c
+}
+
+# Before the rename, the column `"c"` of the subquery hides no name `b`, so `b`
+# reads `t.b`. After the rename, the name `c` of `t.b` still reads `t.c`, because
+# the column of the string has the name 'c'.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-reads-the-renamed-column-past-a-string-column-of-a-subquery {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 5);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (9);
+    CREATE VIEW v AS SELECT (SELECT b FROM (SELECT "c" FROM u)) FROM t;
+    CREATE VIEW w AS WITH k AS (SELECT "c" FROM u) SELECT (SELECT b FROM k) FROM t;
+    CREATE TABLE lg(y);
+    CREATE TABLE s(z);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO lg SELECT (SELECT b FROM (SELECT "c" FROM u)) FROM t; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT * FROM v;
+    SELECT * FROM w;
+    INSERT INTO s VALUES (1);
+    SELECT y FROM lg;
+}
+expect {
+    5
+    5
+    5
+}
+
+# In a compound SELECT, an ORDER BY term in double quotes that no SELECT has
+# as a column is a string, and it matches a result column that is the same
+# string. When a FROM item takes its name, the rename writes the term with
+# single quotes, as SQLite does, so that it still matches that column.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-of-a-compound-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 5);
+    CREATE TABLE w(x);
+    INSERT INTO w VALUES (3);
+    CREATE VIEW v1 AS SELECT "c" FROM t UNION SELECT 'a' ORDER BY "c";
+    CREATE VIEW v2 AS SELECT a, b FROM t UNION ALL SELECT "c", x FROM w ORDER BY "c" DESC;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT sql FROM sqlite_schema WHERE name = 'v1';
+}
+expect {
+    a
+    c
+    c|3
+    1|5
+    CREATE VIEW v1 AS SELECT 'c' FROM t UNION SELECT 'a' ORDER BY 'c'
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-of-a-compound-order-by-in-a-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 5);
+    CREATE TABLE w(x);
+    INSERT INTO w VALUES (3);
+    CREATE TABLE lg(y, z);
+    CREATE TABLE e(q);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT a, b FROM t UNION ALL SELECT "c", x FROM w ORDER BY "c" DESC; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO e VALUES (1);
+    SELECT y, z FROM lg;
+}
+expect {
+    c|3
+    1|5
+}
+
+# A string in double quotes inside an ORDER BY term of a compound SELECT, as
+# "c" in upper("c"), is a string too. The rename writes it with single quotes,
+# as it writes the same string of the result column, so that the term still
+# matches that column, as SQLite does.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-in-an-expression-of-a-compound-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 5);
+    CREATE VIEW v AS SELECT upper("c") FROM t UNION ALL SELECT 'a' ORDER BY upper("c");
+    CREATE TABLE lg(y);
+    CREATE TABLE e(q);
+    CREATE TRIGGER g AFTER INSERT ON e BEGIN INSERT INTO lg SELECT upper("c") FROM t UNION ALL SELECT 'a' ORDER BY upper("c"); END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT * FROM v;
+    INSERT INTO e VALUES (1);
+    SELECT y FROM lg;
+}
+expect {
+    C
+    a
+    C
+    a
+}
+
+# A name in double quotes that names no column of its table is a string in a
+# CHECK constraint, a generated column and the WHERE clause of an index too.
+# When a column takes the name, the rename writes the string with single
+# quotes, as SQLite does, so that the column does not read it. Before, the CHECK
+# refused the rows and the index missed a row.
+@backend cli
+@skip-if sqlite "the sqlite3 shell has double-quoted strings in DDL off, and the Turso shell has no setting for them"
+test alter-table-rename-column-keeps-a-string-of-a-check-an-index-and-a-generated-column {
+    CREATE TABLE t(a, b, CHECK(a <> "c"));
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE TABLE s(a, b);
+    INSERT INTO s VALUES ('c', 1), ('x', 2);
+    CREATE INDEX i ON s(a) WHERE a <> "c";
+    CREATE TABLE g(a, b, d AS (a || "c"));
+    INSERT INTO g(a, b) VALUES ('x', 1);
+    ALTER TABLE t RENAME COLUMN b TO c;
+    ALTER TABLE s RENAME COLUMN b TO c;
+    ALTER TABLE g RENAME COLUMN b TO c;
+    UPDATE t SET a = a;
+    SELECT * FROM t;
+    PRAGMA integrity_check;
+    SELECT a FROM s INDEXED BY i WHERE a <> 'c';
+    SELECT d FROM g;
+}
+expect {
+    1|1
+    2|2
+    ok
+    x
+    xc
+}
+
+# A name of the row id in double quotes, as "rowid" of a table with a row id,
+# names the row id and is no string. When a column takes the name, the rename
+# keeps the name in a CHECK constraint and in the WHERE clause of an index, as
+# SQLite does, and the name then reads the column. Before, the rename wrote
+# 'rowid', so the CHECK compared a string and accepted each row, and the index
+# missed a row.
+test alter-table-rename-column-to-rowid-keeps-the-name-in-a-check-and-an-index {
+    CREATE TABLE t(a, b, CHECK("rowid" > 5));
+    ALTER TABLE t RENAME COLUMN b TO rowid;
+    INSERT OR IGNORE INTO t(a, rowid) VALUES (3, 1), (4, 7);
+    SELECT a, rowid FROM t;
+    CREATE TABLE s(a, b);
+    INSERT INTO s VALUES (1, 1), (2, 2);
+    CREATE INDEX i ON s(a) WHERE "rowid" > 1;
+    ALTER TABLE s RENAME COLUMN b TO rowid;
+    PRAGMA integrity_check;
+}
+expect {
+    4|7
+    ok
+}
+
+# SQLite reads no row id in an index expression or a generated column, so a name
+# of the row id in double quotes there is a string. When a column takes the
+# name, the rename writes it as a string in single quotes, as SQLite does, so
+# that the index and the generated column keep their values. Before, the rename
+# kept "rowid", which then read the column: the index missed rows and the
+# generated column changed its value.
+@backend cli
+@skip-if sqlite "the sqlite3 shell has double-quoted strings in DDL off, and the Turso shell has no setting for them"
+test alter-table-rename-column-to-rowid-writes-the-name-in-an-index-expression-and-a-generated-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 5), (2, 7);
+    CREATE INDEX i ON t(a || "rowid");
+    CREATE TABLE w(a, b, g AS (a || "rowid"));
+    INSERT INTO w(a, b) VALUES (1, 5);
+    ALTER TABLE t RENAME COLUMN b TO rowid;
+    ALTER TABLE w RENAME COLUMN b TO rowid;
+    PRAGMA integrity_check;
+    SELECT a FROM t WHERE a || 'rowid' = '2rowid';
+    SELECT a, g FROM w;
+}
+expect {
+    ok
+    2
+    1|1rowid
+}
+
+# An ORDER BY term of a compound SELECT that names the row id in double quotes
+# names it in its SELECT, so it is no string either. The rename keeps it, as
+# SQLite does, so that it still matches its result column. Before, the rename
+# wrote 'rowid', and the view and the trigger failed: the term matched no
+# result column.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-to-rowid-keeps-a-compound-order-by-term {
+    CREATE TABLE w(a, b);
+    INSERT INTO w VALUES (5, 1);
+    CREATE VIEW v AS SELECT "rowid" AS z FROM w UNION SELECT 'a' ORDER BY "rowid";
+    CREATE TABLE lg(x);
+    CREATE TRIGGER g AFTER UPDATE ON w BEGIN INSERT INTO lg SELECT "rowid" FROM w UNION SELECT 'a' ORDER BY "rowid"; END;
+    ALTER TABLE w RENAME COLUMN b TO rowid;
+    SELECT * FROM v;
+    UPDATE w SET a = 6;
+    SELECT x FROM lg;
+}
+expect {
+    1
+    a
+    1
+    a
+}
+
+# SQLite writes a string column of a subquery with single quotes before it
+# looks up the names again, so a name that read the column names no column
+# then, also when another FROM item takes the new name in the rename. SQLite
+# refuses the rename. Before, the name read the renamed column.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-refuses-a-name-of-a-string-column-that-another-table-takes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    CREATE VIEW v AS SELECT c FROM (SELECT "c" FROM u), t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    error in view v.*no such column: c
+}
+
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-refuses-a-name-of-a-string-column-that-another-table-takes-in-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    CREATE TABLE lg(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO lg SELECT c FROM (SELECT "c" FROM u), t; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    error in trigger g.*no such column: c
+}
+
+# A name in double quotes of the outer SELECT that names such a column is a
+# string after the rename writes the column: SQLite reads the name again after
+# it writes the strings, and the column then has the name 'c'. So the view and
+# the trigger keep the strings, also when they do not read the renamed table.
+# Before, the rename refused them.
+@backend cli
+@setup dqs_dml_on
+test alter-table-rename-column-keeps-a-string-that-names-a-string-column-of-a-subquery {
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (1);
+    CREATE TABLE t(a, b);
+    CREATE TABLE lg(y);
+    CREATE TABLE s(z);
+    CREATE VIEW v AS SELECT "c" FROM (SELECT "c" FROM u);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO lg SELECT "c" FROM (SELECT "c" FROM u); END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT * FROM v;
+    INSERT INTO s VALUES (1);
+    SELECT y FROM lg;
+    SELECT sql FROM sqlite_schema WHERE name IN ('g', 'v') ORDER BY name;
+}
+expect {
+    c
+    c
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO lg SELECT "c" FROM (SELECT 'c' FROM u); END
+    CREATE VIEW v AS SELECT "c" FROM (SELECT 'c' FROM u)
+}
+
+# As in SQLite, DROP COLUMN also checks the TEMP views, since a TEMP view can
+# read a table of each database. The drop fails when a TEMP view then fails.
+test alter-table-drop-column-checks-temp-views {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT b FROM t;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    no such column: b
+}
+
+test alter-table-drop-column-checks-temp-views-of-an-attached-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b);
+    INSERT INTO aux.t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT b FROM aux.t;
+    ALTER TABLE aux.t DROP COLUMN b;
+}
+expect error {
+    no such column: b
+}
+
+test alter-table-drop-column-keeps-temp-views-that-still-work {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM v;
+}
+expect {
+    1
+}
+
+@backend cli
+@setup dqs_dml_off
+test alter-table-drop-column-temp-trigger-when-with-a-string-in-double-quotes-off {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t WHEN new.a = "str" BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: "str"
+}
+
+@backend cli
+@setup dqs_dml_off
+test alter-table-drop-column-trigger-reads-the-column-in-double-quotes-off {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT "b" FROM t; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: "b"
+}
+
+# A TEMP trigger finds a table without a database name in temp, then in main,
+# then in the attached databases, as in SQLite.
+test alter-table-drop-column-keeps-temp-trigger-on-an-attached-table {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x);
+    CREATE TABLE t1(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t0 BEGIN SELECT 1; END;
+    ALTER TABLE t1 DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t1');
+}
+expect {
+    a
+}
+
+test alter-table-rename-column-keeps-temp-trigger-on-an-attached-table {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x);
+    CREATE TABLE t1(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t0 BEGIN SELECT 1; END;
+    ALTER TABLE t1 RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('t1');
+}
+expect {
+    a
+    c
+}
+
+test alter-table-drop-column-keeps-temp-trigger-that-writes-an-attached-table {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x);
+    CREATE TABLE t1(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t1 BEGIN DELETE FROM t0 WHERE x = 1; END;
+    ALTER TABLE t1 DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t1');
+}
+expect {
+    a
+}
+
+# The rename of a column of an attached table changes the TEMP triggers that
+# read the table without a database name, as in SQLite.
+test alter-table-rename-column-of-an-attached-table-changes-temp-trigger {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x, y);
+    INSERT INTO aux1.t0 VALUES (1, 2), (3, 4);
+    CREATE TABLE t1(a);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t1 BEGIN
+        INSERT INTO log SELECT y FROM t0 WHERE x = new.a;
+        DELETE FROM t0 WHERE y = 4;
+    END;
+    ALTER TABLE aux1.t0 RENAME COLUMN y TO w;
+    INSERT INTO t1 VALUES (1);
+    SELECT * FROM log;
+    SELECT * FROM aux1.t0;
+}
+expect {
+    2
+    1|2
+}
+
+test alter-table-drop-column-refuses-temp-trigger-with-a-using-clause-of-attached-tables {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE x.t(a, b);
+    CREATE TABLE x.k(a, m);
+    CREATE TABLE f(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN SELECT m FROM k JOIN t USING (a); END;
+    ALTER TABLE x.t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: cannot join using column a - column not present in both tables
 }
 
 test alter-rename-col-cross-table-qualified-ref {
@@ -4948,7 +5928,7 @@ test alter-table-rename-to-refuses-trigger-with-a-dropped-table-that-a-read-cte-
     ALTER TABLE t RENAME TO t2;
 }
 expect error {
-    error in trigger g: no such table: (main\.)?q
+    error in trigger g: no such table: main.q
 }
 
 # The check walks each part of a trigger once, so that it stays fast with
@@ -4962,6 +5942,135 @@ test alter-table-drop-column-keeps-trigger-with-24-levels-of-ctes-that-no-select
 }
 expect {
     a
+}
+
+# SQLite's test after RENAME COLUMN does not resolve the names of a CTE that no
+# SELECT reads. So a name that the new name makes ambiguous there, as `c` in
+# `c2`, does not stop the rename. The rename still changes the names of such
+# a CTE, as SQLite does.
+test alter-table-rename-column-keeps-view-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    INSERT INTO t VALUES (1);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t;
+    CREATE VIEW w AS WITH c2 AS (SELECT a FROM t, u) SELECT 2;
+    CREATE VIEW x AS WITH c2 AS (WITH c3 AS (SELECT c FROM t, u) SELECT * FROM c3) SELECT 3;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v', 'w', 'x') ORDER BY name;
+    SELECT * FROM v;
+    SELECT * FROM w;
+    SELECT * FROM x;
+}
+expect {
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT c FROM t
+    CREATE VIEW w AS WITH c2 AS (SELECT c FROM t, u) SELECT 2
+    CREATE VIEW x AS WITH c2 AS (WITH c3 AS (SELECT c FROM t, u) SELECT * FROM c3) SELECT 3
+    1
+    2
+    3
+}
+
+test alter-table-rename-column-keeps-trigger-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE TABLE l(k);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT * FROM (WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t); END;
+    CREATE TRIGGER h AFTER INSERT ON t BEGIN INSERT INTO log SELECT 2 FROM (WITH c2 AS (SELECT s.a FROM (SELECT new.a) AS s) SELECT 1); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE name IN ('g', 'h') ORDER BY name;
+    INSERT INTO l VALUES (1);
+    INSERT INTO t VALUES (5);
+    SELECT x FROM log;
+}
+expect {
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT * FROM (WITH c2 AS (SELECT c FROM t, u) SELECT c FROM t); END
+    CREATE TRIGGER h AFTER INSERT ON t BEGIN INSERT INTO log SELECT 2 FROM (WITH c2 AS (SELECT s.a FROM (SELECT new.c) AS s) SELECT 1); END
+    1
+    2
+}
+
+# A column of a NATURAL join in a group in parentheses that the new name makes
+# ambiguous in a CTE that no SELECT reads does not stop the rename either.
+test alter-table-rename-column-keeps-a-group-join-in-a-cte-that-no-select-reads {
+    CREATE TABLE l(k);
+    CREATE TABLE x(e, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS WITH c2 AS (SELECT 1 FROM l, (x NATURAL JOIN u JOIN t)) SELECT 7;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO l SELECT * FROM (WITH c2 AS (SELECT 1 FROM l, (x NATURAL JOIN u JOIN t)) SELECT 8) WHERE new.k = 1; END;
+    ALTER TABLE u RENAME COLUMN d TO b;
+    SELECT * FROM v;
+    INSERT INTO l VALUES (1);
+    SELECT k FROM l ORDER BY k;
+}
+expect {
+    7
+    1
+    8
+}
+
+# A USING column of a FULL join that the new name makes ambiguous, or the value
+# that a FULL join merges from columns that each take the new name, in a CTE
+# that no SELECT reads does not stop the rename either.
+test alter-table-rename-column-keeps-full-joins-in-a-cte-that-no-select-reads {
+    CREATE TABLE u(c, d);
+    CREATE TABLE x(b);
+    CREATE TABLE w(b);
+    CREATE TABLE s(c, d);
+    CREATE VIEW v1 AS WITH k AS (SELECT u.c FROM u JOIN x ON 1 FULL JOIN w USING (b)) SELECT 1;
+    CREATE VIEW v2 AS WITH k AS (SELECT c FROM s NATURAL FULL JOIN s AS k2) SELECT 2;
+    ALTER TABLE s RENAME COLUMN c TO q;
+    ALTER TABLE u RENAME COLUMN d TO b;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+}
+expect {
+    1
+    2
+}
+
+# A CTE that a SELECT reads, in FROM, after IN or through another CTE, is
+# resolved, so the name is ambiguous there, and the rename fails as in SQLite.
+test alter-table-rename-column-refuses-view-with-a-cte-that-a-select-reads-in-from {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t, c2;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    ambiguous column name: c
+}
+
+test alter-table-rename-column-refuses-view-with-a-cte-that-a-select-reads-after-in {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t WHERE 1 IN c2;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    ambiguous column name: c
+}
+
+test alter-table-rename-column-refuses-view-with-a-cte-that-another-cte-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u), c3 AS (SELECT * FROM c2) SELECT a FROM t, c3;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    ambiguous column name: c
+}
+
+test alter-table-rename-column-refuses-trigger-with-a-cte-that-a-select-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER h AFTER INSERT ON t BEGIN INSERT INTO log SELECT 2 FROM (WITH c2 AS (SELECT s.a FROM (SELECT new.a) AS s) SELECT * FROM c2); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    no such column: s.a
 }
 
 # As in SQLite's lookupName, a name without a table name that two FROM items

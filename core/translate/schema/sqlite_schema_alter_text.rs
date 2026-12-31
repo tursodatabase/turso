@@ -463,6 +463,18 @@ pub(crate) fn exec_alter_table_function(
             let column_def = connection
                 .dialect()
                 .parse_internal_column_definition(column_def)?;
+            let Value::Numeric(Numeric::Integer(table_has_row_id)) =
+                registers[start_reg + 8].get_value()
+            else {
+                panic!("row id parameter should be INTEGER")
+            };
+            // A name of the row id in double quotes is no string when the
+            // table has a row id, see [rename_identifiers].
+            let row_id_names: &[&str] = if *table_has_row_id != 0 {
+                connection.dialect().facts().names.row_id_names
+            } else {
+                &[]
+            };
 
             let new_sql = 'sql: {
                 let Value::Text(sql) = sql else {
@@ -518,12 +530,14 @@ pub(crate) fn exec_alter_table_function(
                             break 'sql None;
                         }
 
+                        // SQLite reads no row id in an index expression.
                         for column in &mut columns {
                             rename_identifiers(
                                 connection.ident_rules(),
                                 column.expr.as_mut(),
                                 &rename_from,
                                 column_def.col_name.as_str(),
+                                &[],
                             );
                         }
 
@@ -533,6 +547,7 @@ pub(crate) fn exec_alter_table_function(
                                 wc,
                                 &rename_from,
                                 column_def.col_name.as_str(),
+                                row_id_names,
                             );
                         }
 
@@ -620,6 +635,7 @@ pub(crate) fn exec_alter_table_function(
                                                 col.expr.as_mut(),
                                                 &rename_from,
                                                 column_def.col_name.as_str(),
+                                                row_id_names,
                                             );
                                         }
                                     }
@@ -632,6 +648,7 @@ pub(crate) fn exec_alter_table_function(
                                                 col.expr.as_mut(),
                                                 &rename_from,
                                                 column_def.col_name.as_str(),
+                                                row_id_names,
                                             );
                                         }
                                     }
@@ -669,6 +686,7 @@ pub(crate) fn exec_alter_table_function(
                                             expr,
                                             &rename_from,
                                             column_def.col_name.as_str(),
+                                            row_id_names,
                                         );
                                         *source = None;
                                     }
@@ -682,6 +700,7 @@ pub(crate) fn exec_alter_table_function(
                                     tbl_name.name.as_str(),
                                     &rename_from,
                                     column_def.col_name.as_str(),
+                                    row_id_names,
                                 )?;
                             }
                         } else {

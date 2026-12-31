@@ -3698,6 +3698,22 @@ impl Connection {
         &self.database_schemas
     }
 
+    /// The attached databases, each with its normalized name and its schema,
+    /// in the order in which a name without a database name is searched.
+    pub(crate) fn attached_schemas(&self) -> Vec<(String, Arc<Schema>)> {
+        self.qualifiers
+            .attached_schemas(|database_id| self.cached_non_main_schema(database_id))
+    }
+
+    /// The schema of database `database_id` that this connection uses now.
+    pub(crate) fn database_schema(&self, database_id: usize) -> Arc<Schema> {
+        if database_id == crate::MAIN_DB_ID {
+            self.current_schema()
+        } else {
+            self.cached_non_main_schema(database_id)
+        }
+    }
+
     fn cached_non_main_schema(&self, database_id: usize) -> Arc<Schema> {
         turso_assert_ne!(database_id, crate::MAIN_DB_ID);
         // TEMP is the sole source-of-truth path: writes go directly to
