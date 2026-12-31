@@ -91,17 +91,17 @@ impl<'a> TriggerBodyBuilder<'a> {
         // temp database keeps the name unqualified, so that the name finds a
         // table by the rules of SQLite: first in temp, then in main.
         //
-        // FIXME(pg-search-path): this qualifier and the resolver of the body
-        // below find a table without a qualifier by the rules of SQLite, for
-        // each dialect. PostgreSQL finds such a table by the search path when
-        // the trigger runs: a trigger on s.t whose function writes `log`
-        // writes public.log with the default search path, and the value
-        // `(SELECT v FROM u)` of an assignment to NEW reads public.u. A
-        // method of the Dialect trait will decide this. Also, `namespace` is
-        // the database of the table and not of the trigger, so a TEMP trigger
-        // on a table of an attached database qualifies its targets with that
-        // database, where SQLite finds them in temp, then main, then the
-        // attached databases.
+        // FIXME(pg-search-path): this qualifier finds the target of a
+        // statement of the body by the rules of SQLite, for each dialect.
+        // PostgreSQL finds it by the search path: a trigger on s.t whose
+        // function writes `log` writes public.log with the default search
+        // path. The resolver of the body below already finds the tables that
+        // the body reads by the search path when the dialect does
+        // (NameFacts::trigger_body_looks_up_tables_as_statement), and this
+        // qualifier will follow it. Also, `namespace` is the database of the
+        // table and not of the trigger, so a TEMP trigger on a table of an
+        // attached database qualifies its targets with that database, where
+        // SQLite finds them in temp, then main, then the attached databases.
         let database = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
             || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
         {

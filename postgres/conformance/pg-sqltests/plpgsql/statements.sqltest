@@ -510,11 +510,8 @@ expect @tursopg error {
     a set-returning function in a value that a trigger assigns to NEW is not supported
 }
 
-# PostgreSQL finds a table without a schema by the search path when the
-# assignment runs. tursopg finds it in the schema of the table of the trigger
-# (see the FIXME(pg-search-path) of TriggerBodyBuilder::new), so it reads s.u
-# here.
-@compat-gap "syntax:search-path"
+# A table without a schema in the value is found by the search path, not in
+# the schema of the table of the trigger.
 test assignment-reads-table-by-search-path {
     CREATE TABLE u (v int);
     INSERT INTO u VALUES (1);
@@ -530,12 +527,8 @@ test assignment-reads-table-by-search-path {
 expect {
     1
 }
-expect @tursopg {
-    2
-}
 
-# The search path of the session also decides.
-@compat-gap "syntax:search-path"
+# The search path of the session decides.
 test assignment-reads-table-by-search-path-of-session {
     CREATE TABLE u (v int);
     INSERT INTO u VALUES (1);
@@ -552,8 +545,75 @@ test assignment-reads-table-by-search-path-of-session {
 expect {
     2
 }
-expect @tursopg {
-    1
+
+# pg_catalog comes first when the search path does not name it.
+test assignment-reads-catalog-table-without-schema {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_classes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT count(*) FROM pg_class WHERE relname = 't'); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_classes();
+    INSERT INTO t VALUES (1, 0);
+    SELECT a, b FROM t;
+}
+expect {
+    1|1
+}
+
+# A search path that names pg_catalog after public finds a table pg_policy of
+# public first.
+test assignment-reads-table-of-public-with-name-of-catalog-table {
+    CREATE TABLE public.pg_policy (x int);
+    INSERT INTO public.pg_policy VALUES (1), (2), (3);
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_policies() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT count(*) FROM pg_policy); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_policies();
+    INSERT INTO t VALUES (1, 0);
+    SET search_path = public, pg_catalog;
+    INSERT INTO t VALUES (2, 0);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|3
+}
+
+# A trigger function runs with the privileges of the role that fires the
+# trigger, so a value that reads a table needs USAGE on its schema.
+test assignment-reads-table-of-schema-without-usage {
+    CREATE ROLE st_usage_1;
+    CREATE SCHEMA p;
+    CREATE TABLE p.sec (v int);
+    INSERT INTO p.sec VALUES (42);
+    GRANT SELECT ON p.sec TO st_usage_1;
+    CREATE TABLE t (a int, b int);
+    GRANT INSERT ON t TO st_usage_1;
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT v FROM p.sec); RETURN NEW; END $$;
+    CREATE TRIGGER t_read_sec BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION read_sec();
+    SET ROLE st_usage_1;
+    INSERT INTO t VALUES (1, 0);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema p
+}
+
+test assignment-reads-table-of-schema-with-usage {
+    CREATE ROLE st_usage_2;
+    CREATE SCHEMA p;
+    CREATE TABLE p.sec (v int);
+    INSERT INTO p.sec VALUES (42);
+    GRANT SELECT ON p.sec TO st_usage_2;
+    GRANT USAGE ON SCHEMA p TO st_usage_2;
+    CREATE TABLE t (a int, b int);
+    GRANT INSERT ON t TO st_usage_2;
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT v FROM p.sec); RETURN NEW; END $$;
+    CREATE TRIGGER t_read_sec BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION read_sec();
+    SET ROLE st_usage_2;
+    INSERT INTO t VALUES (1, 0);
+    RESET ROLE;
+    SELECT a, b FROM t;
+}
+expect {
+    1|42
 }
 
 # ORDER BY a reads the result column NEW.a, which has the name a, and not the

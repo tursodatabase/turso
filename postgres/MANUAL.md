@@ -421,8 +421,12 @@ such as `42703` for a field that `NEW` or `OLD` does not have. tursopg
 reports it when it prepares the statement that fires the trigger, also when
 the statement changes no row.
 
-A value finds a table without a schema in the schema of the table of the
-trigger. PostgreSQL finds it by the search path when the trigger fires.
+A value finds a table without a schema by the search path, as a statement
+does. tursopg takes the search path when it prepares the statement that
+fires the trigger, and PostgreSQL takes it when the trigger fires. The
+value reads a table with the privileges of the role that fires the
+trigger, as in PostgreSQL: the role needs SELECT on the table and USAGE on
+its schema.
 
 A statement that fires the trigger fails with `0A000` when it is prepared
 for these assignments:
