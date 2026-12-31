@@ -1159,3 +1159,14 @@ test error-type-of-the-value-comes-before-the-generated-column {
 expect error {
     column "g" is of type integer but expression is of type boolean
 }
+
+# DEFAULT is a NULL among the values of the row. It must not replace the computed value.
+test insert-default-for-a-constant-generated-column-in-several-rows {
+    CREATE TABLE sgc (a int, b int GENERATED ALWAYS AS (1) STORED, c int);
+    INSERT INTO sgc VALUES (7, DEFAULT, 3), (8, DEFAULT, 4);
+    SELECT a, b, c FROM sgc ORDER BY a;
+}
+expect {
+    7|1|3
+    8|1|4
+}
