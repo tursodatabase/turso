@@ -28,6 +28,7 @@ use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{
     GroupBy, NameSource, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
 };
+use crate::translate::plan_eq::BoundSubqueries;
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
     break_predicate_at_and_boundaries, check_window_base, find_named_window, parse_limit,
@@ -35,6 +36,7 @@ use crate::translate::planner::{
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::subquery::{bind_subqueries_from_values, plan_bound_query};
+use crate::translate::ungrouped_columns::GroupedQuery;
 use crate::translate::window::plan_windows;
 use crate::util::{exprs_are_equivalent, exprs_are_equivalent_as_written, normalize_ident};
 use crate::vdbe::builder::ProgramBuilderOpts;
@@ -335,6 +337,7 @@ pub(super) fn bind_select_arms(
         )?;
         // A VALUES list already has its column types.
         if select.values.is_empty() {
+            let mut unevaluated_columns = Vec::new();
             match &select.bound_clauses {
                 // The planner codes NULL for the parts of these columns that are not window calls.
                 // The typer must not check values that never run.
@@ -350,7 +353,10 @@ pub(super) fn bind_select_arms(
                     resolver.typing.finish_unevaluated_result_list(
                         &mut select.result_columns,
                         &select.table_references,
-                        |expr| keep_only_window_calls(expr, &clauses.windows, |_| true),
+                        |expr| {
+                            unevaluated_columns.push(expr.clone());
+                            keep_only_window_calls(expr, &clauses.windows, |_| true)
+                        },
                     )?;
                 }
                 // An INSERT source and a recursive CTE term keep untyped columns. They get
@@ -365,6 +371,16 @@ pub(super) fn bind_select_arms(
                     },
                     &select.table_references,
                 )?,
+            }
+            if let Some(clauses) = &mut select.bound_clauses {
+                clauses.unevaluated_columns = unevaluated_columns
+                    .into_iter()
+                    .zip(&select.result_columns)
+                    .map(|(expr, column)| ResultSetColumn {
+                        expr,
+                        ..column.clone()
+                    })
+                    .collect();
             }
         }
         Plan::Select(select)
@@ -1075,6 +1091,59 @@ fn bind_select_clauses(
                     .to_string(),
             ));
         }
+        if group_by.is_some() || !query.aggregates.borrow().is_empty() {
+            let distinct_on = match &distinctness {
+                Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
+                _ => &[],
+            };
+            // The error names the first column found, so read the clauses in PostgreSQL's order:
+            // the sort and window expressions are at the end of the select list, then HAVING.
+            resolver
+                .catalog
+                .dialect
+                .checks()
+                .check_ungrouped_columns(&|| {
+                    // The expressions of GROUP BY have collations, and those of the result columns
+                    // get them when the list is complete. So compare copies that have them.
+                    let mut columns: Vec<Expr> = plan
+                        .result_columns
+                        .iter()
+                        .map(|column| column.expr.clone())
+                        .collect();
+                    for column in &mut columns {
+                        resolver.typing.finish(
+                            column,
+                            crate::dialect::ExprClauseKind::Result,
+                            Some(&plan.table_references),
+                        )?;
+                    }
+                    let subqueries: Vec<_> = std::iter::once(&query)
+                        .chain(scope.queries())
+                        .map(|query| query.subqueries.borrow())
+                        .collect();
+                    let aggregates = query.aggregates.borrow();
+                    // The second list also has the windows that no call uses.
+                    let query_windows = query.windows.borrow();
+                    let (windows, named_windows) = &*query_windows;
+                    let grouped_query = GroupedQuery {
+                        tables: &plan.table_references,
+                        subqueries: BoundSubqueries::new(
+                            subqueries.iter().map(|of_query| of_query.as_slice()),
+                        ),
+                        aggregates: &aggregates,
+                        group_exprs: group_by.as_ref().map_or(&[], |group_by| &group_by.exprs),
+                    };
+                    Ok(grouped_query.find_ungrouped_column(
+                        columns
+                            .iter()
+                            .chain(key.iter().map(|(expr, _, _)| &**expr))
+                            .chain(distinct_on.iter().map(|expr| &**expr))
+                            .chain(windows.iter().flat_map(|window| window.exprs()))
+                            .chain(named_windows.iter().flat_map(|window| window.exprs()))
+                            .chain(having_predicates.iter().flatten()),
+                    ))
+                })?;
+        }
         debug_assert_bound(
             &plan,
             &query.windows.borrow().1,
@@ -1118,6 +1187,7 @@ fn bind_select_clauses(
         windows,
         columns_never_evaluated,
         exists_query,
+        unevaluated_columns: Vec::new(),
     }));
     Ok(Box::new(plan))
 }
@@ -1128,14 +1198,17 @@ fn bind_select_clauses(
 pub(super) struct BoundSelectClauses {
     pub(super) sequence: Option<(crate::namespace::NamespaceRef, Box<crate::schema::Sequence>)>,
     // The enclosing SELECT scopes have closed by the time we plan windows.
-    remaining_query_depth: usize,
-    distinctness: Option<ast::SelectDistinctness>,
+    pub(super) remaining_query_depth: usize,
+    pub(super) distinctness: Option<ast::SelectDistinctness>,
     /// Errors follow the original ORDER BY terms until the planner drops unused terms.
-    order_by_errors: Vec<Option<crate::LimboError>>,
-    order_by_codegen_error: Option<crate::LimboError>,
+    pub(super) order_by_errors: Vec<Option<crate::LimboError>>,
+    pub(super) order_by_codegen_error: Option<crate::LimboError>,
     pub(super) windows: Vec<crate::translate::plan::Window>,
-    columns_never_evaluated: bool,
-    exists_query: ExistsQuery,
+    pub(super) columns_never_evaluated: bool,
+    pub(super) exists_query: ExistsQuery,
+    /// The result columns that an EXISTS query of a typed dialect wrote, when NULL took their
+    /// place because nothing computes them. Example: `a` in `EXISTS (SELECT a FROM t)`.
+    pub(super) unevaluated_columns: Vec<ResultSetColumn>,
 }
 
 impl BoundSelectClauses {
@@ -1168,6 +1241,7 @@ pub(super) fn plan_bound_select(
         mut windows,
         columns_never_evaluated,
         exists_query,
+        unevaluated_columns: _,
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();

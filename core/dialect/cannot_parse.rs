@@ -336,6 +336,13 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_ungrouped_columns(
+        &self,
+        _find: &dyn Fn() -> Result<Option<crate::dialect::UngroupedColumn>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_removal(
         &self,
         _connection: &Connection,

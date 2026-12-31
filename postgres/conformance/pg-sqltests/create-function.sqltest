@@ -3776,7 +3776,8 @@ expect error {
 # GROUP BY
 
 # PostgreSQL compares the select list with the GROUP BY terms as they are
-# written. tursopg does not compare them, also when no function is called.
+# written. tursopg replaces the call with the body of the function before it
+# compares them, so here GROUP BY has `a`.
 @compat-gap "syntax:group-by"
 test select-list-column-that-only-a-call-in-group-by-reads-errors {
     CREATE FUNCTION id1(int) RETURNS int LANGUAGE sql AS $$SELECT $1$$;

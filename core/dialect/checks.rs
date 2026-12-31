@@ -6,6 +6,17 @@ use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
+/// A column that a grouped query reads outside its aggregates and that GROUP BY does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UngroupedColumn {
+    /// The name that the query gives the table.
+    pub table: String,
+    /// `*` for the whole row.
+    pub column: String,
+    /// A subquery of the grouped query reads it.
+    pub in_subquery: bool,
+}
+
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
 ///
@@ -64,6 +75,16 @@ pub trait DialectChecks {
         table: &BTreeTable,
         references_new_table: bool,
         check_privilege: &dyn Fn(&[&str]) -> Result<()>,
+    ) -> Result<()>;
+
+    /// Checks a query that groups its rows. `find` finds a column that has no single value in a
+    /// group. A dialect that accepts such a column does not call it.
+    ///
+    /// Example: `SELECT a, b FROM t GROUP BY a`. SQLite takes `b` from any row of the group.
+    /// PostgreSQL refuses it (42803).
+    fn check_ungrouped_columns(
+        &self,
+        find: &dyn Fn() -> Result<Option<UngroupedColumn>>,
     ) -> Result<()>;
 
     /// Checks a statement that names `table`.

@@ -2987,20 +2987,23 @@ fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
                 return Ok(WalkControl::SkipChildren);
             }
             match e {
-                // FIXME(pg-ungrouped-column): PostgreSQL rejects an ungrouped column with 42803,
-                // and accepts one that depends on a grouped primary key. A check of GROUP BY
-                // that reads direct arguments too would replace this refusal.
                 ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. }
                     if plan
                         .table_references
                         .find_joined_table_by_internal_id(*table)
                         .is_some() =>
                 {
-                    Err(crate::LimboError::NotSupported(
-                        "a direct argument of an ordered-set aggregate that reads a column \
-                         outside GROUP BY"
-                            .to_string(),
-                    ))
+                    if plan.group_by.is_none() {
+                        return Err(crate::LimboError::NotSupported(
+                            "a direct argument of an ordered-set aggregate that reads a column \
+                             outside GROUP BY"
+                                .to_string(),
+                        ));
+                    }
+                    // PostgreSQL accepts a column that depends on a grouped primary key. Each row
+                    // of the group has the same value.
+                    saved.push(e.clone());
+                    Ok(WalkControl::SkipChildren)
                 }
                 // A correlated subquery runs for each input row, so it has no value for a group
                 // with no rows, and it can read an ungrouped column.

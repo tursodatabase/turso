@@ -709,15 +709,11 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:distinct-on"
 test error-key-reads-a-column-that-is-not-grouped {
     SELECT DISTINCT ON (b) a, count(*) FROM t GROUP BY a;
 }
 @sqlstate 42803
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # tursopg computes the select list before it drops rows, so it refuses these.
@@ -891,4 +887,19 @@ expect {
     10|10
     5|35
     1|36
+}
+
+@compat-gap "syntax:distinct-on"
+test key-reads-a-column-of-a-table-whose-primary-key-is-grouped {
+    CREATE TABLE g (a int PRIMARY KEY, b text);
+    INSERT INTO g VALUES (1, 'z'), (2, 'y'), (3, 'z');
+    SELECT DISTINCT ON (b) b FROM g GROUP BY a ORDER BY b;
+}
+expect {
+    y
+    z
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate
 }

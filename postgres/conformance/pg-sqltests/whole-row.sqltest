@@ -7,8 +7,7 @@
 # row-of-a-query.sqltest has the row of a subquery and of a function. The
 # tests with `@compat-gap` record the parts that tursopg refuses: the row of
 # a view of information_schema, a comparison of rows, a row in a stored
-# expression and a column of a row type. tursopg does not check the
-# ungrouped columns of a query that groups its rows (`syntax:group-by`).
+# expression and a column of a row type.
 
 @database :memory:
 
@@ -210,7 +209,6 @@ expect {
 
 # The row of a table is not grouped when each column of the table is.
 @setup t_and_u
-@compat-gap "syntax:group-by"
 test row-of-a-table-is-an-ungrouped-column {
     SELECT row_to_json(u), count(*) FROM u GROUP BY a, d;
 }
@@ -218,14 +216,8 @@ test row-of-a-table-is-an-ungrouped-column {
 expect error {
     column "u\.\*" must appear in the GROUP BY clause or be used in an aggregate function
 }
-expect @tursopg {
-    {"a":1,"d":false}|1
-    {"a":1,"d":true}|1
-    {"a":4,"d":null}|1
-}
 
 @setup t_and_u
-@compat-gap "syntax:group-by"
 test row-of-a-table-without-group-by-next-to-an-aggregate {
     SELECT t, count(*) FROM t;
 }
@@ -233,23 +225,14 @@ test row-of-a-table-without-group-by-next-to-an-aggregate {
 expect error {
     column "t\.\*" must appear in the GROUP BY clause or be used in an aggregate function
 }
-expect @tursopg {
-    (1,x,1.5)|3
-}
 
 @setup t_and_u
-@compat-gap "syntax:group-by"
 test row-of-a-table-of-the-outer-query-is-an-ungrouped-column {
     SELECT (SELECT row_to_json(u)), count(*) FROM u GROUP BY a, d;
 }
 @sqlstate 42803
 expect error {
     subquery uses ungrouped column "u\.\*" from outer query
-}
-expect @tursopg {
-    {"a":1,"d":false}|1
-    {"a":1,"d":true}|1
-    {"a":4,"d":null}|1
 }
 
 @setup t_and_u

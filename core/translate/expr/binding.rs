@@ -288,6 +288,11 @@ impl SubqueryOuterReads {
 }
 
 impl<'a> BindScope<'a> {
+    /// The query of the clause, and each query around it.
+    pub(in crate::translate) fn queries(&self) -> impl Iterator<Item = &QueryBindContext> {
+        std::iter::successors(Some(self), |clause| clause.parent).filter_map(|clause| clause.query)
+    }
+
     /// The scope of the clause without its clause-specific fields: what a
     /// name in any clause of a query here can find besides the tables of the
     /// query. These are the CTEs of the WITH clauses around it. A statement
@@ -2422,9 +2427,9 @@ fn bind_typed_aggregate(
         distinct,
         args: args.into_iter().map(|arg| *arg).collect(),
         order_by: if is_within_group {
-            within_group
+            sort_keys_as_stored(within_group)
         } else {
-            order_by
+            without_repeated_keys(sort_keys_as_stored(order_by))
         },
         within_group: is_within_group,
         filter: filter_over.filter_clause.map(|filter| *filter),
@@ -2459,6 +2464,30 @@ fn bind_typed_aggregate(
         move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
     }
     Ok(())
+}
+
+/// Writes the default direction in each sort key of a typed aggregate, as PostgreSQL's
+/// addTargetToSortList. So `ORDER BY a` and `ORDER BY a ASC` give equal nodes.
+fn sort_keys_as_stored(mut keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColumn> {
+    for key in &mut keys {
+        key.order.get_or_insert(ast::SortOrder::Asc);
+    }
+    keys
+}
+
+/// Keeps the first of two equal sort keys, as PostgreSQL's transformSortClause. WITHIN GROUP keeps
+/// both, because each key there is an argument.
+fn without_repeated_keys(keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColumn> {
+    let mut kept: Vec<ast::SortedColumn> = Vec::new();
+    for key in keys {
+        if !kept
+            .iter()
+            .any(|first| crate::util::exprs_are_equivalent_as_written(&first.expr, &key.expr))
+        {
+            kept.push(key);
+        }
+    }
+    kept
 }
 
 /// Turns a call with OVER into an [ast::Typed::WindowFunc] node and puts it in the query's list
