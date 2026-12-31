@@ -127,7 +127,9 @@ impl StatementTyperState {
         let type_id = parse.expr_type(expr)?;
         let (attrtype, attrtypmod) = (target.ty.ty.id.0, target.ty.ty.modifier.0);
         let ccontext = match target.kind {
-            AssignKind::NewRow => CoercionContext::Plpgsql,
+            // exec_eval_boolean converts a condition with exec_cast_value, which converts as
+            // an assignment does.
+            AssignKind::NewRow | AssignKind::Condition => CoercionContext::Plpgsql,
             AssignKind::Insert
             | AssignKind::Update
             | AssignKind::Default
@@ -154,6 +156,11 @@ impl StatementTyperState {
                 // transformPLAssignStmt names the variable that the assignment sets, and a
                 // column of NEW is a field of the variable NEW.
                 AssignKind::NewRow => ("variable \"new\"".to_string(), "expression"),
+                AssignKind::Condition => {
+                    unreachable!(
+                        "PL/pgSQL converts each value to boolean, through text if no cast exists"
+                    )
+                }
             };
             return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,

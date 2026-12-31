@@ -235,6 +235,10 @@ pub enum AssignKind {
     /// A value that the body of a trigger assigns to a column of the NEW row, such as the
     /// value of `NEW.b := 1` in PL/pgSQL.
     NewRow,
+    /// The condition of a branch of the body of a trigger, such as the condition of `IF` in
+    /// PL/pgSQL, which converts to the boolean type as a value of [Self::NewRow] converts.
+    /// Its target has no column, so [AssignTarget::column] is empty.
+    Condition,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.

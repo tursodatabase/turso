@@ -12,10 +12,10 @@
 //! its comment say what the code does, not which statement of a trigger
 //! language uses it. An operation comes only with the change that needs it.
 //!
-//! The code that runs can end before the end of the body: a skip of the row
-//! or an error ends it. The builder remembers whether the code at the place
-//! of the next operation can run, and an operation at a place that no code
-//! reaches fails an assertion.
+//! The code that runs can end before the end of the body: a return, a skip
+//! of the row or an error ends it. The builder remembers whether the code at
+//! the place of the next operation can run, and an operation at a place that
+//! no code reaches fails an assertion.
 
 use std::num::NonZero;
 
@@ -36,7 +36,7 @@ use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, HaltError, Insn};
+use crate::vdbe::insn::{to_u32, HaltError, HaltOutcome, Insn};
 use crate::vdbe::CursorID;
 use crate::{bail_parse_error, Connection, LimboError, QueryMode, Result};
 
@@ -73,7 +73,8 @@ pub struct TriggerBodyBuilder<'a> {
     /// them.
     first_open_cursor: CursorID,
     /// Whether the code at the place of the next operation does not run,
-    /// because a skip of the row or an error ended the code before it.
+    /// because a return, a skip of the row or an error ended the code before
+    /// it.
     ended: bool,
 }
 
@@ -206,6 +207,104 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.assert_reachable();
         self.program.emit_raise_ignore();
         self.ended = true;
+    }
+
+    /// Appends the end of the body after which the firing statement goes on
+    /// with its row, as after the last operation of the body: the statement
+    /// writes or deletes the row, with the values that the body assigned to
+    /// NEW.
+    pub fn append_return(&mut self) {
+        self.assert_reachable();
+        // The halt of the end of a trigger program (see ProgramBuilder::epilogue).
+        self.program.emit_insn(Insn::Halt {
+            outcome: HaltOutcome::Done("trigger"),
+        });
+        self.ended = true;
+    }
+
+    /// Appends code that runs one of several branches. Each branch is a
+    /// condition and the function that writes the operations of the branch
+    /// with this builder. The body computes the conditions in their order
+    /// until one is true, and runs the branch of that condition. A condition
+    /// that is false or NULL is not true. When no condition is true, the body
+    /// runs the operations that `otherwise` writes. A condition is converted
+    /// to the boolean type as [AssignKind::Condition] says, and `NEW.c` and
+    /// `OLD.c` in it read the columns of the rows of the trigger.
+    ///
+    /// The code after the branches runs unless each branch ends, `otherwise`
+    /// included. The cursors that a condition opens are closed after the
+    /// condition, on both paths, and a branch closes the cursors that it
+    /// opened.
+    pub fn append_if<B, O>(
+        &mut self,
+        branches: impl IntoIterator<Item = (ast::Expr, B)>,
+        otherwise: O,
+    ) -> Result<()>
+    where
+        B: FnOnce(&mut Self) -> Result<()>,
+        O: FnOnce(&mut Self) -> Result<()>,
+    {
+        self.assert_reachable();
+        let end = self.program.allocate_label();
+        let mut each_branch_ends = true;
+        for (condition, branch) in branches {
+            let next = self.program.allocate_label();
+            let reg = self.emit_condition(condition)?;
+            // A condition such as `EXISTS (SELECT 1 FROM t)` opens a cursor,
+            // which the code after it does not use.
+            self.close_cursors();
+            self.program.emit_insn(Insn::IfNot {
+                reg,
+                target_pc: next,
+                jump_if_null: true,
+            });
+            if !self.append_branch(branch)? {
+                each_branch_ends = false;
+                self.program.emit_insn(Insn::Goto { target_pc: end });
+            }
+            self.program.preassign_label_to_next_insn(next);
+        }
+        each_branch_ends &= self.append_branch(otherwise)?;
+        self.program.preassign_label_to_next_insn(end);
+        self.ended = each_branch_ends;
+        Ok(())
+    }
+
+    /// Computes `condition`, the condition of a branch of [Self::append_if],
+    /// into a new register.
+    fn emit_condition(&mut self, mut condition: ast::Expr) -> Result<usize> {
+        visit_expr_with_subqueries_mut(&mut condition, &mut self.row_references())?;
+        // As for a SELECT, the program builder records the function calls
+        // and RAISE(ABORT) expressions that may abort.
+        self.program.set_may_abort(false);
+        let resolver = &self.resolver;
+        let reg = emit_typed_value(
+            &mut self.program,
+            resolver,
+            self.connection,
+            scalar_select(condition, ast::Name::exact_str("condition")),
+            "a condition of a trigger",
+            |plan| {
+                resolver
+                    .typing
+                    .assign_query_condition(plan, &resolver.catalog)
+            },
+        )?;
+        self.may_abort |= self.program.may_abort();
+        Ok(reg)
+    }
+
+    /// Appends the operations that `branch`, a branch of [Self::append_if],
+    /// writes. Returns whether the code of the branch ends. A branch whose
+    /// code does not end closes its cursors, so that the code after the
+    /// branches does not keep them open.
+    fn append_branch(&mut self, branch: impl FnOnce(&mut Self) -> Result<()>) -> Result<bool> {
+        branch(self)?;
+        let ended = std::mem::take(&mut self.ended);
+        if !ended {
+            self.close_cursors();
+        }
+        Ok(ended)
     }
 
     /// Appends the end of the body that raises `error`: the body stops, and
@@ -374,17 +473,21 @@ impl<'a> TriggerBodyBuilder<'a> {
         let resolver = &self.resolver;
         let connection = self.connection;
         let value_reg = match table_column.value_type() {
-            Some(ty) => emit_typed_value(
-                &mut self.program,
-                resolver,
-                connection,
-                select,
-                &AssignTarget {
+            Some(ty) => {
+                let target = AssignTarget {
                     column: table_column.name.as_str(),
                     ty,
                     kind: AssignKind::NewRow,
-                },
-            )?,
+                };
+                emit_typed_value(
+                    &mut self.program,
+                    resolver,
+                    connection,
+                    select,
+                    "a value that a trigger assigns to NEW",
+                    |plan| resolver.typing.assign_query_value(plan, &target),
+                )?
+            }
             None => emit_converted_value(
                 &mut self.program,
                 resolver,
@@ -492,18 +595,21 @@ impl<'a> TriggerBodyBuilder<'a> {
     }
 }
 
-/// Compiles `select`, whose one column is a value that a trigger assigns to a column of NEW,
-/// into a new register. The typer converts the value to the type of `target`, as the dialect
-/// converts the value of an assignment to NEW. Example: `NEW.n := '7'` stores 7 in an int4
-/// column.
+/// Compiles `select`, whose one column is a value of a trigger body that `what` names in an
+/// error, into a new register. `convert` converts the value in the plan of the query with the
+/// typer, as the dialect converts the value of an assignment to NEW or a condition. Example:
+/// `NEW.n := '7'` stores 7 in an int4 column.
 fn emit_typed_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     select: ast::Select,
-    target: &AssignTarget<'_>,
+    what: &str,
+    convert: impl FnOnce(&mut Plan) -> Result<()>,
 ) -> Result<usize> {
     let reg = program.alloc_register();
+    // The typer converts the value, so the binding keeps an untyped literal,
+    // as for the source of an INSERT.
     let mut query = bind_query(
         select,
         resolver,
@@ -513,10 +619,8 @@ fn emit_typed_value(
         &BindScope::default(),
         true,
     )?;
-    refuse_set_returning_call(&query.plan, "a value that a trigger assigns to NEW")?;
-    resolver
-        .typing
-        .assign_query_value(&mut query.plan, target)?;
+    refuse_set_returning_call(&query.plan, what)?;
+    convert(&mut query.plan)?;
     compile_query(query, resolver, program, connection)?;
     Ok(reg)
 }
