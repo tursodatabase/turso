@@ -1207,9 +1207,9 @@ fn print_typmod(
     Ok(format!("{typname}{}", typmodout(typmodout_oid, typmod)?))
 }
 
-/// `get_namespace_name`: the name of the schema of a type that exists. A
+/// `get_namespace_name`: the name of the schema of an object that exists. A
 /// built-in schema has the same name in every database.
-fn get_namespace_name(session: &dyn TypeLookup, nspid: Oid) -> Result<String> {
+pub(super) fn get_namespace_name(session: &dyn TypeLookup, nspid: Oid) -> Result<String> {
     if nspid < FIRST_NORMAL_OBJECT_ID {
         if let Some(row) = PgNamespace::by_oid(nspid) {
             return Ok(row.nspname.to_string());

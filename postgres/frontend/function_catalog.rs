@@ -12,7 +12,7 @@ use turso_core::{
     CatalogApply, CatalogEffect, CmdContext, DropSchema, Insn, LimboError, Numeric, ProgramBuilder,
     Value,
 };
-use turso_pg_catalog::{column_position, CatalogTable as _, PgNamespace, PgProc};
+use turso_pg_catalog::{column_position, CatalogTable as _, PgNamespace, PgProc, PgTrigger};
 use turso_pg_parser::errcodes::{ERRCODE_DUPLICATE_FUNCTION, ERRCODE_FEATURE_NOT_SUPPORTED};
 use turso_pg_parser::translator::{
     FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
@@ -688,17 +688,25 @@ pub(crate) fn emit_drop_schema_functions(
     let namespace = namespace_oid(schema.id);
     let mut dropped = vec![Address::whole(i64::from(PgNamespace::OID), namespace)];
     // The frontend sets a removal scope only for CASCADE.
-    if ctx.connection.removal_scope().is_some() {
+    let cascade = ctx.connection.removal_scope().is_some();
+    if cascade {
         dropped.extend(
             oids.iter()
                 .map(|&oid| Address::whole(i64::from(PgProc::OID), oid)),
         );
     }
+    let mut dependents = state.depends.dependents(&dropped);
+    if cascade {
+        // The deletion of a function drops the triggers that execute it.
+        dependents
+            .normal
+            .retain(|(object, _)| object.catalog_oid != i64::from(PgTrigger::OID));
+    }
     depends::refuse_drop_with_dependents(
         ctx.connection,
         state,
         &format!("schema {}", schema.name),
-        &state.depends.dependents(&dropped),
+        &dependents,
     )?;
     // An extension of the schema is an object that depends on the schema.
     assert!(
@@ -711,7 +719,10 @@ pub(crate) fn emit_drop_schema_functions(
     emit_delete_functions(program, ctx.schema, &oids)
 }
 
-/// Deletes the rows of the functions with `oids`.
+/// Deletes the rows of the functions with `oids`, and drops the triggers
+/// that execute them, as PostgreSQL does for DROP FUNCTION ... CASCADE and
+/// DROP SCHEMA ... CASCADE. [`check_drop`] refuses DROP FUNCTION without
+/// CASCADE of a function that a trigger executes.
 pub(crate) fn emit_delete_functions(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -720,6 +731,7 @@ pub(crate) fn emit_delete_functions(
     if oids.is_empty() {
         return Ok(());
     }
+    crate::triggers::emit_drop_triggers_of_functions(program, schema, oids)?;
     let writer = open_functions_writer(program, schema)?;
     emit_delete_function_dependencies(program, schema, oids)?;
     for (position, &oid) in oids.iter().enumerate() {

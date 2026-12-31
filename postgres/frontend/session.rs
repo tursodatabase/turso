@@ -1723,6 +1723,20 @@ impl DeferredOperation {
                         let statement = CatalogStatement::Extension(stmt.stmt.clone());
                         catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
                     }
+                    FrontendStmt::CreateTrigger(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        let statement = CatalogStatement::CreateTrigger(stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
+                    }
+                    FrontendStmt::DropTrigger(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        let statement = CatalogStatement::DropTrigger(stmt.clone());
+                        catalog_commands(conn, statement.into_stmt(stmt.sql.clone()))?
+                    }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
@@ -2829,6 +2843,8 @@ fn try_prepare_special(
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
+        | FrontendStmt::CreateTrigger(_)
+        | FrontendStmt::DropTrigger(_)
         | FrontendStmt::Truncate(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
@@ -2990,6 +3006,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
         | FrontendStmt::ExtensionCatalog(_)
+        | FrontendStmt::CreateTrigger(_)
+        | FrontendStmt::DropTrigger(_)
         | FrontendStmt::TypeCatalog(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))

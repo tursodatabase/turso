@@ -179,7 +179,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 29]> = LazyLock::new(|| {
         // lookup of the name in pg_class through the schemas of the search
         // path, would replace it.
         Catalog::of::<PgStatisticExt>(),
-        // No statement writes it yet: CREATE TRIGGER does not write a row.
+        // CREATE TRIGGER, DROP TRIGGER and the statements that drop a table
+        // or a function with triggers write it, and the load of the schema
+        // state reads it.
         Catalog::of::<PgTrigger>(),
         // No statement writes it yet: CREATE USER MAPPING is not supported.
         // FIXME(pg-search-path): the name alone makes a relation this

@@ -103,6 +103,7 @@ fn a_statement_that_changes_no_object_lets_another_connection_commit() {
             "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'",
             "DROP EXTENSION IF EXISTS missing",
             "CREATE EXTENSION IF NOT EXISTS plpgsql",
+            "DROP TRIGGER IF EXISTS missing ON t",
         ] {
             other
                 .execute(sql)
@@ -128,6 +129,7 @@ fn a_statement_that_changes_no_object_starts_no_snapshot_in_a_block() {
         "DROP DOMAIN IF EXISTS missing",
         "DROP EXTENSION IF EXISTS missing",
         "CREATE EXTENSION IF NOT EXISTS plpgsql",
+        "DROP TRIGGER IF EXISTS missing ON t",
     ] {
         for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
             let db = TempDatabase::builder().build();

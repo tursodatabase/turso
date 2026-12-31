@@ -302,9 +302,12 @@ impl CatalogLookup for CatalogSession {
         Ok(false)
     }
 
-    /// Always false: CREATE TRIGGER is refused, and foreign keys use no triggers.
-    fn trigger_exists(&self, _trigid: Oid) -> Result<bool> {
-        Ok(false)
+    /// The trigger of CREATE TRIGGER with the oid `trigid`. Foreign keys use no triggers.
+    fn trigger(&self, trigid: Oid) -> Result<Option<crate::functions::session::TriggerRow>> {
+        Ok(crate::triggers::trigger_row(
+            self.catalog.classes(),
+            i64::from(trigid),
+        ))
     }
 
     fn relation_is_visible(&self, relid: Oid) -> Result<bool> {
@@ -354,6 +357,11 @@ impl CatalogLookup for CatalogSession {
         }
         self.typer()
             .function_is_visible(funcid, &procform.proname, &procform.proargtypes)
+    }
+
+    fn generate_function_name(&self, funcid: Oid) -> Result<String> {
+        let (name, _) = self.typer().generate_function_name(funcid, &[], false)?;
+        Ok(name)
     }
 
     fn get_func_name(&self, funcid: Oid) -> Result<Option<String>> {

@@ -110,9 +110,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// has a row with the oid `statextid`.
     fn statistics_object_exists(&self, statextid: Oid) -> Result<bool>;
 
-    /// Whether pg_trigger has a row with the oid `trigid`, as the scan of
-    /// `TriggerOidIndexId` in `pg_get_triggerdef_worker` finds it.
-    fn trigger_exists(&self, trigid: Oid) -> Result<bool>;
+    /// The row of pg_trigger with the oid `trigid`, as the scan of
+    /// `TriggerOidIndexId` in `pg_get_triggerdef_worker` finds it, or None
+    /// when no trigger has the oid.
+    fn trigger(&self, trigid: Oid) -> Result<Option<TriggerRow>>;
 
     /// `RelationIsVisible` of `namespace.c`: whether the name of the
     /// relation `relid` without its schema finds this relation through the
@@ -139,6 +140,12 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// function `funcid` without its schema, with its argument types, finds
     /// this function through the search path. The function exists.
     fn function_is_visible(&self, funcid: Oid) -> Result<bool>;
+
+    /// `generate_function_name(funcid, 0, NIL, NULL, false, NULL, false)` of
+    /// `ruleutils.c`: the name of the function `funcid` for a call without
+    /// arguments, with its schema when such a call without the schema does
+    /// not find this function. The function exists.
+    fn generate_function_name(&self, funcid: Oid) -> Result<String>;
 
     /// `get_func_name` of `lsyscache.c`: the name of the function `funcid`,
     /// or None when no function has the oid.
@@ -210,6 +217,19 @@ pub(crate) struct Attribute {
     pub(crate) attname: String,
     pub(crate) atttypid: Oid,
     pub(crate) attisdropped: bool,
+}
+
+/// The columns of a row of pg_trigger that `pg_get_triggerdef_worker`
+/// reads. tursopg stores no trigger with `tgattr`, `tgconstraint`,
+/// transition tables or `tgqual`, so the row has none of these columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerRow {
+    pub(crate) tgname: String,
+    pub(crate) tgrelid: Oid,
+    pub(crate) tgfoid: Oid,
+    pub(crate) tgtype: i16,
+    /// The arguments in `tgargs`, without the 0 byte after each one.
+    pub(crate) tgargs: Vec<String>,
 }
 
 /// A function that [Session::funcname_get_candidates] finds: a part of
@@ -526,8 +546,8 @@ impl CatalogLookup for FixedSession {
     }
 
     /// The session has no triggers.
-    fn trigger_exists(&self, _trigid: Oid) -> Result<bool> {
-        Ok(false)
+    fn trigger(&self, _trigid: Oid) -> Result<Option<TriggerRow>> {
+        Ok(None)
     }
 
     fn relation_is_visible(&self, _relid: Oid) -> Result<bool> {
@@ -544,6 +564,10 @@ impl CatalogLookup for FixedSession {
     }
 
     fn function_is_visible(&self, _funcid: Oid) -> Result<bool> {
+        Err(no_catalog())
+    }
+
+    fn generate_function_name(&self, _funcid: Oid) -> Result<String> {
         Err(no_catalog())
     }
 
