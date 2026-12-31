@@ -47,6 +47,11 @@ services:
     networks: [sandbox]
     volumes:
       - ..:/workspace:delegated
+      # Keep build output off the bind mount. On macOS, the mount goes through
+      # virtiofs, where each file operation is about 20 times slower.
+      # `cargo clean` empties the volume, but then fails with "Device or resource
+      # busy", because it cannot remove a mount point.
+      - cargo-target:/workspace/target
       # bind the main worktree, in case this is a linked worktree
       - ${MAIN_GIT_DIR:?run .devcontainer/init-env.sh to generate .devcontainer/.env}:${MAIN_GIT_DIR}:delegated
       - claude-code-bashhistory:/commandhistory
@@ -89,6 +94,7 @@ services:
 volumes:
   claude-code-bashhistory:
   claude-code-config:
+  cargo-target:
 networks:
   sandbox:
     internal: true
