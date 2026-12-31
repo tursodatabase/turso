@@ -25,8 +25,8 @@ use turso_pg_parser::pg_query::protobuf::node::Node;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as StatementNode;
 use turso_pg_parser::pg_query::protobuf::{
-    Node as Tree, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRaiseOptionType, PLpgSqlStmt,
-    PLpgSqlStmtAssign, PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
+    Node as Tree, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlRaiseOptionType,
+    PLpgSqlStmt, PLpgSqlStmtAssign, PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
 use turso_pg_parser::SqlState;
@@ -133,6 +133,19 @@ enum TextPart {
     Value(usize),
 }
 
+/// The value of each TG_ variable of a trigger: what the trigger, its table
+/// and its arguments are when tursopg prepares the statement that fires the
+/// trigger.
+pub(crate) struct TriggerValues<'a> {
+    pub(crate) trigger: &'a Trigger,
+    /// The arguments that the trigger gives the function, `tgargs`.
+    pub(crate) arguments: &'a [String],
+    pub(crate) table_oid: i64,
+    /// The name of the table in its schema.
+    pub(crate) table_name: &'a str,
+    pub(crate) schema_name: &'a str,
+}
+
 /// A field of the NEW or the OLD row of a trigger function, such as `NEW.a`.
 #[derive(Debug, Clone)]
 struct RowField {
@@ -163,21 +176,26 @@ impl Row {
     }
 }
 
-/// Writes into `builder` the body of `trigger`, whose function is
-/// `function`, with the volatility `volatility`. In PostgreSQL, OLD is NULL
-/// in an INSERT trigger, and NEW is NULL in a DELETE trigger.
+/// Writes into `builder` the body of the trigger of `values`, whose function
+/// is `function`, with the volatility `volatility`. In PostgreSQL, OLD is
+/// NULL in an INSERT trigger, and NEW is NULL in a DELETE trigger.
 pub(crate) fn write_trigger_body(
     function: &TriggerFunction,
     volatility: FunctionVolatility,
-    trigger: &Trigger,
+    values: &TriggerValues<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
     // The value that an AFTER trigger returns does not change the row.
     assert!(
-        trigger.time == TriggerTime::Before,
+        values.trigger.time == TriggerTime::Before,
         "tursopg stores only BEFORE triggers in pg_trigger"
     );
-    write_statements(&function.body, volatility, trigger, builder)?;
+    // The value of TG_LEVEL is ROW (see Expression::checked).
+    assert!(
+        values.trigger.for_each_row(),
+        "tursopg stores only triggers for each row in pg_trigger"
+    );
+    write_statements(&function.body, volatility, values, builder)?;
     // PostgreSQL accepts a body that can get to its end without RETURN, and
     // fails when a row gets there.
     if !ends(&function.body) {
@@ -192,27 +210,27 @@ pub(crate) fn write_trigger_body(
     Ok(())
 }
 
-/// Writes `statements`, a list of statements of the body of `trigger`, whose
-/// function has the volatility `volatility`, into `builder`.
+/// Writes `statements`, a list of statements of the body of the trigger of
+/// `values`, whose function has the volatility `volatility`, into `builder`.
 fn write_statements(
     statements: &[Statement],
     volatility: FunctionVolatility,
-    trigger: &Trigger,
+    values: &TriggerValues<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
     for statement in statements {
         match statement {
             Statement::Assign(assignment) => {
-                write_assignment(assignment, volatility, trigger, builder)?
+                write_assignment(assignment, volatility, values, builder)?
             }
-            Statement::Return(row) => write_return(*row, trigger, builder)?,
+            Statement::Return(row) => write_return(*row, values.trigger, builder)?,
             Statement::If(stmt) => {
                 // The conditions of all branches are checked first, because
                 // the builder computes them only after this check.
                 let conditions = stmt
                     .branches
                     .iter()
-                    .map(|(condition, _)| condition.checked(volatility, trigger, builder.table()))
+                    .map(|(condition, _)| condition.checked(volatility, values, builder.table()))
                     .collect::<Result<Vec<_>>>()?;
                 builder.append_if(
                     conditions
@@ -220,14 +238,14 @@ fn write_statements(
                         .zip(&stmt.branches)
                         .map(|(condition, (_, body))| {
                             let write = |builder: &mut TriggerBodyBuilder<'_>| {
-                                write_statements(body, volatility, trigger, builder)
+                                write_statements(body, volatility, values, builder)
                             };
                             (condition, write)
                         }),
-                    |builder| write_statements(&stmt.otherwise, volatility, trigger, builder),
+                    |builder| write_statements(&stmt.otherwise, volatility, values, builder),
                 )?;
             }
-            Statement::Raise(raise) => write_raise(raise, volatility, trigger, builder)?,
+            Statement::Raise(raise) => write_raise(raise, volatility, values, builder)?,
         }
     }
     Ok(())
@@ -267,18 +285,19 @@ fn write_return(
     Ok(())
 }
 
-/// Writes `assignment` into `builder`, the body of `trigger`, whose function
-/// has the volatility `volatility`.
+/// Writes `assignment` into `builder`, the body of the trigger of `values`,
+/// whose function has the volatility `volatility`.
 fn write_assignment(
     assignment: &Assignment,
     volatility: FunctionVolatility,
-    trigger: &Trigger,
+    values: &TriggerValues<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
+    let trigger = values.trigger;
     let table = builder.table();
     // PostgreSQL reads the target before the value.
     let column = field_of(table, Row::New, &assignment.column)?;
-    let value = assignment.value.checked(volatility, trigger, table)?;
+    let value = assignment.value.checked(volatility, values, table)?;
     // In PostgreSQL, NEW is a NULL row in a DELETE trigger, and an
     // assignment to a field makes it a row that is not NULL. The body of a
     // DELETE trigger in core has no NEW row.
@@ -291,20 +310,20 @@ fn write_assignment(
     builder.append_new_row_assignment(&ast::Name::exact(column.name.clone()), value)
 }
 
-/// Writes `raise` into `builder`, the body of `trigger`, whose function has
-/// the volatility `volatility`.
+/// Writes `raise` into `builder`, the body of the trigger of `values`, whose
+/// function has the volatility `volatility`.
 fn write_raise(
     raise: &Raise,
     volatility: FunctionVolatility,
-    trigger: &Trigger,
+    values: &TriggerValues<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
-    let values = raise
+    let expressions = raise
         .values
         .iter()
-        .map(|value| value.checked(volatility, trigger, builder.table()))
+        .map(|value| value.checked(volatility, values, builder.table()))
         .collect::<Result<_>>()?;
-    builder.append_error(raise.error.clone(), values)
+    builder.append_error(raise.error.clone(), expressions)
 }
 
 impl DialectErrorTemplate for RaisedError {
@@ -712,10 +731,11 @@ fn compile_value(function: &PLpgSqlFunction, expr: &PLpgSqlExpr, what: &str) -> 
     compile_expression(function, &tree, value)
 }
 
-/// Compiles `expr`, an expression of `function` whose parse tree is `tree`.
-/// Each expression of the body goes through this function. Refuses an
-/// expression that reads another variable of the function, the whole row
-/// NEW or OLD, a system column of NEW or OLD, or a parameter.
+/// Compiles `expr`, an expression of `function` whose parse tree is `tree`,
+/// with the TG_ variables that it reads. Each expression of the body goes
+/// through this function. Refuses an expression that reads another variable
+/// of the function, a TG_ variable in a query, the whole row NEW or OLD, a
+/// system column of NEW or OLD, or a parameter.
 ///
 /// Also refuses a query in the expression that names a table or an alias
 /// `new` or `old`, in any case. PostgreSQL fails with 42702 when such a query
@@ -729,6 +749,26 @@ fn compile_expression(
     expr: ast::Expr,
 ) -> Result<Expression> {
     let not_supported = |what: &str| not_supported(format!("{what} in a PL/pgSQL function"));
+    // The variables of a trigger function without DECLARE: NEW, OLD, FOUND
+    // and the TG_ variables. Only a TG_ variable has a promise, which names
+    // the value that PL/pgSQL gives it.
+    let variables: Vec<(&str, PLpgSqlPromiseType)> = function
+        .datums
+        .iter()
+        .filter_map(|datum| match datum.node.as_ref()? {
+            Datum::Var(variable) => Some((variable.refname.as_str(), variable.promise())),
+            Datum::Rec(row) => Some((row.refname.as_str(), PLpgSqlPromiseType::PlpgsqlPromiseNone)),
+            Datum::Row(row) => Some((row.refname.as_str(), PLpgSqlPromiseType::PlpgsqlPromiseNone)),
+            Datum::Recfield(_) => None,
+        })
+        .collect();
+    let trigger_variable_named = |names: &[String]| match names {
+        [name] => variables
+            .iter()
+            .find(|(variable, _)| variable == name)
+            .filter(|(_, promise)| *promise != PLpgSqlPromiseType::PlpgsqlPromiseNone),
+        _ => None,
+    };
     // The parse tree has nodes of many kinds, and a column reference can be
     // in any of them, so the walk reads the tree as JSON.
     let tree = serde_json::to_value(tree).map_err(|error| {
@@ -739,6 +779,7 @@ fn compile_expression(
     let mut has_parameter = false;
     let mut sorts_by_output_name = false;
     let mut has_subquery = false;
+    let mut variable_in_query = false;
     for_each_field(&tree, &mut |name, field| match name {
         "ColumnRef" => references.push((field["location"].as_i64(), column_names(field))),
         "ParamRef" => has_parameter = true,
@@ -747,7 +788,13 @@ fn compile_expression(
         // has its name.
         "aliasname" => names_a_row |= is_row_name(field),
         "RangeVar" if field["alias"].is_null() => names_a_row |= is_row_name(&field["relname"]),
-        "SelectStmt" => sorts_by_output_name |= sorts_by_name_of_row_field(field),
+        "SelectStmt" => {
+            sorts_by_output_name |= sorts_by_name_of_row_field(field);
+            for_each_field(field, &mut |name, field| {
+                variable_in_query |=
+                    name == "ColumnRef" && trigger_variable_named(&column_names(field)).is_some();
+            });
+        }
         _ => {}
     });
     if names_a_row {
@@ -770,21 +817,21 @@ fn compile_expression(
              OLD without an alias",
         ));
     }
-    // The variables of a trigger function without DECLARE: NEW, OLD, FOUND
-    // and the TG_ variables.
-    let variables: Vec<&str> = function
-        .datums
-        .iter()
-        .filter_map(|datum| match datum.node.as_ref()? {
-            Datum::Var(variable) => Some(variable.refname.as_str()),
-            Datum::Rec(row) => Some(row.refname.as_str()),
-            Datum::Row(row) => Some(row.refname.as_str()),
-            Datum::Recfield(_) => None,
-        })
-        .collect();
+    // In a query, a name can also be a column of a table of the query.
+    // PostgreSQL fails with 42702 when the name is both. tursopg would need
+    // the names of the columns of the tables of the query to find this.
+    if variable_in_query {
+        return Err(not_supported("a TG_ variable in a query"));
+    }
+    let is_variable = |name: &str| variables.iter().any(|(variable, _)| *variable == name);
     references.sort_by_key(|(location, _)| *location);
     let mut fields = Vec::new();
+    let mut trigger_variables = Vec::new();
     for (_, names) in references {
+        if let Some((name, promise)) = trigger_variable_named(&names) {
+            trigger_variables.push((name.to_string(), *promise));
+            continue;
+        }
         let row = match names.first().map(String::as_str) {
             Some("new") => Some(Row::New),
             Some("old") => Some(Row::Old),
@@ -821,12 +868,12 @@ fn compile_expression(
                 )))
             }
             // PL/pgSQL reads the first name as a variable, or the first two
-            // names as a block label and a variable. Both are variables that
-            // tursopg cannot read.
-            (None, [first, ..]) if variables.contains(&first.as_str()) => {
+            // names as a block label and a variable. tursopg cannot read
+            // these variables.
+            (None, [first, ..]) if is_variable(first) => {
                 return Err(not_supported(&format!("a read of the variable {first}")))
             }
-            (None, [_, second, ..]) if variables.contains(&second.as_str()) => {
+            (None, [_, second, ..]) if is_variable(second) => {
                 return Err(not_supported(&format!(
                     "a read of the variable {second} with a block label"
                 )))
@@ -834,7 +881,12 @@ fn compile_expression(
             (None, _) => {}
         }
     }
-    Ok(Expression::new(expr, fields, has_subquery))
+    Ok(Expression::new(
+        expr,
+        fields,
+        has_subquery,
+        trigger_variables,
+    ))
 }
 
 /// Whether the PL/pgSQL compiler made a datum for the field `field` of `row`
@@ -981,13 +1033,15 @@ fn statement_name(statement: &StatementNode) -> &'static str {
 /// [Expression] are private, so that the frontend gives the builder of the
 /// body only an expression that [Expression::checked] checked.
 mod expression {
-    use turso_core::ast::{self, TriggerEvent};
-    use turso_core::schema::{BTreeTable, Trigger};
-    use turso_core::Result;
+    use turso_core::ast::{self, TriggerEvent, TriggerTime};
+    use turso_core::schema::BTreeTable;
+    use turso_core::{Result, WalkControl};
+    use turso_pg_parser::pg_query::protobuf::PLpgSqlPromiseType;
     use turso_pg_parser::translator::FunctionVolatility;
 
-    use super::{field_of, no_field, Row, RowField};
-    use crate::error::not_supported;
+    use super::{field_of, no_field, Row, RowField, TriggerValues};
+    use crate::error::{not_supported, sql_parse_error};
+    use crate::functions::quote::quote_literal_cstr;
 
     /// An expression of the body of a trigger function, such as the value of
     /// an assignment.
@@ -1002,30 +1056,46 @@ mod expression {
         reads: Vec<RowField>,
         /// Whether the expression has a subquery.
         has_subquery: bool,
+        /// The TG_ variables that the expression reads, with their names
+        /// and their promises. [Expression::checked] writes the value of
+        /// each as a constant in place of its name.
+        // FIXME(pg-plpgsql-variables): PostgreSQL keeps each TG_ variable in a
+        // variable of the function, which an assignment can change, and tursopg
+        // refuses such an assignment. Variables of the body of a trigger
+        // replace these constants.
+        variables: Vec<(String, PLpgSqlPromiseType)>,
     }
 
     impl Expression {
-        pub(super) fn new(expr: ast::Expr, reads: Vec<RowField>, has_subquery: bool) -> Self {
+        pub(super) fn new(
+            expr: ast::Expr,
+            reads: Vec<RowField>,
+            has_subquery: bool,
+            variables: Vec<(String, PLpgSqlPromiseType)>,
+        ) -> Self {
             Self {
                 expr,
                 reads,
                 has_subquery,
+                variables,
             }
         }
 
-        /// The expression, for the body of `trigger` on `table`, whose
-        /// function has the volatility `volatility`. Core compiles the body
-        /// when it prepares a statement that fires the trigger, and the
-        /// expression is checked then. PostgreSQL finds a field that NEW or
-        /// OLD does not have when the expression runs. tursopg finds it when
-        /// it prepares the statement, so that statement fails also when no
-        /// row fires the trigger.
+        /// The expression, for the body of the trigger of `values` on
+        /// `table`, whose function has the volatility `volatility`, with the
+        /// value of each TG_ variable in the place of its name. Core compiles
+        /// the body when it prepares a statement that fires the trigger, and
+        /// the expression is checked then. PostgreSQL finds a field that NEW
+        /// or OLD does not have when the expression runs. tursopg finds it
+        /// when it prepares the statement, so that statement fails also when
+        /// no row fires the trigger.
         pub(super) fn checked(
             &self,
             volatility: FunctionVolatility,
-            trigger: &Trigger,
+            values: &TriggerValues<'_>,
             table: &BTreeTable,
         ) -> Result<ast::Expr> {
+            let trigger = values.trigger;
             let reads = self
                 .reads
                 .iter()
@@ -1088,7 +1158,85 @@ mod expression {
                     trigger.name
                 )));
             }
-            Ok(self.expr.clone())
+            if self.variables.is_empty() {
+                return Ok(self.expr.clone());
+            }
+            // The compiler refuses a TG_ variable in a query, so the walk does
+            // not need to enter queries.
+            let mut value = self.expr.clone();
+            turso_core::walk_expr_mut(&mut value, &mut |expr: &mut ast::Expr| {
+                if let ast::Expr::Id(name) = expr {
+                    if let Some((_, promise)) = self
+                        .variables
+                        .iter()
+                        .find(|(variable, _)| variable == name.as_str())
+                    {
+                        *expr = variable_value(*promise, values)?;
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                }
+                Ok(WalkControl::Continue)
+            })?;
+            Ok(value)
         }
+    }
+
+    /// The value of the TG_ variable with the promise `promise` for the
+    /// trigger of `values`, as a constant of the type of the variable in
+    /// PostgreSQL.
+    fn variable_value(
+        promise: PLpgSqlPromiseType,
+        values: &TriggerValues<'_>,
+    ) -> Result<ast::Expr> {
+        let text = |text: &str, ty: &str| format!("{}::pg_catalog.{ty}", quote_literal_cstr(text));
+        let trigger = values.trigger;
+        let constant = match promise {
+            PLpgSqlPromiseType::PlpgsqlPromiseTgName => text(&trigger.name, "name"),
+            PLpgSqlPromiseType::PlpgsqlPromiseTgWhen => {
+                let when = match trigger.time {
+                    TriggerTime::Before => "BEFORE",
+                    TriggerTime::After => "AFTER",
+                    TriggerTime::InsteadOf => "INSTEAD OF",
+                };
+                text(when, "text")
+            }
+            // write_trigger_body asserts that the trigger runs for each row.
+            PLpgSqlPromiseType::PlpgsqlPromiseTgLevel => text("ROW", "text"),
+            PLpgSqlPromiseType::PlpgsqlPromiseTgOp => {
+                let op = match trigger.event {
+                    TriggerEvent::Insert => "INSERT",
+                    TriggerEvent::Update | TriggerEvent::UpdateOf(_) => "UPDATE",
+                    TriggerEvent::Delete => "DELETE",
+                };
+                text(op, "text")
+            }
+            PLpgSqlPromiseType::PlpgsqlPromiseTgRelid => {
+                format!("{}::pg_catalog.oid", values.table_oid)
+            }
+            PLpgSqlPromiseType::PlpgsqlPromiseTgTableName => text(values.table_name, "name"),
+            PLpgSqlPromiseType::PlpgsqlPromiseTgTableSchema => text(values.schema_name, "name"),
+            PLpgSqlPromiseType::PlpgsqlPromiseTgNargs => {
+                format!("{}::pg_catalog.int4", values.arguments.len())
+            }
+            // TG_ARGV is NULL without arguments, and its first index is 0.
+            PLpgSqlPromiseType::PlpgsqlPromiseTgArgv if values.arguments.is_empty() => {
+                "NULL::pg_catalog.text[]".to_string()
+            }
+            PLpgSqlPromiseType::PlpgsqlPromiseTgArgv => {
+                let mut array = format!("[0:{}]=", values.arguments.len() - 1);
+                turso_pg_catalog::push_array(values.arguments, &mut array);
+                text(&array, "text[]")
+            }
+            // TG_EVENT and TG_TAG are variables of an event trigger.
+            PLpgSqlPromiseType::PlpgsqlPromiseTgEvent
+            | PLpgSqlPromiseType::PlpgsqlPromiseTgTag
+            | PLpgSqlPromiseType::PlpgsqlPromiseNone
+            | PLpgSqlPromiseType::PlpgsqlPromiseTypeUndefined => {
+                unreachable!("{promise:?} is not a TG_ variable of the trigger of a table")
+            }
+        };
+        turso_pg_parser::translator::PostgreSQLTranslator::new()
+            .translate_function_body(&format!("SELECT {constant}"))
+            .map_err(sql_parse_error)
     }
 }

@@ -146,6 +146,12 @@ impl Trigger {
     pub fn catalog_data(&self) -> &(dyn std::any::Any + Send + Sync) {
         self.catalog_data.as_ref()
     }
+
+    /// Whether the trigger runs for each row, and not one time for each
+    /// statement.
+    pub fn for_each_row(&self) -> bool {
+        self.for_each_row
+    }
 }
 
 use crate::ast::{

@@ -3,7 +3,8 @@
 # statements that change other rows.
 #
 # tursopg runs only trigger functions whose body assigns to columns of NEW,
-# runs IF and RAISE EXCEPTION, and returns NEW, OLD or NULL.
+# runs IF and RAISE EXCEPTION, reads the TG_ variables, and returns NEW, OLD
+# or NULL.
 # Each gap test has a `@compat-gap` label: its default `expect` block is the
 # answer of PostgreSQL 18, and its `expect @tursopg` block is the current
 # answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
@@ -1471,7 +1472,6 @@ expect @tursopg error {
 
 # The TG_ variables
 
-@compat-gap "syntax:plpgsql-trigger-variables"
 test tg-op {
     CREATE TABLE t (a int, created text, updated text);
     CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1493,11 +1493,7 @@ test tg-op {
 expect {
     2|insert|update
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-trigger-variables"
 test trigger-variables {
     CREATE TABLE t (a int, info text);
     CREATE FUNCTION describe() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1514,8 +1510,116 @@ test trigger-variables {
 expect {
     t_describe BEFORE ROW INSERT t public t 2 x 42 t t
 }
+
+# The TG_ variables of a DELETE trigger without arguments.
+test trigger-variables-of-delete-trigger {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '% % % %', TG_OP, TG_WHEN, TG_NARGS, TG_ARGV IS NULL; END $$;
+    CREATE TRIGGER t_refuse BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    DELETE FROM t;
+}
+@sqlstate P0001
+expect error {
+    DELETE BEFORE 0 t
+}
+
+# TG_ARGV has the first index 0. TG_NAME keeps the case of the name of the
+# trigger.
+test trigger-arguments {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION show_arguments() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.s := concat_ws('|', TG_NAME, TG_ARGV[0], tg_argv[1.5], tg_argv['1'], tg_argv[NEW.a], tg_argv[3],
+            tg_argv[0:1], tg_argv, pg_typeof(tg_name), pg_typeof(tg_relid), pg_typeof(tg_argv), Tg_Op);
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER "Show Arguments" BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION show_arguments('p', 'q', 'it''s "x" \y');
+    INSERT INTO t (a) VALUES (2);
+    SELECT s FROM t;
+}
+expect {
+    Show Arguments|p|it's "x" \y|q|it's "x" \y|\{p,q\}|[0:2]=\{p,q,"it's \\"x\\" \\\\y"\}|name|oid|text[]|INSERT
+}
+
+# TG_ARGV puts an argument in quotes when array_out does.
+test trigger-arguments-in-quotes {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION show_arguments() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.s := concat_ws('|', TG_ARGV, TG_ARGV[0] IS NULL, TG_ARGV[1], length(TG_ARGV[2]), TG_ARGV[3],
+            TG_ARGV[4], TG_ARGV[5], TG_LEVEL);
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_show_arguments BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION show_arguments('NULL', '', ' a ', 'x,y', '{z}', 'null');
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    [0:5]=\{"NULL",""," a ","x,y","\{z\}","null"\}|f||3|x,y|\{z\}|null|ROW
+}
+
+# TG_TABLE_NAME and TG_TABLE_SCHEMA are the names of the table when the
+# trigger fires.
+test trigger-table-names {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t (a int, info text);
+    CREATE FUNCTION describe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.info := TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME; RETURN NEW; END $$;
+    CREATE TRIGGER t_describe BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION describe();
+    INSERT INTO s.t (a) VALUES (1);
+    ALTER TABLE s.t RENAME TO u;
+    INSERT INTO s.u (a) VALUES (2);
+    SELECT a, info FROM s.u ORDER BY a;
+}
+expect {
+    1|s.t
+    2|s.u
+}
+
+# A quoted name in other case and TG_EVENT are not variables of the
+# function of a trigger of a table.
+test not-a-trigger-variable {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.s := "TG_OP"; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    column "TG_OP" does not exist
+}
+
+test tg-event-in-trigger-of-table {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.s := tg_event; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    column "tg_event" does not exist
+}
+
+# In a query, a name can be a TG_ variable or a column of a table of the
+# query. tursopg refuses a TG_ variable in a query.
+@compat-gap "syntax:plpgsql-trigger-variables"
+test trigger-variable-in-query {
+    CREATE TABLE log (op text);
+    INSERT INTO log VALUES ('INSERT');
+    CREATE TABLE t (a int, logged boolean);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.logged := EXISTS (SELECT 1 FROM log WHERE op = TG_OP); RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, logged FROM t;
+}
+expect {
+    1|t
+}
 @sqlstate 0A000
 expect @tursopg error {
+    a TG_ variable in a query in a PL/pgSQL function is not supported
 }
 
 # CASE

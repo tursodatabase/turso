@@ -61,6 +61,7 @@ use crate::functions::lsyscache::TRIGGEROID;
 use crate::functions::session::TriggerRow;
 use crate::node_tree::NodeTree;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
+use crate::plpgsql::TriggerValues;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::SqlFunction;
 
@@ -85,6 +86,8 @@ const TGQUAL_COLUMN: usize = column_position(PgTrigger::COLUMNS, "tgqual");
 #[derive(Debug, Clone)]
 pub(crate) struct PgTriggerData {
     pub(crate) oid: i64,
+    /// `tgrelid`: the table of the trigger.
+    table_oid: i64,
     /// `tgfoid`: the trigger function.
     function_oid: i64,
     /// `tgargs`: the arguments that the trigger gives the function.
@@ -100,6 +103,31 @@ impl PgTriggerData {
     /// The data of `trigger`, None for a trigger of `sqlite_schema`.
     pub(crate) fn of(trigger: &Trigger) -> Option<&Self> {
         trigger.catalog_data().downcast_ref()
+    }
+
+    /// The values of the TG_ variables of `trigger`, whose data this is, in
+    /// `schema`, the schema whose state has the trigger.
+    pub(crate) fn trigger_values<'a>(
+        &'a self,
+        trigger: &'a Trigger,
+        schema: &'a Schema,
+    ) -> Result<TriggerValues<'a>> {
+        let class = class_catalog(schema)
+            .and_then(|classes| classes.get_by_oid(self.table_oid))
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "the trigger {} of {} is on no table",
+                    self.oid,
+                    PgTrigger::NAME
+                ))
+            })?;
+        Ok(TriggerValues {
+            trigger,
+            arguments: &self.arguments,
+            table_oid: class.oid,
+            table_name: &class.relname,
+            schema_name: crate::catalog::schema_name_of(schema, class.relnamespace),
+        })
     }
 
     /// The trigger function of the trigger in `schema`, the schema whose
@@ -300,6 +328,7 @@ pub(crate) fn trigger_from_row(
     };
     let data = PgTriggerData {
         oid: *oid,
+        table_oid: *table_oid,
         function_oid: *function_oid,
         arguments,
         columns,
@@ -923,6 +952,7 @@ impl CatalogApply for TriggerCreated {
         };
         let data = PgTriggerData {
             oid: *oid,
+            table_oid: self.table_oid,
             function_oid: self.function_oid,
             arguments: self.arguments.clone(),
             columns: self.columns.clone(),
