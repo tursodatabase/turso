@@ -16,6 +16,7 @@ pub mod runner;
 pub mod schema;
 pub mod shrinker;
 mod signature;
+pub mod sqlite_lab;
 mod token_edits;
 mod tokens;
 

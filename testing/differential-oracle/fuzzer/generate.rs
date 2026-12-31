@@ -790,7 +790,8 @@ mod tests {
 
     #[test]
     fn ordered_json_aggregates_accept_blob_columns() {
-        use crate::engine_pair::{EnginePair, query_results_differ};
+        use crate::engine_pair::EnginePair;
+        use crate::oracle::query_results_differ;
         use sql_gen::{ColumnDef, DataType, Schema, Table};
 
         let pair = EnginePair::build_strict(
@@ -828,8 +829,9 @@ mod tests {
 
     #[test]
     fn ordered_aggregates_match_sqlite_and_ignore_input_scan_order() {
-        use crate::engine_pair::{EnginePair, query_results_differ};
+        use crate::engine_pair::EnginePair;
         use crate::oracle::QueryResult;
+        use crate::oracle::query_results_differ;
         use sql_gen::{ColumnDef, DataType, Schema, Table};
 
         let rows = [
