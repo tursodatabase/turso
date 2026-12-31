@@ -2091,25 +2091,7 @@ fn translate_add_constraint(
                 btree.name.rules(),
                 dialect.facts().foreign_keys.column_count_check,
             )?);
-            // As for CREATE TABLE, the dialect decides what to do with a
-            // foreign key if its parent table or columns cannot be its key.
-            dialect.checks().check_foreign_key_target(
-                resolver.schema(),
-                &fk,
-                &btree,
-                false,
-                namespace.id,
-            )?;
-            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
-            // PostgreSQL checks the privilege before the types.
-            resolver.with_schema(database_id, |s| {
-                let typer = dialect.typer(Some(s));
-                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                else {
-                    return Ok(());
-                };
-                schema::check_foreign_key_column_types(typer, &fk, &btree, &parent)
-            })?;
+            schema::check_new_foreign_key(&fk, &btree, false, namespace, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row

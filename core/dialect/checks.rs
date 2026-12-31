@@ -47,20 +47,23 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Refuses the foreign key `key` of `table`, of `namespace`, when the table or the columns
-    /// that it references cannot be its parent key. If `table_is_new` is true, the statement
-    /// makes `table`, and `key` can reference it before `schema` has it.
+    /// Checks the new foreign key `key` of `table`, of `namespace`: the table and the columns that
+    /// it references, the privilege on them, and the types. If `table_is_new` is true, the
+    /// statement makes `table`, and `key` can reference it before `schema` has it.
+    /// - `check_privilege`: fails when the role may not reference these columns of the parent
+    ///   table, which `schema` has.
     ///
-    /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
+    /// PostgreSQL checks all of them. SQLite accepts the key and reports
     /// "foreign key mismatch" when a statement that writes the table runs
     /// with foreign keys on.
-    fn check_foreign_key_target(
+    fn check_new_foreign_key(
         &self,
         schema: &Schema,
         key: &ForeignKey,
         table: &BTreeTable,
         table_is_new: bool,
         namespace: NamespaceId,
+        check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()>;
 
     /// Checks a statement that names `table`.

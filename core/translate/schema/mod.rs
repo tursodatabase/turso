@@ -808,117 +808,44 @@ fn validate(
                     )?;
                 }
             }
-            check_foreign_key_targets(&table, namespace, binder, connection)?;
+            for fk in &table.foreign_keys {
+                check_new_foreign_key(fk, &table, true, namespace, binder, connection)?;
+            }
         }
     }
     Ok(())
 }
 
-/// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key, or columns
-/// whose types cannot be compared with the types of its own columns, and
-/// checks that the role may reference the parent table.
-fn check_foreign_key_targets(
+/// Lets the dialect check the new foreign key `fk` of `table`
+/// ([crate::dialect::DialectChecks::check_new_foreign_key]).
+pub(super) fn check_new_foreign_key(
+    fk: &ForeignKey,
     table: &BTreeTable,
+    table_is_new: bool,
     namespace: NamespaceRef,
-    binder: &Resolver,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    let checks = binder.catalog.dialect.checks();
-    let schema = binder.catalog.schema();
-    let typer = binder.catalog.typer_if_any();
-    for fk in &table.foreign_keys {
-        checks.check_foreign_key_target(schema, fk, table, true, namespace.id)?;
-        check_references_privilege(fk, namespace.database_id, binder, connection)?;
-        // PostgreSQL checks the privilege before the types.
-        if references_new_table(fk, table, namespace) {
-            check_foreign_key_column_types(typer, fk, table, table)?;
-        } else if let Some(parent) =
-            schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-        {
-            check_foreign_key_column_types(typer, fk, table, &parent)?;
-        }
-    }
-    Ok(())
-}
-
-/// Fails when a column of the foreign key `fk` cannot be compared with the parent column it
-/// references, as in PostgreSQL. Skips missing columns (a later check reports them) and pairs
-/// of untyped columns.
-pub(super) fn check_foreign_key_column_types(
-    typer: Option<&dyn crate::dialect::DialectTyper>,
-    fk: &ForeignKey,
-    child: &BTreeTable,
-    parent: &BTreeTable,
-) -> Result<()> {
-    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
-        parent
-            .primary_key_columns
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect()
-    } else {
-        fk.parent_columns.iter().map(String::as_str).collect()
-    };
-    for (child_column, parent_column) in fk.child_columns.iter().zip(parent_columns) {
-        let (Some((_, child_column)), Some((_, parent_column))) = (
-            child.get_column(child_column),
-            parent.get_column(parent_column),
-        ) else {
-            continue;
-        };
-        if (child_column.value_type(), parent_column.value_type()) == (None, None) {
-            continue;
-        }
-        crate::schema::typed_key_column_comparison(typer, fk, child, child_column, parent_column)?;
-    }
-    Ok(())
-}
-
-/// Fails when the role lacks the REFERENCES privilege on the parent table of
-/// `fk` and on a column that `fk` refers to, as in PostgreSQL: the checks of
-/// the foreign key read these columns of the parent table. A parent that the
-/// schema does not have yet is the new table itself.
-pub(super) fn check_references_privilege(
-    fk: &ForeignKey,
-    database_id: usize,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let parent = resolver.with_schema(database_id, |s| {
-        s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-    });
-    let Some(parent) = parent else {
-        return Ok(());
+    let parent = NamespaceRef {
+        database_id: namespace.database_id,
+        id: fk.parent_namespace,
     };
-    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
-        parent
-            .primary_key_columns
-            .iter()
-            .map(|(column, _)| column.as_str())
-            .collect()
-    } else {
-        fk.parent_columns.iter().map(String::as_str).collect()
-    };
-    // A key that names a column that the parent does not have is an error of
-    // its own. Only the privilege on the table lets the statement get there.
-    let referenced: Option<Vec<&str>> = parent_columns
-        .iter()
-        .map(|column| {
-            let (_, column) = parent.get_column(column)?;
-            Some(column.name.as_str())
-        })
-        .collect();
-    roles::check_privilege_on_columns(
-        resolver,
-        connection,
-        NamespaceRef {
-            database_id,
-            id: fk.parent_namespace,
+    resolver.catalog.dialect.checks().check_new_foreign_key(
+        resolver.schema(),
+        fk,
+        table,
+        table_is_new,
+        namespace.id,
+        &|columns| {
+            roles::check_privilege_on_columns(
+                resolver,
+                connection,
+                parent,
+                fk.parent_table.as_str(),
+                ast::Privilege::References,
+                columns,
+            )
         },
-        parent.name.as_str(),
-        ast::Privilege::References,
-        &referenced.unwrap_or_default(),
     )
 }
 
@@ -938,12 +865,6 @@ pub(super) fn check_foreign_key_columns_exist(
         )));
     }
     Ok(())
-}
-
-/// Whether `fk`, a foreign key of the new table `table` in `namespace`,
-/// references `table` itself.
-fn references_new_table(fk: &ForeignKey, table: &BTreeTable, namespace: NamespaceRef) -> bool {
-    fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str())
 }
 
 /// SQLite's column type check: any name in a non-STRICT table, and in a STRICT table

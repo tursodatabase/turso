@@ -348,13 +348,14 @@ impl DialectChecks for SqliteDialect {
 
     /// SQLite accepts every foreign key target, without looking it up. A
     /// write with foreign keys on then fails with "foreign key mismatch".
-    fn check_foreign_key_target(
+    fn check_new_foreign_key(
         &self,
         _schema: &Schema,
         _key: &ForeignKey,
         _table: &BTreeTable,
         _table_is_new: bool,
         _namespace: NamespaceId,
+        _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
         Ok(())
     }

@@ -1,9 +1,11 @@
-//! The checks of `ATAddForeignKeyConstraint` for the table and the columns that a foreign key
-//! references: the relation is a table, and one of its unique keys has the columns.
+//! Port of the checks of `ATAddForeignKeyConstraint`: the relation that a new foreign key references
+//! is a table, one of its unique keys has the columns, the role may reference them, and their types
+//! can be compared with the types of the referencing columns.
 
 use std::collections::BTreeSet;
 
-use turso_core::schema::{BTreeTable, ForeignKey, RelationKind, Schema};
+use turso_core::dialect::DialectTyper;
+use turso_core::schema::{BTreeTable, Column, ForeignKey, RelationKind, Schema};
 use turso_core::{NamespaceId, Result};
 use turso_pg_parser::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
@@ -13,15 +15,15 @@ use turso_pg_parser::errcodes::{
 use crate::catalog::{is_catalog_relation_name, is_catalog_view_name};
 use crate::error::{not_supported, sqlstate_error};
 
-/// Refuses the foreign key `fk` of `table`, of `namespace`, when the table or the columns that it
-/// references cannot be its key. If `table_is_new` is true, CREATE TABLE makes `table`, and `fk`
-/// can reference `table` before the schema has it.
-pub(crate) fn check_foreign_key_target(
+/// [turso_core::DialectChecks::check_new_foreign_key].
+pub(crate) fn check_new_foreign_key(
+    typer: &dyn DialectTyper,
     schema: &Schema,
     fk: &ForeignKey,
     table: &BTreeTable,
     table_is_new: bool,
     namespace: NamespaceId,
+    check_privilege: &dyn Fn(&[&str]) -> Result<()>,
 ) -> Result<()> {
     let name = fk.parent_table.as_str();
     let references_itself =
@@ -86,7 +88,14 @@ pub(crate) fn check_foreign_key_target(
             None,
         ));
     }
-    // PostgreSQL looks for the unique key before it compares the column counts.
+    // The role owns the new table.
+    if !references_itself {
+        let names: Vec<&str> = columns
+            .iter()
+            .map(|column| parent.columns()[*column].name.as_str())
+            .collect();
+        check_privilege(&names)?;
+    }
     if columns.len() != fk.child_columns.len() {
         return Err(sqlstate_error(
             ERRCODE_INVALID_FOREIGN_KEY,
@@ -98,6 +107,27 @@ pub(crate) fn check_foreign_key_target(
         return Err(not_supported(format!(
             "a foreign key that references the columns of a unique constraint of table \"{name}\" in another order than the constraint"
         )));
+    }
+    for (child_column, parent_column) in fk.child_columns.iter().zip(columns) {
+        // A later check reports a missing column of the new table.
+        let Some((_, child_column)) = table.get_column(child_column) else {
+            continue;
+        };
+        let parent_column = &parent.columns()[parent_column];
+        let value_type = |column: &Column| {
+            column
+                .value_type()
+                .expect("every column of a typed table has a type")
+        };
+        // Fails when the types cannot be compared.
+        typer.foreign_key_comparison(
+            fk,
+            table.name.as_str(),
+            &child_column.name,
+            value_type(child_column),
+            &parent_column.name,
+            value_type(parent_column),
+        )?;
     }
     Ok(())
 }

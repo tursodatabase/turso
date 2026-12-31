@@ -873,20 +873,24 @@ impl DialectChecks for PostgresDialect {
         crate::removal::check_removal(connection, namespace.id, removal)
     }
 
-    fn check_foreign_key_target(
+    fn check_new_foreign_key(
         &self,
         schema: &Schema,
         key: &ForeignKey,
         table: &BTreeTable,
         table_is_new: bool,
         namespace: NamespaceId,
+        check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
-        crate::foreign_key_target::check_foreign_key_target(
+        crate::new_foreign_key::check_new_foreign_key(
+            self.typer(Some(schema))
+                .expect("the PostgreSQL dialect has a typer"),
             schema,
             key,
             table,
             table_is_new,
             namespace,
+            check_privilege,
         )
     }
 
