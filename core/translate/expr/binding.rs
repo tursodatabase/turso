@@ -2025,7 +2025,6 @@ fn bind_typed_call(
 ) -> Result<()> {
     // SQLite's check of a call in a schema expression does not apply to typed dialect functions.
     // The statement checks later that the expression is immutable.
-    expand_star_arguments(expr, &mut binding.tables, resolver)?;
     if let Some(kind) = scope
         .self_reference
         .and_then(SelfReference::schema_expr_kind)
