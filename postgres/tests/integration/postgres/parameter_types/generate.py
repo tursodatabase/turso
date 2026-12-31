@@ -32,6 +32,7 @@ TEXTS = ["'x'", "$1", "concat($1, 'x')"]
 # Operands that PostgreSQL makes boolean before it reads the next operand.
 OPERANDS = ["true", "$1", "concat($1, 'x') = 'tx'", "t.a = $1"]
 INTEGERS = ["1", "$1", "length(concat($1, 'x'))"]
+KEYS = ["t.b", "concat($1, 'x')", "t.a = $1"]
 
 TEMPLATES = [
     ("SELECT {v} FROM t JOIN u ON {on} WHERE {w}", dict(v=VALUES, on=CONDITIONS, w=CONDITIONS)),
@@ -90,6 +91,12 @@ TEMPLATES = [
      dict(p=OPERANDS, q=OPERANDS, w=OPERANDS, x=OPERANDS)),
     ("SELECT {p} FROM t LIMIT {q} OFFSET {r}", dict(p=TEXTS, q=INTEGERS, r=INTEGERS)),
     ("SELECT DISTINCT {p} FROM t LIMIT {q} OFFSET {r}", dict(p=TEXTS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT {v}, count(*) OVER (PARTITION BY {p} ORDER BY {o}) FROM t WHERE {w} "
+     "ORDER BY {k} LIMIT {l}",
+     dict(v=TEXTS, p=KEYS, o=KEYS, w=["true", "t.a = $1"], k=KEYS, l=["1", "$1"])),
+    ("SELECT {v}, count(*) OVER w FROM t WHERE {x} WINDOW w AS "
+     "(PARTITION BY {p} ORDER BY {o} ROWS BETWEEN {q} PRECEDING AND {r} FOLLOWING)",
+     dict(v=TEXTS, x=["true", "t.a = $1"], p=KEYS, o=KEYS, q=INTEGERS, r=INTEGERS)),
     ("SELECT {p} BETWEEN {q} AND {r}", dict(p=INTEGERS, q=INTEGERS, r=INTEGERS)),
     ("SELECT {p} NOT BETWEEN SYMMETRIC {q} AND {r}", dict(p=INTEGERS, q=INTEGERS, r=INTEGERS)),
     ("SELECT (ARRAY[[1, 2], [3, 4]])[{p}][{q}], (ARRAY[1, 2])[{r}:{x}]",

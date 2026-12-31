@@ -584,6 +584,99 @@ expect {
     |1|4|{"(4,,)"}
 }
 
+setup late_windows {
+    CREATE TABLE lw (a int PRIMARY KEY, b text);
+    INSERT INTO lw VALUES (1, 'z'), (2, 'y'), (3, 'x');
+}
+
+# PostgreSQL reads the windows after all other clauses, so another clause gives $1 its type.
+@setup late_windows
+test inline-window-reads-a-parameter-that-where-types {
+    PREPARE p AS SELECT a, count(*) OVER (ORDER BY concat($1, 'x')) FROM lw WHERE a > $1 ORDER BY a;
+    EXECUTE p(1);
+}
+expect {
+    2|2
+    3|2
+}
+
+@setup late_windows
+test named-window-reads-a-parameter-that-limit-types {
+    PREPARE p AS SELECT a, count(*) OVER w FROM lw WINDOW w AS (PARTITION BY concat($1, 'x')) ORDER BY a LIMIT $1;
+    EXECUTE p(2);
+}
+expect {
+    1|3
+    2|3
+}
+
+@setup late_windows
+test frame-offset-with-a-parameter-that-the-select-list-uses-untyped {
+    PREPARE p AS SELECT count(*) OVER (ORDER BY a ROWS $1 PRECEDING), concat($1, 'x') FROM lw;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+# The first offset becomes a bigint before the second one is read.
+@setup late_windows
+test first-frame-offset-types-a-parameter-of-the-second {
+    PREPARE p AS SELECT a, count(*) OVER (ORDER BY a ROWS BETWEEN $1 PRECEDING AND length(concat($1, 'x')) FOLLOWING) FROM lw ORDER BY a;
+    EXECUTE p(1);
+}
+expect {
+    1|3
+    2|3
+    3|2
+}
+
+@setup late_windows
+test first-frame-offset-is-checked-before-the-second {
+    SELECT count(*) OVER (ORDER BY a ROWS BETWEEN a PRECEDING AND true FOLLOWING) FROM lw;
+}
+@sqlstate 42P10
+expect error {
+    argument of ROWS must not contain variables
+}
+
+@setup late_windows
+test bad-name-in-where-comes-before-one-in-a-window {
+    SELECT count(*) OVER w, count(*) OVER (ORDER BY nope3) FROM lw WHERE nope1 = 1 WINDOW w AS (ORDER BY nope2);
+}
+@sqlstate 42703
+expect error {
+    column "nope1" does not exist
+}
+
+@setup late_windows
+test bad-name-in-the-window-clause-comes-before-one-in-over {
+    SELECT count(*) OVER (ORDER BY nope3) FROM lw WINDOW w AS (ORDER BY nope2);
+}
+@sqlstate 42703
+expect error {
+    column "nope2" does not exist
+}
+
+@setup late_windows
+test missing-base-window-comes-before-a-bad-name {
+    SELECT count(*) OVER (w ORDER BY nope) FROM lw;
+}
+@sqlstate 42704
+expect error {
+    window "w" does not exist
+}
+
+@setup late_windows
+test same-window-written-in-two-ways {
+    SELECT a, sum(a) OVER (ORDER BY a), sum(a) OVER w, rank() OVER w FROM lw WINDOW w AS (ORDER BY lw.a) ORDER BY sum(a) OVER (ORDER BY a) DESC;
+}
+expect {
+    3|6|6|3
+    2|3|3|2
+    1|1|1|1
+}
+
 # SQL leaves the order of the rows open here. We sort the partitions with NULL first.
 @compat-gap "syntax:window-function"
 test window-partition-with-a-null-key-without-order-by {

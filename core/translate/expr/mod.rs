@@ -96,7 +96,7 @@ pub(crate) use binding::{
     check_typed_sql_function_body, DefaultBind, FinishMode,
 };
 pub(super) use binding::{
-    bind_names_and_subqueries, bind_typed_window_clause, call_has_over_clause, contains_over_clause,
+    bind_names_and_subqueries, bind_window_definitions, call_has_over_clause, contains_over_clause,
 };
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub use columns::{emit_stored_column, emit_table_column};
