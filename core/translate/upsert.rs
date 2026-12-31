@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::ast::{self, TriggerEvent, TriggerTime, Upsert};
+use crate::ast::{self, TriggerTime, Upsert};
 
 use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::emitter::new_values::{
@@ -884,8 +884,7 @@ pub(super) fn emit_upsert(
             let has_relevant_after_triggers = has_triggers_including_temp(
                 resolver,
                 upsert_namespace,
-                TriggerEvent::Update,
-                Some(UpdatedColumns::Names(set_column_names)),
+                &FiringEvent::update(btree_table, UpdatedColumns::Names(set_column_names)),
                 btree_table,
                 connection,
             );
@@ -912,8 +911,7 @@ pub(super) fn emit_upsert(
             let has_relevant_after_triggers = has_triggers_including_temp(
                 resolver,
                 upsert_namespace,
-                TriggerEvent::Update,
-                Some(UpdatedColumns::Names(set_column_names)),
+                &FiringEvent::update(btree_table, UpdatedColumns::Names(set_column_names)),
                 btree_table,
                 connection,
             );
@@ -1575,9 +1573,7 @@ fn do_update_firing_statement<'a>(
     FiringStatement {
         table,
         namespace,
-        event: FiringEvent::Update {
-            set_columns: UpdatedColumns::Names(set_columns),
-        },
+        event: FiringEvent::update(table, UpdatedColumns::Names(set_columns)),
         conflict_override: Some(ast::ResolveType::Abort),
     }
 }

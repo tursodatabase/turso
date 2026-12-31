@@ -4,7 +4,7 @@ use super::new_values::{
 };
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
+use crate::ast::{ResolveType, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
@@ -723,7 +723,7 @@ pub(in crate::translate) fn update_firing_statement<'a>(
     FiringStatement {
         table: btree_table,
         namespace,
-        event: FiringEvent::Update { set_columns },
+        event: FiringEvent::update(btree_table, set_columns),
         conflict_override,
     }
 }
@@ -1150,8 +1150,7 @@ fn emit_update_insns<'a>(
         has_triggers_including_temp(
             &t_ctx.resolver,
             update_namespace,
-            TriggerEvent::Update,
-            Some(updated_column_names),
+            &FiringEvent::update(&btree_table, updated_column_names),
             &btree_table,
             connection,
         )
@@ -1322,8 +1321,7 @@ fn emit_update_insns<'a>(
             has_after_triggers = has_triggers_including_temp(
                 &t_ctx.resolver,
                 update_namespace,
-                TriggerEvent::Update,
-                Some(updated_column_names),
+                &FiringEvent::update(&btree_table, updated_column_names),
                 &btree_table,
                 connection,
             );

@@ -30,11 +30,11 @@
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
 
-use crate::ast::{ResolveType, TriggerEvent};
+use crate::ast::ResolveType;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
-use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
+use crate::translate::trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
 
@@ -274,8 +274,7 @@ pub(super) fn set_update_stmt_journal_flags(
     let has_triggers = has_triggers_including_temp(
         resolver,
         namespace,
-        TriggerEvent::Update,
-        Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
+        &FiringEvent::update(&btree_table, UpdatedColumns::SetClauses(&plan.set_clauses)),
         &btree_table,
         connection,
     );

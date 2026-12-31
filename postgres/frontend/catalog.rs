@@ -456,6 +456,7 @@ impl Dialect for PostgresDialect {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &turso_core::trigger_body::FiringEvent<'_>,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
         // The triggers of pg_trigger, and the triggers of sqlite_schema, which
         // compile_trigger_body refuses: a statement does not skip them.
@@ -466,6 +467,7 @@ impl Dialect for PostgresDialect {
             .flat_map(|class| class.reltriggers.iter())
             .map(|(trigger, _)| Arc::clone(trigger))
             .chain(schema.get_triggers_for_table(namespace, table).cloned())
+            .filter(|trigger| event.fires(&trigger.event))
             .collect()
     }
 

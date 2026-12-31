@@ -71,7 +71,7 @@ use crate::{
     namespace::NamespaceId,
     schema::{Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
-    trigger_body::TriggerBodyBuilder,
+    trigger_body::{FiringEvent, TriggerBodyBuilder},
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -551,9 +551,13 @@ pub trait Dialect: Send + Sync + 'static {
     fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
 
     /// The triggers on table `table` of `namespace`, in the database of
-    /// `schema`. Core filters them by time and event, orders them and fires
-    /// them. Each call gives the same `Arc` for a trigger, because the cache
-    /// of compiled bodies and the check of recursion compare the pointers.
+    /// `schema`, that a statement with the change `event` to the table fires.
+    /// The dialect selects them, because the catalog that stores a trigger
+    /// decides what identifies the columns of `UPDATE OF`: `sqlite_schema` has
+    /// their names, and `pg_trigger` has their numbers. Core filters the
+    /// triggers by time, orders them and fires them. Each call gives the same
+    /// `Arc` for a trigger, because the cache of compiled bodies and the check
+    /// of recursion compare the pointers.
     /// Code that reads the commands of trigger bodies does not call this
     /// method, for example ALTER TABLE and the AUTOINCREMENT check of INSERT.
     /// It reads the triggers of `sqlite_schema` from the schema.
@@ -562,6 +566,7 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &FiringEvent<'_>,
     ) -> Vec<Arc<Trigger>>;
 
     /// Writes the body of `trigger` with `builder`: the subprogram that runs

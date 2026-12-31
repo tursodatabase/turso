@@ -18,7 +18,7 @@ use crate::schema::{
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
-use crate::trigger_body::TriggerBodyBuilder;
+use crate::trigger_body::{FiringEvent, TriggerBodyBuilder};
 use crate::vdbe::Register;
 use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 
@@ -30,9 +30,11 @@ impl Dialect for DialectThatCannotParse {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &FiringEvent<'_>,
     ) -> Vec<Arc<Trigger>> {
         schema
             .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event))
             .cloned()
             .collect()
     }
