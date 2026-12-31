@@ -19,11 +19,11 @@ impl<'a> RelationScope<'a> {
         Self { visit }
     }
 
-    /// The relation named `name` that the lookup of SQLite gives a statement that accepts
-    /// `kinds`: the first relation of one of `kinds`. One rule more holds for a statement
-    /// that accepts a table or a view: it stops at a sequence with the name, and then
-    /// finds no table. A statement on a sequence or an index does not stop at a relation
-    /// of another kind.
+    /// The relation that `name` means in SQLite for a statement that accepts `kinds`: the
+    /// first relation of one of `kinds`. A relation of another kind does not stop the
+    /// lookup, with one exception. A sequence shares the names of the tables and views of
+    /// its database. So for a statement that accepts a table or a view, the name means a
+    /// sequence that comes first, also when the statement does not accept a sequence.
     pub fn first_relation(&self, name: &str, kinds: RelationKinds) -> Option<Relation> {
         let stops_at = if kinds.intersects(RelationKinds::TABLES_AND_VIEWS) {
             kinds.union(RelationKinds::SEQUENCE)
@@ -31,7 +31,6 @@ impl<'a> RelationScope<'a> {
             kinds
         };
         self.first(|schema, namespace| schema.relation(namespace, name, stops_at))
-            .filter(|relation| kinds.accepts(relation.kind))
     }
 
     /// The first value that `find` gives for a namespace of the scope.

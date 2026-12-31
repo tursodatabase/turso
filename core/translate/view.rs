@@ -510,7 +510,7 @@ pub(super) fn translate_drop_view(
     // attached databases, so DROP VIEW finds temp views like SQLite does.
     let normalized_view_name =
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
-    let lookup = resolver.relation(view_name, RelationKinds::TABLE_LIKE)?;
+    let lookup = resolver.relation(view_name, RelationKinds::TABLES_AND_VIEWS)?;
     let Some(namespace) = lookup.namespace() else {
         if if_exists {
             return Ok(());

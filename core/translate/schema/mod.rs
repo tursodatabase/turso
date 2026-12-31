@@ -2031,7 +2031,7 @@ pub(super) fn translate_drop_table(
     let opts = ProgramBuilderOpts::new(4, 40, 4);
     program.extend(&opts);
 
-    let lookup = resolver.relation(&tbl_name, RelationKinds::TABLE_LIKE)?;
+    let lookup = resolver.relation(&tbl_name, RelationKinds::TABLES_AND_VIEWS)?;
     let Some(namespace) = lookup.namespace() else {
         if if_exists {
             return Ok(());

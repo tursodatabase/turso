@@ -787,20 +787,36 @@ pub(super) fn translate_drop_policy(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let table_exists = match resolver.relation(tbl_name, RelationKinds::TABLE_LIKE) {
-        Ok(lookup) => lookup.found().and_then(Relation::into_table).is_some(),
+    // As PostgreSQL does, take a sequence as the relation too. It has no policy, and the
+    // dialect says so.
+    let relation = match resolver.relation(tbl_name, RelationKinds::TABLE_LIKE) {
+        Ok(lookup) => lookup.found(),
         // A relation of another kind has the name, so the table is not missing.
         Err(error @ LimboError::WrongRelationKind(_)) => return Err(error),
-        Err(_) => false,
+        Err(_) => None,
     };
+    let sequence_namespace = relation
+        .as_ref()
+        .filter(|relation| relation.kind == RelationKind::Sequence)
+        .map(|relation| relation.namespace);
+    let table_exists = relation.and_then(Relation::into_table).is_some();
     if if_exists && !table_exists {
         return Ok(());
     }
-    let (namespace, table) = row_security_table(tbl_name, resolver)?;
+    let (namespace, name) = match sequence_namespace {
+        Some(namespace) => {
+            let rules = resolver.schema().ident_rules();
+            (namespace, normalize_ident(rules, tbl_name.name.as_str()))
+        }
+        None => {
+            let (namespace, table) = row_security_table(tbl_name, resolver)?;
+            (namespace, table.name.key())
+        }
+    };
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &table.name.key(),
+            name: &name,
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -869,7 +885,7 @@ fn row_security_table(
     qualified_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<(NamespaceRef, Arc<BTreeTable>)> {
-    let lookup = resolver.relation(qualified_name, RelationKinds::TABLE_LIKE)?;
+    let lookup = resolver.relation(qualified_name, RelationKinds::TABLES_AND_VIEWS)?;
     let namespace = lookup.namespace_for(qualified_name.name.as_str())?;
     let table_name = normalize_ident(
         resolver.schema().ident_rules(),
@@ -878,10 +894,7 @@ fn row_security_table(
     if namespace.database_id != MAIN_DB_ID {
         bail_parse_error!("row-level security is only supported for tables in the main database");
     }
-    let relation = lookup
-        .found()
-        .filter(|relation| relation.kind != RelationKind::Sequence);
-    let Some(relation) = relation else {
+    let Some(relation) = lookup.found() else {
         bail_error!(
             UndefinedTable,
             "relation \"{}\" does not exist",

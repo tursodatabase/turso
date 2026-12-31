@@ -556,10 +556,8 @@ impl<'a> CatalogContext<'a> {
         kinds: RelationKinds,
     ) -> Result<RelationLookup> {
         let relation = self.resolve_relation(self.lookup_order(search_order), name, kinds)?;
-        Ok(relation.map_or(
-            RelationLookup::Missing(search_order.first().copied()),
-            RelationLookup::Found,
-        ))
+        let missing_in = search_order.first().copied();
+        Ok(RelationLookup::of(relation, kinds, missing_in))
     }
 
     /// Looks up `name` in `namespace` only.
@@ -570,18 +568,11 @@ impl<'a> CatalogContext<'a> {
         kinds: RelationKinds,
     ) -> Result<RelationLookup> {
         let relation = self.resolve_relation(std::iter::once(namespace), name, kinds)?;
-        Ok(relation.map_or(
-            RelationLookup::Missing(Some(namespace)),
-            RelationLookup::Found,
-        ))
+        Ok(RelationLookup::of(relation, kinds, Some(namespace)))
     }
 
     /// The relation that `name` means in `namespaces`, as the dialect says
     /// ([crate::dialect::Dialect::resolve_relation]).
-    #[turso_macros::spec(ensures: |out| {
-        // The dialect gives a relation that the statement accepts, or it fails.
-        !matches!(out, Ok(Some(relation)) if !kinds.accepts(relation.kind))
-    })]
     fn resolve_relation(
         &self,
         namespaces: impl Iterator<Item = NamespaceRef> + Clone,
@@ -825,14 +816,33 @@ pub(super) enum RelationLookup {
     /// written with, or else the first one of the lookup order. None when the lookup
     /// order is empty.
     Missing(Option<NamespaceRef>),
+    /// The name means a relation of this namespace that the statement does not accept,
+    /// and the dialect does not refuse the statement for it. The statement finds no
+    /// relation of its kinds in this namespace, and does not look in a later one.
+    OtherKind(NamespaceRef),
 }
 
 impl RelationLookup {
+    /// The lookup of a statement that accepts `kinds`, when the dialect says that the name
+    /// means `relation`. `missing_in` is the namespace in which a name that means no
+    /// relation is missing.
+    fn of(
+        relation: Option<Relation>,
+        kinds: RelationKinds,
+        missing_in: Option<NamespaceRef>,
+    ) -> Self {
+        match relation {
+            Some(relation) if kinds.accepts(relation.kind) => Self::Found(relation),
+            Some(relation) => Self::OtherKind(relation.namespace),
+            None => Self::Missing(missing_in),
+        }
+    }
+
     /// The relation that the name means.
     pub(super) fn found(self) -> Option<Relation> {
         match self {
             Self::Found(relation) => Some(relation),
-            Self::Missing(_) => None,
+            Self::Missing(_) | Self::OtherKind(_) => None,
         }
     }
 
@@ -848,6 +858,7 @@ impl RelationLookup {
         match self {
             Self::Found(relation) => Some(relation.namespace),
             Self::Missing(namespace) => *namespace,
+            Self::OtherKind(namespace) => Some(*namespace),
         }
     }
 
@@ -855,7 +866,7 @@ impl RelationLookup {
     /// found none.
     fn or_else(self, relation: impl FnOnce() -> Option<Relation>) -> Self {
         match self {
-            Self::Found(_) => self,
+            Self::Found(_) | Self::OtherKind(_) => self,
             Self::Missing(_) => relation().map_or(self, Self::Found),
         }
     }

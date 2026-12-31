@@ -115,7 +115,7 @@ pub(super) fn bind_delete(
     } else {
         (ast::Privilege::Delete, Command::Delete)
     };
-    let lookup = resolver.queried_relation(tbl_name, RelationKinds::TABLE_LIKE)?;
+    let lookup = resolver.queried_relation(tbl_name, RelationKinds::TABLES_AND_VIEWS)?;
     let namespace = lookup.namespace_for(tbl_name.name.as_str())?;
 
     let normalized_table_name =

@@ -142,7 +142,7 @@ pub(super) fn translate_create_index(
             let mut table = ast::QualifiedName::single(original_tbl_name.clone());
             table.namespace.clone_from(&original_idx_name.namespace);
             resolver
-                .relation(&table, RelationKinds::TABLE_LIKE)?
+                .relation(&table, RelationKinds::TABLES_AND_VIEWS)?
                 .namespace_for(original_tbl_name.as_str())?
         }
     };

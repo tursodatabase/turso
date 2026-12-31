@@ -264,7 +264,7 @@ pub(super) fn bind_insert_statement(
     };
 
     let table_name = &tbl_name.name;
-    let lookup = resolver.queried_relation(&tbl_name, RelationKinds::TABLE_LIKE)?;
+    let lookup = resolver.queried_relation(&tbl_name, RelationKinds::TABLES_AND_VIEWS)?;
     let namespace = lookup.namespace_for(table_name.as_str())?;
     let Some(table) = lookup.found().and_then(Relation::into_table) else {
         return Err(resolver.catalog.dialect.refusal_error(

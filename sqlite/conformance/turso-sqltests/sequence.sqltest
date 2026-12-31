@@ -543,3 +543,25 @@ test trigger-calls-nextval-of-a-temp-sequence {
 expect {
     1
 }
+
+# A statement on a table or a view finds nothing in the database of a sequence with the
+# name, and does not go on to the next database.
+test drop-view-if-exists-behind-a-temp-sequence-of-the-same-name-does-nothing {
+    CREATE TABLE x7_t(a);
+    CREATE VIEW main.x7 AS SELECT a FROM x7_t;
+    CREATE SEQUENCE temp.x7;
+    DROP VIEW IF EXISTS x7;
+    SELECT count(*) FROM main.sqlite_schema WHERE name = 'x7';
+}
+expect {
+    1
+}
+
+test create-index-on-a-table-behind-a-temp-sequence-of-the-same-name-finds-no-table {
+    CREATE TABLE main.x8(a);
+    CREATE SEQUENCE temp.x8;
+    CREATE INDEX x8_i ON x8(a);
+}
+expect error {
+    no such table
+}

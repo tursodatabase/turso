@@ -898,3 +898,94 @@ test references-takes-the-first-relation-on-the-search-path {
 expect error {
     cannot open relation "rn_fkx_x"
 }
+
+# A sequence is a relation too. A statement on a table does not accept it, and does not
+# take a table of a later schema. Each statement of PostgreSQL has its own message for
+# a sequence, so these tests check the SQLSTATE only.
+test delete-takes-the-sequence-that-comes-first {
+    CREATE SCHEMA rn_sqd_a;
+    CREATE SCHEMA rn_sqd_b;
+    CREATE SEQUENCE rn_sqd_a.rn_sqd_x;
+    CREATE TABLE rn_sqd_b.rn_sqd_x (i int);
+    SET search_path TO rn_sqd_a, rn_sqd_b;
+    DELETE FROM rn_sqd_x;
+}
+@sqlstate 42809
+expect error {
+}
+
+test insert-into-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sqi_s;
+    INSERT INTO rn_sqi_s VALUES (1);
+}
+@sqlstate 42809
+expect error {
+}
+
+test update-of-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_squ_s;
+    UPDATE rn_squ_s SET last_value = 1;
+}
+@sqlstate 42809
+expect error {
+}
+
+test truncate-of-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sqt_s;
+    TRUNCATE rn_sqt_s;
+}
+@sqlstate 42809
+expect error {
+}
+
+test alter-table-add-column-of-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sqa_s;
+    ALTER TABLE rn_sqa_s ADD COLUMN c int;
+}
+@sqlstate 42809
+expect error {
+}
+
+test create-index-on-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sqx_s;
+    CREATE INDEX rn_sqx_i ON rn_sqx_s (last_value);
+}
+@sqlstate 42809
+expect error {
+}
+
+test create-policy-on-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sqp_s;
+    CREATE POLICY rn_sqp_p ON rn_sqp_s USING (true);
+}
+@sqlstate 42809
+expect error {
+}
+
+test alter-sequence-owned-by-a-column-of-a-sequence-is-rejected {
+    CREATE SEQUENCE rn_sqo_s;
+    CREATE SEQUENCE rn_sqo_q;
+    ALTER SEQUENCE rn_sqo_q OWNED BY rn_sqo_s.last_value;
+}
+@sqlstate 42809
+expect error {
+}
+
+# DROP POLICY takes a sequence as its relation. A sequence has no policy.
+test drop-policy-if-exists-on-a-sequence-does-nothing {
+    CREATE SEQUENCE rn_sqq_s;
+    DROP POLICY IF EXISTS rn_sqq_p ON rn_sqq_s;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-policy-on-a-sequence-finds-no-policy {
+    CREATE SEQUENCE rn_sqr_s;
+    DROP POLICY rn_sqr_p ON rn_sqr_s;
+}
+@sqlstate 42704
+expect error {
+    policy "rn_sqr_p" for table "rn_sqr_s" does not exist
+}

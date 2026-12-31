@@ -516,7 +516,7 @@ pub(super) fn translate_alter_table(
         _ => {}
     }
     let table_name = qualified_name.name.as_str();
-    let lookup = resolver.relation(&qualified_name, RelationKinds::TABLE_LIKE)?;
+    let lookup = resolver.relation(&qualified_name, RelationKinds::TABLES_AND_VIEWS)?;
     let namespace = lookup.namespace_for(table_name)?;
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;

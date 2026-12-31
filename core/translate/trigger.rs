@@ -121,7 +121,7 @@ pub(super) fn translate_create_trigger(
     let target_table_namespace = if temporary {
         // A temp trigger's target table can be in any schema.
         resolver
-            .relation(&tbl_name, RelationKinds::TABLE_LIKE)?
+            .relation(&tbl_name, RelationKinds::TABLES_AND_VIEWS)?
             .namespace_for(tbl_name.name.as_str())?
     } else if tbl_name.namespace.is_some() {
         resolver.resolve_namespace(&tbl_name)?
@@ -315,7 +315,7 @@ fn resolve_create_trigger_namespace(
     // of a table of the main database, into temp for a temp table. SQLite
     // stores a trigger on an attached database's table in main.
     let table = resolver
-        .relation(tbl_name, RelationKinds::TABLE_LIKE)?
+        .relation(tbl_name, RelationKinds::TABLES_AND_VIEWS)?
         .namespace_for(tbl_name.name.as_str())?;
     match table.database_id {
         crate::TEMP_DB_ID => Ok(NamespaceRef::root_of(crate::TEMP_DB_ID)),

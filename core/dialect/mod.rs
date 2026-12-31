@@ -377,6 +377,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// relation with that name, of any kind, and a statement that does not accept that
     /// kind fails. Example: an index `a.x`, a table `b.x` and the search path `a, b`;
     /// `DELETE FROM x` fails, and does not delete the rows of `b.x`.
+    ///
+    /// A dialect can answer with a relation that is not of one of `kinds`, and not fail.
+    /// The statement then finds no relation in the namespace of that relation, and does
+    /// not look in a later one. SQLite does so for a sequence that has the name of a
+    /// table.
     fn resolve_relation(
         &self,
         scope: &RelationScope<'_>,

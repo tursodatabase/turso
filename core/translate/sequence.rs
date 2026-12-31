@@ -1496,7 +1496,7 @@ pub(super) fn translate_alter_sequence_owned_by(
             let normalized_table =
                 normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
             let relation = resolver
-                .relation(table_name, RelationKinds::TABLE_LIKE)?
+                .relation(table_name, RelationKinds::TABLES_AND_VIEWS)?
                 .found();
             let table_namespace = relation.as_ref().map(|relation| relation.namespace);
             let table = relation

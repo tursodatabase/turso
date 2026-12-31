@@ -306,7 +306,7 @@ fn may_act_as_owner_of_table(
     name: &ast::QualifiedName,
 ) -> bool {
     let namespace = resolver
-        .relation(name, RelationKinds::TABLE_LIKE)
+        .relation(name, RelationKinds::TABLES_AND_VIEWS)
         .ok()
         .and_then(RelationLookup::found)
         .map(|relation| relation.namespace);
