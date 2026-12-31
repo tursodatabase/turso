@@ -458,6 +458,7 @@ pub(crate) fn shrink(
         }
         shrink_setup(&mut script, &mut judge);
         shrink_line(&mut script, None, &mut judge);
+        undo_table_renames(&mut script, &mut judge);
         drop_columns(&mut script, &mut judge);
         // The edits of a setup statement cost one run of the whole script
         // each, so they come after the setup is short.
@@ -934,41 +935,63 @@ fn list_items(
     open: usize,
     close: usize,
 ) -> Vec<(usize, usize)> {
-    let depth = nesting.depth(open) + 1;
+    items_between(tokens, nesting, open + 1, close, nesting.depth(open) + 1)
+}
+
+/// The token ranges of the items of `from..to`, which commas at the depth
+/// `depth` separate.
+fn items_between(
+    tokens: &[Token],
+    nesting: &Nesting,
+    from: usize,
+    to: usize,
+    depth: usize,
+) -> Vec<(usize, usize)> {
     let mut items = Vec::new();
-    let mut from = open + 1;
-    for (at, token) in tokens.iter().enumerate().take(close + 1).skip(open + 1) {
-        let ends_item = at == close || (nesting.depth(at) == depth && token.is_punct(","));
-        if ends_item {
-            if at > from {
-                items.push((from, at));
+    let mut start = from;
+    for (at, token) in tokens.iter().enumerate().take(to).skip(from) {
+        if nesting.depth(at) == depth && token.is_punct(",") {
+            if at > start {
+                items.push((start, at));
             }
-            from = at + 1;
+            start = at + 1;
         }
     }
+    if to > start {
+        items.push((start, to));
+    }
     items
+}
+
+/// The token range of the item `item` of `items` with the comma that
+/// separates it from its neighbour. Returns `None` for the only item of a
+/// list and for an item that the list does not have.
+fn item_with_comma(items: &[(usize, usize)], item: usize) -> Option<(usize, usize)> {
+    if items.len() <= 1 {
+        return None;
+    }
+    let &(from, to) = items.get(item)?;
+    Some(match items.get(item + 1) {
+        Some(&(next, _)) => (from, next),
+        None => (items[item - 1].1, to),
+    })
 }
 
 /// `tokens` without the item `item` of `items`, and without the comma that
 /// separates it from its neighbour.
 fn without_item(tokens: &[Token], items: &[(usize, usize)], item: usize) -> Vec<Token> {
-    let (from, to) = items[item];
-    let (from, to) = if item + 1 < items.len() {
-        (from, items[item + 1].0)
-    } else if item > 0 {
-        (items[item - 1].1, to)
-    } else {
-        (from, to)
-    };
+    let (from, to) = item_with_comma(items, item).unwrap_or(items[item]);
     let mut out = tokens[..from].to_vec();
     out.extend_from_slice(&tokens[to..]);
     out
 }
 
-/// `tokens`, an INSERT into the table `table`, without the value of the
-/// column `column`. `stored_position` is the position of the column among
-/// the columns that an INSERT without a column list gives values to.
-/// Returns `None` when `tokens` is no such INSERT or does not give the
+/// `tokens` without the value that each INSERT into the table `table`
+/// gives to the column `column`. The INSERT can be the statement or a
+/// statement in the body of a trigger. Its values are the rows of a VALUES
+/// or the result columns of one SELECT. `stored_position` is the position
+/// of the column among the columns that an INSERT without a column list
+/// gives values to. Returns `None` when no INSERT of `tokens` gives the
 /// column a value.
 fn insert_without_column(
     tokens: &[Token],
@@ -977,66 +1000,165 @@ fn insert_without_column(
     stored_position: Option<usize>,
 ) -> Option<Vec<Token>> {
     let nesting = Nesting::of(tokens);
-    if !(tokens.first()?.is_keyword("INSERT") || tokens.first()?.is_keyword("REPLACE")) {
+    let mut deletions: Vec<(usize, usize)> = (0..tokens.len())
+        .filter(|&at| tokens[at].is_keyword("INTO"))
+        .filter_map(|into| {
+            insert_value_ranges(tokens, &nesting, into, table, column, stored_position)
+        })
+        .flatten()
+        .collect();
+    if deletions.is_empty() {
         return None;
     }
-    let values = tokens
-        .iter()
-        .enumerate()
-        .position(|(at, token)| nesting.depth(at) == 0 && token.is_keyword("VALUES"))?;
-    let into = tokens[..values]
-        .iter()
-        .position(|token| token.is_keyword("INTO"))?;
-    let column_list = (into + 1..values).find(|&at| tokens[at].is_punct("("));
-    let name_at = column_list.unwrap_or(values) - 1;
-    if tokens[name_at].name()?.to_ascii_lowercase() != table {
-        return None;
-    }
-
+    // Delete from the end, so that the earlier indexes stay valid.
+    deletions.sort_unstable();
     let mut out = tokens.to_vec();
+    for (from, to) in deletions.into_iter().rev() {
+        out.drain(from..to);
+    }
+    Some(out)
+}
+
+/// The token ranges that hold the value and the name of the column
+/// `column` in the INSERT whose INTO is the token `into`. Returns `None`
+/// when the INSERT is not into the table `table`, when it does not give the
+/// column a value, and when its values are not rows of a VALUES or the
+/// result columns of one SELECT.
+fn insert_value_ranges(
+    tokens: &[Token],
+    nesting: &Nesting,
+    into: usize,
+    table: &str,
+    column: &str,
+    stored_position: Option<usize>,
+) -> Option<Vec<(usize, usize)>> {
+    // The name of the table can follow the name of its database.
+    let qualified = tokens
+        .get(into + 2)
+        .is_some_and(|token| token.is_punct("."));
+    let name_at = into + if qualified { 3 } else { 1 };
+    if tokens.get(name_at)?.name()? != table {
+        return None;
+    }
+    let column_list = match tokens.get(name_at + 1) {
+        Some(token) if token.is_punct("(") => Some((name_at + 1, nesting.close_of(name_at + 1)?)),
+        _ => None,
+    };
+    let mut ranges = Vec::new();
     let position = match column_list {
-        Some(open) => {
-            let close = nesting.close_of(open)?;
-            let items = list_items(tokens, &nesting, open, close);
-            items.iter().position(|&(from, to)| {
+        Some((open, close)) => {
+            let items = list_items(tokens, nesting, open, close);
+            let position = items.iter().position(|&(from, to)| {
                 to == from + 1
                     && tokens[from]
                         .name()
                         .is_some_and(|name| name.eq_ignore_ascii_case(column))
-            })?
+            })?;
+            ranges.push(item_with_comma(&items, position)?);
+            position
         }
         None => stored_position?,
     };
-    // Edit from the end, so that the earlier indexes stay valid.
-    let mut rows = Vec::new();
-    let mut at = values + 1;
-    while at < tokens.len() {
-        if nesting.depth(at) == 0 && tokens[at].is_punct("(") {
-            let close = nesting.close_of(at)?;
-            rows.push((at, close));
-            at = close + 1;
-        } else if nesting.depth(at) == 0 && tokens[at].is_punct(",") {
-            at += 1;
-        } else {
-            // What follows the rows (ON CONFLICT, RETURNING) stays.
-            break;
+
+    let source = column_list.map_or(name_at + 1, |(_, close)| close + 1);
+    let depth = nesting.depth(source);
+    if tokens.get(source)?.is_keyword("VALUES") {
+        let mut at = source + 1;
+        while at < tokens.len() && nesting.depth(at) == depth {
+            if tokens[at].is_punct("(") {
+                let close = nesting.close_of(at)?;
+                let items = list_items(tokens, nesting, at, close);
+                ranges.push(item_with_comma(&items, position)?);
+                at = close + 1;
+            } else if tokens[at].is_punct(",") {
+                at += 1;
+            } else {
+                // What follows the rows (ON CONFLICT, RETURNING) stays.
+                break;
+            }
         }
-    }
-    for &(open, close) in rows.iter().rev() {
-        let items = list_items(tokens, &nesting, open, close);
-        if items.len() <= 1 || position >= items.len() {
+    } else if tokens[source].is_keyword("SELECT") {
+        // The statement ends at the semicolon of a trigger body, at the
+        // bracket that holds it, or with the tokens.
+        let end = (source..tokens.len())
+            .find(|&at| nesting.depth(at) < depth || tokens[at].is_punct(";"))
+            .unwrap_or(tokens.len());
+        let at_depth = |at: &usize| nesting.depth(*at) == depth;
+        let is_one_of = |at: usize, keywords: &[&str]| {
+            keywords
+                .iter()
+                .any(|keyword| tokens[at].is_keyword(keyword))
+        };
+        // Each part of a compound SELECT has its own result columns.
+        if (source..end)
+            .filter(at_depth)
+            .any(|at| is_one_of(at, &["UNION", "EXCEPT", "INTERSECT"]))
+        {
             return None;
         }
-        let row = without_item(&tokens[..=close], &items, position);
-        out.splice(..=close, row);
+        let first = source + 1 + usize::from(is_one_of(source + 1, &["DISTINCT", "ALL"]));
+        const AFTER_RESULT_COLUMNS: &[&str] = &[
+            "FROM",
+            "WHERE",
+            "GROUP",
+            "HAVING",
+            "WINDOW",
+            "ORDER",
+            "LIMIT",
+            "ON",
+            "RETURNING",
+        ];
+        let last = (first..end)
+            .filter(at_depth)
+            .find(|&at| is_one_of(at, AFTER_RESULT_COLUMNS))
+            .unwrap_or(end);
+        let items = items_between(tokens, nesting, first, last, depth);
+        ranges.push(item_with_comma(&items, position)?);
+    } else {
+        return None;
     }
-    if let Some(open) = column_list {
-        let close = nesting.close_of(open)?;
-        let items = list_items(tokens, &nesting, open, close);
-        let list = without_item(&tokens[..=close], &items, position);
-        out.splice(..=close, list);
+    // An INSERT without rows gives no value.
+    (ranges.len() > usize::from(column_list.is_some())).then_some(ranges)
+}
+
+/// Delete each `ALTER TABLE .. RENAME TO` statement of the setup, and give
+/// the table its name from before in the statements after it. The edits of
+/// a table then find its INSERT statements by the name of the CREATE TABLE.
+fn undo_table_renames(script: &mut Script, judge: &mut Judge<'_>) {
+    for at in (0..script.setup.len()).rev() {
+        if judge.out_of_time() {
+            break;
+        }
+        let Some((old, new)) = table_rename(&tokenize(&script.setup[at].sql)) else {
+            continue;
+        };
+        let mut before = script.clone();
+        let after = Script {
+            setup: before.setup.split_off(at + 1),
+            statement: before.statement,
+        };
+        before.setup.pop();
+        let after = renamed(&after, &BTreeMap::from([(new, old)]));
+        before.setup.extend(after.setup);
+        let candidate = Script {
+            setup: before.setup,
+            statement: after.statement,
+        };
+        judge.keep_if_smaller(script, candidate);
     }
-    Some(out)
+}
+
+/// Read `tokens` as `ALTER TABLE old RENAME TO new`, and return the two
+/// names.
+fn table_rename(tokens: &[Token]) -> Option<(String, String)> {
+    let [alter, table, .., old, rename, to, new] = tokens else {
+        return None;
+    };
+    let is_rename = alter.is_keyword("ALTER")
+        && table.is_keyword("TABLE")
+        && rename.is_keyword("RENAME")
+        && to.is_keyword("TO");
+    is_rename.then_some((old.name()?, new.name()?))
 }
 
 /// Delete each column of each table of the setup together with its values
@@ -1508,9 +1630,11 @@ pub(crate) mod tests {
         // has three columns in one script and five in the other.
         let shrunk = |script: &str| {
             let shrunk = shrink_with(script, |repro| {
-                let mut script = repro.script();
-                script.push_str("SELECT b FROM t WHERE typeof(b) = 'blob';\n");
-                let rows = sqlite_rows(&Repro::from_script(&script)?)?;
+                // The table has the name `t`, or `u` after a rename.
+                let rows = ["t", "u"].into_iter().find_map(|table| {
+                    let query = format!("SELECT b FROM {table} WHERE typeof(b) = 'blob';\n");
+                    sqlite_rows(&Repro::from_script(&(repro.script() + &query))?)
+                })?;
                 (rows == ["X''"]).then_some(Divergence::ResultKind)
             });
             assert!(shrunk.complete);
@@ -1536,7 +1660,32 @@ pub(crate) mod tests {
             "CREATE TABLE t (a, b, c);\n\
              WITH x AS (SELECT 1), y (z) AS (SELECT 2) INSERT INTO t VALUES (NULL, X'', 0);\n",
         );
+        // An INSERT into a renamed table goes back to the first name.
+        let renamed = shrunk(
+            "CREATE TABLE t (a, b, c);\n\
+             ALTER TABLE t RENAME TO u;\n\
+             INSERT INTO u VALUES (NULL, X'', 0);\n",
+        );
+        // The values can be the result columns of a SELECT.
+        let select = shrunk(
+            "CREATE TABLE t (a, e, b, c);\n\
+             INSERT INTO t SELECT NULL, 1, X'', 0;\n",
+        );
         assert_eq!(three, "CREATE TABLE t(b);\nINSERT INTO t VALUES (X'');\n");
+        assert_eq!(renamed, three);
+        assert_eq!(select, "CREATE TABLE t(b);\nINSERT INTO t SELECT X'';\n");
+
+        // An INSERT in the body of a trigger loses the values too.
+        let trigger = shrunk(
+            "CREATE TABLE t (a, b, c);\n\
+             CREATE TABLE s (x);\n\
+             CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO t VALUES (NULL, X'', 0); END;\n\
+             INSERT INTO s VALUES (1);\n",
+        );
+        assert!(
+            trigger.starts_with("CREATE TABLE t(b);\n") && trigger.contains("INTO t VALUES (X'');"),
+            "{trigger}"
+        );
         assert_eq!(five, three);
         assert_eq!(added, three);
         assert_eq!(with, three);
