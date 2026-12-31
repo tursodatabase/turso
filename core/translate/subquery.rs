@@ -644,9 +644,7 @@ fn finish_row_value_subquery_plan(
 
     // An aggregate without GROUP BY returns one row, so it needs no row count.
     let is_single_row_aggregate = matches!(&plan, Plan::Select(plan)
-        if !plan.aggregates.is_empty()
-            && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
-            && plan.window.is_none());
+        if plan.has_one_group() && plan.window.is_none());
     let row_count_reg = (resolver
         .facts()
         .queries
@@ -2786,9 +2784,8 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
         .as_ref()
         .is_some_and(|group_by| !group_by.exprs.is_empty());
     let has_direct_row_output =
-        !has_grouped_output && plan.aggregates.is_empty() && plan.window.is_none();
-    let has_ungrouped_aggregate_output =
-        !has_grouped_output && !plan.aggregates.is_empty() && plan.window.is_none();
+        !has_grouped_output && !plan.has_one_group() && plan.window.is_none();
+    let has_ungrouped_aggregate_output = plan.has_one_group() && plan.window.is_none();
     let has_unmatched_right_rows = plan.table_references.has_right_or_full_join();
 
     // Subqueries inside an aggregate's arguments or FILTER clause are evaluated

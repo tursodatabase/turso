@@ -539,7 +539,7 @@ test aggregate-only-in-the-key-is-refused {
     SELECT DISTINCT ON (sum(b)) 42 FROM t;
 }
 expect error {
-    an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported
+    misuse of aggregate: sum()
 }
 
 test rename-column-rewrites-the-key-in-a-view {
