@@ -215,9 +215,10 @@ fn check_expression(
     }
     // FIXME(pg-triggers): In PostgreSQL, NEW holds NULL for a stored
     // generated column in a BEFORE trigger, because the statement computes
-    // the column after its BEFORE triggers. In core, NEW holds the value that
-    // the statement computed before the triggers. NEW without these values
-    // replaces this refusal.
+    // the column after its BEFORE triggers. Core does the same in this
+    // dialect (see WriteFacts::computes_generated_columns_before_triggers),
+    // so this refusal is stricter than PostgreSQL. Without it, the trigger
+    // reads NULL.
     if let Some((_, generated)) = reads
         .iter()
         .find(|(row, column)| *row == Row::New && column.is_generated())

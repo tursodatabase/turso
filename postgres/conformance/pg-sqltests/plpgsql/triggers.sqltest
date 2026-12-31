@@ -144,6 +144,147 @@ expect {
     2
 }
 
+# A statement computes the stored generated columns after the BEFORE
+# triggers. So a generated column does not divide by zero for a row that a
+# trigger skips, and it reads the values that a trigger sets.
+test before-insert-trigger-skips-row-before-generated-column {
+    CREATE TABLE t (id int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (10 / b) STORED);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 0);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# For the NULL key, g would divide by zero.
+test before-insert-trigger-skips-row-before-generated-column-reads-null-key {
+    CREATE TABLE t (id int PRIMARY KEY, g int GENERATED ALWAYS AS (10 / coalesce(id, 0)) STORED);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (NULL);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test before-update-trigger-skips-row-before-generated-column {
+    CREATE TABLE t (id int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (10 / b) STORED);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET b = 0;
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = 0;
+    SELECT id, b, g FROM t;
+}
+expect {
+    1|1|10
+}
+
+test generated-column-reads-value-that-before-trigger-sets {
+    CREATE TABLE t (id int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (10 / b) STORED);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 2; RETURN NEW; END $$;
+    CREATE TRIGGER t_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    CREATE TRIGGER t_update BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 0);
+    UPDATE t SET b = 0;
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = 0;
+    SELECT id, b, g FROM t;
+}
+expect {
+    1|2|5
+}
+
+# After the BEFORE triggers, the statement computes the generated columns
+# before it checks NOT NULL. So for b NULL, g divides by zero first, also for
+# the second row.
+test generated-column-comes-before-not-null-after-before-insert-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b int NOT NULL, g int GENERATED ALWAYS AS (10 / coalesce(b, 0)) STORED);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1, NULL);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test generated-column-of-second-row-comes-before-not-null-after-before-insert-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b int NOT NULL, g int GENERATED ALWAYS AS (10 / coalesce(b, 0)) STORED);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1, 5), (2, NULL);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test generated-column-comes-before-not-null-after-before-update-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b int NOT NULL, g int GENERATED ALWAYS AS (10 / coalesce(b, 0)) STORED);
+    INSERT INTO t VALUES (1, 5);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    UPDATE t SET b = NULL;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test generated-column-comes-before-not-null-after-before-update-trigger-of-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, b int NOT NULL, g int GENERATED ALWAYS AS (10 / coalesce(b, 0)) STORED);
+    INSERT INTO t VALUES (1, 5);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET b = NULL;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# An assignment to a generated column has no effect: the statement computes
+# the column after the BEFORE triggers, also when its expression is a constant.
+test before-insert-trigger-sets-constant-generated-column {
+    CREATE TABLE t (id int PRIMARY KEY, g int GENERATED ALWAYS AS (7) STORED);
+    CREATE FUNCTION set_g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.g := 8; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_g();
+    INSERT INTO t VALUES (1), (2);
+    SELECT id, g FROM t ORDER BY id;
+}
+expect {
+    1|7
+    2|7
+}
+
+test before-update-trigger-sets-constant-generated-column {
+    CREATE TABLE t (id int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (7) STORED);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE FUNCTION set_g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.g := 8; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_g();
+    UPDATE t SET b = b + 1;
+    SELECT id, b, g FROM t ORDER BY id;
+}
+expect {
+    1|2|7
+    2|3|7
+}
+
+test before-update-trigger-of-on-conflict-sets-constant-generated-column {
+    CREATE TABLE t (id int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (7) STORED);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION set_g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.g := 8; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_g();
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = 2;
+    SELECT id, b, g FROM t;
+}
+expect {
+    1|2|7
+}
+
 # PostgreSQL finds the missing RETURN when the function runs, not when
 # CREATE FUNCTION compiles it. tursopg refuses the body when CREATE FUNCTION
 # runs, so the `expect @tursopg` blocks of the two tests give the message.

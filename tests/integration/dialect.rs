@@ -1941,6 +1941,77 @@ fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
     }
 }
 
+/// A dialect that computes the generated columns of a new row only after the BEFORE triggers, as
+/// PostgreSQL does.
+struct DialectThatComputesGeneratedColumnsAfterTriggers;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for DialectThatComputesGeneratedColumnsAfterTriggers {
+    fn name(&self) -> &'static str {
+        "generated-after-triggers-test"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            writes: WriteFacts {
+                computes_generated_columns_before_triggers: false,
+                ..SQLITE_FACTS.writes
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
+    }
+}
+
+/// When the dialect computes the generated columns only after the BEFORE triggers, NEW holds
+/// NULL for them in the triggers of INSERT, UPDATE and ON CONFLICT DO UPDATE, also for a row
+/// after the first. The row gets the values that the statement computes after the triggers,
+/// also for a constant.
+#[test]
+fn before_triggers_read_null_generated_columns_when_the_dialect_computes_them_after() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(DialectThatComputesGeneratedColumnsAfterTriggers))
+        .build();
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, g AS (b * 10) STORED, c AS (7) STORED, v AS (b + 1))",
+        "CREATE TABLE log (event TEXT, g, c, v)",
+        "CREATE TRIGGER ti BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('insert', NEW.g, NEW.c, NEW.v); END",
+        "CREATE TRIGGER tu BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES ('update', NEW.g, NEW.c, NEW.v); END",
+        "INSERT INTO t (a, b) VALUES (1, 1), (2, 2)",
+        "UPDATE t SET b = b + 1",
+        "INSERT INTO t (a, b) VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 7",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let texts = |rows: &[&'static str]| {
+        rows.iter()
+            .map(|row| Value::build_text(*row))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT event || ' ' || quote(g) || ' ' || quote(c) || ' ' || quote(v) FROM log ORDER BY rowid",
+        ),
+        texts(&[
+            "insert NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+            "update NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+        ])
+    );
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT a || ' ' || b || ' ' || g || ' ' || c || ' ' || v FROM t ORDER BY a",
+        ),
+        texts(&["1 7 70 7 8", "2 3 30 7 4"])
+    );
+}
+
 /// A typed test dialect whose rules differ from SQLite's, so a test sees when the engine
 /// falls back to a SQLite rule. Each code fails the test when it gets a value that is not
 /// in its type's stored form.

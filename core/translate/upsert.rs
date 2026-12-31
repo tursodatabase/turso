@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use crate::ast::{self, TriggerTime, Upsert};
 
-use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor};
-use super::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, StatementValues,
+use super::emitter::gencol::{
+    compute_generated_columns, emit_generated_columns_after_before_triggers,
+    emit_generated_columns_before_triggers, emit_row_from_cursor,
 };
+use super::emitter::new_values::{emit_input_conversion, StatementValues};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
@@ -819,16 +820,20 @@ pub(super) fn emit_upsert(
             .collect();
         if !before_update_triggers.is_empty() {
             // NEW row values are in new_start registers.
-            compute_new_row_generated_columns(
-                program,
-                ctx,
-                new_start,
-                new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                &layout,
-                resolver,
-            )?;
-            emit_generated_column_type_check(program, btree_table, new_start)?;
             let new_rowid_for_trigger = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
+            let new_ctx = DmlColumnContext::layout(
+                ctx.table.columns(),
+                new_start,
+                new_rowid_for_trigger,
+                layout.clone(),
+            );
+            emit_generated_columns_before_triggers(
+                program,
+                resolver,
+                btree_table,
+                &new_ctx,
+                new_start,
+            )?;
             let new_registers: Vec<usize> = (0..num_cols)
                 .map(|i| layout.to_register(new_start, i))
                 .chain(std::iter::once(new_rowid_for_trigger))
@@ -881,6 +886,7 @@ pub(super) fn emit_upsert(
                     resolver,
                 )?;
             }
+            emit_generated_columns_after_before_triggers(program, resolver, btree_table, &new_ctx)?;
             let has_relevant_after_triggers = has_triggers_including_temp(
                 resolver,
                 upsert_namespace,

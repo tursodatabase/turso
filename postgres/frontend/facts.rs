@@ -92,6 +92,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
         // quoted name, as PostgreSQL does, makes this order the same.
         fires_triggers_in_name_order: true,
+        computes_generated_columns_before_triggers: false,
     },
     schema: SchemaFacts {
         supports_namespaces: true,

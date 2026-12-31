@@ -9,9 +9,7 @@ use crate::schema::ColumnLayout;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
-use crate::translate::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, StatementValues,
-};
+use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
@@ -67,7 +65,10 @@ use crate::{
     Connection, LimboError, Result, VirtualTable,
 };
 use compact_str::CompactString;
-use gencol::compute_generated_columns;
+use gencol::{
+    compute_generated_columns, emit_generated_columns_after_before_triggers,
+    emit_generated_columns_before_triggers,
+};
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use turso_macros::turso_assert;
@@ -853,13 +854,15 @@ pub(super) fn compile_insert(
         )?;
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
-        emit_generated_column_type_check(program, ctx.table, insertion.first_col_register())?;
         // An INSERT has no OLD row. RAISE(IGNORE) skips the row.
         let row = FiringRow::new(Some(new_registers), None, ctx.loop_labels.row_done);
         fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
     }
 
     let dml_ctx = DmlColumnContext::from_column_reg_mapping(insertion.row_registers(), None);
+    if has_before_triggers {
+        emit_generated_columns_after_before_triggers(program, resolver, &btree_table, &dml_ctx)?;
+    }
 
     if has_user_provided_rowid {
         emit_check_for_user_provided_rowid(program, &insertion, &ctx);
@@ -1344,8 +1347,8 @@ fn emit_new_rowid_for_before_triggers(
     new_key_reg
 }
 
-/// Computes the generated columns of the converted row for the BEFORE INSERT triggers, which
-/// read the registers of the row itself as NEW, and returns the register of each column of NEW
+/// Writes the generated columns of the converted row for the BEFORE INSERT triggers, which read
+/// the registers of the row itself as NEW, and returns the register of each column of NEW
 /// followed by `new_key_reg`, the register of its rowid.
 fn emit_row_for_before_triggers(
     program: &mut ProgramBuilder,
@@ -1375,12 +1378,12 @@ fn emit_row_for_before_triggers(
                 .zip(new_registers.iter().copied()),
             None,
         );
-        compute_generated_columns(
+        emit_generated_columns_before_triggers(
             program,
-            &table.columns_topo_sort()?,
-            &dml_ctx,
             resolver,
             table,
+            &dml_ctx,
+            insertion.first_col_register(),
         )?;
     }
 
