@@ -513,8 +513,6 @@ These are errors with SQLSTATE `0A000`:
   that differs from `new` or `old` only in case, such as `"NEW".a`, and a
   query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose
   result has a field of `NEW` or `OLD` without an alias.
-- A body that can end without `RETURN` or `RAISE EXCEPTION`. PostgreSQL
-  accepts it, and fails with `2F005` when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type
@@ -612,7 +610,9 @@ does with the row:
 `OLD` is `NULL` in an `INSERT` trigger, and `NEW` is `NULL` in a `DELETE`
 trigger. A row that the statement skips is not changed and not counted,
 and the later triggers of the row do not run. An `UPDATE` that writes the
-old row counts it, and the later triggers read the old row in `NEW`.
+old row counts it, and the later triggers read the old row in `NEW`. A row
+that gets to the end of the function without `RETURN` fails the statement
+with `2F005`.
 
 `TRUNCATE` fires no trigger, as in PostgreSQL.
 
