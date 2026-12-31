@@ -698,11 +698,12 @@ fn translate_statement(
     }
 
     if is_write {
-        if is_dml {
-            // DML translators register their actual write database. Keep a
-            // main read transaction to coordinate connection-level autocommit,
-            // without upgrading an unrelated main snapshot for attached-only
-            // writes.
+        // DML translators register their actual write database, and so does a
+        // schema change in TEMP or in an attached database. Keep a main read
+        // transaction to coordinate connection-level autocommit, without
+        // upgrading an unrelated main snapshot. As in SQLite, a schema change
+        // in TEMP then works while another connection writes to main.
+        if is_dml || program.writes_only_databases_other_than_main() {
             program.begin_read_operation()?;
         } else {
             program.begin_write_operation()?;

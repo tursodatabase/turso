@@ -253,6 +253,32 @@ fn test_temp_tables_are_connection_local_and_shadow_main() {
     );
 }
 
+/// As in SQLite, a schema change in TEMP writes only the TEMP database of the
+/// connection, so it works while another connection writes to main.
+#[test]
+fn test_temp_schema_change_while_another_connection_writes_main() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let writer = open_connection(&db_path);
+    let other = open_connection(&db_path);
+
+    writer.execute("CREATE TABLE m(a)").unwrap();
+    writer.execute("BEGIN IMMEDIATE").unwrap();
+    writer.execute("INSERT INTO m VALUES(1)").unwrap();
+
+    other.execute("CREATE TEMP TABLE tt(x)").unwrap();
+    other.execute("INSERT INTO tt VALUES(1)").unwrap();
+    other.execute("CREATE INDEX temp.tt_x ON tt(x)").unwrap();
+    other
+        .execute("CREATE TEMP VIEW tv AS SELECT x FROM tt")
+        .unwrap();
+    assert_eq!(query_single_i64(&other, "SELECT count(*) FROM tv"), 1);
+    other.execute("DROP TABLE tt").unwrap();
+
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(query_single_i64(&other, "SELECT count(*) FROM m"), 1);
+}
+
 #[test]
 fn test_reprepare_after_temp_store_reset_does_not_panic() {
     let temp_dir = TempDir::new().unwrap();
