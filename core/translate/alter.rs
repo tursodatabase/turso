@@ -24,9 +24,10 @@ use super::{
 use crate::{
     schema::alter_table::{
         check_merged_name, check_name_of_new_column, check_renamed_name, find_from_item,
-        is_error_after_rename, item_qualifier, order_by_term_looks_up_names, rename_identifiers,
-        result_alias_item, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
-        rewrite_views_in_schemas, FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
+        is_error_after_rename, item_qualifier, names_column_merged_in_group,
+        order_by_term_looks_up_names, rename_identifiers, result_alias_item,
+        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
+        FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -3956,6 +3957,7 @@ impl TriggerColumnRename<'_> {
             natural: false,
             join_info: None,
             nested: Vec::new(),
+            star: false,
         };
         TargetQualifiers {
             scopes: vec![vec![table]],
@@ -4220,6 +4222,7 @@ impl TriggerColumnRename<'_> {
                 natural: false,
                 join_info: None,
                 nested,
+                star: false,
             };
             if let Some(join) = join {
                 item.set_join(rules, join, &items);
@@ -4749,7 +4752,7 @@ impl TriggerColumnRename<'_> {
                     FoundFromItem::Item(item) => {
                         if item.renames_column {
                             if let Some(new_col_norm) = mode.rewritten_name() {
-                                check_renamed_name(
+                                if check_renamed_name(
                                     rules,
                                     &from_target_qualifiers.lookup_scopes(),
                                     item,
@@ -4761,8 +4764,9 @@ impl TriggerColumnRename<'_> {
                                     old_col_norm,
                                     new_col_norm,
                                     self.new_name_checks,
-                                )?;
-                                *col = ast::Name::from_string(new_col_norm);
+                                )? {
+                                    *col = ast::Name::from_string(new_col_norm);
+                                }
                             } else {
                                 return Err(no_such_column_error(&error_column_ref));
                             }
@@ -4859,24 +4863,27 @@ impl TriggerColumnRename<'_> {
                 // name that no FROM item has can name a column of the table
                 // of the trigger, see names_without_item_read_trigger_table.
                 let renames = match from_target_qualifiers.find(rules, None, None, old_col_norm) {
-                    FoundFromItem::Item(item) => {
-                        if let Some(new_col_norm) = mode.rewritten_name() {
-                            check_renamed_name(
-                                rules,
-                                &from_target_qualifiers.lookup_scopes(),
-                                item,
-                                &RenamedName {
-                                    database: None,
-                                    qualifier: None,
-                                    written: col.as_str(),
-                                },
-                                old_col_norm,
-                                new_col_norm,
-                                self.new_name_checks,
-                            )?;
+                    FoundFromItem::Item(item) => match mode.rewritten_name() {
+                        Some(new_col_norm) => check_renamed_name(
+                            rules,
+                            &from_target_qualifiers.lookup_scopes(),
+                            item,
+                            &RenamedName {
+                                database: None,
+                                qualifier: None,
+                                written: col.as_str(),
+                            },
+                            old_col_norm,
+                            new_col_norm,
+                            self.new_name_checks,
+                        )?,
+                        // The rewrite kept a name of a column that a group in
+                        // parentheses merges, see check_renamed_name.
+                        None => {
+                            item.renames_column
+                                && !names_column_merged_in_group(rules, item, old_col_norm)
                         }
-                        item.renames_column
-                    }
+                    },
                     FoundFromItem::Ambiguous => {
                         if let Some(new_col_norm) = mode.rewritten_name() {
                             check_merged_name(

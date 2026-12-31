@@ -858,6 +858,7 @@ mod rename_column_view {
                             columns: None,
                             join_info: None,
                             nested: Vec::new(),
+                            star: false,
                         });
                     };
                     let schema = location.schemas.schema();
@@ -904,6 +905,7 @@ mod rename_column_view {
                             natural: false,
                             join_info: None,
                             nested: Vec::new(),
+                            star: false,
                         });
                     }
                     let columns =
@@ -928,6 +930,7 @@ mod rename_column_view {
                         columns,
                         join_info: None,
                         nested: Vec::new(),
+                        star: false,
                     })
                 }
                 ast::SelectTable::Select {
@@ -992,6 +995,7 @@ mod rename_column_view {
                         natural: false,
                         join_info: None,
                         nested: Vec::new(),
+                        star: false,
                     })
                 }
             }
@@ -1047,6 +1051,7 @@ mod rename_column_view {
                 columns: Some(normalized_names(rules, &before)),
                 join_info: None,
                 nested: Vec::new(),
+                star: false,
             }
         }
 
@@ -1254,7 +1259,7 @@ mod rename_column_view {
                 }
                 FoundFromItem::NotFound => return Ok(false),
             };
-            check_renamed_name(
+            if !check_renamed_name(
                 rules,
                 &scopes,
                 item,
@@ -1262,8 +1267,7 @@ mod rename_column_view {
                 &self.old_column_norm,
                 &self.new_column_norm,
                 &self.new_name_checks,
-            )?;
-            if !item.renames_column {
+            )? {
                 return Ok(false);
             }
             let new_name = ast::Name::exact(self.new_column.to_string());
@@ -1621,6 +1625,10 @@ pub(crate) struct RenameFromItem {
     /// As in SQLite's lookupName (isNestedFrom), a name with a table
     /// qualifier, as `t.b`, can name such an item. Empty for other items.
     pub(crate) nested: Vec<RenameFromItem>,
+    /// For the result aliases of a SELECT ([result_alias_item]): whether the
+    /// SELECT has a `*`. SQLite's rename also reads the name of a column of
+    /// a `*` as an alias, see [check_renamed_name].
+    pub(crate) star: bool,
 }
 
 impl RenameFromItem {
@@ -1904,6 +1912,10 @@ impl NewNameChecks {
 /// another item, as an item of a SELECT inside. `checks` notes such a name
 /// that the rename changes, and a name of another item that then names
 /// another item, see [NewNameChecks::check].
+///
+/// Returns whether the rename changes the name: false when `item` does not
+/// rename the column, or for a name that SQLite keeps, see
+/// [names_column_merged_in_group].
 pub(crate) fn check_renamed_name(
     rules: &dyn IdentRules,
     scopes: &[&[RenameFromItem]],
@@ -1912,7 +1924,7 @@ pub(crate) fn check_renamed_name(
     old_column: &str,
     new_column: &str,
     checks: &NewNameChecks,
-) -> Result<()> {
+) -> Result<bool> {
     let no_such_column = || {
         Err(LimboError::UndefinedColumn(format!(
             "no such column: {}",
@@ -1920,12 +1932,24 @@ pub(crate) fn check_renamed_name(
         )))
     };
     if !item.renames_column {
-        return Ok(());
+        return Ok(false);
     }
     if item.renames_into_used_name(old_column, new_column) {
         return no_such_column();
     }
     let position = item_position(scopes, item).expect("find_from_item gives an item of the scopes");
+    // SQLite makes a group in parentheses that its FROM list reads as one
+    // item a subquery, so it keeps a name of the group that names a column
+    // that the group merges, see [names_column_merged_in_group].
+    if name.qualifier.is_none() && names_column_merged_in_group(rules, item, old_column) {
+        return if merged_name_resolves_after_rename(
+            rules, scopes, &position, old_column, new_column,
+        ) {
+            Ok(false)
+        } else {
+            no_such_column()
+        };
+    }
     // SQLite's rename does not look into a group in parentheses that its
     // FROM list reads as one item, so it refuses to change a name of an item
     // of such a group, as `t.a` in `FROM x, (t NATURAL JOIN w)`. Such a
@@ -1966,7 +1990,7 @@ pub(crate) fn check_renamed_name(
             .is_some() =>
         {
             checks.reads_other_data.set(true);
-            Ok(())
+            Ok(true)
         }
         FoundFromItem::Ambiguous => Err(LimboError::UndefinedColumn(format!(
             "ambiguous column name: {new_column}"
@@ -1982,15 +2006,76 @@ pub(crate) fn check_renamed_name(
             // `d`. So the rename refuses it only with a name that it changes
             // through a view, a subquery or a CTE, see [NewNameChecks::check].
             checks.reads_other_data.set(true);
-            Ok(())
+            Ok(true)
         }
         FoundFromItem::Item(_) | FoundFromItem::NotFound => {
             if item.renames_through_query {
                 checks.note_name_sqlite_keeps(name.written);
             }
-            Ok(())
+            Ok(true)
         }
     }
+}
+
+/// Whether a name of `column`, normalized, without a table name names a
+/// column that a NATURAL join or a USING clause of `group`, a group in
+/// parentheses that its FROM list reads as one item ([RenameFromItem::nested]),
+/// merges from two of its items, as `a` in `FROM x, (t NATURAL JOIN w)
+/// WHERE a > 1`. SQLite's rename finds such a name of the group, and no
+/// other name of it: in SQLite's rename, only a column of a USING clause of
+/// the subquery of such a group has a name that a name matches
+/// (isNestedFrom). So SQLite keeps such a name, which names the column of
+/// the subquery, and looks it up again after the rename. Turso keeps it too,
+/// and refuses the rename when the name then names no column. False for an
+/// item that is not a group.
+pub(crate) fn names_column_merged_in_group(
+    rules: &dyn IdentRules,
+    group: &RenameFromItem,
+    column: &str,
+) -> bool {
+    let items = [group.nested.as_slice()];
+    group
+        .nested
+        .iter()
+        .filter(|item| item.has_column(column))
+        .count()
+        > 1
+        && (matches!(
+            find_from_item(rules, items, None, None, column),
+            FoundFromItem::Item(_)
+        ) || merged_value_items(rules, &items, None, None, column).is_some())
+}
+
+/// Whether a name of `old_column` without a table name, which reads the
+/// column that the group in parentheses at `position` of `scopes` merges
+/// (see [names_column_merged_in_group]), names a column after the rename of
+/// `old_column` to `new_column`. SQLite keeps such a name and looks it up
+/// again. The group then gives the name only when it still merges the
+/// column. Else the name can name a result alias of the SELECT of the group,
+/// also a column of a `*` of it, or a column of a SELECT around it.
+fn merged_name_resolves_after_rename(
+    rules: &dyn IdentRules,
+    scopes: &[&[RenameFromItem]],
+    position: &[usize],
+    old_column: &str,
+    new_column: &str,
+) -> bool {
+    let renamed = renamed_scopes(rules, scopes, old_column, new_column);
+    let renamed_scopes: Vec<&[RenameFromItem]> = renamed.iter().map(Vec::as_slice).collect();
+    let (items, index) = items_at(&renamed_scopes, position);
+    let group = &items[index];
+    // The result aliases of the SELECT of the group come right after its FROM
+    // items, when the clause of the name sees them, see [with_alias_scope].
+    let outer_scopes = &renamed_scopes[position[0] + 1..];
+    let star = outer_scopes
+        .first()
+        .is_some_and(|aliases| aliases.iter().any(|item| item.star));
+    names_column_merged_in_group(rules, group, old_column)
+        || (star && group.has_column(old_column))
+        || matches!(
+            find_from_item(rules, outer_scopes.iter().copied(), None, None, old_column),
+            FoundFromItem::Item(_)
+        )
 }
 
 /// Refuses the rename of the column `old_column` to `new_column` when
@@ -2369,9 +2454,12 @@ fn renamed_items(
     let mut items: Vec<RenameFromItem> = scope.to_vec();
     for item in &mut items {
         let renames_column = item.renames_column && item.has_column(old_column);
+        // A group in parentheses still has the column when another of its
+        // items keeps it.
+        let keeps_column = item.keeps_column(old_column);
         if renames_column || item.gains_new_name {
             if let Some(columns) = &mut item.columns {
-                if renames_column {
+                if renames_column && !keeps_column {
                     columns.remove(old_column);
                 }
                 columns.insert(new_column.to_string());
@@ -2544,7 +2632,8 @@ fn merged_value_items(
 }
 
 /// The result aliases of a SELECT with the result columns `columns`, as one
-/// FROM item without a name, or None when the SELECT gives no alias. As in
+/// FROM item without a name, or None when the SELECT gives no alias and has
+/// no `*`. As in
 /// SQLite's lookupName, a bare name in a clause after the result columns
 /// that no FROM item of its SELECT has names such an alias, before the FROM
 /// items of the SELECTs around it. These clauses are WHERE, GROUP BY,
@@ -2566,7 +2655,10 @@ pub(crate) fn result_alias_item(
             _ => None,
         })
         .collect();
-    (!aliases.is_empty()).then(|| RenameFromItem {
+    let star = columns
+        .iter()
+        .any(|column| matches!(column, ast::ResultColumn::Star));
+    (!aliases.is_empty() || star).then(|| RenameFromItem {
         qualifier: None,
         databases: Vec::new(),
         columns: Some(aliases),
@@ -2576,6 +2668,7 @@ pub(crate) fn result_alias_item(
         natural: false,
         join_info: None,
         nested: Vec::new(),
+        star,
     })
 }
 
@@ -2661,15 +2754,15 @@ fn name_resolves_after_rename(
             return false;
         };
         // A FROM item, or the one that `qualifier` names, whose column
-        // of the name keeps the name.
+        // of the name keeps the name, also a group in parentheses with
+        // another item that keeps it.
         let keeps_name = |qualifier: Option<&ast::Name>| {
             let qualifier = qualifier.map(|qualifier| normalize_ident(rules, qualifier.as_str()));
             scope.iter().any(|item| {
                 qualifier
                     .as_deref()
                     .is_none_or(|qualifier| item.is_named(None, qualifier))
-                    && item.has_column(name)
-                    && !item.renames_column
+                    && item.keeps_column(name)
             })
         };
         let output_has_name = columns.iter().any(|column| match column {

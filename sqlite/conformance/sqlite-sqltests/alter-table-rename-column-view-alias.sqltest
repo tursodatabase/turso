@@ -3103,6 +3103,74 @@ expect error {
     ambiguous column name: b
 }
 
+# SQLite keeps a name without a table name that names the column that a
+# NATURAL join of such a group merges, and looks the name up again after the
+# rename. When the group then merges no such column, the name can still name
+# a column of a `*` of its SELECT in a clause after the result columns, as
+# SQLite's rename reads such a column as a result alias. Else the rename
+# fails, as in SQLite.
+test rename-column-keeps-a-name-of-a-column-that-a-group-merges-and-a-star-gives {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE w(d);
+    CREATE TABLE l(k);
+    CREATE TABLE log(v1, v2, v3, v4, v5);
+    INSERT INTO t VALUES (3, 4);
+    INSERT INTO u VALUES (3, 5);
+    INSERT INTO w VALUES (6);
+    CREATE VIEW z AS SELECT * FROM w, (t NATURAL JOIN u) WHERE a > 1 ORDER BY a;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT * FROM w, (t NATURAL JOIN u) WHERE a > 1; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'z';
+    SELECT * FROM z;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    CREATE VIEW z AS SELECT * FROM w, (t NATURAL JOIN u) WHERE a > 1 ORDER BY a
+    6|3|4|3|5
+    6|3|4|3|5
+}
+
+test rename-column-keeps-a-name-of-a-column-that-a-group-still-merges {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE w(d);
+    INSERT INTO t VALUES (3, 4);
+    INSERT INTO u VALUES (3, 5);
+    INSERT INTO w VALUES (6);
+    CREATE VIEW z AS SELECT d, a FROM w, (t NATURAL JOIN u NATURAL JOIN u AS u2) WHERE a > 1;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM z;
+}
+expect {
+    6|3
+}
+
+test rename-column-refuses-a-name-of-a-column-that-a-group-merges-without-a-star {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE w(d);
+    CREATE VIEW z AS SELECT d FROM w, (t NATURAL JOIN u) WHERE a > 1;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    error in view z after rename: no such column: a
+}
+
+test rename-column-refuses-a-trigger-name-of-a-column-that-a-group-merges-without-a-star {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE w(d);
+    CREATE TABLE l(k);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT d FROM w, (t NATURAL JOIN u) WHERE a > 1; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    error in trigger g after rename: no such column: a
+}
+
 # A group that starts its FROM list without an alias is no subquery, and a
 # table after a group with an alias is no part of it, so these joins stay valid.
 test rename-column-keeps-a-natural-join-of-a-group-without-another-table-with-the-column {
