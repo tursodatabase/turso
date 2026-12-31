@@ -2993,10 +2993,13 @@ impl Schema {
             let Some(rows) = rows.get(id) else {
                 continue;
             };
+            // A sort calls the key function for each comparison, and a key
+            // here is a lookup of a name in a map, so the sort looks up each
+            // name once.
             objects
                 .view_order
                 .make_contiguous()
-                .sort_by_key(|name| rows.get(name).copied());
+                .sort_by_cached_key(|name| rows.get(name).copied());
         }
     }
 
