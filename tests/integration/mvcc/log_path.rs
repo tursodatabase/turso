@@ -4,7 +4,10 @@ use std::sync::Arc;
 use turso_core::io::{Buffer, Completion, MemoryIO, PlatformIO, IO};
 use turso_core::mvcc::persistent_storage::{DurableStorage, Storage};
 use turso_core::storage::database::DatabaseFile;
-use turso_core::{ConnectOpts, Connection, Database, OpenFlags, OpenOptions, SessionRole};
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenFlags,
+    OpenOptions, SessionRole,
+};
 use turso_sqlite::SqliteDialect;
 
 /// Two database files whose names differ only after the last dot must not
@@ -245,6 +248,105 @@ fn test_read_only_open_with_an_old_log_without_commits() {
     assert!(!sidecar(&path, "-log").exists());
 }
 
+/// The check for other writers of an old log ignores files that cannot have
+/// written it: an encrypted WAL database, a hard link to the same database, a
+/// symlink to a database in another directory, and a FIFO, which blocks an
+/// open for ever.
+#[cfg(unix)]
+#[test]
+fn test_files_that_did_not_write_the_old_log_do_not_block_the_open() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let template = dir.path().join("template.db");
+    create_template(&template);
+    let path = create_with_old_log(dir.path(), &template, "app.1");
+
+    let hexkey = "01".repeat(32);
+    let encrypted = Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        dir.path().join("app.encrypted").to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_encryption(true))
+            .encryption(EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: hexkey.clone(),
+            }),
+    )
+    .unwrap();
+    let key = EncryptionKey::from_hex_string(&hexkey).unwrap();
+    let conn = encrypted
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))
+        .unwrap();
+    conn.execute("CREATE TABLE notes (owner TEXT)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.close().unwrap();
+    drop((conn, encrypted));
+
+    std::fs::hard_link(&path, dir.path().join("app.link")).unwrap();
+    let other_dir = tempfile::TempDir::new().unwrap();
+    let target = other_dir.path().join("target.db");
+    std::fs::copy(&template, &target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("app.symlink")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("app.pipe"))
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+
+    // Open in a thread, so that an open that waits on the FIFO fails the test.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(with_conn(&path, notes)));
+    let rows = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the open failed or did not return");
+    assert_eq!(rows, vec![("app.1".to_string(),)]);
+}
+
+/// A copy with a name such as `app.1-copy` is a database and not a sidecar of
+/// `app.1`, so it can have written the old log.
+#[test]
+fn test_copy_with_a_suffix_can_have_written_the_old_log() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let template = dir.path().join("template.db");
+    create_template(&template);
+    let path = create_with_old_log(dir.path(), &template, "app.1");
+    std::fs::copy(&template, dir.path().join("app.1-copy")).unwrap();
+
+    let err = try_open(&path).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&err, turso_core::LimboError::InvalidArgument(msg) if msg.contains("app.1-copy")),
+        "{err:?}"
+    );
+}
+
+/// The check for other writers of an old log does not open the sidecar files
+/// of a database, because that would release the locks that the process holds
+/// on them.
+#[cfg(unix)]
+#[test]
+fn test_old_log_lookup_keeps_sidecar_locks() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let template = dir.path().join("template.db");
+    create_template(&template);
+    let path = create_with_old_log(dir.path(), &template, "app.1");
+    create_wal_database(&dir.path().join("app.2"));
+
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let locked: Vec<_> = ["app.2-tshm", "app.2-changes"]
+        .into_iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            let file = io
+                .open_file(path.to_str().unwrap(), OpenFlags::Create, false)
+                .unwrap();
+            (path, file)
+        })
+        .collect();
+    assert_eq!(with_conn(&path, notes), vec![("app.1".to_string(),)]);
+    for (path, _file) in &locked {
+        assert_locked_for_other_processes(path);
+    }
+}
+
 /// A database whose old log has no commits opens in a directory where it
 /// cannot create the new log.
 #[cfg(unix)]
@@ -266,6 +368,24 @@ fn test_old_log_without_commits_in_a_directory_that_is_not_writable() {
     let rows = try_open(&path).map(|conn| notes(&conn));
     set_mode(0o755);
     assert_eq!(rows.unwrap(), vec![("app.1".to_string(),)]);
+}
+
+/// The check for other writers of an old log does not open the old log,
+/// because another database of this process can have it open and locked.
+#[cfg(unix)]
+#[test]
+fn test_old_log_lookup_keeps_the_lock_of_the_old_log() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let template = dir.path().join("template.db");
+    create_template(&template);
+    let one = create_with_old_log(dir.path(), &template, "app.1");
+    let conn = try_open(&one).unwrap();
+    let two = dir.path().join("app.2");
+    std::fs::copy(&template, &two).unwrap();
+
+    assert!(try_open(&two).is_err());
+    assert_locked_for_other_processes(&one.with_extension("db-log"));
+    conn.close().unwrap();
 }
 
 /// A database with a custom storage does not have a log file, so another
@@ -315,20 +435,7 @@ fn test_old_log_lookup_keeps_file_locks() {
     let wal_conn = try_open(&wal_db).unwrap();
     let conn = try_open(&path).unwrap();
     for locked in [&path, &wal_db] {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg(LOCKED_DATABASE_CHILD_TEST)
-            .arg("--exact")
-            .arg("--nocapture")
-            .env(LOCKED_DATABASE_ENV, locked)
-            .output()
-            .unwrap();
-        assert!(
-            child.status.success(),
-            "a second process opened {}: stdout={}; stderr={}",
-            locked.display(),
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+        assert_locked_for_other_processes(locked);
     }
     assert_eq!(notes(&conn), vec![("app.sqlite".to_string(),)]);
     conn.close().unwrap();
@@ -336,22 +443,45 @@ fn test_old_log_lookup_keeps_file_locks() {
 }
 
 #[cfg(unix)]
-const LOCKED_DATABASE_CHILD_TEST: &str = "mvcc::log_path::open_locked_database_child_process";
+const LOCKED_FILE_CHILD_TEST: &str = "mvcc::log_path::open_locked_file_child_process";
 #[cfg(unix)]
-const LOCKED_DATABASE_ENV: &str = "TURSO_LOG_PATH_LOCKED_DATABASE";
+const LOCKED_FILE_ENV: &str = "TURSO_LOG_PATH_LOCKED_FILE";
 
-/// Runs in the child process of `test_old_log_lookup_keeps_file_locks`, and
-/// checks that the database is locked.
+/// Runs in the child process of `assert_locked_for_other_processes`, and
+/// checks that the file is locked.
 #[cfg(unix)]
 #[test]
-fn open_locked_database_child_process() {
-    let Some(path) = std::env::var_os(LOCKED_DATABASE_ENV) else {
+fn open_locked_file_child_process() {
+    let Some(path) = std::env::var_os(LOCKED_FILE_ENV) else {
         return;
     };
-    let err = try_open(Path::new(&path)).map(|_| ()).unwrap_err();
+    let io = PlatformIO::new().unwrap();
+    let err = io
+        .open_file(path.to_str().unwrap(), OpenFlags::None, false)
+        .map(|_| ())
+        .unwrap_err();
     assert!(
         matches!(err, turso_core::LimboError::LockingError(_)),
         "{err:?}"
+    );
+}
+
+/// Checks that a second process cannot lock the file at `path`.
+#[cfg(unix)]
+fn assert_locked_for_other_processes(path: &Path) {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(LOCKED_FILE_CHILD_TEST)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(LOCKED_FILE_ENV, path)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "a second process locked {}: stdout={}; stderr={}",
+        path.display(),
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
     );
 }
 

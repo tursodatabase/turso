@@ -1,4 +1,5 @@
 use crate::sync::Arc;
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -185,9 +186,9 @@ pub(crate) fn find_logical_log_path(
         return Ok(old_log_path);
     }
     Err(LimboError::InvalidArgument(format!(
-        "the MVCC logical log {} was written by an older version, which used it for database {} and for {}. The log can hold commits of each of these databases. Move the other database files to a different directory, then open the database that owns the log",
-        old_log_path.display(),
+        "cannot open {}: the MVCC logical log {} can hold commits of this database and of {}, because older versions used the same log name for all of them. Turso cannot tell which database wrote each commit. Move the files of the databases that did not write to this log to a different directory. If more than one database wrote to it, the log mixes their commits, and opening any of them can add rows of the others",
         db_path.display(),
+        old_log_path.display(),
         others.join(", "),
     )))
 }
@@ -225,8 +226,8 @@ enum DatabaseFileKind {
     /// current, and a database leaves MVCC mode only after a checkpoint has
     /// emptied its log.
     NotMvcc,
-    /// A database in MVCC mode, an encrypted database, or a database whose
-    /// WAL can hold a newer header.
+    /// A database in MVCC mode, or a database whose WAL can hold a newer
+    /// header.
     MaybeMvcc,
     /// The first bytes are not a known database header, for example because
     /// a custom page codec encoded page 1.
@@ -241,13 +242,11 @@ fn database_file_kind(path: &Path) -> DatabaseFileKind {
     if file.read_exact(&mut header).is_err() {
         return DatabaseFileKind::NoPage1;
     }
-    if header.starts_with(TURSO_HEADER_PREFIX) {
-        return DatabaseFileKind::MaybeMvcc;
-    }
-    if !header.starts_with(SQLITE_HEADER) {
+    if !header.starts_with(SQLITE_HEADER) && !header.starts_with(TURSO_HEADER_PREFIX) {
         return DatabaseFileKind::Unknown;
     }
-    // Bytes 18 and 19 are the write and read versions of the file format.
+    // Bytes 18 and 19 are the write and read versions of the file format. An
+    // encrypted database does not encrypt them.
     let mvcc = Version::Mvcc as u8;
     if header[18] == mvcc || header[19] == mvcc || file_has_data(&sidecar_path(path, "-wal")) {
         DatabaseFileKind::MaybeMvcc
@@ -271,16 +270,33 @@ fn other_old_log_writers(io: &dyn IO, db_path: &Path, old_log_path: &Path) -> Re
             old_log_path.display(),
         ))
     })?;
+    let entries = entries.collect::<std::io::Result<Vec<_>>>().map_err(|e| {
+        LimboError::InternalError(format!("cannot list directory {}: {e}", dir.display()))
+    })?;
+    let names: HashSet<String> = entries
+        .iter()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    let db_file_id = db_path.to_str().and_then(|path| io.file_id(path).ok());
     let mut others = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            LimboError::InternalError(format!("cannot list directory {}: {e}", dir.display()))
-        })?;
         let path = entry.path();
+        // The old log itself is not a writer, and this process can have it open.
         if Some(entry.file_name().as_os_str()) == db_path.file_name()
+            || Some(entry.file_name().as_os_str()) == old_log_path.file_name()
             || path.with_extension("db-log").file_name() != old_log_path.file_name()
-            || is_sidecar_file(&entry.file_name().to_string_lossy())
+            || is_sidecar_file(&entry.file_name().to_string_lossy(), &names)
         {
+            continue;
+        }
+        // Older versions put the log next to the target of a symlink, so a
+        // symlink is not a writer. An open of a FIFO can wait for ever.
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+            continue;
+        }
+        // A hard link to this database is not a different database.
+        let file_id = path.to_str().and_then(|path| io.file_id(path).ok());
+        if file_id.is_some() && file_id == db_file_id {
             continue;
         }
         // A database that has its own log in the new name does not use the
@@ -294,7 +310,8 @@ fn other_old_log_writers(io: &dyn IO, db_path: &Path, old_log_path: &Path) -> Re
         // lock.
         let maybe_mvcc = match registered_database(io, &path) {
             Some(RegisteredDatabase::Open(db)) => db.mvcc_enabled(),
-            Some(RegisteredDatabase::Opening) => true,
+            // Its mode is not known yet. The caller can try again.
+            Some(RegisteredDatabase::Opening) => return Err(LimboError::Busy),
             None => database_file_kind(&path) == DatabaseFileKind::MaybeMvcc,
         };
         if maybe_mvcc {
@@ -305,13 +322,24 @@ fn other_old_log_writers(io: &dyn IO, db_path: &Path, old_log_path: &Path) -> Re
     Ok(others)
 }
 
-/// Returns true if `name` is the name of a file that a database keeps next to
-/// its database file. Such a file is not a database, and the database that
-/// owns it can have it open.
-fn is_sidecar_file(name: &str) -> bool {
-    ["-wal", "-shm", "-log", "-journal"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+/// Returns true if `name` is a file that the database of another file in
+/// `names` keeps next to it. The process can have such a file open and locked.
+/// A name such as `app.1-copy` is not a sidecar: it can be a database.
+fn is_sidecar_file(name: &str, names: &HashSet<String>) -> bool {
+    const SUFFIXES: [&str; 8] = [
+        "-wal",
+        "-shm",
+        "-tshm",
+        "-log",
+        "-journal",
+        // The sync engine writes these files.
+        "-changes",
+        "-info",
+        "-replace-base-apply",
+    ];
+    name.match_indices('-').any(|(at, _)| {
+        names.contains(&name[..at]) && SUFFIXES.iter().any(|suffix| name[at..].starts_with(suffix))
+    })
 }
 
 /// The state of a database file in the database registry of the process.
