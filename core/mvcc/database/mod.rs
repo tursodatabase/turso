@@ -1916,6 +1916,9 @@ pub enum CommitYieldPoint {
 #[repr(u8)]
 pub enum ExclusiveTxYieldPoint {
     AfterTimestampCheckBeforeCas,
+    /// Fires before the first check of `acquire_exclusive_tx`. A new transaction
+    /// has its begin timestamp here, but not the exclusive lock.
+    BeforeTimestampCheck,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -7977,6 +7980,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // Re-entrant upgrade attempt for the same transaction.
             return Ok(());
         }
+        #[cfg(any(test, injected_yields))]
+        let run_injected_interleaving = |point: ExclusiveTxYieldPoint| {
+            if let Some(yield_context) = yield_context {
+                if yield_context.injector.as_ref().is_some_and(|injector| {
+                    injector.should_yield(
+                        yield_context.instance_id,
+                        yield_context.selection_key,
+                        point.point(),
+                    )
+                }) {
+                    tracing::debug!(tx_id, ?point, "injected exclusive acquisition interleaving");
+                }
+            }
+        };
+        #[cfg(any(test, injected_yields))]
+        run_injected_interleaving(ExclusiveTxYieldPoint::BeforeTimestampCheck);
         // if some other transaction is preparing, or committed after our begin_ts, then we
         // cannot let this tx continue
         if self.has_committing_tx_other_than(*tx_id) {
@@ -7996,20 +8015,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
         }
         #[cfg(any(test, injected_yields))]
-        if let Some(yield_context) = yield_context {
-            if yield_context.injector.as_ref().is_some_and(|injector| {
-                injector.should_yield(
-                    yield_context.instance_id,
-                    yield_context.selection_key,
-                    ExclusiveTxYieldPoint::AfterTimestampCheckBeforeCas.point(),
-                )
-            }) {
-                tracing::debug!(
-                    tx_id,
-                    "injected exclusive acquisition interleaving before CAS"
-                );
-            }
-        }
+        run_injected_interleaving(ExclusiveTxYieldPoint::AfterTimestampCheckBeforeCas);
         match self.exclusive_tx.compare_exchange(
             NO_EXCLUSIVE_TX,
             *tx_id,
