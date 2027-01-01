@@ -2,7 +2,7 @@
 //! ANALYZE collects with `PRAGMA analyze_options = 'column_stats_full_scan'`.
 
 use super::test_eqp_json::explain_query_plan;
-use crate::common::{limbo_exec_rows, TempDatabase};
+use crate::common::{limbo_exec_rows, sqlite_exec_rows, TempDatabase};
 use rusqlite::types::Value;
 use std::sync::Arc;
 use turso_core::Connection;
@@ -227,4 +227,94 @@ fn a_table_of_an_attached_database_does_not_get_the_statistics(tmp_db: TempDatab
     let with_statistics = estimated_rows(&conn, query, "t");
     ignore_column_stats(&conn, true);
     assert_eq!(with_statistics, estimated_rows(&conn, query, "t"));
+}
+
+/// The statistics are estimates: a statement returns the same rows with the
+/// statistics of other data. SQLite moves the statistics of each column to
+/// the next column, so each column gets statistics that are valid and wrong.
+#[test]
+fn a_statement_returns_the_same_rows_with_the_statistics_of_other_data() {
+    const QUERIES: [&str; 10] = [
+        "SELECT id FROM a WHERE x = 1",
+        "SELECT id FROM a WHERE y > 550 AND z IS NULL",
+        "SELECT id FROM a WHERE z BETWEEN 3 AND 9 AND x <> 2",
+        "SELECT id FROM b WHERE x IN (1, 2) AND z < 20",
+        "SELECT id FROM b WHERE y >= 8000 OR z = 7",
+        "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE a.x = 0 AND b.x = 3",
+        "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE a.y < 30 AND b.z > 450",
+        "SELECT a.id, b.id FROM a JOIN b ON b.z = a.y WHERE a.z = 5 AND b.y < 3000",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.x = 6 WHERE b.z IS NULL AND a.x = 1",
+        "SELECT a.x, count(*) FROM a JOIN b ON b.x = a.x WHERE b.z < 5 AND a.y <= 90 GROUP BY a.x",
+    ];
+    /// The rows as text, in a fixed order: the engines can give the rows of
+    /// a query in different orders.
+    fn sorted(rows: Vec<Vec<Value>>) -> Vec<String> {
+        let mut rows: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rows.sort();
+        rows
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_other_data.db");
+    // SQLite makes the file, because SQLite changes the file later: with
+    // checksums on the pages, SQLite cannot change a file that Turso made.
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, z INTEGER);
+             CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, x INTEGER, y INTEGER, z INTEGER);
+             CREATE INDEX b_a ON b(a_id);
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 600)
+             INSERT INTO a SELECT n, n % 3, n, CASE WHEN n % 2 = 0 THEN NULL ELSE n % 40 END FROM seq;
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
+             INSERT INTO b SELECT n, n % 700, n % 7, n * 3, n % 500 FROM seq;",
+        )
+        .unwrap();
+    let expected: Vec<Vec<String>> = QUERIES
+        .iter()
+        .map(|query| sorted(sqlite_exec_rows(&sqlite, query)))
+        .collect();
+    drop(sqlite);
+    {
+        let tmp_db = TempDatabase::new_with_existent(&path);
+        let conn = tmp_db.connect_limbo();
+        limbo_exec_rows(&conn, "PRAGMA analyze_options = 'column_stats_full_scan'");
+        limbo_exec_rows(&conn, "ANALYZE");
+    }
+
+    let mut estimates = std::collections::HashSet::new();
+    // The columns without `id` are 7, so the seventh move gives each column
+    // its own statistics again.
+    for moves in 0..7 {
+        let tmp_db = TempDatabase::new_with_existent(&path);
+        let conn = tmp_db.connect_limbo();
+        for (query, expected) in QUERIES.iter().zip(&expected) {
+            assert_eq!(
+                &sorted(limbo_exec_rows(&conn, query)),
+                expected,
+                "{query} after {moves} moves of the statistics"
+            );
+        }
+        estimates.insert(estimated_rows(&conn, QUERIES[0], "a").to_bits());
+        drop(conn);
+        drop(tmp_db);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE saved AS
+                     SELECT tbl, name, stat, row_number() OVER (ORDER BY tbl, name) AS n
+                     FROM __turso_internal_stats WHERE kind = 'column' AND name <> 'id';
+                 UPDATE __turso_internal_stats SET stat = (
+                     SELECT next.stat FROM saved AS this JOIN saved AS next
+                         ON next.n = this.n % (SELECT count(*) FROM saved) + 1
+                     WHERE this.tbl = __turso_internal_stats.tbl
+                       AND this.name = __turso_internal_stats.name)
+                 WHERE kind = 'column' AND name <> 'id';",
+            )
+            .unwrap();
+    }
+    // The statistics of the other columns changed the estimate of `x = 1`,
+    // so the plans of the loop used them.
+    assert!(estimates.len() >= 4, "{estimates:?}");
 }
