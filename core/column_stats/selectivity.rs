@@ -41,7 +41,7 @@ pub(crate) enum Inequality {
 
 impl ColumnStats {
     /// The part of the rows with NULL in the column.
-    fn null_part(&self) -> f64 {
+    pub(crate) fn null_part(&self) -> f64 {
         if self.rows == 0 {
             return 0.0;
         }
@@ -55,7 +55,7 @@ impl ColumnStats {
     /// more than 10% of the total row count (a very arbitrary limit), then
     /// assume that stadistinct should scale with the row count rather than
     /// be a fixed value."
-    fn distinct_for(&self, table_rows: f64) -> f64 {
+    pub(crate) fn distinct_for(&self, table_rows: f64) -> f64 {
         let distinct = self.distinct as f64;
         let rows = self.rows as f64;
         if distinct > 0.1 * rows {
@@ -125,7 +125,6 @@ impl ColumnStats {
     /// eqjoinsel_inner(). `table_rows` and `other_rows` are the numbers of
     /// rows of the two tables at this time. The two columns have the same
     /// collation.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn join_selectivity(
         &self,
         table_rows: f64,

@@ -113,6 +113,7 @@ use super::access_method::{
     best_index_of_virtual_table, grouped_subquery_key_columns, own_rows_of_virtual_table,
     table_function_argument_reads_a_later_table,
 };
+use super::column_selectivity::ColumnEstimate;
 use super::constraints::{
     table_constraints_from_where_clause, Constraint, ConstraintOperator, RangeConstraintRef,
     TableConstraints,
@@ -212,8 +213,12 @@ struct EqualColumn {
     table: usize,
     /// The position of the column in the table. `None` is the rowid.
     column: Option<usize>,
-    /// The selectivity of `=` with one value on the column.
+    /// The selectivity of `=` with one value on the column: the inverse of
+    /// the number of values of the column.
     selectivity: f64,
+    /// The part of the rows of the table with a value in the column that is
+    /// not NULL. It is 1 for a column without statistics.
+    not_null: f64,
 }
 
 /// A WHERE term that makes two columns equal.
@@ -223,6 +228,10 @@ struct Equality {
     /// The positions of the two columns in
     /// [JoinCardinality::equal_columns].
     columns: (usize, usize),
+    /// The selectivity of the equality of the two columns, if the statistics
+    /// of each column have a list of the most common values
+    /// ([ColumnEstimate::join_selectivity]).
+    selectivity_with_lists: Option<f64>,
 }
 
 /// A WHERE term that is not an equality of two columns, with its estimate.
@@ -1010,9 +1019,14 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
                     if table < other_table {
                         let column = self.equal_column(table, constraint);
                         let other_column = self.equal_column(other_table, other_constraint);
+                        let selectivity_with_lists = self
+                            .statistics_of(table, constraint)
+                            .zip(self.statistics_of(other_table, other_constraint))
+                            .and_then(|(left, right)| left.join_selectivity(&right));
                         self.equalities.push(Equality {
                             term,
                             columns: (column, other_column),
+                            selectivity_with_lists,
                         });
                     }
                     continue;
@@ -1058,6 +1072,14 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             .iter()
             .position(|known| known.table == table && known.column == column);
         position.unwrap_or_else(|| {
+            // The statistics of the column have its number of values, and
+            // the part of its rows that no equality finds because they have
+            // NULL. Without them, the number of values comes from a key that
+            // starts with the column, or it is a fixed number.
+            let (selectivity, not_null) = match self.statistics_of(table, constraint) {
+                Some(statistics) => (1.0 / statistics.values(), statistics.not_null_part()),
+                None => (self.constraint_selectivity(table, constraint), 1.0),
+            };
             // A column has at most one value for each row of its table. The
             // selectivity of a column without statistics is a fixed number,
             // which gives more values than that on a small table.
@@ -1065,12 +1087,29 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             self.equal_columns.push(EqualColumn {
                 table,
                 column,
-                selectivity: self
-                    .constraint_selectivity(table, constraint)
-                    .max(1.0 / most_values),
+                selectivity: selectivity.max(1.0 / most_values),
+                not_null,
             });
             self.equal_columns.len() - 1
         })
+    }
+
+    /// The statistics of the column of the table at position `table` that
+    /// `constraint` constrains, if the comparison of the constraint compares
+    /// the stored values of the column.
+    fn statistics_of(&self, table: usize, constraint: &Constraint) -> Option<ColumnEstimate<'_>> {
+        let joined_table = &self.joined_tables[table];
+        let column = joined_table
+            .table
+            .columns()
+            .get(constraint.table_col_pos?)?;
+        ColumnEstimate::of(
+            self.planning_context.schema,
+            self.planning_context.resolver,
+            joined_table,
+            column,
+        )
+        .filter(|estimate| constraint.compares_stored_values_of(estimate))
     }
 
     /// Fill `pairs_with_column_sets`.
@@ -1123,22 +1162,50 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
     /// on the columns. The column with the highest selectivity has the
     /// fewest values, and each of these values finds its rows in the other
     /// columns.
+    ///
+    /// A row with NULL in a column of a class is in no row of the join, so
+    /// the estimate also has the part of the rows of each column that are
+    /// not NULL. For two columns this is the estimate of eqjoinsel_inner()
+    /// of PostgreSQL without lists of the most common values:
+    /// "MIN(1/nd1,1/nd2)*(1-nullfrac1)*(1-nullfrac2)".
     fn equality_selectivity(&self, tables: &TableMask, counted_terms: &BitSet) -> f64 {
         let class = self.classes_of_equal_columns(tables, counted_terms);
-        // For the first column of each class: the product of the
-        // selectivities of the columns of the class, and the highest one.
-        let mut product: SmallVec<[f64; 16]> = SmallVec::from_elem(1.0, class.len());
+        // For the first column of each class: the number of columns of the
+        // class, and the selectivity of the class. The selectivity starts as
+        // the product of the selectivities of the columns of the class and
+        // of their parts that are not NULL.
+        let mut columns: SmallVec<[u32; 16]> = SmallVec::from_elem(0, class.len());
+        let mut of_class: SmallVec<[f64; 16]> = SmallVec::from_elem(1.0, class.len());
         let mut highest: SmallVec<[f64; 16]> = SmallVec::from_elem(0.0, class.len());
         for (column, equal_column) in self.equal_columns.iter().enumerate() {
-            product[class[column]] *= equal_column.selectivity;
+            columns[class[column]] += 1;
+            of_class[class[column]] *= equal_column.selectivity * equal_column.not_null;
             highest[class[column]] = highest[class[column]].max(equal_column.selectivity);
+        }
+        for (column, highest) in highest.iter().enumerate() {
+            if class[column] == column {
+                of_class[column] /= highest;
+            }
+        }
+        // A class of two columns whose statistics have a list of the most
+        // common values gets the estimate of PostgreSQL for the two lists.
+        // For a class of three or more columns, PostgreSQL estimates one
+        // pair of columns for each join step, so its estimate depends on the
+        // join order. Such a class keeps the rule above, which does not.
+        for equality in &self.equalities {
+            let (left, right) = equality.columns;
+            if class[left] == class[right] && columns[class[left]] == 2 {
+                if let Some(selectivity) = equality.selectivity_with_lists {
+                    of_class[class[left]] = selectivity;
+                }
+            }
         }
         // A column is alone in its class when its table is not in `tables`,
         // or when the tables of the columns that are equal to it are not.
         // Its class gives the selectivity 1.
         let mut selectivity: f64 = (0..class.len())
-            .filter(|column| class[*column] == *column && highest[*column] > 0.0)
-            .map(|column| product[column] / highest[column])
+            .filter(|column| class[*column] == *column && columns[*column] >= 2)
+            .map(|column| of_class[column])
             .product();
 
         // Tables that join on one set of columns are as the columns of a

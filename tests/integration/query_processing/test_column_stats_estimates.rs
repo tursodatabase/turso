@@ -204,6 +204,37 @@ fn a_condition_on_a_column_with_an_index_has_the_rows_of_the_statistics(tmp_db: 
 }
 
 #[turso_macros::test]
+fn a_join_on_equal_columns_has_the_rows_of_the_statistics(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for statement in SETUP_WITH_INDEXES {
+        conn.execute(statement).unwrap();
+    }
+    for (condition, tolerance) in [
+        // Two columns without NULL.
+        ("r.k = s.val", 0.01),
+        // Each of the two columns has a list of its most common values.
+        ("r.k = s.grp", 0.01),
+        // Most rows of the two columns have NULL, which no row matches.
+        ("r.j = s.opt", 0.01),
+        // The rows with NULL do not match a key. The estimate supposes that
+        // each other value of `r.j` is a key of `s`, and the value 0 is not.
+        ("r.j = s.id", 0.12),
+    ] {
+        let query = format!("SELECT * FROM s, r WHERE {condition}");
+        let true_rows = true_rows(&conn, &query);
+        let plan = explain_query_plan(&conn, &query).unwrap();
+        let estimate = plan["nodes"].as_array().unwrap().last().unwrap()["op"]["estimate"]
+            ["output_rows"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (estimate - true_rows).abs() <= true_rows * tolerance,
+            "{condition}: the estimate is {estimate} rows and the join has {true_rows}"
+        );
+    }
+}
+
+#[turso_macros::test]
 fn a_condition_that_no_row_passes_keeps_one_row(tmp_db: TempDatabase) {
     let conn = connect_with_column_stats(&tmp_db);
     // No row has the value 7, no row is equal to NULL, and no row passes
@@ -214,10 +245,16 @@ fn a_condition_that_no_row_passes_keeps_one_row(tmp_db: TempDatabase) {
 }
 
 #[turso_macros::test]
-fn a_parameter_has_the_rows_of_an_average_value(tmp_db: TempDatabase) {
+fn a_value_that_is_not_known_has_the_rows_of_an_average_value(tmp_db: TempDatabase) {
     let conn = connect_with_column_stats(&tmp_db);
     // 4,000 rows and 3 values.
     assert_eq!(estimated_rows_of_t(&conn, "grp = ?").round(), 1333.0);
+    // A value that can be different in another statement: 4,000 rows and
+    // 500 values.
+    assert_eq!(
+        estimated_rows_of_t(&conn, "name = CURRENT_DATE").round(),
+        8.0
+    );
     // 4,000 rows and 1,000 values.
     assert_eq!(estimated_rows_of_t(&conn, "val <> ?").round(), 3996.0);
     // The value 1 has 429 rows, and the other value has the average of the
@@ -243,8 +280,6 @@ fn a_condition_that_the_statistics_do_not_describe_keeps_its_estimate(tmp_db: Te
         // A comparison with a column of the same table.
         "val = opt",
         "name LIKE 'name1!%' ESCAPE '!'",
-        // A value that can be different in another statement.
-        "name = CURRENT_DATE",
     ] {
         let with_statistics = estimated_rows_of_t(&conn, condition);
         ignore_column_stats(&conn, true);

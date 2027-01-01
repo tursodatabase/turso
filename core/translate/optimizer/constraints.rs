@@ -899,6 +899,11 @@ pub(super) fn table_constraints_from_where_clause(
     let index_for_column = |column_pos| {
         selectivity_index_for_column(schema, table_reference, available_indexes, column_pos)
     };
+    // The position of the table in the table masks of the statement.
+    let position_in_masks = table_references
+        .joined_tables()
+        .iter()
+        .position(|table| table.internal_id == table_reference.internal_id);
 
     for (i, term) in where_clause.iter().enumerate() {
         let join_origin = term.origin.join_origin();
@@ -1036,9 +1041,17 @@ pub(super) fn table_constraints_from_where_clause(
                         Some(ast::Operator::Equals | ast::Operator::Is)
                     )
                     && has_one_row_for_each_value(table_reference, table_column, index, is_rowid);
-                let column_estimate = table_column.filter(|_| !finds_one_row).and_then(|column| {
-                    ColumnEstimate::of(schema, resolver, table_reference, column)
-                });
+                // The rules compare the column with a value that does not
+                // change from one row of the table to the next. For a
+                // comparison of two columns of one table, PostgreSQL has no
+                // rule (get_restriction_variable() returns false for
+                // "var op var").
+                let reads_own_table = position_in_masks.is_some_and(|table| lhs_mask.get(table));
+                let column_estimate = table_column
+                    .filter(|_| !finds_one_row && !reads_own_table)
+                    .and_then(|column| {
+                        ColumnEstimate::of(schema, resolver, table_reference, column)
+                    });
                 let from_column_stats = column_estimate.and_then(|estimate| {
                     if matches!(key_use.operator, ConstraintOperator::Like { .. }) {
                         // The statistics have the values of the text of a
@@ -1531,6 +1544,18 @@ fn known_equality_selectivity(
             Some(avg_rows as f64 / total as f64)
         }
         _ => None,
+    }
+}
+
+impl Constraint {
+    /// The comparison of the constraint compares the stored values of the
+    /// column of `estimate` in the order of its statistics.
+    pub(super) fn compares_stored_values_of(&self, estimate: &ColumnEstimate) -> bool {
+        estimate.is_for_comparison(
+            self.typed,
+            self.collation.as_ref(),
+            self.comparison_affinity,
+        )
     }
 }
 

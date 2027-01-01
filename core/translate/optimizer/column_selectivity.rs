@@ -15,12 +15,16 @@
 //!   can serve the condition.
 //! - The other side is a constant at planning time: a literal, a literal
 //!   with a sign, or arithmetic on such values. PostgreSQL has the same
-//!   limit: its rules read the value of a `Const` node. For a parameter, `=`
-//!   and `<>` get the rule for a value that is not known, as in PostgreSQL
+//!   limit: its rules read the value of a `Const` node. For each other
+//!   value, for example a parameter or a column of another table, `=` and
+//!   `<>` get the rule for a value that is not known, as in PostgreSQL
 //!   (var_eq_non_const()).
 //!
 //! A condition to which the statistics do not apply keeps the estimate that
 //! it has without them.
+//!
+//! The estimate of a join on equal columns reads the statistics of the two
+//! columns together ([ColumnEstimate::join_selectivity]).
 
 use crate::ast;
 use crate::column_stats::selectivity::Inequality;
@@ -35,6 +39,7 @@ use crate::translate::expr::KeyUse;
 use crate::translate::plan::JoinedTable;
 use crate::types::Value;
 use crate::util::parse_negated_numeric_literal;
+use crate::vdbe::affinity::Affinity;
 
 /// The statistics of one column of a table of a statement, for the estimates
 /// of the conditions on the column.
@@ -114,13 +119,9 @@ impl<'a> ColumnEstimate<'a> {
             // "Search is for a value that we do not know a priori"
             // (var_eq_non_const()). A range with such a value keeps the
             // estimate without statistics, as in PostgreSQL.
-            return match (operator, probe) {
-                (Equals, ast::Expr::Parameter(_)) => {
-                    Some(stats.equal_unknown_selectivity(false, rows))
-                }
-                (NotEquals, ast::Expr::Parameter(_)) => {
-                    Some(stats.equal_unknown_selectivity(true, rows))
-                }
+            return match operator {
+                Equals => Some(stats.equal_unknown_selectivity(false, rows)),
+                NotEquals => Some(stats.equal_unknown_selectivity(true, rows)),
                 _ => None,
             };
         };
@@ -243,11 +244,51 @@ impl<'a> ColumnEstimate<'a> {
     /// The comparison of `key_use` compares the stored values of the column
     /// in the order of the statistics.
     fn compares_stored_values(&self, key_use: &KeyUse) -> bool {
-        !key_use.typed
-            && key_use.collation == Some(CollationSeq::Text(self.stats.collation))
-            && key_use
-                .affinity
-                .is_none_or(|affinity| self.column.affinity().index_affinity_ok(affinity))
+        self.is_for_comparison(key_use.typed, key_use.collation.as_ref(), key_use.affinity)
+    }
+
+    /// A comparison with this collation and this affinity compares the
+    /// stored values of the column in the order of the statistics. `typed`
+    /// is [KeyUse::typed].
+    pub(super) fn is_for_comparison(
+        &self,
+        typed: bool,
+        collation: Option<&CollationSeq>,
+        affinity: Option<Affinity>,
+    ) -> bool {
+        !typed
+            && collation == Some(&CollationSeq::Text(self.stats.collation))
+            && affinity.is_none_or(|affinity| self.column.affinity().index_affinity_ok(affinity))
+    }
+
+    /// The number of different values of the column
+    /// (get_variable_numdistinct() of selfuncs.c).
+    pub(super) fn values(&self) -> f64 {
+        self.stats.distinct_for(self.table_rows)
+    }
+
+    /// The part of the rows of the table with a value in the column that is
+    /// not NULL.
+    pub(super) fn not_null_part(&self) -> f64 {
+        1.0 - self.stats.null_part()
+    }
+
+    /// The part of the pairs of a row of the table of this column and a row
+    /// of the table of `other` in which the two columns are equal, when the
+    /// statistics of the two columns have a list of the most common values.
+    /// `None` if a column has no list, or if the two columns have different
+    /// collations: the lists then do not have the same order.
+    ///
+    /// Without a list for each column, eqjoinsel_inner() of PostgreSQL has
+    /// the estimate that [Self::values] and [Self::not_null_part] give.
+    pub(super) fn join_selectivity(&self, other: &ColumnEstimate) -> Option<f64> {
+        (self.stats.collation == other.stats.collation
+            && !self.stats.most_common.is_empty()
+            && !other.stats.most_common.is_empty())
+        .then(|| {
+            self.stats
+                .join_selectivity(self.table_rows, other.stats, other.table_rows)
+        })
     }
 
     /// The value that the comparison of `key_use` compares the column with,

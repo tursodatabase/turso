@@ -178,6 +178,15 @@ Thus two tables of a class join on the class when the table that links them is n
 A column has at most one value for each row of its table.
 Thus the selectivity of `=` on a column is at least the inverse of the number of rows of its table.
 
+The statistics of a column (`PRAGMA analyze_options`) change three things for a class.
+They give the number of values of the column, also for a column without an index.
+A row with `NULL` in a column of a class is in no row of the join, so the estimate multiplies by the part of the rows of each column that are not `NULL`.
+For two columns this is the estimate of PostgreSQL (`eqjoinsel_inner` in `selfuncs.c`): `MIN(1/nd1,1/nd2)*(1-nullfrac1)*(1-nullfrac2)`.
+When a class has two columns and the statistics of each column have a list of the most common values, the class gets the estimate of `eqjoinsel_inner` for the two lists.
+That estimate is exact for the values that are in the two lists, which a uniform estimate gets wrong for two columns with frequent values.
+For a class of three or more columns, PostgreSQL estimates one pair of columns for each join step, so its estimate depends on the join order.
+Such a class keeps the rule without lists here, because the estimate of a set of tables must not depend on the order.
+
 Each value of an `IN` list keeps the rows that `=` with one value keeps.
 The values are different, so the selectivities of the values add up.
 Thus `x IN (1)` and `x = 1` have the same estimate, and the estimates of `IN` and `NOT IN` add up to 1.

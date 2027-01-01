@@ -138,8 +138,9 @@ The statistics of a column apply to a condition when these three statements are 
 
 - The table is in the main database, and `ANALYZE` collected statistics for the column.
 - The condition compares the column with a constant: a literal, a literal with a sign, or
-  arithmetic on literals. For a parameter, `=` and `<>` get the estimate of an average
-  value of the column, and the other operators keep the fixed number.
+  arithmetic on literals. For each other value, for example a parameter or a column of
+  another table, `=` and `<>` get the estimate of an average value of the column, and the
+  other operators keep the fixed number.
 - The comparison uses the affinity and the collation of the column. For example,
   `name = 'a' COLLATE NOCASE` on a column with the collation `BINARY` keeps the fixed number.
 
@@ -166,8 +167,17 @@ These conditions keep the estimate that they have without column statistics:
   key of one column, or the column of a unique index on one column. The estimate is one
   row.
 - A condition on an expression of the column, such as `abs(c) < 5`.
-- A comparison of two columns.
+- A comparison of two columns of one table.
 - `REGEXP`, `MATCH`, and `LIKE` with `ESCAPE`.
+
+For a join on equal columns, such as `orders.customer_id = customers.id`, the optimizer
+reads the statistics of the two columns:
+
+- The rows with `NULL` in a column are in no row of the join.
+- The column with more different values decides how many rows one value finds.
+- If each column has a list of its most common values, the values that are in the two
+  lists give their rows exactly. A join of two columns with frequent values then gets a
+  larger estimate than the average gives.
 
 The option `ignore_column_stats` of
 [`PRAGMA optimizer_options`](/docs/sql-reference/pragmas#optimizer_options) stops the use of
