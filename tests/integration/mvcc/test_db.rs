@@ -85,7 +85,11 @@ impl MvccTestDbNoConn {
         )
     }
 
-    fn create(opts: DatabaseOpts, enc_opts: Option<EncryptionOpts>, in_memory: bool) -> Self {
+    pub(super) fn create(
+        opts: DatabaseOpts,
+        enc_opts: Option<EncryptionOpts>,
+        in_memory: bool,
+    ) -> Self {
         Self::create_with_io(opts, enc_opts, in_memory, None)
     }
 

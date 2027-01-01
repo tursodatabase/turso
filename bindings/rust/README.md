@@ -125,6 +125,21 @@ async fn main() -> turso::Result<()> {
 }
 ```
 
+### Native MVCC replication
+
+Embedded applications can export a checkpoint and follow it with the encrypted or
+plaintext bytes of the native commit log. Open the database with
+`turso::local::open_for_replication(builder).await?`. Each call to
+`turso::local::connect(&db)?` creates a fresh core connection with the database's
+encryption settings. It runs SQL and file operations synchronously.
+
+Run `BEGIN`, application writes, receipt staging, and `COMMIT` or `ROLLBACK` in
+order on one core connection. Other connections can read the receipt after commit. Use
+a dedicated connection with `PRAGMA synchronous=FULL` and `PRAGMA fullfsync=1`
+for snapshots and log reads. Use `db.connect()?` for async SQL on a separate
+connection. The checkpoint, cursor, and restore protocol are described in the
+[native replication guide](../../core/mvcc/replication/README.md).
+
 ### Synced Database
 
 Sync your local database with Turso Cloud:

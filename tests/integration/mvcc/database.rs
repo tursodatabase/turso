@@ -130,6 +130,175 @@ fn mvcc_passive_auto_checkpoint_retries_publish_while_reader_pinned() {
     );
 }
 
+#[test]
+fn mvcc_commit_receipts_restore_atomically_from_encrypted_frames() {
+    use turso_core::mvcc::replication::MvccLogRead;
+
+    let key = "2a".repeat(32);
+    let db = MvccTestDbNoConn::create(
+        DatabaseOpts::new()
+            .with_encryption(true)
+            .with_mvcc_replication(true),
+        Some(turso_core::EncryptionOpts {
+            cipher: "aes256gcm".into(),
+            hexkey: key.clone(),
+        }),
+        false,
+    );
+    let writer = db.connect();
+    writer.execute("PRAGMA fullfsync=1").unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO t VALUES(1)").unwrap();
+    writer.stage_mvcc_commit_receipt(1, [1; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let (cursor, image) = writer
+        .with_mvcc_replication_snapshot(|cursor| {
+            Ok((cursor.clone(), std::fs::read(db.path()).unwrap()))
+        })
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO t VALUES(2)").unwrap();
+    writer.stage_mvcc_commit_receipt(2, [2; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
+    let MvccLogRead::Batch { bytes, .. } = writer.read_mvcc_replication_log(&cursor, 4096).unwrap()
+    else {
+        panic!("missing committed frame")
+    };
+    assert!(!bytes.is_empty());
+    for (tail_len, expected) in [(bytes.len() - 1, 1), (bytes.len(), 2)] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("restored.db");
+        std::fs::write(&path, &image).unwrap();
+        std::fs::write(
+            path.with_extension("db-log"),
+            [&cursor.header[..], &bytes[..tail_len]].concat(),
+        )
+        .unwrap();
+        let restored = Database::open_file_with_flags(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new().with_encryption(true),
+            Some(turso_core::EncryptionOpts {
+                cipher: "aes256gcm".into(),
+                hexkey: key.clone(),
+            }),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let reader = restored
+            .connect(
+                ConnectOpts::new(SessionRole::Superuser)
+                    .with_encryption_key(Some(EncryptionKey::from_hex_string(&key).unwrap())),
+            )
+            .unwrap();
+        assert_eq!(
+            get_rows(&reader, "SELECT COUNT(*) FROM t")[0][0].as_int(),
+            Some(expected)
+        );
+        assert_eq!(reader.mvcc_commit_receipt(1).unwrap(), Some([1; 16]));
+        assert_eq!(
+            reader.mvcc_commit_receipt(2).unwrap(),
+            (expected == 2).then_some([2; 16])
+        );
+        assert_eq!(
+            reader.latest_mvcc_commit_receipt().unwrap(),
+            Some((expected as u64, [expected as u8; 16]))
+        );
+    }
+}
+
+#[test]
+fn mvcc_replication_rejects_cursor_after_startup_finishes_interrupted_checkpoint() {
+    use turso_core::mvcc::replication::MvccLogRead;
+
+    let mut db = MvccTestDbNoConn::new_with_random_db_with_opts(
+        DatabaseOpts::new().with_mvcc_replication(true),
+    );
+    let after = {
+        let writer = db.connect();
+        writer.execute("PRAGMA fullfsync=1").unwrap();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let before = writer
+            .with_mvcc_replication_snapshot(|c| Ok(c.clone()))
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES(1)").unwrap();
+        let after = match writer.read_mvcc_replication_log(&before, 4096).unwrap() {
+            MvccLogRead::Batch { end, bytes } if !bytes.is_empty() => end,
+            other => panic!("expected an insert frame, got {other:?}"),
+        };
+        advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &writer);
+        after
+    };
+    db.restart();
+    let source = db.connect();
+    let native_log =
+        std::fs::read(std::path::Path::new(db.path()).with_extension("db-log")).unwrap();
+    assert_eq!(&native_log[..LOG_HDR_SIZE], &after.header);
+    assert_eq!(
+        get_rows(&source, "SELECT id FROM t")[0][0].as_int(),
+        Some(1)
+    );
+    assert_eq!(
+        source.read_mvcc_replication_log(&after, 4096).unwrap(),
+        MvccLogRead::SnapshotRequired
+    );
+}
+
+#[test]
+fn mvcc_replication_full_syncs_stream_while_a_reader_keeps_its_snapshot() {
+    use turso_core::mvcc::replication::MvccLogRead;
+    let db = MvccTestDbNoConn::new_with_random_db_with_opts(
+        DatabaseOpts::new().with_mvcc_replication(true),
+    );
+    let writer = db.connect();
+    writer.execute("PRAGMA fullfsync=1").unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let source = db.connect();
+    let mut cursor = source
+        .with_mvcc_replication_snapshot(|c| Ok(c.clone()))
+        .unwrap();
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(0)
+    );
+
+    for id in 1..=5 {
+        writer
+            .execute(format!("INSERT INTO t VALUES ({id})"))
+            .unwrap();
+        match source.read_mvcc_replication_log(&cursor, 4096).unwrap() {
+            MvccLogRead::Batch { end, bytes } => {
+                assert!(!bytes.is_empty());
+                assert_eq!(end.offset, cursor.offset + bytes.len() as u64);
+                cursor = end;
+            }
+            other => panic!("expected a synced insert during pinned read, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(0)
+    );
+    reader.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(5)
+    );
+}
+
 /// What this test checks: Startup recovery reconciles WAL/log artifacts into one consistent MVCC state and replay boundary.
 /// Why this matters: This path runs automatically after crashes; errors here can duplicate effects or drop durable data.
 #[test]

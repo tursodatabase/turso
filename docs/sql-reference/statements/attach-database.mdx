@@ -18,6 +18,8 @@ ATTACH [DATABASE] filename AS schema-name;
 
 ATTACH opens the database file at `filename` and makes its tables accessible through the given `schema-name`. Tables in the attached database are referenced as `schema-name.table-name`.
 
+A database opened as a native MVCC replication source cannot be attached as a secondary database. Open a separate connection to that file.
+
 ### Clauses
 
 | Clause | Description |

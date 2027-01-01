@@ -21,6 +21,7 @@ Some Turso features are still experimental and must be explicitly enabled before
 | Attach | `attach` | [ATTACH DATABASE](/docs/sql-reference/statements/attach-database) and [DETACH DATABASE](/docs/sql-reference/statements/detach-database) |
 | Without Rowid | `without_rowid` | `WITHOUT ROWID` tables |
 | Multi-Process WAL | `multiprocess_wal` | [Multi-Process Access](/docs/sql-reference/multiprocess-access) — share a database file between OS processes via a shared WAL coordinator |
+| Native MVCC replication | `mvcc_replication` | Export a checkpoint and read durable log transactions with the embedded Rust API. The API, saved cursor format, and commit receipt format are experimental. |
 | MVCC Passive Checkpoint | `mvcc_passive_checkpoint` | Passive checkpointing under MVCC (`journal_mode=mvcc`) |
 
 <Info>
@@ -69,6 +70,8 @@ let db = Builder::new_local("database.db")
     .experimental_multiprocess_wal(true)
     .build()?;
 ```
+
+Open a native replication source with `turso::local::open_for_replication(builder).await`. A consumer that can no longer decode a saved cursor after an upgrade must take a fresh checkpoint. See the [capture and restore guide](https://github.com/tursodatabase/turso/blob/main/core/mvcc/replication/README.md).
 
 ## Python SDK
 

@@ -38,6 +38,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod batch;
 pub mod connection;
+pub mod local;
 pub mod params;
 mod rows;
 pub mod transaction;
@@ -182,6 +183,7 @@ pub struct Builder {
     enable_multiprocess_wal: bool,
     enable_without_rowid: bool,
     enable_mvcc_passive_checkpoint: bool,
+    enable_mvcc_replication: bool,
     vfs: IoBackend,
     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
     io: Option<Arc<dyn turso_core::IO>>,
@@ -203,6 +205,7 @@ impl Builder {
             enable_multiprocess_wal: false,
             enable_without_rowid: false,
             enable_mvcc_passive_checkpoint: false,
+            enable_mvcc_replication: false,
             vfs: IoBackend::Default,
             encryption_opts: None,
             io: None,
@@ -327,6 +330,9 @@ impl Builder {
         }
         if self.enable_mvcc_passive_checkpoint {
             features.push("mvcc_passive_checkpoint");
+        }
+        if self.enable_mvcc_replication {
+            features.push("mvcc_replication");
         }
         if features.is_empty() {
             return None;
