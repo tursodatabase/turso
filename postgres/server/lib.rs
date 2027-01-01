@@ -2028,6 +2028,95 @@ mod tests {
 
     const THREE_TIMES: &str = "SELECT now(), statement_timestamp(), clock_timestamp()";
 
+    /// A $N in the LIMIT, OFFSET or FETCH FIRST of the query of WITH NO DATA
+    /// is a parameter of the statement, as in PostgreSQL, though that LIMIT
+    /// never runs.
+    #[test]
+    fn create_table_as_with_no_data_counts_the_parameters_of_its_limit() {
+        let (mut client, _conn) = copy_test_client();
+        for (table, query, values) in [
+            ("l1", "SELECT 1 AS a LIMIT $1", 1),
+            ("l2", "SELECT 1 AS a OFFSET $1", 1),
+            ("l3", "SELECT 1 AS a FETCH FIRST $1 ROWS ONLY", 1),
+            ("l4", "SELECT $1::int AS a LIMIT $2 OFFSET $3", 3),
+        ] {
+            let sql = format!("CREATE TABLE {table} AS {query} WITH NO DATA");
+            let events = parse_bind_execute(&mut client, &sql, 0, values);
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        BackendEvent::Other(b'1'),
+                        BackendEvent::Other(b'2'),
+                        BackendEvent::CommandComplete(_),
+                        BackendEvent::ReadyForQuery(b'I')
+                    ]
+                ),
+                "{sql}: {events:?}"
+            );
+            assert_row_count(&mut client, table, "0");
+        }
+    }
+
+    /// LIMIT or OFFSET does not stop the table from being created, as in
+    /// PostgreSQL, which does not run the query.
+    #[test]
+    fn create_table_as_with_no_data_does_not_run_its_limit() {
+        let (mut client, _conn) = copy_test_client();
+        for (table, query, values) in [
+            ("n1", "SELECT 1 AS a LIMIT (SELECT 1/0)", 0),
+            ("n2", "SELECT 1 AS a OFFSET (SELECT 1/0)", 0),
+            ("n3", "SELECT 1 AS a LIMIT (SELECT $1::int / 0)", 1),
+            ("n4", "SELECT 1 AS a LIMIT $1 OFFSET (SELECT 1/0)", 1),
+        ] {
+            let sql = format!("CREATE TABLE {table} AS {query} WITH NO DATA");
+            let events = parse_bind_execute(&mut client, &sql, 0, values);
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        BackendEvent::Other(b'1'),
+                        BackendEvent::Other(b'2'),
+                        BackendEvent::CommandComplete(_),
+                        BackendEvent::ReadyForQuery(b'I')
+                    ]
+                ),
+                "{sql}: {events:?}"
+            );
+            assert_row_count(&mut client, table, "0");
+        }
+    }
+
+    /// Sends Parse of `sql` with `types` parameters of type int4, Bind with
+    /// `values` text values 1, 2, 3 and so on, Execute and Sync, and returns
+    /// the events up to ReadyForQuery.
+    fn parse_bind_execute(
+        client: &mut PgConn,
+        sql: &str,
+        types: u16,
+        values: u16,
+    ) -> Vec<BackendEvent> {
+        let mut parse = vec![0];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&types.to_be_bytes());
+        for _ in 0..types {
+            parse.extend_from_slice(&Type::INT4.oid().to_be_bytes());
+        }
+        client.write_message(b'P', &parse).unwrap();
+        let mut bind = vec![0, 0, 0, 0];
+        bind.extend_from_slice(&values.to_be_bytes());
+        for value in 1..=values {
+            let text = value.to_string();
+            bind.extend_from_slice(&(text.len() as i32).to_be_bytes());
+            bind.extend_from_slice(text.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        client.write_message(b'B', &bind).unwrap();
+        client.write_message(b'E', b"\0\0\0\0\0").unwrap();
+        sync_and_read(client)
+    }
+
     fn data_rows(events: &[BackendEvent]) -> Vec<Vec<Option<String>>> {
         events
             .iter()

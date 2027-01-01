@@ -2410,12 +2410,77 @@ impl PostgreSQLTranslator {
 
         // WITH NO DATA: create the table from the SELECT's shape without
         // copying rows. LIMIT 0 keeps schema derivation intact while
-        // guaranteeing an empty result.
+        // guaranteeing an empty result. It replaces the query's own LIMIT and
+        // OFFSET, but a $N in them is still a parameter of the statement, as
+        // in PostgreSQL. So each of them that holds a $N goes into a CASE
+        // branch of the new LIMIT that never runs, cast to bigint as
+        // PostgreSQL does with a LIMIT or OFFSET. The engine evaluates a
+        // subquery there even in a branch that never runs, so one with a
+        // subquery gives only its $N to the CASE, and one without a $N is
+        // dropped.
         if into_clause.skip_data {
-            select.limit = Some(ast::Limit {
-                expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into()))),
-                offset: None,
-            });
+            let zero = || Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into())));
+            // The numbers of the $N in `node`, and whether it has a subquery.
+            let parameters = |node: &Option<Box<pg_query::protobuf::Node>>| {
+                let nodes = node
+                    .as_ref()
+                    .and_then(|node| node.node.as_ref())
+                    .map(|node| node.nodes())
+                    .unwrap_or_default();
+                let subquery = nodes
+                    .iter()
+                    .any(|(node, ..)| matches!(node, NodeRef::SubLink(_)));
+                let numbers: Vec<std::num::NonZeroU32> = nodes
+                    .iter()
+                    .filter_map(|(node, ..)| match node {
+                        NodeRef::ParamRef(param) => u32::try_from(param.number).ok(),
+                        _ => None,
+                    })
+                    .filter_map(std::num::NonZeroU32::new)
+                    .collect();
+                (numbers, subquery)
+            };
+            let (count, offset) = match select.limit.take() {
+                Some(limit) => (Some(limit.expr), limit.offset),
+                None => (None, None),
+            };
+            let mut branches: Vec<Box<ast::Expr>> = Vec::new();
+            for (expr, node) in [
+                (count, &select_stmt.limit_count),
+                (offset, &select_stmt.limit_offset),
+            ] {
+                let (numbers, subquery) = parameters(node);
+                match expr {
+                    Some(expr) if !numbers.is_empty() && !subquery => {
+                        branches.push(Box::new(ast::Expr::Cast {
+                            expr,
+                            type_name: Some(ast::Type {
+                                namespace: Some("pg_catalog".to_string()),
+                                name: "int8".to_string(),
+                                size: None,
+                                array_dimensions: 0,
+                            }),
+                        }))
+                    }
+                    _ => branches.extend(numbers.into_iter().map(|number| {
+                        Box::new(ast::Expr::Parameter(ast::Parameter::indexed(number)))
+                    })),
+                }
+            }
+            let when_then_pairs: Vec<_> = branches
+                .into_iter()
+                .map(|then| (Box::new(ast::Expr::Literal(ast::Literal::False)), then))
+                .collect();
+            let expr = if when_then_pairs.is_empty() {
+                zero()
+            } else {
+                Box::new(ast::Expr::Case {
+                    base: None,
+                    when_then_pairs,
+                    else_expr: Some(zero()),
+                })
+            };
+            select.limit = Some(ast::Limit { expr, offset: None });
         }
 
         Ok(ast::Stmt::CreateTable {
