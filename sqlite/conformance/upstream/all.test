@@ -280,7 +280,7 @@ set test_files {
   fuzzer1              skip {fuzz family disabled for now: fuzz-oss1 took down the CI job without output after fuzz.test; run them locally until that is understood}
   fuzzer2              skip {fuzz family disabled for now: fuzz-oss1 took down the CI job without output after fuzz.test; run them locally until that is understood}
   gencol1              fail
-  having               fail
+  having               pass
   hexlit               fail
   hidden               fail
   hook                 fail

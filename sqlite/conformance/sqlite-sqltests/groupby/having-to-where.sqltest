@@ -133,3 +133,55 @@ test having-on-nocase-group-by-term-keeps-group-members {
 expect {
     A|2
 }
+
+# A COLLATE on a GROUP BY term does not stop the term from matching. Only the
+# collation that the term groups with decides.
+
+@setup overflow
+test having-explicit-binary-group-by-term-skips-sum {
+    SELECT g, sum(a) FROM t GROUP BY g COLLATE binary HAVING g = 2;
+}
+expect {
+    2|5
+}
+
+@setup overflow
+test having-parenthesized-binary-group-by-term-skips-sum {
+    SELECT g, sum(a) FROM t GROUP BY (g COLLATE binary) HAVING g = 2;
+}
+expect {
+    2|5
+}
+
+@setup overflow
+test having-binary-result-column-number-group-by-term-skips-sum {
+    SELECT g COLLATE binary, sum(a) FROM t GROUP BY 1 HAVING g = 2;
+}
+expect {
+    2|5
+}
+
+@setup overflow
+test having-explicit-nocase-group-by-term-still-aggregates {
+    SELECT g, sum(a) FROM t GROUP BY g COLLATE nocase HAVING g = 2;
+}
+expect error {
+}
+
+test having-explicit-binary-on-nocase-column-skips-sum {
+    CREATE TABLE w(s TEXT COLLATE nocase, a);
+    INSERT INTO w VALUES ('A', 9223372036854775807), ('A', 1), ('b', 5);
+    SELECT s, sum(a) FROM w GROUP BY s COLLATE binary HAVING s = 'B';
+}
+expect {
+    b|5
+}
+
+test having-explicit-binary-group-by-term-filters-rows-before-grouping {
+    CREATE TABLE u(g, v);
+    INSERT INTO u VALUES (2, 1), (2.0, 10);
+    SELECT sum(v) FROM u GROUP BY g COLLATE binary HAVING typeof(g) = 'real';
+}
+expect {
+    10
+}
