@@ -120,3 +120,106 @@ test optimizer-options-refuses-an-unknown-name {
 expect error {
     unknown optimizer option: no_stats
 }
+
+# With the option row_sample_full_scan, ANALYZE also stores each row of a
+# table that has at most 1,000 rows. The optimizer then knows which rows of
+# that table pass its conditions, and it reads the number of rows of their
+# keys in a second table from the column statistics of that table.
+#
+# kind has 3 rows. item has 20,000 rows: 20 of them have the kind 2, and the
+# others have the kind 1. owner has 2,000 rows, and 1 in 10 has the flag 1.
+setup kinds {
+    CREATE TABLE kind (id INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO kind VALUES (1, 'common'), (2, 'rare'), (3, 'none');
+    CREATE TABLE owner (id INTEGER PRIMARY KEY, flag INTEGER);
+    CREATE TABLE item (id INTEGER PRIMARY KEY, kind_id INTEGER, owner_id INTEGER);
+    CREATE INDEX item_kind ON item(kind_id);
+    CREATE INDEX item_owner ON item(owner_id);
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 2000)
+    INSERT INTO owner SELECT n, CASE WHEN n % 10 = 1 THEN 1 ELSE 0 END FROM seq;
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 20000)
+    INSERT INTO item SELECT n, CASE WHEN n % 1000 = 0 THEN 2 ELSE 1 END, 1 + n % 2000 FROM seq;
+}
+
+# The rare kind has 20 items, so the plan starts with kind and reads these
+# items through the index.
+@setup kinds
+test plan-with-row-sample-starts-with-the-rare-key {
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    ANALYZE;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'rare' AND o.flag = 1;
+}
+expect pattern {
+    kind AS k[\s\S]*SEARCH i USING INDEX item_kind \(kind_id=\?\)[\s\S]*SEARCH o USING INTEGER PRIMARY KEY
+}
+
+# The common kind has 19,980 items, so the plan does not start with kind.
+@setup kinds
+test plan-with-row-sample-does-not-start-with-the-common-key {
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    ANALYZE;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'common' AND o.flag = 1;
+}
+expect pattern {
+    SCAN owner AS o[\s\S]*SEARCH i USING INDEX item_owner \(owner_id=\?\)[\s\S]*SEARCH k USING INTEGER PRIMARY KEY
+}
+
+# Without the row sample, the optimizer supposes a kind with an average
+# number of items, and the two statements have the same plan.
+@setup kinds
+test plan-without-row-sample-supposes-an-average-key-for-the-rare-key {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'rare' AND o.flag = 1;
+}
+expect pattern {
+    SCAN owner AS o[\s\S]*SEARCH i USING INDEX item_owner \(owner_id=\?\)[\s\S]*SEARCH k USING INTEGER PRIMARY KEY
+}
+
+@setup kinds
+test plan-without-row-sample-supposes-an-average-key-for-the-common-key {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'common' AND o.flag = 1;
+}
+expect pattern {
+    SCAN owner AS o[\s\S]*SEARCH i USING INDEX item_owner \(owner_id=\?\)[\s\S]*SEARCH k USING INTEGER PRIMARY KEY
+}
+
+@setup kinds
+test statement-returns-the-same-rows-with-and-without-the-row-sample {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'rare' AND o.flag = 1;
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'common' AND o.flag = 1;
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    ANALYZE;
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'rare' AND o.flag = 1;
+    SELECT count(*) FROM kind k JOIN item i ON i.kind_id = k.id JOIN owner o ON o.id = i.owner_id
+    WHERE k.name = 'common' AND o.flag = 1;
+}
+expect {
+    20
+    1980
+    20
+    1980
+}
+
+test analyze-options-has-the-option-of-the-row-sample {
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    PRAGMA analyze_options;
+}
+expect {
+    column_stats_full_scan,row_sample_full_scan
+}

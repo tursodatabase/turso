@@ -102,3 +102,52 @@ expect {
     0
     2
 }
+
+# In MVCC mode, ANALYZE with the option row_sample_full_scan writes the row
+# sample of a small table, and a second ANALYZE replaces it.
+test mvcc-analyze-writes-the-row-sample {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'p'), (2, 'p'), (3, 'q');
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    ANALYZE;
+    ANALYZE;
+    SELECT tbl, kind, name, format, count(*) FROM __turso_internal_stats GROUP BY tbl, kind, name ORDER BY kind, name;
+}
+expect {
+    mvcc
+    t|column|a|1|1
+    t|column|b|1|1
+    t|row_sample||1|1
+}
+
+# In MVCC mode, a change of a column deletes the row sample of its table, and
+# the row sample follows the new name of its table.
+test mvcc-alter-table-changes-the-row-sample {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(a, b, c);
+    INSERT INTO t VALUES (1, 'p', 1), (2, 'p', 1), (3, 'q', 2);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (1), (2);
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    ANALYZE;
+    SELECT tbl FROM __turso_internal_stats WHERE kind = 'row_sample' ORDER BY tbl;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT tbl FROM __turso_internal_stats WHERE kind = 'row_sample' ORDER BY tbl;
+    ALTER TABLE u RENAME TO u2;
+    SELECT tbl FROM __turso_internal_stats WHERE kind = 'row_sample' ORDER BY tbl;
+    BEGIN;
+    DROP TABLE u2;
+    SELECT count(*) FROM __turso_internal_stats WHERE kind = 'row_sample';
+    ROLLBACK;
+    SELECT count(*) FROM __turso_internal_stats WHERE kind = 'row_sample';
+}
+expect {
+    mvcc
+    t
+    u
+    u
+    u2
+    0
+    1
+}

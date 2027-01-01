@@ -6,7 +6,7 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder, TableInternalId};
 use crate::dialect::{DialectTyper, KeyRequirement};
 use crate::translate::expr_context::{ExprContext, TableMetadata};
-use crate::translate::optimizer::column_selectivity::ColumnEstimate;
+use crate::translate::optimizer::column_selectivity::{ColumnEstimate, SampleFilter};
 use crate::{
     function::{Func, ScalarFunc},
     numeric::Numeric,
@@ -380,6 +380,9 @@ pub struct TableConstraints {
     pub(super) candidates: Vec<ConstraintUseCandidate>,
     /// Conditions that a temporary index may use for a lookup.
     pub(super) temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
+    /// The rows of the row sample of the table that pass its conditions with
+    /// a constant. `None` for a table without a row sample.
+    pub(super) sample_filter: Option<SampleFilter>,
 }
 
 impl TableConstraints {
@@ -889,6 +892,7 @@ pub(super) fn table_constraints_from_where_clause(
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
         candidates,
+        sample_filter: SampleFilter::of(schema, resolver, table_reference),
     };
     // Add a candidate for the rowid index, which is always available when the table has a rowid alias.
     cs.candidates.push(ConstraintUseCandidate {
@@ -1088,6 +1092,20 @@ pub(super) fn table_constraints_from_where_clause(
                         "expr constraint ({matching_side} matches table)"
                     );
                 }
+                // A condition of the WHERE clause or of an inner join
+                // that compares a column with a constant removes rows of the
+                // table. A condition of an outer join does not.
+                if let (Some(filter), Some(column)) = (cs.sample_filter.as_mut(), table_column) {
+                    if lhs_mask.is_empty() && !term.origin.is_outer_join() {
+                        if matches!(key_use.operator, ConstraintOperator::Like { .. }) {
+                            if key_side == BinaryExprSide::Lhs {
+                                filter.keep_like(i, column, &term.expr);
+                            }
+                        } else {
+                            filter.keep_comparison(i, column, &key_use, constraining);
+                        }
+                    }
+                }
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, side),
                     operator: key_use.operator,
@@ -1178,6 +1196,14 @@ pub(super) fn table_constraints_from_where_clause(
                         is_rowid,
                         params,
                     );
+                    if let (Some(filter), Some(column)) = (
+                        cs.sample_filter.as_mut(),
+                        table_col_pos.map(|pos| &table_reference.table.columns()[pos]),
+                    ) {
+                        if rhs_mask.is_empty() && !term.origin.is_outer_join() {
+                            filter.keep_in_list(i, column, &key_use, values.iter(), not);
+                        }
+                    }
                     cs.constraints.push(Constraint {
                         where_clause_pos: (i, BinaryExprSide::Rhs),
                         operator: ConstraintOperator::In {
@@ -1556,6 +1582,18 @@ impl Constraint {
             self.collation.as_ref(),
             self.comparison_affinity,
         )
+    }
+
+    /// The comparison of the constraint compares the stored values of
+    /// `column` in the order of the collation of the column.
+    pub(super) fn compares_stored_values_of_column(&self, column: &Column) -> bool {
+        crate::column_stats::ColumnSpec::of(column).is_some_and(|spec| {
+            !self.typed
+                && self.collation.as_ref() == Some(&CollationSeq::Text(spec.collation))
+                && self
+                    .comparison_affinity
+                    .is_none_or(|affinity| column.affinity().index_affinity_ok(affinity))
+        })
     }
 }
 

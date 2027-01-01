@@ -187,6 +187,22 @@ That estimate is exact for the values that are in the two lists, which a uniform
 For a class of three or more columns, PostgreSQL estimates one pair of columns for each join step, so its estimate depends on the join order.
 Such a class keeps the rule without lists here, because the estimate of a set of tables must not depend on the order.
 
+A row sample (the option `row_sample_full_scan` of `PRAGMA analyze_options`) removes the uniformity assumption for a small table.
+ANALYZE stores each row of a table that has at most 1,000 rows.
+The optimizer applies the conditions of the table with a constant to these rows (`SampleFilter` in `column_selectivity.rs`).
+HyPer estimates the conditions of a table in this way: it "uses a random sample of 1000 rows per table and applies the predicates on that sample" (Leis et al., "How Good Are Query Optimizers, Really?", VLDB 2015, section 3.1).
+It is also the first step of index-based join sampling (Leis et al., "Cardinality Estimation Done Right: Index-Based Join Sampling", CIDR 2017, section 3.1).
+The rows that pass change two things.
+The selectivity of the conditions that the filter applied is the part of the rows that pass, which is exact also when the columns of the conditions depend on each other.
+For a class of two columns, each row that passes joins the rows of the other table that have its value.
+The selectivity of the class is thus the mean of the frequencies of these values in the statistics of the other column (`var_eq_const` in `selfuncs.c`).
+This is different from the paper, which counts the rows of a value in an index at planning time.
+The optimizer reads no index at planning time, so it reads the frequency from the statistics.
+The sample has each row of its table, so a filter with no row that passes means a join with no row, and the estimate is then the smallest estimate.
+A sample of a part of a larger table does not give this conclusion, so a larger table gets no sample.
+The rule does not see a dependence between a condition of the other table and its join column.
+For example, `mi.info LIKE 'USA:%'` keeps only rows with one value of `mi.info_type_id`, and the estimate multiplies the two selectivities.
+
 Each value of an `IN` list keeps the rows that `=` with one value keeps.
 The values are different, so the selectivities of the values add up.
 Thus `x IN (1)` and `x = 1` have the same estimate, and the estimates of `IN` and `NOT IN` add up to 1.

@@ -1347,6 +1347,7 @@ mod tests {
                 constraints: Vec::new(),
                 candidates: Vec::new(),
                 temporary_index_terms: SmallVec::new(),
+                sample_filter: None,
             },
             lhs_mask,
             join_order: &[],

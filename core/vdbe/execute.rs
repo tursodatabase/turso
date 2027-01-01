@@ -16323,6 +16323,17 @@ pub(super) fn op_set_column(
 
     let dialect = conn.dialect();
     conn.with_database_schema_mut(data.db, |schema| {
+        // A new column does not get statistics that a different tool left
+        // for a dropped column with the same name, and the row sample of the
+        // table has the columns of the table before the change.
+        let adds_column = schema
+            .get_table(data.namespace, &data.table)
+            .is_some_and(|table| table.columns().len() == data.column_index);
+        if adds_column && data.namespace == NamespaceId::ROOT {
+            schema
+                .analyze_stats
+                .remove_column(&data.table, data.column.name.as_str());
+        }
         schema.alter_table(
             data.namespace,
             &data.table,
@@ -17748,6 +17759,30 @@ pub(super) fn op_column_stats_get(
                     .set_column_stats(stored.table, stored.column, stored.stat)
             })?;
             Value::from_slice(stored.stat)?
+        }
+        None => Value::Null,
+    };
+    state.registers.set_value(*dest, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_row_sample_get(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(RowSampleGet { dest }, insn);
+    let Some(scan) = state.column_stats.as_deref_mut() else {
+        unreachable!("RowSampleGet comes after ColumnStatsInit");
+    };
+    let value = match scan.stored_row_sample()? {
+        Some((table, stat)) => {
+            connection
+                .with_schema_mut(|schema| schema.analyze_stats.set_row_sample(table, stat))?;
+            Value::from_slice(stat)?
         }
         None => Value::Null,
     };

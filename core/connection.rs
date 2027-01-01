@@ -620,6 +620,7 @@ pub(crate) enum CompiledSetting {
     TriggersEnabled,
     WritesStoredValues,
     AnalyzeColumnStatsFullScan,
+    AnalyzeRowSampleFullScan,
     OptimizerIgnoreColumnStats,
 }
 
@@ -749,6 +750,10 @@ pub struct Connection {
     /// on, ANALYZE also reads each row of each table and collects the
     /// statistics of each column.
     analyze_column_stats_full_scan: CompiledFlag,
+    /// The option `row_sample_full_scan` of PRAGMA analyze_options: when on,
+    /// ANALYZE also reads each row of each table and stores the row sample
+    /// of each table that gets one.
+    analyze_row_sample_full_scan: CompiledFlag,
     /// The option `ignore_column_stats` of PRAGMA optimizer_options: when
     /// on, the optimizer does not use the statistics of columns.
     optimizer_ignore_column_stats: CompiledFlag,
@@ -1058,6 +1063,7 @@ impl Connection {
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: CompiledFlag::new(false),
             analyze_column_stats_full_scan: CompiledFlag::new(false),
+            analyze_row_sample_full_scan: CompiledFlag::new(false),
             optimizer_ignore_column_stats: CompiledFlag::new(false),
             count_changes: CompiledFlag::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
@@ -4291,6 +4297,7 @@ impl Connection {
             CompiledSetting::TriggersEnabled => &self.triggers_enabled,
             CompiledSetting::WritesStoredValues => &self.writes_stored_values,
             CompiledSetting::AnalyzeColumnStatsFullScan => &self.analyze_column_stats_full_scan,
+            CompiledSetting::AnalyzeRowSampleFullScan => &self.analyze_row_sample_full_scan,
             CompiledSetting::OptimizerIgnoreColumnStats => &self.optimizer_ignore_column_stats,
         }
     }

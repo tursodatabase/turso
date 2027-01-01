@@ -415,3 +415,46 @@ test column-stats-pragma-has-no-rows-for-an-unknown-table {
 }
 expect {
 }
+
+# With the option row_sample_full_scan, ANALYZE stores one row with the row
+# sample of each table that has at most 1,000 rows. The row has an empty name.
+test analyze-stores-the-row-sample-of-a-small-table {
+    CREATE TABLE small(a, b);
+    INSERT INTO small VALUES (1, 'p'), (2, 'p'), (3, NULL);
+    CREATE TABLE large(a);
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1001)
+    INSERT INTO large SELECT n FROM seq;
+    CREATE TABLE empty(a);
+    PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+    ANALYZE;
+    SELECT tbl, kind, name, format, typeof(stat) FROM __turso_internal_stats ORDER BY tbl, kind, name;
+}
+expect {
+    large|column|a|1|blob
+    small|column|a|1|blob
+    small|column|b|1|blob
+    small|row_sample||1|blob
+}
+
+# The option row_sample_full_scan alone stores only the row samples. ANALYZE
+# with one option deletes the rows that the other option wrote before.
+test each-analyze-option-writes-its-rows {
+    CREATE TABLE small(a, b);
+    INSERT INTO small VALUES (1, 'p'), (2, 'p'), (3, NULL);
+    PRAGMA analyze_options = 'row_sample_full_scan';
+    ANALYZE;
+    SELECT kind, name FROM __turso_internal_stats ORDER BY kind, name;
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT kind, name FROM __turso_internal_stats ORDER BY kind, name;
+    PRAGMA analyze_options = '';
+    ANALYZE;
+    SELECT kind, name FROM __turso_internal_stats ORDER BY kind, name;
+}
+expect {
+    row_sample|
+    column|a
+    column|b
+    column|a
+    column|b
+}

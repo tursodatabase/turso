@@ -863,6 +863,277 @@ fn reads_column_stats_of_format_1_from_an_earlier_version() {
     assert_eq!(column_stats(&conn, "t").join("\n") + "\n", expected);
 }
 
+/// The statements that make a table `s` with 3 rows and a table `f` with
+/// 2,000 rows, and collect the column statistics and the row samples. 1,980
+/// rows of `f` have the key of the first row of `s`, and 20 rows have the key
+/// of the second row.
+const ROW_SAMPLE_SETUP: &str = "CREATE TABLE s (id INTEGER PRIMARY KEY, name TEXT);
+     INSERT INTO s VALUES (1, 'common'), (2, 'rare'), (3, 'none');
+     CREATE TABLE f (k INTEGER);
+     INSERT INTO f SELECT CASE WHEN value % 100 = 0 THEN 2 ELSE 1 END FROM generate_series(1, 2000);
+     PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+     ANALYZE";
+
+/// The estimate of the rows of a join that depends on the row sample of
+/// `s`: 20 rows with the sample, and more rows without it.
+fn estimated_rows_of_rare_key(conn: &Arc<turso_core::Connection>) -> f64 {
+    let rows = limbo_exec_rows(
+        conn,
+        "EXPLAIN QUERY PLAN FORMAT=JSON
+         SELECT * FROM s JOIN f ON f.k = s.id WHERE s.name = 'rare'",
+    );
+    let rusqlite::types::Value::Text(plan) = &rows[0][0] else {
+        panic!("a plan is a text: {rows:?}");
+    };
+    let plan: serde_json::Value = serde_json::from_str(plan).unwrap();
+    plan["nodes"].as_array().unwrap().last().unwrap()["op"]["estimate"]["output_rows"]
+        .as_f64()
+        .unwrap()
+}
+
+/// The tables that have a row sample in the table of the statistics.
+fn tables_with_row_sample(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+    limbo_exec_rows(
+        conn,
+        "SELECT tbl FROM __turso_internal_stats
+         WHERE kind = 'row_sample' AND name = '' AND format = 1 ORDER BY tbl",
+    )
+    .into_iter()
+    .map(|row| match &row[0] {
+        rusqlite::types::Value::Text(table) => table.clone(),
+        value => panic!("the name of a table is a text: {value:?}"),
+    })
+    .collect()
+}
+
+#[test]
+fn analyze_stores_a_row_sample_of_each_table_with_few_rows() {
+    let (_dir, db) = open_db();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE small (id INTEGER PRIMARY KEY, a TEXT);
+         INSERT INTO small VALUES (1, 'x'), (2, NULL), (3, 'x');
+         CREATE TABLE most_rows (a INTEGER);
+         INSERT INTO most_rows SELECT value FROM generate_series(1, 1000);
+         CREATE TABLE too_many_rows (a INTEGER);
+         INSERT INTO too_many_rows SELECT value FROM generate_series(1, 1001);
+         CREATE TABLE wide_value (a TEXT);
+         INSERT INTO wide_value VALUES ('short'), (hex(zeroblob(513)));
+         CREATE TABLE no_rows (a INTEGER);
+         PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+         ANALYZE",
+    )
+    .unwrap();
+    assert_eq!(tables_with_row_sample(&conn), ["most_rows", "small"]);
+    let kinds = |conn: &Arc<turso_core::Connection>| {
+        limbo_exec_rows(
+            conn,
+            "SELECT kind, count(*) FROM __turso_internal_stats GROUP BY kind ORDER BY kind",
+        )
+    };
+    use rusqlite::types::Value::{Integer, Text};
+    assert_eq!(
+        kinds(&conn),
+        [
+            [Text("column".to_string()), Integer(5)],
+            [Text("row_sample".to_string()), Integer(2)]
+        ]
+    );
+
+    // Each option writes its rows, and ANALYZE deletes the older rows of
+    // each kind for the tables that it reads.
+    conn.execute("PRAGMA analyze_options = 'row_sample_full_scan'; ANALYZE")
+        .unwrap();
+    assert_eq!(kinds(&conn), [[Text("row_sample".to_string()), Integer(2)]]);
+    conn.execute("PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE")
+        .unwrap();
+    assert_eq!(kinds(&conn), [[Text("column".to_string()), Integer(5)]]);
+    assert!(tables_with_row_sample(&conn).is_empty());
+}
+
+#[test]
+fn a_change_of_a_column_deletes_the_row_sample_of_its_table() {
+    for change in [
+        "ALTER TABLE s ADD COLUMN extra TEXT",
+        "ALTER TABLE s DROP COLUMN name",
+        "ALTER TABLE s RENAME COLUMN name TO title",
+        "ALTER TABLE s ALTER COLUMN name TO name BLOB",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("row_sample_column.db");
+        let path_str = path.to_str().unwrap();
+        {
+            let db = open_db_at(path_str, DatabaseOpts::new());
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute(ROW_SAMPLE_SETUP).unwrap();
+            conn.execute(
+                "CREATE TABLE other (a INTEGER); INSERT INTO other VALUES (1); ANALYZE other",
+            )
+            .unwrap();
+            assert_eq!(tables_with_row_sample(&conn), ["other", "s"], "{change}");
+            conn.execute(change).unwrap();
+            assert_eq!(tables_with_row_sample(&conn), ["other"], "{change}");
+        }
+        let db = open_db_at(path_str, DatabaseOpts::new());
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(tables_with_row_sample(&conn), ["other"], "{change}");
+    }
+}
+
+#[test]
+fn a_change_of_a_table_keeps_the_row_sample_with_the_table() {
+    let (_dir, db) = open_db();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute(ROW_SAMPLE_SETUP).unwrap();
+    assert_eq!(tables_with_row_sample(&conn), ["s"]);
+    conn.execute("ALTER TABLE s RENAME TO s2").unwrap();
+    assert_eq!(tables_with_row_sample(&conn), ["s2"]);
+    conn.execute("DROP TABLE s2").unwrap();
+    assert!(tables_with_row_sample(&conn).is_empty());
+}
+
+#[test]
+fn row_sample_in_memory_is_that_of_a_load_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("row_sample_memory.db");
+    let path_str = path.to_str().unwrap();
+    let steps = [
+        ROW_SAMPLE_SETUP,
+        "ALTER TABLE s ADD COLUMN extra TEXT",
+        "ANALYZE",
+        "ALTER TABLE s RENAME COLUMN extra TO more",
+        "ANALYZE s",
+        "ALTER TABLE s DROP COLUMN more",
+        "ANALYZE",
+        "INSERT INTO s VALUES (9, 'new')",
+        "PRAGMA analyze_options = ''; ANALYZE",
+        "PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan'; ANALYZE",
+        "PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE",
+        "DROP TABLE __turso_internal_stats",
+        "PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan'; ANALYZE",
+    ];
+    let mut estimates = Vec::new();
+    for count in 1..=steps.len() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let in_memory = {
+            let db = open_db_at(path_str, DatabaseOpts::new());
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            for step in &steps[..count] {
+                conn.execute(step).unwrap();
+            }
+            estimated_rows_of_rare_key(&conn)
+        };
+        let db = open_db_at(path_str, DatabaseOpts::new());
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            in_memory,
+            estimated_rows_of_rare_key(&conn),
+            "after the statements {:?}",
+            &steps[..count]
+        );
+        estimates.push(in_memory);
+    }
+    // The optimizer has the row sample of `s` after each ANALYZE with the
+    // option, until a statement changes a column of `s` or the number of
+    // rows that `sqlite_stat1` has for `s`. A plain INSERT changes none of
+    // them.
+    let has_sample: Vec<bool> = estimates.iter().map(|rows| *rows == 20.0).collect();
+    assert_eq!(
+        has_sample,
+        [true, false, true, false, true, false, true, true, false, true, false, false, true],
+        "{estimates:?}"
+    );
+}
+
+#[test]
+fn load_ignores_a_row_sample_that_it_cannot_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("row_sample_unusable.db");
+    let path_str = path.to_str().unwrap();
+    // SQLite makes the file, because it changes the file later.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE s (id INTEGER PRIMARY KEY, name TEXT);",
+        )
+        .unwrap();
+    let (with_sample, without_sample) = {
+        let db = open_db_at(path_str, DatabaseOpts::new());
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute(
+            ROW_SAMPLE_SETUP
+                .trim_start_matches("CREATE TABLE s (id INTEGER PRIMARY KEY, name TEXT);"),
+        )
+        .unwrap();
+        let with_sample = estimated_rows_of_rare_key(&conn);
+        conn.execute("PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE")
+            .unwrap();
+        let without_sample = estimated_rows_of_rare_key(&conn);
+        conn.execute(
+            "PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan'; ANALYZE",
+        )
+        .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        (with_sample, without_sample)
+    };
+    assert_eq!(with_sample, 20.0);
+    assert!(without_sample > 100.0, "{without_sample}");
+
+    for damage in [
+        // Bytes that are not a row sample.
+        "UPDATE __turso_internal_stats SET stat = x'00ff00ff' WHERE kind = 'row_sample'",
+        // A value of a wrong type.
+        "UPDATE __turso_internal_stats SET stat = 'text' WHERE kind = 'row_sample'",
+        // A format that this version does not know.
+        "UPDATE __turso_internal_stats SET format = 2 WHERE kind = 'row_sample'",
+        // The sample of a table that the database does not have.
+        "UPDATE __turso_internal_stats SET tbl = 'nosuch' WHERE kind = 'row_sample'",
+        // A row with a name, which this version does not write.
+        "UPDATE __turso_internal_stats SET name = 'part' WHERE kind = 'row_sample'",
+    ] {
+        let copy = dir.path().join("row_sample_damaged.db");
+        std::fs::copy(&path, &copy).unwrap();
+        rusqlite::Connection::open(&copy)
+            .unwrap()
+            .execute_batch(damage)
+            .unwrap();
+        let db = open_db_at(copy.to_str().unwrap(), DatabaseOpts::new());
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            estimated_rows_of_rare_key(&conn),
+            without_sample,
+            "{damage}"
+        );
+        drop(conn);
+        drop(db);
+        std::fs::remove_file(&copy).unwrap();
+        let _ = std::fs::remove_file(format!("{}-wal", copy.to_str().unwrap()));
+    }
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(estimated_rows_of_rare_key(&conn), with_sample);
+}
+
 /// Create the table `t` with 3 rows and collect its column statistics, on
 /// a connection that is dropped on return.
 fn create_table_and_analyze_columns(db: &Arc<Database>) {

@@ -2376,6 +2376,14 @@ pub enum Insn {
         dest: usize,
     },
 
+    /// After the scan of ColumnStatsInit and ColumnStatsStep: put the stored
+    /// row sample of the table of the scan into `dest`, or NULL if the table
+    /// gets no row sample, and put the row sample into the schema of the
+    /// connection.
+    RowSampleGet {
+        dest: usize,
+    },
+
     /// Mark the current hash table match entry as "matched" (for FULL OUTER JOIN).
     HashMarkMatched {
         hash_table_id: usize,
@@ -2745,6 +2753,7 @@ impl InsnVariants {
             InsnVariants::ColumnStatsInit => execute::op_column_stats_init,
             InsnVariants::ColumnStatsStep => execute::op_column_stats_step,
             InsnVariants::ColumnStatsGet => execute::op_column_stats_get,
+            InsnVariants::RowSampleGet => execute::op_row_sample_get,
             InsnVariants::HashClear => execute::op_hash_clear,
             InsnVariants::HashMarkMatched => execute::op_hash_mark_matched,
             InsnVariants::HashProbeInit => execute::op_hash_probe_init,

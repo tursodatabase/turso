@@ -629,3 +629,128 @@ fn reader_refuses_a_value_that_is_not_possible() {
         assert!(ColumnStats::decode(&changed).is_none(), "{position}");
     }
 }
+
+/// A scan of a table `t` with the columns `id` and `name`, after `rows`.
+fn scan_with_rows(rows: impl IntoIterator<Item = [Value; 2]>) -> ColumnStatsScan {
+    let mut scan = ColumnStatsScan::new(&ColumnStatsScanSpec {
+        table: "t".to_string(),
+        columns: vec![("id".to_string(), INTEGER), ("name".to_string(), TEXT)],
+    });
+    for row in rows {
+        scan.push_row(&row).unwrap();
+    }
+    scan
+}
+
+/// The row sample that `scan` stores, as the reader reads it.
+fn row_sample_of(mut scan: ColumnStatsScan) -> Option<RowSample> {
+    let (table, bytes) = scan.stored_row_sample().unwrap()?;
+    assert_eq!(table, "t");
+    Some(RowSample::decode(bytes).expect("the reader reads the value that the scan stores"))
+}
+
+#[test]
+fn small_table_gets_a_row_sample_with_each_row() {
+    let rows = [
+        [integer(1), text("open")],
+        [integer(2), Value::Null],
+        [Value::Null, text("")],
+    ];
+    let sample = row_sample_of(scan_with_rows(rows.clone())).unwrap();
+    assert_eq!(sample.rows(), rows.clone().map(Vec::from));
+    assert_eq!(
+        sample.columns,
+        [("id".to_string(), INTEGER), ("name".to_string(), TEXT)]
+    );
+    // The scan also makes the statistics of the columns.
+    let mut scan = scan_with_rows(rows);
+    assert!(scan.stored_value(0).unwrap().is_some());
+    assert!(scan.stored_row_sample().unwrap().is_some());
+}
+
+#[test]
+fn table_gets_a_row_sample_only_if_the_sample_has_each_row() {
+    let rows = |count: i64| (0..count).map(|row| [integer(row), text(format!("n{row}"))]);
+    let largest = ROW_SAMPLE_ROWS as i64;
+    assert_eq!(
+        row_sample_of(scan_with_rows(rows(largest)))
+            .unwrap()
+            .rows()
+            .len(),
+        ROW_SAMPLE_ROWS
+    );
+    assert!(row_sample_of(scan_with_rows(rows(largest + 1))).is_none());
+    // A table with no row gets no statistics and no row sample.
+    assert!(row_sample_of(scan_with_rows(rows(0))).is_none());
+}
+
+#[test]
+fn table_with_a_wide_value_gets_no_row_sample() {
+    let wide = "w".repeat(WIDE_VALUE_BYTES + 1);
+    assert!(row_sample_of(scan_with_rows([
+        [integer(1), text("a")],
+        [integer(2), text(wide)]
+    ]))
+    .is_none());
+    let not_wide = "w".repeat(WIDE_VALUE_BYTES);
+    assert!(row_sample_of(scan_with_rows([[integer(1), text(not_wide)]])).is_some());
+}
+
+#[test]
+fn table_with_too_many_bytes_gets_no_row_sample() {
+    // Two texts of 1,024 bytes in each of 1,000 rows are about 2 MiB.
+    let mut scan = ColumnStatsScan::new(&ColumnStatsScanSpec {
+        table: "t".to_string(),
+        columns: vec![("a".to_string(), TEXT), ("b".to_string(), TEXT)],
+    });
+    let value = "v".repeat(WIDE_VALUE_BYTES);
+    for _ in 0..ROW_SAMPLE_ROWS {
+        scan.push_row(&[text(value.clone()), text(value.clone())])
+            .unwrap();
+    }
+    assert!(scan.stored_row_sample().unwrap().is_none());
+    // The statistics of the columns do not depend on the row sample.
+    assert!(scan.stored_value(1).unwrap().is_some());
+}
+
+#[test]
+fn reader_refuses_a_row_sample_that_is_not_possible() {
+    let mut scan = scan_with_rows([[integer(1), text("a")], [integer(2), Value::Null]]);
+    let (_, bytes) = scan.stored_row_sample().unwrap().unwrap();
+    let bytes = bytes.to_vec();
+    assert!(RowSample::decode(&bytes).is_some());
+    // Each shorter value, and a value with more bytes.
+    for length in 0..bytes.len() {
+        assert!(RowSample::decode(&bytes[..length]).is_none(), "{length}");
+    }
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(RowSample::decode(&longer).is_none());
+
+    let sample = RowSample::decode(&bytes).unwrap();
+    let refused = |change: fn(&mut RowSample)| {
+        let mut changed = sample.clone();
+        change(&mut changed);
+        RowSample::decode(&changed.encode().unwrap()).is_none()
+    };
+    // A row with fewer values than columns, and with more.
+    assert!(refused(|sample| {
+        sample.rows[1].pop();
+    }));
+    assert!(refused(|sample| sample.rows[0].push(integer(3))));
+    // No column, no row, and more rows than a sample has.
+    assert!(refused(|sample| {
+        sample.columns.clear();
+        sample.rows.iter_mut().for_each(Vec::clear);
+    }));
+    assert!(refused(|sample| sample.rows.clear()));
+    assert!(refused(|sample| {
+        let row = sample.rows[0].clone();
+        sample.rows.resize(ROW_SAMPLE_ROWS + 1, row);
+    }));
+    // A column with no name, and a wide value.
+    assert!(refused(|sample| sample.columns[0].0.clear()));
+    assert!(refused(|sample| {
+        sample.rows[0][1] = text("w".repeat(WIDE_VALUE_BYTES + 1));
+    }));
+}

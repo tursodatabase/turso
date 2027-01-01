@@ -2706,6 +2706,15 @@ fn insn_to_row(
             0,
             format!("r[{dest}]=statistics of column {column}"),
         ),
+        Insn::RowSampleGet { dest } => (
+            "RowSampleGet",
+            *dest as i64,
+            0,
+            0,
+            Value::build_text(""),
+            0,
+            format!("r[{dest}]=row sample"),
+        ),
         Insn::HashClear { hash_table_id: hash_table_reg } => (
             "HashClear",
             *hash_table_reg as i64,

@@ -28,7 +28,7 @@
 
 use crate::ast;
 use crate::column_stats::selectivity::Inequality;
-use crate::column_stats::ColumnStats;
+use crate::column_stats::{ColumnStats, RowSample, StoredRowSample};
 use crate::namespace::NamespaceRef;
 use crate::schema::{Column, Schema, Table};
 use crate::translate::alter::{apply_affinity_to_value, literal_default_value};
@@ -37,9 +37,10 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::unwrap_parens;
 use crate::translate::expr::KeyUse;
 use crate::translate::plan::JoinedTable;
-use crate::types::Value;
+use crate::types::{AsValueRef, Value};
 use crate::util::parse_negated_numeric_literal;
 use crate::vdbe::affinity::Affinity;
+use std::sync::Arc;
 
 /// The statistics of one column of a table of a statement, for the estimates
 /// of the conditions on the column.
@@ -94,7 +95,7 @@ impl<'a> ColumnEstimate<'a> {
     /// condition and no row count of a table after its conditions, so the
     /// limit is here. Without it, a condition with the estimate 0 makes the
     /// cost of each plan of the rest of a join equal.
-    fn at_least_one_row(&self, selectivity: f64) -> f64 {
+    pub(super) fn at_least_one_row(&self, selectivity: f64) -> f64 {
         selectivity.max(1.0 / self.table_rows.max(1.0))
     }
 
@@ -273,6 +274,13 @@ impl<'a> ColumnEstimate<'a> {
         1.0 - self.stats.null_part()
     }
 
+    /// The part of the rows of the table that have `value` in the column
+    /// (var_eq_const()). `value` is a value of a column that an equality
+    /// compares with this column.
+    pub(super) fn selectivity_of_value(&self, value: &Value) -> f64 {
+        self.stats.equal_selectivity(value, false, self.table_rows)
+    }
+
     /// The part of the pairs of a row of the table of this column and a row
     /// of the table of `other` in which the two columns are equal, when the
     /// statistics of the two columns have a list of the most common values.
@@ -301,6 +309,290 @@ impl<'a> ColumnEstimate<'a> {
         }
         Some(value)
     }
+}
+
+/// The rows of the row sample of a table that pass the conditions of the
+/// table with a constant.
+///
+/// This is the first step of index-based join sampling (Leis, Radke,
+/// Gubichev, Kemper, Neumann, "Cardinality Estimation Done Right:
+/// Index-Based Join Sampling", CIDR 2017, section 3.1): "we pick random
+/// tuples (without replacement) from A and apply the selection A.x = 1 to
+/// obtain a sample". Two things are different from the paper:
+///
+/// - The sample is a stored sample, and it has each row of the table. The
+///   paper makes a sample of 1,000 rows for each query at planning time.
+///   With each row of the table, the rows that pass are the exact rows, and
+///   a sample with no row that passes means that no row passes.
+/// - The paper counts the join partners of a sample row in an index. The
+///   estimate of a join reads the frequency of the value of the row from
+///   the statistics of the other column
+///   ([ColumnEstimate::selectivity_of_value]), because the optimizer reads
+///   no index at planning time.
+#[derive(Debug)]
+pub(super) struct SampleFilter {
+    /// The stored sample. [Self::of] makes a filter only for a sample that
+    /// the reader accepts.
+    sample: Arc<StoredRowSample>,
+    /// For each row of the sample, whether it passes each condition that
+    /// [Self::keep] applied.
+    passes: Vec<bool>,
+    /// The positions in the WHERE clause of the terms whose conditions
+    /// [Self::keep] applied.
+    applied_terms: Vec<usize>,
+}
+
+impl SampleFilter {
+    /// The filter of `table` with no condition, or `None` if the table has
+    /// no row sample that the optimizer can use.
+    pub(super) fn of(schema: &Schema, resolver: &Resolver, table: &JoinedTable) -> Option<Self> {
+        if resolver.ignore_column_stats
+            || !matches!(table.table, Table::BTree(_))
+            || table.namespace != NamespaceRef::root_of(crate::MAIN_DB_ID)
+        {
+            return None;
+        }
+        let sample = schema.analyze_stats.row_sample(table.table.name())?;
+        let rows = sample.get()?.rows().len();
+        Some(Self {
+            sample,
+            passes: vec![true; rows],
+            applied_terms: Vec::new(),
+        })
+    }
+
+    /// The part of the rows of the table that pass the conditions of the
+    /// terms of [Self::applied_terms]. The sample has each row of the table,
+    /// so this is the exact part. HyPer estimates the conditions of a table
+    /// in this way: it "applies the predicates on that sample" (Leis et al.,
+    /// VLDB 2015, section 3.1).
+    pub(super) fn selectivity(&self) -> f64 {
+        let rows = self.passes.len().max(1) as f64;
+        self.passes.iter().filter(|passes| **passes).count() as f64 / rows
+    }
+
+    /// The positions in the WHERE clause of the terms whose conditions the
+    /// filter applied. [Self::selectivity] has the selectivity of these
+    /// terms together.
+    pub(super) fn applied_terms(&self) -> &[usize] {
+        &self.applied_terms
+    }
+
+    /// The condition of the WHERE term at position `term` was applied.
+    fn applied(&mut self, term: usize, was_applied: bool) {
+        if was_applied && !self.applied_terms.contains(&term) {
+            self.applied_terms.push(term);
+        }
+    }
+
+    /// The rows of the sample.
+    fn sample(&self) -> &RowSample {
+        self.sample
+            .get()
+            .expect("a filter has a sample that the reader accepts")
+    }
+
+    /// Keep the rows whose value of `column` passes `test`. A row with NULL
+    /// in the column passes if `null_passes`. The filter does not change if
+    /// the sample does not have the column. Return whether the filter
+    /// applied the test.
+    fn keep(&mut self, column: &Column, null_passes: bool, test: impl Fn(&Value) -> bool) -> bool {
+        let Some(sample) = self.sample.get() else {
+            return false;
+        };
+        let Some(position) = sample.position_of(column) else {
+            return false;
+        };
+        for (passes, row) in self.passes.iter_mut().zip(sample.rows()) {
+            *passes &= match &row[position] {
+                Value::Null => null_passes,
+                value => test(value),
+            };
+        }
+        true
+    }
+
+    /// Keep the rows that pass `column <operator> probe` for the operator
+    /// of `key_use`, if the comparison compares the stored values of the
+    /// column and `probe` is a constant. `term` is the position of the
+    /// condition in the WHERE clause.
+    pub(super) fn keep_comparison(
+        &mut self,
+        term: usize,
+        column: &Column,
+        key_use: &KeyUse,
+        probe: &ast::Expr,
+    ) {
+        use ast::Operator::{
+            Equals, Greater, GreaterEquals, Is, IsNot, Less, LessEquals, NotEquals,
+        };
+        let Some(order) = order_of_stored_values(column, key_use) else {
+            return;
+        };
+        let (Some(operator), Some(mut value)) =
+            (key_use.operator.as_ast_operator(), constant(probe))
+        else {
+            return;
+        };
+        if let Some(affinity) = key_use.affinity {
+            apply_affinity_to_value(&mut value, affinity);
+        }
+        let is_null = matches!(value, Value::Null);
+        let compare = |stored: &Value| order.compare(stored.as_value_ref(), value.as_value_ref());
+        let was_applied = match operator {
+            // A comparison with NULL is not true for each row.
+            Equals | NotEquals | Less | LessEquals | Greater | GreaterEquals if is_null => {
+                self.keep(column, false, |_| false)
+            }
+            Equals => self.keep(column, false, |stored| compare(stored).is_eq()),
+            NotEquals => self.keep(column, false, |stored| compare(stored).is_ne()),
+            Less => self.keep(column, false, |stored| compare(stored).is_lt()),
+            LessEquals => self.keep(column, false, |stored| compare(stored).is_le()),
+            Greater => self.keep(column, false, |stored| compare(stored).is_gt()),
+            GreaterEquals => self.keep(column, false, |stored| compare(stored).is_ge()),
+            // IS and IS NOT are `=` and `<>` for which NULL is a value.
+            Is if is_null => self.keep(column, true, |_| false),
+            IsNot if is_null => self.keep(column, false, |_| true),
+            Is => self.keep(column, false, |stored| compare(stored).is_eq()),
+            IsNot => self.keep(column, true, |stored| compare(stored).is_ne()),
+            _ => false,
+        };
+        self.applied(term, was_applied);
+    }
+
+    /// Keep the rows that pass `column IN (values)`, or `column NOT IN
+    /// (values)` with `negate`, if each value is a constant. `key_use` is
+    /// that of the comparison of the column with one value.
+    pub(super) fn keep_in_list<'e>(
+        &mut self,
+        term: usize,
+        column: &Column,
+        key_use: &KeyUse,
+        values: impl Iterator<Item = &'e ast::Expr>,
+        negate: bool,
+    ) {
+        let Some(order) = order_of_stored_values(column, key_use) else {
+            return;
+        };
+        let mut constants = Vec::new();
+        let mut has_null = false;
+        for probe in values {
+            let Some(mut value) = constant(probe) else {
+                return;
+            };
+            if let Some(affinity) = key_use.affinity {
+                apply_affinity_to_value(&mut value, affinity);
+            }
+            if matches!(value, Value::Null) {
+                has_null = true;
+            } else {
+                constants.push(value);
+            }
+        }
+        let is_in_list = |stored: &Value| {
+            constants.iter().any(|value| {
+                order
+                    .compare(stored.as_value_ref(), value.as_value_ref())
+                    .is_eq()
+            })
+        };
+        let was_applied = if negate {
+            // `x NOT IN (..., NULL)` is not true for each row.
+            self.keep(column, false, |stored| !has_null && !is_in_list(stored))
+        } else {
+            self.keep(column, false, is_in_list)
+        };
+        self.applied(term, was_applied);
+    }
+
+    /// Keep the rows that pass `like`, which is `column LIKE pattern` or
+    /// `column GLOB pattern`, also with NOT, if the pattern is a text
+    /// constant and the term has no ESCAPE. `term` is the position of the
+    /// condition in the WHERE clause.
+    pub(super) fn keep_like(&mut self, term: usize, column: &Column, like: &ast::Expr) {
+        let Ok(ast::Expr::Like {
+            not,
+            op,
+            rhs,
+            escape: None,
+            ..
+        }) = unwrap_parens(like)
+        else {
+            return;
+        };
+        let Some(Value::Text(pattern)) = constant(rhs) else {
+            return;
+        };
+        let pattern = pattern.as_str();
+        let matches: fn(&str, &str) -> bool = match op {
+            ast::LikeOperator::Like => {
+                |pattern, text| Value::exec_like(pattern, text, None).unwrap_or(false)
+            }
+            ast::LikeOperator::Glob => {
+                |pattern, text| Value::exec_glob(pattern, text).unwrap_or(false)
+            }
+            ast::LikeOperator::Match | ast::LikeOperator::Regexp => return,
+        };
+        // The engine matches the bytes of a blob. This filter does not, so
+        // it answers only for a column whose rows have no blob.
+        let sample = self.sample();
+        if sample.position_of(column).is_none_or(|position| {
+            sample
+                .rows()
+                .iter()
+                .any(|row| matches!(row[position], Value::Blob(_)))
+        }) {
+            return;
+        }
+        let not = *not;
+        let was_applied = self.keep(column, false, |stored| {
+            let is_match = match stored {
+                Value::Text(text) => matches(pattern, text.as_str()),
+                // The engine matches the text of a number.
+                Value::Numeric(_) => match stored.exec_cast("TEXT") {
+                    Ok(Value::Text(text)) => matches(pattern, text.as_str()),
+                    _ => false,
+                },
+                Value::Null | Value::Blob(_) => false,
+            };
+            is_match != not
+        });
+        self.applied(term, was_applied);
+    }
+
+    /// The values of `column` in the rows that pass, or `None` if the sample
+    /// does not have the column.
+    pub(super) fn values_of<'s>(
+        &'s self,
+        column: &Column,
+    ) -> Option<impl Iterator<Item = &'s Value>> {
+        let sample = self.sample();
+        let position = sample.position_of(column)?;
+        Some(
+            sample
+                .rows()
+                .iter()
+                .zip(&self.passes)
+                .filter(|(_, passes)| **passes)
+                .map(move |(row, _)| &row[position]),
+        )
+    }
+}
+
+/// The order in which the comparison of `key_use` compares the stored values
+/// of `column`, or `None` if the comparison does not compare the stored
+/// values: it has a different collation or a different affinity than the
+/// column, or the column is one that gets no statistics
+/// ([crate::column_stats::ColumnSpec::of]).
+fn order_of_stored_values(column: &Column, key_use: &KeyUse) -> Option<CollationSeq> {
+    let spec = crate::column_stats::ColumnSpec::of(column)?;
+    let order = CollationSeq::Text(spec.collation);
+    (!key_use.typed
+        && key_use.collation.as_ref() == Some(&order)
+        && key_use
+            .affinity
+            .is_none_or(|affinity| column.affinity().index_affinity_ok(affinity)))
+    .then_some(order)
 }
 
 /// The value of `expr` when it is a constant at planning time: a literal, a

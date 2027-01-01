@@ -232,6 +232,10 @@ struct Equality {
     /// of each column have a list of the most common values
     /// ([ColumnEstimate::join_selectivity]).
     selectivity_with_lists: Option<f64>,
+    /// The selectivity of the equality of the two columns, if the table of
+    /// one column has a row sample and the other column has statistics
+    /// ([JoinCardinality::selectivity_with_sample_rows]).
+    selectivity_with_rows: Option<f64>,
 }
 
 /// A WHERE term that is not an equality of two columns, with its estimate.
@@ -527,6 +531,32 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
         let no_tables = TableMask::default();
         let mut own_mask = TableMask::default();
         own_mask.set(table)?;
+        // The row sample of the table has the exact selectivity of the terms
+        // that its filter applied, also when their columns depend on each
+        // other. The other terms keep their estimates.
+        let mut terms_of_sample = BitSet::default();
+        let mut of_sample = 1.0;
+        if let Some(filter) = &self.constraints[table].sample_filter {
+            let applied: SmallVec<[usize; 8]> = filter
+                .applied_terms()
+                .iter()
+                .copied()
+                .filter(|term| !skipped_terms.get(*term))
+                .collect();
+            // The filter has one selectivity for its terms together, so it
+            // applies only when the join counts each of these terms here.
+            if !applied.is_empty() && applied.len() == filter.applied_terms().len() {
+                of_sample = filter.selectivity();
+                for term in skipped_terms.iter().chain(applied) {
+                    terms_of_sample.set(term)?;
+                }
+            }
+        }
+        let skipped_terms = if terms_of_sample.is_empty() {
+            skipped_terms
+        } else {
+            &terms_of_sample
+        };
         // With no tables before this table, the function gives the
         // selectivity of the constraints that read only this table.
         let of_constraints = constraint_output_multipliers_for(
@@ -550,7 +580,7 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             .filter(|term| term.tables.get(table) && !skipped_terms.get(term.term))
             .map(|term| term.selectivity)
             .product();
-        Ok(of_constraints * key_correction * of_other_terms)
+        Ok(of_sample * of_constraints * key_correction * of_other_terms)
     }
 
     /// The estimate that the virtual table at position `table` makes of its
@@ -1023,10 +1053,26 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
                             .statistics_of(table, constraint)
                             .zip(self.statistics_of(other_table, other_constraint))
                             .and_then(|(left, right)| left.join_selectivity(&right));
+                        let selectivity_with_rows = self
+                            .selectivity_with_sample_rows(
+                                table,
+                                constraint,
+                                other_table,
+                                other_constraint,
+                            )
+                            .or_else(|| {
+                                self.selectivity_with_sample_rows(
+                                    other_table,
+                                    other_constraint,
+                                    table,
+                                    constraint,
+                                )
+                            });
                         self.equalities.push(Equality {
                             term,
                             columns: (column, other_column),
                             selectivity_with_lists,
+                            selectivity_with_rows,
                         });
                     }
                     continue;
@@ -1112,6 +1158,54 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
         .filter(|estimate| constraint.compares_stored_values_of(estimate))
     }
 
+    /// The selectivity of the equality that `constraint` of the table at
+    /// position `table` and `other_constraint` of the table at position
+    /// `other_table` make, when the first table has a row sample and the
+    /// column of the second table has statistics. `None` if not.
+    ///
+    /// Each row of the first table that passes its conditions joins the rows
+    /// of the second table that have its value: the frequency of that value
+    /// in the statistics of the second column (var_eq_const()), times the
+    /// rows of the second table. The selectivity is the mean of these
+    /// frequencies. The rule without a sample has the frequency of an
+    /// average value for each row (eqjoinsel_inner()), which is wrong by
+    /// orders of magnitude when a condition keeps the rows of a frequent
+    /// value or of a rare value. [SampleFilter] has the source of the rule.
+    fn selectivity_with_sample_rows(
+        &self,
+        table: usize,
+        constraint: &Constraint,
+        other_table: usize,
+        other_constraint: &Constraint,
+    ) -> Option<f64> {
+        let filter = self.constraints[table].sample_filter.as_ref()?;
+        let column = self.joined_tables[table]
+            .table
+            .columns()
+            .get(constraint.table_col_pos?)?;
+        // The equality compares the stored values of the two columns: those
+        // of the sample, and those that the statistics count.
+        if !constraint.compares_stored_values_of_column(column) {
+            return None;
+        }
+        let other = self.statistics_of(other_table, other_constraint)?;
+        let (mut rows, mut frequencies) = (0.0, 0.0);
+        for value in filter.values_of(column)? {
+            rows += 1.0;
+            frequencies += match value {
+                // A row with NULL joins no row.
+                crate::Value::Null => 0.0,
+                value => other.selectivity_of_value(value),
+            };
+        }
+        // The sample has each row of its table. If no row passes the
+        // conditions of the table, the join has no row.
+        let mean_frequency = if rows > 0.0 { frequencies / rows } else { 0.0 };
+        // A join gives at least one row, as each condition does
+        // ([ColumnEstimate::at_least_one_row]).
+        Some(other.at_least_one_row(mean_frequency))
+    }
+
     /// Fill `pairs_with_column_sets`.
     fn find_pairs_with_column_sets(&mut self) -> Result<()> {
         let all_tables: TableMask = (0..self.joined_tables.len()).try_collect()?;
@@ -1192,10 +1286,15 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
         // For a class of three or more columns, PostgreSQL estimates one
         // pair of columns for each join step, so its estimate depends on the
         // join order. Such a class keeps the rule above, which does not.
+        // The rows of a sample say more than the two lists: they are the
+        // rows that pass the conditions of their table.
         for equality in &self.equalities {
             let (left, right) = equality.columns;
             if class[left] == class[right] && columns[class[left]] == 2 {
-                if let Some(selectivity) = equality.selectivity_with_lists {
+                if let Some(selectivity) = equality
+                    .selectivity_with_rows
+                    .or(equality.selectivity_with_lists)
+                {
                     of_class[class[left]] = selectivity;
                 }
             }

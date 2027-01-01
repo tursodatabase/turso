@@ -483,3 +483,199 @@ fn a_group_by_has_the_groups_that_postgresql_estimates(tmp_db: TempDatabase) {
     let query = "SELECT * FROM (SELECT count(*) FROM g1 GROUP BY a) AS s";
     assert_eq!(estimated_rows(&conn, query, "s"), 100.0);
 }
+
+/// The table `status` has 6 rows, so ANALYZE with the option
+/// `row_sample_full_scan` stores each of them. The table `orders` has 20,000
+/// rows. Most of them have the status 2, and no order has the status 4:
+///
+/// | id | name   | rank | note | orders |
+/// |----|--------|------|------|--------|
+/// | 1  | open   | 10   | a    | 200    |
+/// | 2  | closed | 20   | b    | 19,630 |
+/// | 3  | lost   | 30   | NULL | 20     |
+/// | 4  | never  | 40   | d    | 0      |
+/// | 5  | late   | 50   | NULL | 100    |
+/// | 6  | Open   | 60   | a    | 0      |
+///
+/// 50 orders have NULL as their status.
+const ROW_SAMPLE_SETUP: [&str; 7] = [
+    "CREATE TABLE status (id INTEGER PRIMARY KEY, name TEXT, rank INTEGER, note TEXT)",
+    "INSERT INTO status VALUES (1, 'open', 10, 'a'), (2, 'closed', 20, 'b'), (3, 'lost', 30, NULL),
+        (4, 'never', 40, 'd'), (5, 'late', 50, NULL), (6, 'Open', 60, 'a')",
+    "CREATE TABLE orders (id INTEGER PRIMARY KEY, status_id INTEGER, amount INTEGER)",
+    "CREATE INDEX orders_status ON orders(status_id)",
+    "INSERT INTO orders
+     SELECT value,
+            CASE WHEN value % 100 = 0 THEN 1
+                 WHEN value % 1000 = 7 THEN 3
+                 WHEN value % 200 = 13 THEN 5
+                 WHEN value % 400 = 21 THEN NULL
+                 ELSE 2 END,
+            value % 50
+     FROM generate_series(1, 20000)",
+    "PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan'",
+    "ANALYZE",
+];
+
+fn connect_with_row_sample(tmp_db: &TempDatabase) -> Arc<Connection> {
+    let conn = tmp_db.connect_limbo();
+    for statement in ROW_SAMPLE_SETUP {
+        limbo_exec_rows(&conn, statement);
+    }
+    conn
+}
+
+/// The estimate of the rows of the join of `status` and `orders` with
+/// `condition`: the rows after the last table of the plan.
+fn estimated_rows_of_status_join(conn: &Arc<Connection>, condition: &str) -> f64 {
+    let query = format!(
+        "SELECT * FROM status AS s JOIN orders AS o ON o.status_id = s.id WHERE {condition}"
+    );
+    let plan = explain_query_plan(conn, &query).unwrap();
+    plan["nodes"].as_array().unwrap().last().unwrap()["op"]["estimate"]["output_rows"]
+        .as_f64()
+        .unwrap()
+}
+
+fn true_rows_of_status_join(conn: &Arc<Connection>, condition: &str) -> f64 {
+    true_rows(
+        conn,
+        &format!(
+            "SELECT 1 FROM status AS s JOIN orders AS o ON o.status_id = s.id WHERE {condition}"
+        ),
+    )
+}
+
+#[turso_macros::test]
+fn a_join_with_a_table_that_has_a_row_sample_has_the_rows_of_the_keys_that_pass(
+    tmp_db: TempDatabase,
+) {
+    let conn = connect_with_row_sample(&tmp_db);
+    // Each status has a different number of orders, so the estimate is
+    // correct only if the optimizer knows which rows of `status` pass.
+    for condition in [
+        "s.name = 'open'",
+        "s.name = 'closed'",
+        "s.name = 'lost'",
+        "s.name <> 'closed'",
+        "s.name IN ('open', 'lost')",
+        "s.name NOT IN ('closed', 'open')",
+        "s.name LIKE 'l%'",
+        "s.name LIKE 'open'",
+        "s.name NOT LIKE 'c%'",
+        "s.name GLOB 'l*'",
+        "s.rank < 30",
+        "s.rank <= 10",
+        "s.rank > 20",
+        "s.rank >= 30 AND s.rank <= 50",
+        "s.rank BETWEEN 30 AND 50",
+        "s.rank = 2 * 5",
+        "s.note IS NULL",
+        "s.note IS NOT NULL",
+        "s.rank IS 10",
+        "s.rank IS NOT 20",
+        "s.id = 3",
+        // The constant is the left operand.
+        "'lost' = s.name",
+        "20 < s.rank",
+        "30 >= s.rank",
+        // Two conditions on columns that depend on each other.
+        "s.name = 'open' AND s.note = 'a'",
+        "s.rank > 20 AND s.note IS NULL",
+    ] {
+        let estimate = estimated_rows_of_status_join(&conn, condition);
+        let truth = true_rows_of_status_join(&conn, condition);
+        assert!(
+            (estimate - truth).abs() <= 0.5,
+            "{condition}: estimate {estimate}, true rows {truth}"
+        );
+    }
+}
+
+#[turso_macros::test]
+fn a_join_with_no_key_that_passes_keeps_one_row(tmp_db: TempDatabase) {
+    let conn = connect_with_row_sample(&tmp_db);
+    for condition in [
+        "s.name = 'never'",
+        "s.name = 'no such name'",
+        "s.name = NULL",
+    ] {
+        assert_eq!(true_rows_of_status_join(&conn, condition), 0.0);
+        let estimate = estimated_rows_of_status_join(&conn, condition);
+        assert!(
+            (1.0..=2.0).contains(&estimate),
+            "{condition}: estimate {estimate}"
+        );
+    }
+}
+
+#[turso_macros::test]
+fn a_condition_that_the_row_sample_cannot_test_keeps_the_average_of_the_keys(tmp_db: TempDatabase) {
+    let conn = connect_with_row_sample(&tmp_db);
+    // The optimizer does not know which rows pass, so each of the 6 rows of
+    // `status` is as probable as each other. A row of `status` that passes
+    // then has the mean of the orders of a status.
+    let mean_orders_of_a_status = true_rows_of_status_join(&conn, "1") / 6.0;
+    for condition in ["abs(s.rank) = 10", "s.name = ?1", "s.name = lower('OPEN')"] {
+        let rows_of_status = estimated_rows(
+            &conn,
+            &format!("SELECT * FROM status AS s WHERE {condition}"),
+            "s",
+        );
+        let estimate = estimated_rows_of_status_join(&conn, condition);
+        let expected = rows_of_status * mean_orders_of_a_status;
+        assert!(
+            (estimate - expected).abs() <= 0.5,
+            "{condition}: estimate {estimate}, expected {expected}"
+        );
+    }
+}
+
+#[turso_macros::test]
+fn the_optimizer_ignores_a_row_sample_on_request_and_after_a_change_of_the_row_count(
+    tmp_db: TempDatabase,
+) {
+    let conn = connect_with_row_sample(&tmp_db);
+    let condition = "s.name = 'lost'";
+    let with_sample = estimated_rows_of_status_join(&conn, condition);
+    assert_eq!(with_sample.round(), 20.0);
+
+    ignore_column_stats(&conn, true);
+    let ignored = estimated_rows_of_status_join(&conn, condition);
+    ignore_column_stats(&conn, false);
+    assert!(ignored > 100.0, "estimate {ignored}");
+
+    // Plain ANALYZE writes the new row count of `status`. The sample does
+    // not have each row of the table any more.
+    limbo_exec_rows(&conn, "PRAGMA analyze_options = ''");
+    limbo_exec_rows(&conn, "INSERT INTO status VALUES (7, 'new', 70, NULL)");
+    limbo_exec_rows(&conn, "ANALYZE status");
+    let after_insert = estimated_rows_of_status_join(&conn, condition);
+    assert!(after_insert > 100.0, "estimate {after_insert}");
+}
+
+#[turso_macros::test]
+fn a_row_sample_is_for_a_join_of_exactly_two_equal_columns(tmp_db: TempDatabase) {
+    let conn = connect_with_row_sample(&tmp_db);
+    limbo_exec_rows(&conn, "CREATE TABLE notes (status_id INTEGER, text TEXT)");
+    limbo_exec_rows(
+        &conn,
+        "INSERT INTO notes SELECT 1 + value % 5, 'n' FROM generate_series(1, 500)",
+    );
+    limbo_exec_rows(&conn, "ANALYZE");
+    // The three columns are one class of equal columns. The estimate is that
+    // of the rule for such a class: it is the estimate without row samples.
+    let query = "SELECT * FROM status AS s, orders AS o, notes AS n
+                 WHERE o.status_id = s.id AND n.status_id = s.id AND s.name = 'lost'";
+    let last_rows = |conn: &Arc<Connection>| {
+        let plan = explain_query_plan(conn, query).unwrap();
+        plan["nodes"].as_array().unwrap().last().unwrap()["op"]["estimate"]["output_rows"]
+            .as_f64()
+            .unwrap()
+    };
+    let with_samples = last_rows(&conn);
+    limbo_exec_rows(&conn, "PRAGMA analyze_options = 'column_stats_full_scan'");
+    limbo_exec_rows(&conn, "ANALYZE");
+    assert_eq!(with_samples, last_rows(&conn));
+    assert_eq!(true_rows(&conn, query), 2000.0);
+}

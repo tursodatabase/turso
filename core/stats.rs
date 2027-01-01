@@ -5,7 +5,10 @@ use rustc_hash::FxHashMap as HashMap;
 use smallvec::{smallvec, SmallVec};
 
 use crate::alloc::TursoVecExt;
-use crate::column_stats::{has_known_shape, ColumnStats, StoredColumnStats, COLUMN_STATS_TABLE};
+use crate::column_stats::{
+    has_known_shape, ColumnStats, StoredColumnStats, StoredRowSample, COLUMN_STATS_TABLE,
+    KIND_COLUMN, KIND_ROW_SAMPLE,
+};
 use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
 use crate::schema::{Column, Schema};
 use crate::statement::StatementOrigin;
@@ -14,10 +17,10 @@ use crate::util::normalize_ident;
 use crate::{Connection, Result, Statement, TransactionState, Value};
 pub(crate) const STATS_TABLE: &str = "sqlite_stat1";
 const STATS_QUERY: &str = "SELECT tbl, idx, stat FROM sqlite_stat1";
-/// The rows of the column statistics that this version can read. A row of a
-/// different kind or format is one that a later version wrote.
-const COLUMN_STATS_QUERY: &str =
-    "SELECT tbl, name, stat FROM __turso_internal_stats WHERE kind = 'column' AND format = 1";
+/// The rows of the column statistics and of the row samples that this
+/// version can read. A row of a different kind or format is one that a
+/// later version wrote.
+const COLUMN_STATS_QUERY: &str = "SELECT tbl, name, stat, kind FROM __turso_internal_stats WHERE format = 1 AND kind IN ('column', 'row_sample')";
 
 /// Statistics produced by ANALYZE for a single index.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,7 +71,17 @@ impl TableStat {
 
 /// The stored statistics of the columns of the tables of the root namespace,
 /// by normalized table name and then by normalized column name.
-type ColumnStatsByTable = HashMap<String, HashMap<String, Arc<StoredColumnStats>>>;
+type ColumnStatsByTable = HashMap<String, StatisticsOfTable>;
+
+/// The statistics of one table that ANALYZE writes with the options of
+/// `PRAGMA analyze_options`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StatisticsOfTable {
+    /// The statistics of the columns, by normalized column name.
+    columns: HashMap<String, Arc<StoredColumnStats>>,
+    /// The row sample of the table (the option `row_sample_full_scan`).
+    row_sample: Option<Arc<StoredRowSample>>,
+}
 
 /// Container for ANALYZE statistics across the schema.
 #[derive(Clone, Debug)]
@@ -166,13 +179,40 @@ impl AnalyzeStats {
             return None;
         }
         let table_name = normalize_ident(self.rules, table_name);
-        let columns = self.column_stats.get(&table_name)?;
+        let columns = &self.column_stats.get(&table_name)?.columns;
         self.tables
             .get(&(NamespaceId::ROOT, table_name))?
             .row_count?;
         columns
             .get(self.rules.key(column.name.as_str()).as_ref())?
             .get(column)
+    }
+
+    /// The row sample of a table of the root namespace, if ANALYZE stored one
+    /// and it still has each row of the table: the table has the number of
+    /// rows of the sample in `sqlite_stat1`, which later runs of plain
+    /// ANALYZE keep current.
+    pub(crate) fn row_sample(&self, table_name: &str) -> Option<Arc<StoredRowSample>> {
+        if self.column_stats.is_empty() {
+            return None;
+        }
+        let table_name = normalize_ident(self.rules, table_name);
+        let stored = self.column_stats.get(&table_name)?.row_sample.as_ref()?;
+        let row_count = self
+            .tables
+            .get(&(NamespaceId::ROOT, table_name))?
+            .row_count?;
+        (stored.get()?.rows().len() as u64 == row_count).then(|| stored.clone())
+    }
+
+    /// Set the stored row sample of a table of the root namespace: the value
+    /// that ANALYZE writes into the row of the sample.
+    pub(crate) fn set_row_sample(&mut self, table_name: &str, stat: &[u8]) {
+        let table_name = normalize_ident(self.rules, table_name);
+        Arc::make_mut(&mut self.column_stats)
+            .entry(table_name)
+            .or_default()
+            .row_sample = Some(Arc::new(StoredRowSample::new(stat)));
     }
 
     /// Set the stored statistics of a column of a table of the root
@@ -183,6 +223,7 @@ impl AnalyzeStats {
         Arc::make_mut(&mut self.column_stats)
             .entry(table_name)
             .or_default()
+            .columns
             .insert(column, Arc::new(StoredColumnStats::new(stat)));
     }
 
@@ -221,22 +262,26 @@ impl AnalyzeStats {
     }
 
     /// Remove the statistics of `column`, and give them to the name
-    /// `new_name` if there is one.
+    /// `new_name` if there is one. The table also loses its row sample: the
+    /// sample has the columns of the table before the change.
     fn change_column(&mut self, table_name: &str, column: &str, new_name: Option<&str>) {
         let table_name = normalize_ident(self.rules, table_name);
         let column = normalize_ident(self.rules, column);
         if !self
             .column_stats
             .get(&table_name)
-            .is_some_and(|columns| columns.contains_key(&column))
+            .is_some_and(|table| table.columns.contains_key(&column) || table.row_sample.is_some())
         {
             return;
         }
-        let Some(columns) = Arc::make_mut(&mut self.column_stats).get_mut(&table_name) else {
+        let Some(table) = Arc::make_mut(&mut self.column_stats).get_mut(&table_name) else {
             return;
         };
-        if let (Some(stats), Some(new_name)) = (columns.remove(&column), new_name) {
-            columns.insert(normalize_ident(self.rules, new_name), stats);
+        table.row_sample = None;
+        if let (Some(stats), Some(new_name)) = (table.columns.remove(&column), new_name) {
+            table
+                .columns
+                .insert(normalize_ident(self.rules, new_name), stats);
         }
     }
 
@@ -560,20 +605,26 @@ fn load_column_stats_row(
     schema: &Schema,
     stats: &mut AnalyzeStats,
 ) -> Result<()> {
-    let (Value::Text(table_name), Value::Text(column_name), Value::Blob(stat)) = (
+    let (Value::Text(table_name), Value::Text(column_name), Value::Blob(stat), Value::Text(kind)) = (
         row.get::<&Value>(0)?,
         row.get::<&Value>(1)?,
         row.get::<&Value>(2)?,
+        row.get::<&Value>(3)?,
     ) else {
         return Ok(());
     };
     let Some(table) = schema.get_btree_table(NamespaceId::ROOT, table_name.as_str()) else {
         return Ok(());
     };
-    if table.get_column(column_name.as_str()).is_none() {
-        return Ok(());
+    if kind.as_str() == KIND_ROW_SAMPLE {
+        // The row sample of a table has an empty name. A row with a name is
+        // one that a later version wrote.
+        if column_name.as_str().is_empty() {
+            stats.set_row_sample(table_name.as_str(), stat);
+        }
+    } else if kind.as_str() == KIND_COLUMN && table.get_column(column_name.as_str()).is_some() {
+        stats.set_column_stats(table_name.as_str(), column_name.as_str(), stat);
     }
-    stats.set_column_stats(table_name.as_str(), column_name.as_str(), stat);
     Ok(())
 }
 

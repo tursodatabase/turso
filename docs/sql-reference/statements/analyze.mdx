@@ -250,6 +250,87 @@ If the database has a table with the name `__turso_internal_stats` and other col
 `ANALYZE` with the option fails. A different tool or a later version of Turso can make such
 a table. Drop the table, and then run `ANALYZE` again.
 
+## Row Samples
+
+<Info>
+**Turso Extension**: row samples have no SQLite equivalent. SQLite ignores them.
+</Info>
+
+With the option `row_sample_full_scan` of
+[`PRAGMA analyze_options`](/docs/sql-reference/pragmas#analyze_options), `ANALYZE` also
+stores a row sample of each small table. Use it together with the column statistics:
+
+```sql
+PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
+ANALYZE;
+```
+
+In this version, a table gets a row sample only when it has at most 1,000 rows. The sample
+then has each row of the table. These tables get no row sample:
+
+- A table with more than 1,000 rows.
+- A table with a text or a blob of more than 1,024 bytes.
+- A table whose rows have more than 1 MiB together.
+- A table that gets no column statistics. See
+  [Which Columns Get Statistics](#which-columns-get-statistics).
+
+The sample has the columns that get column statistics.
+
+### How the Optimizer Uses a Row Sample
+
+The optimizer applies the conditions of the table to the rows of the sample. It then knows
+which rows pass, and the part of the rows of the table that they are. It uses these rows for
+an inner join of the table with a second table on equal columns, when the column of the
+second table has column statistics.
+
+```sql
+SELECT count(*)
+FROM order_status AS s
+JOIN orders AS o ON o.status_id = s.id
+WHERE s.name = 'open';
+```
+
+Without a row sample, the optimizer supposes that `s.name = 'open'` keeps a status with an
+average number of orders. With the row sample, it finds the row of `order_status` with the
+name `open`, reads its `id`, and reads the part of the orders with that `status_id` from the
+column statistics of `orders.status_id`. The estimate is then correct for a status with many
+orders and for a status with few orders.
+
+The optimizer applies these conditions to a row sample: `=`, `<>`, `<`, `<=`, `>`, `>=`,
+`IS`, `IS NOT`, `IN` with a list, `LIKE` and `GLOB`, each with a constant. The same three
+statements as for the column statistics must be true. See
+[How the Optimizer Uses Column Statistics](#how-the-optimizer-uses-column-statistics). A
+different condition removes no row of the sample.
+
+The optimizer does not use the row sample of a table in these cases:
+
+- The table has a different number of rows in `sqlite_stat1` than the sample. Run `ANALYZE`
+  with the option again.
+- The table is the right table of a `LEFT JOIN`, or it is in a subquery of `IN` or of
+  `EXISTS` that the optimizer reads as a join.
+- The connection has the option `ignore_column_stats` of
+  [`PRAGMA optimizer_options`](/docs/sql-reference/pragmas#optimizer_options).
+
+The estimate of a join keeps the rule of the column statistics in these cases:
+
+- The join is an outer join.
+- The join has three or more equal columns, such as `a.id = b.a_id AND b.a_id = c.a_id`.
+
+A row sample changes the plan of a statement and not its result.
+
+### Where a Row Sample Is Stored
+
+`ANALYZE` stores the row sample of a table in one row of the table `__turso_internal_stats`.
+The rules of [Where the Statistics Are Stored](#where-the-statistics-are-stored) apply. The
+row sample is a copy of the rows of its table, so it has the values of each row. A row that
+a statement deletes from the table stays in the row sample until the next `ANALYZE` with the
+option.
+
+`ALTER TABLE` with `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN` or `RENAME COLUMN` deletes the
+row sample of the table. `ANALYZE` with the option `column_stats_full_scan` and without the
+option `row_sample_full_scan` also deletes the row samples of the tables that it analyzes.
+Plain `ANALYZE` keeps the row samples.
+
 ## See Also
 
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for creating indexes

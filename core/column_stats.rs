@@ -129,6 +129,34 @@ pub(crate) const COLUMN_STATS_TABLE: &str = "__turso_internal_stats";
 /// The value of the column `kind` for the statistics of one column.
 pub(crate) const KIND_COLUMN: &str = "column";
 
+/// The value of the column `kind` for the row sample of a table: a row with
+/// the name of the table in `tbl`, an empty text in `name`,
+/// [ROW_SAMPLE_FORMAT] in `format` and the value of [RowSample::encode] in
+/// `stat`.
+pub(crate) const KIND_ROW_SAMPLE: &str = "row_sample";
+
+/// The number of the format of the value that [RowSample::encode] makes.
+pub(crate) const ROW_SAMPLE_FORMAT: i64 = 1;
+
+/// The largest number of rows of a stored row sample. "HyPer uses a random
+/// sample of 1000 rows per table and applies the predicates on that sample"
+/// (Leis et al., "How Good Are Query Optimizers, Really?", VLDB 2015,
+/// section 3.1). Index-based join sampling has the same number: "By default,
+/// cardinalities are estimated using index-based sampling and a sample size
+/// of 1,000" (Leis et al., CIDR 2017, section 4.1).
+///
+/// In this version, ANALYZE stores the sample of a table only when the table
+/// has at most this many rows, so that the sample has each row of the table.
+/// A sample of a larger table has no row for a condition that keeps few
+/// rows, and the optimizer has no rule for such a sample at this time.
+const ROW_SAMPLE_ROWS: usize = 1_000;
+
+/// A stored row sample has at most this many bytes. A table with rows of
+/// more bytes gets no row sample. Each connection of a process shares one
+/// copy of the statistics, and the optimizer reads each row of a sample for
+/// each condition of its table. A decision of this implementation.
+const ROW_SAMPLE_BYTES: usize = 1024 * 1024;
+
 /// Whether `table` is [COLUMN_STATS_TABLE] with the columns that this version
 /// makes. A different tool, or a later version of Turso, can make a table
 /// with this name and other columns.
@@ -433,9 +461,10 @@ pub(crate) struct ColumnStatsScan {
 enum ScanState {
     /// The scan gets the rows of the table.
     Rows(TableScan),
-    /// The stored value of each column, after the scan. `None` if the scan
-    /// got no row.
-    Values(Option<Vec<Vec<u8>>>),
+    /// After the scan: the stored value of each column (`None` if the scan
+    /// got no row), and the stored row sample of the table (`None` if the
+    /// table gets none).
+    Values(Option<Vec<Vec<u8>>>, Option<Vec<u8>>),
 }
 
 /// The statistics of one column of a scan, as ANALYZE stores them.
@@ -473,21 +502,8 @@ impl ColumnStatsScan {
     /// `None` if the scan got no row. The first call after the scan makes
     /// the statistics of each column.
     pub(crate) fn stored_value(&mut self, position: usize) -> Result<Option<StoredValue<'_>>> {
-        if let ScanState::Rows(_) = self.state {
-            let ScanState::Rows(scan) = std::mem::replace(&mut self.state, ScanState::Values(None))
-            else {
-                unreachable!("the scan has rows");
-            };
-            if let Some(stats) = scan.finish()? {
-                let mut values = Vec::new();
-                values.try_reserve_exact(stats.len())?;
-                for column in &stats {
-                    values.push(column.encode()?);
-                }
-                self.state = ScanState::Values(Some(values));
-            }
-        }
-        let ScanState::Values(values) = &self.state else {
+        self.finish_scan()?;
+        let ScanState::Values(values, _) = &self.state else {
             unreachable!("the scan has its values");
         };
         Ok(values.as_ref().map(|values| StoredValue {
@@ -495,6 +511,54 @@ impl ColumnStatsScan {
             column: &self.spec.columns[position].0,
             stat: &values[position],
         }))
+    }
+
+    /// The row sample of the table as ANALYZE stores it: the name of the
+    /// table and the value of [RowSample::encode]. `None` if the table gets
+    /// no row sample: it has no row, more than [ROW_SAMPLE_ROWS] rows, a
+    /// wide value, or rows of more than [ROW_SAMPLE_BYTES] bytes.
+    pub(crate) fn stored_row_sample(&mut self) -> Result<Option<(&str, &[u8])>> {
+        self.finish_scan()?;
+        let ScanState::Values(_, row_sample) = &self.state else {
+            unreachable!("the scan has its values");
+        };
+        Ok(row_sample
+            .as_deref()
+            .map(|row_sample| (self.spec.table.as_str(), row_sample)))
+    }
+
+    /// Make the stored values from the rows of the scan, if the scan did
+    /// not make them before.
+    fn finish_scan(&mut self) -> Result<()> {
+        if let ScanState::Values(..) = self.state {
+            return Ok(());
+        }
+        let ScanState::Rows(scan) =
+            std::mem::replace(&mut self.state, ScanState::Values(None, None))
+        else {
+            unreachable!("the scan has rows");
+        };
+        let Some(ScanResult { stats, rows }) = scan.finish_with_rows()? else {
+            return Ok(());
+        };
+        let mut values = Vec::new();
+        values.try_reserve_exact(stats.len())?;
+        for column in &stats {
+            values.push(column.encode()?);
+        }
+        let row_sample = match rows {
+            Some(rows) => Some(
+                RowSample {
+                    columns: self.spec.columns.clone(),
+                    rows,
+                }
+                .encode()?,
+            )
+            .filter(|bytes| bytes.len() <= ROW_SAMPLE_BYTES),
+            None => None,
+        };
+        self.state = ScanState::Values(Some(values), row_sample);
+        Ok(())
     }
 }
 
@@ -575,6 +639,175 @@ enum SampleValue {
     /// A value of more than [WIDE_VALUE_BYTES] bytes.
     Wide,
     Value(Value),
+}
+
+/// The row sample of a table, as ANALYZE stores it with the option
+/// `row_sample_full_scan`: each row of a table that has at most
+/// [ROW_SAMPLE_ROWS] rows, with the values as SQL reads the columns.
+///
+/// The optimizer applies the conditions of the table to these rows
+/// (`SampleFilter` in the optimizer), as HyPer does with its samples: it
+/// "applies the predicates on that sample" (Leis et al., VLDB 2015, section
+/// 3.1).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RowSample {
+    /// The name of each column of the sample and how ANALYZE read it.
+    columns: Vec<(String, ColumnSpec)>,
+    /// The rows: one value for each column of the sample.
+    rows: Vec<Vec<Value>>,
+}
+
+impl RowSample {
+    /// The rows: one value for each column of the sample.
+    pub(crate) fn rows(&self) -> &[Vec<Value>] {
+        &self.rows
+    }
+
+    /// The position of `column` in a row of the sample. `None` if the sample
+    /// does not have the column, or if the column has a different collation
+    /// or affinity than at the time of ANALYZE: the values are then not the
+    /// values that a statement reads and compares.
+    pub(crate) fn position_of(&self, column: &Column) -> Option<usize> {
+        let spec = ColumnSpec::of(column)?;
+        self.columns.iter().position(|(name, stored_spec)| {
+            name.eq_ignore_ascii_case(column.name.as_str()) && *stored_spec == spec
+        })
+    }
+
+    /// The value that ANALYZE stores. All numbers are varints of SQLite, and
+    /// a record has the record format of SQLite:
+    ///
+    /// ```text
+    /// c                      number of columns
+    /// c times:
+    ///   length of the name, name, collation, affinity
+    /// r                      number of rows
+    /// r times:
+    ///   length of the record, record with c values
+    /// ```
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        write_varint_to_vec(self.columns.len() as u64, &mut out);
+        for (name, spec) in &self.columns {
+            write_varint_to_vec(name.len() as u64, &mut out);
+            out.extend_from_slice(name.as_bytes());
+            write_varint_to_vec(collation_code(spec.collation), &mut out);
+            write_varint_to_vec(spec.affinity.aff_mask() as u64, &mut out);
+        }
+        write_varint_to_vec(self.rows.len() as u64, &mut out);
+        for row in &self.rows {
+            let record = ImmutableRecord::from_values(row.iter(), row.len())?;
+            write_varint_to_vec(record.get_payload().len() as u64, &mut out);
+            out.extend_from_slice(record.get_payload());
+        }
+        Ok(out)
+    }
+
+    /// The row sample of a stored value of the format [ROW_SAMPLE_FORMAT].
+    /// `None` if the bytes are not such a value. The statistics are derived
+    /// data, and the bytes can come from a different tool or from a damaged
+    /// file, so the reader ignores such a value with no error.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes;
+        fn number(rest: &mut &[u8]) -> Option<u64> {
+            let (value, length) = read_varint(rest).ok()?;
+            *rest = rest.get(length..)?;
+            Some(value)
+        }
+        fn take<'b>(rest: &mut &'b [u8], length: u64) -> Option<&'b [u8]> {
+            let length = usize::try_from(length).ok()?;
+            let bytes = rest.get(..length)?;
+            *rest = &rest[length..];
+            Some(bytes)
+        }
+        let column_count = usize::try_from(number(&mut rest)?).ok()?;
+        // A column has a name of one byte or more and two numbers.
+        if column_count == 0 || column_count > bytes.len() / 3 {
+            return None;
+        }
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(column_count).ok()?;
+        for _ in 0..column_count {
+            let length = number(&mut rest)?;
+            let name = std::str::from_utf8(take(&mut rest, length)?).ok()?;
+            if name.is_empty() {
+                return None;
+            }
+            let collation = collation_of_code(number(&mut rest)?)?;
+            let affinity = affinity_of_character(number(&mut rest)?)?;
+            columns.push((
+                name.to_string(),
+                ColumnSpec {
+                    collation,
+                    affinity,
+                },
+            ));
+        }
+        let row_count = usize::try_from(number(&mut rest)?).ok()?;
+        if row_count == 0 || row_count > ROW_SAMPLE_ROWS {
+            return None;
+        }
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(row_count).ok()?;
+        for _ in 0..row_count {
+            let length = number(&mut rest)?;
+            let record = ImmutableRecordRef::from_bin_record(take(&mut rest, length)?);
+            let mut row = Vec::new();
+            row.try_reserve_exact(column_count).ok()?;
+            for value in record.iter().ok()? {
+                let value = value.ok()?;
+                if row.len() == column_count || is_wide(value) {
+                    return None;
+                }
+                row.push(value.to_owned().ok()?);
+            }
+            if row.len() != column_count {
+                return None;
+            }
+            rows.push(row);
+        }
+        rest.is_empty().then_some(Self { columns, rows })
+    }
+}
+
+/// The stored row sample of a table, as the load of the statistics read it.
+/// The load keeps the bytes, and the first use decodes them.
+pub(crate) struct StoredRowSample {
+    bytes: Box<[u8]>,
+    /// `None` inside for bytes that [RowSample::decode] refuses.
+    decoded: OnceLock<Option<RowSample>>,
+}
+
+impl StoredRowSample {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        Self {
+            bytes: bytes.into(),
+            decoded: OnceLock::new(),
+        }
+    }
+
+    /// The row sample, or `None` for a value that the reader refuses.
+    pub(crate) fn get(&self) -> Option<&RowSample> {
+        self.decoded
+            .get_or_init(|| RowSample::decode(&self.bytes))
+            .as_ref()
+    }
+}
+
+impl PartialEq for StoredRowSample {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for StoredRowSample {}
+
+impl std::fmt::Debug for StoredRowSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredRowSample")
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 impl TableScan {
@@ -677,7 +910,13 @@ impl TableScan {
 
     /// The statistics of each column, in the order of the columns. `None` if
     /// the scan got no row.
+    #[cfg(test)]
     pub(crate) fn finish(self) -> Result<Option<Vec<ColumnStats>>> {
+        Ok(self.finish_with_rows()?.map(|result| result.stats))
+    }
+
+    /// The result of the scan, or `None` if the scan got no row.
+    fn finish_with_rows(self) -> Result<Option<ScanResult>> {
         if self.rows == 0 {
             return Ok(None);
         }
@@ -687,8 +926,40 @@ impl TableScan {
             let sample = self.sample.iter().map(|row| &row[position]);
             stats.push(column.finish(self.rows, sample)?);
         }
-        Ok(Some(stats))
+        // The sample has each row of the table when the scan got no more rows
+        // than the sample holds. The memory limit of the sample can make it
+        // smaller than that.
+        let has_each_row = self.rows <= ROW_SAMPLE_ROWS as u64
+            && self.sample.len() as u64 == self.rows
+            && self
+                .sample
+                .iter()
+                .all(|row| !row.iter().any(|value| matches!(value, SampleValue::Wide)));
+        let rows = has_each_row.then(|| {
+            self.sample
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| match value {
+                            SampleValue::Value(value) => value,
+                            SampleValue::Null => Value::Null,
+                            SampleValue::Wide => unreachable!("the rows have no wide value"),
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+        Ok(Some(ScanResult { stats, rows }))
     }
+}
+
+/// What a [TableScan] gives for a table with one row or more.
+struct ScanResult {
+    /// The statistics of each column, in the order of the columns.
+    stats: Vec<ColumnStats>,
+    /// Each row of the table, if the table has at most [ROW_SAMPLE_ROWS]
+    /// rows and no wide value.
+    rows: Option<Vec<Vec<Value>>>,
 }
 
 fn is_wide(value: ValueRef) -> bool {

@@ -3,6 +3,7 @@ use crate::cdc::{
 };
 use crate::column_stats::{
     self, ColumnSpec, ColumnStatsScanSpec, COLUMN_STATS_FORMAT, COLUMN_STATS_TABLE, KIND_COLUMN,
+    KIND_ROW_SAMPLE, ROW_SAMPLE_FORMAT,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
@@ -48,6 +49,9 @@ pub(super) enum AnalyzeOption {
     /// ANALYZE also collects the statistics of each column of each table.
     /// It reads each row of each table.
     ColumnStatsFullScan,
+    /// ANALYZE also stores the row sample of each table that gets one
+    /// ([column_stats::RowSample]). It reads each row of each table.
+    RowSampleFullScan,
 }
 
 impl ListedOption for AnalyzeOption {
@@ -56,6 +60,7 @@ impl ListedOption for AnalyzeOption {
     fn setting(self) -> CompiledSetting {
         match self {
             Self::ColumnStatsFullScan => CompiledSetting::AnalyzeColumnStatsFullScan,
+            Self::RowSampleFullScan => CompiledSetting::AnalyzeRowSampleFullScan,
         }
     }
 }
@@ -210,7 +215,11 @@ pub(super) fn translate_analyze(
     // The column statistics are for the tables of the main database only: a
     // row of the statistics has the name of its table, and no database.
     // ANALYZE of one index does today's work only.
-    let collects_column_stats = connection.listed_option(AnalyzeOption::ColumnStatsFullScan)
+    let stores_column_stats = connection.listed_option(AnalyzeOption::ColumnStatsFullScan);
+    let stores_row_samples = connection.listed_option(AnalyzeOption::RowSampleFullScan);
+    // One scan of a table gives the statistics of its columns and its row
+    // sample.
+    let collects_column_stats = (stores_column_stats || stores_row_samples)
         && namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
         && analyze_targets.iter().any(|(_, index)| index.is_none());
     if collects_column_stats {
@@ -495,6 +504,8 @@ pub(super) fn translate_analyze(
                 target_cursor,
                 &target_table,
                 connection.mv_store_for_db(database_id).is_some(),
+                stores_column_stats,
+                stores_row_samples,
             );
         }
     }
@@ -581,16 +592,20 @@ fn emit_open_stats_table(
     Ok(cursor_id)
 }
 
-/// Emit the code that replaces the column statistics of `table`: delete the
-/// rows of the table from the statistics table, read each row of the table
-/// through `table_cursor`, and write one row for each column that gets
-/// statistics. An empty table gets no rows.
+/// Emit the code that replaces the column statistics and the row sample of
+/// `table`: delete the rows of the table from the statistics table, read
+/// each row of the table through `table_cursor`, and write one row for each
+/// column that gets statistics (with `stores_column_stats`) and one row for
+/// the row sample if the table gets one (with `stores_row_sample`). An empty
+/// table gets no rows.
 fn emit_column_stats(
     program: &mut ProgramBuilder,
     stats_cursor: CursorID,
     table_cursor: CursorID,
     table: &BTreeTable,
     uses_mvcc: bool,
+    stores_column_stats: bool,
+    stores_row_sample: bool,
 ) {
     // Delete each row of the table, of each kind: the rows are older than
     // the statistics that this statement writes.
@@ -670,7 +685,12 @@ fn emit_column_stats(
     program.emit_string8(KIND_COLUMN.to_string(), row_reg + 1);
     program.emit_int(COLUMN_STATS_FORMAT, row_reg + 3);
     let inserts_done = program.allocate_label();
-    for (i, (_, column, _)) in columns.iter().enumerate() {
+    let stored_columns = if stores_column_stats {
+        columns.as_slice()
+    } else {
+        &[]
+    };
+    for (i, (_, column, _)) in stored_columns.iter().enumerate() {
         program.emit_insn(Insn::ColumnStatsGet {
             column: i,
             dest: row_reg + 4,
@@ -705,6 +725,42 @@ fn emit_column_stats(
         });
     }
     program.preassign_label_to_next_insn(inserts_done);
+    if !stores_row_sample {
+        return;
+    }
+
+    // The row of the row sample: the name of the table, the kind, an empty
+    // name, the format, and the sample.
+    let no_row_sample = program.allocate_label();
+    program.emit_insn(Insn::RowSampleGet { dest: row_reg + 4 });
+    // The table gets no row sample.
+    program.emit_insn(Insn::IsNull {
+        reg: row_reg + 4,
+        target_pc: no_row_sample,
+    });
+    program.emit_string8(KIND_ROW_SAMPLE.to_string(), row_reg + 1);
+    program.emit_string8(String::new(), row_reg + 2);
+    program.emit_int(ROW_SAMPLE_FORMAT, row_reg + 3);
+    program.emit_insn(Insn::MakeRecord {
+        start_reg: to_u32(row_reg),
+        count: to_u32(5),
+        dest_reg: to_u32(record_reg),
+        index_name: None,
+        affinity_str: None,
+    });
+    program.emit_insn(Insn::NewRowid {
+        cursor: stats_cursor,
+        rowid_reg,
+        prev_largest_reg: 0,
+    });
+    program.emit_insn(Insn::Insert {
+        cursor: stats_cursor,
+        key_reg: rowid_reg,
+        record_reg,
+        flag: Default::default(),
+        table_name: COLUMN_STATS_TABLE.into(),
+    });
+    program.preassign_label_to_next_insn(no_row_sample);
 }
 
 /// Emit VDBE code to gather and insert statistics for a single index.
@@ -916,11 +972,13 @@ pub(super) enum ColumnStatsChange<'a> {
     /// Delete the rows of the table: the statistics do not apply to the table
     /// that has the name after the statement.
     DeleteTable,
-    /// Delete the row of one column.
+    /// Delete the row of one column, and the row sample of the table: the
+    /// sample has the columns of the table before the statement.
     DeleteColumn(&'a str),
     /// Write the new name of the table into its rows.
     RenameTable(&'a str),
-    /// Write the new name of a column into its row.
+    /// Write the new name of a column into its row, and delete the row
+    /// sample of the table.
     RenameColumn { from: &'a str, to: &'a str },
 }
 
@@ -978,8 +1036,9 @@ fn emit_column_stats_rows_change(
     change: ColumnStatsChange<'_>,
     uses_mvcc: bool,
 ) {
-    // The positions of the columns `tbl` and `name` in a row.
+    // The positions of the columns `tbl`, `kind` and `name` in a row.
     const TABLE: usize = 0;
+    const KIND: usize = 1;
     const NAME: usize = 2;
     const COLUMNS: usize = 5;
 
@@ -996,6 +1055,36 @@ fn emit_column_stats_rows_change(
         program.mark_last_insn_constant();
         reg
     });
+    if column.is_some() {
+        // A change of a column: delete the row sample of the table.
+        let kind_reg = program.emit_string8_new_reg(KIND_ROW_SAMPLE.to_string());
+        program.mark_last_insn_constant();
+        program.cursor_loop(stats_cursor, |program, _rowid| {
+            let row_reg = program.alloc_registers(COLUMNS);
+            let next_row = program.allocate_label();
+            for (position, name_reg) in [(TABLE, table_name_reg), (KIND, kind_reg)] {
+                program.emit_insn(Insn::Column {
+                    cursor_id: stats_cursor,
+                    column: position,
+                    dest: row_reg + position,
+                    default: None,
+                });
+                program.emit_insn(Insn::Ne {
+                    lhs: row_reg + position,
+                    rhs: name_reg,
+                    target_pc: next_row,
+                    flags: CmpInsFlags::default().jump_if_null(),
+                    collation: CollationSeq::Text(TextCollation::NoCase),
+                });
+            }
+            program.emit_insn(Insn::Delete {
+                cursor_id: stats_cursor,
+                table_name: COLUMN_STATS_TABLE.into(),
+                is_part_of_update: false,
+            });
+            program.preassign_label_to_next_insn(next_row);
+        });
+    }
 
     program.cursor_loop(stats_cursor, |program, rowid| {
         let row_reg = program.alloc_registers(COLUMNS);
