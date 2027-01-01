@@ -594,16 +594,34 @@ pub trait IO: Clock + Send + Sync {
     /// with this call. `Completion::finished()` is monotonic
     /// (`OnceLock`-backed), so the loop will terminate as soon as every
     /// caller-owned completion has had its CQE processed.
+    ///
+    /// When a step fails, returns that error only after every completion
+    /// finishes: the caller can release a lock on an error, and a write or
+    /// truncate that is still queued could then change the file after
+    /// another connection takes the lock.
     fn drain_completions(&self, completions: &[Completion]) -> Result<()> {
+        let mut step_result = Ok(());
         while completions.iter().any(|c| !c.finished()) {
-            self.step()?;
+            if let Err(err) = self.step() {
+                if step_result.is_ok() {
+                    tracing::error!("IO step failed while a request is in flight: {err}");
+                    step_result = Err(err);
+                }
+                self.yield_now();
+            }
         }
-        Ok(())
+        step_result
     }
 
+    /// Steps the IO backend until `c` finishes, and returns its error if it has one.
     fn wait_for_completion(&self, c: Completion) -> Result<()> {
-        while !c.finished() {
-            self.step()?
+        if c.is_wait() {
+            // No request of `c` could still change a file, so a failed step ends the wait.
+            while !c.finished() {
+                self.step()?;
+            }
+        } else {
+            self.drain_completions(std::slice::from_ref(&c))?;
         }
         if let Some(err) = c.get_error() {
             return Err(err.into());

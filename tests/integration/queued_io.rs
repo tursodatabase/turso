@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -81,6 +81,17 @@ struct QueuedIoFault {
     seen: usize,
 }
 
+impl QueuedIoFault {
+    /// Counts a request that matches. Returns whether the fault hits it.
+    fn hits(&mut self, path: &str, kind: QueuedIoOpKind) -> bool {
+        if !path.ends_with(&self.path_suffix) || kind != self.kind {
+            return false;
+        }
+        self.seen += 1;
+        self.seen > self.allowed_successes
+    }
+}
+
 struct StepFault {
     path_suffix: String,
     kind: QueuedIoOpKind,
@@ -96,8 +107,10 @@ struct QueuedIoState {
     ordinals: Mutex<HashMap<String, u32>>,
     fail_next: Mutex<Option<QueuedIoOpKind>>,
     wal_read_limit: Mutex<Option<usize>>,
+    submission_fault: Mutex<Option<QueuedIoFault>>,
     step_fault: Mutex<Option<StepFault>>,
     failing_steps: AtomicUsize,
+    newest_first: AtomicBool,
 }
 
 impl QueuedIoState {
@@ -111,8 +124,10 @@ impl QueuedIoState {
             ordinals: Mutex::new(HashMap::new()),
             fail_next: Mutex::new(None),
             wal_read_limit: Mutex::new(None),
+            submission_fault: Mutex::new(None),
             step_fault: Mutex::new(None),
             failing_steps: AtomicUsize::new(0),
+            newest_first: AtomicBool::new(false),
         }
     }
 }
@@ -280,6 +295,22 @@ impl QueuedIo {
         });
     }
 
+    /// Refuses to queue the matching requests after `allowed_successes` of them, so
+    /// that the call which submits the request returns an error.
+    pub(crate) fn fail_submissions_after(
+        &self,
+        path_suffix: impl Into<String>,
+        kind: QueuedIoOpKind,
+        allowed_successes: usize,
+    ) {
+        *self.state.submission_fault.lock().unwrap() = Some(QueuedIoFault {
+            path_suffix: path_suffix.into(),
+            kind,
+            allowed_successes,
+            seen: 0,
+        });
+    }
+
     /// Makes the next submitted request of this kind, on any file, fail with an
     /// injected error when it runs. Only one request fails.
     pub(crate) fn fail_next_request(&self, kind: QueuedIoOpKind) {
@@ -302,10 +333,22 @@ impl QueuedIo {
         });
     }
 
+    /// Whether [`Self::fail_steps_after`] still waits for its request.
+    pub(crate) fn step_fault_pending(&self) -> bool {
+        self.state.step_fault.lock().unwrap().is_some()
+    }
+
+    /// Makes `step` run the newest queued request instead of the oldest one, so that
+    /// a request which nobody waits for runs after the requests submitted later.
+    pub(crate) fn run_newest_first(&self) {
+        self.state.newest_first.store(true, Ordering::SeqCst);
+    }
+
     /// Removes the active queued-I/O fault so cleanup and integrity checks can run normally.
     pub(crate) fn clear_fault(&self) {
         *self.state.fault.lock().unwrap() = None;
         *self.state.fail_next.lock().unwrap() = None;
+        *self.state.submission_fault.lock().unwrap() = None;
         *self.state.step_fault.lock().unwrap() = None;
         self.state.failing_steps.store(0, Ordering::SeqCst);
     }
@@ -342,7 +385,13 @@ impl IO for QueuedIo {
         if step_fails {
             return Err(LimboError::InternalError("injected step failure".into()));
         }
-        if self.dispatch(0, false)?.is_none() && self.has_underlying_completions() {
+        let index = if self.state.newest_first.load(Ordering::SeqCst) {
+            let pending = self.state.pending.lock().unwrap().len();
+            pending.saturating_sub(1)
+        } else {
+            0
+        };
+        if self.dispatch(index, false)?.is_none() && self.has_underlying_completions() {
             self.step_underlying()?;
         }
         Ok(())
@@ -386,6 +435,16 @@ impl QueuedFile {
         completion: Completion,
         action: impl FnOnce() -> turso_core::Result<()> + Send + 'static,
     ) -> turso_core::Result<Completion> {
+        let mut submission_fault = self.state.submission_fault.lock().unwrap();
+        if submission_fault
+            .as_mut()
+            .is_some_and(|f| f.hits(&self.path, kind))
+        {
+            return Err(LimboError::InternalError(
+                "injected submission failure".into(),
+            ));
+        }
+        drop(submission_fault);
         let owner = self.state.owner.lock().unwrap().clone();
         let ordinal = {
             let mut ordinals = self.state.ordinals.lock().unwrap();
@@ -411,16 +470,7 @@ impl QueuedFile {
         };
         let fault_this_op = fail_next || {
             let mut fault = self.state.fault.lock().unwrap();
-            if let Some(fault) = fault.as_mut() {
-                if self.path.ends_with(&fault.path_suffix) && kind == fault.kind {
-                    fault.seen += 1;
-                    fault.seen > fault.allowed_successes
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+            fault.as_mut().is_some_and(|f| f.hits(&self.path, kind))
         };
 
         let queued_completion = completion.clone();

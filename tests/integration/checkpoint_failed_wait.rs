@@ -1,0 +1,255 @@
+//! `IO::step` can fail while a request of a checkpoint or a commit is still in flight.
+//! The connection must keep its locks until that request finishes. Otherwise another
+//! connection commits, and the late request overwrites or deletes the commit.
+
+use std::sync::Arc;
+
+use turso_core::{
+    CheckpointMode, ConnectOpts, Connection, Database, LimboError, MemoryIO, Result, SessionRole,
+    IO,
+};
+use turso_sqlite::SqliteDialect;
+
+use crate::common::ExecRows;
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JournalMode {
+    Wal,
+    Mvcc,
+}
+
+/// The request that is in flight when the wait fails.
+#[derive(Clone, Copy, Debug)]
+enum InFlight {
+    WalWrite,
+    LogicalLogWrite,
+    WalTruncate,
+    BackfillWrite,
+}
+
+/// Inserts rows for about 1500 pages. A cache flush writes at most 1024 pages at a time.
+const INSERT_1500_PAGES: &str = "INSERT INTO t \
+    SELECT value, zeroblob(3000) FROM generate_series(10, 1509)";
+
+/// The requests of a commit.
+const COMMIT_REQUESTS: [(JournalMode, InFlight); 2] = [
+    (JournalMode::Wal, InFlight::WalWrite),
+    (JournalMode::Mvcc, InFlight::LogicalLogWrite),
+];
+
+#[test]
+fn connection_checkpoint_keeps_later_commit() {
+    for journal_mode in [JournalMode::Wal, JournalMode::Mvcc] {
+        for in_flight in [InFlight::WalTruncate, InFlight::BackfillWrite] {
+            for failed_steps in [1, 3] {
+                let result = commit_after_failed_wait(
+                    journal_mode,
+                    in_flight,
+                    failed_steps,
+                    checkpoint_truncate,
+                );
+                assert!(result.is_err(), "the checkpoint must report the failure");
+            }
+        }
+    }
+}
+
+#[test]
+fn pragma_wal_checkpoint_keeps_later_commit() {
+    let checkpoint = |conn: &Arc<Connection>| conn.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    for journal_mode in [JournalMode::Wal, JournalMode::Mvcc] {
+        for in_flight in [InFlight::WalTruncate, InFlight::BackfillWrite] {
+            for failed_steps in [1, 3] {
+                let _ = commit_after_failed_wait(journal_mode, in_flight, failed_steps, checkpoint);
+            }
+        }
+    }
+}
+
+#[test]
+fn close_of_last_connection_keeps_later_commit() {
+    for in_flight in [InFlight::WalTruncate, InFlight::BackfillWrite] {
+        for failed_steps in [1, 3] {
+            // `close` ignores a failure of its checkpoint.
+            commit_after_failed_wait(JournalMode::Wal, in_flight, failed_steps, |conn| {
+                conn.close()
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn commit_of_statement_keeps_later_commit() {
+    for (journal_mode, in_flight) in COMMIT_REQUESTS {
+        for failed_steps in [1, 3] {
+            let result = commit_after_failed_wait(journal_mode, in_flight, failed_steps, |conn| {
+                conn.execute("PRAGMA wal_autocheckpoint = 1")?;
+                conn.execute("UPDATE t SET id = id")
+            });
+            assert!(result.is_err(), "the statement must report the failure");
+        }
+    }
+}
+
+/// The steps fail until the test clears the fault, so the checkpoint is still waiting
+/// when the other connection writes.
+#[test]
+fn writer_is_busy_while_truncate_is_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checkpoint.db");
+    let io = Arc::new(QueuedIo::new());
+    let db = open(io.clone(), path.to_str().unwrap());
+    let conn = connect(&db);
+    let writer = connect(&db);
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    io.fail_steps_after("-wal", QueuedIoOpKind::Truncate, usize::MAX);
+    let checkpoint = std::thread::spawn(move || checkpoint_truncate(&conn));
+    while io.step_fault_pending() {
+        std::thread::yield_now();
+    }
+    let insert = writer.execute("INSERT INTO t VALUES (2)");
+    assert!(matches!(insert, Err(LimboError::Busy)), "{insert:?}");
+
+    io.clear_fault();
+    assert!(checkpoint.join().unwrap().is_err());
+    writer.execute("INSERT INTO t VALUES (2)").unwrap();
+    let rows: Vec<(i64,)> = writer.exec_rows("SELECT id FROM t ORDER BY id");
+    assert_eq!(rows, [(1,), (2,)]);
+}
+
+/// The first WAL write of the flush is in flight when the second one cannot be submitted.
+#[test]
+fn cacheflush_with_failed_submission_keeps_later_commit() {
+    for failed_steps in [1, 3] {
+        commit_after_failed_cacheflush(failed_steps, |io, conn| {
+            conn.execute(INSERT_1500_PAGES).unwrap();
+            io.fail_steps_after("-wal", QueuedIoOpKind::Pwritev, failed_steps);
+            io.fail_submissions_after("-wal", QueuedIoOpKind::Pwritev, 1);
+        });
+    }
+}
+
+/// Inserts rows and fails a flush of the page cache, then rolls the rows back and commits
+/// a row on another connection. `prepare` inserts the rows and injects the failure.
+fn commit_after_failed_cacheflush(
+    failed_steps: usize,
+    prepare: impl Fn(&QueuedIo, &Arc<Connection>),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cacheflush.db");
+    let path = path.to_str().unwrap();
+    let files = Arc::new(MemoryIO::new());
+    let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+    {
+        let db = open(io.clone(), path);
+        let conn = connect(&db);
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value BLOB)")
+            .unwrap();
+        conn.execute("INSERT INTO t(id) VALUES (1)").unwrap();
+        conn.execute("BEGIN IMMEDIATE").unwrap();
+
+        io.run_newest_first();
+        prepare(&io, &conn);
+        assert!(conn.cacheflush().is_err(), "the flush must report it");
+        assert!(!io.step_fault_pending(), "no step failed");
+        io.clear_fault();
+        conn.execute("ROLLBACK").unwrap();
+
+        let writer = connect(&db);
+        writer.execute("INSERT INTO t(id) VALUES (2)").unwrap();
+        io.drain_all().unwrap();
+    }
+    assert_both_rows(files, path, &format!("{failed_steps} failed steps"));
+}
+
+/// Runs `operation` and makes `failed_steps` I/O steps fail while the `in_flight` request
+/// is queued. Then commits a row on another connection, lets every request that is still
+/// queued run, reopens the database and checks that the row is there. Returns the result
+/// of `operation`.
+fn commit_after_failed_wait(
+    journal_mode: JournalMode,
+    in_flight: InFlight,
+    failed_steps: usize,
+    operation: impl Fn(&Arc<Connection>) -> Result<()>,
+) -> Result<()> {
+    let case = format!("{journal_mode:?}, {in_flight:?}, {failed_steps} failed steps");
+    // Tests that run at the same time must not share a path.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checkpoint.db");
+    let path = path.to_str().unwrap();
+    let files = Arc::new(MemoryIO::new());
+    let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+    let result = {
+        let db = open(io.clone(), path);
+        let conn = connect(&db);
+        if journal_mode == JournalMode::Mvcc {
+            conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        }
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        io.run_newest_first();
+        match in_flight {
+            InFlight::WalWrite => {
+                io.fail_steps_after("-wal", QueuedIoOpKind::Pwritev, failed_steps)
+            }
+            InFlight::LogicalLogWrite => {
+                io.fail_steps_after("-log", QueuedIoOpKind::Pwrite, failed_steps)
+            }
+            InFlight::WalTruncate => {
+                io.fail_steps_after("-wal", QueuedIoOpKind::Truncate, failed_steps)
+            }
+            InFlight::BackfillWrite => {
+                io.fail_steps_after(path, QueuedIoOpKind::Pwritev, failed_steps)
+            }
+        }
+        let result = operation(&conn);
+        assert!(!io.step_fault_pending(), "no step failed: {case}");
+        io.clear_fault();
+
+        let writer = connect(&db);
+        writer.execute("INSERT INTO t VALUES (2)").unwrap();
+        if matches!(in_flight, InFlight::BackfillWrite) {
+            // Copies row 2 to the page that the late write has an old image of.
+            let busy: Vec<(i64, i64, i64)> = writer.exec_rows("PRAGMA wal_checkpoint(TRUNCATE)");
+            assert_eq!(busy, [(0, 0, 0)], "the locks were not released: {case}");
+        }
+        io.drain_all().unwrap();
+        result
+    };
+
+    assert_both_rows(files, path, &case);
+    result
+}
+
+/// Reopens the database and checks that the rows of both commits are there.
+fn assert_both_rows(files: Arc<MemoryIO>, path: &str, case: &str) {
+    let db = open(files, path);
+    let conn = connect(&db);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY id");
+    assert_eq!(rows, [(1,), (2,)], "a committed row was lost: {case}");
+    let check: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(check, [("ok".to_string(),)], "{case}");
+}
+
+fn checkpoint_truncate(conn: &Arc<Connection>) -> Result<()> {
+    conn.checkpoint(CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    })
+    .map(|_| ())
+}
+
+fn open(io: Arc<dyn IO>, path: &str) -> Arc<Database> {
+    Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap()
+}
+
+fn connect(db: &Arc<Database>) -> Arc<Connection> {
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+}
