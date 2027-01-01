@@ -97,7 +97,7 @@ impl Subprogram {
 }
 
 /// Flags provided to comparison instructions (e.g. Eq, Ne) which determine behavior related to NULL values.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CmpInsFlags(u8);
 
 impl CmpInsFlags {
