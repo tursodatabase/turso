@@ -601,7 +601,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> SqlState {
-    if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
+    if is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -829,10 +829,6 @@ mod tests {
             (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "cannot UPDATE generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
             ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",

@@ -78,7 +78,19 @@ test stored-generated-column-update-rejects-explicit-value {
     UPDATE t SET b = 1;
 }
 @sqlstate 428C9
-expect error {}
+expect error {
+    column "b" can only be updated to DEFAULT
+}
+
+test stored-generated-column-update-rejects-explicit-value-in-row {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (1);
+    UPDATE t SET (a, b) = (2, 1);
+}
+@sqlstate 428C9
+expect error {
+    column "b" can only be updated to DEFAULT
+}
 
 test stored-generated-column-update-returning {
     CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
@@ -95,7 +107,9 @@ test stored-generated-column-upsert-rejects-explicit-value {
     INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 5;
 }
 @sqlstate 428C9
-expect error {}
+expect error {
+    column "b" can only be updated to DEFAULT
+}
 
 test stored-generated-column-upsert-updates-index {
     CREATE TABLE t (a int PRIMARY KEY, c int, b int GENERATED ALWAYS AS (c * 2) STORED);

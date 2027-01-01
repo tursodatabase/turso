@@ -1235,7 +1235,14 @@ pub(super) fn set_value(
     value: Box<Expr>,
     resolver: &Resolver,
 ) -> crate::Result<Box<Expr>> {
-    column.ensure_not_generated("UPDATE", written_name)?;
+    if column.is_generated() {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::UpdateOfGeneratedColumn {
+                column: written_name,
+            }));
+    }
     column.ensure_update_value_allowed(&value, written_name)?;
     if matches!(value.as_ref(), Expr::Default) {
         return column_default_expr(column, resolver);
