@@ -429,9 +429,72 @@ expect error {
     relation "rp_missing_26" does not exist
 }
 
+test policy-role-is-looked-up-before-the-table {
+    CREATE POLICY p ON rp_missing_30 TO rp_nobody_30 USING (true);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_30" does not exist
+}
+
+test policy-role-is-looked-up-before-the-owner-of-the-table {
+    CREATE ROLE rp_other_31;
+    CREATE TABLE rp_docs_31 (id INT PRIMARY KEY);
+    SET ROLE rp_other_31;
+    CREATE POLICY p ON rp_docs_31 TO rp_nobody_31 USING (true);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_31" does not exist
+}
+
+test policy-role-is-looked-up-before-the-condition {
+    CREATE TABLE rp_docs_32 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_32 TO rp_nobody_32 USING (missing = 1);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_32" does not exist
+}
+
+# PostgreSQL warns about the roles after PUBLIC and does not look them up.
+test policy-to-public-ignores-the-roles-after-it {
+    CREATE TABLE rp_docs_33 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_33 TO PUBLIC, rp_nobody_33 USING (true);
+    SELECT polname, polroles FROM pg_policy WHERE polrelid = 'rp_docs_33'::regclass;
+}
+expect {
+    p|{0}
+}
+
+test policy-to-a-missing-role-before-public-is-rejected {
+    CREATE TABLE rp_docs_34 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_34 TO rp_nobody_34, PUBLIC USING (true);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_34" does not exist
+}
+
+test policy-clauses-are-checked-before-its-role {
+    CREATE POLICY p ON rp_missing_35 FOR SELECT TO rp_nobody_35 WITH CHECK (true);
+}
+@sqlstate 42601
+expect error {
+    WITH CHECK cannot be applied to SELECT or DELETE
+}
+
 test with-check-on-select-policy-is-rejected {
     CREATE TABLE rp_docs_27 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_27 FOR SELECT WITH CHECK (true);
+}
+@sqlstate 42601
+expect error {
+    WITH CHECK cannot be applied to SELECT or DELETE
+}
+
+test with-check-on-select-policy-is-rejected-before-the-table-is-looked-up {
+    CREATE POLICY p ON rp_missing_29 FOR SELECT WITH CHECK (true);
 }
 @sqlstate 42601
 expect error {

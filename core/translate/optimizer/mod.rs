@@ -4802,10 +4802,8 @@ impl Optimizable for ast::Expr {
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
                         | ast::Typed::WindowFunc { .. }
-                ) && crate::translate::expr::typed_node_volatility(
-                    typed,
-                    resolver.catalog.typer(),
-                ) == crate::dialect::FunctionVolatility::Immutable;
+                ) && resolver.catalog.typer().node_properties(typed).volatility
+                    == crate::dialect::FunctionVolatility::Immutable;
                 typed.for_each_child(&mut |child| {
                     constant = constant && child.is_constant(resolver)
                 });

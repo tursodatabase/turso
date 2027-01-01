@@ -38,6 +38,7 @@ pub(crate) enum TxRole {
 pub struct Warning {
     pub sqlstate: &'static str,
     pub message: &'static str,
+    pub hint: Option<&'static str>,
 }
 
 /// Per-session transaction state that PostgreSQL keeps and Turso's core

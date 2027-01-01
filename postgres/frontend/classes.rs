@@ -3385,7 +3385,7 @@ fn system_catalog_permission_denied(name: &str) -> LimboError {
 }
 
 /// The role a policy's TO clause names.
-fn resolve_policy_role(
+pub(crate) fn resolve_policy_role(
     schema: &Schema,
     connection: &Arc<Connection>,
     role: &ast::Grantee,
