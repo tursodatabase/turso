@@ -305,8 +305,7 @@ impl Default for TextEncoding {
     }
 }
 
-#[derive(Pod, Zeroable, Clone, Copy, Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(PartialEq, Eq, Pod, Zeroable, Clone, Copy, Debug)]
 #[repr(C, packed)]
 /// Database Header Format
 pub struct DatabaseHeader {

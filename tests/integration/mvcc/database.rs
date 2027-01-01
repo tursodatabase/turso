@@ -13601,6 +13601,59 @@ fn concurrent_create_index_does_not_corrupt_the_database() {
     assert_integrity_ok(&conn);
 }
 
+/// A transaction that begins while a commit has its timestamp, but has not published its
+/// header, would read the new rows with the old header. It must get Busy. When it runs
+/// again after the commit, it must not bring back the old header.
+#[test]
+fn transaction_does_not_begin_with_header_older_than_its_rows() {
+    for pragma in ["PRAGMA user_version", "PRAGMA application_id"] {
+        for begin in ["BEGIN", "BEGIN CONCURRENT"] {
+            let mut db = MvccTestDbNoConn::new_with_random_db();
+            let conn_a = db.connect();
+            let conn_b = db.connect();
+            conn_a.execute("CREATE TABLE t(x)").unwrap();
+            conn_a.execute("BEGIN").unwrap();
+            conn_a.execute("INSERT INTO t VALUES (5)").unwrap();
+            conn_a.execute(format!("{pragma} = 5")).unwrap();
+            conn_a.set_yield_injector(Some(FixedYieldInjector::new([LogRecordPrepared.point()])));
+            let mut commit = conn_a.prepare("COMMIT").unwrap();
+            let io = conn_a.get_pager().io.clone();
+            assert!(matches!(
+                step_until_yield_or_done_pumping_io(&mut commit, io.as_ref()),
+                StepResult::Yield
+            ));
+
+            conn_b.execute(begin).unwrap();
+            let read = conn_b.execute("SELECT * FROM t");
+            assert!(
+                matches!(read, Err(LimboError::Busy)),
+                "{pragma}, {begin}: {read:?}"
+            );
+            commit.run_ignore_rows().unwrap();
+            drop(commit);
+
+            assert_eq!(get_rows(&conn_b, "SELECT * FROM t").len(), 1);
+            assert_eq!(get_rows(&conn_b, pragma)[0][0].as_int(), Some(5));
+            if begin == "BEGIN" {
+                for sql in [
+                    "SAVEPOINT s",
+                    "CREATE TABLE b(x)",
+                    "ROLLBACK TO s",
+                    "CREATE TABLE c(x)",
+                ] {
+                    conn_b.execute(sql).unwrap();
+                }
+            }
+            conn_b.execute("COMMIT").unwrap();
+
+            assert_eq!(get_rows(&conn_a, pragma)[0][0].as_int(), Some(5));
+            drop((conn_a, conn_b));
+            db.restart();
+            assert_eq!(get_rows(&db.connect(), pragma)[0][0].as_int(), Some(5));
+        }
+    }
+}
+
 /// Runs `sql`, and runs it again if it fails because of another connection.
 fn execute_with_retry(conn: &Arc<Connection>, sql: &str) {
     while let Err(err) = conn.execute(sql) {

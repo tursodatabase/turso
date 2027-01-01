@@ -6924,7 +6924,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         pager.mvcc_refresh_if_db_changed();
         let read_mark = WalPos::from_pair(pager.wal_pos());
         let mut schema_stale = false;
-        let mut schema_change_unpublished = false;
+        let mut header_unpublished = false;
         let begin_ts = self.clock.get_timestamp(|ts| {
             // Capture header (cookie) + schema_generation INSIDE the clock so they are
             // consistent with the root map at insert time: a passive publish runs under this
@@ -6941,22 +6941,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .global_header
                 .read()
                 .expect("global_header initialized above");
-            // A schema change that already has its end_ts but has not published its schema
-            // cookie yet would be visible in our row snapshot but not in our header, so the
-            // statement would run its old schema against the new rows.
-            if self.exclusive_tx_has_unpublished_schema_cookie(header.schema_cookie.get()) {
-                schema_change_unpublished = true;
+            // A commit that already has its end_ts but has not published its header yet
+            // would be visible in our row snapshot but not in our header. We would run our old
+            // schema against the new rows, or read an old user_version with them.
+            if self.exclusive_tx_has_unpublished_header(header) {
+                header_unpublished = true;
                 return;
             }
             self.insert_new_tx(tx_id, ts, || {
                 Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
             });
         });
-        if schema_stale || schema_change_unpublished {
+        if schema_stale || header_unpublished {
             if !passive {
                 self.blocking_checkpoint_lock.unlock();
             }
-            if schema_change_unpublished {
+            if header_unpublished {
                 return Err(LimboError::Busy);
             }
             return Err(LimboError::SchemaUpdated);
@@ -7927,16 +7927,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.exclusive_tx.load(Ordering::Acquire) != NO_EXCLUSIVE_TX
     }
 
-    /// Returns true if the exclusive transaction is committing a schema cookie other than
-    /// `global_schema_cookie`, and has already taken its commit timestamp.
-    fn exclusive_tx_has_unpublished_schema_cookie(&self, global_schema_cookie: u32) -> bool {
+    /// Returns true if the exclusive transaction has taken its commit timestamp, but its
+    /// header changes are not in `published`, a copy of `global_header`.
+    fn exclusive_tx_has_unpublished_header(&self, published: DatabaseHeader) -> bool {
         let Some(entry) = self.txs.get(&self.exclusive_tx.load(Ordering::Acquire)) else {
             return false;
         };
         let tx = entry.value();
-        matches!(tx.shared.state.load(), TransactionState::Preparing(_))
-            && tx.header_dirty.load(Ordering::Acquire)
-            && tx.header.read().schema_cookie.get() != global_schema_cookie
+        // A dropped COMMIT statement is Committed before it publishes its header.
+        if !matches!(
+            tx.shared.state.load(),
+            TransactionState::Preparing(_) | TransactionState::Committed(_)
+        ) || !tx.header_dirty.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let tx_header = *tx.header.read();
+        let mut expected = published;
+        expected.copy_transaction_fields(&tx_header);
+        expected != published
     }
 
     /// Whether a transaction other than `tx_id` is `Preparing` (it will eventually

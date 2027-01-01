@@ -67,7 +67,7 @@ END;
 ```
 
 <Info>
-In MVCC mode a commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected.
+In MVCC mode a commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected, with one exception: while a commit that changes the schema, `PRAGMA user_version` or `PRAGMA application_id` is in progress, a transaction that starts on another connection can return `SQLITE_BUSY`. Run it again after the commit.
 </Info>
 
 ## ROLLBACK
