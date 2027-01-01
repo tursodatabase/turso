@@ -210,6 +210,12 @@ impl ClassKind {
         format!("This operation is not supported for {}.", self.plural())
     }
 
+    /// Whether PostgreSQL cannot open a relation of this kind as a table, which an operation on
+    /// a table needs.
+    pub(crate) fn cannot_be_opened_as_table(self) -> bool {
+        matches!(self, Self::Index | Self::CompositeType)
+    }
+
     /// Whether a class of this kind is a type that stands alone: its row type is the object, and
     /// the class is a part of it. The row type of any other class is a part of the class.
     pub(crate) fn is_standalone_type(self) -> bool {

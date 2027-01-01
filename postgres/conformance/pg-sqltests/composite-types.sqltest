@@ -564,3 +564,31 @@ test a-composite-type-is-not-a-table-for-comment {
 expect error {
     "pair" is not a table
 }
+
+test create-trigger-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'begin return null; end';
+    CREATE TRIGGER tr BEFORE INSERT ON pair FOR EACH ROW EXECUTE FUNCTION f();
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+
+test drop-trigger-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TRIGGER tr ON pair;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+
+test drop-trigger-if-exists-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TRIGGER IF EXISTS tr ON pair;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
