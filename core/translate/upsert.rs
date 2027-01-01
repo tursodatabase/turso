@@ -1768,7 +1768,11 @@ fn collect_set_clauses_for_upsert(
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
-                    e = set_value(&table.columns()[*idx], cn.as_str(), e, resolver)?;
+                    let Some(value) = set_value(&table.columns()[*idx], cn.as_str(), e, resolver)?
+                    else {
+                        continue;
+                    };
+                    e = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
