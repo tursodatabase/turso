@@ -3,6 +3,7 @@
 //! can be compared with the types of the referencing columns.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use turso_core::dialect::DialectTyper;
 use turso_core::schema::{BTreeTable, Column, ForeignKey, RelationKind, Schema};
@@ -12,7 +13,10 @@ use turso_pg_parser::errcodes::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 
-use crate::catalog::{is_catalog_relation_name, is_catalog_view_name, referenced_columns};
+use crate::catalog::{
+    catalog_indexes_of, is_catalog_relation_name, is_catalog_view_name, referenced_columns,
+    stored_relation_oid,
+};
 use crate::error::{not_supported, sqlstate_error};
 
 /// [turso_core::DialectChecks::check_new_foreign_key].
@@ -26,11 +30,12 @@ pub(crate) fn check_new_foreign_key(
 ) -> Result<()> {
     let name = fk.parent_table.as_str();
     let existing;
-    let parent = if references_new_table {
-        table
+    let (parent, mut keys) = if references_new_table {
+        (table, keys_of_new_table(table))
     } else {
         existing = referenced_table(schema, fk.parent_namespace, name)?;
-        existing.as_ref()
+        let keys = keys_of_existing_table(schema, fk.parent_namespace, &existing);
+        (existing.as_ref(), keys)
     };
     let columns = referenced_positions(parent, fk)?;
     let sorted = |key: &[usize]| {
@@ -38,7 +43,6 @@ pub(crate) fn check_new_foreign_key(
         key.sort_unstable();
         key
     };
-    let mut keys = unique_keys(parent, references_new_table, schema, fk.parent_namespace);
     keys.retain(|key| sorted(key) == sorted(&columns));
     if keys.is_empty() {
         return Err(sqlstate_error(
@@ -97,7 +101,7 @@ fn referenced_table(
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
-) -> Result<std::sync::Arc<BTreeTable>> {
+) -> Result<Arc<BTreeTable>> {
     let not_a_table = || {
         sqlstate_error(
             ERRCODE_WRONG_OBJECT_TYPE,
@@ -178,36 +182,20 @@ fn referenced_positions(parent: &BTreeTable, fk: &ForeignKey) -> Result<Vec<usiz
     Ok(positions)
 }
 
-/// The unique keys of `table` that a foreign key can reference, each as the positions of its
-/// columns: the primary key and the unique constraints, and for a table that exists already, the
-/// unique indexes. A partial index or an index on an expression is not one.
-fn unique_keys(
-    table: &BTreeTable,
-    table_is_new: bool,
-    schema: &Schema,
-    namespace: NamespaceId,
-) -> Vec<Vec<usize>> {
+/// The keys of `table`, which CREATE TABLE makes, that a foreign key can reference: the primary key
+/// and the unique constraints, each as the positions of its columns.
+fn keys_of_new_table(table: &BTreeTable) -> Vec<Vec<usize>> {
     let mut keys = Vec::new();
     if !table.primary_key_columns.is_empty() {
         let names = table.primary_key_columns.iter().map(|(name, _)| name);
         keys.push(key_positions(table, names));
     }
-    if table_is_new {
-        keys.extend(
-            table
-                .unique_sets
-                .iter()
-                .map(|set| key_positions(table, set.columns.iter().map(|column| &column.name))),
-        );
-    } else {
-        keys.extend(
-            schema
-                .get_indices(namespace, table.name.as_str())
-                .filter(|index| index.unique && index.where_clause.is_none())
-                .filter(|index| index.columns.iter().all(|c| c.expression().is_none()))
-                .map(|index| index.columns.iter().map(|c| c.pos_in_table).collect()),
-        );
-    }
+    keys.extend(
+        table
+            .unique_sets
+            .iter()
+            .map(|set| key_positions(table, set.columns.iter().map(|column| &column.name))),
+    );
     keys
 }
 
@@ -220,5 +208,20 @@ fn key_positions<'a>(table: &BTreeTable, names: impl Iterator<Item = &'a String>
                 .expect("core checks the columns of the keys before the foreign keys");
             position
         })
+        .collect()
+}
+
+/// The keys of `table` that a foreign key can reference: its unique indexes, each as the positions
+/// of its columns.
+fn keys_of_existing_table(
+    schema: &Schema,
+    namespace: NamespaceId,
+    table: &Arc<BTreeTable>,
+) -> Vec<Vec<usize>> {
+    let oid = stored_relation_oid(schema, namespace, table.name.as_str())
+        .expect("a table of a user has a class row");
+    catalog_indexes_of(schema, namespace, table, oid)
+        .iter()
+        .filter_map(|index| index.plain_unique_key())
         .collect()
 }
