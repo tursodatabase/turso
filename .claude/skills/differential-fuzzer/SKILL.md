@@ -1,6 +1,6 @@
 ---
 name: differential-fuzzer
-description: How to run the differential fuzzer, which compares Turso against SQLite on generated SQL, and how to reproduce and minimize its failures
+description: How to run the differential fuzzer, which compares Turso against SQLite on generated SQL, and how to read its findings, reproduce them and record a known failure
 ---
 
 # Differential Fuzzer
@@ -20,6 +20,128 @@ cargo run --bin differential_fuzzer -- loop 50                     # 50 runs wit
 
 Run with `--help` for all options (statement count, tables, columns, `--profile`, `--verbose`).
 
+## Findings
+
+A run does not stop at the first failure. For each failure the fuzzer:
+
+1. Shrinks the script: it makes the smallest script that still shows the
+   same kind of difference (the setup statements and one last statement on
+   which the engines differ). This is the shrunk script.
+2. Gives the script an id, `dfz-<10 hex digits>`. The id comes from the kind
+   of difference, the shape of the last statement (literals become `?int`,
+   `?text`, ...) and the keywords of the setup. Two seeds that find the same
+   bug give the same id.
+3. Continues. After a failed query it continues on the same databases. After
+   any other failure it starts again with empty databases, because the
+   states of the engines can differ.
+
+At the end the run prints one line per distinct failure:
+
+```
+dfz-ba374005df x3 [NEW] rows differ (blob where the reference has text)
+    SELECT X'' || X''
+dfz-4149c4f581 x1 [known (contains dfz-ba374005df: #4860)] rows differ (Turso has more rows)
+    SELECT 0 WHERE 'a' BETWEEN 0 AND X'' || X''
+```
+
+The exit status is 1 only when a failure is `NEW`.
+
+Two kinds of failure have an id without the statement. The fuzzer gives a
+failure such a kind only when it has a proof. Without the proof the failure
+is an ordinary finding.
+
+1. One engine fails with the error of an expression that the result does
+   not need (`..., from an expression that fails in both engines by itself
+   and that the result does not need`).
+
+   ```sql
+   SELECT * FROM t WHERE CASE 0 WHEN 1 THEN 1 / 0 END;   -- tursopg: division by zero   PostgreSQL: no rows
+   SELECT 1 / 0;                                         -- both: division by zero
+   SELECT * FROM t WHERE CASE 0 WHEN 1 THEN 7 END;       -- both: no rows, also with NULL, 0, '' for 7
+   ```
+
+   The proof is the second and the third line: the expression fails in both
+   engines by itself, and with a value in its place the engines agree and
+   give the result of the engine that did not fail. The values are `NULL`,
+   `0`, `1`, `''`, `TRUE`, `FALSE` and the literals of the statement.
+   `SELECT 1 FROM t WHERE (1 / 0) > 0` has no such proof, because the value
+   changes the rows.
+
+2. The engines keep different rows of several equal rows (`rows differ
+   (another one of several equal rows, ...)`).
+
+   ```sql
+   CREATE TABLE t (a); INSERT INTO t VALUES (0), (0.0);
+   SELECT DISTINCT a FROM t;   -- 0 or 0.0: SQL does not say which one stays
+   SELECT a FROM t;            -- 0 and 0.0
+   ```
+
+   The proof is the third line: the results are equal when 0 is equal to
+   0.0, and each row of Turso is a row that SQLite gives for the statement
+   without DISTINCT, without GROUP BY, or with UNION ALL.
+
+`--shrink-seconds` (60) limits the time to shrink one script, and
+`--shrink-seconds-total` (300) limits that time for the run. A script that
+is not fully shrunk says `shrunk: partial` or `shrunk: no`; its id says
+little about the cause, and it never counts as a known failure.
+`--shrink-seconds 0` turns shrinking off.
+
+Shrinking can end on a smaller expression that differs in another way
+than the statement did: `SELECT quote(X'' || X'') < 'a'` (other rows) ends
+as `SELECT X'' || X''` (blob or text). The finding then names the smaller
+difference. If the statement also has a second bug, that bug shows again
+after the first one is fixed.
+
+## Known Failures
+
+`testing/differential-oracle/known-failures/<id>.sql` is a finding file with
+one more line, `-- status:`, which names the issue or says why the
+difference is accepted:
+
+```sql
+-- id: dfz-ba374005df
+-- status: #4860
+SELECT X'' || X'';
+```
+
+A finding counts as known when its id has a file, or when its shrunk script
+contains the expression of a known failure that needs no table (`X'' || X''`
+above) with literals in the same places. A column name does not count as
+the literal: `SELECT a || a FROM t` is not known by `X'' || X''`. To record
+a failure, copy `simulator-output/findings/<id>.sql` to the directory and
+add the `-- status:` line.
+
+A known failure is a bug that is still open, or a difference that the team
+accepts. It is not a test: the file must fail. The fix of the bug deletes
+the file and adds the script as a `.sqltest` test, which must pass. When
+you close the duplicates of an issue, keep the issue that a `-- status:`
+line names open.
+
+A run in which every finding is known exits with status 0, so that a known
+bug does not stop each pull request. The run still prints each known
+finding with its count.
+
+```bash
+cargo run --bin differential_fuzzer -- check-known      # each file must still fail with its id
+cargo run --bin differential_fuzzer -- shrink some.sql  # shrink a script by hand and print its id
+```
+
+The test `known_failures_still_fail` runs the first command, and each run
+does the same check before its first statement. The check replays each file
+in the mode of its `-- mode:` line with every check on, so flags such as
+`--mvcc` or `--no-integrity-check` do not change its result. A file
+without a `-- mode:` line also makes the same failure known in a `--mvcc`
+run. A file with `-- mode: mvcc` is for a failure that only MVCC mode has. When the check says
+that the script does not fail any more, the fix landed: delete the file and
+close the issue. When it says that a statement before the last one does not
+run alike on both engines, the script says nothing about the bug: write it
+again without that statement. On main, CI files one
+issue per id that has no open issue (`scripts/fuzzer-issues.sh`). An id
+whose issue was closed as "not planned" gets no new issue. A finding whose
+script contains the script of another new finding of the run gets no issue
+of its own: the issue of that finding names it. The failures of
+a run that are not fully shrunk go into one issue together.
+
 ## Foreign Key Mode
 
 ```bash
@@ -34,7 +156,7 @@ upserts, `PRAGMA defer_foreign_keys` (set ON or OFF, or read), and child
 values that hit existing parent keys. After every statement it compares
 `PRAGMA foreign_key_check` on both engines, and after DDL it compares the
 foreign keys of every table. `--profile foreign-keys`
-turns the mode on by itself. The state dumps and `minimized.sql` carry the
+turns the mode on by itself. The state dumps and the finding files carry the
 mode as `PRAGMA foreign_keys=...` lines, so the probe and the shrinker replay
 them with foreign keys on.
 
@@ -47,7 +169,8 @@ statement that builds the shape (CREATE TABLE, or CREATE TRIGGER for a
 trigger) and builds one. At the end of the run the results table shows, per
 shape, how many statements wrote to a table of it. `--require-fk-shapes`
 fails a run that completes without a write to a table of every shape that
-applies; a run that stops on an oracle failure reports that failure.
+applies. A run with a new failure reports the failure only. A run whose
+failures are all known failures still needs every shape.
 
 ## Output Files
 
@@ -55,8 +178,11 @@ All output goes to `simulator-output/` directory:
 
 | File | Description |
 |------|-------------|
+| `findings/<id>.sql` | The shrunk script of each distinct failure, with its id, the difference and the seed in comments |
+| `findings.json` | The same findings for tools: id, known status, difference, script, the seed and the statement that failed. The run writes both after each failure, so a run that is stopped keeps them |
 | `test.sql` | All executed SQL statements. Failed statements prefixed with `-- FAILED:`, errors with `-- ERROR:` |
-| `schema.json` | Database schema at end of run (or at failure) |
+| `test-from-statement-<n>.sql` | The statements after a restart with empty databases, which happened at statement `<n>` |
+| `schema.json` | Database schema at end of run |
 | `test.db` | Turso database file (only with `--keep-files`) |
 | `test-sqlite.db` | SQLite database file (only with `--keep-files`) |
 
@@ -72,41 +198,63 @@ All output goes to `simulator-output/` directory:
    cargo run --bin differential_fuzzer -- --seed 12345 --profile writes --verbose --keep-files
    ```
 
-3. **Read the minimized reproduction first.** On an oracle failure the fuzzer
-   writes these files to `simulator-output/`:
-   - `minimized.sql` - a shrunken state script plus the shrunken failing
-     statement, produced automatically. Start here.
-   - `turso-state.sql` / `sqlite-state.sql` - each engine's full state as a
-     replayable script, when you need more than the minimized version kept.
-   - `test.sql` - every executed statement (the failing one is marked
-     `-- FAILED:`). The minimizer falls back to replaying this history when
-     the failure depends on how the state was built, not just its contents.
-   - `schema.json` - table structure at failure time.
+3. **Read the finding file first.** `simulator-output/findings/<id>.sql` is
+   the shrunk script of the failure. Its comments say how the
+   engines differ. These files have the rest:
+   - `turso-state.sql` / `sqlite-state.sql` - the full state of each engine
+     at the last failure, as a script that can run again.
+   - `test.sql` - every executed statement (a failed one is marked
+     `-- FAILED:`). The shrinker starts from this history when the failure
+     depends on how the state was built, not only on its contents.
 
-4. **Probe the reproduction with `differential_probe`.** It runs a
+4. **Probe the script with `differential_probe`.** It runs a
    statement-per-line script on Turso and SQLite side by side, prints both
    outcomes for every statement, marks divergences, and compares the final
    table contents. Exit code 1 means something diverged.
    ```bash
    cargo run -q -p differential-fuzzer --bin differential_probe -- \
-       simulator-output/minimized.sql
+       simulator-output/findings/dfz-ba374005df.sql
    ```
    Use it instead of piping SQL into the two shells: the tursodb shell cannot
    `ATTACH ':memory:' AS aux`, so fuzzer reproductions with an `aux` schema
    only run correctly through the probe. Reading from stdin also works:
    `echo "SELECT ~X'96';" | cargo run -q -p differential-fuzzer --bin differential_probe`.
 
-5. **Bisect by editing the script.** Copy `minimized.sql`, simplify one thing
-   at a time (replace an expression with a constant, drop a column, drop a
-   state line), and re-run the probe after each edit. The divergence marker
-   tells you immediately whether the edit kept the bug. This loop usually
-   ends at a one-line statement you can hand to `EXPLAIN` on both engines.
+5. **Shrink a script that you changed.** `differential_fuzzer shrink file.sql`
+   shrinks the script again and prints the finding. The shrinker keeps an
+   edit only when the engines still differ in the same way, so it does not
+   move to another bug. It ends at the smallest expression on which the
+   engines differ: `SELECT quote(X'' || X'') < 'a'` ends at
+   `SELECT X'' || X''`.
 
-6. The minimized failure becomes a `*.sqltest` regression (see the testing skill). A Rust test is for behavior `.sqltest` cannot express.
+6. The shrunk script becomes a `*.sqltest` regression (see the testing skill). A Rust test is for behavior `.sqltest` cannot express.
 
 ## Oracle Warnings
 
-A LIMIT without ORDER BY that returns different rows in the two engines is a warning, not a failure.
+A difference is a warning, not a failure, when SQL does not define the
+result. The fuzzer finds this out from SQLite itself: it runs the query
+again on SQLite with `PRAGMA reverse_unordered_selects=ON`, and with the
+ties of each ORDER BY broken in both directions. When both engines give
+rows and SQLite then gives other rows than before, the rows depend on the
+order in which the engine reads them. Turso must still give the rows of
+SQLite in each column that SQLite does not change: for
+`SELECT group_concat(a), typeof(b) FROM t`, a difference in the second
+column is a failure. The rule does not look into a column that SQLite
+changes: a wrong value in `SELECT group_concat(a) || typeof(b) FROM t` is
+only a warning. An error of one engine is a warning
+only when SQLite shows the same outcome in another order: it fails too
+when only Turso fails, and it gives the rows of Turso when only SQLite
+fails.
+
+```sql
+SELECT a FROM t LIMIT 1;                      -- which row is first?
+SELECT group_concat(a ORDER BY b) FROM t;     -- two rows with the same b
+SELECT sum(n) FROM big;                       -- integer overflow for 1, MAX, -1 and not for -1, 1, MAX
+```
+
+Reals that differ by at most 16 units in the last place are their own kind
+of difference (`rows differ (last digits of a real)`). They are reported,
+with one id per statement shape, so one known-failure file accepts them.
 
 ## PostgreSQL Mode
 
@@ -125,11 +273,19 @@ schemas `public`, `auth` and `billing`. The oracle compares the outcome kind
 (rows, command or error), the SQLSTATE (known gaps are allow-listed in
 `fuzzer/pg/oracle.rs`), the rows as multisets, and the transaction state.
 After writes and DDL it compares every table and checks that tursopg has no
-orphan rows; after DDL it also compares the catalogs. There is no shrinker:
-`simulator-output/test.sql` holds the full history, with the command that
-reproduces the run and the setup statements, and `psql -f` replays it on an
-empty database. After a divergence, the line after the failing statement is
-`-- FAILED: the statement above diverged.`
+orphan rows; after DDL it also compares the catalogs. Findings work as in
+SQLite mode: the run continues after a failure, each failure is shrunk
+(on one PostgreSQL database that is emptied for each attempt), and a known
+failure file has the line `-- mode: postgres`. `shrink` and `check-known`
+take `--dialect postgres`. When one engine alone fails inside a transaction,
+the kind of the failure is the error, and the message also gives the
+transaction states. A replay runs a query that has a LIMIT two more times on
+PostgreSQL, with the rows that its ORDER BY does not order in ascending and
+in descending order. When the two results differ, other rows of the same
+number from tursopg are only a warning. `simulator-output/test.sql` holds the full
+history, with the command that reproduces the run and the setup statements,
+and `psql -f` replays it on an empty database. A statement that failed is a
+`-- FAILED:` comment.
 
 The generator writes valid, type-correct PostgreSQL: PostgreSQL types,
 schema-qualified tables (also tables of the same name in two schemas) and
