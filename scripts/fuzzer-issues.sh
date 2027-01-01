@@ -98,8 +98,14 @@ not_shrunk_body() {
 # Whether the id needs no new issue. Prints the reason.
 has_issue() {
   local id=$1 issues
+  # A search that fails says nothing about the issues. Stop, so that the run
+  # does not file an issue that exists. `set -e` does not apply here,
+  # because the caller is the condition of an `if`.
   issues=$(gh issue list --label fuzzing --state all --limit 100 --search "\"$id\" in:title" \
-    --json number,state,stateReason,title)
+    --json number,state,stateReason,title) || {
+    echo "the search for an issue of $id failed: no issue is filed for it" >&2
+    exit 1
+  }
   # The search matches words, so check the title for the exact id.
   issues=$(jq --arg id "$id" '[.[] | select(.title | contains($id))]' <<<"$issues")
   local open not_planned
