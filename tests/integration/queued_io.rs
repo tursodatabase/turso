@@ -1,12 +1,15 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use turso_core::{
     io::{FileId, FileSyncType},
-    Buffer, Clock, Completion, CompletionError, File, OpenFlags, IO,
+    Buffer, Clock, Completion, CompletionError, File, LimboError, OpenFlags, IO,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +81,12 @@ struct QueuedIoFault {
     seen: usize,
 }
 
+struct StepFault {
+    path_suffix: String,
+    kind: QueuedIoOpKind,
+    steps: usize,
+}
+
 struct QueuedIoState {
     pending: Mutex<VecDeque<QueuedIoOp>>,
     underlying_pending: Mutex<Vec<Completion>>,
@@ -87,6 +96,8 @@ struct QueuedIoState {
     ordinals: Mutex<HashMap<String, u32>>,
     fail_next: Mutex<Option<QueuedIoOpKind>>,
     wal_read_limit: Mutex<Option<usize>>,
+    step_fault: Mutex<Option<StepFault>>,
+    failing_steps: AtomicUsize,
 }
 
 impl QueuedIoState {
@@ -100,6 +111,8 @@ impl QueuedIoState {
             ordinals: Mutex::new(HashMap::new()),
             fail_next: Mutex::new(None),
             wal_read_limit: Mutex::new(None),
+            step_fault: Mutex::new(None),
+            failing_steps: AtomicUsize::new(0),
         }
     }
 }
@@ -273,10 +286,28 @@ impl QueuedIo {
         *self.state.fail_next.lock().unwrap() = Some(kind);
     }
 
+    /// Makes the next `steps` calls of `step` fail once a request of this kind is
+    /// submitted for a file with this suffix. The request itself stays queued, as
+    /// when `io_uring_enter` fails. Only the first such request does this.
+    pub(crate) fn fail_steps_after(
+        &self,
+        path_suffix: impl Into<String>,
+        kind: QueuedIoOpKind,
+        steps: usize,
+    ) {
+        *self.state.step_fault.lock().unwrap() = Some(StepFault {
+            path_suffix: path_suffix.into(),
+            kind,
+            steps,
+        });
+    }
+
     /// Removes the active queued-I/O fault so cleanup and integrity checks can run normally.
     pub(crate) fn clear_fault(&self) {
         *self.state.fault.lock().unwrap() = None;
         *self.state.fail_next.lock().unwrap() = None;
+        *self.state.step_fault.lock().unwrap() = None;
+        self.state.failing_steps.store(0, Ordering::SeqCst);
     }
 }
 
@@ -303,6 +334,14 @@ impl IO for QueuedIo {
     }
 
     fn step(&self) -> turso_core::Result<()> {
+        let step_fails = self
+            .state
+            .failing_steps
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if step_fails {
+            return Err(LimboError::InternalError("injected step failure".into()));
+        }
         if self.dispatch(0, false)?.is_none() && self.has_underlying_completions() {
             self.step_underlying()?;
         }
@@ -413,6 +452,14 @@ impl QueuedFile {
             action: queued_action,
             armed_fault: fault_this_op,
         });
+        let mut step_fault = self.state.step_fault.lock().unwrap();
+        if let Some(fault) =
+            step_fault.take_if(|f| self.path.ends_with(&f.path_suffix) && kind == f.kind)
+        {
+            self.state
+                .failing_steps
+                .store(fault.steps, Ordering::SeqCst);
+        }
         Ok(completion)
     }
 }
