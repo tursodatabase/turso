@@ -369,6 +369,16 @@ impl DatabaseHeader {
     pub fn usable_space(self) -> usize {
         (self.page_size.get() as usize) - (self.reserved_space as usize)
     }
+
+    /// Copies the fields that an MVCC transaction changes, with a schema change or a PRAGMA.
+    /// The pager maintains the other fields, for example `database_size`.
+    pub(crate) fn copy_transaction_fields(&mut self, from: &Self) {
+        self.schema_cookie = from.schema_cookie;
+        self.user_version = from.user_version;
+        self.application_id = from.application_id;
+        self.vacuum_mode_largest_root_page = from.vacuum_mode_largest_root_page;
+        self.incremental_vacuum_enabled = from.incremental_vacuum_enabled;
+    }
 }
 
 impl Default for DatabaseHeader {
