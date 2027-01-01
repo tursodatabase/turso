@@ -36,10 +36,11 @@ enum InFlight {
 const INSERT_1500_PAGES: &str = "INSERT INTO t \
     SELECT value, zeroblob(3000) FROM generate_series(10, 1509)";
 
-/// The requests of a commit.
-const COMMIT_REQUESTS: [(JournalMode, InFlight); 2] = [
+/// The requests of a commit. The last one belongs to its automatic checkpoint.
+const COMMIT_REQUESTS: [(JournalMode, InFlight); 3] = [
     (JournalMode::Wal, InFlight::WalWrite),
     (JournalMode::Mvcc, InFlight::LogicalLogWrite),
+    (JournalMode::Wal, InFlight::BackfillWrite),
 ];
 
 #[test]

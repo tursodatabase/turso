@@ -4334,6 +4334,10 @@ impl Program {
         // state machine cannot run its own error cleanup. abort() is the first
         // statement cleanup path that still owns that commit_state.
         state.commit_state.cleanup_mvcc_checkpoint_state();
+        // The same applies to the WAL auto-checkpoint, but its locks are released at
+        // the end: the code below must not roll back a commit that is in the WAL.
+        let aborts_wal_auto_checkpoint =
+            matches!(state.commit_state, CommitState::Committing) && pager.is_checkpointing();
         // If a CommitStateMachine was non-terminal when the program was
         // aborted — Statement dropped mid-IO yield, or `?` propagated a Busy
         // out of BeginCommitLogicalLog / SyncLogicalLog — release the locks
@@ -4727,6 +4731,9 @@ impl Program {
             state.uses_subjournal = false;
         }
         state.auto_txn_cleanup = TxnCleanup::None;
+        if aborts_wal_auto_checkpoint {
+            pager.cleanup_after_checkpoint_failure();
+        }
         if let Some(err) = abort_error {
             return Err(err);
         }
