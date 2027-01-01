@@ -394,8 +394,7 @@ expect {
 }
 
 # For ALTER TABLE, CREATE INDEX and CREATE POLICY, PostgreSQL checks the owner of the
-# relation before its kind. PostgreSQL names the index in the message, and this frontend
-# calls it a table.
+# relation before its kind, and names the index in the message.
 test alter-table-of-an-index-of-another-role-checks-the-owner {
     CREATE TABLE rn_oalt_t (i int);
     CREATE INDEX rn_oalt_x ON rn_oalt_t (i);
@@ -405,6 +404,7 @@ test alter-table-of-an-index-of-another-role-checks-the-owner {
 }
 @sqlstate 42501
 expect error {
+    must be owner of index rn_oalt_x
 }
 
 test create-index-on-an-index-of-another-role-checks-the-owner {
@@ -417,6 +417,7 @@ test create-index-on-an-index-of-another-role-checks-the-owner {
 }
 @sqlstate 42501
 expect error {
+    must be owner of index rn_oix_x
 }
 
 test create-policy-on-an-index-of-another-role-checks-the-owner {
@@ -428,6 +429,40 @@ test create-policy-on-an-index-of-another-role-checks-the-owner {
 }
 @sqlstate 42501
 expect error {
+    must be owner of index rn_opol_x
+}
+
+# The index of an integer PRIMARY KEY has an owner too.
+test alter-table-of-the-index-of-an-integer-primary-key-of-another-role-checks-the-owner {
+    CREATE SCHEMA rn_opk_a;
+    CREATE SCHEMA rn_opk_b;
+    CREATE TABLE rn_opk_a.rn_opk (id int PRIMARY KEY);
+    CREATE TABLE rn_opk_b.rn_opk_pkey (i int);
+    CREATE ROLE rn_opk_role;
+    GRANT USAGE ON SCHEMA rn_opk_a, rn_opk_b TO rn_opk_role;
+    SET search_path TO rn_opk_a, rn_opk_b;
+    SET ROLE rn_opk_role;
+    ALTER TABLE rn_opk_pkey ADD COLUMN k int;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index rn_opk_pkey
+}
+
+test create-policy-on-the-index-of-an-integer-primary-key-of-another-role-checks-the-owner {
+    CREATE SCHEMA rn_opp_a;
+    CREATE SCHEMA rn_opp_b;
+    CREATE TABLE rn_opp_a.rn_opp (id int PRIMARY KEY);
+    CREATE TABLE rn_opp_b.rn_opp_pkey (i int);
+    CREATE ROLE rn_opp_role;
+    GRANT USAGE ON SCHEMA rn_opp_a, rn_opp_b TO rn_opp_role;
+    SET search_path TO rn_opp_a, rn_opp_b;
+    SET ROLE rn_opp_role;
+    CREATE POLICY rn_opp_p ON rn_opp_pkey;
+}
+@sqlstate 42501
+expect error {
+    must be owner of index rn_opp_pkey
 }
 
 # For DROP TABLE and DROP POLICY, PostgreSQL checks the kind of the relation first.

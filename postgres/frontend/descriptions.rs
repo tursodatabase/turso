@@ -263,23 +263,39 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
 }
 
 /// Fails unless the current role has the privileges of the owner of the
-/// table `name`, of `schema_name` or else of the search path, as PostgreSQL
-/// finds and checks the table of ALTER TABLE, CREATE INDEX and CREATE
-/// POLICY: the schema, then the table, then its owner. Passes for a relation
-/// that is not a table and for a catalog: the statement says what it does
-/// with those.
-pub(crate) fn check_table_owner(
+/// relation `name`, of `schema_name` or else of the search path, as
+/// PostgreSQL finds and checks the relation of ALTER TABLE, CREATE INDEX and
+/// CREATE POLICY: the schema, then the relation, then its owner. The relation
+/// can be of any kind: PostgreSQL checks the owner of an index before it
+/// refuses the index. Passes for a catalog: the statement says what it does
+/// with it.
+pub(crate) fn check_relation_owner(
     conn: &Arc<Connection>,
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<()> {
-    let schema = conn.current_schema();
-    match lookup_relation(conn, &schema, schema_name, name)? {
-        Some(NamedRelation::Class(class)) if class.relkind == RelationKind::Table => {
-            check_owner(conn, &schema, class, "table")
-        }
+    match owned_relation_kind(conn, schema_name, name)? {
         Some(_) => Ok(()),
         None => Err(undefined_relation(schema_name, name)),
+    }
+}
+
+/// The kind of the relation `name`, of `schema_name` or else of the search
+/// path, after the owner check of [check_relation_owner]. None when the name
+/// means no relation. A catalog is a table.
+pub(crate) fn owned_relation_kind(
+    conn: &Arc<Connection>,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<Option<RelationKind>> {
+    let schema = conn.current_schema();
+    match lookup_relation(conn, &schema, schema_name, name)? {
+        Some(NamedRelation::Class(class)) => {
+            check_owner(conn, &schema, class, class.relkind.name())?;
+            Ok(Some(class.relkind))
+        }
+        Some(NamedRelation::Catalog) => Ok(Some(RelationKind::Table)),
+        None => Ok(None),
     }
 }
 

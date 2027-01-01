@@ -11,7 +11,7 @@ use crate::catalog_functions::{
 };
 use crate::catalog_statement::CatalogStatement;
 use crate::classes::resolve_policy_role;
-use crate::descriptions::check_table_owner;
+use crate::descriptions::check_relation_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
     sqlstate_error_with_hint,
@@ -824,7 +824,9 @@ fn check_statement_target(
         StatementTarget::FunctionCreatedIn(schema) => {
             check_create_function_in(conn, schema.as_deref())
         }
-        StatementTarget::Table(schema, name) => check_table_owner(conn, schema.as_deref(), &name),
+        StatementTarget::Table(schema, name) => {
+            check_relation_owner(conn, schema.as_deref(), &name)
+        }
         StatementTarget::Policy {
             schema,
             table,
@@ -841,7 +843,7 @@ fn check_statement_target(
             for role in &roles.roles {
                 resolve_policy_role(&current_schema, conn, role)?;
             }
-            check_table_owner(conn, schema.as_deref(), &table)
+            check_relation_owner(conn, schema.as_deref(), &table)
         }
     }
 }
