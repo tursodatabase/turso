@@ -545,14 +545,14 @@ Modifiers:
 | Interface              | Status  | Comment |
 |------------------------|---------|---------|
 | sqlite3_open           | ✅ Yes     |         |
-| sqlite3_open_v2        | 🚧 Partial | URI filenames parsed; VFS parameter ignored |
+| sqlite3_open_v2        | 🚧 Partial | URI filenames parsed, with `mode=ro`, `rw`, `rwc` and `memory`; VFS parameter ignored |
 | sqlite3_open16         | ❌ No      |         |
 | sqlite3_close          | ✅ Yes     |         |
 | sqlite3_close_v2       | ✅ Yes     | Same as sqlite3_close |
 | sqlite3_db_filename    | ✅ Yes     |         |
 | sqlite3_db_config      | ❌ No      | Stub    |
 | sqlite3_db_handle      | ✅ Yes     |         |
-| sqlite3_db_readonly    | ❌ No      |         |
+| sqlite3_db_readonly    | ✅ Yes     |         |
 | sqlite3_db_status      | ❌ No      |         |
 | sqlite3_db_cacheflush  | ❌ No      |         |
 | sqlite3_db_release_memory | ❌ No   |         |

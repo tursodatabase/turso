@@ -713,7 +713,7 @@ fn translate_statement(
             // then the statement drops the type.
             program.begin_read_operation()?;
         } else {
-            program.begin_write_operation()?;
+            program.begin_schema_write_on_main(connection.is_readonly(crate::MAIN_DB_ID))?;
         }
     }
 
@@ -909,7 +909,7 @@ fn translate_other_statement(
             typ,
             name,
             access_mode,
-        } => translate_tx_begin(typ, name, access_mode, resolver, program)?,
+        } => translate_tx_begin(typ, name, access_mode, connection, resolver, program)?,
         ast::Stmt::Commit { name } => {
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
