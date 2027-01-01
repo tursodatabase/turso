@@ -2,6 +2,7 @@ use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
+use crate::security::permission::Object;
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
@@ -178,6 +179,16 @@ pub(super) fn bind_delete(
     );
 
     if truncate {
+        // PostgreSQL checks the privilege first, so the refusal of a removal does not tell a role
+        // without it which table has a foreign key to this one.
+        roles::check_privilege(
+            resolver,
+            connection,
+            target.namespace,
+            &lowercase_name,
+            ast::Privilege::Truncate,
+            || Object::Table(lowercase_name.to_string()),
+        )?;
         connection.dialect().checks().check_removal(
             connection,
             target.namespace,
