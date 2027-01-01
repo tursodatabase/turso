@@ -231,7 +231,10 @@ fn rows_after_join(
     // `src/backend/optimizer/prep/prepjointree.c`), and for other columns
     // it uses the part of the rows of `b` with NULL in the column.
     let null_test_parts = |constraint: &super::constraints::Constraint| {
+        // Only a comparison has a constraining expression.
+        let operator = constraint.operator.as_ast_operator()?;
         if is_on_term(constraint)
+            || !matches!(operator, Operator::Is | Operator::IsNot)
             || !matches!(
                 constraint.get_constraining_expr_ref(where_clause),
                 crate::ast::Expr::Literal(crate::ast::Literal::Null)
@@ -245,16 +248,12 @@ fn rows_after_join(
                 .get_column_at(column_pos)
                 .is_some_and(|column| column.is_rowid_alias() || column.notnull())
         });
-        match constraint.operator.as_ast_operator() {
+        match operator {
             // `x IS NULL` keeps each added row.
-            Some(Operator::Is) if never_null => Some((0.0, 1.0)),
-            Some(Operator::Is) if constraint.from_column_stats => {
-                Some((constraint.selectivity, 1.0))
-            }
+            Operator::Is if never_null => Some((0.0, 1.0)),
+            Operator::Is if constraint.from_column_stats => Some((constraint.selectivity, 1.0)),
             // `x IS NOT NULL` removes each added row.
-            Some(Operator::IsNot) if constraint.from_column_stats => {
-                Some((constraint.selectivity, 0.0))
-            }
+            Operator::IsNot if constraint.from_column_stats => Some((constraint.selectivity, 0.0)),
             _ => None,
         }
     };
