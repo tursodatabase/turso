@@ -126,7 +126,9 @@ struct Args {
 
     /// Avoid no known gap: generate what each known gap needs, and let the
     /// comparison report its differences, to see which known gaps still
-    /// reproduce. By default every known gap is avoided.
+    /// reproduce. By default every known gap is avoided. `shrink` and
+    /// `check-known` avoid every known gap, so with `--mvcc` a finding
+    /// that shows only in the hidden rowids does not fail there.
     #[arg(long)]
     no_avoid_known_gaps: bool,
 
