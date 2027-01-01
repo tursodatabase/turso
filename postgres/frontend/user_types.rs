@@ -1925,12 +1925,10 @@ fn emit_drop_types(
             dropped.push(stored);
         }
     }
-    for stored in &dropped {
-        check_no_dependents(ctx.connection, state, stored, cascade)?;
-    }
     if dropped.is_empty() {
         return Ok(CatalogEffect::ChangesNothing);
     }
+    check_no_dependents(ctx.connection, state, &dropped, cascade)?;
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     for stored in dropped {
@@ -2453,23 +2451,25 @@ fn check_owner(
 fn check_no_dependents(
     conn: &Connection,
     state: &SchemaState,
-    stored: &StoredType,
+    dropped: &[&StoredType],
     cascade: bool,
 ) -> turso_core::Result<()> {
-    let type_address = |oid: Oid| Address::whole(i64::from(PgType::OID), i64::from(oid));
-    let dependents = state.depends.dependents(&[type_address(stored.oid)]);
-    let name = format_type(conn, state, stored.oid)?;
+    let targets: Vec<Address> = dropped
+        .iter()
+        .map(|stored| Address::whole(i64::from(PgType::OID), i64::from(stored.oid)))
+        .collect();
+    let dependents = state.depends.dependents(&targets);
+    let names = dropped
+        .iter()
+        .map(|stored| format_type(conn, state, stored.oid))
+        .collect::<turso_core::Result<Vec<_>>>()?;
     if dependents.normal.is_empty() {
-        let constraints = state.types.domain_constraints(stored.oid);
         assert!(
-            dependents.parts.iter().all(|part| {
-                *part == type_address(stored.typarray)
-                    || part.catalog_oid == i64::from(PgConstraint::OID)
-                        && constraints
-                            .iter()
-                            .any(|constraint| i64::from(constraint.oid) == part.oid)
-            }),
-            "only the array type and the constraints of a domain go with it: {:?}",
+            dependents
+                .parts
+                .iter()
+                .all(|part| dropped.iter().any(|stored| goes_with(state, stored, part))),
+            "only the array type and the constraints of a domain go with a type: {:?}",
             dependents.parts
         );
     }
@@ -2481,11 +2481,27 @@ fn check_no_dependents(
             .collect::<turso_core::Result<Vec<_>>>()?;
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!("DROP TYPE {name} of a type that other objects may depend on is not supported"),
+            format!(
+                "DROP TYPE {} of a type that other objects may depend on is not supported",
+                names.join(", ")
+            ),
             Some(objects.join("\n")),
         ));
     }
-    crate::depends::refuse_drop_with_dependents(conn, state, &format!("type {name}"), &dependents)
+    let descriptions: Vec<String> = names.iter().map(|name| format!("type {name}")).collect();
+    crate::depends::refuse_drop_with_dependents(conn, state, &descriptions, &dependents)
+}
+
+/// Whether the object `part` goes with the type `stored` when a DROP drops it: its array type, or a
+/// constraint of a domain.
+fn goes_with(state: &SchemaState, stored: &StoredType, part: &Address) -> bool {
+    *part == Address::whole(i64::from(PgType::OID), i64::from(stored.typarray))
+        || part.catalog_oid == i64::from(PgConstraint::OID)
+            && state
+                .types
+                .domain_constraints(stored.oid)
+                .iter()
+                .any(|constraint| i64::from(constraint.oid) == part.oid)
 }
 
 /// The `count` oids that `statement` wrote, from the values of its

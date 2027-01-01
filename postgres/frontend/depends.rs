@@ -703,21 +703,26 @@ fn add_reasons(objects: &mut [DroppedObject], object: Address, reasons: DropReas
 }
 
 /// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
-/// CASCADE of `dropped`, such as `type d`, when `dependents` has a normal
-/// dependent.
+/// CASCADE of `dropped`, each such as `type d`, when `dependents` has a normal
+/// dependent. PostgreSQL names the object when the DROP has one, and says
+/// `desired object(s)` when it has several.
 pub(crate) fn refuse_drop_with_dependents(
     conn: &Connection,
     state: &SchemaState,
-    dropped: &str,
+    dropped: &[String],
     dependents: &Dependents,
 ) -> Result<()> {
     if dependents.normal.is_empty() {
         return Ok(());
     }
     let lines = dependent_lines(conn, state, dependents)?;
+    let message = match dropped {
+        [only] => format!("cannot drop {only} because other objects depend on it"),
+        _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
+    };
     Err(dialect_error(
         ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        format!("cannot drop {dropped} because other objects depend on it"),
+        message,
         Some(lines.join("\n")),
         Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
     ))
