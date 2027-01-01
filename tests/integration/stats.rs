@@ -824,6 +824,45 @@ fn add_column_deletes_column_stats_that_another_tool_left() {
     assert_eq!(column_stats(&conn, "t"), &T_COLUMN_STATS[..2]);
 }
 
+/// A version of Turso reads the column statistics of format 1 that an
+/// earlier version stored. The fixture is a database of Turso 0.9.0-pre.13:
+/// SQLite made the file, and Turso collected the statistics. Its table `t`
+/// has 400 rows. The columns `few`, `opt` and `bytes` have a list of the most
+/// common values, `id`, `uniq` and `ratio` have a histogram, and `name` and
+/// `mixed` have the two. The text file has the rows of the pragma.
+///
+/// If the output of `PRAGMA column_stats` changes, change the text file. Do
+/// not make the database again: its value is that an old version wrote it.
+#[test]
+fn reads_column_stats_of_format_1_from_an_earlier_version() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("integration/column_stats_compat/fixtures");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_format_1.db");
+    std::fs::copy(
+        fixtures.join("column_stats_format_1_v0.9.0-pre.13.db"),
+        &path,
+    )
+    .unwrap();
+    let db = open_db_at(path.to_str().unwrap(), DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT DISTINCT kind, format FROM __turso_internal_stats"
+        ),
+        vec![vec![
+            rusqlite::types::Value::Text("column".to_string()),
+            rusqlite::types::Value::Integer(1)
+        ]]
+    );
+    let expected =
+        std::fs::read_to_string(fixtures.join("column_stats_format_1_v0.9.0-pre.13.txt")).unwrap();
+    assert_eq!(column_stats(&conn, "t").join("\n") + "\n", expected);
+}
+
 /// Create the table `t` with 3 rows and collect its column statistics, on
 /// a connection that is dropped on return.
 fn create_table_and_analyze_columns(db: &Arc<Database>) {
