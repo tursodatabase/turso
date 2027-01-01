@@ -715,3 +715,19 @@ fn query_only_refuses_a_write_when_it_runs(db: TempDatabase) -> anyhow::Result<(
         .run_ignore_rows()?;
     Ok(())
 }
+
+/// A prepared CREATE TABLE IF NOT EXISTS that does nothing creates the table
+/// when it runs again after another connection drops it.
+#[turso_macros::test]
+fn skipped_create_table_runs_again_after_a_drop(db: TempDatabase) -> anyhow::Result<()> {
+    let conn = db.connect_limbo();
+    let other = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)")?;
+    let mut create = conn.prepare("CREATE TABLE IF NOT EXISTS t(a, b)")?;
+    create.run_ignore_rows()?;
+    create.reset()?;
+    other.execute("DROP TABLE t")?;
+    create.run_ignore_rows()?;
+    conn.execute("INSERT INTO t(a, b) VALUES (1, 2)")?;
+    Ok(())
+}

@@ -712,7 +712,7 @@ fn translate_statement(
             // before the statement runs, core compiles the statement again, and
             // then the statement drops the type.
             program.begin_read_operation()?;
-        } else {
+        } else if !program.flags.skips_ddl() {
             program.begin_write_operation()?;
         }
     }

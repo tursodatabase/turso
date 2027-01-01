@@ -99,3 +99,55 @@ test pragma-query-only-commits-the-writes-before-it {
 expect {
     2
 }
+
+# A CREATE or DROP that IF [NOT] EXISTS skips writes nothing, so query_only
+# allows it.
+setup one_of_each {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;
+}
+
+@setup one_of_each
+test pragma-query-only-allows-a-skipped-create {
+    PRAGMA query_only = 1;
+    CREATE TABLE IF NOT EXISTS t(a);
+    CREATE TABLE IF NOT EXISTS t AS SELECT 1;
+    CREATE INDEX IF NOT EXISTS i ON t(a);
+    CREATE VIEW IF NOT EXISTS v AS SELECT 1;
+    CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON t BEGIN SELECT 1; END;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    4
+}
+
+test pragma-query-only-allows-a-skipped-drop {
+    PRAGMA query_only = 1;
+    DROP TABLE IF EXISTS missing;
+    DROP INDEX IF EXISTS missing;
+    DROP VIEW IF EXISTS missing;
+    DROP TRIGGER IF EXISTS missing;
+    SELECT 'ok';
+}
+expect {
+    ok
+}
+
+test pragma-query-only-refuses-create-if-not-exists-of-a-new-table {
+    PRAGMA query_only = 1;
+    CREATE TABLE IF NOT EXISTS t(a);
+}
+expect error {
+    readonly
+}
+
+@setup one_of_each
+test pragma-query-only-refuses-drop-if-exists-of-a-table {
+    PRAGMA query_only = 1;
+    DROP TABLE IF EXISTS t;
+}
+expect error {
+    readonly
+}

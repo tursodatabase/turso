@@ -191,6 +191,7 @@ pub(super) fn translate_create_trigger(
             .is_some()
     }) {
         if if_not_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         bail_error!(
@@ -612,6 +613,7 @@ pub(super) fn translate_drop_trigger(
             .is_none()
     }) {
         if if_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         bail_parse_error!("no such trigger: {}", normalized_trigger_name);
