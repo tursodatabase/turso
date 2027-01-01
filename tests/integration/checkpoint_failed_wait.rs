@@ -580,6 +580,60 @@ fn cacheflush_of_sdk_kit_keeps_later_commit() {
     }
 }
 
+/// An open of an MVCC database completes an interrupted checkpoint: it copies the WAL to
+/// the database file and writes a new header to the logical log. The async open must not
+/// return an error before such a write finishes, because the caller can then open the
+/// database again and commit.
+#[tokio::test]
+async fn async_open_keeps_later_commit() {
+    for (file, kind) in [
+        ("open.db", QueuedIoOpKind::Pwritev),
+        ("-log", QueuedIoOpKind::Pwrite),
+    ] {
+        for failed_steps in [1, 3] {
+            let case = format!("{kind:?} of {file}, {failed_steps} failed steps");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("open.db");
+            let path = path.to_str().unwrap();
+            let files = Arc::new(MemoryIO::new());
+            {
+                let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+                let conn = connect(&open(io.clone(), path));
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                conn.execute("INSERT INTO t VALUES (1)").unwrap();
+                // Ends the checkpoint when the log is empty and the WAL is not. The fault
+                // stays, so that no later checkpoint completes it.
+                io.fault_after("-wal", QueuedIoOpKind::Truncate, 0);
+                assert!(checkpoint_truncate(&conn).is_err(), "{case}");
+            }
+
+            let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+            io.run_newest_first();
+            io.fail_steps_after(file, kind, failed_steps);
+            let opened = turso::Builder::new_local(path)
+                .with_io_impl(io.clone())
+                .build()
+                .await;
+            assert!(!io.step_fault_pending(), "no step failed: {case}");
+            assert!(opened.is_err(), "the open must report the failure: {case}");
+            io.clear_fault();
+
+            {
+                let conn = connect(&open(io.clone(), path));
+                conn.execute("INSERT INTO t VALUES (2)").unwrap();
+                if kind == QueuedIoOpKind::Pwritev {
+                    // Copies row 2 to the page that the late write has an old image of.
+                    checkpoint_truncate(&conn).unwrap();
+                }
+            }
+            io.drain_all().unwrap();
+            assert_both_rows(files, path, &case);
+        }
+    }
+}
+
 /// Inserts rows and fails a flush of the page cache, then rolls the rows back and commits
 /// a row on another connection. `prepare` inserts the rows and injects the failure.
 fn commit_after_failed_cacheflush(
