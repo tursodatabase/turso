@@ -21,6 +21,9 @@ on:
     branches: [main]
     tags: ["**"]
   pull_request:
+permissions:
+  contents: read
+
 jobs:
   aristo:
     runs-on: ubuntu-latest

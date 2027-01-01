@@ -18,6 +18,9 @@ on:
   # Nightly run — uncomment to enable scheduled verification.
   # schedule:
   #   - cron: '0 7 * * *' # nightly at 07:00 UTC
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest

@@ -27,6 +27,9 @@ env:
   # RUSTFLAGS, because RUSTFLAGS replaces the rustflags of .cargo/config.toml.
   SPEC_RUSTFLAGS: --cfg anodized_panic --cfg anodized_discard_specs
 
+permissions:
+  contents: read
+
 jobs:
   license-check:
     runs-on: blacksmith-4vcpu-ubuntu-2404

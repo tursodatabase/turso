@@ -26,6 +26,9 @@ env:
   # release-official profile.
   WHEEL_PROFILE: ${{ github.event_name == 'pull_request' && 'lib-release' || 'release-official' }}
 
+permissions:
+  contents: read
+
 jobs:
   test:
     timeout-minutes: 30

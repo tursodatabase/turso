@@ -21,6 +21,9 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: 10
 
+permissions:
+  contents: read
+
 jobs:
   nightly-cfg-check:
     runs-on: blacksmith-4vcpu-ubuntu-2404

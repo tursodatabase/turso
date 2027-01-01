@@ -15,6 +15,9 @@ on:
 env:
   working-directory: serverless/javascript
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: blacksmith-4vcpu-ubuntu-2404
