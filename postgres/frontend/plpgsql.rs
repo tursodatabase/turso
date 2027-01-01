@@ -129,7 +129,7 @@ pub(crate) fn write_trigger_body(
         // The statement writes or deletes the row.
         (TriggerEvent::Insert | TriggerEvent::Update, ReturnedRow::New)
         | (TriggerEvent::Delete, ReturnedRow::Old) => Ok(()),
-        (TriggerEvent::Update, ReturnedRow::Old) => keep_old_row(trigger, builder),
+        (TriggerEvent::Update, ReturnedRow::Old) => keep_old_row(builder),
         // The statement does not write or delete the row, and the later
         // triggers of the row do not run, as when a BEFORE trigger of
         // PostgreSQL returns NULL.
@@ -258,23 +258,11 @@ fn no_field(row: Row, field: &str) -> LimboError {
 
 /// Makes the UPDATE write the OLD row, and count it, as when a BEFORE UPDATE
 /// trigger of PostgreSQL returns OLD: the body sets each column of NEW to its
-/// value in OLD. A later trigger reads these values in NEW. The body leaves
-/// out a generated column, which the statement computes after the BEFORE
-/// triggers.
-fn keep_old_row(trigger: &Trigger, builder: &mut TriggerBodyBuilder<'_>) -> Result<()> {
+/// value in OLD, also the key, so the row keeps its old key. A later trigger
+/// reads these values in NEW. The body leaves out a generated column, which
+/// the statement computes after the BEFORE triggers.
+fn keep_old_row(builder: &mut TriggerBodyBuilder<'_>) -> Result<()> {
     let table = builder.table();
-    // FIXME(pg-rowid): A trigger cannot set the rowid alias column, which an
-    // integer primary key is in tursopg. So when the UPDATE changes the key,
-    // the row cannot keep its old key, and gets the new key with the old
-    // values of the other columns. A way for the body to keep the row at its
-    // old key, or knowledge of whether the statement sets the key, replaces
-    // this refusal.
-    if table.get_rowid_alias_column().is_some() {
-        return Err(not_supported(format!(
-            "RETURN OLD in BEFORE UPDATE trigger \"{}\" on a table with an integer primary key",
-            trigger.name
-        )));
-    }
     for column in table
         .columns()
         .iter()
