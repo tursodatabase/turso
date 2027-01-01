@@ -6701,8 +6701,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // committer's commit path could compute an LWM above our begin_ts
             // and reclaim a version this snapshot still needs. The header read
             // (possibly blocking I/O) happens before the clock lock is taken;
-            // the error paths below remove this tx if begin fails. The real
-            // header is set here, so the tail only flips `pager_commit_lock_held`.
+            // the error paths below remove this tx if begin fails.
             // Ensure page 1 / global_header is initialized (pager I/O only on first init). The
             // header + schema_generation are re-read inside the clock callback below, not captured
             // here, so a passive publish (which swaps global_header + bumps schema_generation under
@@ -6810,47 +6809,31 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             unlock_checkpoint_guard();
         };
 
-        if let Some(existing_tx_id) = maybe_existing_tx_id {
-            // Upgrade path: read the (possibly blocking) header now that all
-            // locks are held, then apply it to the already-published txn.
-            let header = self.get_new_transaction_database_header(&pager);
-            // Re-fetch the Ref now that all blocking I/O is done. If the tx
-            // vanished between the earlier validation and now (extraordinarily
-            // narrow window — only checkpoint can remove a tx and it cannot
-            // race a commit-lock holder), release what we acquired and bail.
-            let tx = self.txs.get(&existing_tx_id).ok_or_else(|| {
-                handle_err();
-                LimboError::NoSuchTransactionID(existing_tx_id.to_string())
-            })?;
-            tx.value()
-                .pager_commit_lock_held
-                .store(true, Ordering::Release);
-            *tx.value().header.write() = header;
-            tracing::trace!(
-                "begin_exclusive_tx(tx_id={}, begin_ts={}) - upgraded existing transaction",
-                tx_id,
-                begin_ts
-            );
-            tracing::debug!("begin_exclusive_tx: tx_id={} succeeded", tx_id);
-            return Ok(tx_id);
-        }
-
-        // Fresh path: the transaction (with its header) was already published
-        // into `txs` under the clock lock during begin_ts allocation. Now that
-        // we hold the commit lock, just record that.
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .expect("fresh exclusive tx was published during begin_ts allocation");
+        // Copy the header again, now that no other transaction can commit one. A schema
+        // change can commit before our begin_ts and publish its header only after our first
+        // copy. With that old copy, we would use an old schema, reuse the schema cookie of
+        // the other transaction and overwrite its header at commit.
+        // acquire_exclusive_tx refused every commit after begin_ts, so the new copy matches
+        // our snapshot.
+        let header = self.get_new_transaction_database_header(&pager);
+        // Re-fetch the Ref now that all blocking I/O is done. If the tx
+        // vanished between the earlier validation and now (extraordinarily
+        // narrow window — only checkpoint can remove a tx and it cannot
+        // race a commit-lock holder), release what we acquired and bail.
+        let tx = self.txs.get(&tx_id).ok_or_else(|| {
+            handle_err();
+            LimboError::NoSuchTransactionID(tx_id.to_string())
+        })?;
         tx.value()
             .pager_commit_lock_held
             .store(true, Ordering::Release);
-        tracing::trace!(
-            "begin_exclusive_tx(tx_id={}, begin_ts={}) - exclusive write logical log transaction",
+        *tx.value().header.write() = header;
+        tracing::debug!(
+            "begin_exclusive_tx(tx_id={}, begin_ts={}) succeeded, upgraded={}",
             tx_id,
-            begin_ts
+            begin_ts,
+            maybe_existing_tx_id.is_some()
         );
-        tracing::debug!("begin_exclusive_tx: tx_id={} succeeded", tx_id);
         Ok(tx_id)
     }
 
