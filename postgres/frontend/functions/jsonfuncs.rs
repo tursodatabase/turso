@@ -2818,13 +2818,13 @@ pub(super) mod tests {
 
     /// The SQLSTATE, the message, the DETAIL and the CONTEXT of the error
     /// of the JSON text `json`. `need_escapes` is set for `jsonb`.
-    fn parse_error_of(json: &str, need_escapes: bool) -> (&'static str, String, String, String) {
+    fn parse_error_of(json: &str, need_escapes: bool) -> (String, String, String, String) {
         let mut lex = make_json_lex_context(json, need_escapes);
         let error = pg_parse_json(&mut lex, &mut NoAction).unwrap_err();
         let context = report_json_context(&lex);
         let error = PgError::expect(&json_errsave_error(error, &lex)).clone();
         (
-            error.code,
+            error.code.to_string(),
             error.message,
             error.detail.unwrap_or_default(),
             context,

@@ -3,6 +3,7 @@ use turso_core::{
     ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
 };
 use turso_pg_parser::errcodes::*;
+use turso_pg_parser::SqlState;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -66,7 +67,7 @@ impl From<LimboError> for Error {
 /// reports for it. The engine carries it as a [`LimboError::Dialect`].
 #[derive(Debug, Clone)]
 pub(crate) struct PgError {
-    pub(crate) code: &'static str,
+    pub(crate) code: SqlState,
     pub(crate) message: String,
     /// PostgreSQL's DETAIL: more about the error, such as the objects that
     /// keep a DROP from dropping something.
@@ -103,7 +104,7 @@ impl PgError {
 /// it for errors that the PostgreSQL frontend raises itself, also in the
 /// PostgreSQL functions that the engine runs.
 pub fn sqlstate_error(
-    sqlstate: &'static str,
+    sqlstate: SqlState,
     message: impl Into<String>,
     detail: Option<String>,
 ) -> LimboError {
@@ -130,7 +131,7 @@ pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
 /// a way that tursopg supports.
 /// An error with PostgreSQL's DETAIL and HINT.
 pub(crate) fn dialect_error(
-    code: &'static str,
+    code: SqlState,
     message: String,
     detail: Option<String>,
     hint: Option<String>,
@@ -145,7 +146,7 @@ pub(crate) fn dialect_error(
 }
 
 pub(crate) fn sqlstate_error_with_hint(
-    sqlstate: &'static str,
+    sqlstate: SqlState,
     message: impl Into<String>,
     hint: impl Into<String>,
 ) -> LimboError {
@@ -225,7 +226,7 @@ pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
 
 #[derive(Debug, Clone)]
 pub struct ErrorReport {
-    pub sqlstate: &'static str,
+    pub sqlstate: SqlState,
     pub message: String,
     pub detail: Option<String>,
     pub hint: Option<String>,
@@ -489,7 +490,7 @@ fn format_value(value: &Value) -> String {
     }
 }
 
-pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
+pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
     match error {
         LimboError::ConstraintViolation(cv) => match cv.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => ERRCODE_UNIQUE_VIOLATION,
@@ -599,7 +600,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 }
 
 /// The SQLSTATE of a parse error that the engine raised.
-fn parse_error_sqlstate(msg: &str) -> &'static str {
+fn parse_error_sqlstate(msg: &str) -> SqlState {
     if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
@@ -633,7 +634,7 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
 // FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
 // dialect's error replaces this.
-fn sql_error_sqlstate(msg: &str) -> &'static str {
+fn sql_error_sqlstate(msg: &str) -> SqlState {
     if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
         || msg.contains("more than one row returned by a subquery used as an expression")
     {
@@ -650,7 +651,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
 // FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
 // replaces this.
-fn raise_sqlstate(msg: &str) -> &'static str {
+fn raise_sqlstate(msg: &str) -> SqlState {
     if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else {

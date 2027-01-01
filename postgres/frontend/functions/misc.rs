@@ -107,7 +107,7 @@ fn pg_input_error_info(call: &Call<'_>) -> Result<Option<Vec<Value>>> {
                 datum::text(error.message.as_str()),
                 optional(&error.detail),
                 optional(&error.hint),
-                datum::text(error.code),
+                datum::text(error.code.as_str()),
             ]
         }
         Err(error) => unreachable!("a soft error is an error of the dialect: {error:?}"),
@@ -179,6 +179,7 @@ mod tests {
     use crate::functions::tests::row_of;
     use crate::functions::{datum, oid_function_call, FixedSession, Site};
     use turso_core::{Result, Value};
+    use turso_pg_parser::SqlState;
 
     /// A session whose catalog finds the type names of the tests.
     fn session() -> FixedCatalogSession {
@@ -205,7 +206,7 @@ mod tests {
         )
     }
 
-    fn code(result: Result<Value>) -> &'static str {
+    fn code(result: Result<Value>) -> SqlState {
         PgError::expect(&result.unwrap_err()).code
     }
 

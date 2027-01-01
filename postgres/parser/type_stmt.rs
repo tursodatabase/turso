@@ -84,7 +84,7 @@ pub enum PgDomainElement {
     Default { expression: String },
     /// An element that PostgreSQL refuses, with the SQLSTATE and message of its error.
     Refused {
-        sqlstate: &'static str,
+        sqlstate: crate::SqlState,
         message: &'static str,
     },
 }

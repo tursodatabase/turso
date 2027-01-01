@@ -77,7 +77,7 @@ fn receive_functions() {
 
 #[test]
 fn type_modifier_inputs() {
-    let error = |code: &'static str, message: &str| Err((code, message.to_string()));
+    let error = |code: &str, message: &str| Err((code.to_string(), message.to_string()));
     for (function, tz) in [("timetypmodin", ""), ("timetztypmodin", " WITH TIME ZONE")] {
         // PostgreSQL also gives a WARNING for 7 and the larger ones.
         let accepted = [

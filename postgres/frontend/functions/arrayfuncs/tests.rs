@@ -64,18 +64,16 @@ pub(in crate::functions) fn out_or_null(array: Value) -> Option<String> {
 }
 
 /// The SQLSTATE, the message and the DETAIL of an error.
-pub(in crate::functions) fn report(
-    result: Result<Value>,
-) -> (&'static str, String, Option<String>) {
+pub(in crate::functions) fn report(result: Result<Value>) -> (String, String, Option<String>) {
     let error = PgError::expect(&result.unwrap_err()).clone();
-    (error.code, error.message, error.detail)
+    (error.code.to_string(), error.message, error.detail)
 }
 
 /// The SQLSTATE and the message of an error that has no DETAIL.
 pub(in crate::functions) fn error(result: Result<Value>) -> Raised {
-    let (code, message, detail) = report(result);
-    assert_eq!(detail, None, "{message}");
-    Raised(code, message)
+    let error = result.unwrap_err();
+    assert_eq!(PgError::expect(&error).detail, None, "{error}");
+    error.into()
 }
 
 /// Whether an array has a null bitmap. The second word of `array_send` on
@@ -221,7 +219,7 @@ fn array_in_refuses_a_malformed_literal() {
         assert_eq!(
             report(try_array(text, INT4OID)),
             (
-                "22P02",
+                "22P02".to_string(),
                 format!("malformed array literal: \"{text}\""),
                 Some(detail.to_string())
             ),
@@ -750,7 +748,7 @@ fn array_fill() {
     assert!(!hasnull(&fill4(&[i(7), ints("{2}")]).unwrap()));
 
     let null_array = (
-        "22004",
+        "22004".to_string(),
         "dimension array or low bound array cannot be null".to_string(),
         None,
     );
@@ -758,7 +756,7 @@ fn array_fill() {
     assert_eq!(report(fill4(&[i(7), ints("{1}"), Value::Null])), null_array);
     let wrong_number = |detail: &str| {
         (
-            "2202E",
+            "2202E".to_string(),
             "wrong number of array subscripts".to_string(),
             Some(detail.to_string()),
         )

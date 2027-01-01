@@ -51,7 +51,7 @@ fn check(cases: &[Case], session: &FixedSession) {
             Err(error) => {
                 let error = PgError::expect(error);
                 Err((
-                    error.code,
+                    error.code.as_str(),
                     error.message.as_str(),
                     error.detail.as_deref(),
                     error.hint.as_deref(),

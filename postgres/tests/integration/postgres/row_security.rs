@@ -174,7 +174,7 @@ fn policy_conditions_in_postgres_syntax_apply_after_reopening() {
                 .execute("INSERT INTO docs VALUES (0, 'carol')")
                 .unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (
                     "42501",
                     "new row violates row-level security policy for table \"docs\""
@@ -233,7 +233,7 @@ fn policy_that_calls_auth_uid_in_a_subquery_applies_after_reopening() {
                 ))
                 .unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (
                     "42501",
                     "new row violates row-level security policy for table \"todos\""

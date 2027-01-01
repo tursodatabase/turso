@@ -1656,7 +1656,7 @@ pub(super) mod testing {
             Err(error) => {
                 let error = PgError::expect(&error);
                 assert_eq!(
-                    (error.code, error.message.as_str()),
+                    (error.code.as_str(), error.message.as_str()),
                     (code, message),
                     "{what}"
                 );

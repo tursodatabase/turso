@@ -29,6 +29,7 @@ use turso_core::{DialectErrorType, LimboError};
 use crate::error::PgError;
 
 pub(crate) use turso_pg_parser::errcodes::*;
+use turso_pg_parser::SqlState;
 
 /// The result of a function that can report an error softly: PostgreSQL's
 /// `ErrorSaveContext`. A function that returns `Result<SoftResult<T>>`
@@ -38,7 +39,7 @@ pub(crate) use turso_pg_parser::errcodes::*;
 pub(crate) type SoftResult<T> = std::result::Result<T, LimboError>;
 
 /// An error with the SQLSTATE `code` and the primary message `message`.
-pub(crate) fn ereport(code: &'static str, message: impl Into<String>) -> LimboError {
+pub(crate) fn ereport(code: SqlState, message: impl Into<String>) -> LimboError {
     Report::new(code, message).into()
 }
 
@@ -46,7 +47,7 @@ pub(crate) fn ereport(code: &'static str, message: impl Into<String>) -> LimboEr
 pub(crate) struct Report(PgError);
 
 impl Report {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: SqlState, message: impl Into<String>) -> Self {
         Self(PgError {
             code,
             message: message.into(),

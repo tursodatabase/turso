@@ -1514,7 +1514,7 @@ mod tests {
         let error = run_deep(arrays(1_000_000)).unwrap_err();
         let error = PgError::expect(&error);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("54001", "stack depth limit exceeded")
         );
     }
@@ -1559,7 +1559,11 @@ mod tests {
         }
         let error = error_typed("to_jsonb", &[(JSON, t("{\"a\":"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.detail.as_deref()),
+            (
+                error.code.as_str(),
+                error.message.as_str(),
+                error.detail.as_deref()
+            ),
             (
                 "22P02",
                 "invalid input syntax for type json",
@@ -1594,7 +1598,7 @@ mod tests {
         assert_eq!(error_typed("to_jsonb", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_jsonb", &[(INVALID_OID, i(0))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine input data type")
         );
     }
@@ -1658,7 +1662,7 @@ mod tests {
     fn jsonb_build_object_refuses_a_bad_key() {
         let error = error_typed("jsonb_build_object", &[(UNKNOWN, t("a"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.hint.as_deref()),
+            (error.code.as_str(), error.message.as_str(), error.hint.as_deref()),
             (
                 "22023",
                 "argument list must have even number of elements",
@@ -1677,7 +1681,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "argument 3: key must not be null")
         );
         for (oid, key) in [
@@ -1687,7 +1691,7 @@ mod tests {
         ] {
             let error = error_typed("jsonb_build_object", &[(oid, key), (INT4, i(1))]);
             assert_eq!(
-                (error.code, error.message.as_str()),
+                (error.code.as_str(), error.message.as_str()),
                 (
                     "22023",
                     "key value must be scalar, not array, composite, or json"

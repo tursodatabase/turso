@@ -1332,7 +1332,7 @@ fn emit_create_domain(
             }
             PgDomainElement::Check { .. } => {}
             PgDomainElement::Refused { sqlstate, message } => {
-                return Err(sqlstate_error(sqlstate, *message, None))
+                return Err(sqlstate_error(*sqlstate, *message, None))
             }
         }
     }

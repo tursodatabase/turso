@@ -18,10 +18,10 @@ type Answer<T> = std::result::Result<T, (&'static str, &'static str)>;
 
 const MIN: i64 = i64::MIN;
 
-fn answer(result: Result<Value>) -> std::result::Result<Value, (&'static str, String)> {
+fn answer(result: Result<Value>) -> std::result::Result<Value, (String, String)> {
     result.map_err(|error| {
         let error = PgError::expect(&error).clone();
-        (error.code, error.message)
+        (error.code.to_string(), error.message)
     })
 }
 
@@ -37,7 +37,7 @@ fn check<T: std::fmt::Debug>(
     let result = answer(crate::functions::tests::call(symbol, args));
     let expected = match expected {
         Ok(expected) => Ok(value(expected)),
-        Err((code, message)) => Err((*code, message.to_string())),
+        Err((code, message)) => Err((code.to_string(), message.to_string())),
     };
     assert_eq!(result, expected, "{symbol} {args:?}");
 }
@@ -338,7 +338,11 @@ fn input() {
                 );
             }
             Err((code, message)) => {
-                assert_eq!(result, Err((*code, message.to_string())), "{text:?}");
+                assert_eq!(
+                    result,
+                    Err((code.to_string(), message.to_string())),
+                    "{text:?}"
+                );
             }
         }
     }
@@ -1077,7 +1081,7 @@ fn other_locales_are_refused() {
         assert_eq!(
             result,
             Err((
-                "0A000",
+                "0A000".to_string(),
                 "the lc_monetary locale \"en_US.utf8\" is not supported".to_string()
             )),
             "{symbol}"

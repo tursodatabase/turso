@@ -303,6 +303,7 @@ mod tests {
     use crate::error::PgError;
     use turso_core::LimboError;
     use turso_pg_catalog::{PG_LANGUAGE, PG_PROC};
+    use turso_pg_parser::SqlState;
 
     /// A port that no pg_proc row or member of an extension names cannot be called. The kind of a
     /// port must also match the row's `proretset` and `prorettype`.
@@ -390,7 +391,7 @@ mod tests {
     /// The SQLSTATE and the message of an error that a port raised. A test
     /// compares it with the pair that it expects.
     #[derive(Debug)]
-    pub(super) struct Raised(pub(super) &'static str, pub(super) String);
+    pub(super) struct Raised(pub(super) SqlState, pub(super) String);
 
     impl From<LimboError> for Raised {
         fn from(error: LimboError) -> Self {

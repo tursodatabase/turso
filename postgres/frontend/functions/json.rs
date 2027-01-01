@@ -1363,14 +1363,14 @@ pub(super) mod tests {
         let record = heap_form_tuple(RECORD, -1, [i(0)].iter());
         let error = error_typed("to_json", &[(RECORD, record)]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("42809", "record type has not been registered")
         );
         // A type that is not built-in.
         assert_eq!(error_typed("to_json", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_json", &[(INVALID_OID, i(0))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine input data type")
         );
     }
@@ -1426,7 +1426,7 @@ pub(super) mod tests {
     fn json_build_object_refuses_a_bad_key() {
         let error = error_typed("json_build_object", &[(UNKNOWN, t("a"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.hint.as_deref()),
+            (error.code.as_str(), error.message.as_str(), error.hint.as_deref()),
             (
                 "22023",
                 "argument list must have even number of elements",
@@ -1437,13 +1437,13 @@ pub(super) mod tests {
         );
         let error = error_typed("json_build_object", &[(UNKNOWN, Value::Null), (INT4, i(1))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22004", "null value not allowed for object key")
         );
         for (oid, key) in [(JSON, t("{\"a\":1}")), (JSONB, jsonb("[1]"))] {
             let error = error_typed("json_build_object", &[(oid, key), (INT4, i(1))]);
             assert_eq!(
-                (error.code, error.message.as_str()),
+                (error.code.as_str(), error.message.as_str()),
                 (
                     "22023",
                     "key value must be scalar, not array, composite, or json"
@@ -1452,7 +1452,7 @@ pub(super) mod tests {
         }
         let error = error_typed("json_build_array", &[(INT4, i(1)), (INVALID_OID, i(1))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine data type for argument 2")
         );
     }
@@ -1614,7 +1614,7 @@ pub(super) mod tests {
         let args = [(INT4ARRAY, ints("{1}")), (INT4, i(1))];
         let error = error_typed("json_build_object", &args);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             (
                 "22023",
                 "key value must be scalar, not array, composite, or json"

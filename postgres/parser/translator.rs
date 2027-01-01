@@ -6213,7 +6213,7 @@ fn cast_or_case_name(node: &pg_query::protobuf::Node) -> Option<String> {
 fn reject_duplicate_columns<'a>(
     names: impl IntoIterator<Item = &'a str>,
     what: &str,
-    sqlstate: &'static str,
+    sqlstate: crate::SqlState,
 ) -> Result<(), ParseError> {
     let mut seen = std::collections::HashSet::new();
     for name in names {
@@ -6966,7 +6966,8 @@ fn validate_generation_expression(
     expr: &pg_query::protobuf::Node,
     table: &GenerationTable<'_>,
 ) -> Result<(), ParseError> {
-    let error = |sqlstate: &'static str, message: String| ParseError::sqlstate(sqlstate, message);
+    let error =
+        |sqlstate: crate::SqlState, message: String| ParseError::sqlstate(sqlstate, message);
     let Some(root) = expr.node.as_ref() else {
         return Ok(());
     };
@@ -7005,7 +7006,8 @@ fn validate_column_reference(
     column: &pg_query::protobuf::ColumnRef,
     table: &GenerationTable<'_>,
 ) -> Result<(), ParseError> {
-    let error = |sqlstate: &'static str, message: String| ParseError::sqlstate(sqlstate, message);
+    let error =
+        |sqlstate: crate::SqlState, message: String| ParseError::sqlstate(sqlstate, message);
     let names: Vec<&str> = column
         .fields
         .iter()

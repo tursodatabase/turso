@@ -25,7 +25,7 @@ fn check(cases: &[Case], session: &FixedSession, input: &str, output: &str) {
             Ok(value) => Ok(datum::get_text(value)),
             Err(error) => {
                 let error = PgError::expect(error);
-                Err((error.code, error.message.as_str()))
+                Err((error.code.as_str(), error.message.as_str()))
             }
         };
         if got != *expected {
@@ -89,7 +89,7 @@ fn dst_next_to_an_abbreviation_of_the_session_zone() {
             Ok(value) => Ok(datum::get_text(value)),
             Err(error) => {
                 let error = PgError::expect(error);
-                Err((error.code, error.message.as_str()))
+                Err((error.code.as_str(), error.message.as_str()))
             }
         };
         assert_eq!(got, *expected, "{text:?} in {timezone}");

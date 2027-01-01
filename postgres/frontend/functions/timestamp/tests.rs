@@ -15,7 +15,7 @@ use crate::functions::{implementation, oid_function_call, FixedSession, Internal
 
 /// What a case expects and what a call gives: a text, or the SQLSTATE and
 /// the message of an error.
-type Outcome<'a> = std::result::Result<&'a str, (&'static str, &'a str)>;
+type Outcome<'a> = std::result::Result<&'a str, (&'a str, &'a str)>;
 
 const BOOLOID: u32 = 16;
 const BYTEAOID: u32 = 17;
@@ -200,7 +200,7 @@ pub(in crate::functions) fn check_recv(cases: &[RecvCase]) {
 pub(in crate::functions) fn typmodin(
     prosrc: &str,
     modifiers: &str,
-) -> std::result::Result<i32, (&'static str, String)> {
+) -> std::result::Result<i32, (String, String)> {
     // `cstring_in` has no port, so `array_in` cannot make the array.
     fn unwrap(text: &str) -> Option<&str> {
         text.strip_prefix('{')?.strip_suffix('}')
@@ -232,7 +232,7 @@ pub(in crate::functions) fn typmodin(
         Ok(typmod) => Ok(datum::get_int32(&typmod)),
         Err(error) => {
             let error = PgError::expect(&error).clone();
-            Err((error.code, error.message))
+            Err((error.code.to_string(), error.message))
         }
     }
 }
@@ -243,7 +243,7 @@ fn outcome(result: &Result<String>) -> Outcome<'_> {
         Ok(text) => Ok(text.as_str()),
         Err(error) => {
             let error = PgError::expect(error);
-            Err((error.code, error.message.as_str()))
+            Err((error.code.as_str(), error.message.as_str()))
         }
     }
 }
@@ -405,7 +405,7 @@ fn aggregates() {
 
 #[test]
 fn type_modifier_inputs() {
-    let error = |code: &'static str, message: &str| Err((code, message.to_string()));
+    let error = |code: &str, message: &str| Err((code.to_string(), message.to_string()));
     for (function, tz) in [
         ("timestamptypmodin", ""),
         ("timestamptztypmodin", " WITH TIME ZONE"),
@@ -585,7 +585,7 @@ fn details_and_hints() {
         let error = PgError::expect(&error);
         assert_eq!(
             (
-                error.code,
+                error.code.as_str(),
                 error.message.as_str(),
                 error.detail.as_deref(),
                 error.hint.as_deref()

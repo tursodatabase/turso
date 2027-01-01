@@ -378,9 +378,9 @@ mod tests {
     use super::*;
     use crate::error::PgError;
 
-    fn error_of(collation: Oid) -> (&'static str, String, Option<String>) {
+    fn error_of(collation: Oid) -> (String, String, Option<String>) {
         let error = PgError::expect(&pg_set_regex_collation(collation).unwrap_err()).clone();
-        (error.code, error.message, error.hint)
+        (error.code.to_string(), error.message, error.hint)
     }
 
     #[test]
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(
             error_of(0),
             (
-                "42P22",
+                "42P22".to_string(),
                 "could not determine which collation to use for regular expression".to_string(),
                 Some("Use the COLLATE clause to set the collation explicitly.".to_string())
             )
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(
             error_of(963),
             (
-                "0A000",
+                "0A000".to_string(),
                 "regular expressions are not supported with the collation \"unicode\"".to_string(),
                 None
             )
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(
             error_of(crate::functions::pg_locale::tests::EN_US),
             (
-                "0A000",
+                "0A000".to_string(),
                 "regular expressions are not supported with the collation \"en_US\"".to_string(),
                 None
             )
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(
             error_of(99999),
             (
-                "0A000",
+                "0A000".to_string(),
                 "collation with OID 99999 is not supported".to_string(),
                 None
             )

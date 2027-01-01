@@ -50,12 +50,12 @@ fn i(value: i32) -> Value {
 }
 
 /// The SQLSTATE, the message and the hint of an error.
-type Refusal = (&'static str, String, Option<String>);
+type Refusal = (String, String, Option<String>);
 
 fn refusal(error: LimboError) -> Refusal {
     let error = PgError::expect(&error).clone();
     assert_eq!(error.detail, None);
-    (error.code, error.message, error.hint)
+    (error.code.to_string(), error.message, error.hint)
 }
 
 /// The result of the function whose C function is `symbol` on `args`, with
@@ -102,14 +102,18 @@ fn eq_error(symbol: &str, args: &[Value], code: &str, message: &str) {
     let error = refusal(call(symbol, args).unwrap_err());
     assert_eq!(
         error,
-        (code, message.to_string(), None),
+        (code.to_string(), message.to_string(), None),
         "{symbol} {args:?}"
     );
 }
 
 fn eq_error_hint(symbol: &str, args: &[Value], code: &str, message: &str, hint: &str) {
     let error = refusal(call(symbol, args).unwrap_err());
-    let expected = (code, message.to_string(), Some(hint.to_string()));
+    let expected = (
+        code.to_string(),
+        message.to_string(),
+        Some(hint.to_string()),
+    );
     assert_eq!(error, expected, "{symbol} {args:?}");
 }
 
@@ -146,7 +150,7 @@ fn eq_rows_error(symbol: &str, args: &[Value], code: &str, message: &str) {
     let error = refusal(rows(symbol, args).unwrap_err());
     assert_eq!(
         error,
-        (code, message.to_string(), None),
+        (code.to_string(), message.to_string(), None),
         "{symbol} {args:?}"
     );
 }
@@ -192,14 +196,18 @@ fn eq_array_error(symbol: &str, args: &[Value], code: &str, message: &str) {
     let error = refusal(array(symbol, args).unwrap_err());
     assert_eq!(
         error,
-        (code, message.to_string(), None),
+        (code.to_string(), message.to_string(), None),
         "{symbol} {args:?}"
     );
 }
 
 fn eq_array_error_hint(symbol: &str, args: &[Value], code: &str, message: &str, hint: &str) {
     let error = refusal(array(symbol, args).unwrap_err());
-    let expected = (code, message.to_string(), Some(hint.to_string()));
+    let expected = (
+        code.to_string(),
+        message.to_string(),
+        Some(hint.to_string()),
+    );
     assert_eq!(error, expected, "{symbol} {args:?}");
 }
 
@@ -217,7 +225,7 @@ fn eq_arrays_error(symbol: &str, args: &[Value], code: &str, message: &str) {
     let error = refusal(arrays(symbol, args).unwrap_err());
     assert_eq!(
         error,
-        (code, message.to_string(), None),
+        (code.to_string(), message.to_string(), None),
         "{symbol} {args:?}"
     );
 }
@@ -320,7 +328,7 @@ fn no_collation_is_an_error() {
     let error =
         refusal(call_with("textregexeq", crate::functions::INVALID_OID, &args).unwrap_err());
     let expected = (
-        "42P22",
+        "42P22".to_string(),
         "could not determine which collation to use for regular expression".to_string(),
         Some("Use the COLLATE clause to set the collation explicitly.".to_string()),
     );
