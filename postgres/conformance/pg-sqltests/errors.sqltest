@@ -30,6 +30,44 @@ test error-syntax {
 @sqlstate 42601
 expect error {}
 
+test error-invalid-byte-in-escape-string {
+    SELECT E'\xff';
+}
+@sqlstate 22021
+expect error {}
+
+# PostgreSQL gives the same message with two SQLSTATEs: the scanner checks an
+# E'' string, and the parser checks a U&'' string.
+test error-invalid-unicode-escape-in-escape-string {
+    SELECT E'\u12';
+}
+@sqlstate 22025
+expect error {
+    invalid Unicode escape
+}
+
+test error-invalid-unicode-escape-in-unicode-string {
+    SELECT U&'\zz';
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode escape
+}
+
+# The parser of tursopg has less stack than the parser of PostgreSQL, so it
+# refuses a statement whose parse tree nests this deeply.
+@compat-gap "syntax:deep-nesting"
+test statement-that-nests-deeply {
+    SELECT 1{{repeat:1000: + 1}};
+}
+expect {
+    1001
+}
+@sqlstate 0A000
+expect @tursopg error {
+    statement nests more deeply than the parser of tursopg accepts
+}
+
 test error-zero-parameter {
     SELECT $0;
 }
