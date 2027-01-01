@@ -17,7 +17,6 @@ use crate::sync::{
     },
     Arc, Mutex, RwLock,
 };
-use crate::translate::analyze::AnalyzeOption;
 use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
@@ -621,6 +620,36 @@ pub(crate) enum CompiledSetting {
     TriggersEnabled,
     WritesStoredValues,
     AnalyzeColumnStatsFullScan,
+}
+
+/// An option of a pragma that holds a list of option names, such as
+/// `PRAGMA analyze_options`. A new option then needs a new name and not a
+/// new pragma. The name of an option in SQL is the name of its variant in
+/// snake case.
+pub(crate) trait ListedOption:
+    Copy + PartialEq + std::str::FromStr + std::fmt::Display + IntoEnumIterator
+{
+    /// What the options of the pragma control, for the message of an
+    /// unknown name.
+    const SUBJECT: &'static str;
+
+    /// The flag of the connection that holds this option.
+    fn setting(self) -> CompiledSetting;
+
+    /// Parse the value of the pragma: names of options with commas between
+    /// them. An empty text is the empty list. An unknown name is an error,
+    /// so that a wrong spelling cannot silently do nothing.
+    fn parse_list(text: &str) -> Result<Vec<Self>> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                name.parse().map_err(|_| {
+                    LimboError::ParseError(format!("unknown {} option: {name}", Self::SUBJECT))
+                })
+            })
+            .collect()
+    }
 }
 
 /// The MVCC transaction of each attached database, by database id.
@@ -4208,21 +4237,22 @@ impl Connection {
         program.emit_insn(Insn::Expire);
     }
 
-    /// Whether `PRAGMA analyze_options` has `option`.
-    pub(crate) fn analyze_option(&self, option: AnalyzeOption) -> bool {
+    /// Whether the list of the pragma of `option` has `option`, for example
+    /// the list of `PRAGMA analyze_options`.
+    pub(crate) fn listed_option(&self, option: impl ListedOption) -> bool {
         self.compiled_flag(option.setting()).get()
     }
 
-    /// Set the list of `PRAGMA analyze_options` to `options`. An option that
-    /// is not in `options` goes off. Like `set_pragma_flag`, the statements
+    /// Set the list of a pragma of options to `options`. An option that is
+    /// not in `options` goes off. Like `set_pragma_flag`, the statements
     /// that are already prepared keep their programs until the PRAGMA runs
     /// `Expire`.
-    pub(crate) fn set_analyze_options(
+    pub(crate) fn set_listed_options<T: ListedOption>(
         &self,
         program: &mut ProgramBuilder,
-        options: &[AnalyzeOption],
+        options: &[T],
     ) {
-        for option in AnalyzeOption::iter() {
+        for option in T::iter() {
             self.store_setting(option.setting(), options.contains(&option));
         }
         program.emit_insn(Insn::Expire);
