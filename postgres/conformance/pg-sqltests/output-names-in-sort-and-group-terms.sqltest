@@ -1,0 +1,143 @@
+# A term of ORDER BY, DISTINCT ON or GROUP BY that is only a name can name a
+# result column, also a result column without an alias: `t.a` has the name a
+# (findTargetlistEntrySQL92 in parse_clause.c). ORDER BY and DISTINCT ON look
+# for a result column before a column of the FROM tables. GROUP BY looks for a
+# column of the FROM tables first.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u (a int, v int);
+    INSERT INTO u VALUES (60, 1), (50, 2);
+}
+
+@setup tables
+test order-by-the-name-of-a-column-that-two-tables-have {
+    SELECT t.a, v FROM t, u ORDER BY a DESC, v;
+    SELECT u.a, b FROM t, u ORDER BY a, b;
+}
+expect {
+    2|1
+    2|2
+    1|1
+    1|2
+    50|10
+    50|20
+    60|10
+    60|20
+}
+
+@setup tables
+test order-by-the-name-of-a-column-of-a-star {
+    SELECT t.* FROM t JOIN u ON u.v = t.a ORDER BY a DESC;
+}
+expect {
+    2|10
+    1|20
+}
+
+# The term is the column of the enclosing query, which has one value for all
+# rows of u, and not the column a of u.
+@setup tables
+test order-by-the-name-of-a-column-of-an-enclosing-query {
+    SELECT t.a, (SELECT v FROM (SELECT t.a, v FROM u ORDER BY a, v LIMIT 1) s) FROM t ORDER BY 1;
+}
+expect {
+    1|1
+    2|1
+}
+
+@setup tables
+test distinct-on-the-name-of-a-column-that-two-tables-have {
+    SELECT DISTINCT ON (a) t.a, v FROM t, u ORDER BY a, v DESC;
+}
+expect {
+    1|2
+    2|2
+}
+
+@setup tables
+test distinct-on-the-name-of-a-column-of-an-enclosing-query {
+    SELECT t.a, (SELECT count(*) FROM (SELECT DISTINCT ON (a) t.a, v FROM u) s) FROM t ORDER BY 1;
+}
+expect {
+    1|1
+    2|1
+}
+
+# GROUP BY a is the column u.a, so there are two groups.
+@setup tables
+test group-by-a-column-of-the-from-tables-before-a-result-column {
+    SELECT t.a, (SELECT count(*) FROM (SELECT t.a FROM u GROUP BY a) s) FROM t ORDER BY 1;
+}
+expect {
+    1|2
+    2|2
+}
+
+@setup tables
+test group-by-a-name-that-two-tables-have {
+    SELECT t.a FROM t, u GROUP BY a;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+@setup tables
+test order-by-the-name-of-two-different-result-columns {
+    SELECT t.a, u.a FROM t, u ORDER BY a;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "a" is ambiguous
+}
+
+@setup tables
+test distinct-on-the-name-of-two-different-result-columns {
+    SELECT DISTINCT ON (a) t.a, u.a FROM t, u;
+}
+@sqlstate 42702
+expect error {
+    DISTINCT ON "a" is ambiguous
+}
+
+@setup tables
+test group-by-the-name-of-two-different-result-columns {
+    SELECT a AS k, b AS k FROM t GROUP BY k;
+}
+@sqlstate 42702
+expect error {
+    GROUP BY "k" is ambiguous
+}
+
+# The name is a column of t, so GROUP BY does not look at the result columns.
+@setup tables
+test group-by-a-column-with-the-name-of-two-result-columns {
+    SELECT max(b) AS a, min(b) AS a FROM t GROUP BY a ORDER BY 1;
+}
+expect {
+    10|10
+    20|20
+}
+
+@setup tables
+test order-by-the-name-of-the-same-result-column-twice {
+    SELECT t.a, t.a FROM t, u WHERE v = 1 ORDER BY a DESC;
+}
+expect {
+    2|2
+    1|1
+}
+
+# A term that is more than a name reads only the columns of the tables.
+@setup tables
+test order-by-an-expression-does-not-read-a-result-column {
+    SELECT t.a FROM t, u ORDER BY a + 1;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
