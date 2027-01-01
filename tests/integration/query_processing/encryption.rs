@@ -1954,7 +1954,7 @@ fn test_uri_encryption_rejects_page_size_changes(_tmp_db: TempDatabase) -> anyho
 fn test_fresh_attach_encrypted_non_4k_page_size(_tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
     let aux_dir = tempfile::tempdir()?;
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
     let aux_uri = format!(
         "file:{}?cipher={CIPHER_A}&hexkey={KEY_A}",
         aux_path.to_str().unwrap()

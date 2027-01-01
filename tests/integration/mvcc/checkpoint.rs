@@ -2132,7 +2132,7 @@ fn test_attached_checkpoint_ignores_main_sequences() {
         let db =
             MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
         let aux_dir = tempfile::TempDir::new().unwrap();
-        let aux_path = aux_dir.path().join("aux.db");
+        let aux_path = aux_dir.path().join("attached.db");
         let conn = db.connect();
 
         for sql in main_sequence_sql {
@@ -2160,7 +2160,7 @@ fn test_attached_checkpoint_ignores_main_sequences() {
 fn test_attached_checkpoint_keeps_rows_of_table_at_main_sequence_root_page() {
     let db = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
     let conn = db.connect();
 
     conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))
@@ -2208,7 +2208,7 @@ fn test_attached_checkpoint_keeps_rows_of_table_at_main_sequence_root_page() {
 fn test_attached_checkpoint_compacts_attached_sequences() {
     let db = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
     let conn = db.connect();
 
     conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))

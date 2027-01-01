@@ -1405,7 +1405,7 @@ fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()>
     let io = Arc::new(QueuedIo::new_with_io(Arc::new(PlatformIO::new()?)));
     let main_path = dir.path().join("main.db");
     let main_path = main_path.to_str().context("non-UTF-8 temp path")?;
-    let aux_path = dir.path().join("aux.db");
+    let aux_path = dir.path().join("attached.db");
     let aux_path = aux_path.to_str().context("non-UTF-8 temp path")?;
     let connect = |db: &Arc<Database>| db.connect(ConnectOpts::new(SessionRole::Superuser));
 

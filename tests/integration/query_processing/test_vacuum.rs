@@ -7381,7 +7381,7 @@ fn test_vacuum_into_encryption_checks_opt_in_before_key() -> anyhow::Result<()> 
 fn test_vacuum_into_encrypts_plaintext_attached_source(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     let dir = TempDir::new()?;
-    let aux_path = dir.path().join("aux.db");
+    let aux_path = dir.path().join("attached.db");
     conn.execute(format!(
         "ATTACH '{}' AS aux",
         escape_sqlite_string_literal(aux_path.to_str().unwrap())

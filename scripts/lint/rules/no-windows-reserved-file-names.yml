@@ -1,0 +1,26 @@
+# Refuses a file name that Windows reserves for a device, such as aux.db.
+# Windows 10 opens the device \\.\aux in place of the file, also when the name
+# has an extension. Windows Server 2025, which CI uses, accepts such a name, so
+# the tests do not find it.
+# The rule cannot tell Path::join from the join of a slice. For a join that does
+# not make a path, write `// ast-grep-ignore: no-windows-reserved-file-names`.
+id: no-windows-reserved-file-names
+language: rust
+severity: error
+message: "Give this file another name, such as `attached.db`. Windows 10 opens a device, not a file, when the name is aux, con, nul, prn, com1 to com9 or lpt1 to lpt9, with or without an extension."
+rule:
+  kind: string_literal
+  regex: (?i)^"([^"]*[/\\])?(aux|con|nul|prn|com[1-9]|lpt[1-9])(\.[^"/\\]*)?"$
+  inside:
+    kind: arguments
+    inside:
+      kind: call_expression
+      has:
+        field: function
+        any:
+          - kind: field_expression
+            has:
+              field: field
+              regex: ^(join|path_of|with_file_name)$
+          - kind: identifier
+            regex: ^path_of$

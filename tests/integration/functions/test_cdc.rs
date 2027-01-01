@@ -468,7 +468,7 @@ fn test_cdc_insert_into_attached_table() {
         .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
         .build();
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
     let conn = db.connect_limbo();
     conn.execute("PRAGMA capture_data_changes_conn('full')")
         .unwrap();

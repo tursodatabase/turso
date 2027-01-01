@@ -1320,10 +1320,10 @@ mod tests {
 
     #[test]
     fn test_error_functions() {
-        assert_eq!(
-            get_generic_limboerror_from_os_err(5).to_string(),
-            String::from("Internal error: Windows Error: [5]Access is denied.\r\n")
-        );
+        // Windows writes the text after the code in the language of the system.
+        let message = get_generic_limboerror_from_os_err(5).to_string();
+        let text = message.strip_prefix("Internal error: Windows Error: [5]");
+        assert!(text.is_some_and(|text| !text.is_empty()), "{message}");
     }
 
     #[test]
