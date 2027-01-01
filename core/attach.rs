@@ -204,6 +204,7 @@ pub enum AttachDatabaseState {
     Bootstrap(Box<AttachDatabaseBootstrapState>),
     Publish {
         alias: String,
+        modes: Arc<crate::database::AttachedJournalModes>,
         db: Arc<Database>,
         pager: Arc<Pager>,
     },
@@ -213,6 +214,7 @@ pub enum AttachDatabaseState {
 #[cfg(feature = "fs")]
 pub struct AttachDatabaseInitState {
     alias: String,
+    modes: Arc<crate::database::AttachedJournalModes>,
     reserved_space: Option<u8>,
     db: Arc<Database>,
     attached_is_fresh: bool,
@@ -223,6 +225,7 @@ pub struct AttachDatabaseInitState {
 #[cfg(feature = "fs")]
 pub struct AttachDatabaseBootstrapState {
     alias: String,
+    modes: Arc<crate::database::AttachedJournalModes>,
     db: Arc<Database>,
     pager: Arc<Pager>,
     encryption_key: Option<EncryptionKey>,
@@ -233,8 +236,10 @@ pub struct AttachDatabaseBootstrapState {
 #[cfg(feature = "fs")]
 impl Drop for AttachDatabaseState {
     fn drop(&mut self) {
-        if let Self::Init(init) = self {
-            init.init_st.cancel();
+        match self {
+            Self::Init(init) => init.init_st.cancel(),
+            Self::Bootstrap(bootstrap) => bootstrap.bootstrap_st.rollback_metadata_transaction(),
+            _ => {}
         }
     }
 }
@@ -492,6 +497,10 @@ impl Connection {
                         self.db.dialect(),
                         self.get_page_size(),
                     )?;
+                    let modes = Arc::new(crate::database::AttachedJournalModes {
+                        _main: self.db.pin_journal_mode()?,
+                        _attached: db.pin_journal_mode()?,
+                    });
                     let attached_is_fresh = !db.initialized();
                     if !is_memory_db {
                         Self::validate_attach_target(&db, attached_is_fresh, alias)?;
@@ -504,6 +513,7 @@ impl Connection {
 
                     *state = AttachDatabaseState::Init(Box::new(AttachDatabaseInitState {
                         alias: alias.to_string(),
+                        modes,
                         reserved_space,
                         db,
                         attached_is_fresh,
@@ -522,6 +532,7 @@ impl Connection {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;
                         *state = AttachDatabaseState::Publish {
                             alias: init.alias.clone(),
+                            modes: init.modes.clone(),
                             db: init.db.clone(),
                             pager,
                         };
@@ -551,6 +562,7 @@ impl Connection {
                         *state = AttachDatabaseState::Bootstrap(Box::new(
                             AttachDatabaseBootstrapState {
                                 alias: init.alias.clone(),
+                                modes: init.modes.clone(),
                                 db: init.db.clone(),
                                 pager,
                                 encryption_key: init.encryption_key.take(),
@@ -561,6 +573,7 @@ impl Connection {
                     } else {
                         *state = AttachDatabaseState::Publish {
                             alias: init.alias.clone(),
+                            modes: init.modes.clone(),
                             db: init.db.clone(),
                             pager,
                         };
@@ -602,11 +615,17 @@ impl Connection {
 
                     *state = AttachDatabaseState::Publish {
                         alias: bootstrap.alias.clone(),
+                        modes: bootstrap.modes.clone(),
                         db: bootstrap.db.clone(),
                         pager: bootstrap.pager.clone(),
                     };
                 }
-                AttachDatabaseState::Publish { alias, db, pager } => {
+                AttachDatabaseState::Publish {
+                    alias,
+                    db,
+                    pager,
+                    modes,
+                } => {
                     // Another statement on this connection can attach the same
                     // alias while this one waits for I/O after the check in
                     // `Start`, so check again before publishing.
@@ -617,10 +636,11 @@ impl Connection {
                         .into());
                     }
                     self.has_non_main_pagers.store(true, Ordering::Release);
-                    let database_id = self
-                        .attached_databases
-                        .write()
-                        .insert(db.clone(), pager.clone());
+                    let database_id = self.attached_databases.write().insert(
+                        db.clone(),
+                        pager.clone(),
+                        modes.clone(),
+                    );
                     self.add_qualifier(crate::Qualifier::database(alias, database_id));
                     *state = AttachDatabaseState::Done;
                     return Ok(IOResult::Done(()));

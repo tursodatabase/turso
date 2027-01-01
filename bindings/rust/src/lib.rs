@@ -112,6 +112,8 @@ pub enum Error {
     NotAdb(String),
     #[error("{0}")]
     Corrupt(String),
+    #[error("{0}")]
+    JournalModeUncertain(String),
     #[error("I/O error ({1}): {0}")]
     IoError(std::io::ErrorKind, &'static str),
     /// A value has the wrong type for the operation (SQLITE_MISMATCH), for
@@ -157,6 +159,9 @@ impl From<turso_sdk_kit::rsapi::TursoError> for Error {
             turso_sdk_kit::rsapi::TursoError::DatabaseFull(err) => Error::DatabaseFull(err),
             turso_sdk_kit::rsapi::TursoError::NotAdb(err) => Error::NotAdb(err),
             turso_sdk_kit::rsapi::TursoError::Corrupt(err) => Error::Corrupt(err),
+            turso_sdk_kit::rsapi::TursoError::JournalModeUncertain(err) => {
+                Error::JournalModeUncertain(err)
+            }
             turso_sdk_kit::rsapi::TursoError::IoError(kind, op) => Error::IoError(kind, op),
             turso_sdk_kit::rsapi::TursoError::Mismatch(err) => Error::Mismatch(err),
         }

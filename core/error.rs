@@ -364,6 +364,8 @@ pub enum LimboError {
     TableLocked,
     #[error("attempt to write a readonly database")]
     ReadOnly,
+    #[error("journal mode is uncertain after an interrupted header change. Drop all statements, connections and database handles for this file, then reopen it")]
+    JournalModeUncertain,
     #[error("Database is busy")]
     Busy,
     /// A transaction-control or savepoint operation, or a second concurrent
@@ -486,6 +488,7 @@ impl LimboError {
             Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
+            Self::JournalModeUncertain => 10,
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
             Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
@@ -871,6 +874,7 @@ impl LimboError {
             | Self::SchemaUpdated
             | Self::SchemaConflict
             | Self::Page1NotAlloc
+            | Self::JournalModeUncertain
             | Self::TxTerminated
             | Self::WriteWriteConflict
             | Self::CommitDependencyAborted
@@ -975,6 +979,7 @@ impl LimboError {
             | Self::SchemaUpdated
             | Self::SchemaConflict
             | Self::Page1NotAlloc
+            | Self::JournalModeUncertain
             | Self::TxTerminated
             | Self::WriteWriteConflict
             | Self::CommitDependencyAborted
