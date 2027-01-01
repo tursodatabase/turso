@@ -224,6 +224,7 @@ fn database_open_with_experimental_multiprocess_wal_rejects_second_default_proce
         .arg("--exact")
         .arg("--nocapture")
         .env("TURSO_MULTIPROCESS_DB_PATH", db_path_str)
+        .env("TURSO_MULTIPROCESS_WAL_PARENT", "1")
         .output()
         .unwrap();
     assert!(
@@ -314,10 +315,17 @@ fn default_locked_db_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let err = Database::open_file(io, db_path.to_str().unwrap(), Arc::new(SqliteDialect))
         .expect_err("default non-multiprocess open should stay DB-file locked across processes");
-    assert!(
-        matches!(err, LimboError::LockingError(_)),
-        "expected LockingError from second default open, got {err:?}"
-    );
+    if std::env::var_os("TURSO_MULTIPROCESS_WAL_PARENT").is_none() {
+        assert!(
+            matches!(err, LimboError::Busy),
+            "expected Busy, got {err:?}"
+        );
+    } else {
+        assert!(
+            matches!(err, LimboError::LockingError(_)),
+            "expected LockingError from second default open, got {err:?}"
+        );
+    }
 }
 
 #[test]
