@@ -1,8 +1,8 @@
 //! The driver. Cargo runs it in place of `rustc` for the crates of the
 //! workspace. It compiles a crate as `rustc` does. It also writes the facts of
-//! the crate next to the `.rmeta` file: the modules, the items, the uses of
-//! items, the bounds that the signatures of items give, and the names in the
-//! code of the crate that the build does not compile.
+//! the crate next to the `.rmeta` file: the modules, the items, the structs,
+//! the uses of items, the bounds that the signatures of items give, and the
+//! names in the code of the crate that the build does not compile.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ use rustc_session::lint::builtin::DEAD_CODE;
 use rustc_session::lint::Level as LintLevel;
 use rustc_span::{sym, FileName, Span};
 
-use crate::facts::{Bound, Crate, Facts, Item, Key, Marker, Module, Use, Vis};
+use crate::facts::{Bound, Crate, Facts, Item, Key, Marker, Module, Struct, Use, Vis};
 
 /// The command sets this variable to the workspace root. Without it, the
 /// driver only compiles.
@@ -67,6 +67,9 @@ struct Collector {
     modules: Vec<LocalDefId>,
     /// The trait `impl` blocks.
     trait_impls: Vec<LocalDefId>,
+    structs: Vec<LocalDefId>,
+    /// The structs that have methods.
+    with_methods: FxHashSet<LocalDefId>,
 }
 
 /// How a use counts for the `dead_code` lint of `rustc`.
@@ -83,6 +86,7 @@ rustc_session::impl_lint_pass!(Collector => []);
 impl Collector {
     fn new(root: PathBuf) -> Self {
         let (items, members, uses, reexports, modules, trait_impls) = Default::default();
+        let (structs, with_methods) = Default::default();
         Collector {
             root,
             items,
@@ -91,6 +95,8 @@ impl Collector {
             reexports,
             modules,
             trait_impls,
+            structs,
+            with_methods,
         }
     }
 }
@@ -229,7 +235,7 @@ impl<'tcx> LateLintPass<'tcx> for Collector {
         self.modules.push(hir_id.owner.def_id);
     }
 
-    fn check_item(&mut self, _: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
         let def_id = item.owner_id.def_id;
         match item.kind {
             hir::ItemKind::Use(path, hir::UseKind::Single(_)) => {
@@ -245,6 +251,12 @@ impl<'tcx> LateLintPass<'tcx> for Collector {
                 if impl_.of_trait.is_some() {
                     self.trait_impls.push(def_id);
                 }
+                self.with_methods
+                    .extend(struct_with_methods(cx.tcx, def_id));
+            }
+            hir::ItemKind::Struct(..) => {
+                self.structs.push(def_id);
+                self.items.push((def_id, item.vis_span));
             }
             hir::ItemKind::Use(..)
             | hir::ItemKind::ExternCrate(..)
@@ -370,6 +382,30 @@ impl Collector {
             }
         }
     }
+}
+
+/// The struct of this crate that gets a method from the `impl` block. A method
+/// is a function of the block, with or without `self`. A trait `impl` block
+/// that a derive wrote gives no methods: the author of the struct did not
+/// write its functions.
+fn struct_with_methods(tcx: TyCtxt<'_>, impl_id: LocalDefId) -> Option<LocalDefId> {
+    let ty::Adt(adt, _) = tcx.type_of(impl_id).instantiate_identity().kind() else {
+        return None;
+    };
+    if !adt.is_struct() {
+        return None;
+    }
+    let derived = tcx.impl_trait_ref(impl_id).is_some()
+        && (tcx.is_automatically_derived(impl_id.to_def_id())
+            || tcx.def_span(impl_id).in_derive_expansion());
+    let has_function = tcx
+        .associated_items(impl_id)
+        .in_definition_order()
+        .any(|item| matches!(item.kind, ty::AssocKind::Fn { .. }));
+    if derived || !has_function {
+        return None;
+    }
+    adt.did().as_local()
 }
 
 /// Returns true if the path at `hir_id` is in a pattern. The types in the
@@ -558,8 +594,14 @@ impl<'tcx, 'a> Writer<'tcx, 'a> {
                     });
                 }
             }
+            // The struct rule also checks the private fields of a struct.
+            let is_struct_field = tcx.def_kind(def_id) == DefKind::Field
+                && container.is_some_and(|container| tcx.def_kind(container) == DefKind::Struct);
             // Rust requires `pub` on a proc macro function.
-            if vis_span.is_empty() || vis_span.from_expansion() || is_proc_macro(tcx, def_id) {
+            if vis_span.is_empty() && !is_struct_field
+                || vis_span.from_expansion()
+                || is_proc_macro(tcx, def_id)
+            {
                 continue;
             }
             let (Some(home), Some(vis)) = (
@@ -661,6 +703,46 @@ impl<'tcx, 'a> Writer<'tcx, 'a> {
                 inherited: true,
             };
             facts.items.insert(key, item);
+        }
+
+        for &def_id in &collector.structs {
+            let did = def_id.to_def_id();
+            let head = tcx.def_span(did);
+            let fields = &tcx.adt_def(did).non_enum_variant().fields;
+            if head.from_expansion() || fields.is_empty() {
+                continue;
+            }
+            let (Some(key), Some(vis)) = (self.key(did), self.vis(tcx.visibility(did))) else {
+                continue;
+            };
+            // A field with the visibility of the struct has the reach of the
+            // struct. `rustc` warns if a type of the field has less visibility
+            // than this reach: the `private_interfaces` lint.
+            let reach = effective
+                .effective_vis(def_id)
+                .map_or(tcx.visibility(did), |vis| {
+                    vis.at_level(Level::Reachable).to_def_id()
+                });
+            let is_hidden =
+                |used: DefId| used.is_local() && !tcx.visibility(used).is_at_least(reach, tcx);
+            let mut strukt = Struct {
+                vis,
+                head_lines: lines(tcx, head),
+                has_methods: collector.with_methods.contains(&def_id),
+                fields: Default::default(),
+                hidden_types: Default::default(),
+            };
+            for field in fields {
+                let Some(field_key) = self.key(field.did) else {
+                    continue;
+                };
+                let types = interface(tcx, field.did.expect_local());
+                if types.into_iter().any(is_hidden) {
+                    strukt.hidden_types.insert(field_key.clone());
+                }
+                strukt.fields.insert(field_key);
+            }
+            facts.structs.insert(key, strukt);
         }
 
         for &impl_id in &collector.trait_impls {

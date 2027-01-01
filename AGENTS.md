@@ -104,6 +104,12 @@ A release build takes several times longer than a debug build and doubles the si
   `#[derive(turso_macros::KeepVisibility)]` on its struct. `scripts/lint/visibility.sh`
   checks this rule, and `scripts/lint/visibility.sh --fix` changes the visibilities. It does
   not check a generated file, which starts with `// @generated`.
+- The fields of a struct do not follow the rule above. If the struct has methods, its fields
+  are private. If the struct has no methods, its fields have the visibility of the struct.
+  A method is a function in an `impl` block of the struct, also in a trait `impl` block,
+  but not in one that a derive wrote. A field with `keep_visibility` is the exception.
+  `scripts/lint/visibility.sh` gives a warning for a new or changed field that breaks this
+  rule, and `--fix` changes the visibilities that it can.
 - Before you open a pull request, run `scripts/new-definitions.sh`. For each new
   definition, search for an existing function or type that does the same job, and use it
   instead. Inline a new function that has one caller if its name does not make the

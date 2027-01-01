@@ -13,6 +13,12 @@
 //! reachable. This is also true for the variants, the fields of variants and
 //! the methods of traits, which have the visibility of their container.
 //!
+//! The struct rule gives the visibility of the fields of a struct, and not
+//! their uses. The fields of a struct that has methods are private: only the
+//! methods read and change the state of the struct. The fields of a struct
+//! that has no methods have the visibility of the struct: the struct is only
+//! data. A field with `keep_visibility` is the exception.
+//!
 //! The builds do not compile all code: for example code for other platforms,
 //! doctests, exported macros, and packages that the cargo arguments exclude.
 //! The tool knows only the names in this code. It does not report an item
@@ -22,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diff::Changed;
-use crate::facts::{Bound, Facts, Item, Key, Module, Vis};
+use crate::facts::{Bound, Facts, Item, Key, Module, Struct, Vis};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Finding {
@@ -32,8 +38,48 @@ pub(crate) enum Finding {
     /// The item has more visibility than its uses need, but with a lower
     /// visibility, `rustc` reports it as unused.
     Unused { item: Key, usage: Usage },
-    /// The item has `keep_visibility`, but its uses need its visibility.
-    UnusedMarker { item: Key, needed: String },
+    /// The item has `keep_visibility`, but it has the visibility `needed`
+    /// also without the attribute. `needed` is empty for a private field.
+    /// `struct_rule` is true if the struct rule gives this visibility, and
+    /// false if the uses of the item need it.
+    UnusedMarker {
+        item: Key,
+        needed: String,
+        struct_rule: bool,
+    },
+    /// The field is not private, but its struct has methods. Code in other
+    /// modules uses the field, so the tool cannot make it private.
+    Private { item: Key },
+    /// The struct of the field has no methods, but the field does not have
+    /// the visibility of the struct: `new`, which is empty for a private
+    /// struct. `fixable` is false if a type of the field has less visibility
+    /// than the struct.
+    LikeStruct {
+        item: Key,
+        new: String,
+        fixable: bool,
+    },
+}
+
+impl Finding {
+    pub(crate) fn item(&self) -> &Key {
+        let (Finding::Narrow { item, .. }
+        | Finding::Unused { item, .. }
+        | Finding::UnusedMarker { item, .. }
+        | Finding::Private { item }
+        | Finding::LikeStruct { item, .. }) = self;
+        item
+    }
+
+    /// Returns true if only the struct rule gives the finding. The lowest
+    /// visibility that the uses need does not give it.
+    pub(crate) fn is_struct_rule(&self) -> bool {
+        match self {
+            Finding::Private { .. } | Finding::LikeStruct { .. } => true,
+            Finding::UnusedMarker { struct_rule, .. } => *struct_rule,
+            Finding::Narrow { .. } | Finding::Unused { .. } => false,
+        }
+    }
 }
 
 /// How much the code uses an item, for the `dead_code` lint of `rustc`. Each
@@ -50,69 +96,179 @@ pub(crate) enum Usage {
     Used,
 }
 
-/// Finds the changed items that have more visibility than their uses need, and
-/// the changed `keep_visibility` attributes that have no effect.
+/// Finds the changed items that have more visibility than their uses need, the
+/// changed fields that break the struct rule, and the changed `keep_visibility`
+/// attributes that have no effect.
 pub(crate) fn find(facts: &Facts, changed: &Changed) -> Vec<Finding> {
     let tree = Tree {
         modules: &facts.modules,
     };
     let usages = usages(facts, &tree);
     let unknown = unknown_items(facts, &tree);
+    let structs = structs_of_fields(facts);
     // The tool does not change the visibility of an item that has the
-    // visibility of its container.
+    // visibility of its container. A change to the declaration of a struct
+    // can change the visibility that its fields must have.
     let changed: BTreeMap<&Key, &Item> = facts
         .items
         .iter()
-        .filter(|(_, item)| !item.inherited && is_changed(item, changed))
+        .filter(|(key, item)| {
+            let struct_changed = structs
+                .get(key)
+                .is_some_and(|(_, strukt)| changed.touches(&item.file, strukt.head_lines));
+            !item.inherited && (is_changed(item, changed) || struct_changed)
+        })
         .collect();
+    let used = used_visibilities(facts, &tree, &changed);
     // The tool lowers the visibility of an item only if `rustc` counts a use
-    // of the item.
+    // of the item. It lowers the visibility of a field of a struct only to
+    // private, and only if the struct has methods.
     let narrowed: BTreeSet<&Key> = changed
         .iter()
         .filter(|(&key, item)| {
-            item.marker.is_none() && !unknown.contains(key) && usages[key] == Usage::Used
+            item.marker.is_none()
+                && !unknown.contains(key)
+                && usages[key] == Usage::Used
+                && structs.get(key).is_none_or(|(_, strukt)| {
+                    strukt.has_methods && used[key] == Vis::In(item.home.clone())
+                })
         })
         .map(|(&key, _)| key)
         .collect();
     let holders = holder_bounds(facts, &tree, &usages, &unknown);
-    let needed = needed_visibilities(facts, &tree, &changed, &narrowed, &holders);
+    let needed = needed_visibilities(facts, &tree, used, &narrowed, &holders);
     let mut findings = Vec::new();
     for (&key, item) in &changed {
-        let needed = &needed[key];
-        let narrower = tree.is_narrower(needed, &item.vis);
-        let item_key = key.clone();
-        match (&item.marker, narrower) {
-            (Some(_), false) => {
-                let needed = tree.text(&item.home, &item.vis);
-                findings.push(Finding::UnusedMarker {
-                    item: item_key,
-                    needed,
-                });
+        let lowest = Lowest {
+            needed: &needed[key],
+            unknown: unknown.contains(key),
+            narrowed: narrowed.contains(key),
+            usage: usages[key],
+        };
+        let finding = match structs.get(key) {
+            Some(&(struct_key, strukt)) => {
+                // The fields get the visibility that the tool gives to the
+                // struct.
+                let struct_vis = match needed.get(struct_key) {
+                    Some(needed)
+                        if narrowed.contains(struct_key)
+                            && tree.is_narrower(needed, &strukt.vis) =>
+                    {
+                        needed
+                    }
+                    _ => &strukt.vis,
+                };
+                field_finding(&tree, key, item, strukt, struct_vis, &lowest)
             }
-            (None, true) if unknown.contains(key) => {}
-            (None, true) if narrowed.contains(key) => {
-                let new = tree.text(&item.home, needed);
-                findings.push(Finding::Narrow {
-                    item: item_key,
-                    new,
-                });
-            }
-            (None, true) => findings.push(Finding::Unused {
-                item: item_key,
-                usage: usages[key],
-            }),
-            (Some(_), true) | (None, false) => {}
-        }
+            None => item_finding(&tree, key, item, &lowest),
+        };
+        findings.extend(finding);
     }
     // In the order of the source.
     findings.sort_by_key(|finding| {
-        let (Finding::Narrow { item, .. }
-        | Finding::Unused { item, .. }
-        | Finding::UnusedMarker { item, .. }) = finding;
-        let item = &facts.items[item];
+        let item = &facts.items[finding.item()];
         (item.file.clone(), item.vis_bytes.0)
     });
     findings
+}
+
+/// What the lowest-visibility rule knows about a changed item.
+struct Lowest<'a> {
+    /// The visibility that the uses and the bounds of the item need.
+    needed: &'a Vis,
+    /// True if code that the builds do not compile can use the item.
+    unknown: bool,
+    /// True if the tool can lower the visibility of the item.
+    narrowed: bool,
+    usage: Usage,
+}
+
+/// The finding for a field of a struct. `struct_vis` is the visibility of the
+/// struct after the changes of the tool.
+fn field_finding(
+    tree: &Tree<'_>,
+    key: &Key,
+    item: &Item,
+    strukt: &Struct,
+    struct_vis: &Vis,
+    lowest: &Lowest<'_>,
+) -> Option<Finding> {
+    let private = Vis::In(item.home.clone());
+    let wanted = if strukt.has_methods {
+        &private
+    } else {
+        struct_vis
+    };
+    let item_key = key.clone();
+    if item.vis == *wanted {
+        let needed = tree.text(&item.home, wanted);
+        return item.marker.as_ref().map(|_| Finding::UnusedMarker {
+            item: item_key,
+            needed,
+            struct_rule: true,
+        });
+    }
+    if item.marker.is_some() {
+        return None;
+    }
+    if !strukt.has_methods {
+        // A lower visibility of the field does not change its reach, because
+        // the struct limits the reach.
+        let fixable = tree.is_narrower(wanted, &item.vis) || !strukt.hidden_types.contains(key);
+        let new = tree.text(&item.home, wanted);
+        return Some(Finding::LikeStruct {
+            item: item_key,
+            new,
+            fixable,
+        });
+    }
+    // Only uses give a visibility to a field, so `needed` has all code that
+    // the builds compile.
+    if *lowest.needed == private && !lowest.unknown {
+        return item_finding(tree, key, item, lowest);
+    }
+    Some(Finding::Private { item: item_key })
+}
+
+/// The finding for an item that needs the lowest visibility of its uses.
+fn item_finding(tree: &Tree<'_>, key: &Key, item: &Item, lowest: &Lowest<'_>) -> Option<Finding> {
+    let narrower = tree.is_narrower(lowest.needed, &item.vis);
+    let item_key = key.clone();
+    match (&item.marker, narrower) {
+        (Some(_), false) => {
+            let needed = tree.text(&item.home, &item.vis);
+            Some(Finding::UnusedMarker {
+                item: item_key,
+                needed,
+                struct_rule: false,
+            })
+        }
+        (None, true) if lowest.unknown => None,
+        (None, true) if lowest.narrowed => {
+            let new = tree.text(&item.home, lowest.needed);
+            Some(Finding::Narrow {
+                item: item_key,
+                new,
+            })
+        }
+        (None, true) => Some(Finding::Unused {
+            item: item_key,
+            usage: lowest.usage,
+        }),
+        (Some(_), true) | (None, false) => None,
+    }
+}
+
+/// The struct of each field that the struct rule checks, with the key of the
+/// struct.
+fn structs_of_fields(facts: &Facts) -> BTreeMap<&Key, (&Key, &Struct)> {
+    let mut structs = BTreeMap::new();
+    for (key, strukt) in &facts.structs {
+        for field in &strukt.fields {
+            structs.insert(field, (key, strukt));
+        }
+    }
+    structs
 }
 
 /// The usage of each item. A use in a test of the crate does not count if a
@@ -240,24 +396,35 @@ fn is_changed(item: &Item, changed: &Changed) -> bool {
             .is_some_and(|marker| changed.touches(&item.file, marker.lines))
 }
 
-/// The visibility that each changed item needs. A bound from the signature of
-/// an item that the tool narrows depends on the new visibility of that item.
-fn needed_visibilities<'a>(
+/// The visibility that the uses of each changed item need.
+fn used_visibilities<'a>(
     facts: &Facts,
     tree: &Tree<'_>,
     changed: &BTreeMap<&'a Key, &'a Item>,
-    narrowed: &BTreeSet<&Key>,
-    holders: &BTreeSet<Bound>,
 ) -> BTreeMap<&'a Key, Vis> {
-    let mut needed: BTreeMap<&Key, Vis> = changed
+    let mut used: BTreeMap<&Key, Vis> = changed
         .iter()
         .map(|(&key, item)| (key, Vis::In(item.home.clone())))
         .collect();
     for u in &facts.uses {
-        if let Some(vis) = needed.get_mut(&u.item) {
+        if let Some(vis) = used.get_mut(&u.item) {
             *vis = tree.wider(vis, &Vis::In(u.module.clone()));
         }
     }
+    used
+}
+
+/// The visibility that each changed item needs: the visibility that its uses
+/// need, `used`, made wider by the bounds. A bound from the signature of an
+/// item that the tool narrows depends on the new visibility of that item.
+fn needed_visibilities<'a>(
+    facts: &Facts,
+    tree: &Tree<'_>,
+    used: BTreeMap<&'a Key, Vis>,
+    narrowed: &BTreeSet<&Key>,
+    holders: &BTreeSet<Bound>,
+) -> BTreeMap<&'a Key, Vis> {
+    let mut needed = used;
     // Visibilities only become wider, so this loop ends.
     loop {
         let mut again = false;
@@ -384,7 +551,7 @@ impl Tree<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::{Crate, Marker, Use};
+    use crate::facts::{Crate, Marker, Struct, Use};
 
     /// A crate `a` with the modules `a::m` and `a::m::n`, and a crate `b`.
     fn facts() -> Facts {
@@ -469,6 +636,51 @@ mod tests {
         Finding::Unused {
             item: item.to_string(),
             usage,
+        }
+    }
+
+    /// Adds a struct in the module `a::m` at line 1, and its fields. A field
+    /// has the visibility `vis`, and code in the module `module` reads it.
+    fn add_struct(
+        facts: &mut Facts,
+        key: &str,
+        vis: Vis,
+        has_methods: bool,
+        fields: &[(&str, Vis, &str)],
+    ) {
+        for (field, field_vis, module) in fields {
+            add_item(facts, field, "a::m", field_vis.clone(), 2);
+            facts.items.get_mut(*field).unwrap().container = Some(key.to_string());
+            add_use(facts, field, module);
+        }
+        let strukt = Struct {
+            vis,
+            head_lines: (1, 1),
+            has_methods,
+            fields: fields.iter().map(|(field, ..)| field.to_string()).collect(),
+            hidden_types: BTreeSet::new(),
+        };
+        facts.structs.insert(key.to_string(), strukt);
+    }
+
+    fn add_marker(facts: &mut Facts, item: &str) {
+        facts.items.get_mut(item).unwrap().marker = Some(Marker {
+            bytes: (0, 1),
+            lines: (900, 900),
+        });
+    }
+
+    fn private(item: &str) -> Finding {
+        Finding::Private {
+            item: item.to_string(),
+        }
+    }
+
+    fn like_struct(item: &str, new: &str, fixable: bool) -> Finding {
+        Finding::LikeStruct {
+            item: item.to_string(),
+            new: new.to_string(),
+            fixable,
         }
     }
 
@@ -582,6 +794,7 @@ mod tests {
         let expected = vec![Finding::UnusedMarker {
             item: "needed".into(),
             needed: "pub".into(),
+            struct_rule: false,
         }];
         assert_eq!(find(&facts, &all_lines()), expected);
         // A change to the marker line alone also checks the item.
@@ -689,6 +902,163 @@ mod tests {
         );
         facts.items.get_mut("kept").unwrap().vis = Vis::Public;
         assert_eq!(find(&facts, &all_lines()), vec![]);
+    }
+
+    #[test]
+    fn makes_the_fields_of_a_struct_with_methods_private() {
+        let mut facts = facts();
+        let fields = [
+            ("crate", in_("a"), "a"),
+            ("deep", Vis::Public, "a::m::n"),
+            ("kept", Vis::Public, "b"),
+            ("kept private", in_("a::m"), "a::m"),
+            ("local", Vis::Public, "a::m"),
+            ("other crate", Vis::Public, "b"),
+            ("private", in_("a::m"), "a::m"),
+            ("unseen", Vis::Public, "a::m"),
+        ];
+        add_struct(&mut facts, "s", Vis::Public, true, &fields);
+        add_marker(&mut facts, "kept");
+        add_marker(&mut facts, "kept private");
+        // Code only writes this field.
+        add_item(&mut facts, "written", "a::m", Vis::Public, 2);
+        facts.items.get_mut("written").unwrap().container = Some("s".into());
+        add_use_in(&mut facts, "written", "a::m", false, false);
+        let strukt = facts.structs.get_mut("s").unwrap();
+        strukt.fields.insert("written".into());
+        // Code that the builds do not compile can use this field in an other
+        // module.
+        let a = Crate {
+            unseen: names(&["unseen"]),
+            ..Crate::default()
+        };
+        facts.crates.insert("a".into(), a);
+        let expected = vec![
+            private("crate"),
+            narrow("deep", ""),
+            Finding::UnusedMarker {
+                item: "kept private".into(),
+                needed: String::new(),
+                struct_rule: true,
+            },
+            narrow("local", ""),
+            private("other crate"),
+            private("unseen"),
+            unused("written", Usage::Written),
+        ];
+        assert_eq!(find(&facts, &all_lines()), expected);
+    }
+
+    #[test]
+    fn gives_the_fields_of_a_struct_without_methods_the_visibility_of_the_struct() {
+        let mut facts = facts();
+        // `rustc` counts a use of each struct that is an item, in a module that
+        // needs its visibility.
+        add_item(&mut facts, "s", "a::m", Vis::Public, 1);
+        add_use(&mut facts, "s", "b");
+        let fields = [
+            ("s crate", in_("a"), "a"),
+            ("s hidden", in_("a::m"), "a::m"),
+            ("s kept", in_("a::m"), "a::m"),
+            ("s kept pub", Vis::Public, "b"),
+            ("s private", in_("a::m"), "a::m"),
+            // The uses need less than `pub`.
+            ("s pub", Vis::Public, "a::m"),
+        ];
+        add_struct(&mut facts, "s", Vis::Public, false, &fields);
+        let strukt = facts.structs.get_mut("s").unwrap();
+        strukt.hidden_types.insert("s hidden".into());
+        add_marker(&mut facts, "s kept");
+        add_marker(&mut facts, "s kept pub");
+
+        add_item(&mut facts, "t", "a::m", in_("a"), 1);
+        add_use(&mut facts, "t", "a");
+        let fields = [
+            ("t crate", in_("a"), "a::m"),
+            ("t private", in_("a::m"), "a::m"),
+            ("t pub", Vis::Public, "a"),
+        ];
+        add_struct(&mut facts, "t", in_("a"), false, &fields);
+        // A lower visibility of the field does not change its reach.
+        let strukt = facts.structs.get_mut("t").unwrap();
+        strukt.hidden_types.insert("t pub".into());
+
+        // A private struct is not an item.
+        let fields = [
+            ("p private", in_("a::m"), "a::m"),
+            ("p pub", Vis::Public, "a::m"),
+        ];
+        add_struct(&mut facts, "p", in_("a::m"), false, &fields);
+
+        // The tool lowers the visibility of this struct.
+        add_item(&mut facts, "u", "a::m", Vis::Public, 1);
+        add_use(&mut facts, "u", "a");
+        add_struct(
+            &mut facts,
+            "u",
+            Vis::Public,
+            false,
+            &[("u pub", Vis::Public, "a")],
+        );
+
+        let expected = vec![
+            like_struct("p pub", "", true),
+            like_struct("s crate", "pub", true),
+            like_struct("s hidden", "pub", false),
+            Finding::UnusedMarker {
+                item: "s kept pub".into(),
+                needed: "pub".into(),
+                struct_rule: true,
+            },
+            like_struct("s private", "pub", true),
+            like_struct("t private", "pub(crate)", true),
+            like_struct("t pub", "pub(crate)", true),
+            narrow("u", "pub(crate)"),
+            like_struct("u pub", "pub(crate)", true),
+        ];
+        assert_eq!(find(&facts, &all_lines()), expected);
+    }
+
+    #[test]
+    fn checks_the_fields_of_a_changed_struct() {
+        let mut facts = facts();
+        add_struct(&mut facts, "s", in_("a::m"), true, &[("f", in_("a"), "a")]);
+        let mut changed = Changed::default();
+        changed.add("a.rs", (1, 1));
+        assert_eq!(find(&facts, &changed), vec![private("f")]);
+        // The branch changed no line of the field or of the head of the struct.
+        facts.structs.get_mut("s").unwrap().head_lines = (5, 5);
+        assert_eq!(find(&facts, &changed), vec![]);
+    }
+
+    #[test]
+    fn keeps_the_types_of_fields_that_keep_their_visibility() {
+        let mut facts = facts();
+        add_item(&mut facts, "s", "a::m", Vis::Public, 1);
+        add_use(&mut facts, "s", "b");
+        // `t` is the type of the field `f`. Only the module of `s` uses `f`
+        // and `t`, but `f` keeps the reach of `s`.
+        add_struct(
+            &mut facts,
+            "s",
+            Vis::Public,
+            false,
+            &[("f", Vis::Public, "a::m")],
+        );
+        add_item(&mut facts, "t", "a::m", Vis::Public, 3);
+        add_use(&mut facts, "t", "a::m");
+        facts.bounds.insert(Bound {
+            item: "t".into(),
+            at_least: Vis::Public,
+            from: Some("f".into()),
+        });
+        assert_eq!(find(&facts, &all_lines()), vec![]);
+        // The methods make `f` private, so `t` can be private too.
+        facts.structs.get_mut("s").unwrap().has_methods = true;
+        assert_eq!(
+            find(&facts, &all_lines()),
+            vec![narrow("f", ""), narrow("t", "")]
+        );
     }
 
     fn names(names: &[&str]) -> BTreeSet<String> {

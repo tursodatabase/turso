@@ -1,6 +1,8 @@
 //! `turso-visibility` finds the items that a branch adds or changes and that
-//! have more visibility than their uses need. `scripts/lint/visibility.sh`
-//! builds and runs it.
+//! have more visibility than their uses need. It also finds the fields that
+//! break the struct rule: the fields of a struct with methods are private, and
+//! the fields of a struct without methods have the visibility of the struct.
+//! `scripts/lint/visibility.sh` builds and runs it.
 //!
 //! The same binary has two roles. The command runs `cargo check` with the
 //! binary as `RUSTC_WORKSPACE_WRAPPER`. In that role, the binary is a driver:

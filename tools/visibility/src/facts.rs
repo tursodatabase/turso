@@ -40,8 +40,8 @@ pub(crate) struct Module {
     pub(crate) name: String,
 }
 
-/// An item or a field that has `pub` in the source, or an item that has the
-/// visibility of its container.
+/// An item or a field that has `pub` in the source, a private field of a
+/// struct, or an item that has the visibility of its container.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Item {
     /// For example "method `Pager::new`".
@@ -55,7 +55,8 @@ pub(crate) struct Item {
     pub(crate) vis: Vis,
     /// The file of the item, relative to the workspace root.
     pub(crate) file: String,
-    /// The byte range of `pub...` in the file.
+    /// The byte range of `pub...` in the file. For a private field, the empty
+    /// range where `pub...` goes.
     pub(crate) vis_bytes: (usize, usize),
     /// The first and the last line of the declaration, without the body and
     /// without the attributes.
@@ -77,6 +78,27 @@ pub(crate) struct Item {
     /// change it. But if the container gets a lower visibility, `rustc` can
     /// report the item as unused.
     pub(crate) inherited: bool,
+}
+
+/// A struct that has fields. The struct rule gives a visibility to its fields:
+/// private if the struct has methods, and the visibility of the struct if it
+/// has no methods.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Struct {
+    pub(crate) vis: Vis,
+    /// The first and the last line of the declaration, without the body and
+    /// without the attributes.
+    pub(crate) head_lines: (usize, usize),
+    /// True if an `impl` block gives the struct a function. A trait `impl`
+    /// block that a derive wrote does not count.
+    pub(crate) has_methods: bool,
+    /// The fields of the struct. Each field is also an item, also if it is
+    /// private.
+    pub(crate) fields: BTreeSet<Key>,
+    /// The fields that have a type with less visibility than the struct. If
+    /// such a field gets the visibility of the struct, `rustc` warns about a
+    /// private type in the interface.
+    pub(crate) hidden_types: BTreeSet<Key>,
 }
 
 /// A `keep_visibility` attribute.
@@ -133,6 +155,8 @@ pub(crate) struct Crate {
 pub(crate) struct Facts {
     pub(crate) modules: BTreeMap<Key, Module>,
     pub(crate) items: BTreeMap<Key, Item>,
+    /// The structs that have fields.
+    pub(crate) structs: BTreeMap<Key, Struct>,
     pub(crate) uses: BTreeSet<Use>,
     pub(crate) bounds: BTreeSet<Bound>,
     /// The crates, by the key of the crate root. The command adds a package
@@ -163,6 +187,21 @@ impl Facts {
                     known.reachable |= item.reachable;
                     known.in_normal_build |= item.in_normal_build;
                     known.always_used |= item.always_used;
+                }
+            }
+        }
+        for (key, strukt) in other.structs {
+            match self.structs.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(strukt);
+                }
+                // The lib build and the test build of a crate both have the
+                // struct. Only the test build has the code with `cfg(test)`.
+                Entry::Occupied(mut entry) => {
+                    let known = entry.get_mut();
+                    known.has_methods |= strukt.has_methods;
+                    known.fields.extend(strukt.fields);
+                    known.hidden_types.extend(strukt.hidden_types);
                 }
             }
         }
@@ -247,6 +286,14 @@ mod tests {
             ..item
         };
         facts.items.insert("a/lib.rs:40".into(), item);
+        let strukt = Struct {
+            vis: Vis::In(root.clone()),
+            head_lines: (3, 3),
+            has_methods: true,
+            fields: ["a/lib.rs:40".to_string()].into(),
+            hidden_types: ["a/lib.rs:40".to_string()].into(),
+        };
+        facts.structs.insert("a/lib.rs:20".into(), strukt);
         let (item, module) = ("a/lib.rs:20".to_string(), root.clone());
         facts.uses.insert(Use {
             item: item.clone(),
@@ -335,6 +382,32 @@ mod tests {
                 ..item
             }
         );
+    }
+
+    #[test]
+    fn merges_a_struct_from_two_builds() {
+        let keys =
+            |keys: &[&str]| -> BTreeSet<Key> { keys.iter().map(|key| key.to_string()).collect() };
+        let lib = Struct {
+            vis: Vis::Public,
+            head_lines: (1, 1),
+            has_methods: false,
+            fields: keys(&["a/lib.rs:20"]),
+            hidden_types: keys(&[]),
+        };
+        let mut facts = Facts::default();
+        facts.structs.insert("a/lib.rs:7".into(), lib.clone());
+        // Only the test build has a field and an `impl` block with `cfg(test)`.
+        let test = Struct {
+            has_methods: true,
+            fields: keys(&["a/lib.rs:20", "a/lib.rs:30"]),
+            hidden_types: keys(&["a/lib.rs:30"]),
+            ..lib.clone()
+        };
+        let mut test_build = Facts::default();
+        test_build.structs.insert("a/lib.rs:7".into(), test.clone());
+        facts.merge(test_build);
+        assert_eq!(facts.structs["a/lib.rs:7"], test);
     }
 
     #[test]

@@ -23,7 +23,8 @@ use crate::names::{add_names, doctest_code};
 #[derive(Default)]
 pub(crate) struct Scan {
     /// The span of each `keep_visibility` attribute, by the start of the
-    /// `pub...` of its item.
+    /// `pub...` of its item. A private field has no `pub...`, so the start of
+    /// the field is the key.
     pub(crate) markers: FxHashMap<BytePos, Span>,
     /// The names in code that `cfg` removes, with and without `cfg(test)`.
     pub(crate) unseen: BTreeSet<String>,
@@ -345,10 +346,9 @@ impl Scanner<'_> {
         }
     }
 
+    /// The attribute macros accept `keep_visibility` on a private field, but
+    /// not on other private items.
     fn add_marker(&mut self, attrs: &[ast::Attribute], vis: &ast::Visibility) {
-        if let ast::VisibilityKind::Inherited = vis.kind {
-            return;
-        }
         let marker = attrs.iter().find(|attr| match &attr.kind {
             ast::AttrKind::Normal(normal) => normal
                 .item

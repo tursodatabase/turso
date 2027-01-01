@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Finds the items that this branch adds or changes and that have more visibility
-# than their uses need. Usage: scripts/lint/visibility.sh [--fix] [--base <commit>] [-- <cargo arguments>]
+# than their uses need. Also finds the fields that break the struct rule: the
+# fields of a struct with methods are private, and the fields of a struct
+# without methods have the visibility of the struct.
+# Usage: scripts/lint/visibility.sh [--fix] [--deny-struct-fields] [--base <commit>] [-- <cargo arguments>]
 # Run it with --help for the details.
 #
 # The tool in tools/visibility links to the compiler, so it needs the rustc-dev

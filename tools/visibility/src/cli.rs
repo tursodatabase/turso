@@ -10,16 +10,27 @@ use crate::facts::Facts;
 use crate::fix::{self, Edit};
 
 const USAGE: &str = "\
-Usage: turso-visibility [--fix] [--base <commit>] [-- <cargo arguments>]
+Usage: turso-visibility [--fix] [--deny-struct-fields] [--base <commit>]
+                        [-- <cargo arguments>]
 
 Finds the items that the working tree adds or changes, compared with <commit>,
 and that have more visibility than their uses need. The default <commit> is
 the merge base of HEAD and origin/main. The command does not check a
 generated file, which is a file whose first line starts with `// @generated`.
 
+The fields of a struct follow the struct rule, and not their uses. The fields
+of a struct that has methods are private. The fields of a struct that has no
+methods have the visibility of the struct. A method is a function in an `impl`
+block of the struct. A trait `impl` block that a derive wrote does not count.
+A field with `keep_visibility` is the exception. A finding of the struct rule
+is only a warning, unless the tool can make the field private.
+
   --fix   Change the visibility of these items. Then run `cargo fmt` and
           `cargo clippy -- --deny=warnings`. If clippy fails, put back the
           old text.
+
+  --deny-struct-fields
+          Fail for each finding of the struct rule.
 
 The cargo arguments select the code to compile. The default is the code that
 the CI clippy job compiles.
@@ -42,8 +53,8 @@ const DEFAULT_CARGO_ARGS: &[&str] = &[
 /// The script that builds and runs the tool. The messages tell the user to run it.
 const SCRIPT: &str = "scripts/lint/visibility.sh";
 
-/// Runs the command, and returns the exit code: 0 if the items have the
-/// lowest visibility, 1 if they do not, and 2 for an error.
+/// Runs the command, and returns the exit code: 0 if no finding fails the
+/// command, 1 if a finding does, and 2 for an error.
 pub(crate) fn run(args: &[String]) -> i32 {
     match Options::parse(args).and_then(|options| execute(&options)) {
         Ok(code) => code,
@@ -57,6 +68,8 @@ pub(crate) fn run(args: &[String]) -> i32 {
 struct Options {
     help: bool,
     fix: bool,
+    /// A finding of the struct rule fails the command.
+    deny_struct_fields: bool,
     base: Option<String>,
     cargo_args: Vec<String>,
 }
@@ -66,6 +79,7 @@ impl Options {
         let mut options = Options {
             help: false,
             fix: false,
+            deny_struct_fields: false,
             base: None,
             cargo_args: Vec::new(),
         };
@@ -73,6 +87,7 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fix" => options.fix = true,
+                "--deny-struct-fields" => options.deny_struct_fields = true,
                 "--base" => {
                     options.base = Some(args.next().ok_or("write a commit after --base")?.clone())
                 }
@@ -111,67 +126,91 @@ fn execute(options: &Options) -> Result<i32, String> {
     let facts = crate::cargo::facts(&root, &options.cargo_args)?;
     let findings = check::find(&facts, &changed);
     if findings.is_empty() {
-        println!("The changed items have the lowest visibility that their uses need.");
+        println!("The changed items have the visibility that the rules give them.");
         return Ok(0);
     }
+    let fails = |finding: &Finding| options.deny_struct_fields || !finding.is_struct_rule();
     for finding in &findings {
-        println!("{}", message(&root, &facts, finding));
+        println!("{}", message(&root, &facts, finding, !fails(finding)));
     }
     let edits: Vec<Edit> = findings
         .iter()
-        .filter_map(|finding| match finding {
-            Finding::Narrow { item, new } => {
-                let item = &facts.items[item];
-                Some(Edit {
-                    file: item.file.clone(),
-                    bytes: item.vis_bytes,
-                    text: new.clone(),
-                })
-            }
-            Finding::Unused { .. } | Finding::UnusedMarker { .. } => None,
-        })
+        .filter_map(|finding| edit(&facts, finding))
         .collect();
-    // The findings that `--fix` does not fix.
-    let others = findings.len() - edits.len();
     if !options.fix {
         if !edits.is_empty() {
             println!("\nTo change the visibility of these items, run `{SCRIPT} --fix`.");
         }
-        return Ok(1);
+        return Ok(findings.iter().any(fails).into());
     }
     if !edits.is_empty() {
         fix_and_verify(&root, &edits, &options.cargo_args)?;
     }
-    if others > 0 {
+    // The findings that `--fix` does not fix.
+    let mut others = findings
+        .iter()
+        .filter(|finding| edit(&facts, finding).is_none())
+        .peekable();
+    if others.peek().is_some() {
         println!("\n`--fix` only changes visibilities. Make the other changes by hand.");
-        return Ok(1);
     }
-    Ok(0)
+    Ok(others.any(fails).into())
 }
 
-fn message(root: &Path, facts: &Facts, finding: &Finding) -> String {
-    match finding {
-        Finding::Narrow { item, new } => {
-            let item = &facts.items[item];
-            let current = std::fs::read_to_string(root.join(&item.file))
-                .ok()
-                .and_then(|text| {
-                    text.get(item.vis_bytes.0..item.vis_bytes.1)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "pub".to_string());
-            let new = if new.is_empty() {
-                "private".to_string()
-            } else {
-                format!("`{new}`")
-            };
-            format!(
-                "{}:{}: {} can be {new}, not `{current}`",
-                item.file, item.head_lines.0, item.desc
-            )
+/// The change that `--fix` makes for a finding.
+fn edit(facts: &Facts, finding: &Finding) -> Option<Edit> {
+    let (item, new) = match finding {
+        Finding::Narrow { item, new }
+        | Finding::LikeStruct {
+            item,
+            new,
+            fixable: true,
+        } => (item, new),
+        Finding::Unused { .. }
+        | Finding::UnusedMarker { .. }
+        | Finding::Private { .. }
+        | Finding::LikeStruct { fixable: false, .. } => return None,
+    };
+    let item = &facts.items[item];
+    // A private field has no `pub...`, so the new visibility goes before the
+    // field.
+    let text = if item.vis_bytes.0 == item.vis_bytes.1 {
+        format!("{new} ")
+    } else {
+        new.clone()
+    };
+    Some(Edit {
+        file: item.file.clone(),
+        bytes: item.vis_bytes,
+        text,
+    })
+}
+
+/// The line that the command prints for a finding. `warning` is true for a
+/// finding that does not fail the command.
+fn message(root: &Path, facts: &Facts, finding: &Finding, warning: bool) -> String {
+    let item = &facts.items[finding.item()];
+    // The source text of a visibility, for a message.
+    let quote = |vis: &str| {
+        if vis.is_empty() {
+            "private".to_string()
+        } else {
+            format!("`{vis}`")
         }
-        Finding::Unused { item, usage } => {
-            let item = &facts.items[item];
+    };
+    let current = || {
+        let text = std::fs::read_to_string(root.join(&item.file)).ok();
+        let vis = text.and_then(|text| {
+            text.get(item.vis_bytes.0..item.vis_bytes.1)
+                .map(str::to_string)
+        });
+        quote(&vis.unwrap_or_else(|| "pub".to_string()))
+    };
+    let text = match finding {
+        Finding::Narrow { new, .. } => {
+            format!("{} can be {}, not {}", item.desc, quote(new), current())
+        }
+        Finding::Unused { usage, .. } => {
             let what = match usage {
                 Usage::None => "is not used. Remove it, or",
                 Usage::Written => "is never read. Remove it, or",
@@ -180,23 +219,46 @@ fn message(root: &Path, facts: &Facts, finding: &Finding) -> String {
                     unreachable!("the tool lowers the visibility of an item that has a use")
                 }
             };
+            format!("{} {what} write `keep_visibility` on it.", item.desc)
+        }
+        Finding::UnusedMarker { needed, .. } => {
+            let why = if needed.is_empty() {
+                "it is private".to_string()
+            } else {
+                format!("it needs `{needed}`")
+            };
             format!(
-                "{}:{}: {} {what} write `keep_visibility` on it.",
-                item.file, item.head_lines.0, item.desc
+                "remove `keep_visibility` from {}: {why} also without it",
+                item.desc
             )
         }
-        Finding::UnusedMarker { item, needed } => {
-            let item = &facts.items[item];
-            let line = item
-                .marker
-                .as_ref()
-                .map_or(item.head_lines.0, |marker| marker.lines.0);
+        Finding::Private { .. } => format!(
+            "{} must be private, not {}, because its struct has methods. \
+             Use a method in the code of other modules, or write `keep_visibility` on the field.",
+            item.desc,
+            current()
+        ),
+        Finding::LikeStruct { new, fixable, .. } => {
+            let how = if *fixable {
+                ""
+            } else {
+                ". A type of the field has less visibility than the struct. \
+                 Give the type the visibility of the struct, or write `keep_visibility` on the field."
+            };
             format!(
-                "{}:{line}: remove `keep_visibility` from {}: it needs `{needed}` also without it",
-                item.file, item.desc
+                "{} must be {}, not {}, because its struct has no methods{how}",
+                item.desc,
+                quote(new),
+                current()
             )
         }
-    }
+    };
+    let line = match (finding, &item.marker) {
+        (Finding::UnusedMarker { .. }, Some(marker)) => marker.lines.0,
+        _ => item.head_lines.0,
+    };
+    let level = if warning { "warning: " } else { "" };
+    format!("{}:{line}: {level}{text}", item.file)
 }
 
 /// Applies the edits, formats the code and runs clippy. If a step fails, puts
