@@ -5,7 +5,9 @@ use turso_core::dialect::Removal;
 use turso_core::schema::{Index, Schema};
 use turso_core::{Connection, LimboError, NamespaceId, Result};
 use turso_pg_catalog::{CatalogTable, PgClass, PgConstraint};
-use turso_pg_parser::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
+use turso_pg_parser::errcodes::{
+    ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_FEATURE_NOT_SUPPORTED,
+};
 
 use crate::attributes::AttrNumber;
 use crate::catalog::class_name;
@@ -68,13 +70,26 @@ pub(crate) fn check_removal(
     }
 }
 
-/// Fails as PostgreSQL's `reportDependentObjects` does for a DROP of `target` without CASCADE,
-/// when pg_depend has a dependent that the statement does not remove too.
+/// Fails as PostgreSQL's `findDependentObjects` does when `target` is an internal part of another
+/// object, such as the sequence of an identity column, and as its `reportDependentObjects` does for
+/// a DROP without CASCADE, when pg_depend has a dependent that the statement does not remove too.
 fn refuse_drop_of_used_object(
     conn: &Connection,
     state: &SchemaState,
     target: Address,
 ) -> Result<()> {
+    if let Some(owner) = state.depends.owner_of_internal_part(target) {
+        if !object_relation(state, owner).is_some_and(|class| is_removed_too(conn, class)) {
+            let target = object_description(conn, state, target)?;
+            let owner = object_description(conn, state, owner)?;
+            return Err(dialect_error(
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop {target} because {owner} requires it"),
+                None,
+                Some(format!("You can drop {owner} instead.")),
+            ));
+        }
+    }
     let mut dependents = state.depends.dependents(&[target]);
     dependents.normal.retain(|(object, _)| {
         !object_relation(state, *object).is_some_and(|class| is_removed_too(conn, class))

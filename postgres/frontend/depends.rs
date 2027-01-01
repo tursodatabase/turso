@@ -527,6 +527,15 @@ impl DependCatalog {
             .map(|row| row.referenced.oid)
     }
 
+    /// The object that `part` is an internal part of. Only a DROP of that object can drop `part`.
+    /// Example: the identity column of a sequence.
+    pub(crate) fn owner_of_internal_part(&self, part: Address) -> Option<Address> {
+        self.rows
+            .iter()
+            .find(|row| row.kind == DependencyKind::Internal && row.dependent == part)
+            .map(|row| row.referenced)
+    }
+
     /// The catalog of `rows`, the rows that [`dependencies_query`] read.
     /// Stored rows are input from disk, so an invalid row is corruption.
     pub(crate) fn from_rows(rows: &[Vec<Value>]) -> Result<Self> {
