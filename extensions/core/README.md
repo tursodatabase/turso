@@ -3,26 +3,17 @@
 The `turso_ext` crate simplifies the creation and registration of libraries meant to extend the functionality of `Turso`, that can be loaded
 like traditional `sqlite3` extensions, but are able to be written in much more ergonomic Rust.
 
-**Attention**
-If you wish to link with extensions dynamically, you will need to coordinate the allocator with each extension you would like to load at runtime by either using `MiMalloc` (the default) or setting your global allocator of choice in `macros/src/ext/mod.rs`. 
+**Allocator**
 
-E.g
-```diff
-#[cfg(not(target_family = "wasm"))]
-#[cfg(not(feature = "static"))]
-#[global_allocator]
-- static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-+ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc
-```
+`tursodb` and a dynamically loaded extension free memory that the other one allocated, such as the
+text that a function returns. For this reason, Turso gives its own allocator to the extension before
+it calls `register_extension`. You do not have to configure anything, and the two can use different
+versions of `mimalloc`.
 
-Then add the allocator to the extension you want to use
+A version of Turso that does not give its allocator, or an extension that was compiled before this
+was added, needs the same version of `mimalloc` and `libmimalloc-sys` on both sides.
 
-```toml
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-tikv-jemallocator = "0.5"
-```
-
-Then you just the compile the dynamic library and extract the necessary `.so/.dylib/.dll` files from `.target` folder. 
+After you compile the extension, the `.so`, `.dylib` or `.dll` file is in the `target` directory.
  
 ---
 

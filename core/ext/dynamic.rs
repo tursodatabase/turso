@@ -7,11 +7,15 @@ use crate::{
 };
 #[cfg(not(target_family = "wasm"))]
 use libloading::{Library, Symbol};
+#[cfg(not(target_family = "wasm"))]
+use std::alloc::Layout;
 use std::{
     ffi::{c_char, CString},
     sync::{Arc, Mutex, OnceLock},
 };
 use turso_ext::{ExtensionApi, ExtensionApiRef, ExtensionEntryPoint, ResultCode, VfsImpl};
+#[cfg(not(target_family = "wasm"))]
+use turso_ext::{HostAllocFns, SetAllocatorFn};
 
 #[cfg(not(target_family = "wasm"))]
 type ExtensionStore = Vec<(Arc<Library>, ExtensionApiRef)>;
@@ -47,6 +51,15 @@ impl Connection {
         let api = Box::new(unsafe { self._build_turso_ext() });
         let lib =
             unsafe { Library::new(path).map_err(|e| LimboError::ExtensionError(e.to_string()))? };
+        // An extension that was compiled before `turso_set_allocator` does not have it.
+        if let Ok(set_allocator) = unsafe { lib.get::<SetAllocatorFn>(b"turso_set_allocator") } {
+            let host = HostAllocFns {
+                alloc: host_alloc,
+                realloc: host_realloc,
+                dealloc: host_dealloc,
+            };
+            unsafe { set_allocator(host) };
+        }
         let entry: Symbol<ExtensionEntryPoint> = unsafe {
             lib.get(b"register_extension")
                 .map_err(|e| LimboError::ExtensionError(e.to_string()))?
@@ -75,6 +88,32 @@ impl Connection {
             ))
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+unsafe extern "C" fn host_alloc(size: usize, align: usize) -> *mut u8 {
+    unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(size, align)) }
+}
+
+#[cfg(not(target_family = "wasm"))]
+unsafe extern "C" fn host_realloc(
+    ptr: *mut u8,
+    size: usize,
+    align: usize,
+    new_size: usize,
+) -> *mut u8 {
+    unsafe {
+        std::alloc::realloc(
+            ptr,
+            Layout::from_size_align_unchecked(size, align),
+            new_size,
+        )
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+unsafe extern "C" fn host_dealloc(ptr: *mut u8, size: usize, align: usize) {
+    unsafe { std::alloc::dealloc(ptr, Layout::from_size_align_unchecked(size, align)) }
 }
 
 #[allow(clippy::arc_with_non_send_sync)]

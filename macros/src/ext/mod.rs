@@ -89,7 +89,15 @@ pub(crate) fn register_extension(input: TokenStream) -> TokenStream {
     #[cfg(not(target_family = "wasm"))]
     #[cfg(not(feature = "static"))]
     #[global_allocator]
-    static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+    static GLOBAL: ::turso_ext::HostAllocator<::mimalloc::MiMalloc> =
+        ::turso_ext::HostAllocator(::mimalloc::MiMalloc);
+
+    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(feature = "static"))]
+    #[no_mangle]
+    pub unsafe extern "C" fn turso_set_allocator(host: ::turso_ext::HostAllocFns) {
+        unsafe { ::turso_ext::install_host_allocator(host) }
+    }
 
             #[cfg(feature = "static")]
             pub unsafe extern "C" fn register_extension_static(api: &mut ::turso_ext::ExtensionApi) -> ::turso_ext::ResultCode {
