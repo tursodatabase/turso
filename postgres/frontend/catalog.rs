@@ -328,7 +328,7 @@ impl Dialect for PostgresDialect {
     ) -> LimboError {
         // FIXME(pg-engine-errors): `sqlstate` falls back to XX000 for some variants. Match
         // on `LimboError` variants once it has no default.
-        if crate::error::sqlstate(cause).starts_with("XX") {
+        if crate::error::sqlstate(cause).as_str().starts_with("XX") {
             return malformed;
         }
         let malformed = match malformed {

@@ -4,10 +4,11 @@
 //! A test gives the arguments of a call as text, as in SQL, and reads the
 //! result as text.
 
-use turso_core::{LimboError, Value};
+use turso_core::Value;
 use turso_pg_catalog::{Oid, PgType};
 
 use super::{Circle, GeoBox, Line, Lseg, Point};
+use crate::error::PgError;
 use crate::functions::call::{oid_function_call, Site};
 use crate::functions::datum;
 use crate::functions::session::FixedSession;
@@ -42,8 +43,10 @@ fn geo_in(session: &FixedSession, symbol: &str, args: &[&str]) -> String {
     match oid_function_call(row.oid, &Site::DIRECT, session, &values) {
         Ok(Value::Null) => "NULL".to_string(),
         Ok(value) => output(session, row.prorettype, &value),
-        Err(LimboError::Dialect(error)) => format!("ERROR {}: {}", error.code, error.message),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(&error);
+            format!("ERROR {}: {}", error.code, error.message)
+        }
     }
 }
 
@@ -130,7 +133,7 @@ fn stack_depth() {
         geo_in(&session, "poly_contain", &[&container, &inside]),
         error
     );
-    let Err(LimboError::Dialect(error)) = oid_function_call(
+    let error = oid_function_call(
         row_of("poly_contain").oid,
         &Site::DIRECT,
         &session,
@@ -138,9 +141,9 @@ fn stack_depth() {
             input(&session, 604, &container),
             input(&session, 604, &inside),
         ],
-    ) else {
-        panic!("the stack is too deep");
-    };
+    )
+    .unwrap_err();
+    let error = PgError::expect(&error);
     assert_eq!(
         error.hint.as_deref(),
         Some(

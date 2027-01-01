@@ -23,6 +23,7 @@ use turso_core::ConnectOpts;
 use turso_core::Connection;
 use turso_core::Database;
 use turso_core::DatabaseOpts;
+use turso_core::DialectErrorType;
 use turso_core::Func;
 use turso_core::IOResult;
 use turso_core::LimboError;
@@ -1952,7 +1953,6 @@ mod typing {
         self, CollationId, ColumnTypes, Datum, DialectType, FunctionId, Literal, Operator,
         OperatorId, TypeId, Typed, ValueType,
     };
-    use turso_core::DialectError;
 
     const UNKNOWN: TypeId = TypeId(705);
     /// Stored as an integer in the range of 4 bytes.
@@ -2099,13 +2099,25 @@ mod typing {
         LimboError::ParseError(message)
     }
 
+    /// An error that the code of this dialect raises.
+    #[derive(Debug)]
+    pub(super) struct TestError {
+        pub(super) code: &'static str,
+        message: String,
+    }
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for TestError {}
+
+    impl DialectErrorType for TestError {}
+
     fn dialect_error(code: &'static str, message: String) -> LimboError {
-        LimboError::Dialect(Box::new(DialectError {
-            code,
-            message,
-            detail: None,
-            hint: None,
-        }))
+        TestError { code, message }.encode()
     }
 
     fn integer(value: i64) -> Value {
@@ -6358,7 +6370,7 @@ fn typer_runs_window_frames_with_offsets() {
             .unwrap();
         match statement.run_collect_rows() {
             Err(LimboError::Dialect(error)) => {
-                assert_eq!(error.message, "wrong frame offset", "{sql}")
+                assert_eq!(error.to_string(), "wrong frame offset", "{sql}")
             }
             other => panic!("{sql}: {other:?}"),
         }
@@ -6481,6 +6493,14 @@ fn typed_error(conn: &Arc<Connection>, sql: &str) -> LimboError {
             .run_collect_rows()
             .expect_err(&format!("{sql} must fail")),
     }
+}
+
+/// The code of `error`, if the code of the test dialect raised it.
+fn dialect_code(error: &LimboError) -> Option<&'static str> {
+    let LimboError::Dialect(error) = error else {
+        return None;
+    };
+    Some(typing::TestError::decode(error).code)
 }
 
 /// Checks that preparing `sql` fails with SQLSTATE 0A000 and a message that has `message`.
@@ -6720,15 +6740,10 @@ fn typer_runs_a_function_as_often_as_its_volatility_says() {
 #[test]
 fn typer_passes_the_errors_of_the_code_on() {
     let (_dialect, _db, conn) = typed_table_db("typer_passes_the_errors_of_the_code_on.db");
-    let check = |sql: &str, code: &str, message: &str| match typed_error(&conn, sql) {
-        LimboError::Dialect(error) => {
-            assert_eq!(
-                (error.code, error.message.as_str()),
-                (code, message),
-                "{sql}"
-            );
-        }
-        other => panic!("{sql}: {other:?}"),
+    let check = |sql: &str, code: &str, message: &str| {
+        let error = typed_error(&conn, sql);
+        assert_eq!(dialect_code(&error), Some(code), "{sql}: {error:?}");
+        assert_eq!(error.to_string(), message, "{sql}");
     };
     check("SELECT fail(a) FROM t", "P0001", "fail(1)");
     check("SELECT a FROM t WHERE fail(a + 1) = 1", "P0001", "fail(2)");
@@ -7625,7 +7640,7 @@ fn typer_tests_the_count_of_limit_and_offset() {
         }
         match statement.run_collect_rows() {
             Err(LimboError::Dialect(error)) => {
-                assert_eq!(error.message, format!("negative {clause}"), "{sql}")
+                assert_eq!(error.to_string(), format!("negative {clause}"), "{sql}")
             }
             other => panic!("{sql}: {other:?}"),
         }
@@ -8609,10 +8624,7 @@ fn typer_passes_the_errors_of_the_comparison_on() {
         "SELECT list(b ORDER BY b) FROM k",
     ] {
         let error = typed_error(&conn, sql);
-        assert!(
-            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-            "{sql}: {error:?}"
-        );
+        assert!(dialect_code(&error) == Some("22000"), "{sql}: {error:?}");
     }
     // The key is compared with no other key.
     assert_eq!(
@@ -8665,10 +8677,7 @@ fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     conn.execute("INSERT INTO big VALUES (600, 600, '!')")
         .unwrap();
     let error = typed_error(&conn, "SELECT n FROM big ORDER BY b");
-    assert!(
-        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-        "{error:?}"
-    );
+    assert!(dialect_code(&error) == Some("22000"), "{error:?}");
 }
 
 /// A type with no order and no equality gets the dialect's error.
@@ -8840,10 +8849,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
         );
         // A comparison function's error is the statement's error.
         let error = typed_error(&conn, "INSERT INTO k VALUES (6, 6, '!')");
-        assert!(
-            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-            "{error:?}"
-        );
+        assert!(dialect_code(&error) == Some("22000"), "{error:?}");
         assert_eq!(
             typed_rows(&conn, "SELECT a, n, b FROM k ORDER BY a"),
             ["2|-2|'c'", "3|NULL|'a'", "4|NULL|'x'", "60|-3|'q'"]
@@ -9064,10 +9070,7 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     );
     // A comparison function's error is the statement's error.
     let error = typed_error(&conn, "SELECT a FROM k WHERE b = '!'");
-    assert!(
-        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-        "{error:?}"
-    );
+    assert!(dialect_code(&error) == Some("22000"), "{error:?}");
 }
 
 /// An MVCC database keeps a key whose comparison is total, and uses the index as a WAL

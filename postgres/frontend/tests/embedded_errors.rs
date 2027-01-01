@@ -2028,7 +2028,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.set_query_timeout_override(Some(Some(std::time::Duration::from_nanos(1))));
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to statement timeout")
     );
 
@@ -2036,7 +2036,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.interrupt();
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to user request")
     );
 }
@@ -2056,7 +2056,7 @@ fn a_write_in_a_read_only_transaction_names_its_command() {
         conn.execute("BEGIN READ ONLY").unwrap();
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (
                 "25006",
                 format!("cannot execute {command} in a read-only transaction").as_str()
@@ -4070,7 +4070,7 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     ] {
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (sqlstate, message),
             "{sql}"
         );

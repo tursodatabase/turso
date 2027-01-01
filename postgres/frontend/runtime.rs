@@ -1945,6 +1945,7 @@ fn type_of_node(typer: &PgTyper, oid: Oid) -> crate::typing::TypeRow {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use std::cmp::Ordering;
 
     use super::*;
@@ -1992,9 +1993,7 @@ mod tests {
             ast::FunctionId(TIMESTAMP_CMP_TIMESTAMPTZ),
         )
         .unwrap_err();
-        let LimboError::Dialect(error) = error else {
-            panic!("{error:?} is not a dialect error");
-        };
+        let error = PgError::expect(&error);
         assert_eq!(error.code, "0A000");
     }
 }

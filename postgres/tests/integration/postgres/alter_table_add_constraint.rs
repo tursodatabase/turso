@@ -193,7 +193,7 @@ fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
     ] {
         let error = conn.execute(sql).unwrap_err();
         assert_eq!(
-            (error.sqlstate, error.constraint_name.as_deref()),
+            (error.sqlstate.as_str(), error.constraint_name.as_deref()),
             (sqlstate, Some(constraint)),
             "{sql}: {}",
             error.message

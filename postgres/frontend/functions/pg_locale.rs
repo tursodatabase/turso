@@ -425,7 +425,7 @@ fn provider_name(provider: Provider) -> &'static str {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use turso_core::LimboError;
+    use crate::error::PgError;
 
     pub(crate) const UCS_BASIC: Oid = 962;
     pub(crate) const PG_C_UTF8: Oid = 811;
@@ -434,11 +434,9 @@ pub(super) mod tests {
     pub(crate) const EN_US: Oid = 12361;
     pub(crate) const UND_X_ICU: Oid = 12362;
 
-    fn error(result: Result<String>) -> (&'static str, String, Option<String>) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message, error.hint),
-            other => panic!("{other:?}"),
-        }
+    fn error(result: Result<String>) -> (String, String, Option<String>) {
+        let error = PgError::expect(&result.unwrap_err()).clone();
+        (error.code.to_string(), error.message, error.hint)
     }
 
     #[test]
@@ -647,7 +645,7 @@ pub(super) mod tests {
         assert_eq!(
             error(str_tolower("A", 0)),
             (
-                "42P22",
+                "42P22".to_string(),
                 "could not determine which collation to use for lower() function".to_string(),
                 Some("Use the COLLATE clause to set the collation explicitly.".to_string())
             )
@@ -669,7 +667,7 @@ pub(super) mod tests {
         assert_eq!(
             error(str_tolower("ABC", EN_US)),
             (
-                "0A000",
+                "0A000".to_string(),
                 "collation \"en_US\" is not supported".to_string(),
                 None
             )
@@ -677,7 +675,7 @@ pub(super) mod tests {
         assert_eq!(
             error(str_tolower("ABC", UND_X_ICU)),
             (
-                "0A000",
+                "0A000".to_string(),
                 "collation \"und-x-icu\" is not supported".to_string(),
                 None
             )
@@ -690,7 +688,7 @@ pub(super) mod tests {
         assert_eq!(
             error(str_tolower("ABC", 99999)),
             (
-                "0A000",
+                "0A000".to_string(),
                 "collation with OID 99999 is not supported".to_string(),
                 None
             )

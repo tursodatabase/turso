@@ -32,9 +32,11 @@ const HEADER: &str = "\
 //! under the name of the C macro that PostgreSQL's source uses for it. To
 //! raise another condition, add its name to
 //! postgres/catalog/raised-errcodes.txt and run postgres/catalog/update.sh.
+
+use crate::SqlState;
 ";
 
-/// The Rust source of one `&str` constant for each error code of
+/// The Rust source of one `SqlState` constant for each error code of
 /// `errcodes.txt` that `raised` lists. Fails on a line of `errcodes.txt` that
 /// is not one of the kinds that the module documentation lists, on a macro
 /// name that two lines give, and on a line of `raised` that is not a macro
@@ -117,7 +119,11 @@ pub fn generate(errcodes: &str, raised: &str) -> Result<String, String> {
         if let Some(title) = title.take() {
             write!(code, "\n// {title}\n").expect("write to a String");
         }
-        writeln!(code, "pub const {name}: &str = \"{sqlstate}\";").expect("write to a String");
+        writeln!(
+            code,
+            "pub const {name}: SqlState = SqlState::new(\"{sqlstate}\");"
+        )
+        .expect("write to a String");
     }
     let missing: Vec<&str> = wanted
         .into_iter()
@@ -170,16 +176,20 @@ mod tests {
         )
         .unwrap();
         assert!(code.contains("// Class 22 - Data Exception\n"));
-        assert!(code.contains("pub const ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE: &str = \"22003\";\n"));
+        assert!(code.contains(
+            "pub const ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE: SqlState = SqlState::new(\"22003\");\n"
+        ));
         assert!(code
-            .contains("pub const ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED: &str = \"2200H\";\n"));
+            .contains("pub const ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED: SqlState = SqlState::new(\"2200H\");\n"));
     }
 
     #[test]
     fn a_code_that_is_not_listed_and_its_empty_class_are_left_out() {
         let code = generate(ERRCODES, "ERRCODE_NOT_NULL_VIOLATION\n").unwrap();
         assert!(code.contains("// Class 23 - Integrity Constraint Violation\n"));
-        assert!(code.contains("pub const ERRCODE_NOT_NULL_VIOLATION: &str = \"23502\";\n"));
+        assert!(code.contains(
+            "pub const ERRCODE_NOT_NULL_VIOLATION: SqlState = SqlState::new(\"23502\");\n"
+        ));
         assert!(!code.contains("Class 22"));
         assert!(!code.contains("ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE"));
     }

@@ -143,6 +143,7 @@ fn name_isequal(arg1: &str, arg2: &str, collid: Oid) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use crate::functions::varlena::testing::*;
 
     #[test]
@@ -509,9 +510,7 @@ mod tests {
     fn an_order_of_the_libc_provider_is_refused() {
         for symbol in ["namelt", "namele", "namegt", "namege", "btnamecmp"] {
             let result = call(symbol, EN_US, &[t("a"), t("B")]);
-            assert!(
-                matches!(result, Err(turso_core::LimboError::Dialect(error)) if error.code == "0A000")
-            );
+            assert_eq!(PgError::expect(&result.unwrap_err()).code, "0A000");
         }
     }
 

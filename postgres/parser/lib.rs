@@ -26,6 +26,7 @@ pub mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
+mod sqlstate;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
@@ -40,6 +41,7 @@ mod type_name;
 pub mod type_stmt;
 
 pub use pg_query_error::PgQueryError;
+pub use sqlstate::SqlState;
 
 mod pg_query_error {
     use crate::pg_query;
@@ -71,7 +73,7 @@ pub enum ParseError {
     /// An error that PostgreSQL reports with this SQLSTATE.
     #[error("{message}")]
     Sqlstate {
-        sqlstate: &'static str,
+        sqlstate: SqlState,
         message: String,
         /// PostgreSQL's HINT field: how to get the same result in a way
         /// that is supported. The message does not repeat it.
@@ -81,7 +83,7 @@ pub enum ParseError {
 
 impl ParseError {
     /// An error that PostgreSQL reports with SQLSTATE `sqlstate`.
-    pub fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
+    fn sqlstate(sqlstate: SqlState, message: impl Into<String>) -> Self {
         Self::Sqlstate {
             sqlstate,
             message: message.into(),
@@ -198,7 +200,7 @@ fn parse_error(error: pg_query::Error) -> ParseError {
                 .iter()
                 .find(|(format, _)| matches_format(format, &message))
                 .map_or(crate::errcodes::ERRCODE_SYNTAX_ERROR, |(_, sqlstate)| {
-                    sqlstate
+                    *sqlstate
                 });
             ParseError::sqlstate(sqlstate, message)
         }
@@ -214,7 +216,7 @@ fn parse_error(error: pg_query::Error) -> ParseError {
 
 /// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
 /// `%s` and `%d` match any text.
-const GRAMMAR_ERRORS: &[(&str, &str)] = {
+const GRAMMAR_ERRORS: &[(&str, SqlState)] = {
     use crate::errcodes::*;
     &[
         ("UNENCRYPTED PASSWORD is no longer supported", ERRCODE_FEATURE_NOT_SUPPORTED),
