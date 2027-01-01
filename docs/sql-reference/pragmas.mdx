@@ -324,6 +324,8 @@ PRAGMA journal_mode = mvcc;
 ```
 
 When MVCC mode is active, you can use `BEGIN CONCURRENT` for optimistic concurrent write transactions. See [Transactions](/docs/sql-reference/statements/transactions#begin-concurrent) for details.
+
+MVCC mode stores its log in a separate file with the extension `.db-log`. If this file cannot be opened, the pragma fails and the database stays in its current mode.
 </Info>
 
 ### auto_vacuum
