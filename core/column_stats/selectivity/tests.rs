@@ -727,3 +727,52 @@ fn estimates_of_an_unknown_value_are_those_of_postgresql() {
         );
     }
 }
+
+/// The estimate of PostgreSQL for `a JOIN b ON a.v = b.v`: the two tables
+/// and the rows of EXPLAIN. `d1`, `d2` and `d6` have a list of the most
+/// common values, and `d3` has none. `d4` and `d5` are texts.
+#[rustfmt::skip]
+const POSTGRESQL_JOIN_ESTIMATES: &[(&str, &str, u64)] = &[
+    ("d1", "d1", 7455000),
+    ("d1", "d2", 2639000),
+    ("d1", "d3", 5000),
+    ("d1", "d6", 1250000),
+    ("d2", "d2", 5409472),
+    ("d2", "d3", 19000),
+    ("d2", "d6", 1795300),
+    ("d3", "d3", 10000),
+    ("d3", "d6", 15000),
+    ("d6", "d6", 1300000),
+    ("d4", "d4", 483899),
+    ("d4", "d5", 49391),
+    ("d5", "d5", 488558),
+];
+
+#[test]
+fn estimates_of_a_join_are_those_of_postgresql() {
+    let tables = tables();
+    let stats_of = |table: &str| &tables.iter().find(|(name, _)| *name == table).unwrap().1;
+    for (left, right, expected) in POSTGRESQL_JOIN_ESTIMATES {
+        let (left_stats, right_stats) = (stats_of(left), stats_of(right));
+        let (left_rows, right_rows) = (left_stats.rows as f64, right_stats.rows as f64);
+        for (selectivity, order) in [
+            (
+                left_stats.join_selectivity(left_rows, right_stats, right_rows),
+                "",
+            ),
+            // The estimate does not depend on the order of the two tables.
+            (
+                right_stats.join_selectivity(right_rows, left_stats, left_rows),
+                " in the other order",
+            ),
+        ] {
+            let estimate = clamp_row_est(left_rows * right_rows * selectivity);
+            // PostgreSQL stores each frequency as a 4-byte float, so the
+            // sums of products of frequencies differ in the seventh digit.
+            assert!(
+                (estimate - *expected as f64).abs() <= (*expected as f64 * 1e-6).max(1.0),
+                "{left} JOIN {right}{order}: {estimate}, PostgreSQL {expected}"
+            );
+        }
+    }
+}

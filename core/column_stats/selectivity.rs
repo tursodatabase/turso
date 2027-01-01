@@ -23,6 +23,8 @@
 //!   an index at planning time (`get_actual_variable_range()`). This module
 //!   does not, so the estimate of a histogram is never 0 and never 1.
 
+use smallvec::SmallVec;
+
 use super::ColumnStats;
 use crate::numeric::Numeric;
 use crate::translate::collate::CollationSeq;
@@ -116,6 +118,129 @@ impl ColumnStats {
             selectivity = 1.0 - selectivity - null_part;
         }
         selectivity.clamp(0.0, 1.0)
+    }
+
+    /// The part of the pairs of a row of the table of this column and a row
+    /// of the table of `other` in which the two columns are equal.
+    /// eqjoinsel_inner(). `table_rows` and `other_rows` are the numbers of
+    /// rows of the two tables at this time. The two columns have the same
+    /// collation.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn join_selectivity(
+        &self,
+        table_rows: f64,
+        other: &ColumnStats,
+        other_rows: f64,
+    ) -> f64 {
+        let (nd1, nd2) = (
+            self.distinct_for(table_rows),
+            other.distinct_for(other_rows),
+        );
+        let (nullfrac1, nullfrac2) = (self.null_part(), other.null_part());
+        if self.most_common.is_empty() || other.most_common.is_empty() {
+            // "We do not have MCV lists for both sides. Estimate the join
+            // selectivity as MIN(1/nd1,1/nd2)*(1-nullfrac1)*(1-nullfrac2).
+            // This is plausible if we assume that the join operator is
+            // strict and the non-null values are about equally distributed:
+            // a given non-null tuple of rel1 will join to either zero or
+            // N2*(1-nullfrac2)/nd2 rows of rel2, so total join rows are at
+            // most N1*(1-nullfrac1)*N2*(1-nullfrac2)/nd2 giving a join
+            // selectivity of not more than (1-nullfrac1)*(1-nullfrac2)/nd2.
+            // By the same logic it is not more than
+            // (1-nullfrac1)*(1-nullfrac2)/nd1, so the expression with MIN()
+            // is an upper bound."
+            return ((1.0 - nullfrac1) * (1.0 - nullfrac2) / nd1.max(nd2)).clamp(0.0, 1.0);
+        }
+        // "We have most-common-value lists for both relations. Run through
+        // the lists to see which MCVs actually join to each other with the
+        // given operator. This allows us to determine the exact join
+        // selectivity for the portion of the relations represented by the
+        // MCV lists. We still have to estimate for the remaining population,
+        // but in a skewed distribution this gives us a big leg up in
+        // accuracy. For motivation see the analysis in Y. Ioannidis and S.
+        // Christodoulakis, "On the propagation of errors in the size of join
+        // results", Technical Report 1018, Computer Science Dept.,
+        // University of Wisconsin, Madison, March 1991."
+        let (part1, part2) = (
+            |position| self.most_common_part(position),
+            |position| other.most_common_part(position),
+        );
+        // eqjoinsel_find_matches(). PostgreSQL compares each value of one
+        // list with each value of the other list, or uses a hash table for
+        // long lists. Here the two lists are put in the order of the
+        // collation, and one pass finds the equal values.
+        let order = CollationSeq::Text(self.collation);
+        let in_order = |stats: &ColumnStats| {
+            let mut positions: SmallVec<[usize; 128]> = (0..stats.most_common.len()).collect();
+            positions.sort_unstable_by(|a, b| {
+                order.compare(
+                    stats.most_common[*a].0.as_value_ref(),
+                    stats.most_common[*b].0.as_value_ref(),
+                )
+            });
+            positions
+        };
+        let (order1, order2) = (in_order(self), in_order(other));
+        let (mut next1, mut next2) = (0, 0);
+        let (mut matchprodfreq, mut matchfreq1, mut matchfreq2) = (0.0, 0.0, 0.0);
+        let mut nmatches = 0.0;
+        while next1 < order1.len() && next2 < order2.len() {
+            let (position1, position2) = (order1[next1], order2[next2]);
+            match order.compare(
+                self.most_common[position1].0.as_value_ref(),
+                other.most_common[position2].0.as_value_ref(),
+            ) {
+                std::cmp::Ordering::Less => next1 += 1,
+                std::cmp::Ordering::Greater => next2 += 1,
+                std::cmp::Ordering::Equal => {
+                    matchprodfreq += part1(position1) * part2(position2);
+                    matchfreq1 += part1(position1);
+                    matchfreq2 += part2(position2);
+                    nmatches += 1.0;
+                    next1 += 1;
+                    next2 += 1;
+                }
+            }
+        }
+        let clamp = |part: f64| part.clamp(0.0, 1.0);
+        let matchprodfreq = clamp(matchprodfreq);
+        let (matchfreq1, matchfreq2) = (clamp(matchfreq1), clamp(matchfreq2));
+        let unmatchfreq1 = clamp(self.common_part() - matchfreq1);
+        let unmatchfreq2 = clamp(other.common_part() - matchfreq2);
+        // "Compute total frequency of non-null values that are not in the
+        // MCV lists."
+        let otherfreq1 = clamp(1.0 - nullfrac1 - matchfreq1 - unmatchfreq1);
+        let otherfreq2 = clamp(1.0 - nullfrac2 - matchfreq2 - unmatchfreq2);
+        let (nvalues1, nvalues2) = (
+            self.most_common.len() as f64,
+            other.most_common.len() as f64,
+        );
+        // "We can estimate the total selectivity from the point of view of
+        // relation 1 as: the known selectivity for matched MCVs, plus
+        // unmatched MCVs that are assumed to match against random members of
+        // relation 2's non-MCV population, plus non-MCV values that are
+        // assumed to match against random members of relation 2's unmatched
+        // MCVs plus non-MCV values."
+        let mut totalsel1 = matchprodfreq;
+        if nd2 > nvalues2 {
+            totalsel1 += unmatchfreq1 * otherfreq2 / (nd2 - nvalues2);
+        }
+        if nd2 > nmatches {
+            totalsel1 += otherfreq1 * (otherfreq2 + unmatchfreq2) / (nd2 - nmatches);
+        }
+        // "Same estimate from the point of view of relation 2."
+        let mut totalsel2 = matchprodfreq;
+        if nd1 > nvalues1 {
+            totalsel2 += unmatchfreq2 * otherfreq1 / (nd1 - nvalues1);
+        }
+        if nd1 > nmatches {
+            totalsel2 += otherfreq2 * (otherfreq1 + unmatchfreq1) / (nd1 - nmatches);
+        }
+        // "Use the smaller of the two estimates. This can be justified in
+        // essentially the same terms as given below for the no-stats case:
+        // to a first approximation, we are estimating from the point of view
+        // of the relation with smaller nd."
+        clamp(totalsel1.min(totalsel2))
     }
 
     /// The part of the rows that pass `column = value` for a value that is
