@@ -113,11 +113,6 @@ pub(super) fn compile_query(
 ) -> Result<usize> {
     let BoundQuery { mut plan } = query;
     plan_bound_query(program, &mut plan, resolver)?;
-    if program.trigger.is_some() {
-        if let Some(virtual_table) = plan_first_virtual_table_name(&plan) {
-            crate::bail_parse_error!("unsafe use of virtual table \"{}\"", virtual_table);
-        }
-    }
     emit_select_plan(plan, resolver, program, connection)
 }
 
@@ -226,49 +221,6 @@ pub(super) fn emit_select_plan(
     program.extend(&opts);
     emit_program(connection, resolver, program, plan)?;
     Ok(num_result_cols)
-}
-
-fn plan_first_virtual_table_name(plan: &Plan) -> Option<String> {
-    match plan {
-        Plan::Select(select_plan) => select_plan_first_virtual_table_name(select_plan),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => select_plan_first_virtual_table_name(right_most).or_else(|| {
-            left.iter()
-                .find_map(|(plan, _)| select_plan_first_virtual_table_name(plan))
-        }),
-        Plan::RecursiveCte(recursive_cte) => {
-            plan_first_virtual_table_name(&recursive_cte.initial_query)
-                .or_else(|| plan_first_virtual_table_name(&recursive_cte.recursive_query))
-        }
-        Plan::Delete(_) | Plan::Update(_) => None,
-    }
-}
-
-fn select_plan_first_virtual_table_name(select_plan: &SelectPlan) -> Option<String> {
-    for joined_table in select_plan.joined_tables() {
-        match &joined_table.table {
-            Table::Virtual(virtual_table) if !virtual_table.innocuous => {
-                return Some(virtual_table.name.clone());
-            }
-            Table::FromClauseSubquery(from_clause_subquery) => {
-                if let Some(name) = plan_first_virtual_table_name(&from_clause_subquery.plan) {
-                    return Some(name);
-                }
-            }
-            _ => {}
-        }
-    }
-    for subquery in &select_plan.non_from_clause_subqueries {
-        if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
-            if let Plan::Select(plan) = plan.as_ref() {
-                if let Some(name) = select_plan_first_virtual_table_name(plan) {
-                    return Some(name);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Plans `select` and the subqueries in it, for a query that no other query

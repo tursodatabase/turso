@@ -605,14 +605,20 @@ pub(super) fn plan_bound_query(
 /// windows of a SELECT is one of these (see
 /// [crate::translate::window::plan_windows]), so it is planned before the
 /// query that reads it.
+///
+/// In a trigger, a virtual table whose module is not innocuous is an error, as in SQLite.
 pub(super) fn plan_from_clause_subqueries(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
     for table in table_references.joined_tables_mut() {
-        let Table::FromClauseSubquery(subquery) = &mut table.table else {
-            continue;
+        let subquery = match &mut table.table {
+            Table::FromClauseSubquery(subquery) => subquery,
+            Table::Virtual(table) if program.trigger.is_some() && !table.innocuous => {
+                crate::bail_parse_error!("unsafe use of virtual table \"{}\"", table.name);
+            }
+            _ => continue,
         };
         // A copy of an alias value shares its FROM subqueries with the
         // original. Each copy plans its own subqueries.

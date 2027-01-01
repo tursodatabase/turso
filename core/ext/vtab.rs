@@ -7,21 +7,27 @@ use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind, VT
 
 #[derive(Clone, Debug)]
 pub enum ModuleImplementation {
-    C(Arc<VTabModuleImpl>),
+    C {
+        module: Arc<VTabModuleImpl>,
+        /// Whether triggers can read the tables of the module.
+        innocuous: bool,
+    },
     Native(Arc<dyn ModuleFactory>),
 }
 
 impl ModuleImplementation {
     pub fn create_schema(&self, args: Vec<Value>) -> Result<String> {
         match self {
-            Self::C(module) => Ok(module.create_schema(args.iter().map(Value::to_ffi).collect())?),
+            Self::C { module, .. } => {
+                Ok(module.create_schema(args.iter().map(Value::to_ffi).collect())?)
+            }
             Self::Native(module) => module.schema(&args),
         }
     }
 
     pub(crate) fn create(&self, args: Vec<Value>) -> Result<(VirtualTableType, String)> {
         let (table, schema) = match self {
-            Self::C(module) => {
+            Self::C { module, .. } => {
                 let (table, schema) = ExtVirtualTable::create(module.clone(), args)?;
                 (ExtensionTable::C(table), schema)
             }
@@ -35,7 +41,7 @@ impl ModuleImplementation {
 
     pub(crate) fn innocuous(&self) -> bool {
         match self {
-            Self::C(_) => false,
+            Self::C { innocuous, .. } => *innocuous,
             Self::Native(module) => module.innocuous(),
         }
     }

@@ -54,6 +54,9 @@ struct ExtensionCtx {
     /// The dialect of the database, which parses the schema that a
     /// table-valued function module declares.
     dialect: Arc<dyn crate::dialect::Dialect>,
+    /// Whether triggers can read the tables of the modules that are registered. Only a module of
+    /// core is trusted this way, because a trigger runs as part of an unrelated write.
+    innocuous_modules: bool,
 }
 
 unsafe extern "C" fn register_vtab_module(
@@ -76,7 +79,10 @@ unsafe extern "C" fn register_vtab_module(
     let module = Arc::new(module);
     let vmodule = VTabImpl {
         module_kind: kind,
-        implementation: ModuleImplementation::C(module),
+        implementation: ModuleImplementation::C {
+            module,
+            innocuous: ext_ctx.innocuous_modules,
+        },
     };
 
     unsafe {
@@ -300,6 +306,7 @@ impl Database {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: std::ptr::null(),
             dialect: self.dialect(),
+            innocuous_modules: true,
         }));
         #[allow(unused)]
         let mut ext_api = ExtensionApi {
@@ -407,6 +414,7 @@ impl Connection {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: &self.prepare_context_generation as *const _,
             dialect: self.dialect(),
+            innocuous_modules: false,
         };
         let ctx = Box::into_raw(Box::new(ctx)) as *mut c_void;
         ExtensionApi {
