@@ -3935,6 +3935,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         self.connection.publish_database_schema(self.db_id);
                     }
                 }
+                // A transaction that did not change the header has the header of its snapshot.
+                // A newer header can be committed since then, so do not publish the old one.
+                //
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
                 // (the conditional at the top of BeginCommitLogicalLog) and
@@ -3943,11 +3946,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // older write would regress `global_header.schema_cookie`
                 // below the latest committed value. The same monotonicity
                 // applies in FinalizeCommit below.
-                let prev_hdr_ts = mvcc_store
-                    .last_global_header_ts
-                    .fetch_max(*end_ts, Ordering::AcqRel);
-                if prev_hdr_ts <= *end_ts {
-                    self.header.write().replace(tx_header);
+                if tx_unlocked.header_dirty.load(Ordering::Acquire) {
+                    let prev_hdr_ts = mvcc_store
+                        .last_global_header_ts
+                        .fetch_max(*end_ts, Ordering::AcqRel);
+                    if prev_hdr_ts <= *end_ts {
+                        self.header.write().replace(tx_header);
+                    }
                 }
                 tracing::trace!("end_commit_logical_log(tx_id={})", self.tx_id);
                 self.state = CommitState::CommitEnd { end_ts: *end_ts };
@@ -7550,8 +7555,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// Raises `last_committed_tx_ts` to `end_ts` and publishes the transaction's
-    /// header as the global header, unless a newer commit already did.
+    /// Raises `last_committed_tx_ts` to `end_ts`. If the transaction changed its header,
+    /// publishes it as the global header, unless a newer transaction already committed.
     fn publish_committed_tx(&self, tx: &Transaction<A>, end_ts: u64) {
         let tx_header = *tx.header.read();
         // Hold the header lock across the watermark update and header
@@ -7565,7 +7570,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let last_committed_ts = self
             .last_committed_tx_ts
             .fetch_max(end_ts, Ordering::AcqRel);
-        if last_committed_ts <= end_ts {
+        if last_committed_ts <= end_ts && tx.header_dirty.load(Ordering::Acquire) {
             global_header.replace(tx_header);
         }
     }

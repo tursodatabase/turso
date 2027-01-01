@@ -13529,6 +13529,36 @@ fn schema_change_committed_before_exclusive_lock_is_kept() {
     }
 }
 
+/// A transaction that began before `PRAGMA user_version` and commits after it must not
+/// bring back the old header.
+#[test]
+fn commit_keeps_header_of_newer_transaction() {
+    for (sql, query) in [
+        ("PRAGMA user_version = 5", "PRAGMA user_version"),
+        ("PRAGMA application_id = 5", "PRAGMA application_id"),
+    ] {
+        let mut db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        let older = db.connect();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        older.execute("BEGIN CONCURRENT").unwrap();
+        older.execute("INSERT INTO t VALUES (1)").unwrap();
+        conn.execute(sql).unwrap();
+        older.execute("COMMIT").unwrap();
+
+        assert_eq!(get_rows(&conn, query)[0][0].as_int(), Some(5), "{sql}");
+        assert_eq!(get_rows(&conn, "SELECT * FROM t").len(), 1);
+
+        // This commit writes the whole header to the log.
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        drop((conn, older));
+        db.restart();
+        let conn = db.connect();
+        assert_eq!(get_rows(&conn, query)[0][0].as_int(), Some(5), "{sql}");
+        assert_eq!(get_rows(&conn, "SELECT * FROM t").len(), 1);
+    }
+}
+
 /// Four connections create and drop tables at the same time. Each one uses its own table.
 #[test]
 fn concurrent_create_table_is_not_lost() {
