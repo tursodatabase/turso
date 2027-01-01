@@ -1053,6 +1053,23 @@ mod tests {
     }
 
     #[test]
+    fn tables_whose_names_need_quotes_compare_as_equal() {
+        for name in ["\"order\"", "\"a b\"", "\"a-b\"", "\"1t\""] {
+            let pair = EnginePair::build_strict(&format!("CREATE TABLE {name}(a);")).unwrap();
+            assert_eq!(pair.state_difference(HiddenRowids::Compare), None, "{name}");
+            let (turso, sqlite) = pair.run_both(&format!("INSERT INTO {name} VALUES (1)"));
+            assert!(!turso.is_error() && !sqlite.is_error(), "{name}");
+            assert_eq!(pair.state_difference(HiddenRowids::Compare), None, "{name}");
+            // The comparison reads the rows: a row in one engine only is a
+            // difference.
+            pair.sqlite
+                .execute(&format!("DELETE FROM {name}"), [])
+                .unwrap();
+            assert!(pair.states_differ(), "{name}");
+        }
+    }
+
+    #[test]
     fn aggregate_ordering_and_filter_expressions_shrink() {
         let results =
             candidates("SELECT group_concat(x ORDER BY y + 2, z) FILTER (WHERE x > 3) FROM t");

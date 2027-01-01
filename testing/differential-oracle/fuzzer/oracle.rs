@@ -446,13 +446,17 @@ impl DifferentialOracle {
         }
     }
 
+    /// The query that reads every row of `table`. The name is in quotes,
+    /// because a script can name a table `"order"` or `"a b"`.
     fn snapshot_query(table: &sql_gen::Table, rowids: HiddenRowids) -> String {
+        let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+        let name = match &table.database {
+            Some(database) => format!("{}.{}", quote(database), quote(&table.name)),
+            None => quote(&table.name),
+        };
         match rowids {
-            HiddenRowids::Compare => format!(
-                "SELECT rowid, * FROM {} ORDER BY rowid",
-                table.qualified_name()
-            ),
-            HiddenRowids::Ignore => format!("SELECT * FROM {}", table.qualified_name()),
+            HiddenRowids::Compare => format!("SELECT rowid, * FROM {name} ORDER BY rowid"),
+            HiddenRowids::Ignore => format!("SELECT * FROM {name}"),
         }
     }
 
