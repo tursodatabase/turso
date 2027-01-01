@@ -36,7 +36,7 @@ use turso_pg_parser::errcodes::{
 };
 
 use crate::auth_members::{emit_memberships_delete, Membership, Memberships};
-use crate::catalog::{pg_role_by_name, relation_name, PgRole};
+use crate::catalog::{class_name, pg_role_by_name, PgRole};
 use crate::catalog_writer::CatalogWriter;
 use crate::classes::{class_catalog, ClassKind};
 use crate::depends::reported_lines;
@@ -500,8 +500,8 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
         if class.relkind == ClassKind::Index {
             continue;
         }
-        let name = relation_name(connection, schema, class.relnamespace, &class.relname);
-        let kind = class.relkind.name();
+        let kind = class.relkind.name_for_role();
+        let name = class_name(connection, schema, class);
         if class.relowner == role {
             dependents.push((class.oid, format!("owner of {kind} {name}")));
         } else if class

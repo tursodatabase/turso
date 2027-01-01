@@ -187,6 +187,15 @@ impl ClassKind {
             .map_or("composite type", RelationKind::name)
     }
 
+    /// The kind as PostgreSQL words an object that a role owns or holds privileges on. It records
+    /// a composite type as the type, so it reports `type`.
+    pub(crate) fn name_for_role(self) -> &'static str {
+        match self {
+            Self::CompositeType => "type",
+            kind => kind.name(),
+        }
+    }
+
     /// The kind as an error message names it, such as `a table` or `a composite type`.
     pub(crate) fn with_article(self) -> &'static str {
         self.engine_kind()

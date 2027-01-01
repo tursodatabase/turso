@@ -157,3 +157,32 @@ fn a_type_with_too_many_fields_is_refused_before_it_is_written(db: TempDatabase)
     }
     assert_eq!(rows_of_catalogs(&conn), empty);
 }
+
+#[turso_macros::test(mvcc)]
+fn drop_role_names_a_composite_type_that_the_role_owns_as_a_type(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE cty_owner").unwrap();
+    conn.execute("GRANT CREATE ON SCHEMA public TO cty_owner")
+        .unwrap();
+    conn.execute("CREATE SCHEMA other").unwrap();
+    conn.execute("GRANT USAGE, CREATE ON SCHEMA other TO cty_owner")
+        .unwrap();
+    conn.execute("SET ROLE cty_owner").unwrap();
+    conn.execute("CREATE TYPE pt AS (a int)").unwrap();
+    conn.execute("CREATE TYPE other.ot AS (a int)").unwrap();
+    conn.execute("RESET ROLE").unwrap();
+    conn.execute("REVOKE CREATE ON SCHEMA public FROM cty_owner")
+        .unwrap();
+    conn.execute("REVOKE USAGE, CREATE ON SCHEMA other FROM cty_owner")
+        .unwrap();
+
+    let error = match conn.prepare("DROP ROLE cty_owner") {
+        Ok(mut stmt) => stmt.run_collect_rows().expect_err("the role owns types"),
+        Err(error) => error,
+    };
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("owner of type pt\nowner of type other.ot")
+    );
+}
