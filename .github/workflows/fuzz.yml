@@ -90,6 +90,11 @@ jobs:
       env:
         RUST_BACKTRACE: 1
       run: RUSTFLAGS="--cfg shuttle" cargo run -p turso_stress --locked -- --nr-threads 3 --nr-iterations 300
+    - name: Run the local mode of stress-server
+      env:
+        RUST_BACKTRACE: 1
+      # One test command runs about 20 statements.
+      run: RUSTFLAGS="--cfg shuttle" cargo run -p turso_stress_server --locked -- --nr-threads 3 --nr-commands 120
 
   fts-stress-test:
     name: FTS stress (${{ matrix.mode }})
@@ -125,6 +130,14 @@ jobs:
         cargo run -p turso_stress --locked --
         --fts --tx-mode ${{ matrix.tx-mode }}
         --nr-threads 2 --nr-iterations 10000
+    - name: Run FTS stress test of stress-server
+      env:
+        RUST_BACKTRACE: 1
+      # One test command runs about 20 statements of the FTS workload.
+      run: >-
+        cargo run -p turso_stress_server --locked --
+        --fts --tx-mode ${{ matrix.tx-mode }}
+        --nr-threads 2 --nr-commands 4000
 
   shuttle-stress-test:
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -159,6 +172,11 @@ jobs:
         RUST_BACKTRACE: 1
         RUSTFLAGS: "--cfg=shuttle"
       run: cargo run -p turso_stress --locked -- --nr-threads 2 --nr-iterations 1000
+    - name: Run shuttle test of stress-server
+      env:
+        RUST_BACKTRACE: 1
+        RUSTFLAGS: "--cfg=shuttle"
+      run: cargo run -p turso_stress_server --locked -- --nr-threads 2 --nr-commands 250
 
   libfuzzer-scalar-func:
     runs-on: blacksmith-4vcpu-ubuntu-2404
