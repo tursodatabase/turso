@@ -277,7 +277,15 @@ impl Findings {
         let id = signature.id();
         match self.findings.iter().position(|finding| finding.id == id) {
             Some(position) => {
-                self.findings[position].occurrences += 1;
+                let finding = &mut self.findings[position];
+                finding.occurrences += 1;
+                // The finding keeps the script that is shrunk the furthest:
+                // only a complete shrink can be a known failure.
+                if shrunk.is_further_than(finding.shrunk) {
+                    finding.repro = repro;
+                    finding.reason = reason;
+                    finding.shrunk = shrunk;
+                }
                 position
             }
             None => {
@@ -346,6 +354,16 @@ impl Findings {
             serde_json::to_string_pretty(&report)?,
         )?;
         Ok(())
+    }
+}
+
+impl Shrunk {
+    /// Whether the shrinker came further than with `other`.
+    fn is_further_than(self, other: Shrunk) -> bool {
+        matches!(
+            (self, other),
+            (Shrunk::Complete, Shrunk::Partial | Shrunk::No) | (Shrunk::Partial, Shrunk::No)
+        )
     }
 }
 
@@ -779,7 +797,19 @@ mod tests {
         let text = findings.iter().next().unwrap().file_text();
         let text = text.replacen('\n', "\n-- status: #1\n", 1);
         let known = KnownFailure::parse(&id, &text).unwrap();
-        findings.save = known_of(vec![(id, known)]);
+        findings.save = known_of(vec![(id.clone(), known)]);
+        assert!(!findings.has_new());
+
+        // The first failure of an id can run out of time. A later failure
+        // of the id with a complete shrink makes the finding known.
+        findings.findings[0].shrunk = Shrunk::Partial;
+        assert!(findings.has_new());
+        // Without a directory, the record writes no file.
+        let save = findings.save.take();
+        assert_eq!(record(&mut findings, "SELECT abs(a) FROM t", 2), id);
+        findings.save = save;
+        assert_eq!(findings.findings[0].shrunk, Shrunk::Complete);
+        assert_eq!(findings.findings[0].occurrences, 2);
         assert!(!findings.has_new());
     }
 
