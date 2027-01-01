@@ -468,6 +468,468 @@ fn vacuum_preserves_valid_stats_when_stat1_has_null_tbl_row() {
     .uses_index("ib");
 }
 
+/// A connection that opens after ANALYZE with the option
+/// `column_stats_full_scan` has the column statistics, and it shares the
+/// schema of the database as each other connection (#11581).
+#[test]
+fn new_connections_load_column_stats_and_share_schema() {
+    let (_dir, db) = open_db();
+    create_table_and_analyze_columns(&db);
+    for _ in 0..3 {
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&conn.current_schema(), &db.clone_schema()),
+            "a new connection must share the schema of the database"
+        );
+        assert_eq!(column_stats(&conn, "t"), T_COLUMN_STATS);
+    }
+}
+
+/// The column statistics are in the database file.
+#[test]
+fn reopen_loads_column_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats.db");
+    let path = path.to_str().unwrap();
+    create_table_and_analyze_columns(&open_db_at(path, DatabaseOpts::new()));
+
+    let db = open_db_at(path, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&conn, "t"), T_COLUMN_STATS);
+}
+
+/// The column statistics are derived data, and a different tool can change
+/// their table. The load ignores each row that it cannot use, with no error,
+/// and keeps the other rows.
+#[test]
+fn load_ignores_column_stats_rows_that_it_cannot_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_rows.db");
+    let path_str = path.to_str().unwrap();
+    create_with_sqlite_and_analyze_columns(&path);
+
+    {
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(
+                "-- A value that is not statistics, for the column a.
+                 UPDATE __turso_internal_stats SET stat = x'00ff00ff' WHERE name = 'a';
+                 -- Statistics of a column and of a table that do not exist.
+                 INSERT INTO __turso_internal_stats
+                     SELECT 't', 'column', 'nosuch', 1, stat FROM __turso_internal_stats WHERE name = 'b';
+                 INSERT INTO __turso_internal_stats
+                     SELECT 'nosuch', 'column', 'b', 1, stat FROM __turso_internal_stats WHERE name = 'b';
+                 -- Values of other types, a kind and a format of a later version.
+                 INSERT INTO __turso_internal_stats VALUES
+                     (NULL, NULL, NULL, NULL, NULL),
+                     (1, 2, 3, 4, 5),
+                     ('t', 'column', 'c', 1, 'text'),
+                     ('t', 'future kind', 'c', 1, x'00'),
+                     ('t', 'column', 'c', 2, x'00');
+                 -- The statistics of the column b for the column id, which
+                 -- has a different affinity.
+                 UPDATE __turso_internal_stats SET stat =
+                     (SELECT stat FROM __turso_internal_stats WHERE tbl = 't' AND name = 'b')
+                     WHERE tbl = 't' AND name = 'id';",
+            )
+            .unwrap();
+    }
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&conn, "t"), &T_COLUMN_STATS[2..]);
+    // A statement on the table has a plan.
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT count(*) FROM t WHERE a = 'x'"),
+        vec![vec![rusqlite::types::Value::Integer(2)]]
+    );
+}
+
+/// A table with the name of the statistics table and other columns comes
+/// from a different tool or from a later version. ANALYZE with the option
+/// refuses it and changes nothing, and the user can drop it.
+#[test]
+fn analyze_refuses_a_column_stats_table_of_another_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_shape.db");
+    let path_str = path.to_str().unwrap();
+    {
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE t(a);
+                 INSERT INTO t VALUES (1), (2);
+                 CREATE TABLE __turso_internal_stats(x, y);
+                 INSERT INTO __turso_internal_stats VALUES ('t', 'a');",
+            )
+            .unwrap();
+    }
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    // Plain ANALYZE does not read the table.
+    conn.execute("ANALYZE").unwrap();
+    assert!(column_stats(&conn, "t").is_empty());
+
+    conn.execute("PRAGMA analyze_options = 'column_stats_full_scan'")
+        .unwrap();
+    let error = conn.execute("ANALYZE").unwrap_err().to_string();
+    assert!(
+        error.contains("__turso_internal_stats does not have the columns"),
+        "{error}"
+    );
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT * FROM __turso_internal_stats"),
+        vec![vec![
+            rusqlite::types::Value::Text("t".to_string()),
+            rusqlite::types::Value::Text("a".to_string())
+        ]]
+    );
+
+    conn.execute("DROP TABLE __turso_internal_stats").unwrap();
+    conn.execute("ANALYZE").unwrap();
+    assert_eq!(
+        column_stats(&conn, "t"),
+        ["a|2|0|0|2|1|1|1|2|||1, 2".to_string()]
+    );
+}
+
+/// SQLite does not delete the rows of the column statistics when it drops a
+/// table. CREATE TABLE deletes the rows of a table with the same name, so
+/// that the new table does not get them.
+#[test]
+fn create_table_deletes_column_stats_that_another_tool_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_stale.db");
+    let path_str = path.to_str().unwrap();
+    create_with_sqlite_and_analyze_columns(&path);
+    {
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite.execute_batch("DROP TABLE t;").unwrap();
+        let rows: i64 = sqlite
+            .query_row("SELECT count(*) FROM __turso_internal_stats", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 3, "SQLite keeps the rows of the dropped table");
+    }
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+         INSERT INTO t (a, b) VALUES ('p', 'q');
+         ANALYZE",
+    )
+    .unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT count(*) FROM __turso_internal_stats"),
+        vec![vec![rusqlite::types::Value::Integer(0)]]
+    );
+    assert!(column_stats(&conn, "t").is_empty());
+}
+
+/// VACUUM copies the table of the column statistics as each other table.
+#[test]
+fn vacuum_preserves_column_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_vacuum.db");
+    let path_str = path.to_str().unwrap();
+    {
+        let db = open_db_at(path_str, DatabaseOpts::new().with_vacuum(true));
+        create_table_and_analyze_columns(&db);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("VACUUM").unwrap();
+        assert_eq!(column_stats(&conn, "t"), T_COLUMN_STATS);
+        assert_eq!(
+            limbo_exec_rows(&conn, "PRAGMA integrity_check"),
+            vec![vec![rusqlite::types::Value::Text("ok".to_string())]]
+        );
+    }
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&conn, "t"), T_COLUMN_STATS);
+}
+
+/// ANALYZE with the option changes the schema version. So a connection that
+/// was open during the ANALYZE of a different connection gets the new
+/// column statistics with the new schema.
+#[test]
+fn open_connection_gets_column_stats_after_analyze_of_another_connection() {
+    let (_dir, db) = open_db();
+    let open_connection = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert!(column_stats(&open_connection, "t").is_empty());
+    create_table_and_analyze_columns(&db);
+    assert_eq!(column_stats(&open_connection, "t"), T_COLUMN_STATS);
+}
+
+/// ANALYZE changes the column statistics in memory as it writes them. So
+/// they follow the transaction of the statement: a rollback keeps the
+/// statistics of before, and a commit gives the new statistics to each
+/// connection, also to a new one, which does not read their table again.
+#[test]
+fn column_stats_follow_the_transaction_of_analyze() {
+    let (_dir, db) = open_db();
+    create_table_and_analyze_columns(&db);
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA analyze_options = 'column_stats_full_scan'")
+        .unwrap();
+
+    conn.execute("BEGIN; INSERT INTO t (a, b) VALUES ('x', 'y'); ANALYZE; ROLLBACK")
+        .unwrap();
+    assert_eq!(column_stats(&conn, "t"), T_COLUMN_STATS);
+    let new_connection = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&new_connection, "t"), T_COLUMN_STATS);
+
+    conn.execute("BEGIN; INSERT INTO t (a, b) VALUES ('x', 'y'); ANALYZE; COMMIT")
+        .unwrap();
+    let with_four_rows = [
+        "id|4|0|0|4|1|1|1|4|||1, 2, 3, 4",
+        "a|4|0|0|2|1|1|x|z|'x'|0.75|",
+        "b|4|0|0|2|1|1|w|y|'w', 'y'|0.5, 0.5|",
+    ];
+    assert_eq!(column_stats(&conn, "t"), with_four_rows);
+    assert_eq!(column_stats(&new_connection, "t"), with_four_rows);
+    let new_connection = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&new_connection, "t"), with_four_rows);
+    assert!(
+        Arc::ptr_eq(&new_connection.current_schema(), &db.clone_schema()),
+        "a new connection must share the schema of the database"
+    );
+}
+
+/// A new connection does not read the table of the column statistics. So
+/// the statistics in memory must be those that a load from the file gives,
+/// after each statement that changes the table.
+#[test]
+fn column_stats_in_memory_are_those_of_a_load_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_memory.db");
+    let path_str = path.to_str().unwrap();
+    let tables = ["t", "u", "u2", "v", "w"];
+    let all_stats = |conn: &Arc<turso_core::Connection>| -> Vec<Vec<String>> {
+        tables
+            .iter()
+            .map(|table| column_stats(conn, table))
+            .collect()
+    };
+
+    let steps = [
+        "CREATE TABLE t(a, b, c);
+         INSERT INTO t VALUES (1, 'p', 1), (2, 'p', 1), (3, 'q', 2);
+         CREATE TABLE u(x, y);
+         INSERT INTO u VALUES (1, 1), (1, 2);
+         CREATE TABLE w(z);
+         INSERT INTO w VALUES (1), (1);
+         PRAGMA analyze_options = 'column_stats_full_scan';
+         ANALYZE",
+        "ALTER TABLE t RENAME COLUMN b TO bb",
+        "ALTER TABLE t DROP COLUMN c",
+        "ALTER TABLE t ALTER COLUMN a TO a TEXT",
+        "ALTER TABLE u RENAME TO u2",
+        "DROP TABLE w",
+        "CREATE TABLE w(z); INSERT INTO w VALUES (5)",
+        "CREATE TABLE v(k); INSERT INTO v VALUES (7), (7), (8); ANALYZE v",
+        "DELETE FROM t; ANALYZE t",
+        "PRAGMA analyze_options = ''; ANALYZE",
+        "DROP TABLE __turso_internal_stats",
+        "PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE",
+    ];
+    for count in 1..=steps.len() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let in_memory = {
+            let db = open_db_at(path_str, DatabaseOpts::new());
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            for step in &steps[..count] {
+                conn.execute(step).unwrap();
+            }
+            all_stats(&conn)
+        };
+        let db = open_db_at(path_str, DatabaseOpts::new());
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            in_memory,
+            all_stats(&conn),
+            "after the statements {:?}",
+            &steps[..count]
+        );
+    }
+}
+
+/// SQLite does not delete the row of the column statistics when it drops a
+/// column. ADD COLUMN deletes the row of a column with the same name, so
+/// that the new column does not get it.
+#[test]
+fn add_column_deletes_column_stats_that_another_tool_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_stale_column.db");
+    let path_str = path.to_str().unwrap();
+    create_with_sqlite_and_analyze_columns(&path);
+    {
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch("ALTER TABLE t DROP COLUMN b;")
+            .unwrap();
+    }
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&conn, "t"), &T_COLUMN_STATS[..2]);
+    conn.execute("ALTER TABLE t ADD COLUMN b TEXT").unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT count(*) FROM __turso_internal_stats WHERE name = 'b'"
+        ),
+        vec![vec![rusqlite::types::Value::Integer(0)]]
+    );
+    drop(conn);
+    drop(db);
+
+    let db = open_db_at(path_str, DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(column_stats(&conn, "t"), &T_COLUMN_STATS[..2]);
+}
+
+/// A version of Turso reads the column statistics of format 1 that an
+/// earlier version stored. The fixture is a database of Turso 0.9.0-pre.13:
+/// SQLite made the file, and Turso collected the statistics. Its table `t`
+/// has 400 rows. The columns `few`, `opt` and `bytes` have a list of the most
+/// common values, `id`, `uniq` and `ratio` have a histogram, and `name` and
+/// `mixed` have the two. The text file has the rows of the pragma.
+///
+/// If the output of `PRAGMA column_stats` changes, change the text file. Do
+/// not make the database again: its value is that an old version wrote it.
+#[test]
+fn reads_column_stats_of_format_1_from_an_earlier_version() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("integration/column_stats_compat/fixtures");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column_stats_format_1.db");
+    std::fs::copy(
+        fixtures.join("column_stats_format_1_v0.9.0-pre.13.db"),
+        &path,
+    )
+    .unwrap();
+    let db = open_db_at(path.to_str().unwrap(), DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT DISTINCT kind, format FROM __turso_internal_stats"
+        ),
+        vec![vec![
+            rusqlite::types::Value::Text("column".to_string()),
+            rusqlite::types::Value::Integer(1)
+        ]]
+    );
+    let expected =
+        std::fs::read_to_string(fixtures.join("column_stats_format_1_v0.9.0-pre.13.txt")).unwrap();
+    assert_eq!(column_stats(&conn, "t").join("\n") + "\n", expected);
+}
+
+/// Create the table `t` with 3 rows and collect its column statistics, on
+/// a connection that is dropped on return.
+fn create_table_and_analyze_columns(db: &Arc<Database>) {
+    let setup = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+             INSERT INTO t (a, b) VALUES ('x', 'y'), ('x', 'w'), ('z', 'w');
+             PRAGMA analyze_options = 'column_stats_full_scan';
+             ANALYZE",
+        )
+        .unwrap();
+}
+
+/// As [create_table_and_analyze_columns], in a database file that SQLite
+/// made. A test that lets SQLite change the file later needs this: a file
+/// that Turso makes can have page checksums, and SQLite does not write them.
+fn create_with_sqlite_and_analyze_columns(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT);",
+        )
+        .unwrap();
+    let db = open_db_at(path.to_str().unwrap(), DatabaseOpts::new());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO t (a, b) VALUES ('x', 'y'), ('x', 'w'), ('z', 'w');
+         PRAGMA analyze_options = 'column_stats_full_scan';
+         ANALYZE",
+    )
+    .unwrap();
+}
+
+/// The rows of `PRAGMA column_stats('t')` after
+/// [create_table_and_analyze_columns], with `|` between the columns.
+const T_COLUMN_STATS: [&str; 3] = [
+    "id|3|0|0|3|1|1|1|3|||1, 2, 3",
+    "a|3|0|0|2|1|1|x|z|'x'|0.666667|",
+    "b|3|0|0|2|1|1|w|y|'w'|0.666667|",
+];
+
+/// The rows of `PRAGMA column_stats` for a table, with `|` between the
+/// columns.
+fn column_stats(conn: &Arc<turso_core::Connection>, table: &str) -> Vec<String> {
+    limbo_exec_rows(conn, &format!("PRAGMA column_stats('{table}')"))
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|value| match value {
+                    rusqlite::types::Value::Null => String::new(),
+                    rusqlite::types::Value::Integer(value) => value.to_string(),
+                    rusqlite::types::Value::Real(value) => value.to_string(),
+                    rusqlite::types::Value::Text(value) => value,
+                    rusqlite::types::Value::Blob(value) => format!("{value:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
 /// Open a fresh temporary database for the stats tests above.
 fn open_db() -> (tempfile::TempDir, Arc<Database>) {
     let dir = tempfile::tempdir().unwrap();

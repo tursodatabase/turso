@@ -894,7 +894,7 @@ fn translate_other_statement(
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input, stored_names)?;
         }
-        ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
+        ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program, connection)?,
         ast::Stmt::Attach { expr, db_name, key } => {
             crate::attach::translate_attach(
                 &expr,

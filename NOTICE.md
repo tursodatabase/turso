@@ -127,6 +127,18 @@ its arguments:
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org
 
+The column statistics of ANALYZE in core/column_stats.rs contain Rust
+translated from PostgreSQL: the rules for the most common values and the
+histogram (src/backend/commands/analyze.c), the reservoir sample
+(src/backend/utils/misc/sampling.c), the random number generator
+(src/common/pg_prng.c) and the HyperLogLog sketch
+(src/backend/lib/hyperloglog.c). The sketch of PostgreSQL is based on the
+implementation of Hideaki Ohno:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* License: licenses/core/hyperloglog-mit-license.md (MIT License)
+* Homepage: https://www.postgresql.org
+
 The PostgreSQL frontend depends on Chumsky, distributed by the Chumsky authors:
 
 * License: licenses/chumsky-mit-license.md (MIT License)

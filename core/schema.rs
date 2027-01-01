@@ -503,6 +503,9 @@ pub(crate) const EXPR_INDEX_SENTINEL: usize = usize::MAX;
 /// Internal table prefixes that should be protected from CREATE/DROP
 pub(crate) const RESERVED_TABLE_PREFIXES: [&str; 2] = ["sqlite_", "__turso_internal_"];
 
+/// The first characters of the name of each table of the sync engine.
+pub(crate) const SYNC_TABLE_PREFIX: &str = "turso_sync_";
+
 /// Check if a table name refers to a system table that should be protected from direct writes
 pub fn is_system_table(table_name: &str) -> bool {
     RESERVED_TABLE_PREFIXES
@@ -2092,6 +2095,9 @@ impl Schema {
             self.unregister_table_root_page(&table);
         }
         self.analyze_stats.remove_table(namespace, &name);
+        if namespace == NamespaceId::ROOT {
+            self.analyze_stats.remove_statistics_of_dropped_table(&name);
+        }
     }
 
     #[cfg(feature = "conn_raw_api")]

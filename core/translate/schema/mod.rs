@@ -4,9 +4,9 @@ mod sqlite_schema_rows;
 
 pub use sqlite_schema_rows::SqliteCatalog;
 pub(crate) use sqlite_schema_rows::{
-    alloc_sqlite_schema_cursor, emit_create_sqlite_stat1_row,
+    alloc_sqlite_schema_cursor, emit_create_stats_table_row,
     emit_delete_sequence_backing_table_row, emit_open_sqlite_schema_cursor, emit_schema_entry,
-    open_sqlite_schema_for_write, SchemaEntryType,
+    open_sqlite_schema_for_write, SchemaEntryType, StatsTable,
 };
 
 use crate::dialect::{
@@ -24,6 +24,7 @@ use crate::function::{Func, ResultType, ReturnType};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
 
+use crate::column_stats::COLUMN_STATS_TABLE;
 use crate::schema::{
     create_table, translate_ident_to_string_literal, BTreeCharacteristics, BTreeTable, ColDef,
     Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem, RelationKind, Schema,
@@ -31,6 +32,7 @@ use crate::schema::{
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
+use crate::translate::analyze::{emit_column_stats_change, ColumnStatsChange};
 use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
 use crate::translate::delete::emit_delete_of_dropped_table;
@@ -1632,6 +1634,17 @@ pub(super) fn translate_create_table(
     });
     program.preassign_label_to_next_insn(create_btree_label);
 
+    // A different tool can drop a table and keep the rows of its column
+    // statistics. They are not statistics of the new table.
+    emit_column_stats_change(
+        program,
+        resolver,
+        connection,
+        namespace,
+        &normalized_tbl_name,
+        ColumnStatsChange::DeleteTable,
+    );
+
     let created_sequence_table = if has_autoincrement
         && resolver.with_schema(database_id, |s| {
             s.get_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
@@ -2282,6 +2295,8 @@ fn validate_drop_table(
         && crate::schema::is_system_table(tbl_name)
         // special case, allow dropping `sqlite_stat1`
         && !tbl_name.eq_ignore_ascii_case(STATS_TABLE)
+        // The statistics are derived data, and this is how a user removes them.
+        && !tbl_name.eq_ignore_ascii_case(COLUMN_STATS_TABLE)
     {
         bail_parse_error!("Cannot drop system table {}", tbl_name);
     }
@@ -2391,6 +2406,18 @@ pub(super) fn translate_drop_table(
         },
     )?;
     emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
+    // Before the pages of the table go away: in a database with auto-vacuum,
+    // that can move the root page of a different table.
+    if table.btree().is_some() && !normalized_name.eq_ignore_ascii_case(COLUMN_STATS_TABLE) {
+        emit_column_stats_change(
+            program,
+            resolver,
+            connection,
+            namespace,
+            &normalized_name,
+            ColumnStatsChange::DeleteTable,
+        );
+    }
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
     // r2 then gets the root page that `Destroy` moved, as in SQLite's
     // bytecode.

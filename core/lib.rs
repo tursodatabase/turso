@@ -53,6 +53,7 @@ pub(crate) mod thread;
 
 mod assert;
 pub mod attach;
+mod column_stats;
 pub mod connection;
 mod connection_hooks;
 mod database;

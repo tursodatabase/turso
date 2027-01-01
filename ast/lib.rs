@@ -2473,6 +2473,8 @@ pub type PragmaValue = Box<Expr>; // TODO
 pub enum PragmaName {
     /// Returns the application ID of the database file.
     ApplicationId,
+    /// The list of options that select what `ANALYZE` collects.
+    AnalyzeOptions,
     /// set the autovacuum mode
     AutoVacuum,
     /// turn automatic indexes on or off
@@ -2485,6 +2487,8 @@ pub enum PragmaName {
     CacheSpill,
     /// List the collating sequences defined for the connection
     CollationList,
+    /// Show the column statistics of a table that the connection has loaded.
+    ColumnStats,
     /// When ON, each INSERT, UPDATE and DELETE returns one row with the
     /// number of rows it changed.
     CountChanges,
