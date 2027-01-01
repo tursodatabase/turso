@@ -92,7 +92,7 @@ impl NativeExtensions {
             Arc::make_mut(&mut syms.functions_by_id).insert(*id, function.clone());
         }
         for (name, module) in &self.modules {
-            Arc::make_mut(&mut syms.vtab_modules).insert(name.clone(), module.clone());
+            syms.insert_vtab_module(name.clone(), module.clone());
             if module.module_kind == VTabKind::TableValuedFunction {
                 db.register_virtual_table(crate::vtab::VirtualTable::function(
                     db.dialect().as_ref(),
