@@ -155,10 +155,16 @@ The statistics of a column apply to a condition when these three statements are 
 The rules are those of the PostgreSQL planner. Each condition keeps at least one row in
 the estimate.
 
+The estimates also apply to a column with an index and to the `rowid`. A search of an
+index on the column then expects the rows that the statistics give to its condition. The
+statistics of the index in `sqlite_stat1` have only the average number of rows of one
+value, and `NULL` is one value there.
+
 These conditions keep the estimate that they have without column statistics:
 
-- A condition on the `rowid`, or on the first column of an index. The statistics of the
-  index in `sqlite_stat1` give its estimate.
+- `=` with a value of a column that has one row for each value: the `rowid`, a primary
+  key of one column, or the column of a unique index on one column. The estimate is one
+  row.
 - A condition on an expression of the column, such as `abs(c) < 5`.
 - A comparison of two columns.
 - `REGEXP`, `MATCH`, and `LIKE` with `ESCAPE`.

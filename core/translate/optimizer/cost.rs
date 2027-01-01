@@ -533,35 +533,38 @@ pub(super) fn estimate_rows_per_seek(
         return join_probe_constant_selectivity;
     }
 
-    if let Some(ctx) = analyze_ctx {
-        if !usable_constraint_refs.is_empty() {
-            if let Some(eq_prefix_rows) =
-                estimate_rows_from_analyze_stats(ctx, usable_constraint_refs)
-            {
-                // Apply range selectivity for any trailing non-equality constraints
-                // beyond the equality prefix. SQLite does this via whereRangeAdjust
-                // which divides by ~4 per range bound.
-                let eq_prefix_len = usable_constraint_refs
-                    .iter()
-                    .take_while(|cref| cref.eq.is_some())
-                    .count();
-                let range_selectivity: f64 = usable_constraint_refs[eq_prefix_len..]
-                    .iter()
-                    .map(|cref| {
-                        let mut sel = 1.0;
-                        if let Some(lb) = cref.lower_bound {
-                            sel *= constraints[lb].selectivity;
-                        }
-                        if let Some(ub) = cref.upper_bound {
-                            sel *= constraints[ub].selectivity;
-                        }
-                        sel
-                    })
-                    .product();
-                return (eq_prefix_rows * range_selectivity).max(1.0)
-                    * join_probe_constant_selectivity;
-            }
-        }
+    let eq_prefix_rows = rows_of_first_key_column_from_column_stats(
+        constraints,
+        usable_constraint_refs,
+        base_row_count,
+    )
+    .or_else(|| {
+        analyze_ctx
+            .filter(|_| !usable_constraint_refs.is_empty())
+            .and_then(|ctx| estimate_rows_from_analyze_stats(ctx, usable_constraint_refs))
+    });
+    if let Some(eq_prefix_rows) = eq_prefix_rows {
+        // Apply range selectivity for any trailing non-equality constraints
+        // beyond the equality prefix. SQLite does this via whereRangeAdjust
+        // which divides by ~4 per range bound.
+        let eq_prefix_len = usable_constraint_refs
+            .iter()
+            .take_while(|cref| cref.eq.is_some())
+            .count();
+        let range_selectivity: f64 = usable_constraint_refs[eq_prefix_len..]
+            .iter()
+            .map(|cref| {
+                let mut sel = 1.0;
+                if let Some(lb) = cref.lower_bound {
+                    sel *= constraints[lb].selectivity;
+                }
+                if let Some(ub) = cref.upper_bound {
+                    sel *= constraints[ub].selectivity;
+                }
+                sel
+            })
+            .product();
+        return (eq_prefix_rows * range_selectivity).max(1.0) * join_probe_constant_selectivity;
     }
 
     if let Some(rows) = default_rows_for_first_column_of_unique_key(
@@ -592,6 +595,39 @@ pub(super) fn estimate_rows_per_seek(
         .product();
 
     (selectivity_multiplier * *base_row_count).max(1.0) * join_probe_constant_selectivity
+}
+
+/// The rows of a search with `=`, IS or IN on only the first column of the
+/// key, when the estimate of that condition comes from the statistics of the
+/// column ([Constraint::from_column_stats]). `None` for each other search.
+///
+/// The statistics of an index (`sqlite_stat1`) have the average number of
+/// rows of one value of the key, and NULL is one value there. The statistics
+/// of the column know more: the rows of a constant that is a common value,
+/// the rows with NULL for `IS NULL`, and, for a value that is not known, the
+/// average without the rows with NULL, which no `=` finds
+/// (var_eq_non_const() of PostgreSQL). PostgreSQL also estimates the rows of
+/// an index scan from the selectivities of its conditions (btcostestimate()
+/// of selfuncs.c: "numIndexTuples = btreeSelectivity * index->rel->tuples").
+///
+/// A key with `=` on two or more columns keeps the average of the index for
+/// these columns together, which the statistics of one column do not have.
+fn rows_of_first_key_column_from_column_stats(
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    base_row_count: RowCountEstimate,
+) -> Option<f64> {
+    let mut equalities = usable_constraint_refs
+        .iter()
+        .map_while(|cref| cref.eq.as_ref());
+    let first = equalities.next()?;
+    if equalities.next().is_some() {
+        return None;
+    }
+    let constraint = &constraints[first.constraint_pos];
+    constraint
+        .from_column_stats
+        .then(|| constraint.selectivity * *base_row_count)
 }
 
 /// Default number of rows that match `=` on the first column of an index

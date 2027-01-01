@@ -1024,15 +1024,21 @@ pub(super) fn table_constraints_from_where_clause(
                 };
                 let is_op = matches!(key_use.operator.as_ast_operator(), Some(ast::Operator::Is));
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
-                // On a column that an index or the rowid can search, the
-                // estimate stays the number that the search has, so that the
-                // condition has one estimate.
-                let column_estimate = match table_column {
-                    Some(column) if index.is_none() && !is_rowid && !column.is_rowid_alias() => {
-                        ColumnEstimate::of(schema, resolver, table_reference, column)
-                    }
-                    _ => None,
-                };
+                // `=` with a value of a column that has one row for each
+                // value finds one row. PostgreSQL has the same rule
+                // (var_eq_const() and var_eq_non_const() of selfuncs.c: "If
+                // we matched the var to a unique index, DISTINCT or GROUP-BY
+                // clause, assume there is exactly one match regardless of
+                // anything else").
+                let finds_one_row = !key_use.null_matching
+                    && matches!(
+                        key_use.operator.as_ast_operator(),
+                        Some(ast::Operator::Equals | ast::Operator::Is)
+                    )
+                    && has_one_row_for_each_value(table_reference, table_column, index, is_rowid);
+                let column_estimate = table_column.filter(|_| !finds_one_row).and_then(|column| {
+                    ColumnEstimate::of(schema, resolver, table_reference, column)
+                });
                 let from_column_stats = column_estimate.and_then(|estimate| {
                     if matches!(key_use.operator, ConstraintOperator::Like { .. }) {
                         // The statistics have the values of the text of a
@@ -1135,10 +1141,18 @@ pub(super) fn table_constraints_from_where_clause(
                         _ => None,
                     });
                 if let Some((key_use, not)) = in_test {
+                    // Each value of a column that has one row for each
+                    // value finds one row, as for `=`.
                     let from_column_stats = table_col_pos
-                        .filter(|pos| !is_rowid && index_for_column(*pos).is_none())
                         .map(|pos| &table_reference.table.columns()[pos])
-                        .filter(|column| !column.is_rowid_alias())
+                        .filter(|column| {
+                            !has_one_row_for_each_value(
+                                table_reference,
+                                Some(column),
+                                table_col_pos.and_then(index_for_column),
+                                is_rowid,
+                            )
+                        })
                         .and_then(|column| {
                             ColumnEstimate::of(schema, resolver, table_reference, column)
                         })
@@ -1499,19 +1513,7 @@ fn known_equality_selectivity(
     params: &CostModelParams,
     is_rowid: bool,
 ) -> Option<f64> {
-    // One column of a primary key with several columns is not unique on its
-    // own. The same is true for the first column of a unique index on several
-    // columns, like the TPC-H index on (l_orderkey, l_linenumber).
-    let is_single_column_primary_key = column.is_some_and(|c| c.primary_key())
-        && matches!(
-            &table_reference.table,
-            Table::BTree(table) if table.primary_key_columns.len() == 1
-        );
-    let is_unique = is_rowid
-        || column.is_some_and(|c| c.is_rowid_alias())
-        || is_single_column_primary_key
-        || index.is_some_and(|index| index.unique && index.columns.len() == 1);
-    if is_unique {
+    if has_one_row_for_each_value(table_reference, column, index, is_rowid) {
         let row_count = table_stats.and_then(|s| s.row_count).unwrap_or(0);
         return Some(if row_count > 0 {
             1.0 / row_count as f64
@@ -1530,6 +1532,29 @@ fn known_equality_selectivity(
         }
         _ => None,
     }
+}
+
+/// Whether each value of the column is in at most one row: the rowid, a
+/// primary key of one column, or the column of a unique index on one column.
+/// `index` is the index that gives the selectivity of the column.
+fn has_one_row_for_each_value(
+    table_reference: &JoinedTable,
+    column: Option<&Column>,
+    index: Option<&Index>,
+    is_rowid: bool,
+) -> bool {
+    // One column of a primary key with several columns is not unique on its
+    // own. The same is true for the first column of a unique index on several
+    // columns, like the TPC-H index on (l_orderkey, l_linenumber).
+    let is_single_column_primary_key = column.is_some_and(|c| c.primary_key())
+        && matches!(
+            &table_reference.table,
+            Table::BTree(table) if table.primary_key_columns.len() == 1
+        );
+    is_rowid
+        || column.is_some_and(|c| c.is_rowid_alias())
+        || is_single_column_primary_key
+        || index.is_some_and(|index| index.unique && index.columns.len() == 1)
 }
 
 /// Give the bounds of each column that come from the statistics of the

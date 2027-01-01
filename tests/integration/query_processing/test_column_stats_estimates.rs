@@ -124,6 +124,85 @@ fn a_comparison_with_a_constant_has_the_rows_of_the_statistics(tmp_db: TempDatab
     }
 }
 
+/// The tables `s` and `r` for the estimates of a column with an index and of
+/// a join. `s` has 4,000 rows and `r` has 2,000 rows. Each column that is
+/// not the primary key has an index.
+///
+/// - `s.grp` has the values 1, 2 and 3 in 60%, 30% and 10% of the rows.
+/// - `s.val` has 1,000 values with 4 rows each.
+/// - `s.opt` is NULL in 75% of the rows, and it has 7 values in the others.
+/// - `r.k` has 500 values with 4 rows each.
+/// - `r.j` is NULL in 80% of the rows, and it has 10 values in the others.
+const SETUP_WITH_INDEXES: [&str; 10] = [
+    "CREATE TABLE s (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, opt INTEGER)",
+    "CREATE INDEX s_grp ON s(grp)",
+    "CREATE INDEX s_val ON s(val)",
+    "CREATE INDEX s_opt ON s(opt)",
+    "INSERT INTO s
+     SELECT value,
+            CASE WHEN value % 10 < 6 THEN 1 WHEN value % 10 < 9 THEN 2 ELSE 3 END,
+            value % 1000,
+            CASE WHEN value % 4 = 0 THEN value % 7 ELSE NULL END
+     FROM generate_series(1, 4000)",
+    "CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER, j INTEGER)",
+    "CREATE INDEX r_k ON r(k)",
+    "CREATE INDEX r_j ON r(j)",
+    "INSERT INTO r
+     SELECT value, value % 500, CASE WHEN value % 5 = 0 THEN value % 50 ELSE NULL END
+     FROM generate_series(1, 2000)",
+    "PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE",
+];
+
+/// The number of rows that `query` returns.
+fn true_rows(conn: &Arc<Connection>, query: &str) -> f64 {
+    let rows = limbo_exec_rows(conn, &format!("SELECT count(*) FROM ({query})"));
+    let Value::Integer(count) = rows[0][0] else {
+        panic!("count(*) must be an integer");
+    };
+    count as f64
+}
+
+#[turso_macros::test]
+fn a_condition_on_a_column_with_an_index_has_the_rows_of_the_statistics(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for statement in SETUP_WITH_INDEXES {
+        conn.execute(statement).unwrap();
+    }
+    for condition in [
+        // The statistics of the index have 1,333 rows for each value.
+        "grp = 1",
+        "grp = 3",
+        "grp <> 1",
+        "grp < 2",
+        "grp IN (2, 3)",
+        // NULL is one value of the index.
+        "opt IS NULL",
+        "opt = 3",
+        "val < 100",
+        "val BETWEEN 100 AND 199",
+        // The rowid.
+        "id > 3000",
+        "id BETWEEN 100 AND 199",
+        "id = 100",
+    ] {
+        let query = format!("SELECT * FROM s WHERE {condition}");
+        let true_rows = true_rows(&conn, &query);
+        let estimate = estimated_rows(&conn, &query, "s");
+        assert!(
+            (estimate - true_rows).abs() <= (true_rows * 0.01).max(1.0),
+            "{condition}: the estimate is {estimate} rows and the table has {true_rows}"
+        );
+    }
+    // The search of the index has the rows of the value, and not the
+    // average of the index.
+    ignore_column_stats(&conn, true);
+    let without_statistics = estimated_rows(&conn, "SELECT * FROM s WHERE grp = 1", "s");
+    assert!(
+        (without_statistics - 4000.0 / 3.0).abs() < 1.0,
+        "{without_statistics}"
+    );
+}
+
 #[turso_macros::test]
 fn a_condition_that_no_row_passes_keeps_one_row(tmp_db: TempDatabase) {
     let conn = connect_with_column_stats(&tmp_db);
@@ -154,11 +233,8 @@ fn a_parameter_has_the_rows_of_an_average_value(tmp_db: TempDatabase) {
 fn a_condition_that_the_statistics_do_not_describe_keeps_its_estimate(tmp_db: TempDatabase) {
     let conn = connect_with_column_stats(&tmp_db);
     for condition in [
-        // A column with an index has the numbers of the index.
-        "idx = 7",
-        "idx < 10",
-        // The rowid.
-        "id < 100",
+        // `=` with a value of a column that has one row for each value.
+        "id = 100",
         // A comparison with a collation that is not that of the column.
         "name = 'NAME7' COLLATE NOCASE",
         // An expression of the column.

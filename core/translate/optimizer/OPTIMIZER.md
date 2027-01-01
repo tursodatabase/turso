@@ -232,6 +232,10 @@ The estimate gives these numbers:
 
 An access method keeps its own estimate of the rows that one search value has, because that number is a part of its cost.
 The estimate of the join gives the part of the searches that find rows (see "Cost of index searches").
+For a search with `=`, `IS` or `IN` on only the first column of a key, that number comes from the statistics of the column when it has them (`PRAGMA analyze_options`).
+The statistics of the index have the average number of rows of one value, and `NULL` is one value there.
+The statistics of the column have the rows of a common value, the rows with `NULL`, and the average without the rows with `NULL`.
+PostgreSQL also estimates the rows of an index scan from the selectivities of its conditions (`btcostestimate` in `selfuncs.c`).
 
 ### Keys
 
