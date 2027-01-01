@@ -12,8 +12,9 @@ export DOCKER_BUILD_ARGS="--build-arg antithesis=true"
 
 export DOCKERFILE=testing/stress/Dockerfile.antithesis-config
 
-# The compose file names the workload image. Give it the tag of this build,
-# so that the config image starts the image of its own commit.
+# The compose file names the workload image and the server image. Give them
+# the tag of this build, so that the config image starts the images of its
+# own commit.
 DOCKER_DIR=$(mktemp -d)
 trap 'rm -rf "$DOCKER_DIR"' EXIT
 sed "s/:antithesis-latest\$/:$DOCKER_IMAGE_VERSION/" testing/stress/docker-compose.yaml > "$DOCKER_DIR/docker-compose.yaml"
