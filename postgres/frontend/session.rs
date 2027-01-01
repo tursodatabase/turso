@@ -2780,7 +2780,7 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
 
 /// Whether `name`, a relation name written without a schema, names a relation of pg_catalog.
 /// Example: with `search_path = s, pg_catalog` and a table `s.pg_class`, `pg_class` names
-/// `s.pg_class`.
+/// `s.pg_class`. A relation of any kind in an earlier schema has the name first.
 // FIXME(pg-search-path): this is core's lookup of a relation, for the checks that run before
 // core looks up the name. Checks at core's lookup of the relation replace this.
 pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
@@ -2790,8 +2790,7 @@ pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
             .search_order_with_catalog()
             .into_iter()
             .take_while(|namespace| !namespace.id.is_root())
-            .filter_map(|namespace| schema.relation_kind(namespace.id, name))
-            .any(|kind| kind != RelationKind::Index)
+            .any(|namespace| crate::classes::relation_kind(&schema, namespace.id, name).is_some())
 }
 
 /// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).

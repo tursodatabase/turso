@@ -943,13 +943,12 @@ pub(crate) fn resolve_relation(
 ) -> turso_core::Result<Option<Relation>> {
     // The relation of the engine, or else the kind of a relation that only pg_class has.
     let found = scope.first(|schema, namespace| {
-        if let Some(relation) = schema.relation(namespace, name, RelationKinds::all()) {
-            return Some(Ok(relation));
-        }
-        // pg_class has a row for each relation. The engine has no index for a PRIMARY KEY
-        // that is the row ID of its table, so only pg_class has that `t_pkey`.
-        let class = class_catalog(schema)?.get_by_relname(namespace.id, name)?;
-        Some(Err(class.relkind))
+        let kind = relation_kind(schema, namespace.id, name)?;
+        Some(
+            schema
+                .relation(namespace, name, RelationKinds::all())
+                .ok_or(kind),
+        )
     });
     let Some(found) = found else {
         return Ok(None);
@@ -972,6 +971,24 @@ pub(crate) fn resolve_relation(
         not_supported(format!(
             "a statement that names \"{name}\", the index of a constraint,"
         ))
+    })
+}
+
+/// The kind of the relation named `name` in `namespace`, as a statement of PostgreSQL
+/// finds it: a relation of the engine, or else a relation that only pg_class has. The
+/// engine has no index for a PRIMARY KEY that is the row ID of its table, so only pg_class
+/// has that `t_pkey`.
+pub(crate) fn relation_kind(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> Option<RelationKind> {
+    schema.relation_kind(namespace, name).or_else(|| {
+        Some(
+            class_catalog(schema)?
+                .get_by_relname(namespace, name)?
+                .relkind,
+        )
     })
 }
 

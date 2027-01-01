@@ -989,3 +989,39 @@ test drop-policy-on-a-sequence-finds-no-policy {
 expect error {
     policy "rn_sqr_p" for table "rn_sqr_s" does not exist
 }
+
+# A relation in a schema before pg_catalog has the name of a catalog table first, and an
+# index is such a relation. search_path.sqltest has the test for DELETE.
+test insert-takes-an-index-with-the-name-of-a-catalog-table {
+    CREATE SCHEMA rn_cai_a;
+    CREATE TABLE rn_cai_a.rn_cai_t (i int);
+    CREATE INDEX pg_description ON rn_cai_a.rn_cai_t (i);
+    SET search_path TO rn_cai_a, pg_catalog;
+    INSERT INTO pg_description VALUES (1);
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pg_description"
+}
+
+# The index of an integer PRIMARY KEY is such a relation too. Only pg_class has it.
+test delete-takes-the-index-of-a-primary-key-with-the-name-of-a-catalog-table {
+    CREATE SCHEMA rn_cap_a;
+    CREATE TABLE rn_cap_a.rn_cap_t (id int CONSTRAINT pg_am PRIMARY KEY);
+    SET search_path TO rn_cap_a, pg_catalog;
+    DELETE FROM pg_am;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pg_am"
+}
+
+test drop-table-takes-the-index-of-a-primary-key-with-the-name-of-a-catalog-table {
+    CREATE SCHEMA rn_cad_a;
+    CREATE TABLE rn_cad_a.rn_cad_t (id int CONSTRAINT pg_am PRIMARY KEY);
+    SET search_path TO rn_cad_a, pg_catalog;
+    DROP TABLE pg_am;
+}
+@sqlstate 42809
+expect error {
+}
