@@ -1535,19 +1535,25 @@ impl CommitInfo {
         // A commit fsync that fails after it was submitted can end the
         // statement before the commit steps again. The statement reset waits
         // for the fsync before it rolls back, so the reset of the commit state
-        // is the first code that checks `data_sync_retry` for the failure.
-        if let Some(pending) = self.pending_sync.take() {
-            if let Some(err) = pending.completion.get_error() {
-                assert_sync_error_may_retry(
-                    pending.data_sync_retry,
-                    &LimboError::CompletionError(err),
-                );
-            }
-        }
+        // checks `data_sync_retry` for the failure.
+        self.take_failed_sync();
+        self.pending_sync = None;
         self.state = CommitState::PrepareWal;
         self.page_sources.clear();
         self.prepared_frames.clear();
         self.next_page_id = 0;
+    }
+
+    /// Removes the pending fsync if it failed. The process stops here if
+    /// `data_sync_retry` was off for its commit.
+    fn take_failed_sync(&mut self) {
+        let failed = self
+            .pending_sync
+            .take_if(|pending| pending.completion.get_error().is_some());
+        if let Some(pending) = failed {
+            let err = pending.completion.get_error().expect("the fsync failed");
+            assert_sync_error_may_retry(pending.data_sync_retry, &LimboError::CompletionError(err));
+        }
     }
 
     /// Start a batch, with space for `n` pages but at most `IOV_MAX`.
