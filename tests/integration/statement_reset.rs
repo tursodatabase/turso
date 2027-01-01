@@ -8,7 +8,7 @@ use asserting::prelude::*;
 use rusqlite::StatementStatus;
 use turso_core::StatementStatusCounter;
 use turso_core::{vdbe::StepResult, SessionRole};
-use turso_core::{ConnectOpts, Database, LimboError};
+use turso_core::{ConnectOpts, Database, LimboError, Value};
 
 /// Helper: step a statement through IO until it returns Row or Done.
 fn step_blocking(stmt: &mut turso_core::Statement) -> turso_core::Result<StepResult> {
@@ -237,6 +237,46 @@ fn attached_transaction_survives_reprepare_after_schema_change(
     dbg!(&turso_rows, &sqlite_rows);
     assert_eq!(turso_rows, sqlite_rows);
 
+    Ok(())
+}
+
+#[turso_macros::test(init_sql = "CREATE TABLE t (v INTEGER);")]
+fn reuse_update_after_partial_returning(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES (10), (20)")?;
+    let mut stmt = conn.prepare("UPDATE t SET v = v + ?1 RETURNING v")?;
+    stmt.bind_at(1.try_into()?, Value::from_i64(1))?;
+    assert!(matches!(step_blocking(&mut stmt)?, StepResult::Row));
+
+    // Reset must keep both updates and discard the unread RETURNING row.
+    stmt.reset()?;
+    stmt.bind_at(1.try_into()?, Value::from_i64(2))?;
+    let rows = stmt.run_collect_rows()?;
+    assert_that!(rows)
+        .column(0)
+        .contains_exactly_in_any_order([Cell::from(13), Cell::from(23)]);
+    Ok(())
+}
+
+#[turso_macros::test(init_sql = "CREATE TABLE t (id INTEGER NOT NULL UNIQUE);")]
+fn reuse_insert_after_constraint_error(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES (2)")?;
+    let mut stmt = conn.prepare("INSERT INTO t VALUES (?1), (?2)")?;
+    stmt.bind_at(1.try_into()?, Value::from_i64(1))?;
+    stmt.bind_at(2.try_into()?, Value::from_i64(2))?;
+    let err = stmt.run_ignore_rows().unwrap_err();
+    assert!(matches!(err, LimboError::Constraint(_)), "{err:?}");
+
+    // The failed insert must roll back its first row but keep the first binding.
+    stmt.reset()?;
+    stmt.bind_at(2.try_into()?, Value::from_i64(3))?;
+    stmt.run_ignore_rows()?;
+    conn.execute("COMMIT")?;
+    assert_that!(limbo_exec_rows(&conn, "SELECT id FROM t ORDER BY id"))
+        .column(0)
+        .contains_exactly([Cell::from(1), Cell::from(2), Cell::from(3)]);
     Ok(())
 }
 
