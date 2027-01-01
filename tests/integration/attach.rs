@@ -1470,3 +1470,24 @@ fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// ATTACH opens the file that an identifier names, in the case that the
+/// statement writes it. The schema name stays case-insensitive.
+#[test]
+fn attach_keeps_the_case_of_an_identifier_file_name() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    for (name, open, close) in [
+        ("Double.db", '"', '"'),
+        ("Tick.db", '`', '`'),
+        ("Bracket.db", '[', ']'),
+    ] {
+        let path = dir.path().join(name);
+        conn.execute(format!("ATTACH {open}{}{close} AS Aux", path.display()))?;
+        conn.execute("CREATE TABLE aux.t(x)")?;
+        conn.execute("DETACH aux")?;
+        assert_that!(path.exists()).described_as(name).is_true();
+    }
+    Ok(())
+}

@@ -65,9 +65,10 @@ pub(crate) fn translate_attach(
             });
         }
         Expr::Id(id) => {
-            // For ATTACH, identifiers should be treated as filename strings
+            // An identifier names the file in the case that the statement
+            // writes it, because file names can be case-sensitive.
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
+                value: id.as_str().to_string(),
                 dest: arg_reg,
             });
         }
