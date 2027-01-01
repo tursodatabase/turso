@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use turso_core::{
     CheckpointMode, ConnectOpts, Connection, Database, LimboError, MemoryIO, OpenFlags, Result,
-    SessionRole, IO,
+    SessionRole, StepResult, IO,
 };
 use turso_sdk_kit::{
     rsapi::{TursoConnection, TursoDatabaseConfig},
@@ -190,6 +190,29 @@ fn commit_of_statement_keeps_later_commit() {
                 conn.execute("UPDATE t SET id = id")
             });
             assert!(result.is_err(), "the statement must report the failure");
+        }
+    }
+}
+
+/// A reset or a drop of a statement that returned a row of `RETURNING` commits it.
+#[test]
+fn commit_of_reset_statement_keeps_later_commit() {
+    for (journal_mode, in_flight) in COMMIT_REQUESTS {
+        for failed_steps in [1, 3] {
+            let result = commit_after_failed_wait(journal_mode, in_flight, failed_steps, |conn| {
+                conn.execute("PRAGMA wal_autocheckpoint = 1")?;
+                let mut stmt = conn.prepare("UPDATE t SET id = id RETURNING id")?;
+                while !matches!(stmt.step()?, StepResult::Row) {
+                    stmt._io().step()?;
+                }
+                stmt.reset()
+            });
+            let error = result.expect_err("the reset must report the failure");
+            assert_eq!(
+                matches!(error, LimboError::CheckpointFailed(_)),
+                matches!(in_flight, InFlight::BackfillWrite),
+                "{error:?}"
+            );
         }
     }
 }

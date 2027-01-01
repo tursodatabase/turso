@@ -1784,11 +1784,21 @@ impl Statement {
                             break;
                         }
                         Ok(vdbe::execute::InsnFunctionStepResult::IO) => {
-                            // halt() is re-entered until it finishes; the
-                            // IO loop runs once per attempt, as before the
-                            // completion was parked in the state.
-                            drop(self.state.take_suspended_io());
-                            if let Err(e) = self.pager.io.step() {
+                            // A yield has no request to wait for, but what it
+                            // waits for can need a step of the IO.
+                            let suspended = self.state.take_suspended_io();
+                            let waited = if suspended.is_explicit_yield() {
+                                self.pager.io.step()
+                            } else {
+                                suspended.wait(self.pager.io.as_ref())
+                            };
+                            if let Err(e) = waited {
+                                // The commit is durable before its checkpoint runs.
+                                let e = if self.pager.is_checkpointing() {
+                                    LimboError::CheckpointFailed(e.to_string())
+                                } else {
+                                    e
+                                };
                                 capture_reset_error(
                                     &mut reset_error,
                                     e,
