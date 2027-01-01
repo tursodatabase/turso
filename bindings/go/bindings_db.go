@@ -3,7 +3,6 @@ package turso // import "github.com/tursodatabase/turso/go"
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -121,6 +120,11 @@ type TursoDatabaseConfig struct {
 }
 
 // define all necessary private C structs
+//
+// A field that points to memory of the library is a uintptr. A field that points to Go
+// memory must be a Go pointer, so that the compiler puts the memory on the heap and the
+// garbage collector keeps it. With a uintptr, the memory can be on the goroutine's
+// stack, and the address is stale after Go moves the stack to grow it.
 type turso_slice_ref_t struct {
 	ptr uintptr
 	len uintptr
@@ -137,16 +141,16 @@ type turso_log_t struct {
 
 type turso_config_t struct {
 	logger    uintptr // void (*logger)(const turso_log_t *log)
-	log_level uintptr
+	log_level *byte   // const char*
 }
 
 type turso_database_config_t struct {
 	async_io              uint64  // non-zero value interpreted as async IO
-	path                  uintptr // const char*
-	experimental_features uintptr // const char* or null
-	vfs                   uintptr // const char* or null
-	encryption_cipher     uintptr // const char* or null
-	encryption_hexkey     uintptr // const char* or null
+	path                  *byte   // const char*
+	experimental_features *byte   // const char* or null
+	vfs                   *byte   // const char* or null
+	encryption_cipher     *byte   // const char* or null
+	encryption_hexkey     *byte   // const char* or null
 	page_codec            uintptr // const turso_page_codec_v1_t* or null
 	open_flags            uint32
 }
@@ -310,14 +314,15 @@ func decodeCStringNoFree(p uintptr) string {
 	return string(unsafe.Slice(cur, n))
 }
 
-func makeCStringBytes(s string) ([]byte, uintptr) {
+// makeCString returns a zero-terminated copy of s, or nil if s is empty.
+func makeCString(s string) *byte {
 	if s == "" {
-		return nil, 0
+		return nil
 	}
 	b := make([]byte, 0, len(s)+1)
 	b = append(b, s...)
 	b = append(b, 0)
-	return b, uintptr(unsafe.Pointer(&b[0]))
+	return &b[0]
 }
 
 // ------- Logger callback plumbing --------
@@ -356,13 +361,9 @@ func turso_setup(config TursoConfig) error {
 		loggerHandler = config.Logger
 		cconf.logger = loggerCallback
 	}
-	// Log level C-string pointer
-	var levelBytes []byte
-	levelBytes, cconf.log_level = makeCStringBytes(config.LogLevel)
+	cconf.log_level = makeCString(config.LogLevel)
 	var errPtr *byte
 	status := c_turso_setup(&cconf, &errPtr)
-	// Keep Go memory alive during C call
-	runtime.KeepAlive(levelBytes)
 	if status == int32(TURSO_OK) {
 		return nil
 	}
@@ -373,24 +374,11 @@ func turso_setup(config TursoConfig) error {
 // turso_database_new creates database holder but do not open it.
 func turso_database_new(config TursoDatabaseConfig) (TursoDatabase, error) {
 	var cconf turso_database_config_t
-	var pathBytes []byte
-	var expBytes []byte
-	var vfsBytes []byte
-	var encryptionCipherBytes []byte
-	var encryptionHexkeyBytes []byte
-	pathBytes, cconf.path = makeCStringBytes(config.Path)
-	if config.ExperimentalFeatures != "" {
-		expBytes, cconf.experimental_features = makeCStringBytes(config.ExperimentalFeatures)
-	}
-	if config.Vfs != "" {
-		vfsBytes, cconf.vfs = makeCStringBytes(config.Vfs)
-	}
-	if config.Encryption.Cipher != "" {
-		encryptionCipherBytes, cconf.encryption_cipher = makeCStringBytes(config.Encryption.Cipher)
-	}
-	if config.Encryption.Hexkey != "" {
-		encryptionHexkeyBytes, cconf.encryption_hexkey = makeCStringBytes(config.Encryption.Hexkey)
-	}
+	cconf.path = makeCString(config.Path)
+	cconf.experimental_features = makeCString(config.ExperimentalFeatures)
+	cconf.vfs = makeCString(config.Vfs)
+	cconf.encryption_cipher = makeCString(config.Encryption.Cipher)
+	cconf.encryption_hexkey = makeCString(config.Encryption.Hexkey)
 	cconf.async_io = 0
 	if config.AsyncIO {
 		cconf.async_io = 1
@@ -399,11 +387,6 @@ func turso_database_new(config TursoDatabaseConfig) (TursoDatabase, error) {
 	var db *turso_database_t
 	var errPtr *byte
 	status := c_turso_database_new(&cconf, &db, &errPtr)
-	runtime.KeepAlive(pathBytes)
-	runtime.KeepAlive(expBytes)
-	runtime.KeepAlive(vfsBytes)
-	runtime.KeepAlive(encryptionCipherBytes)
-	runtime.KeepAlive(encryptionHexkeyBytes)
 	if status == int32(TURSO_OK) {
 		return TursoDatabase(db), nil
 	}

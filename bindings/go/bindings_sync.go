@@ -1,7 +1,6 @@
 package turso // import "github.com/tursodatabase/turso/go"
 
 import (
-	"runtime"
 	"strings"
 	"unsafe"
 
@@ -130,21 +129,27 @@ type TursoSyncIoFullWriteRequest struct {
 // ------------- Private C-compatible structs -------------
 
 type turso_sync_database_config_t struct {
-	path                              uintptr // const char*
-	remote_url                        uintptr // const char*
-	client_name                       uintptr // const char*
+	path                              *byte // const char*
+	remote_url                        *byte // const char*
+	client_name                       *byte // const char*
 	long_poll_timeout_ms              int32
 	bootstrap_if_empty                bool
 	reserved_bytes                    int32
 	partial_bootstrap_strategy_prefix int32
-	partial_bootstrap_strategy_query  uintptr // const char*
+	partial_bootstrap_strategy_query  *byte // const char*
 	partial_bootstrap_segment_size    uintptr
 	partial_bootstrap_prefetch        bool
-	remote_encryption_key             uintptr // const char*
-	remote_encryption_cipher          uintptr // const char*
+	remote_encryption_key             *byte   // const char*
+	remote_encryption_cipher          *byte   // const char*
 	push_operations_threshold         uintptr // size_t
 	pull_bytes_threshold              uintptr // size_t
 	logical_mvcc_pull                 bool
+}
+
+// turso_go_slice_ref_t is a turso_slice_ref_t that points to Go memory.
+type turso_go_slice_ref_t struct {
+	ptr *byte
+	len uintptr
 }
 
 type turso_sync_io_http_request_t struct {
@@ -301,7 +306,7 @@ var (
 
 	c_turso_sync_database_io_poison func(
 		self TursoSyncIoItem,
-		err *turso_slice_ref_t,
+		err *turso_go_slice_ref_t,
 	) int32
 
 	c_turso_sync_database_io_status func(
@@ -311,7 +316,7 @@ var (
 
 	c_turso_sync_database_io_push_buffer func(
 		self TursoSyncIoItem,
-		buffer *turso_slice_ref_t,
+		buffer *turso_go_slice_ref_t,
 	) int32
 
 	c_turso_sync_database_io_done func(
@@ -403,17 +408,10 @@ func turso_sync_database_new(dbConfig TursoDatabaseConfig, syncConfig TursoSyncD
 	}
 	// Build C database config
 	var cdb turso_database_config_t
-	var pathBytes, expBytes, localCipherBytes, localKeyBytes []byte
-	pathBytes, cdb.path = makeCStringBytes(dbConfig.Path)
-	if dbConfig.ExperimentalFeatures != "" {
-		expBytes, cdb.experimental_features = makeCStringBytes(dbConfig.ExperimentalFeatures)
-	}
-	if dbConfig.Encryption.Cipher != "" {
-		localCipherBytes, cdb.encryption_cipher = makeCStringBytes(dbConfig.Encryption.Cipher)
-	}
-	if dbConfig.Encryption.Hexkey != "" {
-		localKeyBytes, cdb.encryption_hexkey = makeCStringBytes(dbConfig.Encryption.Hexkey)
-	}
+	cdb.path = makeCString(dbConfig.Path)
+	cdb.experimental_features = makeCString(dbConfig.ExperimentalFeatures)
+	cdb.encryption_cipher = makeCString(dbConfig.Encryption.Cipher)
+	cdb.encryption_hexkey = makeCString(dbConfig.Encryption.Hexkey)
 	cdb.async_io = 0
 	if dbConfig.AsyncIO {
 		cdb.async_io = 1
@@ -421,26 +419,18 @@ func turso_sync_database_new(dbConfig TursoDatabaseConfig, syncConfig TursoSyncD
 
 	// Build C sync config
 	var csync turso_sync_database_config_t
-	var syncPathBytes, remoteUrlBytes, clientNameBytes, queryBytes []byte
-	var encryptionKeyBytes, encryptionCipherBytes []byte
-	syncPathBytes, csync.path = makeCStringBytes(syncConfig.Path)
-	remoteUrlBytes, csync.remote_url = makeCStringBytes(syncConfig.RemoteUrl)
-	clientNameBytes, csync.client_name = makeCStringBytes(syncConfig.ClientName)
+	csync.path = makeCString(syncConfig.Path)
+	csync.remote_url = makeCString(syncConfig.RemoteUrl)
+	csync.client_name = makeCString(syncConfig.ClientName)
 	csync.long_poll_timeout_ms = int32(syncConfig.LongPollTimeoutMs)
 	csync.bootstrap_if_empty = syncConfig.BootstrapIfEmpty
 	csync.reserved_bytes = int32(syncConfig.ReservedBytes)
 	csync.partial_bootstrap_strategy_prefix = int32(syncConfig.PartialBootstrapStrategyPrefix)
 	csync.partial_bootstrap_segment_size = uintptr(syncConfig.PartialBootstrapSegmentSize)
 	csync.partial_bootstrap_prefetch = syncConfig.PartialBootstrapPrefetch
-	if syncConfig.PartialBootstrapStrategyQuery != "" {
-		queryBytes, csync.partial_bootstrap_strategy_query = makeCStringBytes(syncConfig.PartialBootstrapStrategyQuery)
-	}
-	if syncConfig.RemoteEncryptionKey != "" {
-		encryptionKeyBytes, csync.remote_encryption_key = makeCStringBytes(syncConfig.RemoteEncryptionKey)
-	}
-	if syncConfig.RemoteEncryptionCipher != "" {
-		encryptionCipherBytes, csync.remote_encryption_cipher = makeCStringBytes(syncConfig.RemoteEncryptionCipher)
-	}
+	csync.partial_bootstrap_strategy_query = makeCString(syncConfig.PartialBootstrapStrategyQuery)
+	csync.remote_encryption_key = makeCString(syncConfig.RemoteEncryptionKey)
+	csync.remote_encryption_cipher = makeCString(syncConfig.RemoteEncryptionCipher)
 	csync.push_operations_threshold = uintptr(syncConfig.PushOperationsThreshold)
 	csync.pull_bytes_threshold = uintptr(syncConfig.PullBytesThreshold)
 	csync.logical_mvcc_pull = syncConfig.LogicalMvccPull
@@ -448,19 +438,6 @@ func turso_sync_database_new(dbConfig TursoDatabaseConfig, syncConfig TursoSyncD
 	var db *turso_sync_database_t
 	var errPtr *byte
 	status := c_turso_sync_database_new(&cdb, &csync, &db, &errPtr)
-
-	// Keep Go memory alive during C call
-	runtime.KeepAlive(pathBytes)
-	runtime.KeepAlive(remoteUrlBytes)
-	runtime.KeepAlive(expBytes)
-	runtime.KeepAlive(localCipherBytes)
-	runtime.KeepAlive(localKeyBytes)
-	runtime.KeepAlive(syncPathBytes)
-	runtime.KeepAlive(clientNameBytes)
-	runtime.KeepAlive(queryBytes)
-	runtime.KeepAlive(encryptionKeyBytes)
-	runtime.KeepAlive(encryptionCipherBytes)
-
 	if status == int32(TURSO_OK) {
 		return TursoSyncDatabase(db), nil
 	}
@@ -720,16 +697,12 @@ func turso_sync_database_io_request_full_write(self TursoSyncIoItem) (TursoSyncI
 
 // turso_sync_database_io_poison marks IO request completion with error.
 func turso_sync_database_io_poison(self TursoSyncIoItem, errMsg string) error {
-	var ref turso_slice_ref_t
-	var bytes []byte
+	var ref turso_go_slice_ref_t
 	if errMsg != "" {
-		bytes = []byte(errMsg)
-		ref.ptr = uintptr(unsafe.Pointer(&bytes[0]))
-		ref.len = uintptr(len(bytes))
+		ref.ptr = unsafe.StringData(errMsg)
+		ref.len = uintptr(len(errMsg))
 	}
 	status := c_turso_sync_database_io_poison(self, &ref)
-	// Keep Go memory alive during call
-	runtime.KeepAlive(bytes)
 	if status == int32(TURSO_OK) {
 		return nil
 	}
@@ -747,14 +720,12 @@ func turso_sync_database_io_status(self TursoSyncIoItem, statusCode int) error {
 
 // turso_sync_database_io_push_buffer pushes bytes to the IO completion buffer.
 func turso_sync_database_io_push_buffer(self TursoSyncIoItem, buffer []byte) error {
-	var ref turso_slice_ref_t
+	var ref turso_go_slice_ref_t
 	if len(buffer) > 0 {
-		ref.ptr = uintptr(unsafe.Pointer(&buffer[0]))
+		ref.ptr = &buffer[0]
 		ref.len = uintptr(len(buffer))
 	}
 	status := c_turso_sync_database_io_push_buffer(self, &ref)
-	// Keep Go memory alive during call
-	runtime.KeepAlive(buffer)
 	if status == int32(TURSO_OK) {
 		return nil
 	}
