@@ -11,7 +11,7 @@ use crate::translate::emitter::emit_jump_if_other_spelling;
 use crate::translate::expr::{emit_stored_column, maybe_apply_affinity};
 
 use crate::ast;
-use crate::connection::CompiledSetting;
+use crate::connection::{CompiledSetting, ListedOption};
 use crate::{
     bail_error, bail_parse_error,
     function::{Func, FuncCtx, ScalarFunc},
@@ -50,27 +50,13 @@ pub(crate) enum AnalyzeOption {
     ColumnStatsFullScan,
 }
 
-impl AnalyzeOption {
-    /// The flag of the connection that holds this option.
-    pub(crate) fn setting(self) -> CompiledSetting {
+impl ListedOption for AnalyzeOption {
+    const SUBJECT: &'static str = "ANALYZE";
+
+    fn setting(self) -> CompiledSetting {
         match self {
             Self::ColumnStatsFullScan => CompiledSetting::AnalyzeColumnStatsFullScan,
         }
-    }
-
-    /// Parse the value of `PRAGMA analyze_options`: names of options with
-    /// commas between them. An empty text is the empty list. An unknown name
-    /// is an error, so that a wrong spelling cannot silently do nothing.
-    pub(super) fn parse_list(text: &str) -> Result<Vec<Self>> {
-        text.split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(|name| {
-                name.parse().map_err(|_| {
-                    crate::LimboError::ParseError(format!("unknown ANALYZE option: {name}"))
-                })
-            })
-            .collect()
     }
 }
 
@@ -224,7 +210,7 @@ pub(super) fn translate_analyze(
     // The column statistics are for the tables of the main database only: a
     // row of the statistics has the name of its table, and no database.
     // ANALYZE of one index does today's work only.
-    let collects_column_stats = connection.analyze_option(AnalyzeOption::ColumnStatsFullScan)
+    let collects_column_stats = connection.listed_option(AnalyzeOption::ColumnStatsFullScan)
         && namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
         && analyze_targets.iter().any(|(_, index)| index.is_none());
     if collects_column_stats {

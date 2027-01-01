@@ -366,16 +366,18 @@ fn estimates_are_those_of_postgresql() {
         let selectivity = match *kind {
             "eq" => stats.equal_selectivity(&arg.value(), false, rows),
             "ne" => stats.equal_selectivity(&arg.value(), true, rows),
-            "lt" => stats.comparison_selectivity(Comparison::Less, &arg.value(), rows),
-            "le" => stats.comparison_selectivity(Comparison::LessOrEqual, &arg.value(), rows),
-            "gt" => stats.comparison_selectivity(Comparison::Greater, &arg.value(), rows),
-            "ge" => stats.comparison_selectivity(Comparison::GreaterOrEqual, &arg.value(), rows),
+            "lt" => stats.comparison_selectivity(Inequality::Less, &arg.value(), rows),
+            "le" => stats.comparison_selectivity(Inequality::LessOrEqual, &arg.value(), rows),
+            "gt" => stats.comparison_selectivity(Inequality::Greater, &arg.value(), rows),
+            "ge" => stats.comparison_selectivity(Inequality::GreaterOrEqual, &arg.value(), rows),
             "isnull" => stats.null_selectivity(false),
             "notnull" => stats.null_selectivity(true),
             "in" | "notin" => {
                 let List(values) = arg else { panic!("{arg:?}") };
-                let values: Vec<Value> = values.iter().map(|value| value.value()).collect();
-                stats.in_list_selectivity(&values, *kind == "notin", rows)
+                let equal = values
+                    .iter()
+                    .map(|value| stats.equal_selectivity(&value.value(), false, rows));
+                stats.in_list_selectivity(equal, false, *kind == "notin")
             }
             other => panic!("{other}"),
         };

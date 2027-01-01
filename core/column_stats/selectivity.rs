@@ -30,7 +30,7 @@ use crate::types::{AsValueRef, Value};
 
 /// A comparison of a column with a constant, `column OP constant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Comparison {
+pub(crate) enum Inequality {
     Less,
     LessOrEqual,
     Greater,
@@ -148,7 +148,7 @@ impl ColumnStats {
     /// `>` and `>=`. scalarineqsel().
     pub(crate) fn comparison_selectivity(
         &self,
-        comparison: Comparison,
+        comparison: Inequality,
         constant: &Value,
         table_rows: f64,
     ) -> f64 {
@@ -161,10 +161,10 @@ impl ColumnStats {
         let passes = |value: &Value| {
             let ordering = order.compare(value.as_value_ref(), constant.as_value_ref());
             match comparison {
-                Comparison::Less => ordering.is_lt(),
-                Comparison::LessOrEqual => ordering.is_le(),
-                Comparison::Greater => ordering.is_gt(),
-                Comparison::GreaterOrEqual => ordering.is_ge(),
+                Inequality::Less => ordering.is_lt(),
+                Inequality::LessOrEqual => ordering.is_le(),
+                Inequality::Greater => ordering.is_gt(),
+                Inequality::GreaterOrEqual => ordering.is_ge(),
             }
         };
         // mcv_selectivity(): "add up the fractions of the MCV entries that
@@ -197,7 +197,7 @@ impl ColumnStats {
     /// `passes` says if a value passes. ineq_histogram_selectivity().
     fn histogram_selectivity(
         &self,
-        comparison: Comparison,
+        comparison: Inequality,
         constant: &Value,
         passes: &impl Fn(&Value) -> bool,
         table_rows: f64,
@@ -206,10 +206,10 @@ impl ColumnStats {
         if bounds.len() < 2 {
             return None;
         }
-        let is_greater = matches!(comparison, Comparison::Greater | Comparison::GreaterOrEqual);
+        let is_greater = matches!(comparison, Inequality::Greater | Inequality::GreaterOrEqual);
         let with_equal = matches!(
             comparison,
-            Comparison::LessOrEqual | Comparison::GreaterOrEqual
+            Inequality::LessOrEqual | Inequality::GreaterOrEqual
         );
         // "Use binary search to find the desired location, namely the right
         // end of the histogram bin containing the comparison value, which is
@@ -311,32 +311,29 @@ impl ColumnStats {
         }
     }
 
-    /// The part of the rows that pass `column IN (constants)`, or
-    /// `column NOT IN (constants)` with `negate`. scalararraysel().
+    /// The part of the rows that pass `column IN (values)`, or
+    /// `column NOT IN (values)` with `negate`. `equal` has the estimate of
+    /// `column = value` for each value of the list, and `has_null` says that
+    /// a value of the list is NULL. scalararraysel().
     ///
     /// For NOT IN, PostgreSQL multiplies the estimates of `<>` for each
-    /// constant, or adds them when the sum is possible, and each of them has
+    /// value, or adds them when the sum is possible, and each of them has
     /// the part of the rows with NULL removed. So it removes that part one
-    /// time for each constant. This function removes it one time: a row with
+    /// time for each value. This function removes it one time: a row with
     /// NULL fails NOT IN one time.
     pub(crate) fn in_list_selectivity(
         &self,
-        constants: &[Value],
+        equal: impl IntoIterator<Item = f64>,
+        has_null: bool,
         negate: bool,
-        table_rows: f64,
     ) -> f64 {
         // "if (!useOr && array_contains_nulls(arrayval))": no row passes NOT
         // IN of a list with NULL.
-        if negate
-            && constants
-                .iter()
-                .any(|constant| matches!(constant, Value::Null))
-        {
+        if negate && has_null {
             return 0.0;
         }
         let (mut selectivity, mut disjoint) = (0.0, 0.0);
-        for constant in constants {
-            let equal = self.equal_selectivity(constant, false, table_rows);
+        for equal in equal {
             selectivity = selectivity + equal - selectivity * equal;
             disjoint += equal;
         }
@@ -349,6 +346,82 @@ impl ColumnStats {
         }
         if negate {
             selectivity = 1.0 - selectivity - self.null_part();
+        }
+        selectivity.clamp(0.0, 1.0)
+    }
+
+    /// The part of the rows that pass two bounds on the column, for example
+    /// `column >= a AND column < b`. `low` and `high` are the estimates of
+    /// the two bounds. The rule for a pair of range clauses of
+    /// clauselist_selectivity() (`src/backend/optimizer/path/clausesel.c`).
+    pub(crate) fn range_pair_selectivity(&self, low: f64, high: f64) -> f64 {
+        // DEFAULT_RANGE_INEQ_SEL of PostgreSQL.
+        const DEFAULT_RANGE: f64 = 0.005;
+        // "s2 = rqlist->hibound + rqlist->lobound - 1.0;
+        //  /* Adjust for double-exclusion of NULLs */
+        //  s2 += nulltestsel(root, IS_NULL, rqlist->var, ...);"
+        let selectivity = high + low - 1.0 + self.null_part();
+        if selectivity > 0.0 {
+            selectivity
+        } else if selectivity < -0.01 {
+            // "No data available --- use a default estimate that is small,
+            // but not real small."
+            DEFAULT_RANGE
+        } else {
+            // "It's just roundoff error; use a small positive value"
+            1.0e-10
+        }
+    }
+
+    /// The part of the rows whose value matches a pattern, or does not
+    /// match it with `negate`. `matches` says if a value matches.
+    /// patternsel_common() of `src/backend/utils/adt/like_support.c`, for a
+    /// pattern that is not an exact value.
+    ///
+    /// Two things are different from PostgreSQL. With a histogram of 10 to
+    /// 99 bounds, PostgreSQL mixes the part of the bounds that match with an
+    /// estimate from the text of the pattern, and this function uses the
+    /// bounds alone. With fewer than 10 bounds, PostgreSQL uses the estimate
+    /// from the text alone, and this function uses `without_histogram`, the
+    /// fixed number that the optimizer uses for a column with no statistics.
+    pub(crate) fn pattern_selectivity(
+        &self,
+        matches: impl Fn(&Value) -> bool,
+        negate: bool,
+        without_histogram: f64,
+    ) -> f64 {
+        // histogram_selectivity() with min_hist_size 10 and n_skip 1: "we
+        // ignore the first and last n_skip histogram elements, on the
+        // grounds that they are outliers and hence not very representative."
+        const MIN_BOUNDS: usize = 10;
+        let bounds = &self.histogram;
+        let mut selectivity = if bounds.len() >= MIN_BOUNDS {
+            let inner = &bounds[1..bounds.len() - 1];
+            inner.iter().filter(|bound| matches(bound)).count() as f64 / inner.len() as f64
+        } else {
+            without_histogram
+        };
+        // "In any case, don't believe extremely small or large estimates."
+        selectivity = selectivity.clamp(0.0001, 0.9999);
+        // "If we have most-common-values info, add up the fractions of the
+        // MCV entries that satisfy MCV OP PATTERN. These fractions
+        // contribute directly to the result selectivity."
+        let (mut common, mut common_that_match) = (0.0, 0.0);
+        for (position, (value, _)) in self.most_common.iter().enumerate() {
+            let part = self.most_common_part(position);
+            if matches(value) {
+                common_that_match += part;
+            }
+            common += part;
+        }
+        let null_part = self.null_part();
+        // "Now merge the results from the MCV and histogram calculations,
+        // realizing that the histogram covers only the non-null values that
+        // are not listed in MCV."
+        selectivity = selectivity * (1.0 - null_part - common) + common_that_match;
+        // "now adjust if we wanted not-match rather than match"
+        if negate {
+            selectivity = 1.0 - selectivity - null_part;
         }
         selectivity.clamp(0.0, 1.0)
     }

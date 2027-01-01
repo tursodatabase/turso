@@ -135,6 +135,11 @@ fn constraint_output_multipliers_for(
             && include(constraint)
     }) {
         multiplier *= constraint.selectivity;
+        // The bounds of a column with statistics have the estimate of the
+        // bounds together already.
+        if constraint.from_column_stats {
+            continue;
+        }
 
         let dominated_col = constraint.table_col_pos;
         let is_lower = matches!(
@@ -212,30 +217,58 @@ fn rows_after_join(
     // Statistics give an average match count, but not its distribution.
     // A Poisson model estimates the chance that an input row has no match.
     let unmatched_probability = (-matching_rows_per_input).exp();
-    let outer_join_rows_per_input = matching_rows_per_input + unmatched_probability;
 
-    let selects_unmatched_rows = |constraint: &super::constraints::Constraint| {
+    // A test for NULL in the WHERE clause sees the rows of the table and the
+    // rows that the join adds for an input row with no match, which have
+    // NULL in each column. The part of the rows of the table with NULL in
+    // the column applies only to the first kind. So the estimate has one
+    // part for each kind: the part of the matching rows that pass the test,
+    // and the part of the added rows that pass it.
+    //
+    // PostgreSQL has no such rule. It makes an anti join of
+    // `a LEFT JOIN b ... WHERE b.x IS NULL` when the join condition is
+    // strict for `b.x` (reduce_outer_joins() of
+    // `src/backend/optimizer/prep/prepjointree.c`), and for other columns
+    // it uses the part of the rows of `b` with NULL in the column.
+    let null_test_parts = |constraint: &super::constraints::Constraint| {
         if is_on_term(constraint)
-            || !matches!(constraint.operator.as_ast_operator(), Some(Operator::Is))
+            || !matches!(
+                constraint.get_constraining_expr_ref(where_clause),
+                crate::ast::Expr::Literal(crate::ast::Literal::Null)
+            )
         {
-            return false;
+            return None;
         }
-        matches!(
-            constraint.get_constraining_expr_ref(where_clause),
-            crate::ast::Expr::Literal(crate::ast::Literal::Null)
-        ) && constraint.table_col_pos.is_some_and(|column_pos| {
+        let never_null = constraint.table_col_pos.is_some_and(|column_pos| {
             rhs_table
                 .table
                 .get_column_at(column_pos)
                 .is_some_and(|column| column.is_rowid_alias() || column.notnull())
-        })
+        });
+        match constraint.operator.as_ast_operator() {
+            // `x IS NULL` keeps each added row.
+            Some(Operator::Is) if never_null => Some((0.0, 1.0)),
+            Some(Operator::Is) if constraint.from_column_stats => {
+                Some((constraint.selectivity, 1.0))
+            }
+            // `x IS NOT NULL` removes each added row.
+            Some(Operator::IsNot) if constraint.from_column_stats => {
+                Some((constraint.selectivity, 0.0))
+            }
+            _ => None,
+        }
     };
-    let selects_only_unmatched_rows = rhs_constraints.constraints.iter().any(|constraint| {
+    let (mut matching_part, mut unmatched_part) = (1.0, 1.0);
+    for constraint in rhs_constraints.constraints.iter().filter(|constraint| {
         !method
             .consumed_where_terms
             .get(constraint.where_clause_pos.0)
-            && selects_unmatched_rows(constraint)
-    });
+    }) {
+        if let Some((of_matching, of_unmatched)) = null_test_parts(constraint) {
+            matching_part *= of_matching;
+            unmatched_part *= of_unmatched;
+        }
+    }
     let where_selectivity = constraint_output_multipliers_for(
         planning_context,
         rhs_constraints,
@@ -243,13 +276,10 @@ fn rows_after_join(
         rhs_mask,
         &method.consumed_where_terms,
         &Default::default(),
-        |constraint| !is_on_term(constraint) && !selects_unmatched_rows(constraint),
+        |constraint| !is_on_term(constraint) && null_test_parts(constraint).is_none(),
     );
-    let rows_per_input = if selects_only_unmatched_rows {
-        unmatched_probability
-    } else {
-        outer_join_rows_per_input
-    };
+    let rows_per_input =
+        matching_rows_per_input * matching_part + unmatched_probability * unmatched_part;
     input_cardinality * rows_per_input * where_selectivity
 }
 
