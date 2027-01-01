@@ -968,7 +968,6 @@ expect {
 
 # The first schema of the path that has the name decides, also when the name there is the index
 # of a constraint.
-@compat-gap "syntax:comment"
 test comment-on-an-index-that-the-index-of-a-constraint-hides {
     CREATE SCHEMA sp_first;
     CREATE SCHEMA sp_second;
@@ -982,12 +981,7 @@ test comment-on-an-index-that-the-index-of-a-constraint-hides {
 expect {
     mine|
 }
-@sqlstate 0A000
-expect @tursopg error {
-    COMMENT ON the index of a constraint is not supported
-}
 
-@compat-gap "syntax:comment"
 test pg-catalog-listed-last-comment-on-an-index-that-the-index-of-a-constraint-hides {
     CREATE SCHEMA sp_first;
     CREATE SCHEMA sp_second;
@@ -1001,12 +995,7 @@ test pg-catalog-listed-last-comment-on-an-index-that-the-index-of-a-constraint-h
 expect {
     mine|
 }
-@sqlstate 0A000
-expect @tursopg error {
-    COMMENT ON the index of a constraint is not supported
-}
 
-@compat-gap "syntax:comment"
 test pg-catalog-listed-last-comment-on-the-index-of-a-constraint-with-the-name-of-a-catalog {
     CREATE SCHEMA sp_first;
     CREATE TABLE sp_first.u (a int, CONSTRAINT pg_am UNIQUE (a));
@@ -1016,10 +1005,6 @@ test pg-catalog-listed-last-comment-on-the-index-of-a-constraint-with-the-name-o
 }
 expect {
     mine
-}
-@sqlstate 0A000
-expect @tursopg error {
-    COMMENT ON the index of a constraint is not supported
 }
 
 # The index of a constraint in a later schema does not hide the relation.

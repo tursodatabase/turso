@@ -1,0 +1,12 @@
+@database :memory:
+
+# SQLite runs a subquery in the LIMIT of a recursive CTE. Turso does not support it.
+
+test recursive-cte-limit-in-table {
+    CREATE TABLE u(a);
+    INSERT INTO u VALUES (1), (2);
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT (1 IN u)) SELECT * FROM c;
+}
+expect error {
+    Subquery is not supported in this position
+}

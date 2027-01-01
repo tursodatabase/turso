@@ -1,8 +1,9 @@
 //! Run a SQL script on Turso and SQLite side by side and show where they
 //! disagree.
 //!
-//! This is the follow-up tool to a fuzzer failure: `minimized.sql` (or any
-//! statement-per-line script) goes in, and every statement's outcome on both
+//! This is the follow-up tool to a fuzzer failure: a finding file
+//! `simulator-output/findings/<id>.sql` (or any statement-per-line script)
+//! goes in, and every statement's outcome on both
 //! engines comes out, with divergences marked. Unlike the tursodb shell, the
 //! Turso connection here has ATTACH enabled and an `aux` in-memory database
 //! attached when the script asks for one, so fuzzer reproductions run
@@ -12,7 +13,7 @@
 //!
 //! ```bash
 //!     cargo run -q -p differential-fuzzer --bin differential_probe -- \
-//!         simulator-output/minimized.sql
+//!         simulator-output/findings/dfz-ba374005df.sql
 //! ```
 //!
 //! With no argument the script is read from stdin. Statements are one per
@@ -22,8 +23,9 @@
 use std::io::Read;
 
 use anyhow::Result;
+use differential_fuzzer::engine_pair::EnginePair;
 use differential_fuzzer::oracle::QueryResult;
-use differential_fuzzer::shrink::{EnginePair, query_results_differ};
+use differential_fuzzer::oracle::query_results_differ;
 
 fn brief(result: &QueryResult) -> String {
     match result {

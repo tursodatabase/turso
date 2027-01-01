@@ -725,17 +725,6 @@ pub(super) fn translate_create_policy(
     connection: &Arc<Connection>,
 ) -> Result<()> {
     let (namespace, table) = row_security_table(&policy.tbl_name, resolver)?;
-    if policy.check_expr.is_some()
-        && matches!(
-            policy.command,
-            ast::PolicyCommand::Select | ast::PolicyCommand::Delete
-        )
-    {
-        bail_parse_error!("WITH CHECK cannot be applied to SELECT or DELETE");
-    }
-    if policy.using_expr.is_some() && policy.command == ast::PolicyCommand::Insert {
-        bail_parse_error!("only WITH CHECK expression allowed for INSERT");
-    }
     // The policy name is kept as the parser gives it, as in PostgreSQL,
     // where a quoted name keeps its case, so "Own" and own are two policies.
     let mut stored = policy.clone();
@@ -953,10 +942,7 @@ fn prepare_policy_expr(
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
-            ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_error!(NotSupported, "subqueries in policies are not supported")
-            }
-            ast::Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_)) => {
+            expr if expr.is_subquery() => {
                 bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {

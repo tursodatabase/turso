@@ -28,19 +28,26 @@
 //!
 //! # Not here
 //!
-//! - `record_in`, `record_recv`, `record_send` and the comparison and hash
-//!   functions of `record`: no statement makes a value that needs them.
+//! - `record_in`, `record_recv`, `record_send`, and the functions of `record`
+//!   that order, hash or compare the bytes of rows.
 
 use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
 
-use crate::functions::arrayfuncs::ArrayElement;
+use crate::functions::arrayfuncs::{
+    elements_equal, equality_function_with_collation, ArrayElement,
+};
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
-use crate::functions::lsyscache::{get_type_io_data, lookup_rowtype_tupdesc, IOFuncSelector};
+use crate::functions::error::{ereport, ERRCODE_DATATYPE_MISMATCH};
+use crate::functions::lsyscache::{
+    format_type_be, get_type_io_data, lookup_rowtype_tupdesc, IOFuncSelector,
+};
+use crate::functions::session::Attribute;
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::{ports, Port};
 
-pub(super) const PORTS: &[Port] = ports![record_out];
+pub(super) const PORTS: &[Port] = ports![record_out, record_eq, record_ne];
 
 /// The bytes before the fields.
 const HEADER: usize = 12;
@@ -205,6 +212,70 @@ fn record_out(call: &Call<'_>) -> Result<Value> {
     buf.push(')');
 
     Ok(datum::cstring(buf))
+}
+
+/// `record_eq`: whether two rows have equal columns. Two NULLs are equal here.
+fn record_eq(call: &Call<'_>) -> Result<Value> {
+    // It recurses for a column that is a row.
+    let _depth = check_stack_depth()?;
+    let record1 = getarg_heaptupleheader(call, 0);
+    let record2 = getarg_heaptupleheader(call, 1);
+    let tupdesc1 = lookup_rowtype_tupdesc(call.session(), record1.type_id(), record1.typmod())?;
+    let tupdesc2 = lookup_rowtype_tupdesc(call.session(), record2.type_id(), record2.typmod())?;
+    let (values1, values2) = (record1.fields(), record2.fields());
+
+    // The two rows can have dropped columns in different places.
+    let live = |(_, att): &(usize, &Attribute)| !att.attisdropped;
+    let mut columns1 = tupdesc1.iter().enumerate().filter(live);
+    let mut columns2 = tupdesc2.iter().enumerate().filter(live);
+    let mut column = 0;
+    loop {
+        let ((i1, att1), (i2, att2)) = match (columns1.next(), columns2.next()) {
+            (Some(column1), Some(column2)) => (column1, column2),
+            (None, None) => return Ok(datum::bool(true)),
+            // As in PostgreSQL, rows with a different value before this place
+            // are not equal, and give no error.
+            _ => {
+                return Err(ereport(
+                    ERRCODE_DATATYPE_MISMATCH,
+                    "cannot compare record types with different numbers of columns",
+                ))
+            }
+        };
+        column += 1;
+        if att1.atttypid != att2.atttypid {
+            return Err(ereport(
+                ERRCODE_DATATYPE_MISMATCH,
+                format!(
+                    "cannot compare dissimilar column types {} and {} at record column {column}",
+                    format_type_be(call.session(), att1.atttypid)?,
+                    format_type_be(call.session(), att2.atttypid)?,
+                ),
+            ));
+        }
+        // The equality function can refuse a comparison without a collation.
+        let collation = if att1.attcollation == att2.attcollation {
+            att1.attcollation
+        } else {
+            INVALID_OID
+        };
+        let eq = equality_function_with_collation(call, att1.atttypid, collation)?;
+        let value1 = values1.get(i1).copied().unwrap_or(ArrayElement::Null);
+        let value2 = values2.get(i2).copied().unwrap_or(ArrayElement::Null);
+        let equal = match (value1.is_null(), value2.is_null()) {
+            (true, true) => true,
+            (false, false) => elements_equal(&eq, value1, value2)?,
+            _ => false,
+        };
+        if !equal {
+            return Ok(datum::bool(false));
+        }
+    }
+}
+
+/// `record_ne`.
+fn record_ne(call: &Call<'_>) -> Result<Value> {
+    Ok(datum::bool(!datum::get_bool(&record_eq(call)?)))
 }
 
 #[cfg(test)]

@@ -1806,6 +1806,7 @@ dependencies = [
  "serde_json",
  "sql_gen",
  "sql_gen_prop",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "turso_core",

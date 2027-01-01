@@ -24,6 +24,7 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use sql_gen::{ColumnDef, DataType, Schema, Table};
 
+use crate::divergence::{Divergence, Failure};
 use crate::oracle::{DifferentialOracle, OracleResult, QueryResult};
 
 /// Maximum number of materialized views to keep alive during a run.
@@ -573,7 +574,10 @@ impl IvmState {
         if failures.is_empty() {
             OracleResult::Pass
         } else {
-            OracleResult::Fail(failures.join("\n\n"))
+            OracleResult::Fail(Failure::new(
+                Divergence::MaterializedView,
+                failures.join("\n\n"),
+            ))
         }
     }
 }
@@ -1793,6 +1797,7 @@ mod tests {
         let OracleResult::Fail(failure) = state.check_views(&conn, &sqlite) else {
             panic!("exact mismatches unexpectedly passed");
         };
+        let failure = failure.reason;
         for name in ["v_multiplicity", "v_null", "v_type", "v_arity"] {
             assert!(
                 failure.contains(name),
@@ -2135,7 +2140,7 @@ mod tests {
 
         let check = |after: &str| {
             if let OracleResult::Fail(failure) = state.check_views(&conn, &sqlite) {
-                panic!("view check failed after {after}:\n{failure}");
+                panic!("view check failed after {after}:\n{}", failure.reason);
             }
         };
         check("creating the views");

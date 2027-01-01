@@ -44,7 +44,8 @@ pub use binding::AnalyzedExpression;
 pub use binding::SelfReference;
 pub(crate) use binding::{
     analyze_stored_expression, bind_column_default, bind_self_reference,
-    bind_stored_self_reference, bound_to_table, finish_stored_analysis, QueryBindContext,
+    bind_stored_self_reference, bound_to_table, finish_stored_analysis, finish_trigger_when,
+    QueryBindContext,
 };
 pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;
@@ -130,12 +131,12 @@ pub(crate) use utils::{
 };
 pub use vectors::expr_vector_size;
 pub(in crate::translate) use walk::expr_contains;
+pub(crate) use walk::expression_can_fail_on_input;
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
     WalkControl,
 };
-pub(crate) use walk::{expression_can_fail_on_input, typed_node_volatility};
 
 /// Panics when code applies a SQLite rule, such as affinity, to a typed node. The dialect decides
 /// everything about such a node, so the caller has a bug. `node` is the variant name.

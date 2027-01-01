@@ -620,7 +620,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function record_eq\(record, record\) is not supported
+    a row value as a value is not supported
 }
 
 # E-40: COMMENT ON TABLE + obj_description

@@ -1295,6 +1295,9 @@ impl PostgreSQLTranslator {
                 )))
             }
         };
+        if let Some(message) = refused_policy_clause(policy) {
+            return Err(ParseError::sqlstate(ERRCODE_SYNTAX_ERROR, message));
+        }
         let applied = |condition: &pg_query::protobuf::Node| {
             let mut condition = condition.clone();
             crate::policy_condition::applied_condition(&mut condition)?;
@@ -1313,7 +1316,7 @@ impl PostgreSQLTranslator {
             tbl_name: self.qualified_name_from_range_var(table)?,
             permissive: policy.permissive,
             command,
-            roles: role_list(&policy.roles, "CREATE POLICY")?,
+            roles: policy_roles(policy)?.roles,
             using_expr,
             check_expr,
             using_sql,
@@ -6683,6 +6686,38 @@ fn role_option_keyword(elem: &pg_query::protobuf::DefElem) -> String {
     } else {
         format!("NO{keyword}")
     }
+}
+
+/// PostgreSQL's error for a clause that the command of the policy does not allow (`CreatePolicy`).
+pub(crate) fn refused_policy_clause(
+    policy: &pg_query::protobuf::CreatePolicyStmt,
+) -> Option<&'static str> {
+    match policy.cmd_name.as_str() {
+        "select" | "delete" if policy.with_check.is_some() => {
+            Some("WITH CHECK cannot be applied to SELECT or DELETE")
+        }
+        "insert" if policy.qual.is_some() => Some("only WITH CHECK expression allowed for INSERT"),
+        _ => None,
+    }
+}
+
+/// Port of `policy_role_list_to_array`, which stops at PUBLIC. Example: `TO PUBLIC, r` works
+/// when no role `r` exists, and `TO r, PUBLIC` fails.
+pub(crate) fn policy_roles(
+    policy: &pg_query::protobuf::CreatePolicyStmt,
+) -> Result<crate::PolicyRoles, ParseError> {
+    let mut roles = role_list(&policy.roles, "CREATE POLICY")?;
+    let public = roles
+        .iter()
+        .position(|role| matches!(role, ast::Grantee::Public));
+    let ignores_roles = public.is_some() && roles.len() > 1;
+    if let Some(public) = public {
+        roles.truncate(public + 1);
+    }
+    Ok(crate::PolicyRoles {
+        roles,
+        ignores_roles,
+    })
 }
 
 /// `DROP POLICY name ON table`. A policy has no schema of its own; its name

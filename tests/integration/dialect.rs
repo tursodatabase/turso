@@ -3186,6 +3186,34 @@ mod typing {
             Ok(())
         }
 
+        // The typer checks the types of the columns. The other checks are not made.
+        fn check_new_foreign_key(
+            &self,
+            schema: &turso_core::schema::Schema,
+            key: &turso_core::schema::ForeignKey,
+            table: &BTreeTable,
+            _references_new_table: bool,
+            _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
+        ) -> Result<()> {
+            let parent = schema.get_btree_table(key.parent_namespace, key.parent_table.as_str());
+            let Some(parent) = parent else {
+                return Ok(());
+            };
+            for (child, parent_column) in key.child_columns.iter().zip(&key.parent_columns) {
+                let (_, child) = table.get_column(child).unwrap();
+                let (_, parent_column) = parent.get_column(parent_column).unwrap();
+                self.typer.foreign_key_comparison(
+                    key,
+                    table.name.as_str(),
+                    &child.name,
+                    child.value_type().unwrap(),
+                    &parent_column.name,
+                    parent_column.value_type().unwrap(),
+                )?;
+            }
+            Ok(())
+        }
+
         // The typer checks column types.
         fn check_column_type(
             &self,
@@ -3291,10 +3319,42 @@ mod typing {
                 volatility: function.map_or(FunctionVolatility::Immutable, |function| {
                     function.volatility
                 }),
-                leakproof: false,
                 result: DialectType::plain(function.map_or(TypeId(0), |function| function.result)),
                 // The test dialect has no function of a sequence.
                 sequence: None,
+            }
+        }
+
+        // Each function of the test dialect can fail.
+        fn node_properties(&self, node: &Typed) -> NodeProperties {
+            let volatility = |function: &FunctionId| self.function_info(*function).volatility;
+            let mut volatilities: Vec<_> = node.functions().iter().map(volatility).collect();
+            if let Typed::CoerceViaIo { source, ty, .. } = node {
+                let io = self.io_coercion(*source, *ty);
+                volatilities.extend([io.output, io.input].iter().map(volatility));
+            }
+            NodeProperties {
+                volatility: if matches!(node, Typed::SqlValueFunction { .. }) {
+                    FunctionVolatility::Stable
+                } else {
+                    volatilities
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(FunctionVolatility::Immutable)
+                },
+                can_fail: !volatilities.is_empty()
+                    || matches!(
+                        node,
+                        Typed::ArrayCoerce { .. }
+                            | Typed::CoerceToDomain { .. }
+                            | Typed::Array {
+                                multidims: true,
+                                ..
+                            }
+                            | Typed::ArraySubLink { .. }
+                            | Typed::InlinableCall { .. }
+                    ),
             }
         }
 

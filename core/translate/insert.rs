@@ -1,7 +1,7 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{
-    self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerEvent,
-    TriggerTime, Upsert, UpsertDo, With,
+    self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerTime,
+    Upsert, UpsertDo, With,
 };
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -800,7 +800,7 @@ pub(super) fn compile_insert(
     let firing = FiringStatement {
         table: &btree_table,
         namespace,
-        event: FiringEvent::Insert,
+        event: FiringEvent::INSERT,
         conflict_override: program
             .trigger_conflict_override
             .or(ctx.statement_on_conflict),
@@ -2361,23 +2361,13 @@ struct BoundInsertValues {
     inserting_multiple_rows: bool,
 }
 
-/// Check if an expression contains a subquery (Subquery, InSelect, Exists, or a typed
-/// dialect's ARRAY sublink).
+/// Check if an expression contains a subquery, as [`Expr::is_subquery`] defines it.
 /// This is used to detect when single-row VALUES should be routed through the
 /// multi-row path which has proper subquery handling.
 pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     let mut found_subquery = false;
     let _ = walk_expr(expr, &mut |e| {
-        let is_array_sublink = matches!(
-            e,
-            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_))
-        );
-        if is_array_sublink
-            || matches!(
-                e,
-                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
-            )
-        {
+        if e.is_subquery() {
             found_subquery = true;
             return Ok(WalkControl::SkipChildren);
         }
@@ -2674,8 +2664,7 @@ fn init_source_emission<'a>(
     let has_insert_triggers = has_triggers_including_temp(
         resolver,
         namespace,
-        TriggerEvent::Insert,
-        None,
+        &FiringEvent::INSERT,
         ctx.table.as_ref(),
         connection,
     );

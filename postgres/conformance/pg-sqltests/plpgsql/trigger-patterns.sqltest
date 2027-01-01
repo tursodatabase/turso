@@ -62,7 +62,7 @@ expect @tursopg error {
 
 # Change updated_at only when an UPDATE changes a value. The second UPDATE
 # writes the title that the row already has.
-@compat-gap "syntax:trigger-when"
+@compat-gap "syntax:plpgsql-assignment"
 test set-updated-at-when-row-changes {
     CREATE TABLE posts (id int PRIMARY KEY, title text, updated_at timestamptz);
     INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00'), (2, 'b', '2000-01-01 00:00:00+00');

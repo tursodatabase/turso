@@ -3,7 +3,7 @@ use crate::alloc::{
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
-use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
+use crate::dialect::{ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, WindowFunc};
 use crate::io::TempFile;
@@ -15681,6 +15681,7 @@ pub(super) fn op_cast(
 /// `ON db.t` as its SQL wrote it, which the new SQL has to keep.
 fn regenerate_trigger_sql(
     trigger: &crate::schema::Trigger,
+    when_clause: Option<&ast::Expr>,
     commands: &[ast::TriggerCmd],
     table_qualifier: Option<Name>,
 ) -> String {
@@ -15704,7 +15705,7 @@ fn regenerate_trigger_sql(
         &trigger.event,
         &tbl_name,
         trigger.for_each_row,
-        trigger.when_clause.as_ref(),
+        when_clause,
         commands,
     )
 }
@@ -15735,19 +15736,26 @@ fn rewrite_trigger_for_table_rename(
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
     // A copy of the schema can share the data of the trigger. Thus the
-    // rename changes a copy of the commands, and the trigger gets new data.
-    let mut commands = SqliteTriggerData::of(trigger).commands.clone();
+    // rename changes a copy of the condition and the commands, and the trigger
+    // gets new data.
+    let data = SqliteTriggerData::of(trigger);
+    let mut when_clause = data.when_clause.clone();
+    let mut commands = data.commands.clone();
     rewrite_trigger_table_refs(
         conn.ident_rules(),
-        trigger.when_clause.as_mut(),
+        when_clause.as_mut(),
         &mut commands,
         normalized_from,
         normalized_to,
         unqualified_names_table,
         table_qualifiers,
     );
-    let sql = regenerate_trigger_sql(trigger, &commands, table_qualifier);
-    trigger.catalog_data = Arc::new(SqliteTriggerData { sql, commands });
+    let sql = regenerate_trigger_sql(trigger, when_clause.as_ref(), &commands, table_qualifier);
+    trigger.catalog_data = Arc::new(SqliteTriggerData {
+        sql,
+        when_clause,
+        commands,
+    });
 }
 
 pub(super) fn op_rename_table(
@@ -16187,26 +16195,6 @@ pub(super) fn op_drop_column(
     })??;
 
     conn.with_schema(*db, |schema| -> crate::Result<()> {
-        let dropped = format!(
-            "column {column_name} of table {}",
-            conn.dialect().relation_name_in_messages(
-                &conn,
-                schema,
-                *namespace,
-                &normalized_table_name
-            )
-        );
-        let dependents = views_broken_by_dropped_column(
-            &conn,
-            schema,
-            *db,
-            *namespace,
-            &normalized_table_name,
-            &dropped,
-        );
-        if !dependents.is_empty() {
-            return Err(LimboError::dependent_objects(dropped, dependents));
-        }
         for (view_name, view) in schema.views(*namespace) {
             let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
             let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
@@ -16221,48 +16209,6 @@ pub(super) fn op_drop_column(
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-/// A description of each view that the dialect says depends on `table` of
-/// `namespace` and that can no longer be prepared now that the table has
-/// lost a column. `dropped` names the column, as in `column c of table t`.
-fn views_broken_by_dropped_column(
-    conn: &Arc<Connection>,
-    schema: &crate::schema::Schema,
-    db: usize,
-    namespace: NamespaceId,
-    table: &str,
-    dropped: &str,
-) -> Vec<String> {
-    if db != MAIN_DB_ID {
-        return Vec::new();
-    }
-    conn.dialect()
-        .relation_dependents(schema, namespace, table)
-        .iter()
-        .rev()
-        .filter_map(|dependent| match &dependent.object {
-            DependentObject::View { namespace, name } => Some((dependent, *namespace, name)),
-            // The foreign keys that reference the table do not read its
-            // columns.
-            DependentObject::ForeignKey { .. } => None,
-        })
-        .filter(|(_, view_namespace, name)| {
-            let view_select_sql = select_from_view_sql(conn, db, schema, *view_namespace, name);
-            conn.prepare_sqlite(view_select_sql.as_str()).is_err()
-        })
-        .map(|(dependent, view_namespace, name)| {
-            if dependent.depends_on.0 == namespace && dependent.depends_on.1 == table {
-                let view_name =
-                    conn.dialect()
-                        .relation_name_in_messages(conn, schema, view_namespace, name);
-
-                format!("view {view_name} depends on {dropped}")
-            } else {
-                crate::translate::view::describe_dependent(conn, schema, dependent)
-            }
-        })
-        .collect()
 }
 
 /// SQL that selects from the view `view_name` of database `db`, named with
@@ -16780,11 +16726,11 @@ fn replace_trigger_sql(
         .expect("rewritten trigger should be in schema");
     let trigger = Arc::make_mut(trigger);
     trigger.event = event;
-    trigger.when_clause = when_clause.map(|expr| *expr);
     // The trigger gets new data, because a copy of the schema can share the
     // old data.
     trigger.catalog_data = Arc::new(SqliteTriggerData {
         sql: sql.to_string(),
+        when_clause: when_clause.map(|expr| *expr),
         commands,
     });
     Ok(())

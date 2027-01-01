@@ -394,12 +394,16 @@ where
     for warning in conn.take_warnings() {
         client
             .feed(PgWireBackendMessage::NoticeResponse(NoticeResponse::new(
-                vec![
-                    (b'S', "WARNING".to_string()),
-                    (b'V', "WARNING".to_string()),
-                    (b'C', warning.sqlstate.to_string()),
-                    (b'M', warning.message.to_string()),
-                ],
+                [
+                    (b'S', "WARNING"),
+                    (b'V', "WARNING"),
+                    (b'C', warning.sqlstate),
+                    (b'M', warning.message),
+                ]
+                .into_iter()
+                .chain(warning.hint.map(|hint| (b'H', hint)))
+                .map(|(field, value)| (field, value.to_string()))
+                .collect(),
             )))
             .await?;
     }
@@ -1961,6 +1965,32 @@ mod tests {
                 ("25P01".into(), "there is no transaction in progress".into())
             );
         }
+    }
+
+    #[test]
+    fn a_policy_for_public_and_a_role_sends_a_warning_with_a_hint() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE d (i int)").unwrap();
+        let events = client
+            .simple_query("CREATE POLICY p ON d TO PUBLIC, nobody USING (true)")
+            .unwrap();
+        let BackendEvent::NoticeResponse(fields) = &events[0] else {
+            panic!("{events:?}");
+        };
+        let field = |name: u8| fields.get(&name).map(String::as_str);
+        assert_eq!(field(b'C'), Some("22023"));
+        assert_eq!(
+            field(b'M'),
+            Some("ignoring specified roles other than PUBLIC")
+        );
+        assert_eq!(
+            field(b'H'),
+            Some("All roles are members of the PUBLIC role.")
+        );
+        assert!(
+            matches!(&events[1], BackendEvent::CommandComplete(tag) if tag == "CREATE POLICY"),
+            "{events:?}"
+        );
     }
 
     #[test]

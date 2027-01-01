@@ -61,7 +61,6 @@ pub struct Trigger {
     pub time: crate::ast::TriggerTime,
     pub event: crate::ast::TriggerEvent,
     pub(crate) for_each_row: bool,
-    pub(crate) when_clause: Option<crate::ast::Expr>,
     pub(crate) temporary: bool,
     /// For temp triggers that target a table in a specific database.
     /// - `None` — the trigger was created without a db qualifier and
@@ -104,7 +103,6 @@ impl Trigger {
         time: Option<crate::ast::TriggerTime>,
         event: crate::ast::TriggerEvent,
         for_each_row: bool,
-        when_clause: Option<crate::ast::Expr>,
         temporary: bool,
         target_database_id: Option<usize>,
         catalog_data: Arc<dyn std::any::Any + Send + Sync>,
@@ -115,17 +113,16 @@ impl Trigger {
             time: time.unwrap_or(crate::ast::TriggerTime::Before),
             event,
             for_each_row,
-            when_clause,
             temporary,
             target_database_id,
             catalog_data,
         }
     }
 
-    /// A trigger of FOR EACH ROW without WHEN, on the table `table_name` of a
-    /// database that is not temp, which the catalog of a dialect stores.
-    /// `catalog_data` is what the catalog keeps for it. The dialect gives it
-    /// to core in [crate::dialect::Dialect::table_triggers].
+    /// A trigger of FOR EACH ROW, on the table `table_name` of a database that
+    /// is not temp, which the catalog of a dialect stores. `catalog_data` is
+    /// what the catalog keeps for it. The dialect gives it to core in
+    /// [crate::dialect::Dialect::table_triggers].
     pub fn of_catalog(
         name: String,
         table_name: String,
@@ -139,7 +136,6 @@ impl Trigger {
             Some(time),
             event,
             true,
-            None,
             false,
             None,
             catalog_data,
@@ -3842,11 +3838,11 @@ impl Schema {
                 time,
                 event,
                 for_each_row,
-                when_clause.map(|e| *e),
                 temporary,
                 target_database_id,
                 Arc::new(SqliteTriggerData {
                     sql: sql.to_string(),
+                    when_clause: when_clause.map(|e| *e),
                     commands,
                 }),
             ),
@@ -7065,15 +7061,6 @@ impl UniqueSet {
             .expect("the dialect names each PRIMARY KEY and UNIQUE constraint")
     }
 
-    /// Whether a column before `position` has the name of the column at
-    /// `position`. `rules` compare the column names.
-    pub(crate) fn names_before(&self, position: usize, rules: &dyn IdentRules) -> bool {
-        let name = &self.columns[position].name;
-        self.columns[..position]
-            .iter()
-            .any(|earlier| ident::same(rules, &earlier.name, name))
-    }
-
     /// Whether `other` has the same columns as this set, in the same order.
     /// `rules` compare the column names. This function does not compare the
     /// sort orders. A table keeps only the first of two such sets.
@@ -7236,37 +7223,6 @@ impl ForeignKey {
                 .is_some_and(|(pos, _)| updated_cols.get(pos))
         })
     }
-}
-
-/// What is wrong with the table or columns that a foreign key references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForeignKeyTargetProblem<'a> {
-    /// No relation of any kind has the referenced name.
-    MissingRelation { relation: &'a str },
-    /// The referenced relation is a view, a materialized view or a sequence.
-    ViewOrSequence { relation: &'a str },
-    /// The referenced relation is an index.
-    Index { index: &'a str },
-    /// The referenced table is a virtual table, or a stored table read
-    /// through a virtual table overlay, so it has no plain B-tree to find
-    /// parent rows in.
-    VirtualTable { table: &'a str },
-    /// The foreign key names no referenced columns, and the referenced
-    /// table has no primary key.
-    NoPrimaryKey { table: &'a str },
-    /// A referenced column does not exist.
-    MissingColumn { column: &'a str },
-    /// The foreign key names a referenced column more than once.
-    RepeatedColumn,
-    /// The foreign key has a different number of columns than it references.
-    ColumnCountMismatch,
-    /// No primary key, unique constraint or unique index of the referenced
-    /// table has exactly the referenced columns. The table may have other
-    /// unique keys.
-    NoMatchingUniqueKey { table: &'a str },
-    /// A unique key of the referenced table has the referenced columns, but
-    /// only in another order, which foreign key enforcement cannot use.
-    ColumnsInOtherOrder { table: &'a str },
 }
 
 /// A single resolved foreign key where `parent_table == target`.

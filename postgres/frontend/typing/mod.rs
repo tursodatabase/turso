@@ -6,6 +6,7 @@
 
 mod builtins;
 pub(crate) mod catalog;
+pub(crate) mod clauses;
 mod coerce;
 mod collate;
 mod env;

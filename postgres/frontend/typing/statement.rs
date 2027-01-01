@@ -34,7 +34,7 @@ impl TyperState {
         TypeId(BOOLOID)
     }
 
-    /// Reads the strictness, volatility, leakproof flag and return type of `function` from
+    /// Reads the strictness, volatility and return type of `function` from
     /// pg_proc. [FunctionProperties::sequence] is always None here. Fails only for an id with no
     /// pg_proc row. Core's hook returns no Result, so the dialect asserts that this succeeds.
     pub(crate) fn function_info(&self, function: FunctionId) -> Result<FunctionProperties> {
@@ -48,7 +48,6 @@ impl TyperState {
         Ok(FunctionProperties {
             strict: procform.proisstrict,
             volatility,
-            leakproof: procform.proleakproof,
             result: DialectType::plain(TypeId(procform.prorettype)),
             sequence: None,
         })
@@ -725,18 +724,20 @@ fn value_type(typid: Oid, typmod: i32, collation: Oid) -> ValueType {
 // FIXME(pg-composite): PostgreSQL computes a record value. Core has no stored
 // form for a record and fails with "row value misused".
 fn refuse_row_value(expr: &Expr) -> Result<()> {
-    let Expr::Typed(node) = expr else {
-        return Ok(());
-    };
-    match node.as_ref() {
-        Typed::Row { .. } => {
-            return Err(Report::unsupported("a row value as a value is not supported").into());
-        }
-        Typed::RowNullTest { .. } => return Ok(()),
+    match expr {
+        Expr::Typed(node) => match node.as_ref() {
+            Typed::Row { .. } => {
+                return Err(Report::unsupported("a row value as a value is not supported").into());
+            }
+            Typed::RowNullTest { .. } => return Ok(()),
+            _ => {}
+        },
+        // `(a, b) IN (subquery)` compares the fields of the row.
+        Expr::SubqueryResult { .. } => return Ok(()),
         _ => {}
     }
     let mut result = Ok(());
-    node.for_each_child(&mut |child| {
+    nodes::for_each_child(expr, &mut |child| {
         if result.is_ok() {
             result = refuse_row_value(child);
         }

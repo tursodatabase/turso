@@ -1151,3 +1151,13 @@ expect {
     B
     a
 }
+
+# `x IN table_name` is a subquery, as `x IN (SELECT ..)` is.
+test compound-order-by-in-table-matches-no-column {
+    CREATE TABLE u(a);
+    INSERT INTO u VALUES (1), (2);
+    SELECT a, a IN u FROM u UNION SELECT 9, 0 ORDER BY a IN u;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}

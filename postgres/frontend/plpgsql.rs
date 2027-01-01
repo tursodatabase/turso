@@ -47,7 +47,9 @@ pub(crate) fn write_trigger_body(
         "tursopg stores only BEFORE triggers in pg_trigger"
     );
     match (&trigger.event, returned) {
-        (TriggerEvent::UpdateOf(_), _) => unreachable!("tursopg refuses UPDATE OF in a trigger"),
+        (TriggerEvent::UpdateOf(_), _) => {
+            unreachable!("a trigger of pg_trigger has the columns of UPDATE OF in tgattr")
+        }
         // The statement writes or deletes the row.
         (TriggerEvent::Insert | TriggerEvent::Update, ReturnedRow::New)
         | (TriggerEvent::Delete, ReturnedRow::Old) => Ok(()),

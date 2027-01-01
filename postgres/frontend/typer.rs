@@ -11,8 +11,8 @@ use turso_core::dialect::{
     AggregateRequest, AssignTarget, BinaryExprSide, CallResolution, CallTarget, DeclaredType,
     DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc, DialectTableFunc,
     DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
-    FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
-    ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, NodeProperties,
+    OperatorFamily, ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -141,6 +141,10 @@ impl DialectTyper for PgTyper {
             },
             ..row
         }
+    }
+
+    fn node_properties(&self, node: &ast::Typed) -> NodeProperties {
+        crate::typing::clauses::node_properties(self, node)
     }
 
     fn call_schema_qualifier(&self, target: CallTarget) -> Option<String> {

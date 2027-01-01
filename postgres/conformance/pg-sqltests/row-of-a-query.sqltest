@@ -449,16 +449,11 @@ expect {
     1|integer
 }
 
-@compat-gap "operator:row-compare"
 test rows-of-a-subquery-are-equal {
     SELECT s = s FROM (SELECT 1 AS a) s;
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function record_eq\(record, record\) is not supported
 }
 
 @compat-gap "operator:row-compare"

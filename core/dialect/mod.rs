@@ -38,12 +38,12 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, BoundExpressions,
     Catalog, CatalogApply, CatalogCmd, CatalogEffect, ChangeColumn, CmdContext, CmdOrigin,
     CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger,
-    CreateView, CreateVirtualTable, Dependent, DependentObject, DropColumn, DropIndex, DropSchema,
-    DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn,
-    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression,
-    StateRows, StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
+    CreateView, CreateVirtualTable, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression, StateRows, StoredSchema,
+    StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use checks::{DialectChecks, Removal, RowCountColumn};
 pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
@@ -61,17 +61,17 @@ pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DialectWindowFunc, DomainCheck, DomainConstraints, ExprClauseKind,
     FunctionProperties, FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch,
-    OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy,
-    UnifyKind,
+    NodeProperties, OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody,
+    StatementTyper, Strategy, UnifyKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{Schema, Trigger},
+    schema::{BTreeTable, Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
-    trigger_body::TriggerBodyBuilder,
+    trigger_body::{FiringEvent, TriggerBodyBuilder},
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -365,32 +365,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite and 42703 `column "nope" of relation "t" does not exist` in PostgreSQL.
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError;
 
-    /// The name that a message gives the relation `name` of `namespace`.
-    fn relation_name_in_messages(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> String;
-
-    /// The objects that depend on the table or view `name` of `namespace`,
-    /// directly or through other objects, which DROP without CASCADE refuses
-    /// to leave without it: views and the foreign keys of other tables. Each
-    /// object comes before the objects that it depends on, so they can be
-    /// dropped in this order.
-    ///
-    /// SQLite records no dependencies: it drops the relation, a view that
-    /// reads it fails when it is read, and its foreign keys are handled as
-    /// for a `DELETE` of every row
-    /// ([ForeignKeyFacts::table_removal_runs_actions]).
-    fn relation_dependents(
-        &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Vec<Dependent>;
-
     /// Whether `name` is a relation of the namespace that
     /// [SchemaFacts::catalog_namespace_name] names. The engine's tables of the root namespace,
     /// such as `json_each`, are not, and are found after the search path.
@@ -551,9 +525,13 @@ pub trait Dialect: Send + Sync + 'static {
     fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
 
     /// The triggers on table `table` of `namespace`, in the database of
-    /// `schema`. Core filters them by time and event, orders them and fires
-    /// them. Each call gives the same `Arc` for a trigger, because the cache
-    /// of compiled bodies and the check of recursion compare the pointers.
+    /// `schema`, that a statement with the change `event` to the table fires.
+    /// The dialect selects them, because the catalog that stores a trigger
+    /// decides what identifies the columns of `UPDATE OF`: `sqlite_schema` has
+    /// their names, and `pg_trigger` has their numbers. Core filters the
+    /// triggers by time, orders them and fires them. Each call gives the same
+    /// `Arc` for a trigger, because the cache of compiled bodies and the check
+    /// of recursion compare the pointers.
     /// Code that reads the commands of trigger bodies does not call this
     /// method, for example ALTER TABLE and the AUTOINCREMENT check of INSERT.
     /// It reads the triggers of `sqlite_schema` from the schema.
@@ -562,6 +540,7 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &FiringEvent<'_>,
     ) -> Vec<Arc<Trigger>>;
 
     /// Writes the body of `trigger` with `builder`: the subprogram that runs
@@ -576,6 +555,37 @@ pub trait Dialect: Send + Sync + 'static {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
+
+    /// The WHEN condition of `trigger`, a trigger on `table` of `namespace`,
+    /// or None for a trigger without one. Core calls this when it compiles a
+    /// statement that fires the trigger. The code of the statement computes
+    /// the condition for each row, and calls the body only when it is true.
+    /// `schema` is the schema of the database that the trigger came from, as
+    /// for [Self::compile_trigger_body].
+    fn trigger_condition(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>>;
+}
+
+/// The WHEN condition of a trigger, as the catalog of the dialect keeps it
+/// ([Dialect::trigger_condition]).
+#[derive(Debug, Clone)]
+pub enum TriggerCondition {
+    /// The condition as the SQL of the trigger writes it. Core resolves its
+    /// names and plans its subqueries in each statement that fires the trigger.
+    /// A column of the NEW or OLD row is its name, qualified with `new` or `old`.
+    Written(ast::Expr),
+    /// The typed tree that a typed dialect made when it created the trigger
+    /// ([CmdContext::analyze_new_expression] with
+    /// [crate::AnalyzedExpression::TriggerWhen]), with the positions that the
+    /// columns have now. It has no subquery, and a call of an SQL function is
+    /// only the call. The statement that fires the trigger finishes the tree,
+    /// as core finishes a saved CHECK.
+    Analyzed(ast::Expr),
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result
@@ -745,7 +755,7 @@ pub enum ForeignKeyColumnCountCheck {
     /// When the foreign key is parsed, before the referenced table is
     /// looked up, as in SQLite.
     WhenParsed,
-    /// As [crate::schema::ForeignKeyTargetProblem::ColumnCountMismatch], after the
+    /// In [DialectChecks::check_new_foreign_key], after the
     /// referenced table, its columns and its unique key are looked up, as in
     /// PostgreSQL.
     AfterTargetLookup,

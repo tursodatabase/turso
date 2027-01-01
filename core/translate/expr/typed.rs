@@ -510,9 +510,11 @@ pub(super) fn translate_typed_node(
             colnames,
             ty,
         } => {
-            let tables = referenced_tables.expect("a whole row reads a table of the query");
             let done = program.allocate_label();
-            if tables.outer_join_may_null_extend(*table) {
+            // The WHEN condition of a trigger has no tables: its rows are in registers.
+            let may_be_left_out = referenced_tables
+                .is_some_and(|tables| tables.outer_join_may_null_extend(*table));
+            if may_be_left_out {
                 // The row id is NULL exactly when an outer join left the row out.
                 // Only the row of a recursive query inside itself has none, and PostgreSQL
                 // refuses that query on the side of an outer join that can be left out
