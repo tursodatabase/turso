@@ -2587,7 +2587,10 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pager = self.pager.load();
-        pager.io.block(|| pager.cacheflush())
+        pager
+            .io
+            .block(|| pager.cacheflush())
+            .inspect_err(|_| pager.reset_cacheflush_state())
     }
 
     pub fn checkpoint(self: &Arc<Self>, mode: CheckpointMode) -> Result<CheckpointResult> {

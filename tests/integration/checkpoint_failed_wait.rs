@@ -135,19 +135,21 @@ fn cacheflush_with_failed_submission_keeps_later_commit() {
 }
 
 /// The flush reads pages that are not in the cache any more. The steps fail during the
-/// first read after the flush submits a WAL write.
+/// first read, or during the first read after the flush submits a WAL write.
 #[test]
 fn cacheflush_with_failed_read_wait_keeps_later_commit() {
-    for failed_steps in [1, 3] {
-        commit_after_failed_cacheflush(failed_steps, |io, conn| {
-            conn.execute("PRAGMA cache_size = 200").unwrap();
-            conn.execute(INSERT_1500_PAGES).unwrap();
-            io.clear_records();
-            // Needs a new page, so the cache evicts pages down to its size.
-            conn.execute("INSERT INTO t VALUES (1510, zeroblob(3000))")
-                .unwrap();
-            io.fail_steps_after("-wal", QueuedIoOpKind::Pwritev, failed_steps);
-        });
+    for request in [QueuedIoOpKind::Pread, QueuedIoOpKind::Pwritev] {
+        for failed_steps in [1, 3] {
+            commit_after_failed_cacheflush(failed_steps, |io, conn| {
+                conn.execute("PRAGMA cache_size = 200").unwrap();
+                conn.execute(INSERT_1500_PAGES).unwrap();
+                io.clear_records();
+                // Needs a new page, so the cache evicts pages down to its size.
+                conn.execute("INSERT INTO t VALUES (1510, zeroblob(3000))")
+                    .unwrap();
+                io.fail_steps_after("-wal", request, failed_steps);
+            });
+        }
     }
 }
 
@@ -179,6 +181,8 @@ fn commit_after_failed_cacheflush(
 
         let writer = connect(&db);
         writer.execute("INSERT INTO t(id) VALUES (2)").unwrap();
+        // A new flush must not continue the failed one, whose pages are rolled back.
+        conn.cacheflush().unwrap();
         io.drain_all().unwrap();
     }
     assert_both_rows(files, path, &format!("{failed_steps} failed steps"));

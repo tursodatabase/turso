@@ -4249,6 +4249,12 @@ impl Pager {
         }
     }
 
+    /// Forgets a cache flush whose wait failed. The next flush must not continue it, because
+    /// its transaction can be over and another connection can hold the write lock.
+    pub(crate) fn reset_cacheflush_state(&self) {
+        *self.cacheflush_state.write() = CacheFlushState::Init;
+    }
+
     /// Executes one step of the cache flush state machine.
     #[inline]
     fn cacheflush_step(
