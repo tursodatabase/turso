@@ -14,7 +14,7 @@ use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
 use crate::column_stats::ColumnStats;
-use crate::connection::CompiledSetting;
+use crate::connection::{CompiledSetting, ListedOption};
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
@@ -725,7 +725,7 @@ fn update_pragma(
         }
         PragmaName::AnalyzeOptions => {
             let options = AnalyzeOption::parse_list(&pragma_value_text(&value))?;
-            connection.set_analyze_options(program, &options);
+            connection.set_listed_options(program, &options);
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
@@ -1818,15 +1818,7 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::AnalyzeOptions => {
-            let options = AnalyzeOption::iter()
-                .filter(|option| connection.analyze_option(*option))
-                .map(|option| option.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let register = program.alloc_register();
-            program.emit_string8(options, register);
-            program.emit_result_row(register, 1);
-            program.add_pragma_result_column(pragma.to_string());
+            emit_listed_options::<AnalyzeOption>(&connection, program, pragma);
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
@@ -1982,6 +1974,24 @@ fn pragma_int_value(expr: &Expr) -> i32 {
 
 /// The text of a pragma value as SQLite passes it to a pragma: a plus sign is
 /// not part of it, and a minus sign is.
+/// Emit the row of a pragma that holds a list of options: the names of the
+/// options that are on, with commas between them.
+fn emit_listed_options<T: ListedOption>(
+    connection: &crate::Connection,
+    program: &mut ProgramBuilder,
+    pragma: PragmaName,
+) {
+    let options = T::iter()
+        .filter(|option| connection.listed_option(*option))
+        .map(|option| option.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let register = program.alloc_register();
+    program.emit_string8(options, register);
+    program.emit_result_row(register, 1);
+    program.add_pragma_result_column(pragma.to_string());
+}
+
 fn pragma_value_text(expr: &Expr) -> std::borrow::Cow<'_, str> {
     match expr {
         Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => text.as_str().into(),
