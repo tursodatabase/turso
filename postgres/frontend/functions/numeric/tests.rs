@@ -39,7 +39,7 @@ use super::{
 };
 use crate::functions::arrayutils::tests::{refused_typmod_arrays, typmod_array};
 use crate::functions::hashfn::hash_bytes;
-use crate::functions::tests::{call, call_set, row_of};
+use crate::functions::tests::{call, call_set, row_of, Raised};
 use crate::functions::{datum, implementation, Call, FixedSession, Internal, Site};
 
 const BOOLOID: Oid = 16;
@@ -141,10 +141,7 @@ fn numerictypmodin_packs_the_precision_and_the_scale() {
     // Each number is the text of an integer, as `int4in` reads it.
     assert_eq!(typmod("7,0x2"), 458758);
 
-    let error_of = |array: Value| match typmodin(array).unwrap_err() {
-        LimboError::Dialect(error) => (error.code, error.message),
-        other => panic!("{other:?}"),
-    };
+    let error_of = |array: Value| Raised::from(typmodin(array).unwrap_err());
     let error = |text: &str| error_of(typmod_array(text));
     let precision = |precision: i32| {
         (

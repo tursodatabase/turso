@@ -1283,14 +1283,12 @@ fn type_row(session: &dyn TypeLookup, typid: Oid) -> Result<Option<TypeRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::tests::Raised;
     use crate::functions::FixedSession;
     use turso_pg_catalog::{PgAm, PG_TYPE};
 
-    fn code<T: std::fmt::Debug>(result: Result<T>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn code<T: std::fmt::Debug>(result: Result<T>) -> Raised {
+        result.unwrap_err().into()
     }
 
     fn oid_of(typname: &str) -> Oid {

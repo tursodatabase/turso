@@ -12,7 +12,7 @@ use crate::functions::call::Site;
 use crate::functions::lsyscache::{INT2OID, INT2VECTOROID, INT4OID, OIDOID, OIDVECTOROID, TEXTOID};
 use crate::functions::oid_function_call;
 use crate::functions::session::FixedSession;
-use crate::functions::tests::{call, i, row_of, run, run_set};
+use crate::functions::tests::{call, i, row_of, run, run_set, Raised};
 
 const BYTEAOID: Oid = 17;
 const POINTOID: Oid = 600;
@@ -73,10 +73,10 @@ pub(in crate::functions) fn report(
 }
 
 /// The SQLSTATE and the message of an error that has no DETAIL.
-pub(in crate::functions) fn error(result: Result<Value>) -> (&'static str, String) {
+pub(in crate::functions) fn error(result: Result<Value>) -> Raised {
     let (code, message, detail) = report(result);
     assert_eq!(detail, None, "{message}");
-    (code, message)
+    Raised(code, message)
 }
 
 /// Whether an array has a null bitmap. The second word of `array_send` on

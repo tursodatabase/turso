@@ -1361,7 +1361,7 @@ mod tests {
     };
     use crate::functions::rowtypes::heap_form_tuple;
     use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
-    use crate::functions::tests::{error_of, i, run};
+    use crate::functions::tests::{error_of, i, run, Raised};
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -1720,11 +1720,10 @@ mod tests {
         final_function: &str,
         types: &[Oid],
         rows: &[&[Value]],
-    ) -> (&'static str, String) {
-        match aggregate(transition, final_function, types, rows).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    ) -> Raised {
+        aggregate(transition, final_function, types, rows)
+            .unwrap_err()
+            .into()
     }
 
     /// `select jsonb_agg(x) from (values (1),(null),(3)) v(x)` and the

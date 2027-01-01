@@ -1099,7 +1099,7 @@ pub(super) mod tests {
     use crate::functions::numeric::numeric_in_internal;
     use crate::functions::rowtypes::heap_form_tuple;
     use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
-    use crate::functions::tests::{call, error_of, i, row_of, run};
+    use crate::functions::tests::{call, error_of, i, row_of, run, Raised};
     use crate::functions::{oid_function_call, FixedSession, Internal, Site};
 
     pub(in crate::functions) const BOOL: Oid = 16;
@@ -1211,11 +1211,10 @@ pub(super) mod tests {
         final_function: &str,
         types: &[Oid],
         rows: &[&[Value]],
-    ) -> (&'static str, String) {
-        match aggregate(transition, final_function, types, rows).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    ) -> Raised {
+        aggregate(transition, final_function, types, rows)
+            .unwrap_err()
+            .into()
     }
 
     /// `json_in` keeps the text, with its white space.

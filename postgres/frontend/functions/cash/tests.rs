@@ -8,7 +8,7 @@ use super::*;
 use crate::functions::call::{oid_function_call, Site};
 use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::session::FixedSession;
-use crate::functions::tests::{error_of, i, int32, run};
+use crate::functions::tests::{error_of, i, int32, run, Raised};
 use turso_pg_catalog::PgProc;
 
 /// The result of a statement of the server: a value, or the SQLSTATE and
@@ -1184,7 +1184,7 @@ fn casts_to_and_from_numeric() {
     let call_function =
         |function: Oid, args: &[Value]| oid_function_call(function, &Site::DIRECT, &session, args);
     if !numeric_is_ported() {
-        let (code, _) = error_of("cash_numeric", &[cash(12345)]);
+        let Raised(code, _) = error_of("cash_numeric", &[cash(12345)]);
         assert_eq!(code, "0A000");
         return;
     }

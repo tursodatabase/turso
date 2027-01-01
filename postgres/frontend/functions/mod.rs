@@ -386,12 +386,29 @@ mod tests {
         call(symbol, args).unwrap()
     }
 
-    /// The SQLSTATE and message of a call's error.
-    pub(super) fn error_of(symbol: &str, args: &[Value]) -> (&'static str, String) {
-        match call(symbol, args).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
+    /// The SQLSTATE and the message of an error that a port raised. A test
+    /// compares it with the pair that it expects.
+    #[derive(Debug)]
+    pub(super) struct Raised(pub(super) &'static str, pub(super) String);
+
+    impl From<LimboError> for Raised {
+        fn from(error: LimboError) -> Self {
+            match error {
+                LimboError::Dialect(error) => Self(error.code, error.message),
+                other => panic!("{other:?}"),
+            }
         }
+    }
+
+    impl PartialEq<(&str, String)> for Raised {
+        fn eq(&self, (code, message): &(&str, String)) -> bool {
+            self.0 == *code && self.1 == *message
+        }
+    }
+
+    /// The SQLSTATE and message of a call's error.
+    pub(super) fn error_of(symbol: &str, args: &[Value]) -> Raised {
+        call(symbol, args).unwrap_err().into()
     }
 
     /// The rows of set-returning `symbol` on `args`, set up as in [call].
@@ -410,11 +427,8 @@ mod tests {
     }
 
     /// [error_of] for a set-returning function.
-    pub(super) fn set_error_of(symbol: &str, args: &[Value]) -> (&'static str, String) {
-        match call_set(symbol, args).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    pub(super) fn set_error_of(symbol: &str, args: &[Value]) -> Raised {
+        call_set(symbol, args).unwrap_err().into()
     }
 
     pub(super) fn i(value: impl Into<i64>) -> Value {
