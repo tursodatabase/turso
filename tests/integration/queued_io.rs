@@ -348,19 +348,6 @@ impl IO for QueuedIo {
         Ok(())
     }
 
-    fn drain_completions(&self, completions: &[Completion]) -> turso_core::Result<()> {
-        while completions.iter().any(|c| !c.finished()) {
-            if self.dispatch(0, false)?.is_none() {
-                if self.has_underlying_completions() {
-                    self.step_underlying()?;
-                } else {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Aborts the completions but leaves their queued actions in place: a
     /// cancelled request that has not run yet still performs its read or write
     /// when it is dispatched.
