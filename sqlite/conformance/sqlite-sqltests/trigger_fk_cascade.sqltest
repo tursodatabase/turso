@@ -393,3 +393,75 @@ expect {
     20|102|0
     30|3|0
 }
+
+# A TEMP trigger that a foreign-key action fires can write a table of another
+# database. The statement starts a transaction on that database for the
+# action, as it does for a trigger that it fires itself. Thus ROLLBACK undoes
+# the write.
+@cross-check-integrity
+test fk-cascade-delete-temp-trigger-write-rolls-back {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(parent_id INT REFERENCES parent(id) ON DELETE CASCADE);
+    CREATE TEMP TABLE audit(x);
+    CREATE TEMP TRIGGER child_delete AFTER DELETE ON child BEGIN
+        INSERT INTO audit VALUES (old.parent_id);
+    END;
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    BEGIN;
+    DELETE FROM parent WHERE id = 1;
+    ROLLBACK;
+    SELECT 'audit', count(*) FROM temp.audit;
+    SELECT 'child', count(*) FROM child;
+}
+expect {
+    audit|0
+    child|1
+}
+
+@cross-check-integrity
+test fk-cascade-update-temp-trigger-write-rolls-back {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(parent_id INT REFERENCES parent(id) ON UPDATE CASCADE);
+    CREATE TEMP TABLE audit(x);
+    CREATE TEMP TRIGGER child_update AFTER UPDATE ON child BEGIN
+        INSERT INTO audit VALUES (new.parent_id);
+    END;
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    BEGIN;
+    UPDATE parent SET id = 2;
+    ROLLBACK;
+    SELECT 'audit', count(*) FROM temp.audit;
+    SELECT 'child', * FROM child;
+}
+expect {
+    audit|0
+    child|1
+}
+
+@cross-check-integrity
+@skip-if mvcc "attach is not supported for mvcc"
+test fk-set-null-temp-trigger-write-to-attached-db-rolls-back {
+    PRAGMA foreign_keys = ON;
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(parent_id INT REFERENCES parent(id) ON DELETE SET NULL);
+    CREATE TABLE aux.audit(x);
+    CREATE TEMP TRIGGER child_update AFTER UPDATE ON main.child BEGIN
+        INSERT INTO audit VALUES (old.parent_id);
+    END;
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    BEGIN;
+    DELETE FROM parent WHERE id = 1;
+    ROLLBACK;
+    SELECT 'audit', count(*) FROM aux.audit;
+    SELECT 'child', * FROM child;
+}
+expect {
+    audit|0
+    child|1
+}

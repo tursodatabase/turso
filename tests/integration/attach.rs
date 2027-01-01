@@ -1470,3 +1470,35 @@ fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// A TEMP trigger that a foreign-key action fires writes a table of an
+/// attached database. The DELETE starts a write transaction on that database
+/// for the action, as it does for a trigger that it fires itself. Thus COMMIT
+/// writes the row, and another connection sees it.
+#[turso_macros::test]
+fn test_fk_action_temp_trigger_commits_write_to_attached_db(
+    _tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("fk_action_aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux_path.display());
+    conn.execute(&attach)?;
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?;
+    conn.execute("CREATE TABLE child(parent_id INT REFERENCES parent(id) ON DELETE CASCADE)")?;
+    conn.execute("CREATE TABLE aux.audit(x)")?;
+    conn.execute(
+        "CREATE TEMP TRIGGER child_delete AFTER DELETE ON main.child BEGIN \
+         INSERT INTO audit VALUES (old.parent_id); \
+         END",
+    )?;
+    conn.execute("INSERT INTO parent VALUES (1)")?;
+    conn.execute("INSERT INTO child VALUES (1)")?;
+    conn.execute("DELETE FROM parent WHERE id = 1")?;
+
+    let other = db.connect_limbo();
+    other.execute(&attach)?;
+    assert_that!(limbo_exec_rows(&other, "SELECT x FROM aux.audit")).is_equal_to(vec![row![1]]);
+    Ok(())
+}
