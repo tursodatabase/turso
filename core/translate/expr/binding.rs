@@ -3657,14 +3657,15 @@ fn bind_id(
             let merged_column = if scope.self_reference.is_some() {
                 None
             } else {
-                resolver.typing.merged_using_value(
+                merged_using_column(
                     joined_tables
                         .iter()
-                        .map(|table| table.internal_id)
-                        .filter(|table_id| !excluded.contains(table_id)),
+                        .filter(|table| !excluded.contains(&table.internal_id))
+                        .map(|table| (table.internal_id, &table.table)),
                     referenced_tables.ident_rules(),
                     id.as_str(),
-                )
+                    resolver,
+                )?
             };
             let resolved_column = merged_column.unwrap_or(resolved_column);
             *expr = resolved_column.expr;
@@ -5197,11 +5198,14 @@ fn resolve_unqualified_outer_name(
             ));
         }
         if !found.sources.is_empty() {
-            let merged_column = resolver.typing.merged_using_value(
-                tables.iter().map(|outer_ref| outer_ref.internal_id),
+            let merged_column = merged_using_column(
+                tables
+                    .iter()
+                    .map(|outer_ref| (outer_ref.internal_id, &outer_ref.table)),
                 table_references.ident_rules(),
                 column_name,
-            );
+                resolver,
+            )?;
             let column = merged_column.unwrap_or_else(|| {
                 merge_columns(
                     found
@@ -5230,6 +5234,42 @@ fn resolve_unqualified_outer_name(
         scope_depth += 1;
     }
     Ok(None)
+}
+
+/// The typed value of the column `name` that a join merges with USING, or None when no join of
+/// `tables` merges it. Fails when a table outside that join has the name too, because it is then
+/// ambiguous. Example: `i` in `UPDATE a SET v = 7 FROM b RIGHT JOIN d USING (i) WHERE a.v = i`,
+/// when `a` also has a column `i`.
+fn merged_using_column<'a>(
+    tables: impl DoubleEndedIterator<Item = (TableInternalId, &'a Table)> + Clone,
+    rules: &dyn crate::schema::ident::IdentRules,
+    name: &str,
+    resolver: &Resolver<'_>,
+) -> Result<Option<ResolvedColumn>> {
+    let Some((first_left_table, value)) = resolver.typing.last_merged_using_column(
+        tables.clone().map(|(table_id, _)| table_id),
+        rules,
+        name,
+    ) else {
+        return Ok(None);
+    };
+    let is_outside_the_join = tables
+        .take_while(|(table_id, _)| *table_id != first_left_table)
+        .any(|(_, table)| {
+            !matches!(
+                lookup_unqualified_column(table, name, false),
+                ColumnLookup::Missing
+            )
+        });
+    if is_outside_the_join {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::AmbiguousColumn {
+                table: None,
+                column: name,
+            },
+        ));
+    }
+    Ok(Some(value))
 }
 
 /// A copy of an enclosing query's result column, to compute inside a subquery.

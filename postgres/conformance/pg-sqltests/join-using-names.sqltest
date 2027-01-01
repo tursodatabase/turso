@@ -229,3 +229,37 @@ test update-from-using-with-an-ambiguous-reference {
 expect error {
     column reference "id" is ambiguous
 }
+
+# The updated table is outside the join, so its column does not merge with the others.
+@setup update-from
+test update-from-right-join-using-with-the-name-in-the-updated-table {
+    UPDATE target SET s = 7 FROM a RIGHT JOIN b USING (id) WHERE target.s = id;
+}
+@sqlstate 42702
+expect error {
+    column reference "id" is ambiguous
+}
+
+@setup update-from
+test update-from-right-join-using-with-the-name-in-the-updated-table-in-a-subquery {
+    UPDATE target SET s = 7 FROM a RIGHT JOIN b USING (id) WHERE (SELECT id) = 1;
+}
+@sqlstate 42702
+expect error {
+    column reference "id" is ambiguous
+}
+
+test update-from-right-join-using-with-a-name-that-the-updated-table-does-not-have {
+    CREATE TABLE target (k int, s int);
+    CREATE TABLE a (id int, u int);
+    CREATE TABLE b (id bigint, v int);
+    INSERT INTO target VALUES (1, 0), (2, 0);
+    INSERT INTO a VALUES (1, 2);
+    INSERT INTO b VALUES (1, 3), (2, 4);
+    UPDATE target SET s = v FROM a RIGHT JOIN b USING (id) WHERE k = id;
+    SELECT * FROM target ORDER BY k;
+}
+expect {
+    1|3
+    2|4
+}

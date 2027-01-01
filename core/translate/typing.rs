@@ -446,12 +446,25 @@ impl TyperHandle {
         rules: &dyn crate::schema::ident::IdentRules,
         name: &str,
     ) -> Option<ResolvedColumn> {
+        self.last_merged_using_column(tables, rules, name)
+            .map(|(_, value)| value)
+    }
+
+    /// Like [Self::merged_using_value], but also gives the first table of the left side of the
+    /// join. The tables before it are outside the join, so their columns of this name are not
+    /// merged.
+    pub(super) fn last_merged_using_column(
+        &self,
+        tables: impl DoubleEndedIterator<Item = TableInternalId>,
+        rules: &dyn crate::schema::ident::IdentRules,
+        name: &str,
+    ) -> Option<(TableInternalId, ResolvedColumn)> {
         let merged = self.0.as_ref()?.merged_using_columns.borrow();
         tables.rev().find_map(|table| {
             merged
                 .iter()
                 .find(|column| column.right_table == table && column.has_name(rules, name))
-                .map(|column| column.value.clone())
+                .map(|column| (column.first_left_table, column.value.clone()))
         })
     }
 
