@@ -2575,6 +2575,8 @@ pub enum PragmaName {
     Fullfsync,
     /// Enable or disable CHECK constraint enforcement
     IgnoreCheckConstraints,
+    /// Remove pages from the freelist when auto_vacuum is incremental
+    IncrementalVacuum,
     /// Run integrity check on the database file
     IntegrityCheck,
     /// `journal_mode` pragma
