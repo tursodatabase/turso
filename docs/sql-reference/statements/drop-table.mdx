@@ -32,6 +32,7 @@ DROP TABLE [IF EXISTS] [schema-name.]table-name;
 - All indexes built on the table are removed.
 - All triggers associated with the table are removed.
 - The table entry is removed from the `sqlite_schema` system table.
+- The [column statistics](/docs/sql-reference/statements/analyze#column-statistics) of the table are removed. `DROP TABLE __turso_internal_stats` removes the column statistics of all tables.
 - With `PRAGMA foreign_keys = OFF` (the default), foreign keys that reference the dropped table are not checked, and those references become invalid.
 - With `PRAGMA foreign_keys = ON`, when a foreign key references the table, `DROP TABLE` first deletes the rows of the table in rowid order, as SQLite does. It also deletes them when the table has a deferred foreign key of its own and the transaction has a deferred violation, so that the violations of the dropped rows do not fail the `COMMIT`.
   - The `ON DELETE` actions of the foreign keys that reference the table run for each row, and the triggers that those actions fire run too. The `DELETE` triggers of the dropped table do not fire for the rows that `DROP TABLE` deletes.

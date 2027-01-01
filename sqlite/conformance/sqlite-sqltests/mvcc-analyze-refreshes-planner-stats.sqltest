@@ -53,3 +53,52 @@ test wal-analyze-next-plan-uses-new-row-estimate {
 expect pattern {
     "rows_per_input":100,"output_rows":100,
 }
+
+# In MVCC mode, ANALYZE with the option column_stats_full_scan writes the
+# column statistics, and the same connection loads them.
+test mvcc-analyze-writes-column-statistics {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'p'), (2, 'p'), (3, 'q');
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ANALYZE;
+    SELECT tbl, name, count(*) FROM __turso_internal_stats GROUP BY tbl, name ORDER BY name;
+    SELECT name, rows, most_common_values FROM pragma_column_stats('t');
+}
+expect {
+    mvcc
+    t|a|1
+    t|b|1
+    a|3|
+    b|3|'p'
+}
+
+# In MVCC mode, a change of a row is a delete and an insert. ALTER TABLE
+# changes the rows of the column statistics in this way.
+test mvcc-alter-table-changes-the-column-statistics {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(a, b, c);
+    INSERT INTO t VALUES (1, 'p', 1), (2, 'p', 1), (3, 'q', 2);
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name, most_common_values FROM pragma_column_stats('t');
+    ALTER TABLE t RENAME TO t2;
+    SELECT tbl, name FROM __turso_internal_stats ORDER BY name;
+    BEGIN;
+    DROP TABLE t2;
+    SELECT count(*) FROM __turso_internal_stats;
+    ROLLBACK;
+    SELECT count(*) FROM __turso_internal_stats;
+}
+expect {
+    mvcc
+    a|
+    bb|'p'
+    t2|a
+    t2|bb
+    0
+    2
+}

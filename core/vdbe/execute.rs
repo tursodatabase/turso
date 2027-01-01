@@ -3,6 +3,7 @@ use crate::alloc::{
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
+use crate::column_stats::ColumnStatsScan;
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, WindowFunc};
@@ -15782,6 +15783,18 @@ pub(super) fn op_rename_table(
     };
 
     conn.with_database_schema_mut(*db, |schema| -> crate::Result<()> {
+        // The rows of the column statistics get the new name of the table.
+        // The rows of sqlite_stat1 keep the old name, as in SQLite. So the
+        // table has no row count until the next ANALYZE, and a later table
+        // with the old name must not get the old one.
+        if *namespace == NamespaceId::ROOT {
+            schema
+                .analyze_stats
+                .rename_column_stats_of_table(&normalized_from, &normalized_to);
+        }
+        schema
+            .analyze_stats
+            .remove_table(*namespace, &normalized_from);
         if let Some(mut indexes) = schema.take_indices(*namespace, &normalized_from) {
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
@@ -16151,6 +16164,11 @@ pub(super) fn op_drop_column(
 
     let dialect = conn.dialect();
     conn.with_database_schema_mut(*db, |schema| {
+        if *namespace == NamespaceId::ROOT {
+            schema
+                .analyze_stats
+                .remove_column(&normalized_table_name, &column_name);
+        }
         schema.alter_table(
             *namespace,
             &normalized_table_name,
@@ -16464,6 +16482,20 @@ pub(super) fn op_alter_column(
         to: &new_name,
     };
     conn.with_database_schema_mut(*db, |schema| -> Result<()> {
+        // The column statistics follow the column to its new name. A new
+        // definition can change how its values compare, so its statistics
+        // do not apply to it.
+        if *namespace != NamespaceId::ROOT {
+            // Only the tables of the root namespace have column statistics.
+        } else if *rename {
+            schema
+                .analyze_stats
+                .rename_column(&normalized_table_name, &old_column_name, &new_name);
+        } else {
+            schema
+                .analyze_stats
+                .remove_column(&normalized_table_name, &old_column_name);
+        }
         schema.alter_table(
             *namespace,
             table_name,
@@ -17651,6 +17683,75 @@ pub(super) fn op_hash_close(
     {
         hash_table.close();
     }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_column_stats_init(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ColumnStatsInit { scan }, insn);
+    // A new connection takes the column statistics from the schema of the
+    // database and does not read their table. So the schema of this
+    // connection changes with the rows that the statement writes, and the
+    // commit of the statement gives it to the database.
+    connection.with_schema_mut(|schema| {
+        schema
+            .analyze_stats
+            .remove_column_stats_of_table(&scan.table)
+    })?;
+    state.column_stats = Some(Box::new(ColumnStatsScan::new(scan)));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_column_stats_step(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ColumnStatsStep { start_reg }, insn);
+    let Some(scan) = state.column_stats.as_deref_mut() else {
+        unreachable!("ColumnStatsStep comes after ColumnStatsInit");
+    };
+    let registers = &state.registers;
+    let values: SmallVec<[ValueRef; 16]> = (0..scan.column_count())
+        .map(|column| registers[*start_reg + column].get_value().as_value_ref())
+        .collect();
+    scan.push_row(&values)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_column_stats_get(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ColumnStatsGet { column, dest }, insn);
+    let Some(scan) = state.column_stats.as_deref_mut() else {
+        unreachable!("ColumnStatsGet comes after ColumnStatsInit");
+    };
+    let value = match scan.stored_value(*column)? {
+        Some(stored) => {
+            connection.with_schema_mut(|schema| {
+                schema
+                    .analyze_stats
+                    .set_column_stats(stored.table, stored.column, stored.stat)
+            })?;
+            Value::from_slice(stored.stat)?
+        }
+        None => Value::Null,
+    };
+    state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

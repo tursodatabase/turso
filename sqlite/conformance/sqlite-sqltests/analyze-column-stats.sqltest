@@ -1,0 +1,417 @@
+@database :memory:
+@skip-file-if sqlite "PRAGMA analyze_options and PRAGMA column_stats are extensions of Turso"
+
+# ANALYZE with the option column_stats_full_scan of PRAGMA analyze_options reads
+# each row of each table of the main database, and stores the statistics of each
+# column in the table __turso_internal_stats. PRAGMA column_stats('t') shows the
+# statistics of the table t that the connection has loaded. Its columns are:
+#
+#   name, rows, nulls, wide, distinct_values, distinct_exact, full_scan,
+#   min_value, max_value, most_common_values, most_common_frequencies,
+#   histogram_bounds
+
+setup small {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, c REAL, d);
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10)
+    INSERT INTO t
+    SELECT n, n % 3, CASE n % 4 WHEN 0 THEN 'X' WHEN 1 THEN 'x' WHEN 2 THEN 'y' ELSE 'z' END,
+           n * 0.5 + 0.25, NULL
+    FROM seq;
+}
+
+setup two_tables {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'p'), (2, 'p'), (3, 'q');
+    CREATE TABLE u(x, y);
+    CREATE INDEX u_x ON u(x);
+    INSERT INTO u VALUES (1, 1), (1, 2), (2, 3), (2, 4);
+}
+
+test analyze-options-holds-a-list-of-names {
+    PRAGMA analyze_options = 'COLUMN_STATS_FULL_SCAN, column_stats_full_scan';
+    PRAGMA analyze_options;
+}
+expect {
+    column_stats_full_scan
+}
+
+test analyze-options-is-empty-at-first-and-an-empty-text-clears-it {
+    SELECT count(*), length(analyze_options) FROM pragma_analyze_options;
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    SELECT count(*), length(analyze_options) FROM pragma_analyze_options;
+    PRAGMA analyze_options = '';
+    SELECT count(*), length(analyze_options) FROM pragma_analyze_options;
+}
+expect {
+    1|0
+    1|22
+    1|0
+}
+
+# A name with a wrong spelling must not silently do nothing.
+test analyze-options-refuses-an-unknown-name {
+    PRAGMA analyze_options = 'column_stats_full_scan,columns';
+}
+expect error {
+    unknown ANALYZE option: columns
+}
+
+@setup small
+test plain-analyze-collects-no-column-statistics {
+    ANALYZE;
+    SELECT count(*) FROM sqlite_schema WHERE name = '__turso_internal_stats';
+    SELECT count(*) FROM pragma_column_stats('t');
+}
+expect {
+    0
+    0
+}
+
+# The most common values and the histogram have the rules of ANALYZE of
+# PostgreSQL. A value is in the list of the most common values only if two rows
+# or more have it. The histogram has the values that are not in the list. With
+# NOCASE, 'x' and 'X' are one value. The frequencies are parts of all rows.
+@setup small
+test column-statistics-of-a-small-table {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    PRAGMA column_stats('t');
+}
+expect {
+    id|10|0|0|10|1|1|1|10|||1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+    a|10|0|0|3|1|1|0|2|1, 0, 2|0.4, 0.3, 0.3|
+    b|10|0|0|3|1|1|x|z|'x', 'y', 'z'|0.5, 0.3, 0.2|
+    c|10|0|0|10|1|1|0.75|5.25|||0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25
+    d|10|10|0|0|1|1|||||
+}
+
+@setup small
+test column-statistics-are-one-row-for-each-column {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT tbl, kind, name, format, typeof(stat) FROM __turso_internal_stats ORDER BY rowid;
+    SELECT sql FROM sqlite_schema WHERE name = '__turso_internal_stats';
+}
+expect {
+    t|column|id|1|blob
+    t|column|a|1|blob
+    t|column|b|1|blob
+    t|column|c|1|blob
+    t|column|d|1|blob
+    CREATE TABLE __turso_internal_stats(tbl TEXT,kind TEXT,name TEXT,format INTEGER,stat BLOB)
+}
+
+# The option adds work to ANALYZE. The rows of sqlite_stat1 are the rows of
+# plain ANALYZE.
+@setup two_tables
+test column-statistics-do-not-change-sqlite-stat1 {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT * FROM sqlite_stat1 ORDER BY tbl;
+}
+expect {
+    t||3
+    u|u_x|4 2
+}
+
+# ANALYZE with the option changes the schema version, as a statement that
+# changes a table does: each other connection then takes the new schema, which
+# has the new column statistics. Plain ANALYZE does not change it.
+@setup two_tables
+test analyze-with-column-statistics-changes-the-schema-version {
+    ANALYZE;
+    PRAGMA schema_version;
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    PRAGMA schema_version;
+    ANALYZE;
+    PRAGMA schema_version;
+    PRAGMA analyze_options = '';
+    ANALYZE;
+    PRAGMA schema_version;
+}
+expect {
+    4
+    5
+    6
+    6
+}
+
+@setup two_tables
+test analyze-replaces-the-column-statistics-of-its-tables {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    INSERT INTO t VALUES (4, 'q'), (5, 'q');
+    INSERT INTO u VALUES (3, 5);
+    ANALYZE t;
+    SELECT tbl, name, count(*) FROM __turso_internal_stats GROUP BY tbl, name ORDER BY tbl, name;
+    SELECT name, rows, most_common_values FROM pragma_column_stats('t');
+    SELECT name, rows FROM pragma_column_stats('u');
+}
+expect {
+    t|a|1
+    t|b|1
+    u|x|1
+    u|y|1
+    a|5|
+    b|5|'q', 'p'
+    x|4
+    y|4
+}
+
+# ANALYZE of one index does the work of plain ANALYZE only.
+@setup two_tables
+test analyze-of-an-index-keeps-the-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    INSERT INTO u VALUES (3, 5);
+    ANALYZE u_x;
+    SELECT * FROM sqlite_stat1 WHERE tbl = 'u';
+    SELECT name, rows FROM pragma_column_stats('u');
+}
+expect {
+    u|u_x|5 2
+    x|4
+    y|4
+}
+
+test empty-table-gets-no-column-statistics {
+    CREATE TABLE t(a);
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT count(*) FROM __turso_internal_stats;
+    INSERT INTO t VALUES (1);
+    ANALYZE;
+    DELETE FROM t;
+    ANALYZE;
+    SELECT count(*) FROM __turso_internal_stats;
+}
+expect {
+    0
+    0
+}
+
+# The scan reads each value as a statement reads it: the rowid for its alias,
+# the DEFAULT for a row that is older than its column, and a REAL for an
+# integer in a REAL column.
+test column-statistics-have-the-values-that-sql-gives {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL);
+    INSERT INTO t VALUES (5, 1), (7, 1), (9, 2);
+    ALTER TABLE t ADD COLUMN e DEFAULT 'none';
+    INSERT INTO t VALUES (11, 2, 'some');
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT name, quote(min_value), quote(max_value), typeof(min_value), most_common_values, most_common_frequencies
+    FROM pragma_column_stats('t');
+}
+expect {
+    id|5|11|integer||
+    r|1.0|2.0|real|1.0, 2.0|0.5, 0.5
+    e|'none'|'some'|text|'none'|0.75
+}
+
+# A virtual generated column is not in the rows of the table.
+test virtual-generated-column-gets-no-column-statistics {
+    CREATE TABLE g(a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL, c INT GENERATED ALWAYS AS (a + 1) STORED);
+    INSERT INTO g(a) VALUES (1), (2), (2);
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT name, distinct_values, most_common_values FROM pragma_column_stats('g');
+}
+expect {
+    a|2|2
+    c|2|3
+}
+
+# A row of the statistics has the name of its table and no database, so only
+# the tables of the main database get column statistics.
+test temp-table-gets-no-column-statistics {
+    CREATE TEMP TABLE tt(a);
+    INSERT INTO tt VALUES (1), (2);
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE tt;
+    SELECT count(*) FROM pragma_column_stats('tt');
+    SELECT count(*) FROM sqlite_schema WHERE name = '__turso_internal_stats';
+}
+expect {
+    0
+    0
+}
+
+# A value of more than 1,024 bytes is not kept. Each one is a different value.
+test wide-values-are-counted-and-not-kept {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (zeroblob(2000)), (zeroblob(2000)), ('short'), ('short'), (NULL);
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT rows, nulls, wide, distinct_values, min_value, max_value, most_common_values, most_common_frequencies
+    FROM pragma_column_stats('t');
+}
+expect {
+    5|1|2|3|short|short|'short'|0.4
+}
+
+# A table of more than 30,000 rows gets its list and its histogram from a
+# sample of 30,000 rows. A column of more than 1,000 different values gets
+# their number from a sketch, which has an error of some percent. The other
+# numbers are exact.
+test large-table-uses-a-sample-and-a-sketch {
+    CREATE TABLE t(a INT, b INT, c INT);
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 40000)
+    INSERT INTO t SELECT n, n % 5, CASE WHEN n % 4 = 0 THEN NULL ELSE n % 2000 END FROM seq;
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT name, rows, nulls, distinct_exact, min_value, max_value,
+           distinct_values BETWEEN 36000 AND 40000,
+           most_common_values,
+           length(histogram_bounds) - length(replace(histogram_bounds, ',', '')) + 1
+    FROM pragma_column_stats('t') WHERE name = 'a';
+    SELECT name, rows, nulls, distinct_values, distinct_exact, most_common_values, most_common_frequencies, histogram_bounds
+    FROM pragma_column_stats('t') WHERE name = 'b';
+    SELECT name, rows, nulls, distinct_exact, min_value, max_value, distinct_values BETWEEN 1400 AND 1600
+    FROM pragma_column_stats('t') WHERE name = 'c';
+}
+expect {
+    a|40000|0|0|1|40000|1||101
+    b|40000|0|5|1|0, 1, 2, 3, 4|0.2, 0.2, 0.2, 0.2, 0.2|
+    c|40000|10000|0|1|1999|1
+}
+
+@setup two_tables
+test drop-table-deletes-its-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    DROP TABLE t;
+    SELECT DISTINCT tbl FROM __turso_internal_stats;
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 1);
+    PRAGMA analyze_options = '';
+    ANALYZE;
+    SELECT count(*) FROM pragma_column_stats('t');
+}
+expect {
+    u
+    0
+}
+
+@setup two_tables
+test rename-column-renames-its-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT name, most_common_values FROM pragma_column_stats('t');
+    SELECT name FROM __turso_internal_stats WHERE tbl = 't' ORDER BY rowid;
+}
+expect {
+    a|
+    bb|'p'
+    a
+    bb
+}
+
+@setup two_tables
+test drop-column-deletes-its-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ALTER TABLE t DROP COLUMN b;
+    ALTER TABLE t ADD COLUMN b;
+    SELECT name FROM pragma_column_stats('t');
+    SELECT name FROM __turso_internal_stats WHERE tbl = 't';
+}
+expect {
+    a
+    a
+}
+
+# A new definition of a column can change how its values compare.
+@setup two_tables
+test alter-column-deletes-its-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ALTER TABLE t ALTER COLUMN b TO b TEXT COLLATE NOCASE;
+    SELECT name FROM pragma_column_stats('t');
+    SELECT name FROM __turso_internal_stats WHERE tbl = 't';
+}
+expect {
+    a
+    a
+}
+
+# The rows of sqlite_stat1 keep the old name of the table, as in SQLite, and
+# column statistics apply only together with a row count. Thus the table has
+# no statistics until the next ANALYZE. Then its column statistics apply again.
+@setup two_tables
+test rename-table-renames-its-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ALTER TABLE t RENAME TO t2;
+    SELECT DISTINCT tbl FROM __turso_internal_stats ORDER BY tbl;
+    SELECT count(*) FROM pragma_column_stats('t2');
+    PRAGMA analyze_options = '';
+    ANALYZE;
+    SELECT name, rows FROM pragma_column_stats('t2');
+}
+expect {
+    t2
+    u
+    0
+    a|3
+    b|3
+}
+
+# The statistics are derived data: a user can drop the table that stores them.
+@setup two_tables
+test drop-table-of-the-statistics-table-removes-the-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    DROP TABLE __turso_internal_stats;
+    SELECT count(*) FROM pragma_column_stats('t');
+    SELECT count(*) FROM sqlite_schema WHERE name = '__turso_internal_stats';
+    ANALYZE;
+    SELECT count(*) FROM pragma_column_stats('t');
+}
+expect {
+    0
+    0
+    2
+}
+
+@setup two_tables
+test user-cannot-write-the-statistics-table {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    DELETE FROM __turso_internal_stats;
+}
+expect error {
+    may not be modified
+}
+
+# CDC records the changes of the user. It does not record the statistics, and
+# the tables of CDC get no column statistics.
+@setup two_tables
+test cdc-does-not-record-the-column-statistics {
+    PRAGMA capture_data_changes_conn('full');
+    INSERT INTO t VALUES (4, 'q');
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT count(*) FROM turso_cdc WHERE table_name = 't';
+    SELECT count(*) FROM turso_cdc WHERE table_name IN ('__turso_internal_stats', 'sqlite_stat1');
+    SELECT DISTINCT tbl FROM __turso_internal_stats ORDER BY tbl;
+}
+expect {
+    1
+    0
+    t
+    u
+}
+
+@setup two_tables
+test column-stats-pragma-has-no-rows-for-an-unknown-table {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    PRAGMA column_stats('nosuch');
+    PRAGMA column_stats;
+}
+expect {
+}

@@ -2675,6 +2675,37 @@ fn insn_to_row(
             0,
             String::new(),
         ),
+        Insn::ColumnStatsInit { scan } => (
+            "ColumnStatsInit",
+            scan.columns.len() as i64,
+            0,
+            0,
+            Value::build_text(scan.table.clone()),
+            0,
+            format!(
+                "start the column statistics of {} columns of {}",
+                scan.columns.len(),
+                scan.table
+            ),
+        ),
+        Insn::ColumnStatsStep { start_reg } => (
+            "ColumnStatsStep",
+            *start_reg as i64,
+            0,
+            0,
+            Value::build_text(""),
+            0,
+            format!("column statistics get the row from r[{start_reg}]"),
+        ),
+        Insn::ColumnStatsGet { column, dest } => (
+            "ColumnStatsGet",
+            *column as i64,
+            *dest as i64,
+            0,
+            Value::build_text(""),
+            0,
+            format!("r[{dest}]=statistics of column {column}"),
+        ),
         Insn::HashClear { hash_table_id: hash_table_reg } => (
             "HashClear",
             *hash_table_reg as i64,

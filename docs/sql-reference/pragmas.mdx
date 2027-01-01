@@ -293,6 +293,53 @@ compiled in through the default `series` feature. The `tursodb` shell also regis
 Virtual table modules registered by loaded extensions show up here as well. The pragma takes no arguments: a write form such as
 `PRAGMA module_list = 1;` is accepted and does nothing.
 
+### column_stats
+
+<Info>
+**Turso Extension**: a pragma with no SQLite equivalent.
+</Info>
+
+Returns one row for each column of the named table that has column statistics. The rows
+are the statistics that the connection has loaded. See
+[ANALYZE](/docs/sql-reference/statements/analyze#column-statistics) for how to collect them.
+
+```sql
+PRAGMA column_stats(table-name);
+```
+
+| Column | Type | Description |
+|--------|------|-------------|
+| name | TEXT | Column name |
+| rows | INTEGER | Number of rows that `ANALYZE` read |
+| nulls | INTEGER | Number of these rows with `NULL` in the column |
+| wide | INTEGER | Number of these rows with a value of more than 1,024 bytes |
+| distinct_values | INTEGER | Number of different values that are not `NULL` |
+| distinct_exact | INTEGER | 1 if `distinct_values` is an exact count, 0 if it is an estimate |
+| full_scan | INTEGER | 1 if `ANALYZE` read each row of the table |
+| min_value | any | Smallest value |
+| max_value | any | Largest value |
+| most_common_values | TEXT | The most common values, as SQL literals with `, ` between them |
+| most_common_frequencies | TEXT | For each of these values, the part of the rows of the table that have it |
+| histogram_bounds | TEXT | The bounds of the histogram of the values that are not in `most_common_values`, as SQL literals |
+
+`min_value`, `max_value`, the most common values and the histogram do not have the values
+of more than 1,024 bytes.
+
+```sql
+CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT);
+INSERT INTO orders (status) VALUES ('open'), ('open'), ('open'), ('closed');
+PRAGMA analyze_options = 'column_stats_full_scan';
+ANALYZE;
+SELECT name, rows, distinct_values, most_common_values, most_common_frequencies, histogram_bounds
+FROM pragma_column_stats('orders');
+-- name   | rows | distinct_values | most_common_values | most_common_frequencies | histogram_bounds
+-- id     | 4    | 4               |                    |                         | 1, 2, 3, 4
+-- status | 4    | 2               | 'open'             | 0.75                    |
+```
+
+The table has no rows for a table without column statistics, and for a table that is not in
+the main database.
+
 ### pragma_list
 
 Returns the list of all supported PRAGMA commands.
@@ -573,6 +620,31 @@ DELETE FROM users WHERE id = 1;  -- allowed
 
 PRAGMA i_am_a_dummy = 1;      -- equivalent to require_where = 1
 ```
+
+### analyze_options
+
+<Info>
+**Turso Extension**: a pragma with no SQLite equivalent.
+</Info>
+
+Returns or sets the list of options that select what `ANALYZE` collects on this
+connection. The value is a text with the names of the options, with commas between them.
+The list is empty at first, and the database does not store it. An empty text clears the
+list. A name that is not an option is an error.
+
+| Option | Description |
+|--------|-------------|
+| `column_stats_full_scan` | `ANALYZE` also reads each row of each table and collects the statistics of each column. See [ANALYZE](/docs/sql-reference/statements/analyze#column-statistics). |
+
+```sql
+PRAGMA analyze_options;                              -- empty (default)
+PRAGMA analyze_options = 'column_stats_full_scan';
+ANALYZE;                                             -- also collects column statistics
+PRAGMA analyze_options = '';                         -- plain ANALYZE again
+```
+
+The name of an option says what `ANALYZE` collects and how it reads the data, and a name
+keeps its meaning in later versions.
 
 ### count_changes
 

@@ -1333,6 +1333,9 @@ pub struct ProgramState {
     /// None until the first bloom filter is made, because most programs have
     /// none.
     bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
+    /// The scan of column statistics of a statement of ANALYZE, if it has
+    /// one.
+    column_stats: Option<Box<crate::column_stats::ColumnStatsScan>>,
     /// The deferred foreign key violations when the statement started.
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations
     /// are reset to this value.
@@ -1465,6 +1468,7 @@ impl ProgramState {
             dialect_array_loops: None,
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
+            column_stats: None,
             hash_tables: None,
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
@@ -1720,6 +1724,7 @@ impl ProgramState {
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
         }
+        self.column_stats = None;
         if let Some(hash_tables) = self.hash_tables.as_deref_mut() {
             hash_tables.clear();
         }
