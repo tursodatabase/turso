@@ -96,6 +96,19 @@ pub struct CostModelParams {
     /// Estimated bytes per row for hash table spill estimation.
     pub(super) hash_bytes_per_row: f64,
 
+    /// CPU cost to store one row of the left side of a join before the hash
+    /// table is built from the stored rows (`materialize_build_input`).
+    pub(super) hash_materialize_cost: f64,
+
+    /// CPU cost that one match adds when the build side is the stored left
+    /// side of a join: the match reads its row from the stored rows.
+    pub(super) hash_stored_match_cost: f64,
+
+    // === Automatic Index Cost ===
+    /// CPU cost to add one row to an in-memory index, without the search for
+    /// the place of the row ([estimate_ephemeral_index_build_cost] in cost.rs).
+    pub(super) ephemeral_index_insert_cost: f64,
+
     // === Join Optimization ===
     /// Selectivity heuristic factor for closed ranges (e.g., `x > 5 AND x < 10`).
     /// Applied when both lower and upper bounds exist on an index column.
@@ -134,11 +147,17 @@ impl CostModelParams {
             // Sort costs
             sort_cpu_per_row: 0.002,
 
-            // Hash join specific costs
-            hash_cpu_cost: 0.001,
-            hash_insert_cost: 0.002,
-            hash_lookup_cost: 0.003,
+            // Hash join specific costs. See `estimate_hash_join_cost` in
+            // access_method.rs for the measurements.
+            hash_cpu_cost: 0.002,
+            hash_insert_cost: 0.0064,
+            hash_lookup_cost: 0.006,
             hash_bytes_per_row: 100.0,
+            hash_materialize_cost: 0.0335,
+            hash_stored_match_cost: 0.0035,
+
+            // Automatic index costs
+            ephemeral_index_insert_cost: 0.048,
 
             // Join optimization
             closed_range_selectivity_factor: 0.2,

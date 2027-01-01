@@ -1052,7 +1052,7 @@ impl AccessMethodSearch<'_, '_> {
         // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
         // The unmatched-row pass must scan the preserved source after the main loop.
         if rhs_table.indexed.is_none()
-            && uses_full_table_scan
+            && (uses_full_table_scan || x_cost_auto())
             && !lhs_mask.is_empty()
             && !keeps_right_rows
             && allow_automatic_index
@@ -1098,11 +1098,30 @@ impl AccessMethodSearch<'_, '_> {
                     None,
                     self.planning_context.statement_tables,
                 );
-                let build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
+                // The build leaves out the rows that fail a key condition
+                // with a constant (`autoindex_prefilter`), so the index has
+                // only the rows that these conditions keep.
+                let index_rows = (*base_row_count
+                    * constraint_refs
+                        .iter()
+                        .flat_map(|key| {
+                            [
+                                key.eq.as_ref().map(|eq| eq.constraint_pos),
+                                key.lower_bound,
+                                key.upper_bound,
+                            ]
+                        })
+                        .flatten()
+                        .map(|position| &rhs_constraints.constraints[position])
+                        .filter(|constraint| constraint.lhs_mask.is_empty())
+                        .map(|constraint| constraint.selectivity)
+                        .product::<f64>())
+                .max(1.0);
+                let build_cost = estimate_ephemeral_index_build_cost(index_rows, params);
                 let seek_cost = Cost(
                     self.planning_context.statement_tables.searches_cpu_cost(
                         input_cardinality,
-                        *base_row_count,
+                        index_rows,
                         params,
                     ) + input_cardinality * rows_per_seek * params.cpu_cost_per_row,
                 );
@@ -1693,6 +1712,7 @@ pub(super) fn estimate_hash_join_cost(
     join_type: HashJoinType,
     mem_budget: usize,
     probe_multiplier: f64,
+    stores_build_input: bool,
     params: &CostModelParams,
 ) -> Cost {
     // Estimate if the hash table will fit in memory based on actual row counts
@@ -1702,12 +1722,18 @@ pub(super) fn estimate_hash_join_cost(
 
     // Build phase: hash and insert all rows from build table (one-time cost)
     // With real ANALYZE stats, this accurately reflects the actual build table size
-    let build_cost = build_cardinality * (params.hash_cpu_cost + params.hash_insert_cost);
+    let (store_cost_per_row, stored_match_cost) = if stores_build_input {
+        (params.hash_materialize_cost, params.hash_stored_match_cost)
+    } else {
+        (0.0, 0.0)
+    };
+    let build_cost = build_cardinality
+        * (params.hash_cpu_cost + params.hash_insert_cost + store_cost_per_row);
 
     let probe_scan_cost = estimate_scan_cost(probe_cardinality, probe_multiplier, params);
     let probe_hash_cost =
         probe_cardinality * (params.hash_cpu_cost + params.hash_lookup_cost) * probe_multiplier;
-    let visit_cost = rows_visited * params.cpu_cost_per_row;
+    let visit_cost = rows_visited * (params.cpu_cost_per_row + stored_match_cost);
     let unmatched_build_cost = if join_type.keeps_unmatched_build_rows() {
         build_cardinality * params.cpu_cost_per_row
     } else {
@@ -1734,6 +1760,34 @@ pub(super) fn estimate_hash_join_cost(
             + unmatched_build_cost
             + spill_cost,
     )
+}
+
+/// EXPERIMENT (not for a commit): with TURSO_X_COST_HASH, an index on a join
+/// column does not stop a hash join, and the cost decides.
+pub(super) fn x_cost_hash() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("TURSO_X_COST_HASH").is_some())
+}
+
+/// EXPERIMENT (not for a commit): with TURSO_X_NO_HASH, the join step makes no
+/// hash join.
+pub(super) fn x_no_hash() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("TURSO_X_NO_HASH").is_some())
+}
+
+/// EXPERIMENT (not for a commit): with TURSO_X_TRACE, the join step prints the
+/// cost of each candidate to the error output.
+pub(super) fn x_trace() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("TURSO_X_TRACE").is_some())
+}
+
+/// EXPERIMENT (not for a commit): with TURSO_X_COST_AUTO, the automatic index
+/// is a candidate also when a stored index can search the table.
+pub(super) fn x_cost_auto() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("TURSO_X_COST_AUTO").is_some())
 }
 
 /// Try to create a hash join access method for joining two tables.
@@ -1766,7 +1820,7 @@ pub(super) fn try_hash_join_access_method(
     }
     let hash_join_type = hash_join_type(probe_table);
 
-    if should_not_use_hash_join(build_table, probe_table, subqueries, joined_tables) {
+    if x_no_hash() || should_not_use_hash_join(build_table, probe_table, subqueries, joined_tables) {
         return Ok(None);
     }
 
@@ -1790,7 +1844,8 @@ pub(super) fn try_hash_join_access_method(
     // Prefer nested loops when an index can read the join columns.
     for join_key in &join_keys {
         let probe_expr = join_key.get_probe_expr(where_clause);
-        if expr_is_simple_column_from_table(probe_expr, probe_table.internal_id)
+        if !x_cost_hash()
+            && expr_is_simple_column_from_table(probe_expr, probe_table.internal_id)
             && probe_index_can_seek_join_key(
                 probe_constraints,
                 join_key,
@@ -1805,7 +1860,7 @@ pub(super) fn try_hash_join_access_method(
         let build_is_simple_column =
             expr_is_simple_column_from_table(build_expr, build_table.internal_id);
 
-        if build_is_simple_column && !hash_can_replace_build_index {
+        if !x_cost_hash() && build_is_simple_column && !hash_can_replace_build_index {
             if let Some(constraint) = build_constraints
                 .constraints
                 .iter()
@@ -1869,6 +1924,7 @@ pub(super) fn try_hash_join_access_method(
         hash_join_type,
         DEFAULT_MEM_BUDGET,
         probe_multiplier,
+        false,
         params,
     );
     Ok(Some(AccessMethod {

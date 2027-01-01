@@ -149,16 +149,28 @@ pub(super) fn estimate_scan_cost(
     Cost(io_cost + cpu_cost)
 }
 
-/// Estimate the work to add every row to a new in-memory index.
+/// Estimate the work to add `row_count` rows to a new in-memory index.
 ///
-/// Each insert searches the part of the index that was already built. A
-/// balanced index needs about log2(rows) comparisons per insert.
+/// Each insert searches the part of the index that was already built
+/// ([search_cpu_cost]), makes the record of the row and adds it to a page
+/// ([CostModelParams::ephemeral_index_insert_cost]).
+///
+/// These are the instructions of an optimized build that callgrind counted
+/// for the build of an automatic index, for each row of the index:
+///
+/// ```text
+/// rows of the index             10,000  100,000  200,000  1,000,000
+/// measured                       9,700   10,300   10,700     11,900
+/// this function                 10,000   10,600   10,800     11,200
+/// ```
+///
+/// One row of a table scan was 490 instructions in that build, and the cost
+/// of that row is [CostModelParams::cpu_cost_per_row].
 pub(super) fn estimate_ephemeral_index_build_cost(
     row_count: f64,
     params: &CostModelParams,
 ) -> Cost {
-    let comparisons_per_row = row_count.max(2.0).log2();
-    Cost(row_count * comparisons_per_row * params.cpu_cost_per_seek)
+    Cost(row_count * (params.ephemeral_index_insert_cost + search_cpu_cost(row_count, params)))
 }
 
 pub(super) fn estimate_sort_cpu_cost(row_count: f64, params: &CostModelParams) -> Cost {

@@ -692,7 +692,8 @@ fn join_lhs_and_rhs(
         // RHS can seek a join key. The seek key of the best access method
         // shows this without the checks of the build table.
         let hash_join_is_refused = hash_join_cannot_cost_less
-            || match &best_access_method.params {
+            || !crate::translate::optimizer::access_method::x_cost_hash()
+                && match &best_access_method.params {
                 AccessMethodParams::BTreeTable {
                     build_index: false,
                     constraint_refs,
@@ -1082,6 +1083,7 @@ fn join_lhs_and_rhs(
                                     *join_type,
                                     mem_budget,
                                     hash_probe_multiplier,
+                                    true,
                                     params,
                                 );
                             }
@@ -1089,9 +1091,6 @@ fn join_lhs_and_rhs(
                                 // Materialize build-side rowids so the hash build only includes
                                 // rows that already match prior join constraints.
                                 *materialize_build_input = true;
-                                let materialize_cost = effective_build_cardinality * 0.003;
-                                hash_join_method.cost =
-                                    hash_join_method.cost + Cost(materialize_cost);
                                 // When two materialized hash-join plans have equal cost,
                                 // prefer the one that filters by earlier prior tables.
                                 //
@@ -1130,6 +1129,22 @@ fn join_lhs_and_rhs(
                         input_cardinality,
                         params,
                     );
+                    if crate::translate::optimizer::access_method::x_trace() {
+                        eprintln!(
+                            "X_TRACE hash candidate: build {} probe {} allowed {} cost {:.1} (other method {:.1}) lhs_cost {:.1} input_rows {:.1} params {:?}",
+                            build_table.table.name(),
+                            rhs_table_reference.table.name(),
+                            hash_join_allowed,
+                            hash_join_method.cost.0,
+                            best_access_method.cost.0,
+                            lhs_cost.0,
+                            input_cardinality,
+                            match &hash_join_method.params {
+                                AccessMethodParams::HashJoin { materialize_build_input, .. } => *materialize_build_input,
+                                _ => false,
+                            },
+                        );
+                    }
                     if hash_join_allowed && hash_join_method.cost < best_access_method.cost {
                         best_access_method = hash_join_method;
                     }
@@ -1177,6 +1192,32 @@ fn join_lhs_and_rhs(
     }
 
     let cost = lhs_cost + best_access_method.cost;
+    if crate::translate::optimizer::access_method::x_trace() {
+        let kind = match &best_access_method.params {
+            AccessMethodParams::BTreeTable { index, build_index, constraint_refs, .. } => format!(
+                "btree index={:?} build_index={} keys={}",
+                index.as_ref().map(|i| i.name.as_str().to_string()),
+                build_index,
+                constraint_refs.len()
+            ),
+            AccessMethodParams::HashJoin { materialize_build_input, .. } => {
+                format!("hash materialize={materialize_build_input}")
+            }
+            _ => "other".to_string(),
+        };
+        eprintln!(
+            "X_TRACE step: order {:?} + {} | lhs_cost {:.1} method_cost {:.1} total {:.1} input_rows {:.1} output_rows {:.1} | {} | bound {:.1}",
+            join_order.iter().take(join_order.len() - 1).map(|m| joined_tables[m.original_idx].table.name().to_string()).collect::<Vec<_>>(),
+            rhs_table_reference.table.name(),
+            lhs_cost.0,
+            best_access_method.cost.0,
+            cost.0,
+            input_cardinality,
+            output_rows,
+            kind,
+            cost_upper_bound.0,
+        );
+    }
 
     if cost > cost_upper_bound {
         return Ok(None);
@@ -2717,6 +2758,7 @@ pub(super) mod tests {
             HashJoinType::Inner,
             usize::MAX,
             1.0,
+            false,
             params,
         );
         let expected = 100.0 * (params.hash_cpu_cost + params.hash_insert_cost)
