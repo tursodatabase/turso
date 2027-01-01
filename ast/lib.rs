@@ -2475,6 +2475,8 @@ pub enum PragmaName {
     ApplicationId,
     /// The list of options that select what `ANALYZE` collects.
     AnalyzeOptions,
+    /// The list of options that change what the optimizer does.
+    OptimizerOptions,
     /// set the autovacuum mode
     AutoVacuum,
     /// turn automatic indexes on or off

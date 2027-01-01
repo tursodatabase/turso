@@ -1314,5 +1314,7 @@ fn affinity_of_character(character: u64) -> Option<Affinity> {
     .find(|affinity| affinity.aff_mask() as u64 == character)
 }
 
+pub(crate) mod selectivity;
+
 #[cfg(test)]
 mod tests;

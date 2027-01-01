@@ -646,6 +646,31 @@ PRAGMA analyze_options = '';                         -- plain ANALYZE again
 The name of an option says what `ANALYZE` collects and how it reads the data, and a name
 keeps its meaning in later versions.
 
+### optimizer_options
+
+<Info>
+**Turso Extension**: a pragma with no SQLite equivalent.
+</Info>
+
+Returns or sets the list of options that change what the query optimizer does on this
+connection. The value is a text with the names of the options, with commas between them.
+The list is empty at first, and the database does not store it. An empty text clears the
+list. A name that is not an option is an error.
+
+| Option | Description |
+|--------|-------------|
+| `ignore_column_stats` | The optimizer does not use the column statistics. Each estimate is then the estimate of a database without column statistics. See [ANALYZE](/docs/sql-reference/statements/analyze#how-the-optimizer-uses-column-statistics). |
+
+```sql
+PRAGMA optimizer_options;                            -- empty (default)
+PRAGMA optimizer_options = 'ignore_column_stats';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE status = 'open';
+PRAGMA optimizer_options = '';                       -- use the column statistics again
+```
+
+A change of the list gives new plans to the statements that the connection prepared
+before.
+
 ### count_changes
 
 Off by default. When enabled, each top-level `INSERT`, `UPDATE` and `DELETE` returns one

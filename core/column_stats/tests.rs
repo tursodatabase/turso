@@ -123,11 +123,11 @@ const D6_HIST: &str = "\
     2351,2379,2409,2438,2466,2495,2523,2553,2582,2610,2639,2667,2697,2726,2754,2783,2811,\
     2841,2870,2898,2927,2955,2985,3014,3042,3071,3099}";
 
-const INTEGER: ColumnSpec = ColumnSpec {
+pub(super) const INTEGER: ColumnSpec = ColumnSpec {
     collation: TextCollation::Binary,
     affinity: Affinity::Integer,
 };
-const TEXT: ColumnSpec = ColumnSpec {
+pub(super) const TEXT: ColumnSpec = ColumnSpec {
     collation: TextCollation::Binary,
     affinity: Affinity::Text,
 };
@@ -141,7 +141,7 @@ fn text(value: impl Into<String>) -> Value {
 }
 
 /// The statistics of a table with one column.
-fn stats_of(spec: ColumnSpec, values: impl IntoIterator<Item = Value>) -> ColumnStats {
+pub(super) fn stats_of(spec: ColumnSpec, values: impl IntoIterator<Item = Value>) -> ColumnStats {
     let mut scan = TableScan::new(&[spec]);
     for value in values {
         scan.push_row(&[value]).unwrap();
@@ -197,13 +197,13 @@ fn assert_same_as_postgresql(stats: &ColumnStats, values: &str, freqs: &str, bou
     );
 }
 
-fn d1() -> impl Iterator<Item = Value> {
+pub(super) fn d1() -> impl Iterator<Item = Value> {
     (1..=5000i64).map(|i| {
         integer([1, 1, 1, 1, 2, 2, 2, 3, 3, 4][(i % 10) as usize] + i64::from(i % 100 == 99))
     })
 }
 
-fn d2() -> impl Iterator<Item = Value> {
+pub(super) fn d2() -> impl Iterator<Item = Value> {
     (1..=20000i64).map(|i| {
         if i % 20 == 0 {
             Value::Null
@@ -214,11 +214,15 @@ fn d2() -> impl Iterator<Item = Value> {
     })
 }
 
-fn d4() -> impl Iterator<Item = Value> {
+pub(super) fn d3() -> impl Iterator<Item = Value> {
+    (1..=10000i64).map(|i| integer(i * 3))
+}
+
+pub(super) fn d4() -> impl Iterator<Item = Value> {
     (1..=12000i64).map(|i| text(format!("k{:04}", (i * i) % 2500)))
 }
 
-fn d5() -> impl Iterator<Item = Value> {
+pub(super) fn d5() -> impl Iterator<Item = Value> {
     (1..=3000i64).map(|i| {
         if i % 50 == 0 {
             text(format!("{}{i}", "w".repeat(1100)))
@@ -230,7 +234,7 @@ fn d5() -> impl Iterator<Item = Value> {
     })
 }
 
-fn d6() -> impl Iterator<Item = Value> {
+pub(super) fn d6() -> impl Iterator<Item = Value> {
     (1..=15000i64).map(|i| {
         integer(if i % 3 == 0 {
             i % 20
@@ -267,7 +271,7 @@ fn list_has_the_100_most_common_values_and_the_histogram_has_the_others() {
 
 #[test]
 fn unique_column_has_no_list_and_a_histogram_of_100_buckets() {
-    let stats = stats_of(INTEGER, (1..=10000i64).map(|i| integer(i * 3)));
+    let stats = stats_of(INTEGER, d3());
     assert_same_as_postgresql(&stats, "{}", "{}", D3_HIST);
     // More than EXACT_DISTINCT_VALUES values, and the sample has each row.
     assert!(stats.exact_distinct);

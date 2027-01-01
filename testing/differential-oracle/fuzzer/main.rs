@@ -108,6 +108,13 @@ struct Args {
     #[arg(long)]
     require_fk_shapes: bool,
 
+    /// Column statistics mode: Turso collects column statistics (`PRAGMA
+    /// analyze_options = 'column_stats_full_scan'`), and both engines run
+    /// `ANALYZE` at intervals. Turso then plans the statements with column
+    /// statistics, which get old between two runs of `ANALYZE`.
+    #[arg(long)]
+    column_stats: bool,
+
     /// The frontend to test. `sqlite` compares Turso with SQLite.
     /// `postgres` compares Turso's PostgreSQL frontend with a PostgreSQL
     /// server (see --pg-dsn); it has no shrinker.
@@ -194,6 +201,7 @@ struct ConfigRecord {
     ivm: bool,
     dialect: String,
     foreign_keys: bool,
+    column_stats: bool,
     avoided_gaps: Vec<KnownGap>,
 }
 
@@ -218,6 +226,7 @@ impl ConfigRecord {
             ivm: args.ivm,
             dialect: format!("{:?}", args.dialect),
             foreign_keys: foreign_keys_enabled(args),
+            column_stats: args.column_stats,
             avoided_gaps: avoided_gaps(args).iter().collect(),
         }
     }
@@ -412,6 +421,7 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         integrity_check: !args.no_integrity_check,
         foreign_keys: foreign_keys_enabled(args),
         require_fk_shapes: args.require_fk_shapes,
+        column_stats: args.column_stats,
         avoided_gaps: avoided_gaps(args),
     };
 
@@ -487,6 +497,10 @@ fn reject_flags_without_postgres_mode(args: &Args) -> Result<()> {
         (args.full_tree, "--full-tree"),
         (args.no_reexecution_check, "--no-reexecution-check"),
         (args.no_integrity_check, "--no-integrity-check"),
+        (
+            args.column_stats,
+            "--column-stats (the PostgreSQL frontend has no column statistics)",
+        ),
     ];
     for (set, flag) in flags {
         if set {
