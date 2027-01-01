@@ -3975,10 +3975,11 @@ fn foreign_key_to_a_key_of_its_own_table_with_a_missing_column_fails_for_the_key
         "CREATE TABLE t (a int, b int REFERENCES t (a), UNIQUE (ctid))",
         "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (zz))",
         "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (zz) REFERENCES t)",
-        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)",
     ] {
         assert_eq!(exec_err(&conn, sql).sqlstate, "42703", "{sql}");
     }
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)";
+    assert_eq!(exec_err(&conn, sql).sqlstate, "0A000");
 }
 
 /// PostgreSQL drops both keys with the column. tursopg cannot drop a key.

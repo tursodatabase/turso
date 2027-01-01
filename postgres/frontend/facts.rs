@@ -2,7 +2,7 @@
 
 use crate::namespace::PUBLIC_NAMESPACE;
 use turso_core::dialect::{
-    CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnCountCheck,
+    CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnsCheck,
     ForeignKeyFacts, ForeignKeyOrder, FrameOffsetEvaluation, LimitOffsetEvaluation, NameFacts,
     QueryFacts, SchemaFacts, UnchangedChildKeyCheck, UpdateClause, ValueFacts,
     WindowArgumentEvaluation, WriteFacts,
@@ -38,7 +38,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: true,
-        column_count_check: ForeignKeyColumnCountCheck::AfterTargetLookup,
+        columns_check: ForeignKeyColumnsCheck::AfterTargetLookup,
         // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
         // the order of their names. The trigger that a foreign key has on its
         // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of

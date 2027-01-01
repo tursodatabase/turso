@@ -2081,7 +2081,7 @@ fn translate_add_constraint(
             automatic_index = Some(automatic);
         }
         ast::TableConstraint::ForeignKey { columns, .. } => {
-            schema::check_foreign_key_columns_exist(&btree, columns)?;
+            schema::check_foreign_key_columns_exist(&btree, columns, resolver)?;
             let dialect = &resolver.catalog.dialect;
             let fk = Arc::new(ForeignKey::from_table_constraint(
                 btree.name.as_str(),
@@ -2089,7 +2089,7 @@ fn translate_add_constraint(
                 next_foreign_key_decl_order(&btree),
                 dialect.facts().schema.supports_namespaces,
                 btree.name.rules(),
-                dialect.facts().foreign_keys.column_count_check,
+                dialect.facts().foreign_keys.columns_check,
             )?);
             schema::check_new_foreign_key(&fk, &btree, false, namespace, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
