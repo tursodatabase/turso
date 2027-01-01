@@ -5745,7 +5745,6 @@ impl WalFile {
                 // if at all possible, at the cost of some batching potential.
                 CheckpointState::Processing => {
                     // Gather I/O completions using a completion group
-                    let mut nr_completions = 0;
                     let mut group = CompletionGroup::new(|_| {});
                     let mut guard = self.ongoing_checkpoint.write();
                     let ongoing_chkpt = Self::checkpoint_state(&mut guard);
@@ -5804,7 +5803,6 @@ impl WalFile {
                             target_frame,
                             &mut group,
                         )?;
-                        nr_completions += 1;
                         ongoing_chkpt.inflight_reads.push(inflight);
                         ongoing_chkpt.current_page += 1;
                     }
@@ -5816,7 +5814,7 @@ impl WalFile {
                         let batch_map = ongoing_chkpt.pending_writes.take();
                         if !batch_map.is_empty() {
                             let new_write = InflightWriteBatch::new();
-                            nr_completions += write_pages_vectored(
+                            write_pages_vectored(
                                 pager,
                                 batch_map,
                                 new_write.done.clone(),
@@ -5826,7 +5824,7 @@ impl WalFile {
                             ongoing_chkpt.inflight_writes.push(new_write);
                         }
                     }
-                    if nr_completions > 0 {
+                    if !group.is_empty() {
                         io_yield_one!(group.build());
                     } else if ongoing_chkpt.complete() {
                         ongoing_chkpt.state = CheckpointState::DetermineResult;

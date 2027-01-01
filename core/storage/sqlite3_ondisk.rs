@@ -667,18 +667,17 @@ pub(crate) fn begin_write_btree_page(
 /// and submit each run as a `writev` call,
 /// for 3 total syscalls instead of 9.
 ///
-/// Each run's write is added to `group` before it is submitted. Returns
-/// the number of runs submitted.
+/// Each run's write is added to `group` before it is submitted.
 pub(super) fn write_pages_vectored(
     pager: &Pager,
     batch: BTreeMap<usize, Arc<Buffer>>,
     done_flag: Arc<AtomicBool>,
     err: Arc<crate::sync::OnceLock<CompletionError>>,
     group: &mut CompletionGroup,
-) -> Result<usize> {
+) -> Result<()> {
     if batch.is_empty() {
         done_flag.store(true, Ordering::Release);
-        return Ok(0);
+        return Ok(());
     }
 
     let page_sz = pager.get_page_size_unchecked().get() as usize;
@@ -762,7 +761,7 @@ pub(super) fn write_pages_vectored(
             }
         }
     }
-    Ok(completions.len())
+    Ok(())
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
