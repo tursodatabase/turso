@@ -92,25 +92,19 @@ file as the `register_extension` macro.
 
 ### Scalar Example:
 ```rust
-use turso_ext::{register_extension, Value, scalar};
+use turso_ext::{scalar, Value, ValueType};
 
 /// Annotate each with the scalar macro, specifying the name you would like to call it with
 /// and optionally, an alias.. e.g. SELECT double(4); or SELECT twice(4);
 #[scalar(name = "double", alias = "twice")]
-fn double(&self, args: &[Value]) -> Value {
-    if let Some(arg) = args.first() {
-        match arg.value_type() {
-            ValueType::Float => {
-                let val = arg.to_float().unwrap();
-                Value::from_float(val * 2.0)
-            }
-            ValueType::Integer => {
-                let val = arg.to_integer().unwrap();
-                Value::from_integer(val * 2)
-            }
-        }
-    } else {
-        Value::null()
+fn double(args: &[Value]) -> Value {
+    let Some(arg) = args.first() else {
+        return Value::null();
+    };
+    match arg.value_type() {
+        ValueType::Float => Value::from_float(arg.to_float().unwrap_or_default() * 2.0),
+        ValueType::Integer => Value::from_integer(arg.to_integer().unwrap_or_default() * 2),
+        _ => Value::null(),
     }
 }
 ```
@@ -189,6 +183,11 @@ impl AggFunc for Percentile {
 ### Virtual Table Example:
 
 ```rust
+use std::fs;
+use std::sync::Arc;
+use turso_ext::{
+    Connection, ResultCode, VTabCursor, VTabKind, VTabModule, VTabModuleDerive, VTable, Value,
+};
 
 /// Example: A virtual table that operates on a CSV file as a database table.
 /// This example assumes that the CSV file is located at "data.csv" in the current directory.
@@ -203,7 +202,7 @@ impl VTabModule for CsvVTableModule {
     const VTAB_KIND: VTabKind = VTabKind::VirtualTable;
 
     /// Declare your virtual table and its schema
-    fn create(args: &[Value]) -> Result<(String, Self::Table), ResultCode> {
+    fn create(_args: &[Value]) -> Result<(String, Self::Table), ResultCode> {
         let schema = "CREATE TABLE csv_data(
             name TEXT,
             age TEXT,
@@ -221,7 +220,7 @@ impl VTable for CsvTable {
     type Error = &'static str;
 
     /// Open to return a new cursor: In this simple example, the CSV file is read completely into memory on connect.
-    fn open(&self, conn: Option<Rc<Connection>>) -> Result<Self::Cursor, Self::Error> {
+    fn open(&self, conn: Option<Arc<Connection>>) -> Result<Self::Cursor, Self::Error> {
         // Read CSV file contents from "data.csv"
         let csv_content = fs::read_to_string("data.csv").unwrap_or_default();
         // For simplicity, we'll ignore the header row.
@@ -236,10 +235,11 @@ impl VTable for CsvTable {
             .collect();
         // store the connection for later use. Connection is Option to allow writing tests for your module
         // but will be available to use by storing on your Cursor implementation
-        Ok(CsvCursor { rows, index: 0, connection: conn.unwrap() })
+        Ok(CsvCursor { rows, index: 0, connection: conn })
     }
 
-    /// *Optional* methods for non-readonly tables
+    // *Optional* methods for tables that are not read-only. Turso calls them only if the
+    // `VTabModule` sets `const READONLY: bool = false;`
 
     /// Update the value at rowid
     fn update(&mut self, _rowid: i64, _args: &[Value]) -> Result<(), Self::Error> {
@@ -261,25 +261,30 @@ impl VTable for CsvTable {
 struct CsvCursor {
     rows: Vec<Vec<String>>,
     index: usize,
-    connection: Rc<Connection>,
+    connection: Option<Arc<Connection>>,
 }
 
 /// Implement the VTabCursor trait for your cursor type
 impl VTabCursor for CsvCursor {
     type Error = &'static str;
 
-    /// Filter through result columns. (not used in this simple example)
-    fn filter(&mut self, args: &[Value], _idx_info: Option<(&str, i32)>) -> ResultCode {
-        ResultCode::OK
+    /// Go to the first row. The arguments are not used in this simple example.
+    fn filter(&mut self, _args: &[Value], _idx_info: Option<(&str, i32)>) -> ResultCode {
+        self.index = 0;
+        if self.eof() {
+            ResultCode::EOF
+        } else {
+            ResultCode::OK
+        }
     }
 
     /// Next advances the cursor to the next row.
     fn next(&mut self) -> ResultCode {
-        if self.index < self.rows.len() - 1 {
-            self.index += 1;
-            ResultCode::OK
-        } else {
+        self.index += 1;
+        if self.eof() {
             ResultCode::EOF
+        } else {
+            ResultCode::OK
         }
     }
 
@@ -292,7 +297,7 @@ impl VTabCursor for CsvCursor {
     fn column(&self, idx: u32) -> Result<Value, Self::Error> {
         let row = &self.rows[self.index];
         if (idx as usize) < row.len() {
-            Ok(Value::from_text(&row[idx as usize]))
+            Ok(Value::from_text(row[idx as usize].clone()))
         } else {
             Ok(Value::null())
         }
@@ -307,30 +312,31 @@ impl VTabCursor for CsvCursor {
 
 ### Using the core Connection:
 
-You can use the `Rc<Connection>` to query the same underlying connection that creates the VTable:
+You can use the `Arc<Connection>` to query the same underlying connection that creates the VTable:
 
 ```rust
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use turso_ext::{Connection, ExtResult, ResultCode, StepResult, Value};
 
- let mut stmt = self.connection.prepare("SELECT col FROM table where name = ?;");
- stmt.bind_at(NonZeroUsize::new(1).unwrap(), args[0]);
+/// Use the connection similarly to the API of the core library
+fn copy_price(connection: &Arc<Connection>, from: &str, to: &str) -> ExtResult<()> {
+    let mut stmt = connection.prepare("SELECT price FROM products WHERE name = ?;")?;
+    stmt.bind_at(NonZeroUsize::MIN, Value::from_text(from.to_string()));
+    let price = match stmt.step() {
+        StepResult::Row => stmt.get_row().first().and_then(Value::to_float),
+        StepResult::Done => None,
+        _ => return Err(ResultCode::Error),
+    };
+    drop(stmt);
 
- /// use the connection similarly to the API of the core library
- while let StepResult::Row = stmt.step() {
-       let row = stmt.get_row();
-       if let Some(val) = row.first() {
-           // access values
-           println!("result: {:?}", val);
-       }
-   }
-  stmt.close();
-
-  if let Ok(Some(last_insert_rowid)) = conn.execute("INSERT INTO table (col, name) VALUES ('test', 'data')") {
-      println!("rowid of insert: {:?}", last_insert_rowid);
-  }
-
-```       
-
-
+    let price = price.ok_or(ResultCode::NotFound)?;
+    let args = [Value::from_text(to.to_string()), Value::from_float(price)];
+    let rowid = connection.execute("INSERT INTO products(name, price) VALUES (?, ?);", &args)?;
+    println!("rowid of insert: {rowid:?}");
+    Ok(())
+}
+```
 
 
 ### VFS Example

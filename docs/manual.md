@@ -586,7 +586,7 @@ Turso supports switching between different journal modes at runtime using the `P
 | `wal` | Write-Ahead Logging mode. The default mode for new databases. Provides good concurrency for readers and writers. |
 | `mvcc` | Multi-Version Concurrency Control mode. Enables concurrent transactions with snapshot isolation. |
 
-> **Note:** Legacy SQLite journal modes (`delete`, `truncate`, `persist`, `memory`, `off`) are recognized but not currently supported. Attempting to switch to these modes will return an error.
+> **Note:** The SQLite journal modes `delete`, `truncate`, `persist`, `memory` and `off` are not supported. If you set one of them, the journal mode does not change, and the pragma returns the current mode without an error.
 
 ### Usage
 

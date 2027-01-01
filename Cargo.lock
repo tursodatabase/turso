@@ -7362,6 +7362,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.100",
+ "turso_ext",
 ]
 
 [[package]]
