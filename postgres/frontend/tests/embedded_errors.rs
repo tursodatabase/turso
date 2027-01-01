@@ -3900,6 +3900,92 @@ fn removal_of_what_a_foreign_key_needs_reports_postgres_message_detail_and_hint(
     );
 }
 
+/// The DETAIL names the keys in the order in which the statements made them.
+#[test]
+fn drop_index_names_each_foreign_key_that_depends_on_the_index() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE p (id int, code int)",
+        "CREATE UNIQUE INDEX p_code_uq ON p (code)",
+        "CREATE TABLE c1 (code int REFERENCES p (code))",
+        "CREATE TABLE c0 (code int)",
+        "CREATE TABLE c2 (code int REFERENCES p (code))",
+        "ALTER TABLE c0 ADD CONSTRAINT late FOREIGN KEY (code) REFERENCES p (code)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DROP INDEX p_code_uq");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c1_code_fkey on table c1 depends on index p_code_uq\n\
+             constraint c2_code_fkey on table c2 depends on index p_code_uq\n\
+             constraint late on table c0 depends on index p_code_uq"
+        )
+    );
+}
+
+/// PostgreSQL drops both keys with the column. tursopg cannot drop a key.
+#[test]
+fn drop_column_names_each_foreign_key_that_has_the_column_on_both_sides() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE s (t int, id int, up int, down int, UNIQUE (t, id), \
+         CONSTRAINT z FOREIGN KEY (t, up) REFERENCES s (t, id))",
+        "ALTER TABLE s ADD CONSTRAINT a FOREIGN KEY (t, down) REFERENCES s (t, id)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "ALTER TABLE s DROP COLUMN t");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint z on table s depends on column t\n\
+             constraint a on table s depends on column t"
+        )
+    );
+}
+
+/// The DETAIL has the keys in the order in which they were made, not in the order of their tables.
+#[test]
+fn drop_index_names_each_foreign_key_that_only_the_index_checks() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE p (a int, b int)",
+        "CREATE UNIQUE INDEX u1 ON p (b, a)",
+        "CREATE UNIQUE INDEX u2 ON p (a, b)",
+        "CREATE TABLE c0 (x int, y int)",
+        "CREATE TABLE c1 (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b))",
+        "ALTER TABLE c0 ADD CONSTRAINT late FOREIGN KEY (x, y) REFERENCES p (a, b)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DROP INDEX u2");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c1_x_y_fkey on table c1 is checked with index u2\n\
+             constraint late on table c0 is checked with index u2"
+        )
+    );
+}
+
+/// A view of information_schema has no pg_class row. The search for foreign keys must not need one.
+#[test]
+fn truncate_of_a_view_of_information_schema_is_refused() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    for sql in [
+        "TRUNCATE information_schema.tables",
+        "TRUNCATE t, information_schema.tables",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
+    }
+}
+
 /// A DROP INDEX prepared before a foreign key uses the index compiles again
 /// when it runs. It must refuse, because without the index each later write
 /// to the child table fails with "foreign key mismatch".

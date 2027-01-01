@@ -1674,22 +1674,6 @@ pub enum SchemaExprOwner<'a> {
     Trigger(&'a Trigger),
 }
 
-impl<'a> SchemaExprOwner<'a> {
-    /// The name of the table or view that the expression belongs to,
-    /// directly or through one of its indexes, triggers or policies.
-    pub(crate) fn relation_name(&self) -> &'a str {
-        match *self {
-            Self::ColumnDefault { table, .. }
-            | Self::GeneratedColumn { table, .. }
-            | Self::CheckConstraint { table, .. }
-            | Self::Policy { table, .. } => table.name(),
-            Self::Index(index) => &index.table_name,
-            Self::View(name) | Self::MaterializedView(name) => name,
-            Self::Trigger(trigger) => &trigger.table_name,
-        }
-    }
-}
-
 impl std::fmt::Display for SchemaExprOwner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let column_name = |column: &Column| column.name.clone();
@@ -2771,35 +2755,6 @@ fn reject_cross_db_qualified_name(
         }
     }
     Ok(())
-}
-
-/// Returns true if the expression tree references a column whose name equals
-/// `col_name` without the case of its ASCII letters.
-pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> bool {
-    let mut found = false;
-    // The closure is infallible, so walk_expr cannot fail.
-    let _ = walk_expr(expr, &mut |e| {
-        if found {
-            return Ok(WalkControl::SkipChildren);
-        }
-        match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-    found
 }
 
 /// The expression of `SELECT <expr>` without FROM or any other clause.

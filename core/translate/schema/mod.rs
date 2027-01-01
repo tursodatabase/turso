@@ -11,8 +11,7 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, ConstraintIndexName, CreateSchema, CreateTable,
-    CreateVirtualTable, DropSchema, DropTable, DroppedRelation, ForeignKeyColumnCountCheck,
-    TableText,
+    CreateVirtualTable, DropSchema, DropTable, ForeignKeyColumnCountCheck, Removal, TableText,
 };
 use std::collections::BTreeSet;
 
@@ -44,9 +43,9 @@ use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::stored_names::{statement_with_call_schemas, StoredNames};
 use crate::translate::{roles, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{
-    check_expr_references_column, column_declared_type, dequote, escape_sql_string_literal,
-    is_builtin_strict_type, normalize_ident, quote_identifier, walk_schema_expressions,
-    SchemaExprOwner, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    column_declared_type, dequote, escape_sql_string_literal, is_builtin_strict_type,
+    normalize_ident, quote_identifier, walk_schema_expressions,
+    PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
@@ -2343,28 +2342,6 @@ pub(super) fn translate_drop_table(
         );
     };
     validate_drop_table(&resolver.catalog, namespace, name, connection)?;
-    let dependents = crate::translate::view::dependents_blocking_drop(
-        resolver,
-        connection,
-        namespace,
-        &normalized_name,
-    );
-    if !dependents.is_empty() {
-        return Err(LimboError::dependent_objects(
-            format!(
-                "table {}",
-                resolver.with_schema(database_id, |schema| {
-                    connection.dialect().relation_name_in_messages(
-                        connection,
-                        schema,
-                        namespace.id,
-                        &normalized_name,
-                    )
-                })
-            ),
-            dependents,
-        ));
-    }
     let owned_sequences = if table.btree().is_some() && namespace.database_id == MAIN_DB_ID {
         resolver.catalog.dialect.owned_sequences(
             resolver.schema(),
@@ -2375,20 +2352,10 @@ pub(super) fn translate_drop_table(
     } else {
         Vec::new()
     };
-    let dropped = DroppedRelation::Table(&normalized_name);
-    connection.dialect().checks().check_drop_of_used_relation(
+    connection.dialect().checks().check_removal(
         connection,
         namespace,
-        dropped,
-        &|| {
-            refuse_drop_of_used_sequences(
-                resolver,
-                connection,
-                namespace,
-                &owned_sequences,
-                dropped,
-            )
-        },
+        Removal::Table(&normalized_name),
     )?;
     emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
@@ -2852,92 +2819,32 @@ pub(super) fn translate_drop_table(
     Ok(())
 }
 
-/// Fails with the error of the DROP of `dropped` when an object still calls
-/// a sequence function on one of `sequences` of `namespace` once `dropped`
-/// is gone: a column default, generated column, CHECK constraint, row
-/// security policy, index, view or trigger. Objects of `dropped`, and of a
-/// relation in the connection's removal scope, do not count, because the
-/// statement removes them too.
-pub(super) fn refuse_drop_of_used_sequences(
+/// Fails with the error of `DROP SEQUENCE` when an expression of the schema
+/// calls a sequence function on `sequence` of `namespace`: a column default,
+/// generated column, CHECK constraint, row security policy, index, view or
+/// trigger.
+pub(super) fn refuse_drop_of_called_sequence(
     resolver: &Resolver,
     connection: &Connection,
     namespace: NamespaceRef,
-    sequences: &[String],
-    dropped: DroppedRelation,
+    sequence: &str,
 ) -> Result<()> {
-    if sequences.is_empty() {
-        return Ok(());
-    }
-
-    let removal_scope = (namespace.database_id == MAIN_DB_ID)
-        .then(|| connection.removal_scope())
-        .flatten();
-    let is_dropped_table = |owner_namespace: NamespaceId, table_name: &str| {
-        owner_namespace == namespace.id
-            && matches!(dropped, DroppedRelation::Table(table) if table == table_name)
-    };
-    let is_dropped_column = |owner_namespace: NamespaceId, table_name: &str, column: &str| {
-        owner_namespace == namespace.id
-            && matches!(
-                dropped,
-                DroppedRelation::Column { table: dropped_table, column: dropped_column }
-                    if dropped_table == table_name && crate::schema::ident::same(resolver.schema().ident_rules(), dropped_column, column)
-            )
-    };
-    let is_dropped = |database_id: usize, owner_namespace: NamespaceId, owner: &SchemaExprOwner| {
-        if database_id != namespace.database_id {
-            return false;
-        }
-
-        if removal_scope
-            .as_ref()
-            .is_some_and(|scope| scope.removes(owner_namespace, owner.relation_name()))
-        {
-            return true;
-        }
-        match owner {
-            SchemaExprOwner::ColumnDefault { table, column } => {
-                is_dropped_table(owner_namespace, &table.legacy_name())
-                    || is_dropped_column(owner_namespace, &table.legacy_name(), &column.name)
-            }
-            SchemaExprOwner::CheckConstraint { table, constraint } => {
-                is_dropped_table(owner_namespace, &table.legacy_name())
-                    || constraint.column.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                            && check_expr_references_column(&constraint.expr, column)
-                    })
-            }
-            SchemaExprOwner::GeneratedColumn { table, .. }
-            | SchemaExprOwner::Policy { table, .. } => {
-                is_dropped_table(owner_namespace, &table.legacy_name())
-            }
-            SchemaExprOwner::Index(index) => is_dropped_table(owner_namespace, &index.table_name),
-            SchemaExprOwner::Trigger(trigger) => {
-                is_dropped_table(owner_namespace, &trigger.table_name)
-            }
-            SchemaExprOwner::View(_) | SchemaExprOwner::MaterializedView(_) => false,
-        }
-    };
-    let checked_sequence_called_by = |expr: &ast::Expr| {
-        crate::translate::sequence::sequence_called_by(expr, resolver)
-            .filter(|(sequence_namespace, sequence)| {
-                sequence_namespace.database_id == namespace.database_id
-                    && sequence_namespace.id == namespace.id
-                    && sequences.contains(sequence)
-            })
-            .map(|(_, sequence)| sequence)
+    let calls_sequence = |expr: &ast::Expr| {
+        crate::translate::sequence::sequence_called_by(expr, resolver).is_some_and(
+            |(called_namespace, called)| {
+                called_namespace.database_id == namespace.database_id
+                    && called_namespace.id == namespace.id
+                    && called == sequence
+            },
+        )
     };
     let dialect = resolver.catalog.dialect.as_ref();
     let mut usage = None;
     for (database_id, _, _) in connection.list_all_databases() {
         resolver.with_schema(database_id, |schema| {
-            walk_schema_expressions(schema, dialect, &mut |owner_namespace, owner, expr| {
-                // Most nodes call no sequence, so the owner test, which scans
-                // the removal scope and allocates, runs only on a call.
-                if usage.is_none() {
-                    usage = checked_sequence_called_by(expr)
-                        .filter(|_| !is_dropped(database_id, owner_namespace, &owner))
-                        .map(|sequence| (owner.to_string(), sequence));
+            walk_schema_expressions(schema, dialect, &mut |_, owner, expr| {
+                if usage.is_none() && calls_sequence(expr) {
+                    usage = Some(owner.to_string());
                 }
                 Ok(if usage.is_some() {
                     WalkControl::SkipChildren
@@ -2947,23 +2854,13 @@ pub(super) fn refuse_drop_of_used_sequences(
             })
         })?;
     }
-    let Some((owner, sequence)) = usage else {
-        return Ok(());
-    };
-    let name = |relation: &str| {
-        resolver.with_schema(namespace.database_id, |schema| {
-            dialect.relation_name_in_messages(connection, schema, namespace.id, relation)
-        })
-    };
-    let dropped = match dropped {
-        DroppedRelation::Sequence(sequence) => format!("sequence {}", name(sequence)),
-        DroppedRelation::Table(table) => format!("table {}", name(table)),
-        DroppedRelation::Column { table, column } => {
-            format!("column {column} of table {}", name(table))
-        }
-    };
-    let usage = format!("{owner} depends on sequence {}", name(&sequence));
-    Err(LimboError::dependent_objects(dropped, vec![usage]))
+    match usage {
+        Some(owner) => Err(LimboError::dependent_objects(
+            format!("sequence {sequence}"),
+            vec![format!("{owner} depends on sequence {sequence}")],
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Marks the transaction as having changed the schema, so that a rollback restores the connection

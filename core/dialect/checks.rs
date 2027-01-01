@@ -1,8 +1,8 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{Dependent, Refusal};
-use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema};
+use super::Refusal;
+use crate::namespace::NamespaceRef;
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
@@ -135,51 +135,18 @@ pub trait DialectChecks {
         binds_with_from: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
 
-    /// Refuses the DROP of `dropped`, of `namespace`, while an object that
-    /// the statement does not remove uses it. `sequence_uses` looks in the text of the stored
-    /// expressions for an object that calls a sequence function on a
-    /// sequence that the DROP removes, and fails with the error of the DROP
-    /// when it finds one.
+    /// Refuses a DROP or a TRUNCATE that makes `removal` in `namespace`, while an object needs what
+    /// it removes. An object that the statement removes too does not count
+    /// ([Connection::removal_scope]).
     ///
-    /// SQLite runs `sequence_uses`. PostgreSQL reads its pg_depend rows,
-    /// which also hold the other uses, such as a default `'u'::regclass`.
-    fn check_drop_of_used_relation(
+    /// SQLite refuses only the DROP of a sequence that an expression of the schema calls.
+    /// PostgreSQL refuses each DROP of an object that another object depends on, and the TRUNCATE
+    /// of a table that a foreign key of another table references.
+    fn check_removal(
         &self,
         connection: &Connection,
         namespace: NamespaceRef,
-        dropped: DroppedRelation<'_>,
-        sequence_uses: &dyn Fn() -> Result<()>,
-    ) -> Result<()>;
-
-    /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
-    /// the objects that depend on the table (see
-    /// [super::Dialect::relation_dependents]) and that the statement does
-    /// not truncate too.
-    ///
-    /// PostgreSQL refuses with 0A000 when one of them is a foreign key, and
-    /// views do not count. SQLite has no `TRUNCATE`.
-    fn check_truncate(
-        &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        table: &str,
-        dependents: &[Dependent],
-    ) -> Result<()>;
-
-    /// Refuses `DROP INDEX` of `index` in `namespace` when a foreign key
-    /// needs the index.
-    ///
-    /// PostgreSQL refuses with 2BP01 to drop the index that a foreign key
-    /// depends on (`pg_constraint.conindid`). The PostgreSQL frontend also
-    /// refuses with 0A000 to drop the last index with which Turso can check a
-    /// foreign key. SQLite drops the index, and each later statement that
-    /// checks the foreign key fails with "foreign key mismatch".
-    fn check_index_removal(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        index: &Index,
+        removal: Removal<'_>,
     ) -> Result<()>;
 
     /// Checks that `ALTER COLUMN ... SET/DROP DEFAULT` or `SET/DROP NOT NULL` may make
@@ -190,21 +157,6 @@ pub trait DialectChecks {
         table: &BTreeTable,
         column: &str,
         change: &crate::ast::ColumnChange,
-    ) -> Result<()>;
-
-    /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
-    /// `column_index` of `table` in `namespace` when the parent key of a
-    /// foreign key includes the column.
-    ///
-    /// PostgreSQL refuses it with 2BP01. SQLite does not look at the foreign
-    /// keys that reference the table.
-    fn check_column_removal(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        table: &BTreeTable,
-        column_index: usize,
     ) -> Result<()>;
 
     /// Called when `ALTER TABLE table DROP COLUMN column` drops a column that a
@@ -250,17 +202,27 @@ pub trait DialectChecks {
     fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()>;
 }
 
-/// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).
-#[derive(Debug, Clone, Copy)]
-pub enum DroppedRelation<'a> {
-    Sequence(&'a str),
+/// What a DROP or a TRUNCATE removes ([DialectChecks::check_removal]).
+#[derive(Clone, Copy)]
+pub enum Removal<'a> {
+    Sequence {
+        name: &'a str,
+        /// Looks in the stored expressions for a call of a sequence function on the sequence, and
+        /// fails with the error of the DROP when it finds one. It reads the whole schema.
+        check_calls: &'a dyn Fn() -> Result<()>,
+    },
     /// A table, with the sequences that its columns own.
     Table(&'a str),
+    /// A view or a materialized view.
+    View(&'a str),
+    Index(&'a Index),
     /// A column, with the sequences that it owns.
     Column {
         table: &'a str,
         column: &'a str,
     },
+    /// All the rows of a table, for `TRUNCATE`.
+    AllRows(&'a str),
 }
 
 /// Which query owns the column that a LIMIT or OFFSET names.

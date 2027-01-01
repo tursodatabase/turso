@@ -75,7 +75,6 @@ use crate::functions::CatalogLookup as _;
 use crate::node_tree::{Node, NodeTree};
 use crate::schema_state::SchemaState;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
-use turso_core::dialect::DroppedRelation;
 use turso_core::namespace::NamespaceId;
 
 const CLASSID_COLUMN: usize = 0;
@@ -443,7 +442,7 @@ pub(crate) struct Address {
     pub(crate) catalog_oid: i64,
     pub(crate) oid: i64,
     /// The number of a column of a table, None for the whole object.
-    column_number: Option<AttrNumber>,
+    pub(crate) column_number: Option<AttrNumber>,
 }
 
 impl Address {
@@ -526,6 +525,15 @@ impl DependCatalog {
                     && row.dependent == Address::whole(i64::from(PgProc::OID), oid)
             })
             .map(|row| row.referenced.oid)
+    }
+
+    /// The object that `part` is an internal part of. Only a DROP of that object can drop `part`.
+    /// Example: the identity column of a sequence.
+    pub(crate) fn owner_of_internal_part(&self, part: Address) -> Option<Address> {
+        self.rows
+            .iter()
+            .find(|row| row.kind == DependencyKind::Internal && row.dependent == part)
+            .map(|row| row.referenced)
     }
 
     /// The catalog of `rows`, the rows that [`dependencies_query`] read.
@@ -866,54 +874,9 @@ pub(crate) fn object_description(
     }
 }
 
-/// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
-/// CASCADE of `dropped`, of `namespace`, while an object depends on it that
-/// the statement does not remove.
-pub(crate) fn refuse_drop_of_used_relation(
-    conn: &Connection,
-    namespace: NamespaceId,
-    dropped: DroppedRelation<'_>,
-) -> Result<()> {
-    let schema = conn.current_schema();
-    let Some(state) = crate::schema_state::schema_state(&schema) else {
-        return Ok(());
-    };
-    let (DroppedRelation::Sequence(relation)
-    | DroppedRelation::Table(relation)
-    | DroppedRelation::Column {
-        table: relation, ..
-    }) = dropped;
-    let Some(class) = state.classes.get_by_name(namespace, relation) else {
-        return Ok(());
-    };
-    let mut target = Address::whole(i64::from(PgClass::OID), class.oid);
-    if let DroppedRelation::Column { column, .. } = dropped {
-        let position = schema
-            .get_btree_table(namespace, relation)
-            .and_then(|table| Some(table.get_column(column)?.0))
-            .expect("a dropped column exists");
-        target.column_number = Some(class.columns.number(position));
-    }
-    let mut dependents = state.depends.dependents(&[target]);
-    if let Some(scope) = conn.removal_scope() {
-        dependents.normal.retain(|(object, _)| {
-            !object_relation(state, *object)
-                .is_some_and(|class| scope.removes(class.relnamespace, &class.relname))
-        });
-    }
-    if dependents.normal.is_empty() {
-        return Ok(());
-    }
-    // A DROP of several relations turns this error into its own.
-    Err(LimboError::dependent_objects(
-        object_description(conn, state, target)?,
-        dependent_lines(conn, state, &dependents)?,
-    ))
-}
-
 /// The table or view that `object` is a part of, or None when it is not a
 /// part of one.
-fn object_relation(state: &SchemaState, object: Address) -> Option<&RelationClass> {
+pub(crate) fn object_relation(state: &SchemaState, object: Address) -> Option<&RelationClass> {
     let table_oid = match u32::try_from(object.catalog_oid).ok()? {
         PgClass::OID => {
             let class = state.classes.get_by_oid(object.oid)?;

@@ -7,15 +7,13 @@
 use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, Dialect,
-    DialectChecks, DialectFacts, DialectTyper, ExistsQuery, Refusal, ResultAliases,
-    ScalarFuncContext, SqliteCatalog, Visibility, SQLITE_FACTS,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dialect, DialectChecks,
+    DialectFacts, DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext,
+    SqliteCatalog, Visibility, SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{
-    BTreeTable, ForeignKeyTargetProblem, Index, Schema, SqliteTriggerData, Trigger,
-};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SqliteTriggerData, Trigger};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::TriggerBodyBuilder;
@@ -141,25 +139,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
         refusal.sqlite_error()
-    }
-
-    fn relation_name_in_messages(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        name: &str,
-    ) -> String {
-        name.to_string()
-    }
-
-    fn relation_dependents(
-        &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _name: &str,
-    ) -> Vec<Dependent> {
-        Vec::new()
     }
 
     fn is_catalog_relation(&self, _name: &str) -> bool {
@@ -353,14 +332,20 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_drop_of_used_relation(
+    fn check_removal(
         &self,
         _connection: &Connection,
         _namespace: crate::NamespaceRef,
-        _dropped: crate::dialect::DroppedRelation<'_>,
-        sequence_uses: &dyn Fn() -> Result<()>,
+        removal: Removal<'_>,
     ) -> Result<()> {
-        sequence_uses()
+        match removal {
+            Removal::Sequence { check_calls, .. } => check_calls(),
+            Removal::Table(_)
+            | Removal::View(_)
+            | Removal::Index(_)
+            | Removal::Column { .. }
+            | Removal::AllRows(_) => Ok(()),
+        }
     }
 
     fn check_names_stored_root_table(
@@ -406,42 +391,11 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_truncate(
-        &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _table: &str,
-        _dependents: &[Dependent],
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_index_removal(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _index: &Index,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     fn check_column_change(
         &self,
         _table: &BTreeTable,
         _column: &str,
         _change: &ast::ColumnChange,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_removal(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _table: &BTreeTable,
-        _column_index: usize,
     ) -> Result<()> {
         Ok(())
     }
