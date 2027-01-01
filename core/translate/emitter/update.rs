@@ -10,7 +10,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::RegisterColumn;
-use crate::translate::plan::ColumnMask;
+use crate::translate::plan::{update_changes_key, ColumnMask};
 use crate::translate::stmt_journal::any_effective_replace;
 use crate::{
     ast, emit_explain,
@@ -75,24 +75,20 @@ struct RowidUpdateInfo {
     updates_rowid: bool,
 }
 
+/// `columns_modified_by_triggers` are the columns that the BEFORE triggers of the UPDATE can
+/// set.
 fn rowid_update_info(
     target_table: &JoinedTable,
     set_clauses: &[UpdateSetClause],
+    columns_modified_by_triggers: &ColumnMask,
 ) -> RowidUpdateInfo {
-    let has_direct_rowid_update = set_clauses
-        .iter()
-        .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-    let rowid_alias_index = target_table
-        .table
-        .columns()
-        .iter()
-        .position(|column| column.is_rowid_alias());
-    let updates_rowid = has_direct_rowid_update
-        || rowid_alias_index.is_some_and(|alias_idx| {
-            set_clauses
-                .iter()
-                .any(|set_clause| set_clause.column_index == alias_idx)
-        });
+    let columns = target_table.table.columns();
+    let rowid_alias_index = columns.iter().position(|column| column.is_rowid_alias());
+    let updates_rowid = update_changes_key(
+        columns,
+        set_clauses.iter().map(|set_clause| set_clause.column_index),
+        columns_modified_by_triggers,
+    );
 
     RowidUpdateInfo {
         rowid_alias_index,
@@ -317,7 +313,11 @@ fn open_update_loop<'a>(
 
     let target_table_cursor_id =
         program.resolve_cursor_id(&CursorKey::table(target_table.internal_id));
-    let rowid_update = rowid_update_info(target_table.as_ref(), &plan.set_clauses);
+    let rowid_update = rowid_update_info(
+        target_table.as_ref(),
+        &plan.set_clauses,
+        &plan.columns_modified_by_triggers,
+    );
 
     // When any conflict resolution path may use REPLACE, we need cursors on ALL
     // indexes — deleting a conflicting row requires removing its entries from every
@@ -1153,7 +1153,11 @@ fn emit_update_insns<'a>(
         "prebuilt UPDATE write set must not scan an index directly"
     );
 
-    let rowid_update = rowid_update_info(target_table.as_ref(), set_clauses);
+    let rowid_update = rowid_update_info(
+        target_table.as_ref(),
+        set_clauses,
+        columns_modified_by_triggers,
+    );
     let rowid_alias_index = rowid_update.rowid_alias_index;
     let updates_rowid = rowid_update.updates_rowid;
 

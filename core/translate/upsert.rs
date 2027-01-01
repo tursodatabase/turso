@@ -31,7 +31,7 @@ use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
     InsertEmitCtx,
 };
-use crate::translate::plan::ColumnMask;
+use crate::translate::plan::{update_changes_key, ColumnMask};
 use crate::translate::roles;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
@@ -104,25 +104,17 @@ use crate::{
 ** in the list.  See sqlite3CreateIndex() for where that happens.
 */
 
-/// Returns array of chaned column indicies and whether rowid was changed.
-fn collect_changed_cols(
-    table: &Table,
-    set_pairs: &[(usize, Box<ast::Expr>)],
-) -> (ColumnMask, bool) {
+/// The columns other than the key that `set_pairs` change.
+fn collect_changed_cols(table: &Table, set_pairs: &[(usize, Box<ast::Expr>)]) -> ColumnMask {
     let mut cols_changed = ColumnMask::default();
-    let mut rowid_changed = false;
     for (col_idx, _) in set_pairs {
-        if *col_idx == ROWID_SENTINEL {
-            rowid_changed = true;
-        } else if let Some(c) = table.columns().get(*col_idx) {
-            if c.is_rowid_alias() {
-                rowid_changed = true;
-            } else {
+        if let Some(c) = table.columns().get(*col_idx) {
+            if !c.is_rowid_alias() {
                 cols_changed.set(*col_idx).expect("TODO: alloc error");
             }
         }
     }
-    (cols_changed, rowid_changed)
+    cols_changed
 }
 
 /// Whether a DO UPDATE that changes `directly_changed_cols` must update
@@ -1000,8 +992,13 @@ pub(super) fn emit_upsert(
         )?;
     }
 
-    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    let mut directly_changed_cols = collect_changed_cols(table, set_pairs);
     directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
+    let rowid_changed = update_changes_key(
+        table.columns(),
+        set_pairs.iter().map(|(col_idx, _)| *col_idx),
+        before_update_triggers.assigned_new_columns(),
+    );
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
