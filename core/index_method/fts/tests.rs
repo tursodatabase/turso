@@ -115,6 +115,34 @@ fn score_result_uses_the_fields_selected_by_the_query() {
 }
 
 #[test]
+fn stemmers_match_terms_stored_by_tantivy_026() {
+    // Indexing and searching with the same new stemmer can hide a format change.
+    // Check the terms that older indexes store, not just a fresh round trip.
+    let attachment = test_attachment();
+    let index = Index::create_in_ram(attachment.schema.clone());
+    FtsCursor::new(&attachment).register_tokenizers(&index);
+    for (name, text, expected) in [
+        (
+            "en_stem",
+            "ADDED, internal evening university",
+            ["ad", "intern", "even", "univers"],
+        ),
+        (
+            "ru_stem",
+            "МАШИНАМИ, ёлки самолёт парку",
+            ["машин", "елк", "самолет", "парк"],
+        ),
+    ] {
+        let mut analyzer = index.tokenizers().get(name).unwrap();
+        let mut terms = Vec::new();
+        analyzer
+            .token_stream(text)
+            .process(&mut |token| terms.push(token.text.clone()));
+        assert_eq!(terms, expected, "{name}");
+    }
+}
+
+#[test]
 fn indexed_text_is_not_duplicated_in_tantivy_document_store() {
     let attachment = test_attachment();
     for &(_, field) in &attachment.shared.fields.indexed {

@@ -93,6 +93,12 @@ This project depends on tantivy-common, distributed by the Tantivy project autho
 * License: licenses/core/tantivy-common-mit-license.md (MIT License)
 * Homepage: https://github.com/quickwit-oss/tantivy
 
+This project depends on rust-stemmers, distributed by Jakob Demler and CurrySoftware:
+
+* License: licenses/core/rust-stemmers-mit-license.md (MIT License)
+* License: licenses/core/rust-stemmers-bsd-3-clause-license.md (BSD 3-Clause License, Snowball algorithms)
+* Homepage: https://github.com/CurrySoftware/rust-stemmers
+
 This project depends on windows-sys, distributed by the Microsoft:
 
 * License: licenses/core/windows-apache.license.md (Apache License v2.0)
