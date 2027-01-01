@@ -63,7 +63,10 @@ impl Token {
             TokenKind::Word => Some(self.text.to_lowercase()),
             TokenKind::QuotedName => {
                 let quote = self.text.chars().next()?;
-                let inner = &self.text[quote.len_utf8()..self.text.len() - quote.len_utf8()];
+                // A name without its closing quote ends at the end of the
+                // statement.
+                let inner = self.text.strip_prefix(quote)?;
+                let inner = inner.strip_suffix(quote).unwrap_or(inner);
                 let doubled: String = [quote, quote].iter().collect();
                 Some(inner.replace(&doubled, &quote.to_string()).to_lowercase())
             }
@@ -451,6 +454,15 @@ mod tests {
                 TokenKind::Punct
             ]
         );
+    }
+
+    #[test]
+    fn a_quoted_name_without_its_closing_quote_has_a_name() {
+        let name = |sql: &str| tokenize(sql).last().unwrap().name();
+        assert_eq!(name("SELECT \"ab"), Some("ab".to_string()));
+        assert_eq!(name("SELECT \""), Some(String::new()));
+        assert_eq!(name("SELECT `"), Some(String::new()));
+        assert_eq!(name("SELECT \"a\"\"b\""), Some("a\"b".to_string()));
     }
 
     #[test]
