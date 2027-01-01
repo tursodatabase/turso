@@ -308,3 +308,65 @@ test create_table_existing_table_reported_before_body_errors {
 expect error {
     table t already exists
 }
+
+# As in SQLite, a PRIMARY KEY or UNIQUE table constraint names columns, and
+# an expression there is an error. `a IN ()` is FALSE, which is no name of a
+# column, also when the table has a column named false.
+test create_table_unique_refuses_an_empty_in_list {
+    CREATE TABLE z(a, false, UNIQUE(a IN ()));
+}
+expect error {
+    expressions prohibited in PRIMARY KEY and UNIQUE constraints
+}
+
+test create_table_primary_key_refuses_an_empty_in_list {
+    CREATE TABLE z(a, true, PRIMARY KEY(a NOT IN () COLLATE nocase));
+}
+expect error {
+    expressions prohibited in PRIMARY KEY and UNIQUE constraints
+}
+
+test create_table_unique_names_a_column_named_false {
+    CREATE TABLE z(a, false, UNIQUE(false));
+    INSERT INTO z VALUES (1, 5);
+    INSERT INTO z VALUES (2, 5);
+}
+expect error {
+    UNIQUE constraint failed: z.false
+}
+
+# As in SQLite, AUTOINCREMENT can follow the name of the last column of a
+# PRIMARY KEY table constraint, also the name true.
+test create_table_primary_key_names_a_column_named_true_before_autoincrement {
+    CREATE TABLE q("true" INTEGER, b, PRIMARY KEY(true AUTOINCREMENT));
+    INSERT INTO q(b) VALUES (2);
+    INSERT INTO q(b) VALUES (3);
+    SELECT * FROM q;
+}
+expect {
+    1|2
+    2|3
+}
+
+test create_table_unique_refuses_autoincrement_after_a_column_named_false {
+    CREATE TABLE s("false" INTEGER, UNIQUE(false AUTOINCREMENT));
+}
+expect error {
+    near "AUTOINCREMENT": syntax error
+}
+
+# `false IN ()` is an expression, also when the table has a column named
+# false, and also with a collation of that column.
+test create_table_unique_refuses_an_empty_in_list_of_a_column_named_false {
+    CREATE TABLE z(a, false, UNIQUE(false IN ()));
+}
+expect error {
+    expressions prohibited in PRIMARY KEY and UNIQUE constraints
+}
+
+test create_table_unique_refuses_an_empty_in_list_of_a_column_named_false_with_a_collation {
+    CREATE TABLE z(a, false, UNIQUE(false COLLATE nocase IN ()));
+}
+expect error {
+    expressions prohibited in PRIMARY KEY and UNIQUE constraints
+}

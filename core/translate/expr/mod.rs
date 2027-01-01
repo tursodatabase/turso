@@ -125,8 +125,8 @@ pub use utils::{
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub(crate) use utils::{
-    as_typed_any_of_list, as_typed_operator, column_reference_name, in_list_operands,
-    in_operand_columns,
+    as_typed_any_of_list, as_typed_operator, column_reference_name, default_for_row,
+    in_list_operands, in_operand_columns,
 };
 pub use vectors::expr_vector_size;
 pub(in crate::translate) use walk::expr_contains;

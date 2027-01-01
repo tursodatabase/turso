@@ -65,7 +65,7 @@ use crate::{
             bind_returning, emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
         },
     },
-    util::{exprs_are_equivalent_as_written, normalize_ident},
+    util::{expr_matches_schema_expr, normalize_ident},
     vdbe::{
         builder::{DmlColumnContext, ProgramBuilder},
         insn::{IdxInsertFlags, InsertFlags, Insn},
@@ -298,7 +298,7 @@ pub(super) fn resolve_upsert_target(
             collation.is_none_or(|c| {
                 crate::schema::ident::same(table.ident_rules(), c, ic.collation.to_string())
             }) && match idx.bound_key_expr(pos) {
-                Some(key) => exprs_are_equivalent_as_written(target, key),
+                Some(key) => expr_matches_schema_expr(target, key),
                 None => matches!(
                     target,
                     ast::Expr::Column { column, .. } if *column == ic.pos_in_table
@@ -321,7 +321,7 @@ pub(super) fn resolve_upsert_target(
             let Some(target_where) = &target_where else {
                 continue;
             };
-            if !exprs_are_equivalent_as_written(target_where, index_where) {
+            if !expr_matches_schema_expr(target_where, index_where) {
                 partial_index_has_other_where = true;
                 continue;
             }

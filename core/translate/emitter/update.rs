@@ -665,7 +665,7 @@ fn emit_notnull_constraint_check(
             });
         }
         ResolveType::Replace => {
-            if let Some(default_expr) = table_column.bound_default() {
+            if let Some(default_expr) = table_column.bound_default()? {
                 let continue_label = program.allocate_label();
                 program.emit_insn(Insn::NotNull {
                     reg: target_reg,
@@ -674,7 +674,7 @@ fn emit_notnull_constraint_check(
                 translate_expr_no_constant_opt(
                     program,
                     Some(table_references),
-                    default_expr,
+                    &default_expr,
                     target_reg,
                     resolver,
                     NoConstantOptReason::RegisterReuse,

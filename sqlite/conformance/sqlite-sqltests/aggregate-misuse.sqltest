@@ -365,3 +365,59 @@ test upsert-subquery-aggregate-of-target-is-a-misuse {
 expect error {
     misuse of aggregate: max\(\)
 }
+
+# Turso computes sum(a IS true) and sum(a IS TRUE) once, as one aggregate,
+# because only a compound ORDER BY term compares the spelling of TRUE and
+# FALSE. So each lookup of that aggregate finds it, also on the left of an IN
+# with a subquery, which runs when the group is output.
+setup true-and-false-groups {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 1), (0, 1), (1, 2);
+}
+
+@setup true-and-false-groups
+test aggregate-spelled-true-and-TRUE-before-an-in-subquery-is-no-misuse {
+    SELECT b, sum(a IS true), sum(a IS TRUE) IN (SELECT 1) FROM t GROUP BY b;
+}
+expect {
+    1|1|1
+    2|1|1
+}
+
+@setup true-and-false-groups
+test aggregate-spelled-false-and-FALSE-before-an-in-subquery-is-no-misuse {
+    SELECT b, sum(a IS false), sum(a IS FALSE) IN (SELECT 1) FROM t GROUP BY b;
+}
+expect {
+    1|1|1
+    2|0|0
+}
+
+@setup true-and-false-groups
+test aggregate-spelled-true-and-TRUE-in-having-and-order-by {
+    SELECT b, sum(a IS true) FROM t GROUP BY b HAVING sum(a IS TRUE) IN (SELECT 1) ORDER BY sum(a IS True) IN (SELECT 2), b DESC;
+}
+expect {
+    2|1
+    1|1
+}
+
+# The FALSE of `a IN ()` and the TRUE of `a NOT IN ()` are no numbers, as in
+# SQLite. So sum(a IN ()) and sum(0) are two aggregates, and each lookup
+# finds its own.
+@setup true-and-false-groups
+test aggregate-of-an-empty-in-list-and-of-0-are-no-misuse {
+    SELECT sum(a IN ()), sum(0) FROM t;
+}
+expect {
+    0|0
+}
+
+@setup true-and-false-groups
+test aggregate-of-an-empty-in-list-and-of-a-number-in-having-and-order-by {
+    SELECT b, sum(a IN ()), sum(0), sum(a NOT IN ()), sum(1) FROM t GROUP BY b HAVING sum(0) = 0 ORDER BY sum(1), b;
+}
+expect {
+    2|0|0|1|1
+    1|0|0|2|2
+}

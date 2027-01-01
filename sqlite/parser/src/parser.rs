@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use turso_ast::error::Error;
 use turso_ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
-    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateVirtualTable,
-    DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause,
-    FrameExclude, FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed,
-    IndexedColumn, InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType,
-    JoinedSelectTable, LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint,
-    NamedTableConstraint, NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody,
-    PragmaValue, QualifiedName, RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody,
-    SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
-    TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeSize,
-    UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
+    check::ColumnCount, AlterTable, AlterTableBody, As, BoolSpelling, Cmd, ColumnConstraint,
+    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
+    CreateVirtualTable, DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause,
+    FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
+    GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
+    JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
+    Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
+    Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
+    ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Set, SortOrder,
+    SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent,
+    TriggerTime, Type, TypeSize, UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window,
+    WindowDef, With,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -2021,10 +2022,14 @@ impl<'a> Parser<'a> {
         } else {
             match_ignore_ascii_case!(match name {
                 b"true" => {
-                    Ok(Box::new(Expr::Literal(Literal::True)))
+                    Ok(Box::new(Expr::Literal(Literal::True(BoolSpelling::of(
+                        name,
+                    )))))
                 }
                 b"false" => {
-                    Ok(Box::new(Expr::Literal(Literal::False)))
+                    Ok(Box::new(Expr::Literal(Literal::False(BoolSpelling::of(
+                        name,
+                    )))))
                 }
                 _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
             })
@@ -2283,17 +2288,32 @@ impl<'a> Parser<'a> {
                     _ => {
                         let exprs = self.parse_expr_list()?;
                         eat_expect!(self, TK_RP);
-                        // Expressions in the form:
-                        // lhs IN ()
-                        // lhs NOT IN ()
-                        // can be simplified to constants 0 (false) and 1 (true), respectively.
+                        // As in SQLite's parser, `lhs IN ()` is FALSE and
+                        // `lhs NOT IN ()` is TRUE (sqlite3ExprIdToTrueFalse in
+                        // parse.y). They are not the numbers 0 and 1, so such
+                        // an ORDER BY or GROUP BY term is no column position.
                         //
-                        // todo: should check if lhs has a function. If so, this optimization cannot
-                        // be done.
+                        // FIXME: SQLite keeps an lhs that calls a function,
+                        // because the call can be an aggregate: `count(*) IN
+                        // ()` is `false AND count(*)`, and the query gives one
+                        // row. This parser drops the lhs, as main did, and
+                        // only marks the literal (see
+                        // BoolSpelling::sqlite_keeps_operand). A database file
+                        // from main can have a CHECK constraint whose dropped
+                        // lhs names no column, so the schema of such a file
+                        // must still load when this changes.
                         if exprs.is_empty() {
-                            let name = if not { "1" } else { "0" };
+                            // SQLite's parser spells them in lowercase, so
+                            // they are not the same expression as `TRUE` and
+                            // `FALSE` in uppercase.
+                            let keeps_lhs = lhs.calls_function_for_sqlite_parser();
+                            let literal = Box::new(Expr::Literal(if not {
+                                Literal::True(BoolSpelling::of_empty_in_list(b"true", keeps_lhs))
+                            } else {
+                                Literal::False(BoolSpelling::of_empty_in_list(b"false", keeps_lhs))
+                            }));
                             // Simplified to a constant leaf.
-                            Ok((Box::new(Expr::Literal(Literal::Numeric(name.into()))), true))
+                            Ok((literal, true))
                         } else if exprs.len() == 1 && is_bare_subquery(&exprs[0]) {
                             // `x IN ((SELECT ...))` is subquery membership,
                             // the same as `x IN (SELECT ...)`: an empty
@@ -3426,7 +3446,7 @@ impl<'a> Parser<'a> {
         eat_assert!(self, TK_PRIMARY);
         eat_expect!(self, TK_KEY);
         eat_expect!(self, TK_LP);
-        let columns = self.parse_sort_list()?;
+        let columns = self.parse_key_columns()?;
         let auto_increment = self.parse_auto_increment()?;
         eat_expect!(self, TK_RP);
         let conflict_clause = self.parse_on_conflict()?;
@@ -3440,13 +3460,39 @@ impl<'a> Parser<'a> {
     fn parse_unique_table_constraint(&mut self) -> Result<TableConstraint> {
         eat_assert!(self, TK_UNIQUE);
         eat_expect!(self, TK_LP);
-        let columns = self.parse_sort_list()?;
+        let columns = self.parse_key_columns()?;
         eat_expect!(self, TK_RP);
         let conflict_clause = self.parse_on_conflict()?;
         Ok(TableConstraint::Unique {
             columns,
             conflict_clause,
         })
+    }
+
+    /// Parses the columns of a PRIMARY KEY or UNIQUE table constraint. SQLite
+    /// accepts only the names of columns there. The names `true` and `false`
+    /// become literals, which the schema reads as the names of columns. An
+    /// empty IN list, as in `a IN ()`, also becomes such a literal, with the
+    /// mark of an empty IN list, but it is an expression, which SQLite
+    /// refuses here.
+    fn parse_key_columns(&mut self) -> Result<Vec<SortedColumn>> {
+        let columns = self.parse_sort_list()?;
+        for column in &columns {
+            let mut expr = column.expr.as_ref();
+            while let Expr::Collate(inner, _) = expr {
+                expr = inner.as_ref();
+            }
+            if matches!(
+                expr,
+                Expr::Literal(Literal::True(spelling) | Literal::False(spelling))
+                    if spelling.is_of_empty_in_list()
+            ) {
+                return Err(Error::Custom(
+                    "expressions prohibited in PRIMARY KEY and UNIQUE constraints".to_owned(),
+                ));
+            }
+        }
+        Ok(columns)
     }
 
     fn parse_check_table_constraint(&mut self) -> Result<TableConstraint> {
@@ -3930,9 +3976,9 @@ impl<'a> Parser<'a> {
             _ => {
                 let name = self.parse_nm()?;
                 let expr = if name.as_str().eq_ignore_ascii_case("true") {
-                    Expr::Literal(Literal::True)
+                    Expr::Literal(Literal::True(BoolSpelling::of(name.as_str().as_bytes())))
                 } else if name.as_str().eq_ignore_ascii_case("false") {
-                    Expr::Literal(Literal::False)
+                    Expr::Literal(Literal::False(BoolSpelling::of(name.as_str().as_bytes())))
                 } else {
                     Expr::Id(name)
                 };

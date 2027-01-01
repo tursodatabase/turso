@@ -562,7 +562,10 @@ mod tests {
 
     #[test]
     fn a_truth_test_is_no_comparison() {
-        for keyword in [ast::Literal::True, ast::Literal::False] {
+        for keyword in [
+            ast::Literal::True(ast::BoolSpelling::UPPERCASE),
+            ast::Literal::False(ast::BoolSpelling::UPPERCASE),
+        ] {
             let rhs = Box::new(ast::Expr::Parenthesized(vec![Box::new(
                 ast::Expr::Literal(keyword),
             )]));
@@ -573,7 +576,9 @@ mod tests {
         let expr = binary(
             number("2"),
             ast::Operator::IsNot,
-            Box::new(ast::Expr::Literal(ast::Literal::True)),
+            Box::new(ast::Expr::Literal(ast::Literal::True(
+                ast::BoolSpelling::UPPERCASE,
+            ))),
         );
         assert!(comparison_of(&expr).unwrap().is_some());
     }

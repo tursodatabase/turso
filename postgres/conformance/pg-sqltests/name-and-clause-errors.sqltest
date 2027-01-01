@@ -69,6 +69,27 @@ expect error {
     ORDER BY position 5 is not in select list
 }
 
+# SQLite's parser builds an AND with the operand 0 as the integer 0, which a
+# term of ORDER BY or GROUP BY reads as a position. PostgreSQL's parser keeps
+# the AND, and an operand of AND must be boolean.
+@setup tables
+test order-by-and-with-an-integer-operand-errors {
+    SELECT a FROM t ORDER BY 0 AND 1;
+}
+@sqlstate 42804
+expect error {
+    argument of AND must be type boolean, not type integer
+}
+
+@setup tables
+test group-by-and-with-an-integer-operand-errors {
+    SELECT a FROM t GROUP BY a AND 0;
+}
+@sqlstate 42804
+expect error {
+    argument of AND must be type boolean, not type integer
+}
+
 @setup tables
 test aggregate-in-where-errors {
     SELECT a FROM t WHERE count(*) > 0;

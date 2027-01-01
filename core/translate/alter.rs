@@ -185,8 +185,8 @@ pub fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
         ast::Literal::String(s) => Ok(Value::from_text(crate::translate::expr::sanitize_string(s))),
         ast::Literal::Blob(s) => Ok(Value::Blob(ast::blob_literal_bytes(s).try_collect()?)),
         ast::Literal::Null => Ok(Value::Null),
-        ast::Literal::True => Ok(Value::from_i64(1)),
-        ast::Literal::False => Ok(Value::from_i64(0)),
+        ast::Literal::True(_) => Ok(Value::from_i64(1)),
+        ast::Literal::False(_) => Ok(Value::from_i64(0)),
         ast::Literal::CurrentDate => Ok(Value::from_text("CURRENT_DATE")),
         ast::Literal::CurrentTime => Ok(Value::from_text("CURRENT_TIME")),
         ast::Literal::CurrentTimestamp => Ok(Value::from_text("CURRENT_TIMESTAMP")),
@@ -1093,7 +1093,7 @@ pub(super) fn translate_alter_table(
             let mut computes_default_for_existing_rows = false;
             if !is_generated {
                 // Check if we need to verify the table is empty at runtime.
-                let effective_default = column.bound_default();
+                let effective_default = column.bound_default()?;
 
                 // SQLite is very strict about what constitutes a "constant" default
                 // for ALTER TABLE ADD COLUMN: only literals, signed literals, and
@@ -1124,7 +1124,8 @@ pub(super) fn translate_alter_table(
                 // in emit_column_constraints_validation.
                 let needs_notnull_check = column.notnull()
                     && !computes_default_for_existing_rows
-                    && effective_default.is_none_or(crate::util::expr_contains_null);
+                    && effective_default
+                        .is_none_or(|default| crate::util::expr_contains_null(&default));
 
                 let (needs_empty_table_check, error_message) = if needs_notnull_check {
                     (true, "Cannot add a NOT NULL column with default value NULL")
