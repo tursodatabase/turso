@@ -534,10 +534,20 @@ impl KnownFailures {
 /// does not: its fix landed, or the failure changed.
 pub fn known_failure_state(known: &KnownFailure, lab: &mut dyn Lab) -> Result<(), String> {
     let Some(failure) = Classifier::new(lab).failure(&known.repro) else {
-        return Err(
+        // Every engine runs `SELECT 1`, so a lab gives no result for it only
+        // when the statements before it do not replay.
+        let setup = Repro {
+            setup: known.repro.setup.clone(),
+            statement: "SELECT 1".to_string(),
+        };
+        let stale = if lab.results(&setup).is_some() {
             "its script does not fail any more. Delete the file, and close its issue if it has one"
-                .to_string(),
-        );
+        } else {
+            "a statement before its last statement does not run alike on both engines any more, \
+             so the script does not say whether its bug is fixed. Find that statement, and \
+             write the script without it"
+        };
+        return Err(stale.to_string());
     };
     let id = Signature::of(&known.repro, &failure.divergence, &known.mode).id();
     if id != known.id {
@@ -882,6 +892,21 @@ mod tests {
             ))
         );
         assert_eq!(findings.contained_in(derived), [finding_id(&findings, 0)]);
+    }
+
+    #[test]
+    fn a_known_failure_whose_setup_does_not_replay_is_not_reported_as_fixed() {
+        let state = |script: &str| {
+            let text = format!("-- id: dfz-0000000000\n-- status: #1\n{script}");
+            let known = KnownFailure::parse("dfz-0000000000", &text).unwrap();
+            let mut lab = crate::sqlite_lab::SqliteLab::for_flags(false, true, true);
+            known_failure_state(&known, &mut lab).unwrap_err()
+        };
+        // Both engines agree on the last statement.
+        assert!(state("CREATE TABLE t0 (c0);\nSELECT 1;\n").contains("Delete the file"));
+        // Only Turso has `turso_version`, so the setup does not replay.
+        let stale = state("CREATE TABLE t0 (c0);\nSELECT turso_version();\nSELECT 1;\n");
+        assert!(stale.contains("does not run alike"), "{stale}");
     }
 
     #[test]
