@@ -69,6 +69,17 @@ jobs:
             artifact: sync-bindings-aarch64-unknown-linux-gnu
             build: yarn workspace @tursodatabase/sync napi-build --target aarch64-unknown-linux-gnu
           - host: blacksmith-8vcpu-ubuntu-2404
+            target: x86_64-unknown-linux-musl
+            artifact: db-bindings-x86_64-unknown-linux-musl
+            # The install action targets stable, but the build uses rust-toolchain.toml.
+            setup: rustup target add x86_64-unknown-linux-musl
+            build: yarn workspace @tursodatabase/database napi-build --target x86_64-unknown-linux-musl -x
+          - host: blacksmith-8vcpu-ubuntu-2404-arm
+            target: aarch64-unknown-linux-musl
+            artifact: db-bindings-aarch64-unknown-linux-musl
+            setup: rustup target add aarch64-unknown-linux-musl
+            build: yarn workspace @tursodatabase/database napi-build --target aarch64-unknown-linux-musl -x
+          - host: blacksmith-8vcpu-ubuntu-2404
             target: wasm32-wasip1-threads
             artifact: db-bindings-wasm32-wasip1-threads
             setup: |
@@ -151,9 +162,12 @@ jobs:
           restore-keys: |
             ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}-
       - uses: mlugg/setup-zig@v2
-        if: ${{ matrix.settings.target == 'armv7-unknown-linux-gnueabihf' || matrix.settings.target == 'armv7-unknown-linux-musleabihf' }}
+        if: ${{ contains(matrix.settings.target, 'musl') || matrix.settings.target == 'armv7-unknown-linux-gnueabihf' }}
         with:
-          version: 0.13.0
+          version: 0.15.2
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+        if: contains(matrix.settings.target, 'musl')
       - name: Setup toolchain
         run: ${{ matrix.settings.setup }}
         if: ${{ matrix.settings.setup }}
@@ -200,7 +214,7 @@ jobs:
       # .node file itself (~80% of its size). macOS and Windows keep debug info
       # in separate files, so only Linux needs stripping.
       - name: Strip debug info
-        if: ${{ contains(matrix.settings.target, 'unknown-linux-gnu') }}
+        if: ${{ contains(matrix.settings.target, 'unknown-linux') }}
         shell: bash
         run: |
           shopt -s nullglob
@@ -231,24 +245,31 @@ jobs:
             .cargo-cache
             target/
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-  test-db-linux-x64-gnu-binding:
-    name: Test DB bindings on Linux-x64-gnu - node@${{ matrix.node }}
+  test-db-linux-binding:
+    name: Test DB bindings on Linux-${{ matrix.target }} - node@${{ matrix.node }}
     timeout-minutes: 30
     needs:
       - build
     strategy:
       fail-fast: false
       matrix:
+        target:
+          - x64-gnu
+          - x64-musl
+          - arm64-musl
         node:
           - "22"
           - "24"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ matrix.target == 'arm64-musl' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup node
         uses: useblacksmith/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
+      - name: Install musl variants of the test tools alongside glibc
+        if: contains(matrix.target, 'musl')
+        run: yarn config set --json supportedArchitectures.libc '["current", "musl"]'
       - name: Install dependencies
         run: yarn install
       - name: Build common
@@ -263,7 +284,29 @@ jobs:
         run: ls -R .
         shell: bash
       - name: Test bindings
-        run: docker run --rm -v $(pwd):/build -w /build node:${{ matrix.node }}-slim yarn workspace @tursodatabase/database test
+        run: docker run --rm -v $(pwd):/build -w /build node:${{ matrix.node }}-${{ contains(matrix.target, 'musl') && 'alpine' || 'slim' }} yarn workspace @tursodatabase/database test
+      - name: Test the packed database without workspace binaries
+        if: contains(matrix.target, 'musl')
+        run: |
+          yarn workspace @tursodatabase/database tsc-build
+          cd packages/native
+          yarn napi-dirs
+          yarn napi-artifacts
+          yarn napi prepublish -t npm --skip-optional-publish --no-gh-release
+          mkdir packs
+          npm pack --pack-destination packs ../common . ./npm/linux-${{ matrix.target }}
+          docker run --rm -i --network none -v "$PWD/packs:/packs:ro" -w /app node:${{ matrix.node }}-alpine \
+            sh -ec 'npm install --offline --no-audit --no-fund /packs/*.tgz && node --input-type=module' <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { connect } from '@tursodatabase/database';
+          const pkg = JSON.parse(readFileSync('node_modules/@tursodatabase/database/package.json', 'utf8'));
+          assert.equal(pkg.optionalDependencies[`@tursodatabase/database-linux-${process.arch}-musl`], pkg.version);
+          const db = await connect(':memory:');
+          const stmt = await db.prepare('SELECT 1 AS x');
+          assert.equal((await stmt.get()).x, 1);
+          db.close();
+          JS
   test-db-windows-x64-msvc-binding:
     name: Test DB bindings on Windows-x64-msvc - node@${{ matrix.node }}
     timeout-minutes: 30
@@ -557,7 +600,7 @@ jobs:
       contents: read
       id-token: write
     needs:
-      - test-db-linux-x64-gnu-binding
+      - test-db-linux-binding
       - test-db-windows-x64-msvc-binding
       - test-db-wasm-binding
       - test-sync-linux-x64-gnu-binding
@@ -566,6 +609,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: "./.github/shared/prepare-npm-packages"
+      # Enable only after both musl packages trust napi.yml on npm. NAPI needs
+      # a target for each binary and adds every target as an optional dependency.
+      - name: Exclude musl packages until trusted publishing is ready
+        if: vars.NPM_MUSL_ENABLED != 'true'
+        working-directory: bindings/javascript/packages/native
+        run: |
+          echo "::warning::Skipping @tursodatabase/database-linux-x64-musl and @tursodatabase/database-linux-arm64-musl. Set NPM_MUSL_ENABLED=true after configuring npm trusted publishing for both packages."
+          rm turso.linux-{x64,arm64}-musl.node
+          node --input-type=commonjs <<'JS'
+          const fs = require('node:fs');
+          const pkg = require('./package.json');
+          pkg.napi.targets = pkg.napi.targets.filter(target => !target.endsWith('-linux-musl'));
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          JS
       - name: Publish
         run: |
           if git log -1 --pretty=%B | grep "^Turso [0-9]\+\.[0-9]\+\.[0-9]\+$";
