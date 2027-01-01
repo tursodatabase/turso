@@ -44,7 +44,7 @@ use crate::{
 /// example a scan that does not hold the write lock, gets a name of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter, strum::EnumString, strum::Display)]
 #[strum(serialize_all = "snake_case", ascii_case_insensitive)]
-pub(crate) enum AnalyzeOption {
+pub(super) enum AnalyzeOption {
     /// ANALYZE also collects the statistics of each column of each table.
     /// It reads each row of each table.
     ColumnStatsFullScan,

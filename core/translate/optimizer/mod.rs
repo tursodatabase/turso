@@ -104,7 +104,7 @@ mod untyped_nodes;
 /// not a new pragma. The list is empty by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter, strum::EnumString, strum::Display)]
 #[strum(serialize_all = "snake_case", ascii_case_insensitive)]
-pub(crate) enum OptimizerOption {
+pub(super) enum OptimizerOption {
     /// The optimizer does not use the statistics of columns that ANALYZE
     /// collects with an option of `PRAGMA analyze_options`. Each estimate is
     /// then the estimate of a database without these statistics.

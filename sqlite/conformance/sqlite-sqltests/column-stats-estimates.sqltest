@@ -1,0 +1,122 @@
+@database :memory:
+@skip-file-if sqlite "PRAGMA analyze_options and PRAGMA optimizer_options are extensions of Turso"
+
+# The optimizer uses the statistics of a column that ANALYZE collects with the
+# option column_stats_full_scan of PRAGMA analyze_options. They give the part
+# of the rows of a table that pass a condition that compares the column with a
+# constant. Without them, that part is a fixed number.
+#
+# The option ignore_column_stats of PRAGMA optimizer_options stops the use of
+# these statistics on the connection.
+#
+# The tests of the row counts are in
+# tests/integration/query_processing/test_column_stats_estimates.rs, because an
+# EXPLAIN statement cannot select one number of a plan.
+
+# 1 row in 100 of each table has the less frequent value.
+setup skew {
+    CREATE TABLE t1 (id INTEGER PRIMARY KEY, kind TEXT);
+    CREATE TABLE t2 (id INTEGER PRIMARY KEY, t1_id INTEGER, kind2 TEXT);
+    CREATE INDEX t2_t1 ON t2(t1_id);
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)
+    INSERT INTO t1 SELECT n, CASE WHEN n % 100 = 0 THEN 'b' ELSE 'a' END FROM seq;
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)
+    INSERT INTO t2 SELECT n, n, CASE WHEN n % 100 = 0 THEN 'b' ELSE 'a' END FROM seq;
+}
+
+# Without column statistics the two filters have the same estimate, and the
+# plan starts with t2 because a search by rowid costs less than a search of
+# an index.
+@setup skew
+test plan-without-column-statistics-starts-with-t2 {
+    ANALYZE;
+    EXPLAIN QUERY PLAN
+    SELECT t1.id FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t1.kind = 'b' AND t2.kind2 = 'a';
+}
+expect pattern {
+    SCAN t2[\s\S]*SEARCH t1 USING INTEGER PRIMARY KEY \(rowid=\?\)
+}
+
+# The statistics say that kind = 'b' keeps 100 rows of t1 and that kind2 = 'a'
+# keeps 9,900 rows of t2. The plan starts with t1.
+@setup skew
+test plan-with-column-statistics-starts-with-the-selective-filter {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    EXPLAIN QUERY PLAN
+    SELECT t1.id FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t1.kind = 'b' AND t2.kind2 = 'a';
+}
+expect pattern {
+    SCAN t1[\s\S]*SEARCH t2 USING INDEX t2_t1 \(t1_id=\?\)
+}
+
+@setup skew
+test ignore-column-stats-gives-the-plan-without-column-statistics {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    PRAGMA optimizer_options = 'ignore_column_stats';
+    EXPLAIN QUERY PLAN
+    SELECT t1.id FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t1.kind = 'b' AND t2.kind2 = 'a';
+}
+expect pattern {
+    SCAN t2[\s\S]*SEARCH t1 USING INTEGER PRIMARY KEY \(rowid=\?\)
+}
+
+# An empty list clears the options.
+@setup skew
+test empty-optimizer-options-uses-the-column-statistics-again {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    PRAGMA optimizer_options = 'ignore_column_stats';
+    PRAGMA optimizer_options = '';
+    EXPLAIN QUERY PLAN
+    SELECT t1.id FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t1.kind = 'b' AND t2.kind2 = 'a';
+}
+expect pattern {
+    SCAN t1[\s\S]*SEARCH t2 USING INDEX t2_t1 \(t1_id=\?\)
+}
+
+# The statistics change the plan and not the rows of the result.
+@setup skew
+test statement-returns-the-same-rows-with-each-plan {
+    PRAGMA analyze_options = 'column_stats_full_scan';
+    ANALYZE;
+    SELECT count(*), sum(t1.id) FROM t1 JOIN t2 ON t2.t1_id = t1.id
+    WHERE t1.kind = 'b' AND t2.kind2 = 'b';
+    PRAGMA optimizer_options = 'ignore_column_stats';
+    SELECT count(*), sum(t1.id) FROM t1 JOIN t2 ON t2.t1_id = t1.id
+    WHERE t1.kind = 'b' AND t2.kind2 = 'b';
+}
+expect {
+    100|505000
+    100|505000
+}
+
+test optimizer-options-holds-a-list-of-names {
+    PRAGMA optimizer_options = 'IGNORE_COLUMN_STATS, ignore_column_stats';
+    PRAGMA optimizer_options;
+}
+expect {
+    ignore_column_stats
+}
+
+test optimizer-options-is-empty-at-first-and-an-empty-text-clears-it {
+    SELECT count(*), length(optimizer_options) FROM pragma_optimizer_options;
+    PRAGMA optimizer_options = 'ignore_column_stats';
+    SELECT count(*), length(optimizer_options) FROM pragma_optimizer_options;
+    PRAGMA optimizer_options = '';
+    SELECT count(*), length(optimizer_options) FROM pragma_optimizer_options;
+}
+expect {
+    1|0
+    1|19
+    1|0
+}
+
+# A name with a wrong spelling must not silently do nothing.
+test optimizer-options-refuses-an-unknown-name {
+    PRAGMA optimizer_options = 'ignore_column_stats,no_stats';
+}
+expect error {
+    unknown optimizer option: no_stats
+}

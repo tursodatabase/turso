@@ -132,11 +132,11 @@ pub(super) const TEXT: ColumnSpec = ColumnSpec {
     affinity: Affinity::Text,
 };
 
-pub(super) fn integer(value: i64) -> Value {
+fn integer(value: i64) -> Value {
     Value::from_i64(value)
 }
 
-pub(super) fn text(value: impl Into<String>) -> Value {
+fn text(value: impl Into<String>) -> Value {
     Value::build_text(value.into())
 }
 

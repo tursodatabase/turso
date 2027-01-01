@@ -183,12 +183,11 @@ impl ColumnStats {
         // realizing that the histogram covers only the non-null values that
         // are not listed in MCV."
         let mut selectivity = 1.0 - self.null_part() - common;
-        selectivity *= match self.histogram_selectivity(comparison, constant, &passes, table_rows) {
-            Some(histogram_part) => histogram_part,
-            // "If no histogram but there are values not accounted for by
-            // MCV, arbitrarily assume half of them will match."
-            None => 0.5,
-        };
+        // "If no histogram but there are values not accounted for by MCV,
+        // arbitrarily assume half of them will match."
+        selectivity *= self
+            .histogram_selectivity(comparison, constant, &passes, table_rows)
+            .unwrap_or(0.5);
         (selectivity + common_that_pass).clamp(0.0, 1.0)
     }
 
@@ -439,7 +438,7 @@ fn as_number(value: &Value) -> Option<f64> {
 
 /// A number of rows as an estimate: a whole number that is 1 or more.
 /// clamp_row_est() of `src/backend/optimizer/path/costsize.c`.
-pub(crate) fn clamp_row_est(rows: f64) -> f64 {
+fn clamp_row_est(rows: f64) -> f64 {
     // MAXIMUM_ROWCOUNT of PostgreSQL.
     const MAXIMUM_ROWS: f64 = 1e100;
     if rows > MAXIMUM_ROWS || rows.is_nan() {

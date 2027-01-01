@@ -91,8 +91,8 @@ ANALYZE;
 PRAGMA column_stats('orders');
 ```
 
-In this version, Turso collects, stores, loads and shows the column statistics. The query
-optimizer does not use them at this time.
+The query optimizer uses the column statistics to estimate the number of rows that a
+condition keeps. See [How the Optimizer Uses Column Statistics](#how-the-optimizer-uses-column-statistics).
 
 ### What ANALYZE Collects
 
@@ -126,6 +126,55 @@ columns get none:
 - A column with a collation other than `BINARY`, `NOCASE` and `RTRIM`.
 
 `ANALYZE index-name` does the work of plain `ANALYZE` only.
+
+### How the Optimizer Uses Column Statistics
+
+Without column statistics, the optimizer has a fixed number for the part of the rows that
+a condition keeps. For example, it supposes that `status = 'open'` keeps 1 row in 10. With
+column statistics, it computes that part from the values of the column. A better estimate
+of the rows of each table gives a better order of the joins.
+
+The statistics of a column apply to a condition when these three statements are true:
+
+- The table is in the main database, and `ANALYZE` collected statistics for the column.
+- The condition compares the column with a constant: a literal, a literal with a sign, or
+  arithmetic on literals. For a parameter, `=` and `<>` get the estimate of an average
+  value of the column, and the other operators keep the fixed number.
+- The comparison uses the affinity and the collation of the column. For example,
+  `name = 'a' COLLATE NOCASE` on a column with the collation `BINARY` keeps the fixed number.
+
+| Condition | Estimate |
+|-----------|----------|
+| `c = 5`, `c <> 5`, `c IS 5`, `c IS NOT 5` | The frequency of the value if it is one of the most common values. If not, the average frequency of the other values. |
+| `c < 5`, `c <= 5`, `c > 5`, `c >= 5` | The most common values that pass, and the part of the histogram that passes. |
+| `c BETWEEN 5 AND 9`, `c >= 5 AND c < 9` | The two bounds together. |
+| `c IN (1, 2, 3)`, `c NOT IN (1, 2, 3)` | The sum of the estimates of `=` for each value. |
+| `c LIKE 'a%'`, `c GLOB 'a*'`, also with `NOT` | The most common values that match, and the part of the histogram bounds that match. |
+| `c IS NULL`, `c IS NOT NULL` | The part of the rows with `NULL` in the column. |
+
+The rules are those of the PostgreSQL planner. Each condition keeps at least one row in
+the estimate.
+
+These conditions keep the estimate that they have without column statistics:
+
+- A condition on the `rowid`, or on the first column of an index. The statistics of the
+  index in `sqlite_stat1` give its estimate.
+- A condition on an expression of the column, such as `abs(c) < 5`.
+- A comparison of two columns.
+- `REGEXP`, `MATCH`, and `LIKE` with `ESCAPE`.
+
+The option `ignore_column_stats` of
+[`PRAGMA optimizer_options`](/docs/sql-reference/pragmas#optimizer_options) stops the use of
+the column statistics on a connection. Use it to compare the plan of a statement with and
+without the statistics.
+
+```sql
+PRAGMA optimizer_options = 'ignore_column_stats';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE status = 'open';
+PRAGMA optimizer_options = '';
+```
+
+The column statistics change the plan of a statement and not its result.
 
 ### Cost
 

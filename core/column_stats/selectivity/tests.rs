@@ -349,16 +349,21 @@ const POSTGRESQL_ESTIMATES: &[(&str, &str, Arg, u64)] = &[
     ("d6", "notin", List(&[Int(0), Int(1), Int(500)]), 14495),
 ];
 
-#[test]
-fn estimates_are_those_of_postgresql() {
-    let tables: Vec<(&str, ColumnStats)> = vec![
+/// The statistics of the column `v` of each table.
+fn tables() -> Vec<(&'static str, ColumnStats)> {
+    vec![
         ("d1", stats_of(INTEGER, d1())),
         ("d2", stats_of(INTEGER, d2())),
         ("d3", stats_of(INTEGER, d3())),
         ("d4", stats_of(TEXT, d4())),
         ("d5", stats_of(TEXT, d5())),
         ("d6", stats_of(INTEGER, d6())),
-    ];
+    ]
+}
+
+#[test]
+fn estimates_are_those_of_postgresql() {
+    let tables = tables();
     let mut differences = Vec::new();
     for (table, kind, arg, expected) in POSTGRESQL_ESTIMATES {
         let stats = &tables.iter().find(|(name, _)| name == table).unwrap().1;
@@ -401,6 +406,280 @@ fn estimates_are_those_of_postgresql() {
         if estimate.abs_diff(*expected) > tolerance {
             differences.push(format!(
                 "{table} {kind} {arg:?}: {estimate}, PostgreSQL {expected}"
+            ));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} differences:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+}
+
+/// The estimate of PostgreSQL for `v <low operator> <low> AND v <high
+/// operator> <high>`: the table, the two bounds, and the rows of EXPLAIN.
+#[rustfmt::skip]
+const POSTGRESQL_PAIR_ESTIMATES: &[(&str, &str, i64, &str, i64, u64)] = &[
+    ("d1", ">", 0, "<", 2, 2000),
+    ("d1", ">", 0, "<=", 2, 3500),
+    ("d1", ">=", 0, "<", 2, 2000),
+    ("d1", ">=", 0, "<=", 2, 3500),
+    ("d1", ">", 1, "<", 5, 2950),
+    ("d1", ">", 1, "<=", 5, 3000),
+    ("d1", ">=", 1, "<", 5, 4950),
+    ("d1", ">=", 1, "<=", 5, 5000),
+    ("d1", ">", 2, "<", 4, 1000),
+    ("d1", ">", 2, "<=", 4, 1450),
+    ("d1", ">=", 2, "<", 4, 2500),
+    ("d1", ">=", 2, "<=", 4, 2950),
+    ("d1", ">", 3, "<", 3, 25),
+    ("d1", ">", 3, "<=", 3, 1),
+    ("d1", ">=", 3, "<", 3, 1),
+    ("d1", ">=", 3, "<=", 3, 1000),
+    ("d1", ">", 6, "<", 9, 1),
+    ("d1", ">", 6, "<=", 9, 1),
+    ("d1", ">=", 6, "<", 9, 1),
+    ("d1", ">=", 6, "<=", 9, 1),
+    ("d1", ">", 4, "<", 2, 25),
+    ("d1", ">", 4, "<=", 2, 25),
+    ("d1", ">=", 4, "<", 2, 25),
+    ("d1", ">=", 4, "<=", 2, 25),
+    ("d2", ">", 0, "<", 10, 3380),
+    ("d2", ">", 0, "<=", 10, 3600),
+    ("d2", ">=", 0, "<", 10, 4920),
+    ("d2", ">=", 0, "<=", 10, 5140),
+    ("d2", ">", 10, "<", 57, 6580),
+    ("d2", ">", 10, "<=", 57, 6660),
+    ("d2", ">=", 10, "<", 57, 6800),
+    ("d2", ">=", 10, "<=", 57, 6880),
+    ("d2", ">", 57, "<", 82, 2260),
+    ("d2", ">", 57, "<=", 82, 2328),
+    ("d2", ">=", 57, "<", 82, 2340),
+    ("d2", ">=", 57, "<=", 82, 2408),
+    ("d2", ">", 82, "<", 86, 213),
+    ("d2", ">", 82, "<=", 86, 281),
+    ("d2", ">=", 82, "<", 86, 281),
+    ("d2", ">=", 82, "<=", 86, 350),
+    ("d2", ">", 86, "<", 120, 2555),
+    ("d2", ">", 86, "<=", 120, 2624),
+    ("d2", ">=", 86, "<", 120, 2624),
+    ("d2", ">=", 86, "<=", 120, 2693),
+    ("d2", ">", 100, "<", 149, 3391),
+    ("d2", ">", 100, "<=", 149, 3459),
+    ("d2", ">=", 100, "<", 149, 3460),
+    ("d2", ">=", 100, "<=", 149, 3528),
+    ("d2", ">", 105, "<", 108, 142),
+    ("d2", ">", 105, "<=", 108, 281),
+    ("d2", ">=", 105, "<", 108, 211),
+    ("d2", ">=", 105, "<=", 108, 350),
+    ("d2", ">", 133, "<", 200, 1052),
+    ("d2", ">", 133, "<=", 200, 1052),
+    ("d2", ">=", 133, "<", 200, 1121),
+    ("d2", ">=", 133, "<=", 200, 1121),
+    ("d2", ">", -5, "<", 500, 18999),
+    ("d2", ">", -5, "<=", 500, 18999),
+    ("d2", ">=", -5, "<", 500, 18999),
+    ("d2", ">=", -5, "<=", 500, 18999),
+    ("d2", ">", 120, "<", 120, 1),
+    ("d2", ">", 120, "<=", 120, 1),
+    ("d2", ">=", 120, "<", 120, 1),
+    ("d2", ">=", 120, "<=", 120, 69),
+    ("d2", ">", 140, "<", 90, 100),
+    ("d2", ">", 140, "<=", 90, 100),
+    ("d2", ">=", 140, "<", 90, 100),
+    ("d2", ">=", 140, "<=", 90, 100),
+    ("d3", ">", 3, "<", 300, 98),
+    ("d3", ">", 3, "<=", 300, 99),
+    ("d3", ">=", 3, "<", 300, 98),
+    ("d3", ">=", 3, "<=", 300, 99),
+    ("d3", ">", 150, "<", 450, 99),
+    ("d3", ">", 150, "<=", 450, 100),
+    ("d3", ">=", 150, "<", 450, 100),
+    ("d3", ">=", 150, "<=", 450, 101),
+    ("d3", ">", 301, "<", 302, 1),
+    ("d3", ">", 301, "<=", 302, 1),
+    ("d3", ">=", 301, "<", 302, 1),
+    ("d3", ">=", 301, "<=", 302, 1),
+    ("d3", ">", 7777, "<", 15000, 2407),
+    ("d3", ">", 7777, "<=", 15000, 2408),
+    ("d3", ">=", 7777, "<", 15000, 2408),
+    ("d3", ">=", 7777, "<=", 15000, 2409),
+    ("d3", ">", 29700, "<", 40000, 99),
+    ("d3", ">", 29700, "<=", 40000, 99),
+    ("d3", ">=", 29700, "<", 40000, 100),
+    ("d3", ">=", 29700, "<=", 40000, 100),
+    ("d3", ">", 1, "<", 40000, 9998),
+    ("d3", ">", 1, "<=", 40000, 9998),
+    ("d3", ">=", 1, "<", 40000, 9998),
+    ("d3", ">=", 1, "<=", 40000, 9998),
+    ("d3", ">", 15000, "<", 15000, 1),
+    ("d3", ">", 15000, "<=", 15000, 1),
+    ("d3", ">=", 15000, "<", 15000, 1),
+    ("d3", ">=", 15000, "<=", 15000, 1),
+    ("d3", ">", 20000, "<", 10000, 50),
+    ("d3", ">", 20000, "<=", 10000, 50),
+    ("d3", ">=", 20000, "<", 10000, 50),
+    ("d3", ">=", 20000, "<=", 10000, 50),
+    ("d6", ">", 0, "<", 19, 4500),
+    ("d6", ">", 0, "<=", 19, 4750),
+    ("d6", ">=", 0, "<", 19, 4750),
+    ("d6", ">=", 0, "<=", 19, 5000),
+    ("d6", ">", 10, "<", 101, 2250),
+    ("d6", ">", 10, "<=", 101, 2255),
+    ("d6", ">=", 10, "<", 101, 2500),
+    ("d6", ">=", 10, "<=", 101, 2505),
+    ("d6", ">", 102, "<", 250, 483),
+    ("d6", ">", 102, "<=", 250, 488),
+    ("d6", ">=", 102, "<", 250, 488),
+    ("d6", ">=", 102, "<=", 250, 493),
+    ("d6", ">", 250, "<", 1000, 2495),
+    ("d6", ">", 250, "<=", 1000, 2500),
+    ("d6", ">=", 250, "<", 1000, 2500),
+    ("d6", ">=", 250, "<=", 1000, 2505),
+    ("d6", ">", 1000, "<", 2000, 3328),
+    ("d6", ">", 1000, "<=", 2000, 3333),
+    ("d6", ">=", 1000, "<", 2000, 3333),
+    ("d6", ">=", 1000, "<=", 2000, 3338),
+    ("d6", ">", 2000, "<", 5000, 3667),
+    ("d6", ">", 2000, "<=", 5000, 3667),
+    ("d6", ">=", 2000, "<", 5000, 3672),
+    ("d6", ">=", 2000, "<=", 5000, 3672),
+    ("d6", ">", 500, "<", 500, 1),
+    ("d6", ">", 500, "<=", 500, 1),
+    ("d6", ">=", 500, "<", 500, 1),
+    ("d6", ">=", 500, "<=", 500, 5),
+];
+
+#[test]
+fn estimates_of_two_bounds_are_those_of_postgresql() {
+    let tables = tables();
+    let mut differences = Vec::new();
+    for (table, low_operator, low, high_operator, high, expected) in POSTGRESQL_PAIR_ESTIMATES {
+        let stats = &tables.iter().find(|(name, _)| name == table).unwrap().1;
+        let rows = stats.rows as f64;
+        let low_operator = match *low_operator {
+            ">" => Inequality::Greater,
+            ">=" => Inequality::GreaterOrEqual,
+            other => panic!("{other}"),
+        };
+        let high_operator = match *high_operator {
+            "<" => Inequality::Less,
+            "<=" => Inequality::LessOrEqual,
+            other => panic!("{other}"),
+        };
+        let low_part = stats.comparison_selectivity(low_operator, &Value::from_i64(*low), rows);
+        let high_part = stats.comparison_selectivity(high_operator, &Value::from_i64(*high), rows);
+        let selectivity = stats.range_pair_selectivity(low_part, high_part);
+        let estimate = clamp_row_est(selectivity * rows) as u64;
+        // PostgreSQL stores the frequency of a common value as a 4-byte
+        // float, so a sum can be 1 row away.
+        if estimate.abs_diff(*expected) > 1 {
+            differences.push(format!(
+                "{table} {low_operator:?} {low} {high_operator:?} {high}: {estimate}, PostgreSQL {expected}"
+            ));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} differences:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+}
+
+/// The estimate of PostgreSQL for `v LIKE <pattern>`, or for NOT LIKE: the
+/// table, the pattern, NOT, and the rows of EXPLAIN.
+#[rustfmt::skip]
+const POSTGRESQL_LIKE_ESTIMATES: &[(&str, &str, bool, u64)] = &[
+    ("d4", "k0%", false, 5074),
+    ("d4", "k0%", true, 6926),
+    ("d4", "k00%", false, 681),
+    ("d4", "k00%", true, 11319),
+    ("d4", "k1%", false, 4674),
+    ("d4", "k1%", true, 7326),
+    ("d4", "%5", false, 1201),
+    ("d4", "%5", true, 10799),
+    ("d4", "%00%", false, 1661),
+    ("d4", "%00%", true, 10339),
+    ("d4", "k_2__", false, 1463),
+    ("d4", "k_2__", true, 10537),
+    ("d4", "k0000", false, 240),
+    ("d4", "k0000", true, 11760),
+    ("d4", "zzz%", false, 1),
+    ("d4", "zzz%", true, 11999),
+    ("d4", "%", false, 11999),
+    ("d4", "%", true, 1),
+    ("d4", "k24%", false, 421),
+    ("d4", "k24%", true, 11579),
+    ("d4", "K0%", false, 1),
+    ("d4", "K0%", true, 11999),
+    ("d4", "k1234", false, 19),
+    ("d4", "k1234", true, 11981),
+    ("d4", "_____", false, 11999),
+    ("d4", "_____", true, 1),
+    ("d4", "k%9", false, 1781),
+    ("d4", "k%9", true, 10219),
+    ("d5", "s1%", false, 773),
+    ("d5", "s1%", true, 1807),
+    ("d5", "s%", false, 2520),
+    ("d5", "s%", true, 60),
+    ("d5", "%2", false, 399),
+    ("d5", "%2", true, 2181),
+    ("d5", "s12", false, 193),
+    ("d5", "s12", true, 2387),
+    ("d5", "t%", false, 1),
+    ("d5", "t%", true, 2580),
+    ("d5", "s_", false, 1940),
+    ("d5", "s_", true, 640),
+];
+
+/// LIKE of PostgreSQL: `%` is each text, `_` is one character, and the case
+/// of a letter counts.
+fn postgresql_like(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'%', rest)) => (0..=text.len()).any(|skip| postgresql_like(rest, &text[skip..])),
+        Some((b'_', rest)) => !text.is_empty() && postgresql_like(rest, &text[1..]),
+        Some((byte, rest)) => text.first() == Some(byte) && postgresql_like(rest, &text[1..]),
+    }
+}
+
+#[test]
+fn estimates_of_like_are_those_of_postgresql() {
+    // The estimate for the rows that are not in the list of common values,
+    // for a column with a histogram of fewer than 10 bounds.
+    const WITHOUT_HISTOGRAM: f64 = 0.25;
+    let tables = tables();
+    let mut differences = Vec::new();
+    for (table, pattern, negate, expected) in POSTGRESQL_LIKE_ESTIMATES {
+        let stats = &tables.iter().find(|(name, _)| name == table).unwrap().1;
+        let rows = stats.rows as f64;
+        let selectivity = if pattern.contains(['%', '_']) {
+            let matches = |value: &Value| match value {
+                Value::Text(text) => postgresql_like(pattern.as_bytes(), text.as_str().as_bytes()),
+                _ => false,
+            };
+            stats.pattern_selectivity(matches, *negate, WITHOUT_HISTOGRAM)
+        } else {
+            // "Pattern specifies an exact match, so estimate as for '='"
+            let value = Value::build_text(pattern.to_string());
+            stats.equal_selectivity(&value, *negate, rows)
+        };
+        let estimate = clamp_row_est(selectivity * rows) as u64;
+        // PostgreSQL stores the frequency of a common value as a 4-byte
+        // float, so a sum can be 1 row away.
+        let mut tolerance = 1;
+        // A histogram of fewer than 10 bounds: PostgreSQL estimates the
+        // rows that are not in the list from the text of the pattern, and
+        // pattern_selectivity() has a fixed number for them.
+        if stats.histogram.len() < 10 {
+            let not_listed = (1.0 - stats.null_part() - stats.common_part()) * rows;
+            tolerance += not_listed.ceil() as u64;
+        }
+        if estimate.abs_diff(*expected) > tolerance {
+            differences.push(format!(
+                "{table} LIKE {pattern:?} NOT {negate}: {estimate}, PostgreSQL {expected}"
             ));
         }
     }
