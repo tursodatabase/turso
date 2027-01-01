@@ -95,6 +95,19 @@ fn shrink_replays_a_finding_file_in_the_mode_of_its_header() {
     assert!(mvcc.contains("-- mode: mvcc\n"), "{mvcc}");
     // The mode is a part of the id.
     assert_ne!(plain.lines().next(), mvcc.lines().next());
+
+    // No run has the mode `postgresql`. The engines of the default mode
+    // must not run its script.
+    std::fs::write(&script, "-- mode: postgresql\nSELECT X'' || X'';\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_differential_fuzzer"))
+        .arg("shrink")
+        .arg(&script)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("the mode `postgresql`"), "{stderr}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

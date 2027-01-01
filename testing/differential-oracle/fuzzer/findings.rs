@@ -414,14 +414,7 @@ impl KnownFailure {
              or why the difference is accepted",
             )?;
         let repro = Repro::from_script(text).context("the file has no statement")?;
-        let mode = header("mode:").unwrap_or_default();
-        if !["", "mvcc", crate::pg::runner::MODE].contains(&mode.as_str()) {
-            bail!(
-                "the file has the mode `{mode}`. The modes are `mvcc` and `{}`, and a file \
-                 of the default mode has no `-- mode:` line",
-                crate::pg::runner::MODE
-            );
-        }
+        let mode = mode(text)?.unwrap_or_default();
         Ok(Self {
             id,
             status,
@@ -431,9 +424,26 @@ impl KnownFailure {
     }
 }
 
+/// The mode in the `-- mode:` line of a finding file, or `None` for a file
+/// without the line. A mode that no run has is an error: its script would
+/// run on the engines of the default mode.
+pub fn mode(text: &str) -> Result<Option<String>> {
+    let Some(mode) = header(text, "mode:") else {
+        return Ok(None);
+    };
+    if !["", "mvcc", crate::pg::runner::MODE].contains(&mode.as_str()) {
+        bail!(
+            "the file has the mode `{mode}`. The modes are `mvcc` and `{}`, and a file \
+             of the default mode has no `-- mode:` line",
+            crate::pg::runner::MODE
+        );
+    }
+    Ok(Some(mode))
+}
+
 /// The text after `key` in the header line `-- <key>` of a finding file,
 /// such as `mvcc` for the key `mode:` and the line `-- mode: mvcc`.
-pub fn header(text: &str, key: &str) -> Option<String> {
+fn header(text: &str, key: &str) -> Option<String> {
     text.lines()
         .filter_map(|line| line.strip_prefix("-- "))
         .find_map(|line| line.strip_prefix(key))

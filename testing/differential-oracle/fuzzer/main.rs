@@ -8,7 +8,7 @@ use std::io::{IsTerminal, stdin};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use differential_fuzzer::findings::{Findings, KnownFailures, Origin, Shrunk};
 use differential_fuzzer::pg::{PgLab, PgSimConfig};
@@ -490,7 +490,8 @@ fn shrink_script(args: &Args, script: &Path) -> Result<()> {
         bail!("{} has no statement", script.display());
     };
     // A finding file says in which mode its script fails.
-    let mode = differential_fuzzer::findings::header(&text, "mode:")
+    let mode = differential_fuzzer::findings::mode(&text)
+        .with_context(|| script.display().to_string())?
         .unwrap_or_else(|| mode(args).to_string());
     let mut lab = lab(
         args,
