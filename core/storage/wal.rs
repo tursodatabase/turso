@@ -5770,7 +5770,13 @@ impl WalFile {
                     if ongoing_chkpt.process_inflight_writes() {
                         tracing::trace!("Completed a write batch");
                     }
-                    self.issue_backfill_requests(pager, ongoing_chkpt, &mut group)?;
+                    if let Err(e) = self.issue_backfill_requests(pager, ongoing_chkpt, &mut group) {
+                        // The caller releases the checkpoint locks. The WAL can then be
+                        // truncated under a read that is still in flight, and a late write
+                        // can overwrite a page of the next checkpoint.
+                        self.io.drain_completions(group.completions())?;
+                        return Err(e.into());
+                    }
                     if !group.is_empty() {
                         io_yield_one!(group.build());
                     } else if ongoing_chkpt.complete() {
@@ -6086,8 +6092,8 @@ impl WalFile {
         Ok(())
     }
 
-    /// Submits the next WAL reads and database writes of the checkpoint,
-    /// and adds them to `group`.
+    /// Submits the next WAL reads and database writes of the checkpoint. On an error, the
+    /// requests that are already in `group` can still be in flight.
     fn issue_backfill_requests(
         &self,
         pager: &Pager,

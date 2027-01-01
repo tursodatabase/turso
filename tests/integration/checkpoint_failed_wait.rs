@@ -15,7 +15,7 @@ use turso_sdk_kit::{
 use turso_sqlite::SqliteDialect;
 
 use crate::common::ExecRows;
-use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+use crate::queued_io::{QueuedIo, QueuedIoEvent, QueuedIoOpKind};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum JournalMode {
@@ -68,6 +68,102 @@ fn pragma_wal_checkpoint_keeps_later_commit() {
                 let _ = commit_after_failed_wait(journal_mode, in_flight, failed_steps, checkpoint);
             }
         }
+    }
+}
+
+/// The checkpoint writes two pages that are not adjacent. The first write is in flight
+/// when the second one cannot be submitted.
+#[test]
+fn checkpoint_with_failed_submission_keeps_later_commit() {
+    for journal_mode in [JournalMode::Wal, JournalMode::Mvcc] {
+        let case = format!("{journal_mode:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.db");
+        let path = path.to_str().unwrap();
+        let files = Arc::new(MemoryIO::new());
+        let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+        {
+            let db = open(io.clone(), path);
+            let conn = connect(&db);
+            if journal_mode == JournalMode::Mvcc {
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+            }
+            for table in ["t", "gap", "u"] {
+                conn.execute(format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY)"))
+                    .unwrap();
+            }
+            checkpoint_truncate(&conn).unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            conn.execute("INSERT INTO u VALUES (1)").unwrap();
+
+            io.run_newest_first();
+            io.fail_submissions_after(path, QueuedIoOpKind::Pwritev, 1);
+            checkpoint_truncate(&conn).expect_err(&case);
+            io.clear_fault();
+
+            let writer = connect(&db);
+            writer.execute("INSERT INTO t VALUES (2)").unwrap();
+            let busy: Vec<(i64, i64, i64)> = writer.exec_rows("PRAGMA wal_checkpoint(TRUNCATE)");
+            assert_eq!(busy, [(0, 0, 0)], "the locks were not released: {case}");
+            io.drain_all().unwrap();
+        }
+        assert_both_rows(files, path, &case);
+    }
+}
+
+/// The checkpoint has WAL reads in flight when it cannot submit another read, or a write
+/// to the database file. Another connection then truncates the WAL, and a read that is
+/// still queued would find no frame.
+#[test]
+fn checkpoint_with_failed_submission_leaves_no_wal_read() {
+    for (file, kind, allowed) in [
+        ("-wal", QueuedIoOpKind::Pread, 1),
+        ("checkpoint.db", QueuedIoOpKind::Pwritev, 0),
+    ] {
+        let case = format!("refused {kind:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.db");
+        let path = path.to_str().unwrap();
+        let files = Arc::new(MemoryIO::new());
+        let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+        {
+            let db = open(io.clone(), path);
+            let conn = connect(&db);
+            let writer = connect(&db);
+            for table in ["t", "u", "cached"] {
+                conn.execute(format!(
+                    "CREATE TABLE {table}(id INTEGER PRIMARY KEY, value BLOB)"
+                ))
+                .unwrap();
+            }
+            checkpoint_truncate(&conn).unwrap();
+            // The checkpoint of `conn` must read these two pages from the WAL. Then it finds
+            // enough pages in its cache to start a write in the same step.
+            writer.execute("INSERT INTO t(id) VALUES (1)").unwrap();
+            writer.execute("INSERT INTO u(id) VALUES (1)").unwrap();
+            conn.execute(
+                "INSERT INTO cached \
+                 SELECT value, zeroblob(3000) FROM generate_series(1, 700)",
+            )
+            .unwrap();
+
+            io.run_newest_first();
+            io.clear_records();
+            io.fail_submissions_after(file, kind, allowed);
+            checkpoint_truncate(&conn).expect_err(&case);
+            io.clear_fault();
+            let wal_reads = |event: &QueuedIoEvent| {
+                event.path.ends_with("-wal") && event.kind == QueuedIoOpKind::Pread
+            };
+            let finished = io.records().iter().filter(|r| wal_reads(&r.event)).count();
+            let queued = io.pending_events().iter().filter(|e| wal_reads(e)).count();
+            assert!(finished + queued > 0, "no WAL read was submitted: {case}");
+
+            writer.execute("INSERT INTO t(id) VALUES (2)").unwrap();
+            checkpoint_truncate(&writer).expect(&case);
+            io.drain_all().unwrap();
+        }
+        assert_both_rows(files, path, &case);
     }
 }
 
