@@ -2,11 +2,12 @@ use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use turso_core::{
     io::{FileId, FileSyncType},
-    Buffer, Clock, Completion, CompletionError, File, OpenFlags, IO,
+    Buffer, Clock, Completion, CompletionError, File, MonotonicInstant, OpenFlags, IO,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,7 @@ impl QueuedIoState {
 pub(crate) struct QueuedIo {
     inner: Arc<dyn IO>,
     state: Arc<QueuedIoState>,
+    manual_monotonic_nanos: Mutex<Option<u128>>,
 }
 
 impl QueuedIo {
@@ -118,7 +120,20 @@ impl QueuedIo {
         Self {
             inner,
             state: Arc::new(QueuedIoState::new()),
+            manual_monotonic_nanos: Mutex::new(None),
         }
+    }
+
+    /// Switch the test backend to a deterministic monotonic clock at zero.
+    pub(crate) fn enable_manual_monotonic_clock(&self) {
+        *self.manual_monotonic_nanos.lock().unwrap() = Some(0);
+    }
+
+    /// Advance the deterministic monotonic clock by `duration`.
+    pub(crate) fn advance_monotonic_time(&self, duration: Duration) {
+        let mut now = self.manual_monotonic_nanos.lock().unwrap();
+        let current = now.expect("enable the manual monotonic clock first");
+        *now = Some(current + duration.as_nanos());
     }
 
     #[cfg(not(feature = "checksum"))]
@@ -281,7 +296,14 @@ impl QueuedIo {
 }
 
 #[turso_macros::delegate(to = *self.inner)]
-impl Clock for QueuedIo {}
+impl Clock for QueuedIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        match *self.manual_monotonic_nanos.lock().unwrap() {
+            Some(nanos) => MonotonicInstant::from_nanos(nanos),
+            None => Clock::current_time_monotonic(self.inner.as_ref()),
+        }
+    }
+}
 
 impl IO for QueuedIo {
     fn open_file(
