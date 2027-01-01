@@ -5,8 +5,12 @@
 use std::sync::Arc;
 
 use turso_core::{
-    CheckpointMode, ConnectOpts, Connection, Database, LimboError, MemoryIO, Result, SessionRole,
-    IO,
+    CheckpointMode, ConnectOpts, Connection, Database, LimboError, MemoryIO, OpenFlags, Result,
+    SessionRole, IO,
+};
+use turso_sdk_kit::{
+    rsapi::{TursoConnection, TursoDatabaseConfig},
+    IoBackend,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -150,6 +154,61 @@ fn cacheflush_with_failed_read_wait_keeps_later_commit() {
                 io.fail_steps_after("-wal", request, failed_steps);
             });
         }
+    }
+}
+
+/// `TursoConnection::cacheflush` waits for the writes that `Connection::cacheflush` returns.
+/// The first one is in flight when a step fails, or fails itself, and the second one is
+/// still queued.
+#[test]
+fn cacheflush_of_sdk_kit_keeps_later_commit() {
+    let fail_step = |io: &QueuedIo| io.fail_steps_after("-wal", QueuedIoOpKind::Pwritev, 1);
+    let fail_write = |io: &QueuedIo| io.fail_next_request(QueuedIoOpKind::Pwritev);
+    for (case, inject) in [
+        ("failed step", &fail_step as &dyn Fn(&QueuedIo)),
+        ("failed write", &fail_write),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cacheflush.db");
+        let path = path.to_str().unwrap();
+        let files = Arc::new(MemoryIO::new());
+        let io = Arc::new(QueuedIo::new_with_io(files.clone()));
+        {
+            let db = open(io.clone(), path);
+            let conn = connect(&db);
+            let writer = connect(&db);
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value BLOB)")
+                .unwrap();
+            conn.execute("INSERT INTO t(id) VALUES (1)").unwrap();
+            conn.execute("BEGIN IMMEDIATE").unwrap();
+            conn.execute(INSERT_1500_PAGES).unwrap();
+
+            inject(&io);
+            let config = TursoDatabaseConfig {
+                path: path.to_string(),
+                experimental_features: None,
+                async_io: false,
+                encryption: None,
+                vfs: IoBackend::Default,
+                io: Some(io.clone()),
+                db_file: None,
+                page_codec: None,
+                open_flags: OpenFlags::default(),
+            };
+            let flush = TursoConnection::new(&config, conn.clone()).cacheflush();
+            assert!(flush.is_err(), "the flush must report it: {case}");
+            io.clear_fault();
+            conn.execute("ROLLBACK").unwrap();
+
+            // Writes more frames than the first write of the flush, so a late second
+            // write overwrites some of them.
+            io.run_newest_first();
+            writer
+                .execute("INSERT INTO t VALUES (2, zeroblob(6000000))")
+                .unwrap();
+            io.drain_all().unwrap();
+        }
+        assert_both_rows(files, path, case);
     }
 }
 
