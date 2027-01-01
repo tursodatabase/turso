@@ -4178,4 +4178,80 @@ mod tests {
             );
         }
     }
+
+    /// SQLite stops a SELECT where it is when the caller resets or finalizes it.
+    /// The second row fails, so a call that reads the remaining rows returns an error.
+    #[test]
+    fn test_reset_and_finalize_do_not_read_remaining_rows() {
+        unsafe {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("partial_read.db");
+            let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let exec = |db, sql: &std::ffi::CStr| {
+                sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            let mut db: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(exec(db, c"PRAGMA journal_mode = WAL"), SQLITE_OK);
+            assert_eq!(
+                exec(
+                    db,
+                    c"CREATE TABLE t(x); INSERT INTO t VALUES (-1), (-9223372036854775808)"
+                ),
+                SQLITE_OK
+            );
+
+            // The partial read must not end or roll back the transaction around it.
+            assert_eq!(exec(db, c"BEGIN; INSERT INTO t VALUES (3)"), SQLITE_OK);
+
+            let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT abs(x) FROM t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
+            assert_eq!(exec(db, c"COMMIT"), SQLITE_OK);
+
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 1);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+
+            // A read transaction that stays open blocks a TRUNCATE checkpoint of another connection.
+            let mut other: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut other), SQLITE_OK);
+            assert_eq!(exec(other, c"INSERT INTO t VALUES (4)"), SQLITE_OK);
+            assert_eq!(
+                sqlite3_wal_checkpoint_v2(
+                    other,
+                    ptr::null(),
+                    SQLITE_CHECKPOINT_TRUNCATE,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    other,
+                    c"SELECT count(*) FROM t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 4);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(other), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
 }

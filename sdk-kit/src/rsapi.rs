@@ -1796,8 +1796,12 @@ impl TursoStatement {
             // Finish a statement only after it has returned a row, so that an
             // `INSERT ... RETURNING` whose rows were not all read still commits. A statement
             // that stopped earlier, for example on Busy, must not run further: dropping it
-            // below rolls it back, as `sqlite3_finalize` would.
-            while stmt.has_returned_row() && stmt.execution_state().is_running() {
+            // below rolls it back, as `sqlite3_finalize` would. A read-only statement has
+            // nothing to commit, so its remaining rows are not read.
+            while !stmt.get_program().is_readonly()
+                && stmt.has_returned_row()
+                && stmt.execution_state().is_running()
+            {
                 let status = step_inner(stmt, self.async_io, waker, None)?;
                 if status == TursoStatusCode::Io {
                     return Ok(status);
@@ -3158,6 +3162,21 @@ mod tests {
 
         assert_eq!(count_rows(&holder), Value::from_i64(3));
         assert!(writer.get_auto_commit());
+    }
+
+    /// The second row fails, so a finalize that reads the remaining rows returns an error.
+    #[test]
+    fn finalize_does_not_read_the_remaining_rows_of_a_select() {
+        let (_file, conn, other) = open_holder_and_writer();
+        execute_sql(&conn, "CREATE TABLE t(x INTEGER)");
+        execute_sql(&conn, "INSERT INTO t VALUES (-1), (-9223372036854775808)");
+
+        let mut select = conn.prepare_single("SELECT abs(x) FROM t").unwrap();
+        assert_eq!(select.step(None).unwrap(), TursoStatusCode::Row);
+        assert_eq!(select.finalize(None).unwrap(), TursoStatusCode::Done);
+
+        execute_sql(&other, "INSERT INTO t VALUES (3)");
+        assert_eq!(count_rows(&conn), Value::from_i64(3));
     }
 
     // A sync operation that needs the write lock waits for the connection holding it, so that
