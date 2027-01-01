@@ -829,6 +829,20 @@ expect {
     3.12
 }
 
+# When the INSERT gives no key, NEW.id is NULL in a BEFORE INSERT trigger. The
+# value of the assignment is then NULL, and the row fails NOT NULL on the key
+# after the trigger. A trigger that read another value for the key would
+# divide by zero.
+test insert-trigger-reads-null-key {
+    CREATE TABLE t (id int PRIMARY KEY, b text);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (1 / (NEW.id + 1))::text; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t (b) VALUES ('a');
+}
+@sqlstate 23502
+expect error {
+}
+
 # A trigger can set the primary key of the row. An integer primary key is the
 # rowid of a table in tursopg, and a trigger cannot set the rowid.
 @compat-gap "syntax:plpgsql-assignment"

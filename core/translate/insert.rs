@@ -1309,14 +1309,20 @@ pub(super) fn compile_insert(
     Ok(())
 }
 
-/// The register that holds the rowid of NEW for the BEFORE INSERT triggers. The statement makes
-/// the rowid after the triggers, so until then SQLite shows -1, or the rowid that the statement
-/// gives, as an integer.
+/// The register that holds the rowid of NEW for the BEFORE INSERT triggers. When the statement
+/// can make the rowid, it makes it after the triggers, so until then SQLite shows -1, or the
+/// rowid that the statement gives, as an integer. When the statement cannot make the rowid, it
+/// has the key before the triggers, and NEW's rowid is the key register itself, as NEW's other
+/// columns are the registers of the row: a key that is NULL reads as NULL, and fails its NOT
+/// NULL check after the triggers, as in PostgreSQL.
 fn emit_new_rowid_for_before_triggers(
     program: &mut ProgramBuilder,
     insertion: &Insertion,
     has_user_provided_rowid: bool,
 ) -> usize {
+    if !insertion.generate_rowid_on_null {
+        return insertion.key_register();
+    }
     let new_key_reg = program.alloc_register();
     if has_user_provided_rowid {
         program.emit_insn(Insn::Copy {
