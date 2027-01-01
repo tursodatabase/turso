@@ -1,12 +1,13 @@
-use super::{Buffer, Completion, File, FileSyncType, OpenFlags, IO};
+use super::{common, Buffer, Completion, File, FileSyncType, OpenFlags, IO};
 use crate::ext::VfsMod;
 use crate::io::clock::{Clock, DefaultClock, MonotonicInstant, WallClockInstant};
 use crate::io::CompletionInner;
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 use std::ffi::{c_void, CString};
+use std::ops::Deref;
 use std::ptr::NonNull;
-use turso_ext::{BufferRef, IOCallback, SendPtr, VfsFileImpl, VfsImpl};
+use turso_ext::{BufferRef, IOCallback, ResultCode, SendPtr, VfsFileImpl, VfsImpl};
 
 impl Clock for VfsMod {
     fn current_time_monotonic(&self) -> MonotonicInstant {
@@ -29,7 +30,17 @@ impl IO for VfsMod {
         if file.is_null() {
             return Err(LimboError::ExtensionError("File not found".to_string()));
         }
-        Ok(Arc::new(turso_ext::VfsFileImpl::new(file, self.ctx)?))
+        let mut file = VfsModFile {
+            inner: VfsFileImpl::new(file, self.ctx)?,
+            locked: false,
+        };
+        if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
+            && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
+        {
+            file.lock_file(true)?;
+            file.locked = true;
+        }
+        Ok(Arc::new(file))
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {
@@ -97,14 +108,35 @@ fn to_callback(c: Completion) -> IOCallback {
     })
 }
 
-impl File for VfsFileImpl {
+/// A file opened through an extension VFS. It holds the lock of the file until it is dropped.
+struct VfsModFile {
+    inner: VfsFileImpl,
+    locked: bool,
+}
+
+impl Deref for VfsModFile {
+    type Target = VfsFileImpl;
+
+    fn deref(&self) -> &VfsFileImpl {
+        &self.inner
+    }
+}
+
+impl Drop for VfsModFile {
+    fn drop(&mut self) {
+        // The drop of `inner` closes the file, so unlock it first.
+        if self.locked {
+            if let Err(err) = self.unlock_file() {
+                tracing::error!("failed to unlock a file of an extension VFS: {err}");
+            }
+        }
+    }
+}
+
+impl File for VfsModFile {
     fn lock_file(&self, exclusive: bool) -> Result<()> {
         let vfs = unsafe { &*self.vfs };
-        let result = unsafe { (vfs.lock)(self.file, exclusive) };
-        if result.is_ok() {
-            return Err(LimboError::ExtensionError(result.to_string()));
-        }
-        Ok(())
+        lock_result(unsafe { (vfs.lock)(self.file, exclusive) })
     }
 
     fn unlock_file(&self) -> Result<()> {
@@ -112,11 +144,7 @@ impl File for VfsFileImpl {
             return Err(LimboError::ExtensionError("VFS is null".to_string()));
         }
         let vfs = unsafe { &*self.vfs };
-        let result = unsafe { (vfs.unlock)(self.file) };
-        if result.is_ok() {
-            return Err(LimboError::ExtensionError(result.to_string()));
-        }
-        Ok(())
+        lock_result(unsafe { (vfs.unlock)(self.file) })
     }
 
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
@@ -204,6 +232,14 @@ impl File for VfsFileImpl {
             return Err(LimboError::ExtensionError("truncate failed".to_string()));
         }
         Ok(c)
+    }
+}
+
+fn lock_result(result: ResultCode) -> Result<()> {
+    match result {
+        ResultCode::OK => Ok(()),
+        ResultCode::Busy => Err(LimboError::Busy),
+        _ => Err(LimboError::ExtensionError(result.to_string())),
     }
 }
 

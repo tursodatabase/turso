@@ -37,12 +37,21 @@ pub trait VfsExtension: Default + Send + Sync {
 }
 
 pub trait VfsFile: Send + Sync {
-    fn lock(&mut self, _exclusive: bool) -> ExtResult<()> {
-        Ok(())
-    }
-    fn unlock(&self) -> ExtResult<()> {
-        Ok(())
-    }
+    /// Lock the file so that no other process can open it for writing.
+    ///
+    /// Turso calls this each time it opens a file for writing through the VFS: the database,
+    /// the WAL, the MVCC log, and the temporary files of sorts, hash joins and `VACUUM`. The
+    /// lock lasts until `unlock` or `close`.
+    ///
+    /// Do not wait for the lock. If another process holds it, return `ResultCode::Busy`, and
+    /// the open fails with a busy error. Turso can open the same file more than once in one
+    /// process, and all of these opens must get the lock.
+    ///
+    /// If this returns `Ok` without a lock, two processes can write the same database and lose
+    /// committed rows. Do that only if no other process can open the file.
+    fn lock(&mut self, exclusive: bool) -> ExtResult<()>;
+    /// Release the lock. Turso calls this before `close`, and only if `lock` returned `Ok`.
+    fn unlock(&self) -> ExtResult<()>;
     fn read(&mut self, buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()>;
     fn write(&mut self, buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()>;
     fn sync(&self, cb: Callback) -> ExtResult<()>;

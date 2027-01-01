@@ -392,6 +392,14 @@ impl VfsExtension for TestFS {
 
 #[cfg(not(target_family = "wasm"))]
 impl VfsFile for TestFile {
+    // The tests open the database from one process at a time, so this VFS does not lock.
+    fn lock(&mut self, _exclusive: bool) -> ExtResult<()> {
+        Ok(())
+    }
+
+    fn unlock(&self) -> ExtResult<()> {
+        Ok(())
+    }
     fn read(&mut self, mut buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
         log::debug!(
             "reading file with testing VFS: bytes: {} offset: {}",
