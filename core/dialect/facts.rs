@@ -81,6 +81,10 @@ pub struct NameFacts {
 /// What the clauses of a SELECT and its subqueries do.
 #[derive(Debug, Clone, Copy)]
 pub struct QueryFacts {
+    /// Whether equal scalar subqueries in one clause share an aggregate
+    /// rewrite. Finding them keeps a copy of each subquery's syntax tree.
+    pub reuse_equal_scalar_subquery_aggregate_rewrites: bool,
+
     /// What a term of the ORDER BY of a compound SELECT can be.
     /// Example: `SELECT 1 AS a UNION SELECT 2 AS b ORDER BY b` works in SQLite. PostgreSQL
     /// fails with 42703, because only the first SELECT names the columns.
@@ -290,6 +294,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         checks_window_clause: false,
     },
     queries: QueryFacts {
+        reuse_equal_scalar_subquery_aggregate_rewrites: true,
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,

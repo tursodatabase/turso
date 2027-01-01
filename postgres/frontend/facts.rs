@@ -23,6 +23,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         checks_window_clause: true,
     },
     queries: QueryFacts {
+        reuse_equal_scalar_subquery_aggregate_rewrites: false,
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
         having_or_sort_aggregate_makes_query_grouped: true,
         limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,

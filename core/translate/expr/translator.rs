@@ -104,6 +104,7 @@ pub fn translate_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    let _stack = crate::stack::check_depth()?;
     let mut constant_span = None;
     let mut run_once = None;
     if expr.is_constant(resolver) {

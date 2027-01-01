@@ -116,6 +116,7 @@ use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
 pub use translate::emitter::TransactionMode;
+pub use turso_ast::stack::LIMIT_EXCEEDED as STACK_DEPTH_LIMIT_EXCEEDED;
 use turso_macros::AtomicEnum;
 
 pub use crate::ast::EqpFormat;

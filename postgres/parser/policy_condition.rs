@@ -15,7 +15,7 @@ use crate::ParseError;
 /// table, and without the table's name the text stays valid after the
 /// table is renamed. A condition that does not read back as the same expression is refused.
 pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> {
-    let mut condition = condition.clone();
+    let mut condition = crate::copy_parse_tree(condition)?;
     for_each_node(&mut condition, &mut |node| {
         if let NodeEnum::ColumnRef(column) = node {
             let names_a_column = matches!(
@@ -27,9 +27,9 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
             }
         }
     })?;
-    let text = deparse_expr(&condition)?;
     let translator = PostgreSQLTranslator::new();
     let written = translator.translate_expr(&condition)?;
+    let text = deparse_expr_owned(condition)?;
     let read_back = translator.translate_function_body(&format!("SELECT {text}"));
     if read_back.ok() != Some(written) {
         return Err(ParseError::not_supported(
@@ -143,12 +143,16 @@ fn boxed(node: &mut Option<Box<Node>>) -> impl Iterator<Item = &mut Node> {
 
 /// The text pg_query prints for `expr`.
 pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
+    deparse_expr_owned(crate::copy_parse_tree(expr)?)
+}
+
+fn deparse_expr_owned(expr: Node) -> Result<String, ParseError> {
     use pg_query::protobuf::{LimitOption, ResTarget, SetOperation};
 
     let select = NodeEnum::SelectStmt(Box::new(SelectStmt {
         target_list: vec![Node {
             node: Some(NodeEnum::ResTarget(Box::new(ResTarget {
-                val: Some(Box::new(expr.clone())),
+                val: Some(Box::new(expr)),
                 ..Default::default()
             }))),
         }],
@@ -156,8 +160,7 @@ pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         limit_option: LimitOption::Default as i32,
         ..Default::default()
     }));
-    let sql = select
-        .deparse(pg_query::DeparseOptions::default())
+    let sql = crate::deparse_statement(select)
         // pg_query fails to deparse only a node that it does not support.
         .map_err(|e| {
             ParseError::sqlstate(
