@@ -3319,10 +3319,42 @@ mod typing {
                 volatility: function.map_or(FunctionVolatility::Immutable, |function| {
                     function.volatility
                 }),
-                leakproof: false,
                 result: DialectType::plain(function.map_or(TypeId(0), |function| function.result)),
                 // The test dialect has no function of a sequence.
                 sequence: None,
+            }
+        }
+
+        // Each function of the test dialect can fail.
+        fn node_properties(&self, node: &Typed) -> NodeProperties {
+            let volatility = |function: &FunctionId| self.function_info(*function).volatility;
+            let mut volatilities: Vec<_> = node.functions().iter().map(volatility).collect();
+            if let Typed::CoerceViaIo { source, ty, .. } = node {
+                let io = self.io_coercion(*source, *ty);
+                volatilities.extend([io.output, io.input].iter().map(volatility));
+            }
+            NodeProperties {
+                volatility: if matches!(node, Typed::SqlValueFunction { .. }) {
+                    FunctionVolatility::Stable
+                } else {
+                    volatilities
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(FunctionVolatility::Immutable)
+                },
+                can_fail: !volatilities.is_empty()
+                    || matches!(
+                        node,
+                        Typed::ArrayCoerce { .. }
+                            | Typed::CoerceToDomain { .. }
+                            | Typed::Array {
+                                multidims: true,
+                                ..
+                            }
+                            | Typed::ArraySubLink { .. }
+                            | Typed::InlinableCall { .. }
+                    ),
             }
         }
 

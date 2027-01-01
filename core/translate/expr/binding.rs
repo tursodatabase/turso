@@ -1485,7 +1485,7 @@ fn wrap_as_inlinable_call(
                 typing,
             )?;
         }
-        if typed_node_volatility(typed, typer) == crate::dialect::FunctionVolatility::Volatile {
+        if typer.node_properties(typed).volatility == crate::dialect::FunctionVolatility::Volatile {
             typing.count_volatile_call();
         }
         return Ok(());

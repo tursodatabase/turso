@@ -61,8 +61,8 @@ pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DialectWindowFunc, DomainCheck, DomainConstraints, ExprClauseKind,
     FunctionProperties, FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch,
-    OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy,
-    UnifyKind,
+    NodeProperties, OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody,
+    StatementTyper, Strategy, UnifyKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};

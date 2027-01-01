@@ -18,8 +18,8 @@ use crate::{ast, Result};
 
 pub use ast::typed::{
     AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
-    FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
-    ResultListUse, SequenceFunction, Strategy, UnifyKind,
+    FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, NodeProperties,
+    OperatorFamily, ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
@@ -64,6 +64,11 @@ pub trait DialectTyper {
     /// The properties of a function that the planner needs.
     /// Example: `random()` is volatile, so the planner must not compute it once and reuse it.
     fn function_info(&self, function: ast::FunctionId) -> FunctionProperties;
+
+    /// Whether a typed node can fail, and whether it gives the same value each time.
+    /// It says nothing about the sub-expressions of `node`, which core asks about separately.
+    /// Example: `a / b` can fail, and `a < b` cannot.
+    fn node_properties(&self, node: &ast::Typed) -> NodeProperties;
 
     /// The schema to write in front of a function name when core stores an expression as SQL
     /// text. Stored SQL is parsed later with an empty search path.
