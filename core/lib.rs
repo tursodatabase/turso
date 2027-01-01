@@ -53,6 +53,11 @@ pub(crate) mod thread;
 
 mod assert;
 pub mod attach;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next commit gives the module to ANALYZE")
+)]
+mod column_stats;
 pub mod connection;
 mod connection_hooks;
 mod database;
