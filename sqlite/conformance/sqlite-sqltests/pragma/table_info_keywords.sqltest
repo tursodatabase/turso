@@ -1,0 +1,36 @@
+@database :memory:
+
+test pragma-table-info-accepts-unquoted-keywords {
+    CREATE TABLE "default"(a);
+    CREATE TABLE "delete"(b);
+    CREATE TABLE "on"(c);
+    PRAGMA table_info(default);
+    PRAGMA table_info(delete);
+    PRAGMA table_info(on);
+}
+expect {
+    0|a||0||0
+    0|b||0||0
+    0|c||0||0
+}
+
+test pragma-schema-queries-accept-unquoted-keywords {
+    CREATE TABLE "default"(id INTEGER PRIMARY KEY);
+    CREATE TABLE "on"(x REFERENCES "default"(id));
+    CREATE INDEX "delete" ON "on"(x);
+    PRAGMA table_xinfo = ON;
+    PRAGMA table_list(on);
+    PRAGMA index_list(on);
+    PRAGMA index_info(delete);
+    PRAGMA index_xinfo(delete);
+    PRAGMA foreign_key_list(on);
+}
+expect {
+    0|x||0||0|0
+    main|on|table|1|0|0
+    0|delete|0|c|0
+    0|0|x
+    0|0|x|0|BINARY|1
+    1|-1||0|BINARY|0
+    0|0|default|x|id|NO ACTION|NO ACTION|NONE
+}
