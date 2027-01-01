@@ -322,12 +322,10 @@ impl Findings {
 
     /// Write `findings/<id>.sql` for each finding and `findings.json` for
     /// all of them into `dir`. `known` marks the findings that are known
-    /// failures.
+    /// failures. The scripts that are in `dir/findings` stay: `loop` runs
+    /// many times, and its report names the findings of each run.
     pub fn write(&self, dir: &Path, known: &KnownFailures) -> Result<()> {
         let files = dir.join("findings");
-        if files.exists() {
-            std::fs::remove_dir_all(&files)?;
-        }
         std::fs::create_dir_all(&files)?;
         let mut report = Vec::new();
         for finding in &self.findings {
@@ -355,6 +353,15 @@ impl Findings {
         )?;
         Ok(())
     }
+}
+
+/// Delete the scripts that an earlier command wrote into `dir/findings`.
+pub fn remove_scripts(dir: &Path) -> Result<()> {
+    let files = dir.join("findings");
+    if files.exists() {
+        std::fs::remove_dir_all(&files)?;
+    }
+    Ok(())
 }
 
 impl Shrunk {
@@ -897,5 +904,21 @@ mod tests {
         assert_eq!(json[0]["shrunk"], "complete");
         assert_eq!(json[0]["known"], serde_json::Value::Null);
         assert_eq!(json[0]["origin"]["statement"], 4);
+
+        // The next run of a `loop` keeps the script of this run.
+        let mut next = Findings::new(Duration::from_secs(30), Duration::from_secs(60));
+        let next_id = record_with(
+            &mut next,
+            NeedsLab(&["length("]),
+            "SELECT length(a) FROM t",
+            1,
+        );
+        assert_ne!(next_id, id);
+        next.write(dir.path(), &KnownFailures::default()).unwrap();
+        for id in [&id, &next_id] {
+            assert!(dir.path().join(format!("findings/{id}.sql")).exists());
+        }
+        remove_scripts(dir.path()).unwrap();
+        assert!(!dir.path().join("findings").exists());
     }
 }

@@ -305,6 +305,8 @@ fn fuzzer_main() -> Result<()> {
 
     if matches!(args.command, None | Some(Commands::Loop { .. })) {
         refuse_stale_known_failures(&args)?;
+        // The scripts of the command before are not findings of this one.
+        differential_fuzzer::findings::remove_scripts(Path::new("simulator-output"))?;
     }
 
     match args.command {
