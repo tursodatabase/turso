@@ -55,10 +55,12 @@
 //! with the row order. This module does not.
 
 use std::hash::Hasher;
+use std::sync::OnceLock;
 
 use rapidhash::quality::RapidHasher;
 use rustc_hash::FxHashMap as HashMap;
 
+use crate::schema::{BTreeTable, Column};
 use crate::storage::sqlite3_ondisk::{read_varint, write_varint_to_vec};
 use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::types::{AsValueRef, ImmutableRecord, ImmutableRecordRef, Value, ValueRef};
@@ -108,15 +110,72 @@ const SAMPLE_SEED: u64 = 0x689e_962d_d094_4565;
 /// The seed of the hash of the values of the sketch.
 const SKETCH_HASH_SEED: u64 = 0x5eed_c01a_57a7_0001;
 
+/// The number of the format of the value that [ColumnStats::encode] makes.
+/// The row of `__turso_internal_stats` has this number in its column
+/// `format`. A reader uses a row only if it knows the number.
+pub(crate) const COLUMN_STATS_FORMAT: i64 = 1;
+
+/// The table that stores the statistics: one row for each column, with the
+/// name of the table in `tbl`, [KIND_COLUMN] in `kind`, the name of the
+/// column in `name`, [COLUMN_STATS_FORMAT] in `format` and the value of
+/// [ColumnStats::encode] in `stat`. The column `kind` leaves space for other
+/// statistics, for example of an index or of a group of columns.
+///
+/// The statistics are derived data. A reader uses a row only if it knows the
+/// shape of the table and the kind and the format of the row, and it ignores
+/// each other row with no error.
+pub(crate) const COLUMN_STATS_TABLE: &str = "__turso_internal_stats";
+
+/// The value of the column `kind` for the statistics of one column.
+pub(crate) const KIND_COLUMN: &str = "column";
+
+/// Whether `table` is [COLUMN_STATS_TABLE] with the columns that this version
+/// makes. A different tool, or a later version of Turso, can make a table
+/// with this name and other columns.
+pub(crate) fn has_known_shape(table: &BTreeTable) -> bool {
+    table.has_rowid
+        && table
+            .columns()
+            .iter()
+            .map(|column| column.name.as_str())
+            .eq(["tbl", "kind", "name", "format", "stat"])
+}
+
 /// How ANALYZE reads the values of one column.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ColumnSpec {
+#[turso_macros::keep_visibility("the instruction ColumnStatsInit of the public type Insn has it")]
+pub struct ColumnSpec {
     /// The collation of the column. Two values are the same value if the
     /// comparison of SQLite with this collation says so.
     pub(crate) collation: TextCollation,
     /// The affinity of the column. The scan gets the values after the
     /// affinity changed them.
     affinity: Affinity,
+}
+
+impl ColumnSpec {
+    /// How ANALYZE reads `column`, or `None` if the column gets no statistics:
+    ///
+    /// - A column of a typed dialect, whose comparisons are those of the type.
+    /// - A virtual generated column, which the table does not store.
+    /// - A column with a collation of an application or of a locale. The
+    ///   order of such a collation can change between two opens of the
+    ///   database, and then the stored histogram is not in order.
+    pub(crate) fn of(column: &Column) -> Option<Self> {
+        if column.value_type().is_some() || column.is_virtual_generated() {
+            return None;
+        }
+        let CollationSeq::Text(
+            collation @ (TextCollation::Binary | TextCollation::NoCase | TextCollation::Rtrim),
+        ) = column.collation()
+        else {
+            return None;
+        };
+        Some(Self {
+            collation,
+            affinity: column.affinity(),
+        })
+    }
 }
 
 /// The statistics of one column.
@@ -221,7 +280,7 @@ impl ColumnStats {
         Ok(out)
     }
 
-    /// The statistics of a stored value that [Self::encode] made.
+    /// The statistics of a stored value of the format [COLUMN_STATS_FORMAT].
     /// `None` if the bytes are not such a value, or if a number in it is not
     /// possible. The statistics are derived data, and the bytes can come from
     /// a different tool or from a damaged file, so the reader ignores such a
@@ -352,6 +411,141 @@ impl ColumnStats {
             histogram,
             min_max,
         })
+    }
+}
+
+/// What the instruction ColumnStatsInit has: the table that ANALYZE reads, and
+/// the name and the reading rules of each of its columns that get statistics.
+#[derive(Clone, Debug)]
+pub struct ColumnStatsScanSpec {
+    pub(crate) table: String,
+    pub(crate) columns: Vec<(String, ColumnSpec)>,
+}
+
+/// The column statistics of the table that a statement of ANALYZE reads: the
+/// state of the instructions ColumnStatsInit, ColumnStatsStep and
+/// ColumnStatsGet.
+pub(crate) struct ColumnStatsScan {
+    spec: ColumnStatsScanSpec,
+    state: ScanState,
+}
+
+enum ScanState {
+    /// The scan gets the rows of the table.
+    Rows(TableScan),
+    /// The stored value of each column, after the scan. `None` if the scan
+    /// got no row.
+    Values(Option<Vec<Vec<u8>>>),
+}
+
+/// The statistics of one column of a scan, as ANALYZE stores them.
+pub(crate) struct StoredValue<'a> {
+    pub(crate) table: &'a str,
+    pub(crate) column: &'a str,
+    /// The value of [ColumnStats::encode].
+    pub(crate) stat: &'a [u8],
+}
+
+impl ColumnStatsScan {
+    pub(crate) fn new(spec: &ColumnStatsScanSpec) -> Self {
+        let columns: Vec<ColumnSpec> = spec.columns.iter().map(|(_, column)| *column).collect();
+        Self {
+            spec: spec.clone(),
+            state: ScanState::Rows(TableScan::new(&columns)),
+        }
+    }
+
+    /// The number of columns of the scan.
+    pub(crate) fn column_count(&self) -> usize {
+        self.spec.columns.len()
+    }
+
+    /// Give the scan the next row of the table: one value for each column
+    /// of the scan, as SQL reads the column.
+    pub(crate) fn push_row<V: AsValueRef>(&mut self, values: &[V]) -> Result<()> {
+        let ScanState::Rows(scan) = &mut self.state else {
+            unreachable!("ColumnStatsStep comes before ColumnStatsGet");
+        };
+        scan.push_row(values)
+    }
+
+    /// The statistics of the column at `position` as ANALYZE stores them, or
+    /// `None` if the scan got no row. The first call after the scan makes
+    /// the statistics of each column.
+    pub(crate) fn stored_value(&mut self, position: usize) -> Result<Option<StoredValue<'_>>> {
+        if let ScanState::Rows(_) = self.state {
+            let ScanState::Rows(scan) = std::mem::replace(&mut self.state, ScanState::Values(None))
+            else {
+                unreachable!("the scan has rows");
+            };
+            if let Some(stats) = scan.finish()? {
+                let mut values = Vec::new();
+                values.try_reserve_exact(stats.len())?;
+                for column in &stats {
+                    values.push(column.encode()?);
+                }
+                self.state = ScanState::Values(Some(values));
+            }
+        }
+        let ScanState::Values(values) = &self.state else {
+            unreachable!("the scan has its values");
+        };
+        Ok(values.as_ref().map(|values| StoredValue {
+            table: &self.spec.table,
+            column: &self.spec.columns[position].0,
+            stat: &values[position],
+        }))
+    }
+}
+
+/// The stored statistics of one column, as the load of the statistics read
+/// them. The load keeps the bytes, and the first use decodes them, because a
+/// connection loads the statistics of each column of the database and uses
+/// those of a few columns.
+pub(crate) struct StoredColumnStats {
+    bytes: Box<[u8]>,
+    /// `None` inside for bytes that [ColumnStats::decode] refuses.
+    decoded: OnceLock<Option<ColumnStats>>,
+}
+
+impl StoredColumnStats {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        Self {
+            bytes: bytes.into(),
+            decoded: OnceLock::new(),
+        }
+    }
+
+    /// The statistics, if they are statistics of `column` as it is at this
+    /// time. `None` for a value that the reader refuses, and for a column
+    /// that has a different collation or affinity than at the time of
+    /// ANALYZE: the counts and the order of the values are those of the
+    /// comparison of that time.
+    pub(crate) fn get(&self, column: &Column) -> Option<&ColumnStats> {
+        let stats = self
+            .decoded
+            .get_or_init(|| ColumnStats::decode(&self.bytes))
+            .as_ref()?;
+        let spec = ColumnSpec::of(column)?;
+        (stats.collation == spec.collation && stats.affinity == spec.affinity).then_some(stats)
+    }
+}
+
+impl PartialEq for StoredColumnStats {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+// With `Eq`, two `Arc`s of the same value compare equal with no read of the
+// bytes.
+impl Eq for StoredColumnStats {}
+
+impl std::fmt::Debug for StoredColumnStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredColumnStats")
+            .field("bytes", &self.bytes.len())
+            .finish()
     }
 }
 

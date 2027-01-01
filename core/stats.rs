@@ -5,14 +5,19 @@ use rustc_hash::FxHashMap as HashMap;
 use smallvec::{smallvec, SmallVec};
 
 use crate::alloc::TursoVecExt;
+use crate::column_stats::{has_known_shape, ColumnStats, StoredColumnStats, COLUMN_STATS_TABLE};
 use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
-use crate::schema::Schema;
+use crate::schema::{Column, Schema};
 use crate::statement::StatementOrigin;
 use crate::types::IOResult;
 use crate::util::normalize_ident;
 use crate::{Connection, Result, Statement, TransactionState, Value};
 pub(crate) const STATS_TABLE: &str = "sqlite_stat1";
 const STATS_QUERY: &str = "SELECT tbl, idx, stat FROM sqlite_stat1";
+/// The rows of the column statistics that this version can read. A row of a
+/// different kind or format is one that a later version wrote.
+const COLUMN_STATS_QUERY: &str =
+    "SELECT tbl, name, stat FROM __turso_internal_stats WHERE kind = 'column' AND format = 1";
 
 /// Statistics produced by ANALYZE for a single index.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -61,12 +66,28 @@ impl TableStat {
     }
 }
 
+/// The stored statistics of the columns of the tables of the root namespace,
+/// by normalized table name and then by normalized column name.
+type ColumnStatsByTable = HashMap<String, HashMap<String, Arc<StoredColumnStats>>>;
+
 /// Container for ANALYZE statistics across the schema.
 #[derive(Clone, Debug)]
 pub struct AnalyzeStats {
     rules: &'static dyn IdentRules,
     /// Per-table statistics keyed by namespace and normalized table name.
     pub tables: HashMap<(NamespaceId, String), TableStat>,
+    /// The column statistics that ANALYZE with the option
+    /// `column_stats_full_scan` writes. They are shared: a copy of the
+    /// schema does not copy them, and a new connection takes them from the
+    /// schema of the database and does not read their table again. Each
+    /// statement that changes the table of the statistics changes this map
+    /// in the same way and changes the schema version, so that each other
+    /// connection gets the new schema.
+    column_stats: Arc<ColumnStatsByTable>,
+    /// `column_stats` has the rows of the table of the statistics. False for
+    /// a schema that was read from the database file and has not read that
+    /// table at this time.
+    column_stats_loaded: bool,
 }
 
 impl Default for AnalyzeStats {
@@ -78,6 +99,9 @@ impl Default for AnalyzeStats {
 impl PartialEq for AnalyzeStats {
     fn eq(&self, other: &Self) -> bool {
         self.tables == other.tables
+            && self.column_stats_loaded == other.column_stats_loaded
+            && (Arc::ptr_eq(&self.column_stats, &other.column_stats)
+                || self.column_stats == other.column_stats)
     }
 }
 
@@ -86,6 +110,8 @@ impl AnalyzeStats {
         Self {
             rules,
             tables: HashMap::default(),
+            column_stats: Arc::default(),
+            column_stats_loaded: false,
         }
     }
 
@@ -112,7 +138,106 @@ impl AnalyzeStats {
     /// Remove all statistics for a table.
     pub(crate) fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let table_name = normalize_ident(self.rules, table_name);
+        if namespace == NamespaceId::ROOT && self.column_stats.contains_key(&table_name) {
+            Arc::make_mut(&mut self.column_stats).remove(&table_name);
+        }
         self.tables.remove(&(namespace, table_name));
+    }
+
+    /// Remove the statistics that a statistics table stored, after a
+    /// statement dropped that table: the row counts and the index statistics
+    /// for `sqlite_stat1`, and the column statistics for the table of column
+    /// statistics. A different table name changes nothing.
+    pub(crate) fn remove_statistics_of_dropped_table(&mut self, table_name: &str) {
+        if table_name.eq_ignore_ascii_case(STATS_TABLE) {
+            self.tables.clear();
+        } else if table_name.eq_ignore_ascii_case(COLUMN_STATS_TABLE) {
+            self.column_stats = Arc::default();
+        }
+    }
+
+    /// The statistics of `column` of a table of the root namespace, if
+    /// ANALYZE collected them and they still apply to the column. They apply
+    /// only together with a row count of the table: the statistics have
+    /// parts of the rows, and the row count of `sqlite_stat1` is the number
+    /// that later runs of plain ANALYZE keep current.
+    pub(crate) fn column_stats(&self, table_name: &str, column: &Column) -> Option<&ColumnStats> {
+        if self.column_stats.is_empty() {
+            return None;
+        }
+        let table_name = normalize_ident(self.rules, table_name);
+        let columns = self.column_stats.get(&table_name)?;
+        self.tables
+            .get(&(NamespaceId::ROOT, table_name))?
+            .row_count?;
+        columns
+            .get(self.rules.key(column.name.as_str()).as_ref())?
+            .get(column)
+    }
+
+    /// Set the stored statistics of a column of a table of the root
+    /// namespace: the value that ANALYZE writes into the row of the column.
+    pub(crate) fn set_column_stats(&mut self, table_name: &str, column: &str, stat: &[u8]) {
+        let table_name = normalize_ident(self.rules, table_name);
+        let column = normalize_ident(self.rules, column);
+        Arc::make_mut(&mut self.column_stats)
+            .entry(table_name)
+            .or_default()
+            .insert(column, Arc::new(StoredColumnStats::new(stat)));
+    }
+
+    /// Remove the column statistics of a table of the root namespace.
+    pub(crate) fn remove_column_stats_of_table(&mut self, table_name: &str) {
+        let table_name = normalize_ident(self.rules, table_name);
+        if self.column_stats.contains_key(&table_name) {
+            Arc::make_mut(&mut self.column_stats).remove(&table_name);
+        }
+    }
+
+    /// Give the column statistics of the table `from` of the root namespace
+    /// to the name `to`.
+    pub(crate) fn rename_column_stats_of_table(&mut self, from: &str, to: &str) {
+        let from = normalize_ident(self.rules, from);
+        if !self.column_stats.contains_key(&from) {
+            return;
+        }
+        let to = normalize_ident(self.rules, to);
+        let column_stats = Arc::make_mut(&mut self.column_stats);
+        if let Some(columns) = column_stats.remove(&from) {
+            column_stats.insert(to, columns);
+        }
+    }
+
+    /// Remove the column statistics of one column of a table of the root
+    /// namespace.
+    pub(crate) fn remove_column(&mut self, table_name: &str, column: &str) {
+        self.change_column(table_name, column, None);
+    }
+
+    /// Give the column statistics of the column `from` of a table of the
+    /// root namespace to the name `to`.
+    pub(crate) fn rename_column(&mut self, table_name: &str, from: &str, to: &str) {
+        self.change_column(table_name, from, Some(to));
+    }
+
+    /// Remove the statistics of `column`, and give them to the name
+    /// `new_name` if there is one.
+    fn change_column(&mut self, table_name: &str, column: &str, new_name: Option<&str>) {
+        let table_name = normalize_ident(self.rules, table_name);
+        let column = normalize_ident(self.rules, column);
+        if !self
+            .column_stats
+            .get(&table_name)
+            .is_some_and(|columns| columns.contains_key(&column))
+        {
+            return;
+        }
+        let Some(columns) = Arc::make_mut(&mut self.column_stats).get_mut(&table_name) else {
+            return;
+        };
+        if let (Some(stats), Some(new_name)) = (columns.remove(&column), new_name) {
+            columns.insert(normalize_ident(self.rules, new_name), stats);
+        }
     }
 
     /// Remove statistics for a specific index on a table.
@@ -171,11 +296,30 @@ pub(crate) fn refresh_analyze_stats(conn: &Arc<Connection>) {
 pub(crate) enum RefreshAnalyzeStatsState {
     #[default]
     Start,
+    /// As `Start`, for the refresh after ANALYZE: read the table of the
+    /// column statistics also when the schema has its rows. ANALYZE changes
+    /// the statistics in memory as it writes them, so this read finds the
+    /// same statistics. It is a check that costs little after ANALYZE.
+    StartAfterAnalyze,
     Running {
         stmt: Box<Statement>,
         schema_snapshot: Arc<Schema>,
         stats: AnalyzeStats,
+        /// The table that `stmt` reads.
+        source: StatsSource,
+        /// Read the table of the column statistics also when
+        /// `schema_snapshot` has its rows.
+        reads_column_stats: bool,
     },
+}
+
+/// A table from which the refresh reads statistics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatsSource {
+    SqliteStat1,
+    /// The table of the column statistics. The refresh reads it after
+    /// `sqlite_stat1`.
+    ColumnStats,
 }
 
 /// Non-blocking variant of [`refresh_analyze_stats`]: best-effort refresh of
@@ -207,7 +351,8 @@ fn refresh_analyze_stats_nonblock_inner(
 ) -> IOResultOr<()> {
     loop {
         match st {
-            RefreshAnalyzeStatsState::Start => {
+            RefreshAnalyzeStatsState::Start | RefreshAnalyzeStatsState::StartAfterAnalyze => {
+                let reads_column_stats = matches!(st, RefreshAnalyzeStatsState::StartAfterAnalyze);
                 if !conn.is_db_initialized() || conn.is_nested_stmt() {
                     return Ok(IOResult::Done(()));
                 }
@@ -236,17 +381,46 @@ fn refresh_analyze_stats_nonblock_inner(
                     stmt: Box::new(stmt),
                     schema_snapshot,
                     stats: AnalyzeStats::new(conn.ident_rules()),
+                    source: StatsSource::SqliteStat1,
+                    reads_column_stats,
                 };
             }
             RefreshAnalyzeStatsState::Running {
                 stmt,
                 schema_snapshot,
                 stats,
+                source,
+                reads_column_stats,
             } => {
-                let scan = load_sqlite_stat1_rows_nonblock(stmt, schema_snapshot, stats);
+                let scan = load_stats_rows_nonblock(stmt, schema_snapshot, stats, *source);
                 match scan {
                     Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                     Ok(IOResult::Done(())) => {
+                        let loaded = &schema_snapshot.analyze_stats;
+                        if *source == StatsSource::ColumnStats {
+                            stats.column_stats_loaded = true;
+                        } else if loaded.column_stats_loaded && !*reads_column_stats {
+                            // The schema has the rows of the table. A new
+                            // connection gets here with the schema of the
+                            // database, and does not read the table again.
+                            stats.column_stats = loaded.column_stats.clone();
+                            stats.column_stats_loaded = true;
+                        } else {
+                            match prepare_column_stats_query(conn, schema_snapshot) {
+                                Ok(Some(column_stats_stmt)) => {
+                                    **stmt = column_stats_stmt;
+                                    *source = StatsSource::ColumnStats;
+                                    continue;
+                                }
+                                // No table: the empty map is the complete load.
+                                Ok(None) => stats.column_stats_loaded = true,
+                                // The refresh is best-effort. The next
+                                // refresh reads the table.
+                                Err(e) => tracing::warn!(
+                                    "Failed to prepare the column statistics query: {e}"
+                                ),
+                            }
+                        }
                         let stats = std::mem::take(stats);
                         // Drop the statement and `schema_snapshot` before
                         // installing so a solely-owned connection schema (for
@@ -341,17 +515,66 @@ fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<
     Ok(())
 }
 
+/// The statement that reads the column statistics. `None` if the database
+/// has no table of column statistics, or if the table does not have the
+/// columns that this version makes.
+fn prepare_column_stats_query(
+    conn: &Arc<Connection>,
+    schema: &Schema,
+) -> Result<Option<Statement>> {
+    let has_table = schema
+        .get_btree_table(NamespaceId::ROOT, COLUMN_STATS_TABLE)
+        .is_some_and(|table| has_known_shape(&table));
+    if !has_table {
+        return Ok(None);
+    }
+    let mut stmt =
+        conn.prepare_with_origin(COLUMN_STATS_QUERY, StatementOrigin::EngineMetadataRead)?;
+    stmt.set_mv_tx(conn.get_mv_tx());
+    Ok(Some(stmt))
+}
+
 /// Non-blocking row scan shared by [`refresh_analyze_stats_nonblock`]. Steps the
-/// prepared `sqlite_stat1` statement, accumulating into `stats`.
-fn load_sqlite_stat1_rows_nonblock(
+/// prepared statement on the table `source`, accumulating into `stats`.
+fn load_stats_rows_nonblock(
     stmt: &mut Statement,
     schema: &Schema,
     stats: &mut AnalyzeStats,
+    source: StatsSource,
 ) -> crate::types::IOResultOr<()> {
-    crate::return_if_io!(
-        stmt.run_with_row_callback_nonblock(|row| { load_sqlite_stat1_row(row, schema, stats) })
-    );
+    crate::return_if_io!(stmt.run_with_row_callback_nonblock(|row| match source {
+        StatsSource::SqliteStat1 => load_sqlite_stat1_row(row, schema, stats),
+        StatsSource::ColumnStats => load_column_stats_row(row, schema, stats),
+    }));
     Ok(crate::types::IOResult::Done(()))
+}
+
+/// Apply a row of the table of column statistics to the accumulating
+/// [`AnalyzeStats`]. The statistics are derived data, and a different tool
+/// can change the tables with no change to the rows. So a row that does not
+/// apply is ignored with no error: a row with a value of a wrong type, and a
+/// row of a table or of a column that the main database does not have. The
+/// first use of the statistics of a column does the other checks.
+fn load_column_stats_row(
+    row: &crate::vdbe::Row,
+    schema: &Schema,
+    stats: &mut AnalyzeStats,
+) -> Result<()> {
+    let (Value::Text(table_name), Value::Text(column_name), Value::Blob(stat)) = (
+        row.get::<&Value>(0)?,
+        row.get::<&Value>(1)?,
+        row.get::<&Value>(2)?,
+    ) else {
+        return Ok(());
+    };
+    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, table_name.as_str()) else {
+        return Ok(());
+    };
+    if table.get_column(column_name.as_str()).is_none() {
+        return Ok(());
+    }
+    stats.set_column_stats(table_name.as_str(), column_name.as_str(), stat);
+    Ok(())
 }
 
 /// Apply a single `sqlite_stat1` row to the accumulating [`AnalyzeStats`].

@@ -17,6 +17,7 @@ use crate::sync::{
     },
     Arc, Mutex, RwLock,
 };
+use crate::translate::analyze::AnalyzeOption;
 use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
@@ -55,6 +56,7 @@ use std::fmt::Display;
 use std::ops::Deref;
 #[cfg(feature = "simulator")]
 use std::path::Path;
+use strum::IntoEnumIterator;
 #[cfg(not(target_family = "wasm"))]
 use tempfile::TempDir;
 use tracing::{instrument, Level};
@@ -618,6 +620,7 @@ pub(crate) enum CompiledSetting {
     ShortColumnNames,
     TriggersEnabled,
     WritesStoredValues,
+    AnalyzeColumnStatsFullScan,
 }
 
 /// The MVCC transaction of each attached database, by database id.
@@ -712,6 +715,10 @@ pub struct Connection {
     vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
     dml_require_where: CompiledFlag,
+    /// The option `column_stats_full_scan` of PRAGMA analyze_options: when
+    /// on, ANALYZE also reads each row of each table and collects the
+    /// statistics of each column.
+    analyze_column_stats_full_scan: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
     count_changes: CompiledFlag,
@@ -1017,6 +1024,7 @@ impl Connection {
             tx_read_only: CompiledFlag::new(false),
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: CompiledFlag::new(false),
+            analyze_column_stats_full_scan: CompiledFlag::new(false),
             count_changes: CompiledFlag::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
             dqs_dml: CompiledFlag::new(true),
@@ -4200,6 +4208,26 @@ impl Connection {
         program.emit_insn(Insn::Expire);
     }
 
+    /// Whether `PRAGMA analyze_options` has `option`.
+    pub(crate) fn analyze_option(&self, option: AnalyzeOption) -> bool {
+        self.compiled_flag(option.setting()).get()
+    }
+
+    /// Set the list of `PRAGMA analyze_options` to `options`. An option that
+    /// is not in `options` goes off. Like `set_pragma_flag`, the statements
+    /// that are already prepared keep their programs until the PRAGMA runs
+    /// `Expire`.
+    pub(crate) fn set_analyze_options(
+        &self,
+        program: &mut ProgramBuilder,
+        options: &[AnalyzeOption],
+    ) {
+        for option in AnalyzeOption::iter() {
+            self.store_setting(option.setting(), options.contains(&option));
+        }
+        program.emit_insn(Insn::Expire);
+    }
+
     /// Store a compiled flag and do the side effects of its new value.
     /// Returns whether the value changed.
     fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
@@ -4227,6 +4255,7 @@ impl Connection {
             CompiledSetting::ShortColumnNames => &self.short_column_names,
             CompiledSetting::TriggersEnabled => &self.triggers_enabled,
             CompiledSetting::WritesStoredValues => &self.writes_stored_values,
+            CompiledSetting::AnalyzeColumnStatsFullScan => &self.analyze_column_stats_full_scan,
         }
     }
 
