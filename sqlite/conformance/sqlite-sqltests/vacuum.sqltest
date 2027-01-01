@@ -115,3 +115,19 @@ test vacuum-reloads-cleared-sqlite-stat1 {
 expect pattern {
     SEARCH t USING INDEX ia \(a=\?\)
 }
+
+# VACUUM copies the stored values, and each value keeps the type of its own column, also when the
+# primary key is not the first column.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test vacuum-keeps-types-of-without-rowid-table {
+    CREATE TABLE t(b TEXT, id INTEGER PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES ('5', 2), ('6', 10);
+    VACUUM;
+    PRAGMA integrity_check;
+    SELECT quote(b), quote(id) FROM t;
+}
+expect {
+    ok
+    '5'|2
+    '6'|10
+}

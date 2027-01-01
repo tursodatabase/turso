@@ -489,6 +489,23 @@ pub enum KnownGap {
     /// transaction is open, and no ON CONFLICT clause in a trigger body.
     /// Delete the gap when the bundled SQLite is 3.54 or later.
     UpsertKeepsEarlierRowsAfterErrorInBundledSqlite,
+    /// No issue needed: when a rowid conflict runs a DO UPDATE, SQLite before
+    /// 3.55, which rusqlite bundles in this workspace, never converts the new
+    /// row to its column types, unless a CHECK constraint or a generated
+    /// column reads the row first. SQLite 3.55 and Turso convert the row
+    /// before the conflict, because the DO UPDATE reads it as `excluded`. So
+    /// after `CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER) STRICT; INSERT
+    /// INTO t VALUES (1, 1);`, `INSERT INTO t VALUES (1, 'x') ON CONFLICT (a)
+    /// DO UPDATE SET b = 7;` updates the row in the bundled SQLite, and fails
+    /// with a type error in SQLite 3.55 and Turso. In a table that is not
+    /// STRICT, only an expression on `excluded` shows it, such as
+    /// `typeof(excluded.b)`, and the generator writes only `excluded.b` as the
+    /// new value of `b`, and `excluded.b IS NULL`. Avoided by writing DO
+    /// NOTHING instead of DO UPDATE for an INTEGER PRIMARY KEY target of a
+    /// STRICT table when a value of the INSERT is not a literal that its
+    /// column accepts. Delete the gap when the bundled SQLite is 3.55 or
+    /// later.
+    RowidDoUpdateSkipsTypeCheckInBundledSqlite,
     /// No issue needed: a bug of the SQLite that rusqlite bundles in this
     /// workspace (3.50.2), fixed by SQLite check-in 5d9e5cddec (Git mirror
     /// 61974281e434) and in 3.54; SQLite 3.54 and Turso agree. When a
@@ -633,12 +650,6 @@ pub enum KnownGap {
     /// INDEX in another order after that index is gone. Avoided by not
     /// dropping such an index and by making such a new index non-unique.
     PermutedParentKeyIsMismatch,
-    /// #10744: in a STRICT table, Turso checks the column types of a row
-    /// before its INTEGER PRIMARY KEY conflict, so INSERT OR IGNORE of a
-    /// row whose key exists and whose other value has the wrong type fails
-    /// where SQLite skips the row. Avoided by not writing INSERT OR IGNORE
-    /// into STRICT tables.
-    StrictTypeCheckBeforeRowidConflict,
     /// #9851: Turso runs a subquery expression where SQLite does not run it.
     /// Turso runs an uncorrelated subquery one time before the loops of the
     /// outer query. SQLite runs it the first time that an expression reads
@@ -693,11 +704,11 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
+            | KnownGap::RowidDoUpdateSkipsTypeCheckInBundledSqlite
             | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
             | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
             | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
-            | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
             | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
@@ -742,11 +753,11 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
+            | KnownGap::RowidDoUpdateSkipsTypeCheckInBundledSqlite
             | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
             | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
             | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
-            | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,
         }
     }

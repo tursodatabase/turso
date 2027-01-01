@@ -770,13 +770,13 @@ fn insn_to_row(
             Insn::TypeCheck {
                 start_reg,
                 count,
-                check_generated,
+                columns,
                 ..
             } => (
                 "TypeCheck",
                 *start_reg as i64,
                 *count as i64,
-                *check_generated as i64,
+                *columns as i64,
                 Value::build_text(""),
                 0,
                 String::from(""),

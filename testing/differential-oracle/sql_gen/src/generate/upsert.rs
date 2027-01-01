@@ -6,7 +6,7 @@ use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::error::GenError;
 use crate::generate::foreign_key::{
-    generate_column_value, generate_plain_value, with_checked_type,
+    generate_column_value, generate_plain_value, passes_type_check, with_checked_type,
 };
 use crate::generate::stmt::sqlite_may_keep_orphan;
 use crate::generate::typed::stored_literal_table_key;
@@ -15,7 +15,7 @@ use crate::schema::{ColumnDef, Table};
 use crate::trace::Origin;
 use sql_gen_macros::trace_gen;
 
-/// Generate an `ON CONFLICT` clause for an INSERT of `rows` rows into
+/// Generate an `ON CONFLICT` clause for an INSERT of the rows `values` into
 /// `table` that sets `columns`. The conflict target is one of the table's
 /// keys. Returns `None` when the table has no key. While the policy avoids
 /// [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`], the action is DO
@@ -23,13 +23,17 @@ use sql_gen_macros::trace_gen;
 /// While the policy avoids
 /// [`KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`], it returns
 /// `None` instead of a DO UPDATE for two or more rows in a transaction.
+/// While the policy avoids
+/// [`KnownGap::RowidDoUpdateSkipsTypeCheckInBundledSqlite`], the action is DO
+/// NOTHING on a rowid conflict of a STRICT table when a value can fail its
+/// type check.
 #[trace_gen(Origin::Upsert)]
 pub(super) fn generate_upsert<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     table: &Table,
     columns: &[String],
-    rows: usize,
+    values: &[Vec<Expr>],
 ) -> Result<Option<UpsertClause>, GenError> {
     let policy = generator.policy();
     let config = &policy.insert_config;
@@ -53,9 +57,24 @@ pub(super) fn generate_upsert<C: Capabilities>(
         }));
     }
     let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
-    if policy.avoids(gap) && rows > 1 && ctx.transaction().is_open() {
+    if policy.avoids(gap) && values.len() > 1 && ctx.transaction().is_open() {
         ctx.record_avoided_gap(gap);
         return Ok(None);
+    }
+    let gap = KnownGap::RowidDoUpdateSkipsTypeCheckInBundledSqlite;
+    let targets_rowid = table
+        .rowid_alias()
+        .is_some_and(|rowid| target == [rowid.name.as_str()]);
+    if policy.avoids(gap)
+        && table.strict
+        && targets_rowid
+        && !rows_pass_type_checks(table, columns, values)
+    {
+        ctx.record_avoided_gap(gap);
+        return Ok(Some(UpsertClause {
+            target,
+            action: UpsertAction::Nothing,
+        }));
     }
     let picked = ctx.subsequence(&settable, 1..=config.upsert_max_set_clauses.max(1));
     // `excluded` holds values that passed the type checks of the columns.
@@ -86,6 +105,22 @@ pub(super) fn generate_upsert<C: Capabilities>(
         target,
         action: UpsertAction::Update { sets, where_clause },
     }))
+}
+
+/// Whether every value of the rows `values`, written to `columns` of `table`,
+/// always passes the type check of its column.
+fn rows_pass_type_checks(table: &Table, columns: &[String], values: &[Vec<Expr>]) -> bool {
+    values
+        .iter()
+        .flat_map(|row| columns.iter().zip(row))
+        .all(|(name, value)| {
+            let column = table
+                .columns
+                .iter()
+                .find(|column| &column.name == name)
+                .expect("an INSERT names only columns of its table");
+            passes_type_check(table, column, value)
+        })
 }
 
 /// A WHERE clause for `DO UPDATE`: a test of the existing row or of the

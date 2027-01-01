@@ -31,8 +31,8 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
   14    Column        1   0   7                       0  r[7]=a.k
   15    Column        1   1   9                       0  r[9]=a.v
   16    Add           9  10   8                       0  r[8]=r[9]+r[10]
-  17    Affinity      7   2   0                       0  r[7..9] = D, D
-  18    ColumnRange   1   0  11  2                    0  r[11..12]=a.k..v
+  17    ColumnRange   1   0  11  2                    0  r[11..12]=a.k..v
+  18    Affinity      7   2   0                       0  r[7..9] = D, D
   19    MakeRecord    7   2  13                       0  r[13]=mkrec(r[7..8])
   20    Insert        1  13   6  a                    0  intkey=r[6] data=r[13]
   21    ResetOnce    23   0   0                       0  clear once flags before 23

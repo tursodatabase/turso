@@ -7084,3 +7084,249 @@ expect {
     1|2|5|y
     2|3|7|x
 }
+
+# A STRICT table checks the types of its STORED generated columns with the
+# whole row, after the rowid conflict, so a row that the conflict skips can
+# hold a generated value of a wrong type.
+test gencol_strict_stored_type_check_after_rowid_conflict {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED) STRICT;
+    INSERT INTO t1(id, a) VALUES (1, '1');
+    INSERT OR IGNORE INTO t1(id, a) VALUES (1, 'x');
+    INSERT INTO t1(id, a) VALUES (1, 'x') ON CONFLICT (id) DO NOTHING;
+    SELECT * FROM t1;
+}
+expect {
+    1|1|1
+}
+
+@skip-if sqlite "SQLite only checks the types of STRICT generated columns with the whole row from 3.51; the CI runner binary is older"
+test gencol_strict_stored_type_check_after_do_update_rowid_conflict {
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED) STRICT;
+    INSERT INTO t2(id, a) VALUES (1, '1'), (2, '2');
+    INSERT INTO t2(id, a) VALUES (2, '2') ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x';
+}
+expect error {
+    UNIQUE constraint failed: t2.id
+}
+
+# The VIRTUAL generated columns are checked when they are computed, before
+# the rowid conflict and before the STORED generated columns.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_rowid_conflict {
+    CREATE TABLE t3(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    INSERT INTO t3(id, a) VALUES (1, '1'), (2, '2');
+    UPDATE OR IGNORE t3 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t3.h
+}
+
+# OR REPLACE puts the DEFAULT of a column in place of a NULL. The DEFAULT 7 of
+# the REAL column becomes 7.0 before the generated columns read it, so the
+# index and the STORED column hold '7.0'.
+test gencol_strict_update_or_replace_converts_default {
+    CREATE TABLE t4(a REAL NOT NULL DEFAULT 7, v TEXT AS (a), s TEXT AS (a) STORED) STRICT;
+    CREATE INDEX t4v ON t4(v);
+    INSERT INTO t4(a) VALUES (1);
+    UPDATE OR REPLACE t4 SET a = NULL;
+    SELECT quote(a), v, s FROM t4;
+    PRAGMA integrity_check;
+}
+expect {
+    7.0|7.0|7.0
+    ok
+}
+
+# A DEFAULT of a wrong type fails for its own column, before the generated
+# column that reads it.
+test gencol_strict_update_or_replace_checks_type_of_default {
+    CREATE TABLE t5(a INT NOT NULL DEFAULT 'x', v INT AS (a) NOT NULL) STRICT;
+    INSERT INTO t5(a) VALUES (1);
+    UPDATE OR REPLACE t5 SET a = NULL;
+}
+expect error {
+    cannot store TEXT value in INT column t5.a
+}
+
+# The NOT NULL checks of an UPDATE come after its BEFORE triggers, and so does
+# the conversion of the DEFAULT.
+test gencol_update_or_replace_converts_default_after_before_trigger {
+    CREATE TABLE t6(a REAL NOT NULL DEFAULT 7, v TEXT AS (a), s TEXT AS (a) STORED);
+    CREATE INDEX t6v ON t6(v);
+    CREATE TRIGGER t6bu BEFORE UPDATE ON t6 BEGIN SELECT 1; END;
+    INSERT INTO t6(a) VALUES (1);
+    UPDATE OR REPLACE t6 SET a = NULL;
+    SELECT quote(a), v, s FROM t6;
+    PRAGMA integrity_check;
+}
+expect {
+    7.0|7.0|7.0
+    ok
+}
+
+# A VIRTUAL generated column alone is also checked before the rowid conflict,
+# so a conflict does not skip its wrong type.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_only_virtual_type_check_before_insert_rowid_conflict {
+    CREATE TABLE t7(id INTEGER PRIMARY KEY, a TEXT, h INT AS (a)) STRICT;
+    INSERT INTO t7(id, a) VALUES (1, '1');
+    INSERT OR IGNORE INTO t7(id, a) VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INT column t7.h
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_only_virtual_type_check_before_update_rowid_conflict {
+    CREATE TABLE t8(id INTEGER PRIMARY KEY, a TEXT, h INT AS (a)) STRICT;
+    INSERT INTO t8(id, a) VALUES (1, '1'), (2, '2');
+    UPDATE OR IGNORE t8 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t8.h
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_only_virtual_type_check_before_do_update_rowid_conflict {
+    CREATE TABLE t9(id INTEGER PRIMARY KEY, a TEXT, h INT AS (a)) STRICT;
+    INSERT INTO t9(id, a) VALUES (1, '1'), (2, '2');
+    INSERT INTO t9(id, a) VALUES (2, '2') ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t9.h
+}
+
+# The types of the VIRTUAL generated columns are checked before the NOT NULL
+# constraints of the generated columns.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_generated_not_null {
+    CREATE TABLE t10(a ANY, b ANY, v INT AS (a), n INT AS (b) NOT NULL) STRICT;
+    INSERT OR IGNORE INTO t10(a, b) VALUES ('x', NULL);
+}
+expect error {
+    cannot store TEXT value in INT column t10.v
+}
+
+# BEFORE triggers do not change the order of the type checks: the VIRTUAL
+# generated columns come before the STORED ones.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_stored_with_before_insert_trigger {
+    CREATE TABLE t11(id INTEGER PRIMARY KEY, a ANY, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    CREATE TRIGGER t11_before BEFORE INSERT ON t11 BEGIN SELECT 1; END;
+    INSERT INTO t11(a) VALUES ('x');
+}
+expect error {
+    cannot store TEXT value in INT column t11.h
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_stored_with_before_update_trigger {
+    CREATE TABLE t12(id INTEGER PRIMARY KEY, a ANY, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    CREATE TRIGGER t12_before BEFORE UPDATE ON t12 BEGIN SELECT 1; END;
+    INSERT INTO t12(a) VALUES (1);
+    UPDATE t12 SET a = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t12.h
+}
+
+# Without a trigger and without a rowid conflict check, the VIRTUAL generated
+# columns are also checked before the STORED ones.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_stored {
+    CREATE TABLE t13(id INTEGER PRIMARY KEY, a ANY, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    INSERT INTO t13(a) VALUES ('x');
+}
+expect error {
+    cannot store TEXT value in INT column t13.h
+}
+
+# INSERT also converts a DEFAULT after all the NOT NULL checks. So a NOT NULL
+# constraint of a later column skips the row, or fails, before the type error of
+# the DEFAULT.
+test gencol_strict_insert_not_null_ignore_before_type_check_of_default {
+    CREATE TABLE t14(a INT NOT NULL ON CONFLICT REPLACE DEFAULT 'x', b INT NOT NULL ON CONFLICT IGNORE, g INT AS (b)) STRICT;
+    INSERT INTO t14(a, b) VALUES (NULL, NULL);
+    SELECT count(*) FROM t14;
+}
+expect {
+    0
+}
+
+test gencol_strict_insert_or_replace_not_null_before_type_check_of_default {
+    CREATE TABLE t15(a INT NOT NULL DEFAULT 'x', b INT NOT NULL, g INT AS (b)) STRICT;
+    INSERT OR REPLACE INTO t15(a, b) VALUES (NULL, NULL);
+}
+expect error {
+    NOT NULL constraint failed: t15.b
+}
+
+test gencol_strict_insert_converts_default_before_generated_columns {
+    CREATE TABLE t16(a INT NOT NULL ON CONFLICT REPLACE DEFAULT '5', b REAL NOT NULL ON CONFLICT REPLACE DEFAULT 7, g TEXT AS (a || b) STORED, h TEXT AS (b)) STRICT;
+    INSERT INTO t16(a, b) VALUES (NULL, NULL);
+    SELECT quote(a), quote(b), g, h FROM t16;
+}
+expect {
+    5|7.0|57.0|7.0
+}
+
+# The generated columns are computed before the NOT NULL checks, so an error in
+# one comes before a NOT NULL violation, and OR IGNORE does not hide it.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_insert_not_null {
+    CREATE TABLE t17(id INTEGER PRIMARY KEY, a INT NOT NULL, b ANY, g INT AS (b)) STRICT;
+    INSERT OR IGNORE INTO t17(id, a, b) VALUES (1, NULL, 'x');
+}
+expect error {
+    cannot store TEXT value in INT column t17.g
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_update_not_null {
+    CREATE TABLE t18(id INTEGER PRIMARY KEY, a INT NOT NULL, b ANY, g INT AS (b)) STRICT;
+    INSERT INTO t18(id, a, b) VALUES (1, 1, 1);
+    UPDATE OR IGNORE t18 SET a = NULL, b = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t18.g
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_do_update_not_null {
+    CREATE TABLE t19(id INTEGER PRIMARY KEY, a INT NOT NULL, b ANY, g INT AS (b)) STRICT;
+    INSERT INTO t19(id, a, b) VALUES (1, 1, 1);
+    INSERT INTO t19(id, a, b) VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET a = NULL, b = 'x';
+}
+expect error {
+    cannot store TEXT value in INT column t19.g
+}
+
+test gencol_insert_generated_column_error_before_not_null {
+    CREATE TABLE t20(id INTEGER PRIMARY KEY, a INT NOT NULL, b, g AS (abs(b)));
+    INSERT OR IGNORE INTO t20(id, a, b) VALUES (1, NULL, -9223372036854775808);
+}
+expect error {
+    integer overflow
+}
+
+test gencol_update_generated_column_error_before_not_null {
+    CREATE TABLE t21(id INTEGER PRIMARY KEY, a INT NOT NULL, b, g AS (abs(b)));
+    INSERT INTO t21(id, a, b) VALUES (1, 1, 1);
+    UPDATE OR IGNORE t21 SET a = NULL, b = -9223372036854775808;
+}
+expect error {
+    integer overflow
+}
+
+# The generated columns are computed again after a NOT NULL check puts a
+# DEFAULT in place of a NULL, so they read the DEFAULT.
+test gencol_recomputed_after_default_replaces_null {
+    CREATE TABLE t22(id INTEGER PRIMARY KEY, a REAL NOT NULL DEFAULT 5, g TEXT AS (a) STORED, h AS (a + 1) NOT NULL);
+    INSERT OR REPLACE INTO t22(id, a) VALUES (1, NULL), (2, 8);
+    UPDATE OR REPLACE t22 SET a = NULL WHERE id = 2;
+    SELECT id, quote(a), g, quote(h) FROM t22;
+}
+expect {
+    1|5.0|5.0|6.0
+    2|5.0|5.0|6.0
+}

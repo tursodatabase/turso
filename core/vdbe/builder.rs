@@ -1572,6 +1572,12 @@ impl ProgramBuilder {
         }
 
         match &insn {
+            // A value of a wrong type aborts the statement whatever its OR
+            // clause is, also after rows that OR IGNORE skipped (SQLite from
+            // 3.55).
+            Insn::TypeCheck { .. } => {
+                self.emitted_abort = true;
+            }
             Insn::Halt {
                 err_code, on_error, ..
             } if Self::halt_may_abort(*err_code, *on_error) => {
