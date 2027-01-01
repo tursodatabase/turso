@@ -2,11 +2,12 @@
 //! The connection must keep its locks until that request finishes. Otherwise another
 //! connection commits, and the late request overwrites or deletes the commit.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use turso_core::{
     CheckpointMode, ConnectOpts, Connection, Database, LimboError, MemoryIO, OpenFlags, Result,
-    SessionRole, StepResult, IO,
+    SessionRole, Statement, StepResult, IO,
 };
 use turso_sdk_kit::{
     rsapi::{TursoConnection, TursoDatabaseConfig},
@@ -88,6 +89,83 @@ fn journal_mode_change_keeps_later_commit() {
                 assert!(result.is_err(), "the pragma must report the failure");
             }
         }
+    }
+}
+
+/// `PRAGMA journal_mode = 'mvcc'` runs one checkpoint before it changes the mode and one
+/// when it prepares the MVCC store. A dropped statement can end it at each request, and a
+/// failed or refused request can end each checkpoint.
+#[test]
+fn unfinished_journal_mode_change_releases_locks() {
+    assert_locks_are_free_after("dropped statement", |io, stmt, requests| {
+        for _ in 0..=requests {
+            while io.pending_events().is_empty() {
+                if !matches!(stmt.step().unwrap(), StepResult::IO) {
+                    return false;
+                }
+            }
+            io.step().unwrap();
+        }
+        stmt.reset().unwrap();
+        true
+    });
+    for (file, kind) in [
+        ("-wal", QueuedIoOpKind::Truncate),
+        ("journal_mode.db", QueuedIoOpKind::Pwritev),
+    ] {
+        // The statement is not reset, because the locks must be free when it returns the error.
+        let run_until_error = |stmt: &mut Statement| loop {
+            match stmt.step() {
+                Ok(StepResult::IO) => stmt._io().step().unwrap(),
+                Ok(_) => return false,
+                Err(_) => return true,
+            }
+        };
+        assert_locks_are_free_after(&format!("failed {kind:?}"), |io, stmt, requests| {
+            io.fault_after(file, kind, requests);
+            run_until_error(stmt)
+        });
+        assert_locks_are_free_after(&format!("refused {kind:?}"), |io, stmt, requests| {
+            io.fail_submissions_after(file, kind, requests);
+            run_until_error(stmt)
+        });
+    }
+}
+
+/// Runs `interrupt` on a new database for 0, 1, 2, ... requests, until it returns false
+/// because the pragma finished. After each run, another connection must be able to write
+/// and to checkpoint, and a second attempt of the pragma must succeed.
+fn assert_locks_are_free_after(
+    name: &str,
+    interrupt: impl Fn(&QueuedIo, &mut Statement, usize) -> bool,
+) {
+    for requests in 0.. {
+        let case = format!("{name}, after {requests} requests");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal_mode.db");
+        let io = Arc::new(QueuedIo::new());
+        let db = open(io.clone(), path.to_str().unwrap());
+        let conn = connect(&db);
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+        if !interrupt(&io, &mut stmt, requests) {
+            assert!(requests > 1, "one checkpoint was not interrupted: {name}");
+            return;
+        }
+        io.clear_fault();
+
+        let writer = connect(&db);
+        writer.execute("INSERT INTO t VALUES (2)").expect(&case);
+        let busy: Vec<(i64, i64, i64)> = writer.exec_rows("PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(busy, [(0, 0, 0)], "{case}");
+        let rows: Vec<(i64,)> = writer.exec_rows("SELECT id FROM t ORDER BY id");
+        assert_eq!(rows, [(1,), (2,)], "{case}");
+        drop(stmt);
+        let mode: Vec<(String,)> = conn.exec_rows("PRAGMA journal_mode = 'mvcc'");
+        assert_eq!(mode, [("mvcc".to_string(),)], "{case}");
     }
 }
 
@@ -192,6 +270,53 @@ fn statement_is_refused_during_journal_mode_change() {
         drop(insert);
         conn.execute("INSERT INTO t VALUES (1)").unwrap();
         conn.execute("DELETE FROM t").unwrap();
+    }
+}
+
+/// `PRAGMA journal_mode = 'mvcc'` commits the MVCC metadata table and its first row in
+/// nested statements. A failed fsync of these commits must stop the process when
+/// `data_sync_retry` is off, as for every other commit. The other fsyncs of the WAL belong
+/// to checkpoints, which return the error.
+#[test]
+fn failed_wal_fsync_of_journal_mode_change_follows_data_sync_retry() {
+    for (data_sync_retry, expected_panics) in [(0, 2), (1, 0)] {
+        let mut panics = 0;
+        for syncs in 0.. {
+            let case = format!("data_sync_retry={data_sync_retry}, after {syncs} fsyncs");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal_mode.db");
+            let io = Arc::new(QueuedIo::new());
+            let db = open(io.clone(), path.to_str().unwrap());
+            let conn = connect(&db);
+            conn.execute(format!("PRAGMA data_sync_retry = {data_sync_retry}"))
+                .unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                .unwrap();
+
+            io.fault_after("-wal", QueuedIoOpKind::Sync, syncs);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                conn.execute("PRAGMA journal_mode = 'mvcc'")
+            }));
+            io.clear_fault();
+            match result {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => {
+                    let writer = connect(&db);
+                    writer.execute("INSERT INTO t VALUES (1)").expect(&case);
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        .expect(&case);
+                }
+                Err(panic) => {
+                    let message = panic.downcast_ref::<String>().expect(&case);
+                    assert!(
+                        message.contains("fsync error (data_sync_retry=off)"),
+                        "{case}: {message}"
+                    );
+                    panics += 1;
+                }
+            }
+        }
+        assert_eq!(panics, expected_panics, "data_sync_retry={data_sync_retry}");
     }
 }
 

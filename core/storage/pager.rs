@@ -5177,6 +5177,12 @@ impl Pager {
         }
     }
 
+    /// Checks the fsync of an unfinished commit. Call it before a nested statement that
+    /// runs the commit is dropped: a drop catches the panic of `data_sync_retry` off.
+    pub(crate) fn check_failed_commit_sync(&self) {
+        self.commit_info.write().take_failed_sync();
+    }
+
     /// True from the first step of a commit until it publishes its frames or fails.
     /// The commit writes its pages one batch at a time, to the frames after the last
     /// published frame. Other statements of the connection can run while it waits
