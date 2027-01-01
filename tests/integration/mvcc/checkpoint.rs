@@ -5009,6 +5009,7 @@ fn test_passive_checkpoint_preserves_late_dropped_root_tracking() {
 /// has a negative placeholder rootpage until that checkpoint publishes its real root.
 fn run_while_checkpoint_creating_t_is_paused(
     db: &MvccTestDbNoConn,
+    pause_at: CheckpointYieldPoint,
     create_sql: &[&str],
     during: impl FnOnce(),
 ) {
@@ -5041,7 +5042,7 @@ fn run_while_checkpoint_creating_t_is_paused(
     checkpoint_conn
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
-    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+    let injector = FixedYieldInjector::new([pause_at.point()]);
     checkpoint_conn.set_yield_injector(Some(injector.clone()));
     let mut checkpoint = checkpoint_conn
         .prepare("UPDATE anchor SET v = v WHERE id = 1")
@@ -5061,7 +5062,7 @@ fn run_while_checkpoint_creating_t_is_paused(
             other => panic!("unexpected checkpoint step: {other:?}"),
         }
     }
-    assert!(paused, "the checkpoint must pause before its pager commit");
+    assert!(paused, "the checkpoint must pause at {pause_at:?}");
 
     during();
 
@@ -5089,6 +5090,7 @@ fn test_followup_checkpoint_keeps_table_altered_during_checkpoint() {
     let alter = db.connect();
     run_while_checkpoint_creating_t_is_paused(
         &db,
+        CheckpointYieldPoint::BeforePagerCommit,
         &[
             "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
             "INSERT INTO t VALUES (1, 'before-alter')",
@@ -5128,6 +5130,7 @@ fn test_followup_checkpoint_keeps_index_rewritten_during_checkpoint() {
     let alter = db.connect();
     run_while_checkpoint_creating_t_is_paused(
         &db,
+        CheckpointYieldPoint::BeforePagerCommit,
         &[
             "CREATE TABLE x(a)",
             "DROP TABLE x",
@@ -5183,6 +5186,7 @@ fn test_followup_checkpoint_keeps_table_after_uncommitted_alter_during_checkpoin
         let alter = db.connect();
         run_while_checkpoint_creating_t_is_paused(
             &db,
+            CheckpointYieldPoint::BeforePagerCommit,
             &[
                 "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
                 "INSERT INTO t VALUES (1, 'kept')",
@@ -5227,6 +5231,7 @@ fn test_followup_checkpoint_frees_table_altered_during_checkpoint_then_dropped()
     let alter = db.connect();
     run_while_checkpoint_creating_t_is_paused(
         &db,
+        CheckpointYieldPoint::BeforePagerCommit,
         &[
             "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
             "INSERT INTO t VALUES (1, 'x')",
@@ -5253,6 +5258,51 @@ fn test_followup_checkpoint_frees_table_altered_during_checkpoint_then_dropped()
         Vec::<Vec<Value>>::new()
     );
     assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+/// Transactions commit after a passive checkpoint stages its header and before it publishes
+/// it. The checkpoint must not bring back the schema cookie, user_version and
+/// application_id from before these transactions.
+#[test]
+fn checkpoint_keeps_header_changes_committed_before_publish() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let writer = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        CheckpointYieldPoint::BeforePublishWindow,
+        &["CREATE TABLE t(x)", "INSERT INTO t VALUES (1)"],
+        || {
+            writer.execute("PRAGMA user_version = 5").unwrap();
+            writer.execute("PRAGMA application_id = 6").unwrap();
+            writer.execute("CREATE TABLE b(x)").unwrap();
+        },
+    );
+
+    let check = |conn: &Arc<Connection>, when: &str| {
+        for (query, value) in [
+            ("PRAGMA user_version", 5),
+            ("PRAGMA application_id", 6),
+            ("SELECT count(*) FROM t", 1),
+            ("SELECT count(*) FROM b", 0),
+        ] {
+            let found = get_rows(conn, query)[0][0].as_int();
+            assert_eq!(found, Some(value), "{when}: {query}");
+        }
+        assert_integrity_ok(conn);
+    };
+    for conn in [&writer, &db.connect()] {
+        check(conn, "after the checkpoint");
+    }
+    drop(writer);
+    db.restart();
+    let conn = db.connect();
+    check(&conn, "after recovery from the log");
+
+    // The next checkpoint writes the header to the database file.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+    db.restart();
+    check(&db.connect(), "after the next checkpoint");
 }
 
 #[test]
