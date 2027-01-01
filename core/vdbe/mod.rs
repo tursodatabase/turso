@@ -2315,11 +2315,6 @@ impl ProgramState {
             .or_default()
     }
 
-    /// Gets an existing bloom filter for the given cursor ID.
-    fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
-        self.bloom_filters.as_deref()?.get(&cursor_id)
-    }
-
     /// Gets a mutable reference to an existing bloom filter for the given cursor ID.
     fn get_bloom_filter_mut(&mut self, cursor_id: usize) -> Option<&mut BloomFilter> {
         self.bloom_filters.as_deref_mut()?.get_mut(&cursor_id)

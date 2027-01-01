@@ -28,6 +28,10 @@
 //! - nocase_join_200k_rows: 200,000 build rows with a NOCASE text key, 4 rows
 //!   for each key. The probe keys have other letter case, so each match
 //!   compares two keys under NOCASE, and each probe that matches reads 4 rows.
+//! - selective_join_20k_rows: 19,999 of the rows of `m`, chosen by the WHERE. Only
+//!   3% of the probe rows match. The planner expects a small build side, so the
+//!   join has a Bloom filter, which rejects most of the other probe rows before
+//!   they reach the hash table.
 //!
 //! The joins probe with the 200,000 rows of `p`. The first table in FROM is the
 //! build side, because there are no statistics. The database is in memory, so the
@@ -130,6 +134,13 @@ const CASES: &[Case] = &[
         query: "SELECT count(*), sum(n.v) FROM n JOIN p ON n.t = 'key_' || p.k",
         plan: &["HASH JOIN p", "SCAN n"],
         result: &[66664, 6666633324],
+        spills: Some(false),
+    },
+    Case {
+        name: "selective_join_20k_rows",
+        query: "SELECT count(*), sum(m.v) FROM m JOIN p ON p.k = m.k WHERE m.v < 140000",
+        plan: &["HASH JOIN p", "SCAN m"],
+        result: &[6666, 466643331],
         spills: Some(false),
     },
 ];
