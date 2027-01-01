@@ -179,6 +179,13 @@ reads the statistics of the two columns:
   lists give their rows exactly. A join of two columns with frequent values then gets a
   larger estimate than the average gives.
 
+For `GROUP BY`, the optimizer estimates the number of groups from the number of different
+values of the grouped columns. Two or more columns of one table give the product of their
+numbers, with a limit of one tenth of the rows of the table. A filter on the table keeps a
+part of the values. This estimate is the number of rows of a subquery with `GROUP BY` in a
+join. Without column statistics, the optimizer supposes 100 groups for each grouped column,
+or it reads the number from an index that starts with the grouped columns.
+
 The option `ignore_column_stats` of
 [`PRAGMA optimizer_options`](/docs/sql-reference/pragmas#optimizer_options) stops the use of
 the column statistics on a connection. Use it to compare the plan of a statement with and

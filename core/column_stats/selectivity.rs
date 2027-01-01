@@ -560,6 +560,79 @@ fn as_number(value: &Value) -> Option<f64> {
     }
 }
 
+/// The number of groups of a GROUP BY on columns of one table, with the
+/// filters of the table. Step 4 of estimate_num_groups(): "For Vars within a
+/// single source rel, we multiply together the numbers of values, clamp to
+/// the number of rows in the rel (divided by 10 if more than one Var), and
+/// then multiply by a factor based on the selectivity of the restriction
+/// clauses for that rel."
+///
+/// `distinct` has the number of different values of each grouped column of
+/// the table. `table_rows` is the number of rows of the table, and
+/// `rows_after_filters` is the estimate of the rows that pass its filters.
+pub(crate) fn groups_of_table(
+    distinct: impl IntoIterator<Item = f64>,
+    table_rows: f64,
+    rows_after_filters: f64,
+) -> f64 {
+    let (mut reldistinct, mut relmaxndistinct, mut relvarcount) = (1.0_f64, 1.0_f64, 0);
+    for distinct in distinct {
+        reldistinct *= distinct;
+        relmaxndistinct = relmaxndistinct.max(distinct);
+        relvarcount += 1;
+    }
+    // "Sanity check --- don't divide by zero if empty relation."
+    if table_rows <= 0.0 {
+        return 1.0;
+    }
+    // "Clamp to size of rel, or size of rel / 10 if multiple Vars. The fudge
+    // factor is because the Vars are probably correlated but we don't know
+    // by how much. We should never clamp to less than the largest ndistinct
+    // value for any of the Vars, though, since there will surely be at least
+    // that many groups."
+    let mut clamp = table_rows;
+    if relvarcount > 1 {
+        clamp *= 0.1;
+        if clamp < relmaxndistinct {
+            // "for sanity in case some ndistinct is too large:"
+            clamp = relmaxndistinct.min(table_rows);
+        }
+    }
+    reldistinct = reldistinct.min(clamp);
+    // "Update the estimate based on the restriction selectivity". "Given a
+    // table containing N rows with n distinct values in a uniform
+    // distribution, if we select p rows at random then the expected number
+    // of distinct values selected is" (Yao, "Approximating block accesses in
+    // database organizations", Communications of the ACM 20(4), 1977), and
+    // "as pointed out by Dell'Era, if i << N for all terms in the product,
+    // it can be approximated by n * (1 - ((N-p)/N)^(N/n))".
+    if reldistinct > 0.0 && rows_after_filters < table_rows {
+        reldistinct *=
+            1.0 - ((table_rows - rows_after_filters) / table_rows).powf(table_rows / reldistinct);
+    }
+    clamp_row_est(reldistinct)
+}
+
+/// The number of groups of a GROUP BY. Steps 1 and 5 of
+/// estimate_num_groups(): "Expressions yielding boolean are assumed to
+/// contribute two groups", and "If there are Vars from multiple rels, we
+/// repeat step 4 for each such rel, and multiply the results together."
+///
+/// `groups_of_tables` has [groups_of_table] of each table with a grouped
+/// column, `boolean_expressions` is the number of grouped expressions that
+/// give a truth value, and `input_rows` is the number of rows that the
+/// GROUP BY reads.
+pub(crate) fn groups_of_query(
+    groups_of_tables: impl IntoIterator<Item = f64>,
+    boolean_expressions: i32,
+    input_rows: f64,
+) -> f64 {
+    let numdistinct: f64 =
+        2.0_f64.powi(boolean_expressions) * groups_of_tables.into_iter().product::<f64>();
+    // "Round off", and "Guard against out-of-range answers".
+    numdistinct.ceil().min(clamp_row_est(input_rows)).max(1.0)
+}
+
 /// A number of rows as an estimate: a whole number that is 1 or more.
 /// clamp_row_est() of `src/backend/optimizer/path/costsize.c`.
 fn clamp_row_est(rows: f64) -> f64 {

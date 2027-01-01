@@ -279,6 +279,21 @@ The key gives no information in these cases, and its columns stay independent:
 - The values of its columns come from two or more other tables.
 - Constants give a value to a part of its columns, and another table gives a value to the other part.
 
+### Rows of a GROUP BY
+
+The rows of a grouped SELECT are the rows of a subquery or of a common table expression in the join of the outer statement.
+With statistics of each grouped column (`PRAGMA analyze_options`), the estimate is the rule of PostgreSQL (`estimate_num_groups` in `selfuncs.c`):
+
+- An expression with a truth value has two groups.
+- Each other expression counts its columns, and a column counts one time.
+- Of two columns of different tables that a WHERE term makes equal, only the column with fewer values counts.
+- The columns of one table give the product of their numbers of values.
+  With two or more columns, the product is at most one tenth of the rows of the table, and not less than the largest number of values.
+- The filters of the table keep a part of the values: `n * (1 - ((N - p) / N) ^ (N / n))` for `n` values, `N` rows and `p` rows after the filters (Yao, "Approximating block accesses in database organizations", Communications of the ACM 20(4), 1977, in the form that the PostgreSQL source gives).
+- The tables give the product of their numbers, which is at most the rows that the GROUP BY reads.
+
+Without statistics of a grouped column, the estimate is the number of an index that starts with the grouped columns, or 100 groups for each column.
+
 ## Observability
 
 Use `EXPLAIN QUERY PLAN FORMAT=JSON` to inspect the selected plan.

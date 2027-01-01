@@ -776,3 +776,55 @@ fn estimates_of_a_join_are_those_of_postgresql() {
         }
     }
 }
+
+/// One table of a GROUP BY: the numbers of different values of its grouped
+/// columns, its rows, and its rows after the filters.
+type GroupedTable = (&'static [f64], f64, f64);
+
+/// The estimate of PostgreSQL for the rows of an aggregate node: the
+/// statement, the tables with a grouped column, the number of grouped
+/// expressions with a truth value, the rows that the aggregate reads, and its
+/// rows in EXPLAIN. The tables `g1` (20,000 rows) and `g2` (6,000 rows) are
+/// in the notes of the statistics work. The numbers of values are those of
+/// `pg_stats`, and the rows after the filters are those of the scan nodes.
+#[rustfmt::skip]
+const POSTGRESQL_GROUP_ESTIMATES: &[(&str, &[GroupedTable], i32, f64, f64)] = &[
+    ("g1 GROUP BY a", &[(&[7.0], 20000.0, 20000.0)], 0, 20000.0, 7.0),
+    ("g1 GROUP BY b", &[(&[300.0], 20000.0, 20000.0)], 0, 20000.0, 300.0),
+    ("g1 GROUP BY c", &[(&[5000.0], 20000.0, 20000.0)], 0, 20000.0, 5000.0),
+    ("g1 GROUP BY d", &[(&[90.0], 20000.0, 20000.0)], 0, 20000.0, 90.0),
+    ("g1 GROUP BY id", &[(&[20000.0], 20000.0, 20000.0)], 0, 20000.0, 20000.0),
+    ("g1 GROUP BY a, b", &[(&[7.0, 300.0], 20000.0, 20000.0)], 0, 20000.0, 2000.0),
+    ("g1 GROUP BY b, c", &[(&[300.0, 5000.0], 20000.0, 20000.0)], 0, 20000.0, 5000.0),
+    ("g1 GROUP BY a, b, c", &[(&[7.0, 300.0, 5000.0], 20000.0, 20000.0)], 0, 20000.0, 5000.0),
+    ("g1 GROUP BY a, d", &[(&[7.0, 90.0], 20000.0, 20000.0)], 0, 20000.0, 630.0),
+    ("g1 WHERE id <= 2000 GROUP BY c", &[(&[5000.0], 20000.0, 2000.0)], 0, 2000.0, 1720.0),
+    ("g1 WHERE id <= 200 GROUP BY c", &[(&[5000.0], 20000.0, 200.0)], 0, 200.0, 197.0),
+    ("g1 WHERE id <= 100 GROUP BY b", &[(&[300.0], 20000.0, 100.0)], 0, 100.0, 85.0),
+    ("g1 WHERE id <= 5000 GROUP BY b, c", &[(&[300.0, 5000.0], 20000.0, 5000.0)], 0, 5000.0, 3418.0),
+    ("g1 WHERE id <= 50 GROUP BY a, b", &[(&[7.0, 300.0], 20000.0, 50.0)], 0, 50.0, 49.0),
+    ("g1 WHERE id <= 19000 GROUP BY c", &[(&[5000.0], 20000.0, 19000.0)], 0, 19000.0, 5000.0),
+    ("g1 GROUP BY b, b + 1", &[(&[300.0], 20000.0, 20000.0)], 0, 20000.0, 300.0),
+    ("g1 GROUP BY b + c", &[(&[300.0, 5000.0], 20000.0, 20000.0)], 0, 20000.0, 5000.0),
+    ("g1 GROUP BY a > 3", &[], 1, 20000.0, 2.0),
+    ("g1 GROUP BY a > 3, b", &[(&[300.0], 20000.0, 20000.0)], 1, 20000.0, 600.0),
+    ("g1 GROUP BY a > 3, b < 5", &[], 2, 20000.0, 4.0),
+    ("g1 JOIN g2 ON g2.g1_a = g1.a GROUP BY g1.b, g2.e", &[(&[300.0], 20000.0, 20000.0), (&[1200.0], 6000.0, 6000.0)], 0, 2400000.0, 360000.0),
+    ("g1 JOIN g2 ON g2.g1_a = g1.a WHERE g2.id <= 600 GROUP BY g1.a, g2.e", &[(&[7.0], 20000.0, 20000.0), (&[1200.0], 6000.0, 600.0)], 0, 240000.0, 3437.0),
+    ("g1 JOIN g2 ON g2.g1_a = g1.a GROUP BY g1.c, g2.e, g2.g1_a", &[(&[5000.0], 20000.0, 20000.0), (&[1200.0, 50.0], 6000.0, 6000.0)], 0, 2400000.0, 2400000.0),
+    ("g1 JOIN g2 ON g2.g1_a = g1.a GROUP BY g1.a, g2.e", &[(&[7.0], 20000.0, 20000.0), (&[1200.0], 6000.0, 6000.0)], 0, 2400000.0, 8400.0),
+    ("g1 JOIN g2 ON g2.g1_a = g1.a GROUP BY g1.d, g2.e", &[(&[90.0], 20000.0, 20000.0), (&[1200.0], 6000.0, 6000.0)], 0, 2400000.0, 108000.0),
+    ("g1 JOIN g2 ON g2.g1_a = g1.a WHERE g1.id <= 4000 AND g2.id <= 3000 GROUP BY g1.d, g2.e", &[(&[90.0], 20000.0, 4000.0), (&[1200.0], 6000.0, 3000.0)], 0, 240000.0, 104580.0),
+];
+
+#[test]
+fn estimates_of_groups_are_those_of_postgresql() {
+    for (statement, tables, boolean_expressions, input_rows, expected) in POSTGRESQL_GROUP_ESTIMATES
+    {
+        let groups_of_tables = tables.iter().map(|(distinct, table_rows, rows)| {
+            groups_of_table(distinct.iter().copied(), *table_rows, *rows)
+        });
+        let estimate = groups_of_query(groups_of_tables, *boolean_expressions, *input_rows);
+        assert_eq!(estimate, *expected, "{statement}");
+    }
+}

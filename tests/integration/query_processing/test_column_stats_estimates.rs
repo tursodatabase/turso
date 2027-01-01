@@ -429,3 +429,57 @@ fn a_statement_returns_the_same_rows_with_the_statistics_of_other_data() {
     // so the plans of the loop used them.
     assert!(estimates.len() >= 4, "{estimates:?}");
 }
+
+/// The estimate of the rows of a grouped subquery is the estimate of
+/// PostgreSQL for the same data (the rows of the aggregate node in EXPLAIN,
+/// master at 195e8e4, with `enable_eager_aggregate = off`).
+#[turso_macros::test]
+fn a_group_by_has_the_groups_that_postgresql_estimates(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for statement in [
+        "CREATE TABLE g1 (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, d INTEGER)",
+        "INSERT INTO g1
+         SELECT value, value % 7, value % 300, (value * 37) % 5000,
+                CASE WHEN value % 4 = 0 THEN NULL ELSE value % 90 END
+         FROM generate_series(1, 20000)",
+        "CREATE TABLE g2 (id INTEGER PRIMARY KEY, g1_a INTEGER, e INTEGER)",
+        "INSERT INTO g2 SELECT value, value % 50, value % 1200 FROM generate_series(1, 6000)",
+        "PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE",
+    ] {
+        conn.execute(statement).unwrap();
+    }
+    const JOIN: &str = "g1 JOIN g2 ON g2.g1_a = g1.a";
+    for (from, group_by, postgresql) in [
+        // One column: its number of different values.
+        ("g1", "a", 7.0),
+        ("g1", "c", 5000.0),
+        ("g1", "id", 20000.0),
+        // Two columns of one table: the product, and at most a tenth of the
+        // rows or the larger number of values.
+        ("g1", "a, b", 2000.0),
+        ("g1", "b, c", 5000.0),
+        // A filter keeps a part of the values.
+        ("g1 WHERE id <= 2000", "c", 1720.0),
+        ("g1 WHERE id <= 100", "b", 85.0),
+        ("g1 WHERE id <= 5000", "b, c", 3418.0),
+        // A column counts one time, and an expression with a truth value
+        // has two groups.
+        ("g1", "b, b + 1", 300.0),
+        ("g1", "a > 3, b", 600.0),
+        // Columns of two tables: the product. Two columns that the join
+        // makes equal count as the one with fewer values.
+        (JOIN, "g1.a, g2.e", 8400.0),
+        (JOIN, "g1.a, g2.g1_a", 7.0),
+    ] {
+        let query = format!("SELECT * FROM (SELECT count(*) FROM {from} GROUP BY {group_by}) AS s");
+        assert_eq!(
+            estimated_rows(&conn, &query, "s"),
+            postgresql,
+            "{from} GROUP BY {group_by}"
+        );
+    }
+    // Without the statistics, each column has 100 groups.
+    ignore_column_stats(&conn, true);
+    let query = "SELECT * FROM (SELECT count(*) FROM g1 GROUP BY a) AS s";
+    assert_eq!(estimated_rows(&conn, query, "s"), 100.0);
+}

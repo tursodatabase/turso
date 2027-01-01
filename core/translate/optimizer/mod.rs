@@ -12,6 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
+use crate::column_stats::selectivity::{groups_of_query, groups_of_table};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
@@ -65,6 +66,7 @@ use crate::{
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use cardinality::JoinCardinality;
+use column_selectivity::ColumnEstimate;
 use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, null_test, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
@@ -72,7 +74,7 @@ use constraints::{
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, StatementTables, TableRows};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
-    CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
+    CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext, JOIN_TABLES_INLINE,
 };
 use lift_common_subexpressions::rewrite_or_terms;
 use order::{
@@ -1120,6 +1122,9 @@ struct TableAccessPlan {
     order_target: Option<OrderTarget>,
     sort_eliminated: bool,
     initial_input_rows: f64,
+    /// The estimated rows of each joined table after the conditions that
+    /// read only that table ([JoinCardinality::rows_of_table]).
+    rows_of_tables: SmallVec<[f64; JOIN_TABLES_INLINE]>,
 }
 
 #[derive(Default)]
@@ -1592,8 +1597,13 @@ fn choose_select_table_plan(
         .unwrap_or_default();
 
     if let Some(table_plan) = table_plan.as_ref() {
-        let rows_before_limit =
-            estimate_select_output_rows(plan, table_plan.join.output_cardinality, schema);
+        let rows_before_limit = estimate_select_output_rows(
+            plan,
+            table_plan.join.output_cardinality,
+            &table_plan.rows_of_tables,
+            schema,
+            resolver,
+        );
         let mut rows = rows_before_limit;
         // Clamp to LIMIT when it's a literal non-negative number.
         // Negative LIMIT means "no limit" in SQLite, so we skip those.
@@ -2825,13 +2835,244 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
         })
 }
 
+/// The number of groups of one run of a GROUP BY from the statistics of the
+/// grouped columns (`PRAGMA analyze_options`), with the rule of PostgreSQL
+/// (estimate_num_groups() of `src/backend/utils/adt/selfuncs.c`). The
+/// comments quote the steps of its comment. `rows_of_tables` has the
+/// estimated rows of each joined table after the conditions that read only
+/// that table, and `input_rows` is the number of rows that the GROUP BY
+/// reads.
+///
+/// `None` if a grouped column has no statistics and is not a rowid. The
+/// GROUP BY then keeps the estimate that it has without column statistics.
+/// PostgreSQL uses a default of 200 values for such a column.
+fn group_count_from_column_stats(
+    plan: &SelectPlan,
+    group_by: &GroupBy,
+    schema: &Schema,
+    resolver: &Resolver,
+    rows_of_tables: &[f64],
+    input_rows: f64,
+) -> Option<f64> {
+    /// A grouped column with its number of different values. `column` is
+    /// `None` for the rowid.
+    struct GroupColumn {
+        table: usize,
+        column: Option<usize>,
+        distinct: f64,
+    }
+    if resolver.ignore_column_stats {
+        return None;
+    }
+    let tables = plan.table_references.joined_tables();
+    let mut columns: SmallVec<[GroupColumn; 4]> = SmallVec::new();
+    let mut boolean_expressions = 0;
+    for expr in &group_by.exprs {
+        // "1. Expressions yielding boolean are assumed to contribute two
+        // groups, independently of their content".
+        if gives_truth_value(expr) {
+            boolean_expressions += 1;
+            continue;
+        }
+        // "2. Reduce the given expressions to a list of unique Vars used.
+        // For example, GROUP BY a, a + b is treated the same as GROUP BY a,
+        // b."
+        let mut columns_of_expr: SmallVec<[(TableInternalId, Option<usize>); 2]> = SmallVec::new();
+        crate::translate::expr::walk_expr(expr, &mut |expr| -> Result<
+            crate::translate::expr::WalkControl,
+        > {
+            match expr {
+                Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    columns_of_expr.push((*table, Some(*column)));
+                }
+                Expr::RowId {
+                    table,
+                    database: _database,
+                } => columns_of_expr.push((*table, None)),
+                _ => {}
+            }
+            Ok(crate::translate::expr::WalkControl::Continue)
+        })
+        .ok()?;
+        if columns_of_expr.is_empty() {
+            // "If we find any variable-free GROUP BY item, then either it
+            // is a constant (and we can ignore it) or it contains a volatile
+            // function; in the latter case we punt and assume that each
+            // input row will yield a distinct group."
+            if crate::translate::expr::expr_is_volatile(expr, resolver).ok()? {
+                return Some(input_rows.max(1.0));
+            }
+            continue;
+        }
+        for (table_id, column) in columns_of_expr {
+            let table = tables
+                .iter()
+                .position(|table| table.internal_id == table_id)?;
+            // add_unique_group_var(): "Drop exact duplicates".
+            if columns
+                .iter()
+                .any(|known| known.table == table && known.column == column)
+            {
+                continue;
+            }
+            let distinct = match column {
+                Some(column) => ColumnEstimate::of(
+                    schema,
+                    resolver,
+                    &tables[table],
+                    tables[table].table.columns().get(column)?,
+                )?
+                .values(),
+                // Each row has a different rowid.
+                None => rows_of_table_with_column_stats(schema, &tables[table])?,
+            };
+            // "3. If the list contains Vars of different relations that are
+            // known equal due to equivalence classes, then drop all but one
+            // of the Vars from each known-equal set, keeping the one with
+            // smallest estimated # of values (since the extra values of the
+            // others can't appear in joined rows)."
+            let equal = columns.iter_mut().find(|known| {
+                known.table != table
+                    && where_clause_makes_columns_equal(
+                        plan,
+                        (tables[known.table].internal_id, known.column),
+                        (table_id, column),
+                    )
+            });
+            match equal {
+                Some(known) if known.distinct <= distinct => {}
+                Some(known) => {
+                    *known = GroupColumn {
+                        table,
+                        column,
+                        distinct,
+                    };
+                }
+                None => columns.push(GroupColumn {
+                    table,
+                    column,
+                    distinct,
+                }),
+            }
+        }
+    }
+    // Steps 4 and 5: the groups of the columns of each table, and their
+    // product.
+    let mut groups_of_tables: SmallVec<[f64; 2]> = SmallVec::new();
+    for (table, joined_table) in tables.iter().enumerate() {
+        let mut distinct = columns
+            .iter()
+            .filter(|column| column.table == table)
+            .map(|column| column.distinct)
+            .peekable();
+        if distinct.peek().is_none() {
+            continue;
+        }
+        groups_of_tables.push(groups_of_table(
+            distinct,
+            rows_of_table_with_column_stats(schema, joined_table)?,
+            *rows_of_tables.get(table)?,
+        ));
+    }
+    Some(groups_of_query(
+        groups_of_tables,
+        boolean_expressions,
+        input_rows,
+    ))
+}
+
+/// The number of rows that ANALYZE stored for a table that can have column
+/// statistics: a B-tree table of the main database.
+fn rows_of_table_with_column_stats(schema: &Schema, table: &JoinedTable) -> Option<f64> {
+    (table.namespace == crate::namespace::NamespaceRef::root_of(crate::MAIN_DB_ID))
+        .then(|| analyze_row_count(schema, table))?
+}
+
+/// The result of the expression is a truth value: 0, 1 or NULL. The SQLite
+/// dialect has no boolean type, so this function reads the operator at the
+/// top of the expression.
+fn gives_truth_value(expr: &Expr) -> bool {
+    use ast::Operator::{
+        And, Equals, Greater, GreaterEquals, Is, IsNot, Less, LessEquals, NotEquals, Or,
+    };
+    match expr {
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => gives_truth_value(&exprs[0]),
+        Expr::Binary(_, operator, _) => matches!(
+            operator,
+            And | Or
+                | Equals
+                | NotEquals
+                | Less
+                | LessEquals
+                | Greater
+                | GreaterEquals
+                | Is
+                | IsNot
+        ),
+        Expr::Unary(ast::UnaryOperator::Not, _)
+        | Expr::IsNull(_)
+        | Expr::NotNull(_)
+        | Expr::Like { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::InSelect { .. }
+        | Expr::Exists(_) => true,
+        _ => false,
+    }
+}
+
+/// A WHERE term that is not the ON term of an outer join makes the two
+/// columns equal. The optimizer adds the equalities that the terms of a
+/// statement imply, so one term is enough for two columns of one class. A
+/// column is a table and a column position, or `None` for the rowid.
+fn where_clause_makes_columns_equal(
+    plan: &SelectPlan,
+    left: (TableInternalId, Option<usize>),
+    right: (TableInternalId, Option<usize>),
+) -> bool {
+    let column_of = |expr: &Expr| match expr {
+        Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => Some((*table, Some(*column))),
+        Expr::RowId {
+            table,
+            database: _database,
+        } => Some((*table, None)),
+        _ => None,
+    };
+    plan.where_clause.iter().any(|term| {
+        let Expr::Binary(lhs, ast::Operator::Equals, rhs) = &term.expr else {
+            return false;
+        };
+        let sides = (column_of(lhs), column_of(rhs));
+        !term.origin.is_outer_join()
+            && (sides == (Some(left), Some(right)) || sides == (Some(right), Some(left)))
+    })
+}
+
 /// SQLite caps the estimated rows of every GROUP BY at 100. Without an ANALYZE group count,
 /// assume 100 rows per GROUP BY column instead, so a GROUP BY on several columns is not
 /// estimated as tiny.
 const GROUP_BY_ROWS_WITHOUT_STATS: f64 = 100.0;
 
 /// Estimate the rows returned by a SELECT after grouping or an aggregate.
-fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Schema) -> f64 {
+/// `rows_of_tables` has the estimated rows of each joined table after the
+/// conditions that read only that table.
+fn estimate_select_output_rows(
+    plan: &SelectPlan,
+    input_rows: f64,
+    rows_of_tables: &[f64],
+    schema: &Schema,
+    resolver: &Resolver,
+) -> f64 {
     let calls = plan.input_cardinality_hint.unwrap_or(1.0);
     let Some(group_by) = &plan.group_by else {
         return if plan.aggregates.is_empty() {
@@ -2842,6 +3083,18 @@ fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Sche
     };
     if group_by.exprs.is_empty() {
         return calls;
+    }
+    // The statistics of the columns know the effect of the filters on the
+    // number of groups, which the number of an index does not.
+    if let Some(groups) = group_count_from_column_stats(
+        plan,
+        group_by,
+        schema,
+        resolver,
+        rows_of_tables,
+        input_rows / calls.max(1.0),
+    ) {
+        return input_rows.min(calls * groups);
     }
     if let Some(groups) = group_count_from_analyze(plan, group_by, schema) {
         return input_rows.min(calls * groups.max(1.0));
@@ -3474,6 +3727,10 @@ fn find_table_access_plan(
     let unmatched_right_rows_plans =
         plan_unmatched_right_rows(&planning_context, &base_table_rows, &best_plan)?;
 
+    let mut rows_of_tables = SmallVec::new();
+    for table in 0..table_references.joined_tables().len() {
+        rows_of_tables.push(cardinality.rows_of_table(table)?);
+    }
     Ok(Some(TableAccessPlan {
         access_methods: access_methods_arena,
         constraints: constraints_per_table,
@@ -3483,6 +3740,7 @@ fn find_table_access_plan(
         order_target: maybe_order_target,
         sort_eliminated,
         initial_input_rows: initial_input_cardinality,
+        rows_of_tables,
     }))
 }
 
@@ -3842,6 +4100,7 @@ fn apply_table_access_plan(
         order_target: maybe_order_target,
         sort_eliminated,
         initial_input_rows,
+        rows_of_tables: _,
     } = plan;
 
     if sort_eliminated {
