@@ -1,0 +1,39 @@
+# Refuses an assertion that can pass in the code of the stress test commands.
+#
+# Antithesis starts each test command of testing/antithesis/stress-server as a new
+# process. When a process reports its first assertion, the Antithesis SDK
+# writes the catalog of all the assertions of the binary, which is about
+# 400 KB. A command that reports an assertion on each run thus fails the
+# Antithesis property "Logging output was limited".
+#
+# The server is one process until a fault or a test command stops it, so it
+# reports the properties. Only the server runs testing/stress-server/server.rs and
+# testing/stress-server/checks.rs, so the rule does not examine them. The rule
+# examines testing/stress-server/tcp.rs, because a client process runs a part of it.
+#
+# turso_assert_unreachable!, turso_soft_unreachable! and the
+# assert_unreachable! of the Antithesis SDK stay permitted, because they
+# report only on the path that shows a failure.
+#
+# The rule does not see an assertion in the arguments of a different macro,
+# for example tokio::select!, a macro that an import gives a different name,
+# or a call of antithesis_init().
+id: stress-client-reports-only-failures
+language: rust
+severity: error
+message: "Let the server report this property: add a variant to Check in testing/stress-server/protocol.rs and examine it in testing/stress-server/checks.rs. In a test command, use only turso_assert_unreachable! or turso_soft_unreachable! on a path that shows a failure."
+files:
+  - testing/stress-server/**/*.rs
+ignores:
+  - testing/stress-server/server.rs
+  - testing/stress-server/checks.rs
+rule:
+  kind: macro_invocation
+  all:
+    - has:
+        field: macro
+        regex: "(^|::)(turso_(debug_)?assert(_[a-z_]+)?|assert_(always|sometimes|reachable)[a-z_]*)$"
+    - not:
+        has:
+          field: macro
+          regex: "(^|::)turso_assert_unreachable$"
