@@ -3,7 +3,7 @@ use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str
 use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{DialectOrdering, KeyRequirement};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
-use icu_locale::Locale;
+use icu_locale::{LanguageIdentifier, Locale, LocaleExpander, TransformResult};
 
 use crate::{
     function::ExternalCollation,
@@ -209,6 +209,17 @@ impl TextCollation {
 
     /// The collation named in a COLLATE clause.
     pub fn new(collation: &str) -> crate::Result<Self> {
+        let collation_seq = Self::from_schema(collation)?;
+        if matches!(collation_seq, Self::Locale(_)) {
+            check_locale_language(collation)?;
+        }
+        Ok(collation_seq)
+    }
+
+    /// The collation named in the schema of a database file. Unlike [Self::new],
+    /// it accepts a locale with a language that ICU does not know, which older
+    /// versions of Turso accepted in new SQL too, so that their files open.
+    pub(crate) fn from_schema(collation: &str) -> crate::Result<Self> {
         match crate::util::fold_ascii_case(collation).as_ref() {
             "binary" => return Ok(Self::Binary),
             "nocase" => return Ok(Self::NoCase),
@@ -298,6 +309,26 @@ fn nocase_cmp(lhs: &str, rhs: &str) -> Ordering {
 #[inline(always)]
 fn rtrim_cmp(lhs: &str, rhs: &str) -> Ordering {
     lhs.trim_end_matches(' ').cmp(rhs.trim_end_matches(' '))
+}
+
+/// Refuses a locale whose language ICU does not know. ICU sorts such a locale
+/// with the root collation, so a name such as `foo` would be accepted, but
+/// SQLite refuses a name that is not registered. The likely-subtags data of
+/// CLDR knows every language that has locale data, so a language that it
+/// cannot expand is not a locale.
+fn check_locale_language(name: &str) -> Result<()> {
+    let locale = Locale::from_str(name)
+        .map_err(|_| LimboError::ParseError(format!("no such collation sequence: {name}")))?;
+    let mut language = LanguageIdentifier::from(locale.id.language);
+    if matches!(
+        LocaleExpander::new_extended().maximize(&mut language),
+        TransformResult::Unmodified
+    ) {
+        return Err(LimboError::ParseError(format!(
+            "no such collation sequence: {name}"
+        )));
+    }
+    Ok(())
 }
 
 impl std::fmt::Display for TextCollation {

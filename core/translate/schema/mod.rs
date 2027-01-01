@@ -696,6 +696,23 @@ fn validate(
         // so a key column that the table does not have must fail before the
         // dialect sees the table.
         check_key_columns(&table, table_name, constraints, resolver.dialect.checks())?;
+        // The schema of a database file accepts more collation names than new
+        // SQL does (TextCollation::from_schema), so a COLLATE in a PRIMARY KEY
+        // or UNIQUE constraint is resolved here, as for a column above.
+        if !binder.typing.has_typer() {
+            for constraint in constraints {
+                let (ast::TableConstraint::PrimaryKey { columns, .. }
+                | ast::TableConstraint::Unique { columns, .. }) = &constraint.constraint
+                else {
+                    continue;
+                };
+                for column in columns {
+                    if let ast::Expr::Collate(_, collation_name) = column.expr.as_ref() {
+                        resolver.resolve_collation(collation_name.as_str())?;
+                    }
+                }
+            }
+        }
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
         let self_table = Table::BTree(Arc::new(table.clone()));

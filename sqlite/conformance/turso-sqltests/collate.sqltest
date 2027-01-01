@@ -74,3 +74,11 @@ test collate_locale_en_numeric_upper_level2_o_variants_distinct {
 expect {
     0|0|0
 }
+
+# A language that has no rules of its own sorts with the root collation.
+test collate_locale_language_without_tailoring {
+    SELECT 'B' < 'a' COLLATE en, 'B' < 'a' COLLATE haw, 'B' < 'a' COLLATE la;
+}
+expect {
+    0|0|0
+}

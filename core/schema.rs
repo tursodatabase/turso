@@ -6403,7 +6403,7 @@ fn find_column_index_by_name(
 fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollation>)> {
     match expr {
         Expr::Collate(inner, collation_name) => {
-            let collation_seq = TextCollation::new(collation_name.as_str())?;
+            let collation_seq = TextCollation::from_schema(collation_name.as_str())?;
             if collation_seq.is_custom() {
                 crate::bail_parse_error!(
                     "custom collations are not supported in schema definitions"
@@ -6678,7 +6678,8 @@ pub fn create_table(
                         // The typer already read the collation with the type.
                         ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
                         ast::ColumnConstraint::Collate { ref collation_name } => {
-                            let collation_seq = TextCollation::new(collation_name.as_str())?;
+                            let collation_seq =
+                                TextCollation::from_schema(collation_name.as_str())?;
                             if collation_seq.is_custom() {
                                 crate::bail_parse_error!(
                                     "custom collations are not supported in schema definitions"
@@ -7725,7 +7726,7 @@ impl Column {
                 // The typer already read the collation, as in create_table.
                 ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
                 ast::ColumnConstraint::Collate { collation_name } => {
-                    let collation_seq = TextCollation::new(collation_name.as_str())?;
+                    let collation_seq = TextCollation::from_schema(collation_name.as_str())?;
                     if collation_seq.is_custom() {
                         crate::bail_parse_error!(
                             "custom collations are not supported in schema definitions"

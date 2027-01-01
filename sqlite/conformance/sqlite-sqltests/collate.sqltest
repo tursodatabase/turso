@@ -2440,3 +2440,52 @@ expect {
     a
     b
 }
+
+# A collation name that is not registered fails at prepare time, also when
+# it has the form of a language code.
+test collate_unknown_name_in_order_by {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES ('b'), ('a');
+    SELECT x FROM t ORDER BY x COLLATE foo;
+}
+expect error {
+    no such collation sequence: foo
+}
+
+test collate_unknown_two_letter_name_in_comparison {
+    SELECT 'a' < 'b' COLLATE zz;
+}
+expect error {
+    no such collation sequence: zz
+}
+
+test collate_unknown_name_in_column_definition {
+    CREATE TABLE t(x TEXT COLLATE qqq);
+}
+expect error {
+    no such collation sequence: qqq
+}
+
+test collate_unknown_name_in_unique_constraint {
+    CREATE TABLE t(x, UNIQUE(x COLLATE foo));
+}
+expect error {
+    no such collation sequence: foo
+}
+
+test collate_unknown_name_in_add_column {
+    CREATE TABLE t(x);
+    ALTER TABLE t ADD COLUMN y COLLATE foo;
+}
+expect error {
+    no such collation sequence: foo
+}
+
+test collate_unknown_name_in_view_fails_when_used {
+    CREATE TABLE t(x);
+    CREATE VIEW v AS SELECT x COLLATE foo FROM t;
+    SELECT * FROM v;
+}
+expect error {
+    no such collation sequence: foo
+}
