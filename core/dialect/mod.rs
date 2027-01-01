@@ -312,7 +312,8 @@ pub trait Dialect: Send + Sync + 'static {
     /// resolves the built-in set, another dialect resolves its own —
     /// mapping names onto engine primitives where it wants them (usually
     /// by composing with [`resolve_builtin_function`]). Consulted
-    /// before extension functions; engine-generated helper statements
+    /// after the functions that the connection registered, as in SQLite;
+    /// engine-generated helper statements
     /// always resolve with SQLite semantics instead.
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>>;
 

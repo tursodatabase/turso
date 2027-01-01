@@ -858,20 +858,19 @@ pub(super) fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
 }
 
 /// The function that a statement names `name` and calls with `arg_count`
-/// arguments. The dialect owns the function name surface of user SQL;
-/// extension functions resolve after it.
+/// arguments. As in sqlite3FindFunction, a function that the connection
+/// registered for that number of arguments comes first, so an application can
+/// replace a built-in function. The dialect resolves the other names.
 fn resolve_function(
     dialect: &dyn crate::dialect::Dialect,
     symbol_table: &SymbolTable,
     name: &str,
     arg_count: usize,
 ) -> Result<Option<Func>, LimboError> {
-    match dialect.resolve_function(name, arg_count)? {
-        Some(func) => Ok(Some(func)),
-        None => Ok(symbol_table
-            .resolve_function(name, arg_count)
-            .map(Func::External)),
+    if let Some(func) = symbol_table.resolve_function(name, arg_count) {
+        return Ok(Some(Func::External(func)));
     }
+    dialect.resolve_function(name, arg_count)
 }
 
 /// Adds `count` to `added`, the expressions that inlining has added for a
