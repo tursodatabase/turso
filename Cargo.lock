@@ -6061,6 +6061,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d372029cb5195f9ab4e4b9aef550787dce78b124fcaee8d82519925defcd6f0d"
 
 [[package]]
+name = "spectest"
+version = "0.9.0-pre.13"
+dependencies = [
+ "anyhow",
+ "query-result-oracle",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
+ "turso_core",
+ "turso_pg",
+ "turso_sqlite",
+]
+
+[[package]]
 name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

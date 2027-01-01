@@ -1,0 +1,28 @@
+[package]
+name = "spectest"
+version.workspace = true
+authors.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Checks SQL queries against their meaning in relational algebra"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "spectest"
+path = "main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+query-result-oracle = { path = "../query-result-oracle" }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+turso_core = { workspace = true }
+turso_pg = { workspace = true }
+turso_sqlite = { workspace = true }
+
+[lints]
+workspace = true
