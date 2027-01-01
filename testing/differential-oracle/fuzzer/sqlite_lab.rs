@@ -139,7 +139,7 @@ fn ran(result: QueryResult) -> Ran {
     // The text of a real, also for the integers that a real holds exactly.
     let number = |value: &Value| match value {
         Value::Integer(integer)
-            if (*integer as f64) as i64 == *integer && integer.abs() < 1 << 53 =>
+            if (*integer as f64) as i64 == *integer && integer.unsigned_abs() < 1 << 53 =>
         {
             format!("{:?}", Value::Real(*integer as f64))
         }
@@ -274,6 +274,19 @@ mod tests {
             kept.divergence,
             Divergence::Rows(RowsDifference::ChosenDuplicate)
         );
+    }
+
+    #[test]
+    fn rows_with_the_smallest_integer_are_compared() {
+        // The row holds -9223372036854775808, which has no positive value.
+        let repro = Repro::from_script(
+            "CREATE TABLE t0(c0);\nINSERT INTO t0 VALUES (-7.0e+19);\n\
+             SELECT CAST(c0 AS INTEGER) FROM t0 WHERE CASE WHEN ABS(CAST(c0 AS INTEGER)) THEN 0 END OR '7';\n",
+        )
+        .unwrap();
+        let mut lab = SqliteLab::for_flags(false, true, true);
+        let (_, sqlite) = lab.results(&repro).unwrap();
+        assert!(matches!(sqlite, Ran::Error(_) | Ran::Rows(_)));
     }
 
     #[test]
