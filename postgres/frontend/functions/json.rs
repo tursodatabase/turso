@@ -1088,11 +1088,11 @@ mod test_values;
 pub(super) mod tests {
     use std::cell::RefCell;
 
-    use turso_core::{DialectError, LimboError};
     use turso_pg_catalog::PgType;
 
     use super::test_values::{ARRAYS, DATETIMES, OBJECTS, OBJECTS_OF_TWO_ARRAYS, VARIADIC};
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::{array, ints};
     use crate::functions::jsonfuncs::tests::assert_value;
@@ -1153,11 +1153,8 @@ pub(super) mod tests {
     }
 
     /// The error of the port of `symbol`.
-    pub(in crate::functions) fn error_typed(symbol: &str, args: &[(Oid, Value)]) -> DialectError {
-        match call_typed(symbol, args).unwrap_err() {
-            LimboError::Dialect(error) => *error,
-            other => panic!("{other:?}"),
-        }
+    pub(in crate::functions) fn error_typed(symbol: &str, args: &[(Oid, Value)]) -> PgError {
+        PgError::expect(&call_typed(symbol, args).unwrap_err()).clone()
     }
 
     /// The result of the aggregate with the transition function

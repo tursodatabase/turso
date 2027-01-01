@@ -24,7 +24,9 @@
 //! error. A port returns the same `Err`, and the caller that wants a soft
 //! error reads it.
 
-use turso_core::{DialectError, LimboError};
+use turso_core::{DialectErrorType, LimboError};
+
+use crate::error::PgError;
 
 pub(crate) use turso_pg_parser::errcodes::*;
 
@@ -41,11 +43,11 @@ pub(crate) fn ereport(code: &'static str, message: impl Into<String>) -> LimboEr
 }
 
 /// An error that has a DETAIL or a HINT.
-pub(crate) struct Report(DialectError);
+pub(crate) struct Report(PgError);
 
 impl Report {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self(DialectError {
+        Self(PgError {
             code,
             message: message.into(),
             detail: None,
@@ -79,6 +81,6 @@ impl Report {
 
 impl From<Report> for LimboError {
     fn from(report: Report) -> Self {
-        LimboError::Dialect(Box::new(report.0))
+        report.0.encode()
     }
 }

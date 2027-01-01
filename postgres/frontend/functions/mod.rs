@@ -300,6 +300,7 @@ fn internal_symbol(function: Oid) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
     use turso_core::LimboError;
     use turso_pg_catalog::{PG_LANGUAGE, PG_PROC};
 
@@ -393,10 +394,8 @@ mod tests {
 
     impl From<LimboError> for Raised {
         fn from(error: LimboError) -> Self {
-            match error {
-                LimboError::Dialect(error) => Self(error.code, error.message),
-                other => panic!("{other:?}"),
-            }
+            let PgError { code, message, .. } = PgError::expect(&error).clone();
+            Self(code, message)
         }
     }
 

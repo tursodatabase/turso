@@ -5,6 +5,7 @@
 //! a `money` where the SQL statement had the `money` of that integer.
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::call::{oid_function_call, Site};
 use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::session::FixedSession;
@@ -18,9 +19,9 @@ type Answer<T> = std::result::Result<T, (&'static str, &'static str)>;
 const MIN: i64 = i64::MIN;
 
 fn answer(result: Result<Value>) -> std::result::Result<Value, (&'static str, String)> {
-    result.map_err(|error| match error {
-        LimboError::Dialect(error) => (error.code, error.message),
-        other => panic!("{other:?}"),
+    result.map_err(|error| {
+        let error = PgError::expect(&error).clone();
+        (error.code, error.message)
     })
 }
 

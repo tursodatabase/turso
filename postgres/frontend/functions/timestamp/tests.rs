@@ -3,11 +3,12 @@
 
 use std::cell::RefCell;
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::{PgProc, PgType, PG_PROC};
 
 use super::cases::*;
 use super::*;
+use crate::error::PgError;
 use crate::functions::arrayfuncs::construct_md_array;
 use crate::functions::tests::set_port;
 use crate::functions::{implementation, oid_function_call, FixedSession, Internal, Site};
@@ -229,8 +230,10 @@ pub(in crate::functions) fn typmodin(
         .and_then(|array| oid_function_call(function(prosrc), &Site::DIRECT, &session, &[array]));
     match result {
         Ok(typmod) => Ok(datum::get_int32(&typmod)),
-        Err(LimboError::Dialect(error)) => Err((error.code, error.message)),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(&error).clone();
+            Err((error.code, error.message))
+        }
     }
 }
 
@@ -238,8 +241,10 @@ pub(in crate::functions) fn typmodin(
 fn outcome(result: &Result<String>) -> Outcome<'_> {
     match result {
         Ok(text) => Ok(text.as_str()),
-        Err(LimboError::Dialect(error)) => Err((error.code, error.message.as_str())),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(error);
+            Err((error.code, error.message.as_str()))
+        }
     }
 }
 
@@ -576,17 +581,16 @@ fn details_and_hints() {
             .zip(row.proargtypes)
             .map(|(text, type_oid)| input(*type_oid, text, &session).expect("an argument"))
             .collect();
-        match oid_function_call(row.oid, &Site::DIRECT, &session, &args) {
-            Err(LimboError::Dialect(error)) => assert_eq!(
-                (
-                    error.code,
-                    error.message.as_str(),
-                    error.detail.as_deref(),
-                    error.hint.as_deref()
-                ),
-                *expected
+        let error = oid_function_call(row.oid, &Site::DIRECT, &session, &args).unwrap_err();
+        let error = PgError::expect(&error);
+        assert_eq!(
+            (
+                error.code,
+                error.message.as_str(),
+                error.detail.as_deref(),
+                error.hint.as_deref()
             ),
-            other => panic!("{prosrc}: {other:?}"),
-        }
+            *expected
+        );
     }
 }

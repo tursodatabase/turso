@@ -4,10 +4,11 @@
 //! Many tests use `oidvector[]`, because the ports of the two vector types
 //! were the first element functions that the array functions could call.
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::call::Site;
 use crate::functions::lsyscache::{INT2OID, INT2VECTOROID, INT4OID, OIDOID, OIDVECTOROID, TEXTOID};
 use crate::functions::oid_function_call;
@@ -66,10 +67,8 @@ pub(in crate::functions) fn out_or_null(array: Value) -> Option<String> {
 pub(in crate::functions) fn report(
     result: Result<Value>,
 ) -> (&'static str, String, Option<String>) {
-    match result.unwrap_err() {
-        LimboError::Dialect(error) => (error.code, error.message, error.detail),
-        other => panic!("{other:?}"),
-    }
+    let error = PgError::expect(&result.unwrap_err()).clone();
+    (error.code, error.message, error.detail)
 }
 
 /// The SQLSTATE and the message of an error that has no DETAIL.

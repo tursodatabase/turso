@@ -1,6 +1,6 @@
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
-    ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
+    ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
 };
 use turso_pg_parser::errcodes::*;
 
@@ -62,6 +62,42 @@ impl From<LimboError> for Error {
     }
 }
 
+/// An error that this frontend raises itself, with the fields that PostgreSQL
+/// reports for it. The engine carries it as a [`LimboError::Dialect`].
+#[derive(Debug, Clone)]
+pub(crate) struct PgError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    /// PostgreSQL's DETAIL: more about the error, such as the objects that
+    /// keep a DROP from dropping something.
+    pub(crate) detail: Option<String>,
+    /// PostgreSQL's HINT: what the user can do about the error.
+    pub(crate) hint: Option<String>,
+}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PgError {}
+
+impl DialectErrorType for PgError {}
+
+#[cfg(test)]
+impl PgError {
+    /// The error of this frontend that `error` carries. Panics if `error` is
+    /// an error of the engine.
+    #[track_caller]
+    pub(crate) fn expect(error: &LimboError) -> &Self {
+        match error {
+            LimboError::Dialect(error) => Self::decode(error),
+            other => panic!("an error of the engine: {other:?}"),
+        }
+    }
+}
+
 /// An engine error with the message `message`, which reports SQLSTATE
 /// `sqlstate` to the client, with the DETAIL `detail` if there is one. Use
 /// it for errors that the PostgreSQL frontend raises itself, also in the
@@ -71,12 +107,13 @@ pub fn sqlstate_error(
     message: impl Into<String>,
     detail: Option<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: sqlstate,
         message: message.into(),
         detail,
         hint: None,
-    }))
+    }
+    .encode()
 }
 
 /// PostgreSQL's `feature_not_supported` error, reading "`what` is not
@@ -98,12 +135,13 @@ pub(crate) fn dialect_error(
     detail: Option<String>,
     hint: Option<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code,
         message,
         detail,
         hint,
-    }))
+    }
+    .encode()
 }
 
 pub(crate) fn sqlstate_error_with_hint(
@@ -111,12 +149,13 @@ pub(crate) fn sqlstate_error_with_hint(
     message: impl Into<String>,
     hint: impl Into<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: sqlstate,
         message: message.into(),
         detail: None,
         hint: Some(hint.into()),
-    }))
+    }
+    .encode()
 }
 
 const DROP_CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
@@ -127,18 +166,19 @@ pub(crate) fn several_dropped_objects_have_dependents(error: LimboError) -> Limb
     let LimboError::DependentObjects(refusal) = error else {
         return error;
     };
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
         message: "cannot drop desired object(s) because other objects depend on them".into(),
         detail: Some(refusal.dependents.join("\n")),
         hint: Some(DROP_CASCADE_HINT.into()),
-    }))
+    }
+    .encode()
 }
 
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
 pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: ERRCODE_WRONG_OBJECT_TYPE,
         message: format!("\"{name}\" is not a {expected_kind}"),
         detail: None,
@@ -146,7 +186,8 @@ pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -
             "Use DROP {} to remove a {kind}.",
             kind.to_uppercase()
         )),
-    }))
+    }
+    .encode()
 }
 
 /// The engine error for SQL that `turso_pg_parser` refuses, which keeps the
@@ -157,12 +198,13 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
             sqlstate,
             message,
             hint,
-        } => LimboError::Dialect(Box::new(DialectError {
+        } => PgError {
             code: sqlstate,
             message,
             detail: None,
             hint,
-        })),
+        }
+        .encode(),
         // pg_query itself failed, for example on a protobuf. That is not a PostgreSQL error.
         error @ turso_pg_parser::ParseError::PgQuery(_) => {
             sqlstate_error(ERRCODE_INTERNAL_ERROR, error.to_string(), None)
@@ -252,6 +294,7 @@ impl From<&LimboError> for ErrorReport {
             report.message = "canceling statement due to user request".into();
         }
         if let LimboError::Dialect(error) = error {
+            let error = PgError::decode(error);
             report.detail.clone_from(&error.detail);
             report.hint.clone_from(&error.hint);
         }
@@ -539,7 +582,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Raise(_, error) => raise_sqlstate(&error.to_string()),
         LimboError::RaiseIgnore => ERRCODE_ASSERT_FAILURE,
         LimboError::Corrupt(_) | LimboError::NotADB => ERRCODE_DATA_CORRUPTED,
-        LimboError::Dialect(error) => error.code,
+        LimboError::Dialect(error) => PgError::decode(error).code,
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,

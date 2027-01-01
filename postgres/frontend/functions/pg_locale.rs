@@ -425,7 +425,7 @@ fn provider_name(provider: Provider) -> &'static str {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use turso_core::LimboError;
+    use crate::error::PgError;
 
     pub(crate) const UCS_BASIC: Oid = 962;
     pub(crate) const PG_C_UTF8: Oid = 811;
@@ -435,10 +435,8 @@ pub(super) mod tests {
     pub(crate) const UND_X_ICU: Oid = 12362;
 
     fn error(result: Result<String>) -> (&'static str, String, Option<String>) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message, error.hint),
-            other => panic!("{other:?}"),
-        }
+        let error = PgError::expect(&result.unwrap_err()).clone();
+        (error.code, error.message, error.hint)
     }
 
     #[test]

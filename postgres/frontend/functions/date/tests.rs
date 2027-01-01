@@ -1,10 +1,11 @@
 //! Tests of the ports of `date.c`. Each expected value is from
 //! PostgreSQL 18.
 
-use turso_core::{LimboError, Value};
+use turso_core::Value;
 
 use super::cases::*;
 use super::*;
+use crate::error::PgError;
 use crate::functions::timestamp::tests::{
     check_calls, check_recv, function, in_zone_at, input, output, typmodin,
 };
@@ -169,7 +170,8 @@ fn inputs_of_the_current_date() {
         }
         for text in refused {
             match input(DATEOID, text, &session) {
-                Err(LimboError::Dialect(error)) => {
+                Err(error) => {
+                    let error = PgError::expect(&error);
                     assert_eq!(error.code, "22007");
                     assert_eq!(
                         error.message,

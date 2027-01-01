@@ -8,6 +8,7 @@ use std::cell::Cell;
 use turso_core::LimboError;
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::arrayfuncs::tests::out;
 use crate::functions::arrayfuncs::ArrayType;
 use crate::functions::call::{oid_function_call, Site};
@@ -52,13 +53,9 @@ fn i(value: i32) -> Value {
 type Refusal = (&'static str, String, Option<String>);
 
 fn refusal(error: LimboError) -> Refusal {
-    match error {
-        LimboError::Dialect(error) => {
-            assert_eq!(error.detail, None);
-            (error.code, error.message, error.hint)
-        }
-        other => panic!("{other:?}"),
-    }
+    let error = PgError::expect(&error).clone();
+    assert_eq!(error.detail, None);
+    (error.code, error.message, error.hint)
 }
 
 /// The result of the function whose C function is `symbol` on `args`, with

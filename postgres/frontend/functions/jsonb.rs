@@ -1353,6 +1353,7 @@ fn jsonb_float8(call: &Call<'_>) -> Result<Value> {
 mod tests {
     use super::test_values::CASES;
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::json::tests::{
         aggregate, call_typed, error_typed, jsonb, num, t, BOOL, BPCHAR, BYTEA, CHAR, FLOAT4,
@@ -1510,15 +1511,12 @@ mod tests {
         assert_eq!(run_deep(arrays(300)).unwrap(), 600);
         let objects = format!("{}1{}", "{\"a\":".repeat(300), "}".repeat(300));
         assert_eq!(run_deep(objects).unwrap(), 2101);
-        match run_deep(arrays(1_000_000)).unwrap_err() {
-            LimboError::Dialect(error) => {
-                assert_eq!(
-                    (error.code, error.message.as_str()),
-                    ("54001", "stack depth limit exceeded")
-                );
-            }
-            other => panic!("{other:?}"),
-        }
+        let error = run_deep(arrays(1_000_000)).unwrap_err();
+        let error = PgError::expect(&error);
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            ("54001", "stack depth limit exceeded")
+        );
     }
 
     /// `select to_jsonb(1::int4), to_jsonb(-5::int2), ..`.
