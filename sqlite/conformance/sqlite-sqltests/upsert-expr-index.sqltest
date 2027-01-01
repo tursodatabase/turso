@@ -150,3 +150,141 @@ test upsert-partial-index-target-where-commuted {
 expect error {
     ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }
+
+test upsert-expr-index-collate {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b) COLLATE NOCASE);
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b) COLLATE NOCASE) DO UPDATE SET b = 'up';
+    SELECT b FROM t;
+    INSERT INTO t VALUES('UP') ON CONFLICT(lower(b)) DO UPDATE SET b = 'up2';
+    SELECT b FROM t;
+    INSERT INTO t VALUES('UP2') ON CONFLICT(lower(b) COLLATE nocase) DO UPDATE SET b = 'up3';
+    SELECT b FROM t;
+    INSERT INTO t VALUES('UP3') ON CONFLICT((lower(b)) COLLATE NOCASE) DO UPDATE SET b = 'up4';
+    SELECT b FROM t;
+    INSERT INTO t VALUES('UP4') ON CONFLICT((lower(b) COLLATE NOCASE)) DO UPDATE SET b = 'up5';
+    SELECT b FROM t;
+}
+expect {
+    up
+    up2
+    up3
+    up4
+    up5
+}
+
+test upsert-expr-index-collate-runtime-match {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(substr(b, 1, 2) COLLATE NOCASE);
+    INSERT INTO t VALUES('ab1');
+    INSERT INTO t VALUES('AB2') ON CONFLICT(substr(b, 1, 2) COLLATE NOCASE) DO UPDATE SET b = 'up';
+    SELECT b FROM t;
+    INSERT INTO t VALUES('UP2') ON CONFLICT(substr(b, 1, 2)) DO UPDATE SET b = 'up2';
+    SELECT b FROM t;
+}
+expect {
+    up
+    up2
+}
+
+test upsert-expr-index-collate-parenthesized-key {
+    CREATE TABLE t1(b TEXT);
+    CREATE UNIQUE INDEX u1 ON t1((lower(b) COLLATE NOCASE));
+    INSERT INTO t1 VALUES('q');
+    INSERT INTO t1 VALUES('Q') ON CONFLICT(lower(b) COLLATE NOCASE) DO UPDATE SET b = 'up1';
+    SELECT b FROM t1;
+
+    CREATE TABLE t2(b TEXT);
+    CREATE UNIQUE INDEX u2 ON t2((lower(b)) COLLATE NOCASE);
+    INSERT INTO t2 VALUES('q');
+    INSERT INTO t2 VALUES('Q') ON CONFLICT(lower(b) COLLATE NOCASE) DO UPDATE SET b = 'up2';
+    SELECT b FROM t2;
+}
+expect {
+    up1
+    up2
+}
+
+test upsert-expr-index-collate-binary-default {
+    CREATE TABLE t1(b TEXT);
+    CREATE UNIQUE INDEX u1 ON t1(lower(b));
+    INSERT INTO t1 VALUES('q');
+    INSERT INTO t1 VALUES('Q') ON CONFLICT(lower(b) COLLATE BINARY) DO UPDATE SET b = 'up1';
+    SELECT b FROM t1;
+
+    CREATE TABLE t2(b TEXT);
+    CREATE UNIQUE INDEX u2 ON t2(lower(b) COLLATE BINARY);
+    INSERT INTO t2 VALUES('q');
+    INSERT INTO t2 VALUES('Q') ON CONFLICT(lower(b)) DO UPDATE SET b = 'up2';
+    SELECT b FROM t2;
+}
+expect {
+    up1
+    up2
+}
+
+test upsert-expr-index-collate-mismatch-binary {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b) COLLATE NOCASE);
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b) COLLATE BINARY) DO UPDATE SET b = 'up';
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test upsert-expr-index-collate-mismatch-nocase {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b));
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b) COLLATE NOCASE) DO UPDATE SET b = 'up';
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test upsert-expr-index-chained-collate {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b) COLLATE RTRIM COLLATE NOCASE);
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b)) DO UPDATE SET b = 'up1';
+    SELECT b FROM t;
+    INSERT INTO t VALUES('UP1') ON CONFLICT(lower(b) COLLATE RTRIM COLLATE NOCASE) DO UPDATE SET b = 'up2';
+    SELECT b FROM t;
+}
+expect {
+    up1
+    up2
+}
+
+test upsert-expr-index-chained-collate-mismatch {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b) COLLATE RTRIM COLLATE NOCASE);
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b) COLLATE NOCASE) DO UPDATE SET b = 'up';
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test upsert-expr-index-inner-collate {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b COLLATE NOCASE));
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b COLLATE NOCASE)) DO UPDATE SET b = 'up';
+    SELECT b FROM t;
+}
+expect {
+    up
+}
+
+test upsert-expr-index-inner-collate-mismatch {
+    CREATE TABLE t(b TEXT);
+    CREATE UNIQUE INDEX u ON t(lower(b COLLATE NOCASE));
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b)) DO UPDATE SET b = 'up';
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
