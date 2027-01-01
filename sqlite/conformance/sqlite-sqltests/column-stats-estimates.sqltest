@@ -13,20 +13,20 @@
 # tests/integration/query_processing/test_column_stats_estimates.rs, because an
 # EXPLAIN statement cannot select one number of a plan.
 
-# 1 row in 100 of each table has the less frequent value.
+# t1 has 10,000 rows and t2 has 3,000 rows. 1 row in 100 of each table has the
+# less frequent value.
 setup skew {
     CREATE TABLE t1 (id INTEGER PRIMARY KEY, kind TEXT);
     CREATE TABLE t2 (id INTEGER PRIMARY KEY, t1_id INTEGER, kind2 TEXT);
     CREATE INDEX t2_t1 ON t2(t1_id);
     WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)
     INSERT INTO t1 SELECT n, CASE WHEN n % 100 = 0 THEN 'b' ELSE 'a' END FROM seq;
-    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 3000)
     INSERT INTO t2 SELECT n, n, CASE WHEN n % 100 = 0 THEN 'b' ELSE 'a' END FROM seq;
 }
 
-# Without column statistics the two filters have the same estimate, and the
-# plan starts with t2 because a search by rowid costs less than a search of
-# an index.
+# Without column statistics each filter keeps the same part of its table, and
+# the plan starts with t2, which has fewer rows.
 @setup skew
 test plan-without-column-statistics-starts-with-t2 {
     ANALYZE;
@@ -38,7 +38,7 @@ expect pattern {
 }
 
 # The statistics say that kind = 'b' keeps 100 rows of t1 and that kind2 = 'a'
-# keeps 9,900 rows of t2. The plan starts with t1.
+# keeps 2,970 rows of t2. The plan starts with t1.
 @setup skew
 test plan-with-column-statistics-starts-with-the-selective-filter {
     PRAGMA analyze_options = 'column_stats_full_scan';
@@ -88,8 +88,8 @@ test statement-returns-the-same-rows-with-each-plan {
     WHERE t1.kind = 'b' AND t2.kind2 = 'b';
 }
 expect {
-    100|505000
-    100|505000
+    30|46500
+    30|46500
 }
 
 test optimizer-options-holds-a-list-of-names {
