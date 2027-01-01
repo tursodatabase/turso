@@ -661,6 +661,7 @@ pub(super) fn compile_insert(
         None
     } else {
         let changes = RowChanges {
+            inserts: true,
             updates: do_updates
                 .iter()
                 .flatten()

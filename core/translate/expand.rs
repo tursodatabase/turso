@@ -1804,6 +1804,7 @@ fn add_join_group_table(
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            row_id_column: None,
             rules: resolver.schema().ident_rules(),
         },
     );

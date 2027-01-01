@@ -1355,3 +1355,30 @@ expect {
     6|1
     6|2
 }
+
+# `__turso_rowid` is the row id that the row had before the statement.
+test returning-and-on-conflict-subqueries-read-the-row-id {
+    CREATE TABLE s (k text, a int);
+    INSERT INTO s VALUES ('x', 1), ('y', 2), ('z', 3);
+    UPDATE s SET a = a + 1 RETURNING k,
+        (SELECT p.k FROM s p WHERE p.__turso_rowid = s.__turso_rowid - 1),
+        (SELECT p.a FROM s p WHERE p.__turso_rowid = 2);
+    INSERT INTO s VALUES ('w', 9) RETURNING (SELECT max(p.__turso_rowid) FROM s p);
+    DELETE FROM s RETURNING k, (SELECT max(p.__turso_rowid) FROM s p);
+    CREATE TABLE u (id int PRIMARY KEY, n int);
+    INSERT INTO u VALUES (5, 0), (7, 0);
+    INSERT INTO u VALUES (9, 0), (5, 0) ON CONFLICT (id)
+        DO UPDATE SET n = (SELECT sum(p.__turso_rowid) FROM u p) RETURNING id, n;
+}
+expect {
+    x||2
+    y|x|2
+    z|y|2
+    3
+    x|4
+    y|4
+    z|4
+    w|4
+    9|0
+    5|12
+}

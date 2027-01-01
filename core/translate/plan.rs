@@ -4034,6 +4034,7 @@ impl JoinedTable {
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            row_id_column: None,
             rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
@@ -4097,6 +4098,7 @@ impl JoinedTable {
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
                 cte,
+                row_id_column: None,
                 rules: resolver.schema().ident_rules(),
             },
         ))

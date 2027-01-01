@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
     alloc::TryClone,
-    ast::{Expr, RefAct, TableInternalId},
+    ast::{self, Expr, RefAct, TableInternalId},
     schema::{FromClauseSubquery, ResolvedFkRef, Table},
     translate::{
         emitter::{Resolver, TranslateCtx},
@@ -31,6 +31,7 @@ use crate::{
             ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
         },
         subquery::{expr_reads_subquery, materialize_shared_cte},
+        trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns},
     },
     vdbe::builder::ProgramBuilder,
     Connection, LimboError, NamespaceRef, Result,
@@ -44,6 +45,7 @@ const WRITTEN_ROWS: f64 = 1000.0;
 /// A new row starts no foreign key action, so the default is right for an INSERT.
 #[derive(Debug, Default)]
 pub(super) struct RowChanges {
+    pub(super) inserts: bool,
     pub(super) deletes: bool,
     /// The positions of the columns that get a new value.
     pub(super) updates: ColumnMask,
@@ -95,12 +97,8 @@ impl TablesBeforeStatement {
         while let Some(index) = to_visit.pop() {
             let (namespace, name, changes) = &changed[index];
             let namespace = *namespace;
+            has_trigger |= changes.fire_a_trigger(namespace, name, resolver, connection)?;
             let referencing = resolver.with_schema(namespace.database_id, |schema| {
-                has_trigger |= !resolver
-                    .catalog
-                    .dialect
-                    .table_triggers(schema, namespace.id, name)
-                    .is_empty();
                 connection
                     .foreign_keys_enabled()
                     .then(|| schema.resolved_fks_referencing(namespace.id, name))
@@ -416,6 +414,12 @@ impl TablesBeforeStatement {
                     table.table = self.copy_of(table, program, resolver)?;
                     table.op = Operation::default_scan_for(&table.table);
                     table.clear_expression_index_usages();
+                    if let Table::FromClauseSubquery(copy) = &table.table {
+                        // A read of the row id reads this column of the copy.
+                        if let Some(column) = copy.row_id_column {
+                            table.mark_column_used(column);
+                        }
+                    }
                     replaced.insert(table.internal_id, table.table.clone());
                 } else if let Table::FromClauseSubquery(subquery) = &mut table.table {
                     let plan = &mut Arc::make_mut(subquery).plan;
@@ -441,7 +445,7 @@ impl TablesBeforeStatement {
                     .any(|(namespace, name)| table.matches(*namespace, name)))
     }
 
-    /// The copy of `table`: the materialized CTE `SELECT * FROM table`.
+    /// The copy of `table`: the materialized CTE `SELECT *, <row id> FROM table`.
     fn copy_of(
         &mut self,
         table: &JoinedTable,
@@ -471,6 +475,10 @@ impl TablesBeforeStatement {
             source.mark_column_used(column);
         }
         let tables = TableReferences::new(vec![source], vec![]);
+        let row_id_column = table
+            .btree()
+            .filter(|btree| btree.has_rowid)
+            .map(|_| table.table.columns().len());
         let result_columns = table
             .table
             .columns()
@@ -483,15 +491,23 @@ impl TablesBeforeStatement {
                     column: index,
                     is_rowid_alias: column.is_rowid_alias(),
                 };
-                ResultSetColumn {
-                    value_type: resolver.typing.value_type(&expr, Some(&tables)),
-                    expr,
-                    alias: Some(column.name.as_str().into()),
-                    implicit_column_name: None,
-                    written_name: None,
-                    contains_aggregates: false,
-                    name_source: NameSource::Expression,
-                }
+                (expr, column.name.as_str())
+            })
+            .chain(row_id_column.map(|_| {
+                let expr = Expr::RowId {
+                    database: None,
+                    table: source_id,
+                };
+                (expr, "row id")
+            }))
+            .map(|(expr, name)| ResultSetColumn {
+                value_type: resolver.typing.value_type(&expr, Some(&tables)),
+                expr,
+                alias: Some(name.into()),
+                implicit_column_name: None,
+                written_name: None,
+                contains_aggregates: false,
+                name_source: NameSource::Expression,
             })
             .collect();
         let plan = SelectPlan::of_tables(
@@ -499,7 +515,7 @@ impl TablesBeforeStatement {
             result_columns,
             QueryDestination::placeholder_for_subquery(),
         );
-        let copy = JoinedTable::new_subquery_from_plan(
+        let mut copy = JoinedTable::new_subquery_from_plan(
             name,
             Plan::Select(Box::new(plan)),
             None,
@@ -511,9 +527,10 @@ impl TablesBeforeStatement {
             resolver,
         )?
         .table;
-        let Table::FromClauseSubquery(subquery) = &copy else {
+        let Table::FromClauseSubquery(subquery) = &mut copy else {
             unreachable!("new_subquery_from_plan makes a FROM clause subquery");
         };
+        Arc::make_mut(subquery).row_id_column = row_id_column;
         self.copies
             .push((table.namespace, subquery.as_ref().try_clone()?));
         Ok(copy)
@@ -546,6 +563,36 @@ impl TablesBeforeStatement {
 impl RowChanges {
     fn any(&self) -> bool {
         self.deletes || !self.updates.is_empty()
+    }
+
+    /// Whether these changes to the table `name` fire a trigger.
+    fn fire_a_trigger(
+        &self,
+        namespace: NamespaceRef,
+        name: &str,
+        resolver: &Resolver,
+        connection: &Connection,
+    ) -> Result<bool> {
+        let table = resolver
+            .with_schema(namespace.database_id, |schema| {
+                schema.get_btree_table(namespace.id, name)
+            })
+            .expect("a changed table is in the schema");
+        let set_columns: Vec<ast::Name> = self
+            .updates
+            .iter()
+            .map(|column| ast::Name::exact_str(&table.columns()[column].name))
+            .collect();
+        let update = FiringEvent::update(&table, UpdatedColumns::Names(&set_columns));
+        let events = [
+            self.inserts.then_some(FiringEvent::INSERT),
+            self.deletes.then_some(FiringEvent::DELETE),
+            (!set_columns.is_empty()).then_some(update),
+        ];
+        let fires = events.into_iter().flatten().any(|event| {
+            has_triggers_including_temp(resolver, namespace, &event, &table, connection)
+        });
+        Ok(fires)
     }
 
     /// How the actions of the foreign key `reference` change the child table
