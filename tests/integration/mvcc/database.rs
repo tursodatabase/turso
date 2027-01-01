@@ -13654,6 +13654,58 @@ fn transaction_does_not_begin_with_header_older_than_its_rows() {
     }
 }
 
+/// Each commit of one connection adds 1 to `t.v` and to a field of the database header. A
+/// transaction that reads both must see the same commit in both.
+#[test]
+fn read_transaction_sees_rows_and_header_of_same_commit() {
+    for pragma in ["PRAGMA schema_version", "PRAGMA user_version"] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let writer = db.connect();
+        writer.execute("CREATE TABLE t(v)").unwrap();
+        let start = get_rows(&writer, pragma)[0][0].as_int().unwrap();
+        writer
+            .execute(format!("INSERT INTO t VALUES ({start})"))
+            .unwrap();
+        let readers: Vec<_> = (0..4).map(|_| db.connect()).collect();
+        let writer = std::thread::spawn(move || {
+            for i in 0..500 {
+                let change_header = match pragma {
+                    "PRAGMA user_version" => format!("PRAGMA user_version = {}", start + i + 1),
+                    _ if i % 2 == 0 => "CREATE TABLE u(x)".to_string(),
+                    _ => "DROP TABLE u".to_string(),
+                };
+                for sql in ["BEGIN", "UPDATE t SET v = v + 1", &change_header, "COMMIT"] {
+                    execute_with_retry(&writer, sql);
+                }
+            }
+        });
+        std::thread::scope(|scope| {
+            let writer = &writer;
+            for conn in readers {
+                scope.spawn(move || {
+                    while !writer.is_finished() {
+                        execute_with_retry(&conn, "BEGIN CONCURRENT");
+                        // The first read starts the transaction. It fails with Busy while the
+                        // writer commits its header.
+                        let rows = conn
+                            .prepare("SELECT v FROM t")
+                            .and_then(|mut stmt| stmt.run_collect_rows());
+                        match rows {
+                            Ok(rows) => {
+                                let header = get_rows(&conn, pragma);
+                                assert_eq!(rows[0][0].as_int(), header[0][0].as_int(), "{pragma}");
+                            }
+                            Err(err) => assert!(matches!(err, LimboError::Busy), "{err}"),
+                        }
+                        execute_with_retry(&conn, "ROLLBACK");
+                    }
+                });
+            }
+        });
+        writer.join().unwrap();
+    }
+}
+
 /// Runs `sql`, and runs it again if it fails because of another connection.
 fn execute_with_retry(conn: &Arc<Connection>, sql: &str) {
     while let Err(err) = conn.execute(sql) {

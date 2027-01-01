@@ -6937,17 +6937,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 schema_stale = true;
                 return;
             }
+            // A commit that already has its end_ts but has not published its header yet
+            // would be visible in our row snapshot but not in our header. We would run our old
+            // schema against the new rows, or read an old user_version with them.
+            if self.exclusive_tx_has_unpublished_header() {
+                header_unpublished = true;
+                return;
+            }
+            // Copy the header after the check, because that commit can end at any time. A new
+            // one cannot take its end_ts while we hold the clock.
             let header = self
                 .global_header
                 .read()
                 .expect("global_header initialized above");
-            // A commit that already has its end_ts but has not published its header yet
-            // would be visible in our row snapshot but not in our header. We would run our old
-            // schema against the new rows, or read an old user_version with them.
-            if self.exclusive_tx_has_unpublished_header(header) {
-                header_unpublished = true;
-                return;
-            }
             self.insert_new_tx(tx_id, ts, || {
                 Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
             });
@@ -7928,8 +7930,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Returns true if the exclusive transaction has taken its commit timestamp, but its
-    /// header changes are not in `published`, a copy of `global_header`.
-    fn exclusive_tx_has_unpublished_header(&self, published: DatabaseHeader) -> bool {
+    /// header changes are not in `global_header` yet.
+    fn exclusive_tx_has_unpublished_header(&self) -> bool {
         let Some(entry) = self.txs.get(&self.exclusive_tx.load(Ordering::Acquire)) else {
             return false;
         };
@@ -7943,6 +7945,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return false;
         }
         let tx_header = *tx.header.read();
+        let published = self
+            .global_header
+            .read()
+            .expect("begin_tx initialized global_header");
         let mut expected = published;
         expected.copy_transaction_fields(&tx_header);
         expected != published
