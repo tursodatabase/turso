@@ -72,6 +72,129 @@ fn pragma_wal_checkpoint_keeps_later_commit() {
     }
 }
 
+/// `PRAGMA journal_mode` runs a TRUNCATE checkpoint before it changes the mode.
+#[test]
+fn journal_mode_change_keeps_later_commit() {
+    for (journal_mode, pragma) in [
+        (JournalMode::Wal, "PRAGMA journal_mode = 'mvcc'"),
+        (JournalMode::Mvcc, "PRAGMA journal_mode = 'wal'"),
+    ] {
+        for in_flight in [InFlight::WalTruncate, InFlight::BackfillWrite] {
+            for failed_steps in [1, 3] {
+                let result =
+                    commit_after_failed_wait(journal_mode, in_flight, failed_steps, |conn| {
+                        conn.execute(pragma)
+                    });
+                assert!(result.is_err(), "the pragma must report the failure");
+            }
+        }
+    }
+}
+
+/// A journal mode change must not use or release the checkpoint of another statement of the
+/// same connection. The INSERT is stopped at each of its requests, also in its automatic
+/// checkpoint.
+#[test]
+fn journal_mode_change_is_refused_while_a_statement_is_active() {
+    for (journal_mode, auto_checkpoint, pragma) in [
+        (
+            "wal",
+            "PRAGMA wal_autocheckpoint = 1",
+            "PRAGMA journal_mode = 'mvcc'",
+        ),
+        (
+            "mvcc",
+            "PRAGMA mvcc_checkpoint_threshold = 1",
+            "PRAGMA journal_mode = 'wal'",
+        ),
+    ] {
+        let mut stopped_in_checkpoint = false;
+        for requests in 0.. {
+            let case = format!("{pragma}, after {requests} requests");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal_mode.db");
+            let io = Arc::new(QueuedIo::new());
+            let db = open(io.clone(), path.to_str().unwrap());
+            let conn = connect(&db);
+            conn.execute(format!("PRAGMA journal_mode = '{journal_mode}'"))
+                .unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute(auto_checkpoint).unwrap();
+
+            let mut insert = conn.prepare("INSERT INTO t VALUES (1)").unwrap();
+            let mut finished = false;
+            for _ in 0..=requests {
+                while io.pending_events().is_empty() && !finished {
+                    finished = !matches!(insert.step().unwrap(), StepResult::IO);
+                }
+                if finished {
+                    break;
+                }
+                stopped_in_checkpoint |= io.pending_events().iter().any(|event| {
+                    event.path.ends_with("journal_mode.db")
+                        && matches!(event.kind, QueuedIoOpKind::Pwrite | QueuedIoOpKind::Pwritev)
+                });
+                io.step().unwrap();
+            }
+            if finished {
+                break;
+            }
+
+            let result = conn.execute(pragma);
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{case}: {result:?}"
+            );
+            insert.run_ignore_rows().expect(&case);
+            drop(insert);
+
+            conn.execute(pragma).expect(&case);
+            let writer = connect(&db);
+            writer.execute("INSERT INTO t VALUES (2)").expect(&case);
+            let rows: Vec<(i64,)> = writer.exec_rows("SELECT id FROM t ORDER BY id");
+            assert_eq!(rows, [(1,), (2,)], "{case}");
+        }
+        assert!(stopped_in_checkpoint, "no checkpoint ran: {pragma}");
+    }
+}
+
+/// The other order: a statement cannot start while the same connection changes the journal
+/// mode, also while the change prepares the MVCC store.
+#[test]
+fn statement_is_refused_during_journal_mode_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal_mode.db");
+    let io = Arc::new(QueuedIo::new());
+    let db = open(io.clone(), path.to_str().unwrap());
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    for pragma in [
+        "PRAGMA journal_mode = 'mvcc'",
+        "PRAGMA journal_mode = 'wal'",
+    ] {
+        let mut insert = conn.prepare("INSERT INTO t VALUES (1)").unwrap();
+        let mut change = conn.prepare(pragma).unwrap();
+        let mut requests = 0;
+        while matches!(change.step().unwrap(), StepResult::IO) {
+            let result = insert.step();
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{pragma}, after {requests} requests: {result:?}"
+            );
+            io.step().unwrap();
+            requests += 1;
+        }
+        assert!(requests > 1, "{pragma} did no IO");
+        change.run_ignore_rows().unwrap();
+        drop(change);
+        drop(insert);
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        conn.execute("DELETE FROM t").unwrap();
+    }
+}
+
 /// The checkpoint writes two pages that are not adjacent. The first write is in flight
 /// when the second one cannot be submitted.
 #[test]

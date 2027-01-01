@@ -18308,6 +18308,7 @@ pub(super) fn op_journal_mode(
             if !matches!(result, InsnFunctionStepResult::IO) {
                 // Reset state if we are done with this instruction
                 state.active_op_state.clear();
+                state.explicit_checkpoint_guard = None;
             }
             Ok(result)
         }
@@ -18446,6 +18447,13 @@ fn op_journal_mode_inner(
                     )
                     .into());
                 }
+
+                // The mode change runs checkpoints and clears the page cache. Another
+                // statement of this connection can use the same pager state, for example
+                // in an automatic checkpoint. SQLite also refuses the change while
+                // another statement is active.
+                state.explicit_checkpoint_guard =
+                    Some(connection.begin_explicit_checkpoint(pager.clone(), true)?);
 
                 state.active_op_state.journal_mode().new_mode = Some(new_mode);
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Checkpoint;
