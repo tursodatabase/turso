@@ -24,21 +24,21 @@ use turso_pg_catalog::{
     PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::errcodes::{
-    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_NAME,
-    ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_COLUMN,
+    ERRCODE_DUPLICATE_OBJECT, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INVALID_NAME, ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::type_stmt::{PgDomainElement, PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::{PgCompositeField, PgDomainElement, PgTypeName, PgTypeStmt};
 
-use crate::attributes::ColumnNumbers;
+use crate::attributes::{Attribute, ColumnNumbers};
 use crate::catalog_columns::{stored_values, PrintedRow};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{class_kind_of_stored_row, ClassCatalog, ClassKind, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
-use crate::error::{dialect_error, not_supported, sql_parse_error, sqlstate_error};
+use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::{check_schema_privilege, lookup_explicit_namespace};
 use crate::namespace::namespace_oid;
 use crate::node_tree::NodeTree;
@@ -263,6 +263,12 @@ impl TypeCatalog {
         self.composite_relations.contains(&relation)
     }
 
+    /// Whether `stored` is the row type of a relation that is not a composite type. It goes with
+    /// its relation, which is the only object that a statement can drop.
+    fn is_row_type_of_relation(&self, stored: &StoredType) -> bool {
+        stored.typrelid != 0 && !self.is_composite_relation(stored.typrelid)
+    }
+
     pub(crate) fn by_oid(&self, oid: Oid) -> Option<&StoredType> {
         self.by_oid.get(&oid)
     }
@@ -315,7 +321,9 @@ impl TypeCatalog {
         let mut names: Vec<(bool, String)> = self
             .by_oid
             .values()
-            .filter(|stored| stored.typnamespace == namespace && stored.typrelid == 0)
+            .filter(|stored| {
+                stored.typnamespace == namespace && !self.is_row_type_of_relation(stored)
+            })
             .filter(|stored| {
                 self.by_oid
                     .get(&stored.typelem)
@@ -723,8 +731,8 @@ pub(crate) fn emit_type_statement(
         PgTypeStmt::CreateEnum { name, labels } => {
             emit_create_enum(program, ctx, state, name, labels)?
         }
-        PgTypeStmt::CreateComposite { .. } => {
-            return Err(not_supported("CREATE TYPE ... AS (fields)"))
+        PgTypeStmt::CreateComposite { name, fields } => {
+            emit_create_composite(program, ctx, state, name, fields)?
         }
         PgTypeStmt::DropType {
             names,
@@ -760,6 +768,60 @@ pub(crate) fn emit_type_statement(
         }
     }
     Ok(CatalogEffect::ChangesCatalog)
+}
+
+/// Port of `DefineCompositeType`.
+fn emit_create_composite(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    state: &SchemaState,
+    name: &PgTypeName,
+    fields: &[PgCompositeField],
+) -> turso_core::Result<()> {
+    let namespace = creation_namespace(ctx, name)?;
+    if let Some(existing) = state
+        .types
+        .by_name(pg_namespace_oid(namespace), &name.name)
+        .filter(|existing| !is_array_of_its_element(state, existing))
+    {
+        return Err(sqlstate_error(
+            ERRCODE_DUPLICATE_OBJECT,
+            format!("type \"{}\" already exists", existing.typname),
+            None,
+        ));
+    }
+    let typer = state
+        .typer()
+        .typer()
+        .searching(crate::typer::session_search_path(ctx.connection));
+    // PostgreSQL counts the fields before it looks at their types.
+    ColumnNumbers::of_new_table(fields.len())?;
+    for (index, field) in fields.iter().enumerate() {
+        if fields[..index].iter().any(|other| other.name == field.name) {
+            return Err(sqlstate_error(
+                ERRCODE_DUPLICATE_COLUMN,
+                format!("column \"{}\" specified more than once", field.name),
+                None,
+            ));
+        }
+    }
+    // FIXME(pg-usage-check): PostgreSQL needs USAGE on the schema of the type of a field, and
+    // refuses with 42501. This lookup does not know the role of the statement, because
+    // `CmdContext` does not give the usage role of the resolver to a dialect statement.
+    // CREATE DOMAIN and CREATE FUNCTION read their types the same way.
+    let types = fields
+        .iter()
+        .map(|field| typer.type_of_declaration(&field.ty, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (field, ty) in fields.iter().zip(&types) {
+        typer.check_attribute_type(&field.name, ty.ty.id.0)?;
+    }
+    let attributes: Vec<Attribute> = fields
+        .iter()
+        .zip(types)
+        .map(|(field, ty)| Attribute::of_field(field.name.clone(), ty, field.ty.array_dimensions))
+        .collect();
+    crate::classes::emit_new_composite_type(program, ctx, namespace, &name.name, &attributes)
 }
 
 /// Port of `DefineEnum`.
@@ -999,7 +1061,7 @@ pub(crate) fn emit_new_row_type(
         &row_type,
         type_oid_reg,
         array_oid_reg,
-        Some(relation_oid_reg),
+        Some((relation_oid_reg, kind)),
     )?;
 
     emit_catalog_apply(
@@ -1007,7 +1069,7 @@ pub(crate) fn emit_new_row_type(
         RowTypeCreated {
             row_type,
             array_type,
-            composite: kind == ClassKind::CompositeType,
+            composite: kind.is_standalone_type(),
         },
         vec![relation_oid_reg, array_oid_reg, type_oid_reg],
     );
@@ -1166,9 +1228,10 @@ fn is_array_of_its_element(state: &SchemaState, stored: &StoredType) -> bool {
 /// Emits a pg_type row. The caller fills in the other type oids and inserts it.
 /// Emits the rows of pg_depend of a new type, whose oid is in
 /// `type_oid_reg`, and of its array type, whose oid is in `array_oid_reg`,
-/// as `GenerateTypeDependencies` records them. The row type of a relation
-/// is a part of the relation in `relation_oid_reg`. Any other type depends
-/// on its schema, and a domain on its base type. The array type is a part
+/// as `GenerateTypeDependencies` records them. The row type of a table or
+/// a view is a part of the relation in `relation`. The class of a composite
+/// type is a part of its row type, which depends on its schema, as any other
+/// type does. A domain depends on its base type. The array type is a part
 /// of its element type.
 fn emit_new_type_dependencies(
     program: &mut ProgramBuilder,
@@ -1176,7 +1239,7 @@ fn emit_new_type_dependencies(
     stored: &StoredType,
     type_oid_reg: usize,
     array_oid_reg: usize,
-    relation_oid_reg: Option<usize>,
+    relation: Option<(usize, ClassKind)>,
 ) -> turso_core::Result<()> {
     let address = ObjectAddress::of_type(DependOid::Register(type_oid_reg));
     let mut dependencies = vec![Dependency {
@@ -1184,8 +1247,22 @@ fn emit_new_type_dependencies(
         referenced: address,
         kind: DependencyKind::Internal,
     }];
-    match relation_oid_reg {
-        Some(relation_oid_reg) => dependencies.push(Dependency {
+    match relation {
+        // The class of a composite type has the row type as its part, and the row type
+        // belongs to a schema.
+        Some((relation_oid_reg, kind)) if kind.is_standalone_type() => dependencies.extend([
+            Dependency {
+                dependent: ObjectAddress::relation(DependOid::Register(relation_oid_reg)),
+                referenced: address,
+                kind: DependencyKind::Internal,
+            },
+            Dependency {
+                dependent: address,
+                referenced: ObjectAddress::namespace(i64::from(stored.typnamespace)),
+                kind: DependencyKind::Normal,
+            },
+        ]),
+        Some((relation_oid_reg, _)) => dependencies.push(Dependency {
             dependent: address,
             referenced: ObjectAddress::relation(DependOid::Register(relation_oid_reg)),
             kind: DependencyKind::Internal,

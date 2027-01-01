@@ -499,6 +499,19 @@ impl Attribute {
         })
     }
 
+    /// The attribute of a field of a composite type, which has no default and no identity.
+    pub(crate) fn of_field(name: String, ty: ast::ValueType, dimensions: u32) -> Self {
+        Self {
+            name,
+            ty,
+            dimensions,
+            not_null: false,
+            has_default: false,
+            identity: None,
+            generated: false,
+        }
+    }
+
     /// The attribute of `column`, a column of a relation that is not a
     /// table. Such a column has no default and no identity.
     fn of_column(column: &Column) -> Result<Self> {

@@ -210,6 +210,12 @@ impl ClassKind {
         format!("This operation is not supported for {}.", self.plural())
     }
 
+    /// Whether a class of this kind is a type that stands alone: its row type is the object, and
+    /// the class is a part of it. The row type of any other class is a part of the class.
+    pub(crate) fn is_standalone_type(self) -> bool {
+        self == Self::CompositeType
+    }
+
     /// Whether the relation that the schema of the engine has for a class of this kind has the
     /// name of the class. An index gets its engine name when the catalog completes, and a
     /// composite type has no relation.
@@ -305,6 +311,12 @@ pub(crate) struct RelationClass {
 }
 
 impl RelationClass {
+    /// Whether this is the index of a PRIMARY KEY or UNIQUE constraint. The engine's schema has
+    /// every other index under its PostgreSQL name.
+    pub(crate) fn is_constraint_index(&self) -> bool {
+        self.relkind == ClassKind::Index && self.engine_name.as_ref() != Some(&self.relname)
+    }
+
     /// The fields of a composite type. None for any other relation.
     pub(crate) fn composite_fields(&self) -> Option<&[attributes::Attribute]> {
         (self.relkind == ClassKind::CompositeType).then(|| &*self.fields)
@@ -2016,6 +2028,9 @@ enum NewRelationKind<'a> {
         natts: usize,
     },
     Sequence,
+    Composite {
+        fields: Arc<[attributes::Attribute]>,
+    },
     Index {
         /// The table of the index, in the same namespace. Its owner owns
         /// the index.
@@ -2035,6 +2050,7 @@ impl NewRelationKind<'_> {
             NewRelationKind::Table { natts, .. }
             | NewRelationKind::View { natts }
             | NewRelationKind::MaterializedView { natts } => *natts,
+            NewRelationKind::Composite { fields } => fields.len(),
             // A sequence is read as the row `(last_value, log_cnt, is_called)`.
             NewRelationKind::Sequence => 3,
             NewRelationKind::Index { row, .. } => row.columns.len(),
@@ -2049,6 +2065,7 @@ impl NewRelationKind<'_> {
             Self::MaterializedView { .. } => ClassKind::MaterializedView,
             Self::Sequence => ClassKind::Sequence,
             Self::Index { .. } => ClassKind::Index,
+            Self::Composite { .. } => ClassKind::CompositeType,
         }
     }
 }
@@ -2059,6 +2076,50 @@ enum IndexedTable {
     Oid(i64),
     /// The register of a table that the same statement creates.
     Register(usize),
+}
+
+/// Writes the class row, the rows of the fields and the dependencies of a new composite type, as
+/// `DefineCompositeType` does through `DefineRelation`. The row types come with the class row.
+pub(crate) fn emit_new_composite_type(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    name: &str,
+    fields: &[attributes::Attribute],
+) -> turso_core::Result<()> {
+    let rows = open_class_rows(program, ctx)?;
+    let oid_reg = rows
+        .new_relation(
+            program,
+            NewRelation {
+                engine_name: None,
+                ..NewRelation::of_relation(
+                    namespace,
+                    name,
+                    NewRelationKind::Composite {
+                        fields: fields.into(),
+                    },
+                )
+            },
+        )?
+        .expect("a composite type has a class row");
+    let of_types = emit_new_columns(program, ctx.schema, oid_reg, fields)?;
+    depends::emit_dependencies(program, ctx.schema, of_types)
+}
+
+/// [`ClassRowWriter::open`] for a statement that must write class rows: a composite type has no
+/// relation in the schema of the engine to stand for it.
+fn open_class_rows<'a>(
+    program: &mut ProgramBuilder,
+    ctx: &'a CmdContext<'a>,
+) -> turso_core::Result<ClassRowWriter<'a>> {
+    ClassRowWriter::open(program, ctx)?.ok_or_else(|| {
+        sqlstate_error(
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
+            format!("the database has no {} table", PgClass::NAME),
+            None,
+        )
+    })
 }
 
 /// Inserts the class rows of a table and of the indexes of its PRIMARY KEY
@@ -3696,6 +3757,10 @@ fn emit_class_row_insert(
         engine_name: new.engine_name.map(str::to_string),
         kind,
         columns: ColumnNumbers::of_new_relation(new.kind.natts()),
+        fields: match &new.kind {
+            NewRelationKind::Composite { fields } => fields.clone(),
+            _ => Arc::default(),
+        },
         index_expressions,
     }
     .emit(program, oid_reg, engine_owner_reg, indexed_table_reg);
@@ -4011,6 +4076,8 @@ struct ClassCreated {
     kind: ClassKind,
     /// The numbers of the columns of the new relation.
     columns: ColumnNumbers,
+    /// The fields of a new composite type.
+    fields: Arc<[attributes::Attribute]>,
     /// The expressions of a new index.
     index_expressions: Arc<IndexExpressions>,
 }
@@ -4041,7 +4108,7 @@ impl ClassCreated {
             relindrelid: read_back_integer(indexed_table)?,
             index_expressions: self.index_expressions.clone(),
             columns: self.columns.clone(),
-            fields: Arc::default(),
+            fields: self.fields.clone(),
             relnamespace: self.namespace,
             relkind: self.kind,
             relowner: read_back_role(owner)?,
@@ -4438,6 +4505,7 @@ mod tests {
             engine_name: Some("t".to_string()),
             kind: ClassKind::Table,
             columns: ColumnNumbers::of_new_relation(2),
+            fields: Arc::default(),
             index_expressions: Arc::default(),
         };
         let mut classes = ClassCatalog::default();
@@ -4703,6 +4771,7 @@ mod tests {
                 engine_name: Some(name.to_string()),
                 kind,
                 columns: ColumnNumbers::default(),
+                fields: Arc::default(),
                 index_expressions: Arc::default(),
             }
             .apply_to(

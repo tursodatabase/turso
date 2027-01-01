@@ -293,7 +293,7 @@ fn find_relation<'a>(
     name: &str,
 ) -> Result<&'a RelationClass> {
     match lookup_relation(conn, schema, schema_name, name)? {
-        Some(NamedRelation::Class(class)) if is_constraint_index(class) => {
+        Some(NamedRelation::Class(class)) if class.is_constraint_index() => {
             Err(not_supported("COMMENT ON the index of a constraint"))
         }
         Some(NamedRelation::Class(class)) => Ok(class),
@@ -367,12 +367,6 @@ pub(crate) fn undefined_relation(schema_name: Option<&str>, name: &str) -> Limbo
         format!("relation \"{name}\" does not exist"),
         None,
     )
-}
-
-/// Whether `class` is the index of a PRIMARY KEY or UNIQUE constraint. The
-/// engine's schema has every other relation under its PostgreSQL name.
-fn is_constraint_index(class: &RelationClass) -> bool {
-    class.engine_name.as_ref() != Some(&class.relname)
 }
 
 /// Fails unless the current role has the privileges of the owner of
