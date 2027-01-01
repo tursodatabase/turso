@@ -2124,10 +2124,11 @@ pub(crate) fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -
     if visitor.report_target_tables() {
         visitor.trigger_table(trigger)?;
     }
-    if let Some(when_clause) = &trigger.when_clause {
+    let data = SqliteTriggerData::of(trigger);
+    if let Some(when_clause) = &data.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
     }
-    for command in &SqliteTriggerData::of(trigger).commands {
+    for command in &data.commands {
         visit_trigger_cmd(command, visitor)?;
     }
     Ok(())

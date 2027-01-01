@@ -23,6 +23,7 @@ use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
 use crate::vtab::VirtualTableType;
 use crate::AggregateClause;
+use compact_str::CompactString;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
 /// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
@@ -818,6 +819,10 @@ pub enum AnalyzedExpression<'a> {
     Policy(&'a Table),
     /// A `(SELECT value)` without FROM in a policy condition ([bind_policy_subquery_value]).
     PolicySubqueryValue(&'a Table),
+    /// The WHEN condition of a trigger on the table, which the catalog of a typed dialect stores
+    /// ([crate::dialect::TriggerCondition::Analyzed]). It reads the rows `old` and `new` of the
+    /// table ([TableInternalId::OLD_ROW] and [TableInternalId::NEW_ROW]).
+    TriggerWhen(&'a Table),
 }
 
 /// Binds and types a stored expression, and keeps each SQL function call as an
@@ -852,6 +857,19 @@ pub(crate) fn analyze_stored_expression(
             analyze_policy_subquery_value(expr, table, id, namespace, true, resolver)?.1
         }
         AnalyzedExpression::DomainCheck => analyze_domain_check(expr, true, resolver)?,
+        AnalyzedExpression::TriggerWhen(table) => {
+            let row = |name: &str, id| {
+                table_reference(table, CompactString::from(name), true, id, namespace)
+            };
+            let mut rows = TableReferences::new(
+                vec![
+                    row("old", TableInternalId::OLD_ROW),
+                    row("new", TableInternalId::NEW_ROW),
+                ],
+                vec![],
+            );
+            analyze_names(expr, Some(&mut rows), &trigger_when_scope(), resolver, None)?
+        }
         AnalyzedExpression::IndexKey(table) => {
             self_reference(expr, table, SelfReference::IndexExpression)?
         }
@@ -951,6 +969,9 @@ pub(crate) fn finish_stored_analysis(
         | AnalyzedExpression::PolicySubqueryValue(_) => {
             unreachable!("no catalog stores the typed tree of an expression of this kind")
         }
+        AnalyzedExpression::TriggerWhen(_) => {
+            unreachable!("finish_trigger_when finishes the condition of a trigger")
+        }
     };
     let mut tables = match table {
         Some(table) => {
@@ -958,8 +979,25 @@ pub(crate) fn finish_stored_analysis(
         }
         None => TableReferences::new(vec![], vec![]),
     };
+    finish_in_scope(expr, &mut tables, &scope, resolver)
+}
+
+/// Does the two steps of [finish_stored_analysis] for the saved WHEN condition of a trigger. The
+/// caller first replaces each column of the OLD and NEW rows with its value.
+pub(crate) fn finish_trigger_when(expr: &mut Expr, resolver: &Resolver<'_>) -> Result<()> {
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    finish_in_scope(expr, &mut no_tables, &trigger_when_scope(), resolver)
+}
+
+/// Does the two steps of [finish_stored_analysis] for an expression that reads `tables`.
+fn finish_in_scope(
+    expr: &mut Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
     let mut binding = NameBinding {
-        tables: Some(&mut tables),
+        tables: Some(tables),
         subquery_context: None,
         error: None,
         inlinable_calls: 0,
@@ -970,7 +1008,7 @@ pub(crate) fn finish_stored_analysis(
         checks_function_body: false,
     };
     let typing = resolver.typing.typer();
-    wrap_calls_of_stored_analysis(&mut binding, expr, &scope, resolver, typing)?;
+    wrap_calls_of_stored_analysis(&mut binding, expr, scope, resolver, typing)?;
     let analyzed = Analyzed {
         inlinable_calls: binding.inlinable_calls,
     };
@@ -1062,29 +1100,42 @@ fn self_table_references(
     namespace: NamespaceRef,
     resolver: &Resolver<'_>,
 ) -> TableReferences {
+    let name = resolver.schema().ident_rules().key(table.name()).into();
     TableReferences::new(
-        vec![crate::translate::plan::JoinedTable {
-            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
-                iter_dir: crate::translate::plan::IterationDirection::Forwards,
-                index: None,
-            }),
-            unmatched_right_rows_plan: None,
-            table: table.clone(),
-            identifier: resolver.schema().ident_rules().key(table.name()).into(),
-            has_alias: false,
-            internal_id,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-            permissions: None,
-        }],
+        vec![table_reference(table, name, false, internal_id, namespace)],
         vec![],
     )
+}
+
+/// `table` with the name `identifier` and the id `internal_id`, for an expression that no query
+/// has. `has_alias` says that `identifier` is not the name of the table.
+fn table_reference(
+    table: &Table,
+    identifier: CompactString,
+    has_alias: bool,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+) -> crate::translate::plan::JoinedTable {
+    crate::translate::plan::JoinedTable {
+        op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
+            iter_dir: crate::translate::plan::IterationDirection::Forwards,
+            index: None,
+        }),
+        unmatched_right_rows_plan: None,
+        table: table.clone(),
+        identifier,
+        has_alias,
+        internal_id,
+        join_info: None,
+        col_used_mask: ColumnUsedMask::default(),
+        column_use_counts: Vec::new(),
+        expression_index_usages: Vec::new(),
+        namespace,
+        indexed: None,
+        plan_estimate: None,
+        row_filter: None,
+        permissions: None,
+    }
 }
 
 /// The scope of a schema expression of `kind`.
@@ -1097,6 +1148,16 @@ fn self_reference_scope(
         self_reference: Some(kind),
         stored_schema,
         completion,
+        ..BindScope::default()
+    }
+}
+
+/// The scope of [AnalyzedExpression::TriggerWhen]. The condition is not an expression of one
+/// table's schema, so it has no [SelfReference].
+fn trigger_when_scope() -> BindScope<'static> {
+    BindScope {
+        stored_schema: true,
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "WHEN" }),
         ..BindScope::default()
     }
 }
@@ -1400,7 +1461,7 @@ fn bind_name(
             check_column_has_type(*table, *column, binding.tables.as_deref())?;
         }
         Expr::Literal(_) => {}
-        Expr::RowId { .. } if scope.self_reference.is_some() => {
+        Expr::RowId { .. } if scope.self_reference.is_some() || scope.stored_schema => {
             return Err(LimboError::NotSupported(
                 "the row id of a table in a stored expression is not supported".to_string(),
             ));

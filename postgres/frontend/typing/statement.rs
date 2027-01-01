@@ -724,18 +724,20 @@ fn value_type(typid: Oid, typmod: i32, collation: Oid) -> ValueType {
 // FIXME(pg-composite): PostgreSQL computes a record value. Core has no stored
 // form for a record and fails with "row value misused".
 fn refuse_row_value(expr: &Expr) -> Result<()> {
-    let Expr::Typed(node) = expr else {
-        return Ok(());
-    };
-    match node.as_ref() {
-        Typed::Row { .. } => {
-            return Err(Report::unsupported("a row value as a value is not supported").into());
-        }
-        Typed::RowNullTest { .. } => return Ok(()),
+    match expr {
+        Expr::Typed(node) => match node.as_ref() {
+            Typed::Row { .. } => {
+                return Err(Report::unsupported("a row value as a value is not supported").into());
+            }
+            Typed::RowNullTest { .. } => return Ok(()),
+            _ => {}
+        },
+        // `(a, b) IN (subquery)` compares the fields of the row.
+        Expr::SubqueryResult { .. } => return Ok(()),
         _ => {}
     }
     let mut result = Ok(());
-    node.for_each_child(&mut |child| {
+    nodes::for_each_child(expr, &mut |child| {
         if result.is_ok() {
             result = refuse_row_value(child);
         }

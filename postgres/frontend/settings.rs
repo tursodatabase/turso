@@ -850,6 +850,7 @@ mod tests {
             vec![Attribute {
                 attname: name.to_string(),
                 atttypid,
+                attcollation: 0,
                 attisdropped: false,
             }]
         };

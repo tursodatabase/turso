@@ -120,12 +120,36 @@ impl Dialect for PostgresDialect {
             };
             return crate::plpgsql::write_trigger_body(returned, trigger, builder);
         }
-        // tursopg creates no trigger in sqlite_schema, so such a trigger comes
-        // from another frontend. Its commands are SQLite commands.
-        Err(LimboError::NotSupported(
-            "triggers are not supported".to_string(),
-        ))
+        Err(sqlite_trigger_error())
     }
+
+    fn trigger_condition(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        trigger: &turso_core::schema::Trigger,
+    ) -> Result<Option<turso_core::dialect::TriggerCondition>> {
+        let Some(data) = crate::triggers::PgTriggerData::of(trigger) else {
+            return Err(sqlite_trigger_error());
+        };
+        let Some(when) = &data.when else {
+            return Ok(None);
+        };
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table.name.as_str()))
+            .expect("the table of a trigger of pg_trigger has a class row");
+        // The load of the schema state checks that the table has the columns.
+        // The trigger depends on them, so the table keeps them while it has
+        // the trigger.
+        let condition = when
+            .analyzed(&class.columns)
+            .expect("the table has the columns that the WHEN condition reads");
+        Ok(Some(turso_core::dialect::TriggerCondition::Analyzed(
+            condition,
+        )))
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -761,6 +785,13 @@ impl PostgresDialect {
             )),
         }
     }
+}
+
+/// The error of a statement that fires a trigger of `sqlite_schema`. tursopg
+/// creates no such trigger, so it comes from another frontend, and its WHEN
+/// condition and its commands are in the SQL of SQLite.
+fn sqlite_trigger_error() -> LimboError {
+    LimboError::NotSupported("triggers are not supported".to_string())
 }
 
 impl DialectChecks for PostgresDialect {

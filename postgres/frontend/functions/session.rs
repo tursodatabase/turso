@@ -111,6 +111,16 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// or None when the relation has no such column.
     fn get_attname(&self, relid: Oid, attnum: i16) -> Result<Option<String>>;
 
+    /// The text of the WHEN condition `tgqual` of a trigger on the relation
+    /// with the oid `relid`, as `get_rule_expr` prints it in the deparse
+    /// context of `pg_get_triggerdef_worker`.
+    fn deparse_trigger_qual(
+        &self,
+        relid: Oid,
+        tgqual: &crate::node_tree::NodeTree,
+        pretty: bool,
+    ) -> Result<String>;
+
     /// `SearchSysCacheExists1(STATEXTOID, statextid)`: whether pg_statistic_ext
     /// has a row with the oid `statextid`.
     fn statistics_object_exists(&self, statextid: Oid) -> Result<bool>;
@@ -221,12 +231,13 @@ pub(crate) trait CatalogLookup: TypeLookup {
 pub(crate) struct Attribute {
     pub(crate) attname: String,
     pub(crate) atttypid: Oid,
+    pub(crate) attcollation: Oid,
     pub(crate) attisdropped: bool,
 }
 
 /// The columns of a row of pg_trigger that `pg_get_triggerdef_worker`
-/// reads. tursopg stores no trigger with `tgconstraint`, transition tables
-/// or `tgqual`, so the row has none of these columns.
+/// reads. tursopg stores no trigger with `tgconstraint` or transition
+/// tables, so the row has none of these columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerRow {
     pub(crate) tgname: String,
@@ -237,6 +248,8 @@ pub(crate) struct TriggerRow {
     pub(crate) tgattr: Vec<i16>,
     /// The arguments in `tgargs`, without the 0 byte after each one.
     pub(crate) tgargs: Vec<String>,
+    /// The WHEN condition.
+    pub(crate) tgqual: Option<crate::node_tree::NodeTree>,
 }
 
 /// A function that [Session::funcname_get_candidates] finds: a part of
@@ -548,6 +561,15 @@ impl CatalogLookup for FixedSession {
     }
 
     fn get_attname(&self, _relid: Oid, _attnum: i16) -> Result<Option<String>> {
+        Err(no_catalog())
+    }
+
+    fn deparse_trigger_qual(
+        &self,
+        _relid: Oid,
+        _tgqual: &crate::node_tree::NodeTree,
+        _pretty: bool,
+    ) -> Result<String> {
         Err(no_catalog())
     }
 

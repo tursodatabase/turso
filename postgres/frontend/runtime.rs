@@ -191,6 +191,7 @@ impl CatalogLookup for ConnectionSession<'_> {
                     .map(|attribute| Attribute {
                         attname: attribute.name,
                         atttypid: attribute.ty.ty.id.0,
+                        attcollation: attribute.ty.collation.0,
                         attisdropped: false,
                     })
                     .collect())
@@ -206,6 +207,16 @@ impl CatalogLookup for ConnectionSession<'_> {
         Ok(class.zip(number).and_then(|(class, number)| {
             crate::depends::column_name(self.connection, class, number)
         }))
+    }
+
+    // The printer reads the names of the columns in the schema of the engine.
+    fn deparse_trigger_qual(
+        &self,
+        relid: Oid,
+        tgqual: &crate::node_tree::NodeTree,
+        pretty: bool,
+    ) -> Result<String> {
+        crate::trigger_when::when_text(self.connection, i64::from(relid), tgqual, pretty)
     }
 
     fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
@@ -1676,6 +1687,7 @@ impl DialectScalarFunc for RowConstructor {
                     .map(|(name, column)| Attribute {
                         attname: name.clone(),
                         atttypid: column.ty.id.0,
+                        attcollation: column.collation.0,
                         attisdropped: false,
                     })
                     .collect();

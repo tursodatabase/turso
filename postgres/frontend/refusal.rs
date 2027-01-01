@@ -69,6 +69,7 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             let place = match clause {
                 Some("JOIN/ON" | "JOIN/USING") => "in JOIN conditions".to_string(),
                 Some("LATERAL") => "in FROM clause of their own query level".to_string(),
+                Some("WHEN") => "in trigger WHEN conditions".to_string(),
                 Some(clause) => format!("in {clause}"),
                 // FIXME(pg-typer-hooks): for `INSERT INTO t VALUES (count(*))` PostgreSQL says
                 // "not allowed in VALUES". Core does not name that clause. Each clause that binds

@@ -6,12 +6,14 @@
 //! and gives back the same body after that. The dialect of the database
 //! writes the commands of the trigger with the builder (see
 //! [crate::Dialect::compile_trigger_body]). The statement compiles the WHEN
-//! condition of each trigger itself, and calls the body with
+//! condition of each trigger itself, which the dialect gives it (see
+//! [crate::Dialect::trigger_condition]), and calls the body with
 //! [emit_trigger_call]. When a body does not compile, the statement gets the
 //! error of the body where it calls the body, as in SQLite (see
 //! [FiringBody::Failed]).
 
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
+use crate::dialect::TriggerCondition;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
     ident::{self, IdentRules},
@@ -168,6 +170,15 @@ impl TriggerRow {
         }
     }
 
+    /// The row that a typed WHEN condition reads as the table `table`.
+    fn from_table(table: ast::TableInternalId) -> Self {
+        match table {
+            ast::TableInternalId::OLD_ROW => Self::Old,
+            ast::TableInternalId::NEW_ROW => Self::New,
+            table => unreachable!("a WHEN condition reads only OLD and NEW, not {table}"),
+        }
+    }
+
     /// Whether a trigger on `event` has this row: an INSERT trigger has NEW,
     /// a DELETE trigger has OLD, and an UPDATE trigger has both.
     fn exists_for(self, event: &TriggerEvent) -> bool {
@@ -231,7 +242,11 @@ impl<'r> TriggerFactory<'r> {
                 .body_of(&trigger, database_id, statement)
                 .unwrap_or_else(FiringBody::Failed);
             let failed = matches!(body, FiringBody::Failed(_));
-            firing.push(FiringTrigger { trigger, body })?;
+            firing.push(FiringTrigger {
+                trigger,
+                database_id,
+                body,
+            })?;
             // The statement calls the triggers in this order, and fails where
             // it calls this body. So it calls no trigger after this one, and
             // their bodies do not compile. In a tree of triggers, they would
@@ -680,14 +695,9 @@ impl FiringTriggers {
 #[derive(Clone)]
 pub(crate) struct FiringTrigger {
     trigger: Arc<Trigger>,
+    /// The database whose schema has the trigger, as in [BodyKey].
+    database_id: usize,
     body: FiringBody,
-}
-
-impl FiringTrigger {
-    /// The WHEN condition, which the firing statement compiles itself.
-    fn when(&self) -> Option<&ast::Expr> {
-        self.trigger.when_clause.as_ref()
-    }
 }
 
 /// The body of a trigger that a statement fires.
@@ -894,16 +904,7 @@ fn fire_trigger(
 
         // Evaluate WHEN clause if present. The code jumps over the trigger
         // commands when it is false or NULL.
-        let skip_label = match trigger.when() {
-            Some(when_clause) => Some(emit_trigger_when_clause(
-                program,
-                resolver,
-                statement.table,
-                row,
-                when_clause,
-            )?),
-            None => None,
-        };
+        let skip_label = emit_trigger_when_clause(program, resolver, statement, trigger, row)?;
 
         emit_trigger_call(program, resolver, trigger, row)?;
 
@@ -973,9 +974,10 @@ fn emit_trigger_call(
     )
 }
 
-/// Emits the WHEN clause of a trigger for [fire_trigger], and a jump to the
+/// Emits the WHEN clause of `trigger` for [fire_trigger], and a jump to the
 /// returned label when the clause is false or NULL. The caller assigns the
-/// label after the trigger commands.
+/// label after the trigger commands. Emits nothing and returns None for a
+/// trigger without a WHEN clause.
 ///
 /// This function is not inlined, so that the values of the WHEN clause are not
 /// in the stack frame of [fire_trigger], which is on the recursive path of nested
@@ -984,44 +986,68 @@ fn emit_trigger_call(
 fn emit_trigger_when_clause(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &BTreeTable,
+    statement: &FiringStatement<'_>,
+    trigger: &FiringTrigger,
     rows: &FiringRow,
-    when_clause: &ast::Expr,
-) -> Result<BranchOffset> {
+) -> Result<Option<BranchOffset>> {
     crate::stack::trace_stack!("when_clause");
-    let mut when_expr = when_clause.clone();
-    // Rewrite NEW/OLD references in WHEN clause to use registers
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows)?;
-
-    // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
-    // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
-    let mut subqueries = Vec::new();
-    // The statement that fires the trigger runs on the connection of the
-    // bodies, which the factory also reads (see TriggerFactory::of).
-    let connection = resolver.fork_shared.trigger_bodies.connection();
-    plan_subqueries_in_expr_without_from_clause(
-        program,
-        &mut subqueries,
-        &mut when_expr,
-        &BindScope::default(),
-        resolver,
-        &connection,
-    )?;
-    // Emit the planned subqueries so their results are available when we evaluate the WHEN expression.
-    // Always treat these as correlated (no `Once` caching) because the WHEN clause is evaluated
-    // per-row, and trigger bodies may modify the tables referenced by the subquery between evaluations.
-    for subquery in &mut subqueries {
-        let plan = subquery.consume_plan(crate::translate::plan::EvalAt::BeforeLoop);
-        emit_non_from_clause_subquery(
+    let condition = resolver.with_schema(trigger.database_id, |schema| {
+        resolver.catalog.dialect.trigger_condition(
+            schema,
+            statement.namespace.id,
+            statement.table,
+            &trigger.trigger,
+        )
+    })?;
+    let Some(condition) = condition else {
+        return Ok(None);
+    };
+    let (mut when_expr, analyzed) = match condition {
+        TriggerCondition::Written(when_expr) => (when_expr, false),
+        TriggerCondition::Analyzed(when_expr) => (when_expr, true),
+    };
+    if analyzed {
+        put_row_values(&mut when_expr, statement.table, rows)?;
+        // The statement puts back the bodies that the SQL functions have now,
+        // and simplifies the tree.
+        crate::translate::expr::finish_trigger_when(&mut when_expr, resolver)?;
+    } else {
+        // Rewrite NEW/OLD references in WHEN clause to use registers
+        rewrite_trigger_expr_for_when_clause(&mut when_expr, statement.table, rows)?;
+        // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
+        // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
+        let mut subqueries = Vec::new();
+        // The statement that fires the trigger runs on the connection of the
+        // bodies, which the factory also reads (see TriggerFactory::of).
+        let connection = resolver.fork_shared.trigger_bodies.connection();
+        plan_subqueries_in_expr_without_from_clause(
             program,
+            &mut subqueries,
+            &mut when_expr,
+            &BindScope::default(),
             resolver,
-            *plan,
-            &subquery.query_type,
-            true, // always re-evaluate: trigger WHEN is checked per-row
+            &connection,
         )?;
+        // Emit the planned subqueries so their results are available when we evaluate the WHEN expression.
+        // Always treat these as correlated (no `Once` caching) because the WHEN clause is evaluated
+        // per-row, and trigger bodies may modify the tables referenced by the subquery between evaluations.
+        for subquery in &mut subqueries {
+            let plan = subquery.consume_plan(crate::translate::plan::EvalAt::BeforeLoop);
+            emit_non_from_clause_subquery(
+                program,
+                resolver,
+                *plan,
+                &subquery.query_type,
+                true, // always re-evaluate: trigger WHEN is checked per-row
+            )?;
+        }
     }
 
     let skip_label = program.allocate_label();
+    // PostgreSQL computes an analyzed condition only for a row that fires the
+    // trigger. So its constant parts stay in place: `1 / 0` must not fail at
+    // the start of a statement that fires the trigger for no row.
+    let constants = analyzed.then(|| program.constants_in_place_start());
     translate_jump_if_not_true(
         program,
         None,
@@ -1030,7 +1056,10 @@ fn emit_trigger_when_clause(
         skip_label,
         resolver,
     )?;
-    Ok(skip_label)
+    if let Some(constants) = constants {
+        program.constant_spans_invalidate_after(constants);
+    }
+    Ok(Some(skip_label))
 }
 
 fn trigger_event_kind(event: &TriggerEvent) -> &'static str {
@@ -1076,6 +1105,51 @@ fn populate_trigger_row_register_columns(
     resolver
         .register_columns
         .insert(rowid_register, RegisterColumn::rowid());
+}
+
+/// Puts the value of the column in place of each column of the OLD and NEW rows
+/// in `condition`, the typed WHEN condition of a trigger on `table`.
+fn put_row_values(condition: &mut Expr, table: &BTreeTable, rows: &FiringRow) -> Result<()> {
+    walk_expr_mut(condition, &mut |node: &mut Expr| {
+        if let Expr::Column {
+            table: row, column, ..
+        } = node
+        {
+            let row = TriggerRow::from_table(*row);
+            *node = row_value(rows, row, Some((*column, &table.columns()[*column])));
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// The value of `column`, a column of the table with its index, in the row `row`
+/// of `rows`, or the rowid of the row for None.
+fn row_value(rows: &FiringRow, row: TriggerRow, column: Option<(usize, &Column)>) -> Expr {
+    let registers = rows
+        .registers(row)
+        .expect("a condition reads only the rows that the trigger has");
+    let rowid_register = *registers
+        .last()
+        .expect("a trigger row has a rowid register");
+    let Some((index, definition)) = column else {
+        return Expr::register(rowid_register);
+    };
+    // NEW of a rowid alias column reads the rowid register.
+    let register = if row == TriggerRow::New && definition.is_rowid_alias() {
+        rowid_register
+    } else {
+        registers[index]
+    };
+    match definition.value_type() {
+        // The typer reads the column's type from the node.
+        Some(value_type) => Expr::Typed(Box::new(ast::Typed::ExecParam {
+            register,
+            ty: value_type.ty,
+            collation: value_type.collation,
+        })),
+        None => Expr::register(register),
+    }
 }
 
 /// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not parameters)
@@ -1139,32 +1213,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             let reference =
                 resolve_row_reference(table, ns, col, |row| rows.registers(row).is_some())?;
             if let Some((row, column)) = reference {
-                let registers = rows
-                    .registers(row)
-                    .expect("resolve_row_reference refuses a row that the trigger does not have");
-                let rowid_register = *registers
-                    .last()
-                    .expect("a trigger row has a rowid register");
-                *expr = match column {
-                    Some((idx, col_def)) => {
-                        // NEW of a rowid alias column reads the rowid register.
-                        let register = if row == TriggerRow::New && col_def.is_rowid_alias() {
-                            rowid_register
-                        } else {
-                            registers[idx]
-                        };
-                        match col_def.value_type() {
-                            // The typer reads the column's type from the node.
-                            Some(value_type) => Expr::Typed(Box::new(ast::Typed::ExecParam {
-                                register,
-                                ty: value_type.ty,
-                                collation: value_type.collation,
-                            })),
-                            None => Expr::register(register),
-                        }
-                    }
-                    None => Expr::register(rowid_register),
-                };
+                *expr = row_value(rows, row, column);
                 return Ok(());
             }
             if !allow_non_trigger_qualified {
