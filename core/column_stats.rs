@@ -1314,10 +1314,6 @@ fn affinity_of_character(character: u64) -> Option<Affinity> {
     .find(|affinity| affinity.aff_mask() as u64 == character)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the optimizer uses the rules in a later commit")
-)]
 pub(crate) mod selectivity;
 
 #[cfg(test)]

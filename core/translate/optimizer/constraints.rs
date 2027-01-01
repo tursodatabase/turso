@@ -6,6 +6,7 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder, TableInternalId};
 use crate::dialect::{DialectTyper, KeyRequirement};
 use crate::translate::expr_context::{ExprContext, TableMetadata};
+use crate::translate::optimizer::column_selectivity::ColumnEstimate;
 use crate::{
     function::{Func, ScalarFunc},
     numeric::Numeric,
@@ -131,6 +132,11 @@ pub struct Constraint {
     /// `random()`. A term the loop evaluates for each row then compares the
     /// column with a different value in each row.
     pub(super) constraining_expr_is_volatile: bool,
+    /// The selectivity comes from the statistics of the column
+    /// ([ColumnEstimate]). When a column has such bounds, one of them has
+    /// the estimate of all of them together and the others have 1
+    /// ([pair_the_bounds_of_columns]).
+    pub(super) from_column_stats: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1043,16 +1049,37 @@ pub(super) fn table_constraints_from_where_clause(
                 };
                 let is_op = matches!(key_use.operator.as_ast_operator(), Some(ast::Operator::Is));
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
-                let selectivity = estimate_constraint_selectivity(
-                    schema,
-                    table_reference,
-                    table_column,
-                    key_use.operator,
-                    key_use.null_matching,
-                    index,
-                    params,
-                    is_rowid,
-                );
+                // On a column that an index or the rowid can search, the
+                // estimate stays the number that the search has, so that the
+                // condition has one estimate.
+                let column_estimate = match table_column {
+                    Some(column) if index.is_none() && !is_rowid && !column.is_rowid_alias() => {
+                        ColumnEstimate::of(schema, resolver, table_reference, column)
+                    }
+                    _ => None,
+                };
+                let from_column_stats = column_estimate.and_then(|estimate| {
+                    if matches!(key_use.operator, ConstraintOperator::Like { .. }) {
+                        // The statistics have the values of the text of a
+                        // LIKE, and not of its pattern.
+                        (key_side == BinaryExprSide::Lhs)
+                            .then(|| estimate.like(&term.expr, params.sel_like))?
+                    } else {
+                        estimate.comparison(&key_use, constraining)
+                    }
+                });
+                let selectivity = from_column_stats.unwrap_or_else(|| {
+                    estimate_constraint_selectivity(
+                        schema,
+                        table_reference,
+                        table_column,
+                        key_use.operator,
+                        key_use.null_matching,
+                        index,
+                        params,
+                        is_rowid,
+                    )
+                });
                 if expr.is_some() {
                     let matching_side = match side {
                         BinaryExprSide::Rhs => "lhs",
@@ -1083,6 +1110,7 @@ pub(super) fn table_constraints_from_where_clause(
                     collation: key_use.collation,
                     typed: key_use.typed,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
+                    from_column_stats: from_column_stats.is_some(),
                 });
             }
         }
@@ -1132,6 +1160,14 @@ pub(super) fn table_constraints_from_where_clause(
                         _ => None,
                     });
                 if let Some((key_use, not)) = in_test {
+                    let from_column_stats = table_col_pos
+                        .filter(|pos| !is_rowid && index_for_column(*pos).is_none())
+                        .map(|pos| &table_reference.table.columns()[pos])
+                        .filter(|column| !column.is_rowid_alias())
+                        .and_then(|column| {
+                            ColumnEstimate::of(schema, resolver, table_reference, column)
+                        })
+                        .and_then(|estimate| estimate.in_list(&key_use, values.iter(), not));
                     let value_selectivity = in_value_selectivity(
                         schema,
                         table_reference,
@@ -1151,7 +1187,9 @@ pub(super) fn table_constraints_from_where_clause(
                         expr: None,
                         constraining_expr: None,
                         lhs_mask: rhs_mask,
-                        selectivity: estimate_in_selectivity(estimated_values, row_count, not),
+                        selectivity: from_column_stats.unwrap_or_else(|| {
+                            estimate_in_selectivity(estimated_values, row_count, not)
+                        }),
                         usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
                         outer_join_compatible: can_use_before_null_extension(false),
                         is_rowid,
@@ -1160,6 +1198,7 @@ pub(super) fn table_constraints_from_where_clause(
                         collation: key_use.collation,
                         typed: key_use.typed,
                         constraining_expr_is_volatile: rhs_is_volatile,
+                        from_column_stats: from_column_stats.is_some(),
                     });
                 }
             }
@@ -1262,11 +1301,20 @@ pub(super) fn table_constraints_from_where_clause(
                         // `x IN (SELECT y ...)`.
                         typed: false,
                         constraining_expr_is_volatile: false,
+                        from_column_stats: false,
                     });
                 }
             }
         }
     }
+    pair_the_bounds_of_columns(&mut cs.constraints, where_clause, |column| {
+        ColumnEstimate::of(
+            schema,
+            resolver,
+            table_reference,
+            &table_reference.table.columns()[column],
+        )
+    });
     // sort equalities first so that index keys will be properly constructed.
     // see e.g.: https://www.solarwinds.com/blog/the-left-prefix-index-rule
     // A stable partition, not a comparison: comparing two equalities as
@@ -1396,6 +1444,100 @@ pub(super) fn table_constraints_from_where_clause(
     cs.temporary_index_terms =
         automatic_index_terms(table_reference, &cs, resolver.catalog.typer_if_any())?;
     Ok(cs)
+}
+
+/// Give the bounds of each column that come from the statistics of the
+/// column the estimate of PostgreSQL for them together
+/// (clauselist_selectivity() of `src/backend/optimizer/path/clausesel.c`).
+///
+/// Two bounds of one side, "such as x < y AND x <= z": "Keep only the more
+/// restrictive one" (addRangeClause()). A lower bound with an upper bound:
+/// the two estimates are not independent, and the rule of
+/// [ColumnEstimate::range_pair] gives the estimate of the pair.
+///
+/// The optimizer multiplies the selectivities of the constraints of a table.
+/// So one bound gets the estimate of all the bounds of the column, and the
+/// others get 1. The bounds of a column compare it with constants, so each
+/// plan applies them together.
+fn pair_the_bounds_of_columns<'a>(
+    constraints: &mut [Constraint],
+    where_clause: &[WhereTerm],
+    estimate_of_column: impl Fn(usize) -> Option<ColumnEstimate<'a>>,
+) {
+    /// The bounds of one column. A bound of an ON clause of an outer join
+    /// and a bound of the WHERE clause apply at different steps of the
+    /// join, so they do not make a pair.
+    struct Bounds {
+        column: usize,
+        origin: Option<JoinOrigin>,
+        /// The position of the most restrictive lower bound.
+        low: Option<usize>,
+        /// The position of the most restrictive upper bound.
+        high: Option<usize>,
+    }
+    let mut columns: SmallVec<[Bounds; 2]> = SmallVec::new();
+    // The bounds that a more restrictive bound of the same side replaces.
+    let mut replaced: SmallVec<[usize; 2]> = SmallVec::new();
+    for (position, constraint) in constraints.iter().enumerate() {
+        if !constraint.from_column_stats {
+            continue;
+        }
+        let Some(column) = constraint.table_col_pos else {
+            continue;
+        };
+        let is_low = match constraint.operator.as_ast_operator() {
+            Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => true,
+            Some(ast::Operator::Less | ast::Operator::LessEquals) => false,
+            _ => continue,
+        };
+        let origin = where_clause[constraint.where_clause_pos.0]
+            .origin
+            .join_origin();
+        let bounds = match columns
+            .iter()
+            .position(|bounds| bounds.column == column && bounds.origin == origin)
+        {
+            Some(found) => &mut columns[found],
+            None => {
+                columns.push(Bounds {
+                    column,
+                    origin,
+                    low: None,
+                    high: None,
+                });
+                columns.last_mut().expect("the entry that this arm added")
+            }
+        };
+        let kept = if is_low {
+            &mut bounds.low
+        } else {
+            &mut bounds.high
+        };
+        match *kept {
+            Some(other) if constraints[other].selectivity <= constraint.selectivity => {
+                replaced.push(position);
+            }
+            Some(other) => {
+                replaced.push(other);
+                *kept = Some(position);
+            }
+            None => *kept = Some(position),
+        }
+    }
+    for position in replaced {
+        constraints[position].selectivity = 1.0;
+    }
+    for bounds in columns {
+        let (Some(low), Some(high)) = (bounds.low, bounds.high) else {
+            continue;
+        };
+        let Some(estimate) = estimate_of_column(bounds.column) else {
+            continue;
+        };
+        constraints[low].selectivity =
+            estimate.range_pair(constraints[low].selectivity, constraints[high].selectivity);
+        constraints[high].selectivity = 1.0;
+    }
 }
 
 /// Returns the position of the index key that is a relabel node or a COLLATE over a value that
@@ -2578,6 +2720,7 @@ impl AccessMethodSearch<'_, '_> {
             collation,
             typed,
             constraining_expr_is_volatile: is_volatile,
+            from_column_stats: false,
         };
 
         Some(AnalyzedTerm {
