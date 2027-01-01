@@ -30,13 +30,18 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
     let text = deparse_expr(&condition)?;
     let translator = PostgreSQLTranslator::new();
     let written = translator.translate_expr(&condition)?;
-    let read_back = translator.translate_function_body(&format!("SELECT {text}"));
-    if read_back.ok() != Some(written) {
-        return Err(ParseError::not_supported(
+    match translator.translate_function_body(&format!("SELECT {text}")) {
+        Ok(read_back) if read_back == written => Ok(text),
+        Err(
+            error @ ParseError::Sqlstate {
+                sqlstate: crate::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX,
+                ..
+            },
+        ) => Err(error),
+        _ => Err(ParseError::not_supported(
             "this expression in a policy condition",
-        ));
+        )),
     }
-    Ok(text)
 }
 
 /// Calls `visit` with `node` and every node in it. These are the nodes the

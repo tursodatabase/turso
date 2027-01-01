@@ -578,9 +578,11 @@ impl<'a> Resolver<'a> {
         if self.remaining_query_depth() == 0 {
             return Err(query_nested_too_deeply_error());
         }
+        let stack = crate::stack::check_depth()?;
         self.fork_shared.query_nesting_depth.set(depth + 1);
         self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
+            _stack: stack,
             depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
@@ -990,6 +992,7 @@ fn keep_spare_register_columns(mut map: HashMap<usize, RegisterColumn>) {
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the
 /// binder leaves the nested query.
 pub(super) struct NestedQueryGuard<'r> {
+    _stack: ast::stack::Guard,
     depth: &'r Cell<usize>,
     required_permissions: &'r RequiredPermissions,
 }

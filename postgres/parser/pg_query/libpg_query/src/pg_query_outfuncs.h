@@ -5,7 +5,7 @@
 
 /*
  * Throws (via elog) if the tree could not be serialized, either because it
- * exceeds PG_QUERY_PROTOBUF_MAX_DEPTH or the stack depth limit was reached
+ * exceeds PG_QUERY_SQL_ENCODE_MAX_DEPTH or the stack depth limit was reached
  * while building or encoding the message. Must be called inside PG_TRY.
  */
 PgQueryProtobuf pg_query_nodes_to_protobuf(const void *obj);

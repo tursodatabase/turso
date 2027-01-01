@@ -360,9 +360,7 @@ finish_protobuf(char *data, size_t len)
 
 	/*
 	 * Serialization fails (data is NULL) for trees deeper than the encoder's
-	 * depth limit (which is set to match the decoder's, so anything we emit
-	 * can be read back), or when the stack depth limit is reached while
-	 * encoding.
+	 * depth limit, or when encoding reaches the stack depth limit.
 	 *
 	 * Note: upb also returns NULL when the arena runs out of memory
 	 * (kUpb_EncodeStatus_OutOfMemory), which we report with the same message
@@ -426,8 +424,7 @@ pg_query_nodes_to_protobuf(const void *obj)
 	}
 	PG_END_TRY();
 
-	/* Encode with the same depth limit the decoder uses */
-	data = pg_query_ParseResult_serialize_ex(parse_result, upb_EncodeOptions_MaxDepth(PG_QUERY_PROTOBUF_MAX_DEPTH), out_arena, &len);
+	data = pg_query_ParseResult_serialize_ex(parse_result, upb_EncodeOptions_MaxDepth(PG_QUERY_SQL_ENCODE_MAX_DEPTH), out_arena, &len);
 
 	return finish_protobuf(data, len);
 }

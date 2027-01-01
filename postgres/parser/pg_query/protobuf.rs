@@ -26,9 +26,7 @@ pub struct Node {
 }
 /// Nested message and enum types in `Node`.
 pub mod node {
-    #[derive(serde::Serialize)]
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Node {
+    crate::node::define_node! {
         #[prost(message, tag = "1")]
         Alias(super::Alias),
         #[prost(message, tag = "2")]
@@ -2977,9 +2975,9 @@ pub struct SelectStmt {
     #[prost(bool, tag = "18")]
     pub all: bool,
     #[prost(message, optional, boxed, tag = "19")]
-    pub larg: ::core::option::Option<::prost::alloc::boxed::Box<SelectStmt>>,
+    pub larg: ::core::option::Option<::prost::alloc::boxed::Box<crate::select_stmt_link::SelectStmtLink>>,
     #[prost(message, optional, boxed, tag = "20")]
-    pub rarg: ::core::option::Option<::prost::alloc::boxed::Box<SelectStmt>>,
+    pub rarg: ::core::option::Option<::prost::alloc::boxed::Box<crate::select_stmt_link::SelectStmtLink>>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -82,9 +82,20 @@ pub struct NameUse {
     pub constraint_of_table: bool,
 }
 
+/// Only a top-level SELECT can supply an INTO clause. An EXISTS query
+/// can use an empty target list because it only checks for a row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectContext {
+    Ordinary,
+    Into,
+    Exists,
+}
+
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
+    /// Height of the tallest child built for the current expression.
+    child_height: std::cell::Cell<usize>,
     /// `TranslateResult::chosen_constraint_names` of the translation.
     chosen_constraint_names: std::cell::RefCell<Vec<(usize, String)>>,
     /// None when nothing is known about the schema, as in tests.
@@ -263,8 +274,8 @@ impl PostgreSQLTranslator {
             NodeRef::SelectStmt(select) => {
                 // Top-level SELECT ... INTO is PG's legacy spelling of
                 // CREATE TABLE AS.
-                if select.into_clause.is_some() {
-                    self.translate_select_into(select)?
+                if let Some(into) = &select.into_clause {
+                    self.translate_ctas_table(into, select, false, SelectContext::Into)?
                 } else {
                     let select_ast = self.translate_select(select)?;
                     ast::Stmt::Select(select_ast)
@@ -2375,16 +2386,21 @@ impl PostgreSQLTranslator {
                 ));
             }
         };
-        self.translate_ctas_table(into_clause, select_stmt, ctas.if_not_exists)
+        self.translate_ctas_table(
+            into_clause,
+            select_stmt,
+            ctas.if_not_exists,
+            SelectContext::Ordinary,
+        )
     }
 
-    /// Translate CREATE TABLE AS / SELECT INTO into Turso's
-    /// `CREATE TABLE ... AS SELECT`. The new table's schema is derived from
+    /// Translate CREATE TABLE AS and SELECT INTO into the same engine statement.
     fn translate_ctas_table(
         &self,
         into_clause: &pg_query::protobuf::IntoClause,
         select_stmt: &pg_query::protobuf::SelectStmt,
         if_not_exists: bool,
+        context: SelectContext,
     ) -> Result<ast::Stmt, ParseError> {
         let relation = into_clause
             .rel
@@ -2403,7 +2419,7 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        let mut select = self.translate_select(select_stmt)?;
+        let mut select = self.translate_select_in(select_stmt, context)?;
 
         // WITH NO DATA: create the table from the SELECT's shape without
         // copying rows. LIMIT 0 keeps schema derivation intact while
@@ -2421,21 +2437,6 @@ impl PostgreSQLTranslator {
             tbl_name,
             body: ast::CreateTableBody::AsSelect(select),
         })
-    }
-
-    /// Translate top-level `SELECT ... INTO table FROM ...`, which PG parses
-    /// as a SelectStmt carrying an IntoClause and treats as CREATE TABLE AS.
-    fn translate_select_into(
-        &self,
-        select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<ast::Stmt, ParseError> {
-        let into_clause = select
-            .into_clause
-            .as_ref()
-            .expect("caller checked into_clause");
-        let mut inner = select.clone();
-        inner.into_clause = None;
-        self.translate_ctas_table(into_clause, &inner, false)
     }
 
     fn translate_insert(
@@ -2836,10 +2837,16 @@ impl PostgreSQLTranslator {
         &self,
         select: &pg_query::protobuf::SelectStmt,
     ) -> Result<ast::Select, ParseError> {
-        // Top-level SELECT INTO is intercepted (and its IntoClause stripped)
-        // before translation, so an INTO seen here is in a nested position,
-        // which PG rejects during parse analysis.
-        if select.into_clause.is_some() {
+        self.translate_select_in(select, SelectContext::Ordinary)
+    }
+
+    fn translate_select_in(
+        &self,
+        select: &pg_query::protobuf::SelectStmt,
+        context: SelectContext,
+    ) -> Result<ast::Select, ParseError> {
+        let _stack = ast::stack::Guard::enter().map_err(|_| crate::stack_depth_limit())?;
+        if context != SelectContext::Into && select.into_clause.is_some() {
             return Err(ParseError::syntax_error(
                 "SELECT ... INTO is not allowed here",
             ));
@@ -2880,14 +2887,23 @@ impl PostgreSQLTranslator {
         };
 
         let target_list = &select.target_list;
-        if target_list.is_empty() {
+        let result_columns = if !target_list.is_empty() {
+            self.translate_target_list(target_list)?
+        } else if context == SelectContext::Exists {
+            // The engine needs a column. Add it to the result instead of
+            // copying the rest of the query at each level of EXISTS.
+            reject_positions_in_empty_select_list(select)?;
+            self.child_height.set(self.child_height.get().max(1));
+            vec![ast::ResultColumn::Expr(
+                Box::new(ast::Expr::Literal(ast::Literal::Numeric("1".into()))),
+                Some(ast::As::ImplicitColumnName(exact_name("?column?"))),
+            )]
+        } else {
             return Err(ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
             ));
-        }
-
-        let result_columns = self.translate_target_list(target_list)?;
+        };
 
         let where_clause = if let Some(where_clause) = &select.where_clause {
             Some(self.translate_expr(where_clause)?)
@@ -3464,6 +3480,7 @@ impl PostgreSQLTranslator {
         join_expr: &pg_query::protobuf::JoinExpr,
         joins: &mut Vec<ast::JoinedSelectTable>,
     ) -> Result<ast::SelectTable, ParseError> {
+        let _stack = ast::stack::Guard::enter().map_err(|_| crate::stack_depth_limit())?;
         if join_expr.alias.is_some() {
             return Err(
                 ParseError::not_supported("an alias on a parenthesized JOIN")
@@ -3564,7 +3581,7 @@ impl PostgreSQLTranslator {
         &self,
         target_list: &[pg_query::protobuf::Node],
     ) -> Result<Vec<ast::ResultColumn>, ParseError> {
-        let mut result_columns = Vec::new();
+        let mut result_columns = Vec::with_capacity(target_list.len());
 
         for target in target_list {
             match &target.node {
@@ -3648,6 +3665,76 @@ impl PostgreSQLTranslator {
     }
 
     pub(crate) fn translate_expr(
+        &self,
+        node: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        self.with_expr_height(|| self.translate_expr_node(node))
+    }
+
+    /// An operand needs parentheses when the stored SQL would otherwise
+    /// change its meaning, for example `(1+2)*3`.
+    fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
+        self.with_expr_height(|| {
+            let expr = self.translate_expr_node(node)?;
+            if Self::needs_parentheses(&expr) {
+                self.add_child_level()?;
+                Ok(ast::Expr::Parenthesized(vec![Box::new(expr)]))
+            } else {
+                Ok(expr)
+            }
+        })
+    }
+
+    /// Count a node of the output tree. The height of a parent is one
+    /// more than its tallest child. Keep siblings separate, also on error.
+    fn with_expr_height<T>(
+        &self,
+        translate: impl FnOnce() -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let _stack = ast::stack::Guard::enter().map_err(|_| crate::stack_depth_limit())?;
+        let siblings = self.child_height.replace(0);
+        let result = translate();
+        let height = self.child_height.replace(siblings) + 1;
+        let value = result?;
+        if height > ast::MAX_EXPR_DEPTH {
+            return Err(crate::stack_depth_limit());
+        }
+        self.child_height.set(siblings.max(height));
+        Ok(value)
+    }
+
+    /// Count an extra node inserted below the expression being built.
+    fn add_child_level(&self) -> Result<(), ParseError> {
+        let height = self.child_height.get() + 1;
+        if height >= ast::MAX_EXPR_DEPTH {
+            return Err(crate::stack_depth_limit());
+        }
+        self.child_height.set(height);
+        Ok(())
+    }
+
+    fn needs_parentheses(expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Binary(..)
+            | ast::Expr::Unary(..)
+            | ast::Expr::Between { .. }
+            | ast::Expr::IsNull(_)
+            | ast::Expr::NotNull(_)
+            | ast::Expr::InList { .. }
+            | ast::Expr::InSelect { .. }
+            | ast::Expr::Collate(..) => true,
+            ast::Expr::Unresolved(unresolved) => matches!(
+                **unresolved,
+                ast::Unresolved::Operator { .. }
+                    | ast::Unresolved::Quantified { .. }
+                    | ast::Unresolved::BooleanTest { .. }
+                    | ast::Unresolved::BetweenSymmetric { .. }
+            ),
+            _ => false,
+        }
+    }
+
+    fn translate_expr_node(
         &self,
         node: &pg_query::protobuf::Node,
     ) -> Result<ast::Expr, ParseError> {
@@ -4325,7 +4412,7 @@ impl PostgreSQLTranslator {
         if is_star {
             return Err(unsupported());
         }
-        let mut select = self.translate_select(select)?;
+        let mut select = self.with_expr_height(|| self.translate_select(select))?;
         select.limit = Some(ast::Limit {
             expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric("1".to_string()))),
             offset: None,
@@ -4396,6 +4483,7 @@ impl PostgreSQLTranslator {
         };
         // Stored expressions print such a call in SQL syntax again: `EXTRACT(year FROM d)`.
         if func_call.funcformat() == pg_query::protobuf::CoercionForm::CoerceSqlSyntax {
+            self.add_child_level()?;
             return Ok(unresolved(ast::Unresolved::SqlSyntaxCall(call)));
         }
         Ok(call)
@@ -4706,7 +4794,7 @@ impl PostgreSQLTranslator {
         };
         match sub_link.sub_link_type() {
             SubLinkType::ExistsSublink => Ok(ast::Expr::Exists(Box::new(
-                self.translate_exists_subquery(select_stmt)?,
+                self.translate_select_in(select_stmt, SelectContext::Exists)?,
             ))),
             SubLinkType::ExprSublink => Ok(ast::Expr::Subquery(Box::new(
                 self.translate_select(select_stmt)?,
@@ -4731,46 +4819,15 @@ impl PostgreSQLTranslator {
                     name: operator_name(&sub_link.oper_name)?,
                     all: sub_link.sub_link_type() == SubLinkType::AllSublink,
                     left: test_expr()?,
-                    right: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
+                    right: ast::Expr::Subquery(Box::new(
+                        self.with_expr_height(|| self.translate_select(select_stmt))?,
+                    )),
                 }))
             }
             other => Err(ParseError::internal_error(format!(
                 "unexpected SubLink type {other:?}"
             ))),
         }
-    }
-
-    /// EXISTS only checks whether its subquery returns a row, and PostgreSQL
-    /// lets that subquery select no columns: `EXISTS (SELECT FROM t)`. A Turso
-    /// SELECT needs a column, so such a subquery selects the constant 1.
-    fn translate_exists_subquery(
-        &self,
-        select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<ast::Select, ParseError> {
-        use pg_query::protobuf::{a_const, node::Node, AConst, Integer, ResTarget};
-
-        if !select.target_list.is_empty()
-            || !select.values_lists.is_empty()
-            || is_set_operation(select)
-        {
-            return self.translate_select(select);
-        }
-        reject_positions_in_empty_select_list(select)?;
-        let one = AConst {
-            val: Some(a_const::Val::Ival(Integer { ival: 1 })),
-            ..Default::default()
-        };
-        let target = ResTarget {
-            val: Some(Box::new(pg_query::protobuf::Node {
-                node: Some(Node::AConst(one)),
-            })),
-            ..Default::default()
-        };
-        let mut select = select.clone();
-        select.target_list.push(pg_query::protobuf::Node {
-            node: Some(Node::ResTarget(Box::new(target))),
-        });
-        self.translate_select(&select)
     }
 
     fn translate_with_clause(
@@ -5322,65 +5379,40 @@ impl PostgreSQLTranslator {
                 let operand = Box::new(self.translate_operand(&bool_expr.args[0])?);
                 Ok(ast::Expr::Unary(ast::UnaryOperator::Not, operand))
             }
-            BoolExprType::AndExpr => {
+            BoolExprType::AndExpr | BoolExprType::OrExpr => {
+                let op = if bool_expr.boolop() == BoolExprType::AndExpr {
+                    ast::Operator::And
+                } else {
+                    ast::Operator::Or
+                };
                 if bool_expr.args.len() < 2 {
                     return Err(ParseError::internal_error(
-                        "AND expression must have at least 2 arguments".to_string(),
+                        "AND and OR expressions need at least two arguments",
                     ));
                 }
-                let mut result = self.translate_operand(&bool_expr.args[0])?;
-                for arg in &bool_expr.args[1..] {
-                    let right = self.translate_operand(arg)?;
-                    result =
-                        ast::Expr::Binary(Box::new(result), ast::Operator::And, Box::new(right));
-                }
-                Ok(result)
-            }
-            BoolExprType::OrExpr => {
-                if bool_expr.args.len() < 2 {
-                    return Err(ParseError::internal_error(
-                        "OR expression must have at least 2 arguments".to_string(),
-                    ));
-                }
-                let mut result = self.translate_operand(&bool_expr.args[0])?;
-                for arg in &bool_expr.args[1..] {
-                    let right = self.translate_operand(arg)?;
-                    result =
-                        ast::Expr::Binary(Box::new(result), ast::Operator::Or, Box::new(right));
-                }
-                Ok(result)
+                self.translate_bool_list(&bool_expr.args, op)
             }
             other => unreachable!("the grammar gives no boolean expression {other:?}"),
         }
     }
 
-    /// An operand of an operator or test, in parentheses when it is itself an operator or test.
-    /// Without them, `(1+2)*3` in a stored DEFAULT would print as `1 + 2 * 3`.
-    fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
-        let expr = self.translate_expr(node)?;
-        let is_written_without_brackets = match &expr {
-            ast::Expr::Binary(..)
-            | ast::Expr::Unary(..)
-            | ast::Expr::Between { .. }
-            | ast::Expr::IsNull(_)
-            | ast::Expr::NotNull(_)
-            | ast::Expr::InList { .. }
-            | ast::Expr::InSelect { .. }
-            | ast::Expr::Collate(..) => true,
-            ast::Expr::Unresolved(unresolved) => matches!(
-                **unresolved,
-                ast::Unresolved::Operator { .. }
-                    | ast::Unresolved::Quantified { .. }
-                    | ast::Unresolved::BooleanTest { .. }
-                    | ast::Unresolved::BetweenSymmetric { .. }
-            ),
-            _ => false,
+    /// PostgreSQL stores AND and OR as lists. Split each list in half
+    /// so a long policy stays shallow and the terms keep their order.
+    fn translate_bool_list(
+        &self,
+        args: &[pg_query::protobuf::Node],
+        op: ast::Operator,
+    ) -> Result<ast::Expr, ParseError> {
+        let (left, right) = args.split_at(args.len().div_ceil(2));
+        let side = |nodes: &[pg_query::protobuf::Node]| match nodes {
+            [arg] => self.translate_operand(arg),
+            _ => self.with_expr_height(|| self.translate_bool_list(nodes, op)),
         };
-        Ok(if is_written_without_brackets {
-            ast::Expr::Parenthesized(vec![Box::new(expr)])
-        } else {
-            expr
-        })
+        Ok(ast::Expr::Binary(
+            Box::new(side(left)?),
+            op,
+            Box::new(side(right)?),
+        ))
     }
 
     fn translate_create_sequence(
@@ -8680,10 +8712,10 @@ pub enum FrontendStmt {
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
-/// it is translated.
+/// it is translated. For PREPARE, this takes the query out of the statement.
 pub fn frontend_stmt(
     sql: &str,
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<FrontendStmt>, ParseError> {
     if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
         return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
@@ -9841,8 +9873,9 @@ mod tests {
     #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
-            let parsed = crate::parse(sql).unwrap();
-            frontend_stmt(sql, &parsed).unwrap().map(|stmt| match stmt {
+            let mut parsed = crate::parse(sql).unwrap();
+            let frontend = frontend_stmt(sql, &mut parsed).unwrap();
+            frontend.map(|stmt| match stmt {
                 FrontendStmt::Set(_) => "set",
                 FrontendStmt::SetTransaction => "set transaction",
                 FrontendStmt::Show(_) => "show",

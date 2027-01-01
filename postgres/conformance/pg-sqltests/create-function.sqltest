@@ -3586,9 +3586,6 @@ expect @tursopg error {
     function twice stands for more than 10000 expressions with the bodies of its functions in place of the calls, which is not supported
 }
 
-# The condition is a chain of 60 OR terms. Without the call, tursopg runs
-# the same condition.
-@compat-gap "syntax:create-function"
 test deep-condition-with-a-call-of-a-sql-function {
     CREATE TABLE notes (id int PRIMARY KEY, tenant int);
     INSERT INTO notes VALUES (1, 1), (2, 2);
@@ -3597,10 +3594,6 @@ test deep-condition-with-a-call-of-a-sql-function {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
 }
 
 test statement-with-1001-calls-of-a-function {

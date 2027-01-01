@@ -88,3 +88,8 @@ pub(crate) fn trace_scope_with_detail(_label: &'static str, _detail: &'static st
 #[cfg(not(feature = "stacker"))]
 #[inline]
 pub(crate) fn trace_remaining(_label: &'static str) {}
+
+pub(crate) fn check_depth() -> crate::Result<turso_ast::stack::Guard> {
+    turso_ast::stack::Guard::enter()
+        .map_err(|message| crate::LimboError::ParseError(message.into()))
+}

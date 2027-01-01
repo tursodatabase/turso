@@ -9,6 +9,7 @@ pub mod errcodes;
 pub mod datetime_unit;
 mod identifier_list;
 mod names;
+mod node;
 // A copy of the crate pg_query: see pg_query/VENDORED.md. The copy keeps the
 // upstream code. Thus rustfmt does not format it, and clippy allows the lints
 // that the upstream code breaks. The copy calls the C functions of
@@ -26,6 +27,7 @@ pub mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
+mod select_stmt_link;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
@@ -189,9 +191,11 @@ fn restore_engine_name(
     Ok(())
 }
 
-/// The error for SQL that pg_query refuses. pg_query gives only the message
-/// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
+/// pg_query returns the message of a grammar error without its SQLSTATE.
 fn parse_error(error: pg_query::Error) -> ParseError {
+    if is_depth_error(&error) {
+        return stack_depth_limit();
+    }
     match error {
         pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
             let sqlstate = GRAMMAR_ERRORS
@@ -202,14 +206,34 @@ fn parse_error(error: pg_query::Error) -> ParseError {
                 });
             ParseError::sqlstate(sqlstate, message)
         }
-        // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
-        // A parse tree that skips protobuf would let tursopg parse such a statement.
-        pg_query::Error::Decode(_) => ParseError::sqlstate(
-            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "statement nests more deeply than the parser of tursopg accepts".to_string(),
-        ),
+
         error => ParseError::PgQuery(error.into()),
     }
+}
+
+fn is_depth_error(error: &pg_query::Error) -> bool {
+    match error {
+        // Bison can reach its parser stack limit before libpg_query writes the tree.
+        pg_query::Error::Parse(message) | pg_query::Error::Split(message) => {
+            message == turso_ast::stack::LIMIT_EXCEEDED
+                || message == "parse tree is nested too deeply to serialize to protobuf"
+                || message.starts_with("memory exhausted at or near ")
+        }
+        // Prost prefixes the cause with the path to the failing field.
+        pg_query::Error::Decode(error) => {
+            let message = error.to_string();
+            message.ends_with(turso_ast::stack::LIMIT_EXCEEDED)
+                || message.ends_with("recursion limit reached")
+        }
+        _ => false,
+    }
+}
+
+fn stack_depth_limit() -> ParseError {
+    ParseError::sqlstate(
+        crate::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX,
+        turso_ast::stack::LIMIT_EXCEEDED,
+    )
 }
 
 /// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
@@ -315,7 +339,7 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
 /// FUNCTION do not end the statement. Text with a syntax error is an error,
 /// because PostgreSQL runs none of the statements in it.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
-    let parts = pg_query::split_with_parser(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let parts = pg_query::split_with_parser(sql).map_err(parse_error)?;
     Ok(parts
         .into_iter()
         .map(|s| s.trim().to_string())

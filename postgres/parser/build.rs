@@ -123,13 +123,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Only update pg_query/protobuf.rs if the generated output actually changed,
         // to avoid invalidating Cargo's fingerprint on every build
-        let new_content = std::fs::read(proto_tmp_dir.join("pg_query.rs"))?;
-        let existing = std::fs::read(src_dir.join("protobuf.rs")).unwrap_or_default();
-        if new_content != existing {
-            std::fs::copy(
-                proto_tmp_dir.join("pg_query.rs"),
-                src_dir.join("protobuf.rs"),
-            )?;
+        let generated = std::fs::read_to_string(proto_tmp_dir.join("pg_query.rs"))?;
+        let new_content = use_select_stmt_links(&use_node_decoder(&generated));
+        let path = src_dir.join("protobuf.rs");
+        if std::fs::read_to_string(&path).as_deref().ok() != Some(&new_content) {
+            std::fs::write(path, new_content)?;
         }
 
         // Reset OUT_DIR to the original value
@@ -139,6 +137,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Keep the variants and field tags from the schema. Only the SQL Node
+/// enum needs smaller stack frames. PL/pgSQL has two other Node enums.
+fn use_node_decoder(generated: &str) -> String {
+    let header = "pub mod node {
+    #[derive(serde::Serialize)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Node {";
+    assert_eq!(
+        generated.matches(header).count(),
+        1,
+        "pg_query.Node changed"
+    );
+    generated.replace(header, "pub mod node {\n    crate::node::define_node! {")
+}
+
+/// A compound SELECT links SelectStmt messages without a Node between them.
+/// Use a wrapper that checks stack space before renewing Prost's count budget.
+fn use_select_stmt_links(generated: &str) -> String {
+    let mut result = generated.to_owned();
+    for (field, tag) in [("larg", 19), ("rarg", 20)] {
+        let original = format!(
+            "#[prost(message, optional, boxed, tag = \"{tag}\")]\n    pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<SelectStmt>>"
+        );
+        assert_eq!(
+            result.matches(&original).count(),
+            1,
+            "SelectStmt.{field} changed"
+        );
+        result = result.replace(
+            &original,
+            &format!(
+                "#[prost(message, optional, boxed, tag = \"{tag}\")]\n    pub {field}: ::core::option::Option<::prost::alloc::boxed::Box<crate::select_stmt_link::SelectStmtLink>>"
+            ),
+        );
+    }
+    result
 }
 
 /// Hash the contents of all files under the given paths to detect changes.
