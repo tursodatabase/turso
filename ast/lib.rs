@@ -431,6 +431,11 @@ pub struct TableInternalId(usize);
 impl TableInternalId {
     /// used in generated columns to signify "the table that the column belongs to"
     pub const SELF_TABLE: Self = Self(0);
+    /// The OLD row in the typed WHEN condition of a trigger, which reads no other table than the
+    /// OLD and NEW rows.
+    pub const OLD_ROW: Self = Self(1);
+    /// The NEW row in the typed WHEN condition of a trigger.
+    pub const NEW_ROW: Self = Self(2);
 
     pub const fn is_self_table(&self) -> bool {
         self.0 == 0

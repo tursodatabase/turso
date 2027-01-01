@@ -620,10 +620,6 @@ pub(super) fn translate_alter_table(
                 LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
 
-            // The objects that depend on the column give the error of PostgreSQL, which names
-            // all of them: a foreign key of another table, a generated column and a policy.
-            // This check must come before the refusals below, which have another error for
-            // the same column.
             let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
             let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
             let owned_sequences = if database_id == crate::MAIN_DB_ID {
@@ -636,34 +632,17 @@ pub(super) fn translate_alter_table(
             } else {
                 Vec::new()
             };
-            let dropped = crate::dialect::DroppedRelation::Column {
-                table: &table_name_norm,
-                column: &col_normalized,
-            };
-            connection.dialect().checks().check_drop_of_used_relation(
+            // The dialect names each object that needs the column, such as a foreign key of another
+            // table. This check must come before the refusals below, which have another error for
+            // the same column.
+            connection.dialect().checks().check_removal(
                 connection,
                 namespace,
-                dropped,
-                &|| {
-                    let sequences = &owned_sequences;
-                    schema::refuse_drop_of_used_sequences(
-                        resolver, connection, namespace, sequences, dropped,
-                    )
+                crate::dialect::Removal::Column {
+                    table: &table_name_norm,
+                    column: &col_normalized,
                 },
             )?;
-
-            // PostgreSQL can drop the only column of a table, but the dialect can refuse to
-            // drop a column that a foreign key references. That refusal must come before the
-            // refusal below.
-            resolver.with_schema(database_id, |schema| {
-                connection.dialect().checks().check_column_removal(
-                    connection,
-                    schema,
-                    namespace.id,
-                    &btree,
-                    dropped_index,
-                )
-            })?;
 
             // Core's error for a column that it cannot remove from the table.
             let refuse_drop = |reason: DropOfColumnReason<'_>| {
@@ -2112,21 +2091,7 @@ fn translate_add_constraint(
                 btree.name.rules(),
                 dialect.facts().foreign_keys.column_count_check,
             )?);
-            // As for CREATE TABLE, the dialect decides what to do with a
-            // foreign key if its parent table or columns cannot be its key.
-            dialect.checks().check_foreign_key_target(&|| {
-                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
-            })?;
-            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
-            // PostgreSQL checks the privilege before the types.
-            resolver.with_schema(database_id, |s| {
-                let typer = dialect.typer(Some(s));
-                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                else {
-                    return Ok(());
-                };
-                schema::check_foreign_key_column_types(typer, &fk, &btree, &parent)
-            })?;
+            schema::check_new_foreign_key(&fk, &btree, false, namespace, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row
@@ -2281,16 +2246,8 @@ fn emit_unique_index_of_added_set(
         );
     }
     let schema = resolver.schema();
-    // For ALTER TABLE, PostgreSQL's transformIndexConstraint does not look
-    // for the keys in the table. It compares each key with the earlier keys,
-    // and DefineIndex looks for the keys later. So `ADD UNIQUE (zz, zz)`
-    // without a column `zz` fails for the repeated name.
     let checks = resolver.catalog.dialect.checks();
-    for (position, key) in set.columns.iter().enumerate() {
-        if set.names_before(position, table.name.rules()) {
-            checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
-        }
-    }
+    checks.check_key_columns(None, set)?;
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {
@@ -3494,11 +3451,11 @@ fn rewrite_trigger_sql_for_column_rename(
             time,
             new_event,
             for_each_row,
-            new_when_clause.as_deref().cloned(),
             temporary,
             Some(target_database_id),
             Arc::new(SqliteTriggerData {
                 sql: new_sql.clone(),
+                when_clause: new_when_clause.as_deref().cloned(),
                 commands: new_commands.clone(),
             }),
         );
@@ -4493,8 +4450,9 @@ fn validate_trigger_columns_after_drop(
         altered_database_id,
     };
 
+    let data = SqliteTriggerData::of(trigger);
     // Validate WHEN clause — NEW/OLD refs resolve against the trigger's owning table
-    if let Some(ref when_expr) = trigger.when_clause {
+    if let Some(ref when_expr) = data.when_clause {
         if check.owning_table_columns.is_some() {
             if let Some(bad) = check.expr(when_expr, &[])? {
                 return Ok(Some(bad));
@@ -4502,7 +4460,7 @@ fn validate_trigger_columns_after_drop(
         }
     }
 
-    for cmd in &SqliteTriggerData::of(trigger).commands {
+    for cmd in &data.commands {
         match cmd {
             ast::TriggerCmd::Update {
                 tbl_name,

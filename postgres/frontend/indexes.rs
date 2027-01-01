@@ -159,18 +159,7 @@ pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)>
     if *index <= 0 || *table <= 0 {
         return Err(corrupt());
     }
-    // The text of an int2vector has its numbers with a space between them.
-    let numbers = indkey
-        .as_str()
-        .split_whitespace()
-        .map(|number| {
-            number
-                .parse()
-                .ok()
-                .and_then(AttrNumber::from_stored_or_zero)
-                .ok_or_else(corrupt)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let numbers = column_numbers_of_vector(indkey.as_str()).ok_or_else(corrupt)?;
     let keys = match indexprs {
         Value::Null => Vec::new(),
         Value::Text(indexprs) => NodeTree::decode_list(indexprs.as_str()).ok_or_else(corrupt)?,
@@ -331,12 +320,22 @@ fn emit_vector(program: &mut ProgramBuilder, value: String, dest: usize) {
 
 /// An `int2vector` or `oidvector` as PostgreSQL prints it. Stored catalog rows
 /// keep vectors as text, like the built-in rows.
-fn vector_text(values: &[i64]) -> String {
+pub(crate) fn vector_text(values: &[i64]) -> String {
     values
         .iter()
         .map(|value| value.to_string())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Reads back an `int2vector` of column numbers that [`vector_text`] wrote,
+/// such as `indkey`, where 0 stands for an expression. None when `text` is
+/// not such a vector.
+pub(crate) fn column_numbers_of_vector(text: &str) -> Option<Vec<Option<AttrNumber>>> {
+    // The text of an int2vector has its numbers with a space between them.
+    text.split_whitespace()
+        .map(|number| AttrNumber::from_stored_or_zero(number.parse().ok()?))
+        .collect()
 }
 
 #[cfg(test)]

@@ -138,7 +138,7 @@ impl ConstraintKind {
 /// A constraint of a table: what its row of `pg_constraint` says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Constraint {
-    oid: i64,
+    pub(crate) oid: i64,
     pub(crate) name: String,
     /// `connamespace`: the oid of the schema of the table.
     pub(crate) namespace_oid: i64,
@@ -155,6 +155,32 @@ pub(crate) struct Constraint {
     /// The tree of the condition of a CHECK. It comes from `conbin`. Other
     /// kinds of constraints have none.
     check: Option<Arc<NodeTree>>,
+}
+
+impl Constraint {
+    /// Whether this is a foreign key that references the column with the number `column`.
+    pub(crate) fn references_column(&self, column: AttrNumber) -> bool {
+        self.reference
+            .as_ref()
+            .is_some_and(|reference| reference.columns.contains(&column))
+    }
+
+    /// The engine's form of this foreign key, with the table that declares it and the namespace of
+    /// that table.
+    pub(crate) fn engine_foreign_key(
+        &self,
+        schema: &Schema,
+    ) -> (NamespaceId, Arc<BTreeTable>, Arc<ForeignKey>) {
+        let (namespace, table) = table_by_oid(schema, self.table_oid)
+            .expect("the table of a constraint is in the schema");
+        let key = table
+            .foreign_keys
+            .iter()
+            .find(|key| foreign_key_name(key) == self.name)
+            .expect("the schema has each foreign key of pg_constraint")
+            .clone();
+        (namespace, table, key)
+    }
 }
 
 /// What a foreign key references, and what it does when the referenced row
@@ -207,6 +233,20 @@ impl ConstraintCatalog {
         self.of_table(table_oid)
             .find(|constraint| constraint.kind == ConstraintKind::Check && constraint.name == name)
             .and_then(|constraint| constraint.check.clone())
+    }
+
+    /// The foreign keys that reference the table with the oid `table_oid`, also those of the table
+    /// on itself, in the order in which they were created.
+    pub(crate) fn foreign_keys_referencing(
+        &self,
+        table_oid: i64,
+    ) -> impl Iterator<Item = &Constraint> {
+        self.iter().filter(move |constraint| {
+            constraint
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.table_oid == table_oid)
+        })
     }
 
     /// The constraints of the table with the oid `table_oid`.
@@ -659,26 +699,6 @@ pub(crate) fn emit_dropped_column(
         .map(|constraint| constraint.oid)
         .collect();
     emit_drop_constraints(program, schema, dropped)
-}
-
-/// `conindid` of the row of the foreign key `fk` of the table `child` of
-/// `namespace`: the oid of the index that the key depends on. None when the
-/// key has no row or no index.
-pub(crate) fn foreign_key_index_oid(
-    schema: &Schema,
-    namespace: NamespaceId,
-    child: &BTreeTable,
-    fk: &ForeignKey,
-) -> Option<i64> {
-    let child_oid = crate::catalog::stored_relation_oid(schema, namespace, child.name.as_str())?;
-    constraint_catalog(schema)?
-        .of_table(child_oid)
-        .find(|constraint| {
-            constraint.kind == ConstraintKind::ForeignKey
-                && Some(constraint.name.as_str()) == fk.constraint_name.as_deref()
-        })
-        .map(|constraint| constraint.index_oid)
-        .filter(|oid| *oid != 0)
 }
 
 /// The definition of the constraint with the oid `oid`, as

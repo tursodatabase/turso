@@ -47,6 +47,161 @@ pub(crate) enum Keys {
     Skip,
 }
 
+/// Read the schemas of both engines, with the attached databases, and
+/// check that they match: the same tables, columns, indexes, triggers and,
+/// with [`Keys::Read`], foreign keys. Returns the schema of Turso.
+pub(crate) fn verify_schemas(
+    turso_conn: &Arc<turso_core::Connection>,
+    sqlite_conn: &rusqlite::Connection,
+    keys: Keys,
+) -> Result<Schema> {
+    let (turso_schema, sqlite_schema) = (
+        SchemaIntrospector::from_turso_with_attached(turso_conn, keys)
+            .context("Failed to introspect Turso schema (with attached)")?,
+        SchemaIntrospector::from_sqlite_with_attached(sqlite_conn, keys)
+            .context("Failed to introspect SQLite schema (with attached)")?,
+    );
+
+    // Verify table names match (using qualified names to distinguish databases)
+    let turso_tables: std::collections::HashSet<_> = turso_schema
+        .tables
+        .iter()
+        .map(|t| t.qualified_name())
+        .collect();
+    let sqlite_tables: std::collections::HashSet<_> = sqlite_schema
+        .tables
+        .iter()
+        .map(|t| t.qualified_name())
+        .collect();
+
+    if turso_tables != sqlite_tables {
+        anyhow::bail!(
+            "Table mismatch: Turso has {:?}, SQLite has {:?}",
+            turso_tables,
+            sqlite_tables
+        );
+    }
+
+    let turso_indexes: std::collections::HashSet<_> = turso_schema
+        .indexes
+        .iter()
+        .map(|i| i.qualified_name())
+        .collect();
+    let sqlite_indexes: std::collections::HashSet<_> = sqlite_schema
+        .indexes
+        .iter()
+        .map(|i| i.qualified_name())
+        .collect();
+
+    if turso_indexes != sqlite_indexes {
+        anyhow::bail!(
+            "Index mismatch: Turso has {:?}, SQLite has {:?}",
+            turso_indexes,
+            sqlite_indexes
+        );
+    }
+
+    let turso_triggers: std::collections::HashSet<_> = turso_schema
+        .triggers
+        .iter()
+        .map(|trigger| {
+            (
+                trigger.qualified_name(),
+                trigger.table_name.as_str().to_string(),
+            )
+        })
+        .collect();
+    let sqlite_triggers: std::collections::HashSet<_> = sqlite_schema
+        .triggers
+        .iter()
+        .map(|trigger| {
+            (
+                trigger.qualified_name(),
+                trigger.table_name.as_str().to_string(),
+            )
+        })
+        .collect();
+
+    if turso_triggers != sqlite_triggers {
+        anyhow::bail!(
+            "Trigger mismatch: Turso has {:?}, SQLite has {:?}",
+            turso_triggers,
+            sqlite_triggers
+        );
+    }
+
+    // Verify each table's columns and strict flags match
+    for turso_table in turso_schema.tables.iter() {
+        let sqlite_table = sqlite_schema
+            .tables
+            .iter()
+            .find(|t| t.name == turso_table.name && t.database == turso_table.database)
+            .expect("Table should exist in SQLite schema");
+
+        if turso_table.strict != sqlite_table.strict {
+            anyhow::bail!(
+                "STRICT mismatch in table '{}': Turso strict={}, SQLite strict={}",
+                turso_table.name,
+                turso_table.strict,
+                sqlite_table.strict
+            );
+        }
+
+        let turso_cols: Vec<_> = turso_table.columns.iter().map(|c| &c.name).collect();
+        let sqlite_cols: Vec<_> = sqlite_table.columns.iter().map(|c| &c.name).collect();
+
+        if turso_cols != sqlite_cols {
+            anyhow::bail!(
+                "Column mismatch in table '{}': Turso has {:?}, SQLite has {:?}",
+                turso_table.qualified_name(),
+                turso_cols,
+                sqlite_cols
+            );
+        }
+    }
+
+    for turso_index in turso_schema.indexes.iter() {
+        let sqlite_index = sqlite_schema
+            .indexes
+            .iter()
+            .find(|i| i.name == turso_index.name && i.database == turso_index.database)
+            .expect("Index should exist in SQLite schema");
+
+        if turso_index.table_name != sqlite_index.table_name {
+            anyhow::bail!(
+                "Index target mismatch for '{}': Turso targets '{}', SQLite targets '{}'",
+                turso_index.qualified_name(),
+                turso_index.table_name,
+                sqlite_index.table_name
+            );
+        }
+
+        if turso_index.unique != sqlite_index.unique {
+            anyhow::bail!(
+                "UNIQUE mismatch for index '{}': Turso unique={}, SQLite unique={}",
+                turso_index.qualified_name(),
+                turso_index.unique,
+                sqlite_index.unique
+            );
+        }
+
+        if turso_index.columns != sqlite_index.columns {
+            anyhow::bail!(
+                "Index column mismatch for '{}': Turso has {:?}, SQLite has {:?}",
+                turso_index.qualified_name(),
+                turso_index.columns,
+                sqlite_index.columns
+            );
+        }
+    }
+
+    if let Some(mismatch) = foreign_key_mismatch(&turso_schema, &sqlite_schema) {
+        anyhow::bail!("{mismatch}");
+    }
+
+    Ok(turso_schema)
+}
+
 /// Introspects schema from a database connection.
 pub struct SchemaIntrospector;
 

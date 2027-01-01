@@ -1451,12 +1451,11 @@ pub(super) fn translate_drop_index(
             ));
         }
 
-        resolver.with_schema(database_id, |schema| {
-            connection
-                .dialect()
-                .checks()
-                .check_index_removal(connection, schema, namespace.id, idx)
-        })?;
+        connection.dialect().checks().check_removal(
+            connection,
+            namespace,
+            crate::dialect::Removal::Index(idx),
+        )?;
     }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);

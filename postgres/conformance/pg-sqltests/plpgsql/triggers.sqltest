@@ -585,7 +585,6 @@ expect {
 
 # UPDATE OF
 
-@compat-gap "syntax:trigger-update-of"
 test update-of-fires-for-listed-column {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 1);
@@ -599,11 +598,7 @@ test update-of-fires-for-listed-column {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-update-of"
 test update-of-missing-column {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -613,13 +608,158 @@ test update-of-missing-column {
 expect error {
     column "nosuch" of relation "t" does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# A column of the list fires the trigger also when a row assignment sets it,
+# or when it gets its own value.
+test update-of-fires-for-row-assignment-and-same-value {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET (a, b) = (2, 2);
+    UPDATE t SET (b, c) = (3, 3);
+    UPDATE t SET a = 4, c = c;
+    SELECT a, b, c FROM t;
+}
+expect {
+    2|2|1
+}
+
+# The SET list of ON CONFLICT DO UPDATE decides as the SET list of UPDATE does.
+test update-of-fires-for-on-conflict-do-update {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b int);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 2, 2) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+    INSERT INTO t VALUES (1, 3, 3) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+    SELECT id, a, b FROM t;
+}
+expect {
+    1|2|1
+}
+
+# PostgreSQL counts each generated column as a column that an UPDATE sets,
+# when the table has a BEFORE UPDATE trigger FOR EACH ROW. So a generated
+# column in the list fires the trigger for each UPDATE, also when the
+# statement sets no column that the generated column reads.
+test update-of-generated-column-fires-for-each-update {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (id, a, b) VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF g ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET b = 2;
+    INSERT INTO t (id, a, b) VALUES (1, 3, 3) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+    INSERT INTO t (id, a, b) VALUES (2, 4, 4) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+    SELECT id, a, b, g FROM t ORDER BY id;
+}
+expect {
+    1|1|1|2
+    2|4|4|8
+}
+
+test update-of-on-table-of-other-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int, b int);
+    INSERT INTO app.t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON app.t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE app.t SET a = 2;
+    UPDATE app.t SET b = 2;
+    ALTER TABLE app.t RENAME COLUMN b TO c;
+    UPDATE app.t SET c = 3;
+    SELECT a, c FROM app.t;
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 't_skip';
+}
+expect {
+    2|1
+    CREATE TRIGGER t_skip BEFORE UPDATE OF c ON app.t FOR EACH ROW EXECUTE FUNCTION skip_row()
+}
+
+# The row that the function returns decides as in an UPDATE trigger.
+test update-of-trigger-returns-old {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET a = 2, b = 2;
+    UPDATE t SET a = 3;
+    SELECT a, b FROM t;
+}
+expect {
+    3|1
+}
+
+# A quoted name keeps its case, so "A" is not the column a.
+test update-of-quoted-column {
+    CREATE TABLE t ("A" int, a int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF "A" ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2;
+    UPDATE t SET "A" = 2;
+    SELECT "A", a FROM t;
+}
+expect {
+    1|2
+}
+
+test update-of-quoted-name-of-lowercase-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF "A" ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "A" of relation "t" does not exist
+}
+
+# A system column is not a column of the list.
+test update-of-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF ctid ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "ctid" of relation "t" does not exist
+}
+
+test update-of-column-twice {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF a, b, a ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
+}
+
+# PostgreSQL checks the names of the list in their order.
+test update-of-missing-column-before-repeated-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF a, nosuch, a ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+# PostgreSQL checks the name of the trigger before the columns.
+test update-of-missing-column-after-trigger-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    CREATE TRIGGER t_keep BEFORE UPDATE OF nosuch ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42710
+expect error {
+    trigger "t_keep" for relation "t" already exists
 }
 
 # WHEN
 
-@compat-gap "syntax:trigger-when"
 test when-condition-selects-rows {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -631,11 +771,7 @@ expect {
     1
     
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-when"
 test when-condition-reads-old-and-new {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 1), (2, 2);
@@ -649,11 +785,7 @@ expect {
     1|1
     20|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-when"
 test when-condition-of-insert-trigger-reads-old {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -663,11 +795,7 @@ test when-condition-of-insert-trigger-reads-old {
 expect error {
     INSERT trigger's WHEN condition cannot reference OLD values
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-when"
 test when-condition-of-delete-trigger-reads-new {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
@@ -677,11 +805,7 @@ test when-condition-of-delete-trigger-reads-new {
 expect error {
     DELETE trigger's WHEN condition cannot reference NEW values
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-when"
 test when-condition-reads-missing-column {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -691,11 +815,7 @@ test when-condition-reads-missing-column {
 expect error {
     column new\.nosuch does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-when"
 test when-condition-is-not-boolean {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -705,15 +825,7 @@ test when-condition-is-not-boolean {
 expect error {
     argument of WHEN must be type boolean, not type integer
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-# PostgreSQL refuses a subquery in the WHEN condition. tursopg refuses every
-# WHEN condition, with the same SQLSTATE. The gap lints compare only the
-# SQLSTATE of an error, so this test has no `@compat-gap`. Its `expect
-# @tursopg` block keeps the message, so the change that adds WHEN must update
-# this test.
 test when-condition-with-subquery {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -723,9 +835,732 @@ test when-condition-with-subquery {
 expect error {
     cannot use subquery in trigger WHEN condition
 }
+
+test when-condition-with-array-subquery {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (ARRAY(SELECT 1) = ARRAY[1]) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in trigger WHEN condition
+}
+
+test when-condition-with-exists {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (EXISTS (SELECT 1 FROM u)) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in trigger WHEN condition
+}
+
+test when-condition-with-in-subquery {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a IN (SELECT a FROM u)) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in trigger WHEN condition
+}
+
+# PostgreSQL types the condition before it checks the rows, so the error of
+# the type comes first.
+test when-condition-type-error-comes-before-row-check {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD.a > 'x') EXECUTE FUNCTION keep_row();
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+# The condition has only the rows NEW and OLD. Each one has all the columns of
+# the table, so a column name without a row is ambiguous.
+test when-condition-reads-column-without-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+# A column named new is a column, not the row.
+test when-condition-reads-column-named-new {
+    CREATE TABLE t (new int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (new IS NOT NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42702
+expect error {
+    column reference "new" is ambiguous
+}
+
+test when-condition-reads-field-of-column-named-new {
+    CREATE TABLE t (a int, new int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN ((NEW).a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42702
+expect error {
+    column reference "new" is ambiguous
+}
+
+test when-condition-reads-unknown-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (nosuch > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+# The name of the table is not a name of a row. PostgreSQL also gives the
+# HINT `Perhaps you meant to reference the table alias "old".`
+test when-condition-reads-column-of-table-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (t.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    invalid reference to FROM-clause entry for table "t"
+}
+
+test when-condition-reads-column-of-schema-and-table-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (public.t.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    invalid reference to FROM-clause entry for table "t"
+}
+
+# public.t is not the table of the trigger.
+test when-condition-reads-table-in-other-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON app.t FOR EACH ROW WHEN (public.t.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+test when-condition-reads-column-of-other-table {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (u.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "u"
+}
+
+test when-condition-reads-table-in-missing-schema {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (nosuch.t.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+# The names of the rows are lowercase, so the quoted name "NEW" names no row.
+test when-condition-reads-quoted-uppercase-row-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN ("NEW".a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "NEW"
+}
+
+# The rows have no schema.
+test when-condition-reads-row-with-schema {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (public.new.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    invalid reference to FROM-clause entry for table "new"
+}
+
+test when-condition-with-parameter {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a > $1) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P02
+expect error {
+    there is no parameter \$1
+}
+
+test when-condition-with-aggregate {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (count(*) > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in trigger WHEN conditions
+}
+
+test when-condition-with-window-function {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (row_number() OVER () > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in trigger WHEN conditions
+}
+
+test when-condition-with-window-function-of-star {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (count(*) OVER () > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in trigger WHEN conditions
+}
+
+# tursopg refuses a set-returning function in each expression of the schema
+# with the same SQLSTATE and its own message. The gap lints compare only the
+# SQLSTATE of an error, so this test has no `@compat-gap`.
+test when-condition-with-set-returning-function {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (generate_series(1, NEW.a) > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    set-returning functions are not allowed in trigger WHEN conditions
+}
 @sqlstate 0A000
 expect @tursopg error {
-    a WHEN condition of a trigger is not supported
+    a set-returning function is supported only in FROM and as a column of a select list
+}
+
+# A BEFORE trigger runs before the row has its system columns and the values
+# of its generated columns, so its condition cannot read them in NEW.
+test when-condition-reads-new-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.ctid IS NOT NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    BEFORE trigger's WHEN condition cannot reference NEW system columns
+}
+
+test when-condition-reads-new-generated-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    BEFORE trigger's WHEN condition cannot reference NEW generated columns
+}
+
+test when-condition-reads-whole-new-row-of-table-with-generated-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW IS NOT NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    BEFORE trigger's WHEN condition cannot reference NEW generated columns
+}
+
+test when-condition-compares-whole-rows-of-table-with-generated-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    BEFORE trigger's WHEN condition cannot reference NEW generated columns
+}
+
+# An INSERT has no OLD row and a DELETE has no NEW row. This error comes before
+# the errors for a whole row and for a system column.
+test when-condition-of-insert-trigger-reads-whole-old-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD IS NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
+}
+
+test when-condition-of-delete-trigger-reads-whole-new-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE DELETE ON t FOR EACH ROW WHEN (NEW IS NULL) EXECUTE FUNCTION keep_old();
+}
+@sqlstate 42P17
+expect error {
+    DELETE trigger's WHEN condition cannot reference NEW values
+}
+
+test when-condition-of-insert-trigger-reads-old-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD.ctid IS NOT NULL) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
+}
+
+test when-condition-of-delete-trigger-reads-new-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE DELETE ON t FOR EACH ROW WHEN (NEW.ctid IS NOT NULL) EXECUTE FUNCTION keep_old();
+}
+@sqlstate 42P17
+expect error {
+    DELETE trigger's WHEN condition cannot reference NEW values
+}
+
+test when-condition-reads-old-generated-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (1), (2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.b > 2) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = a + 10;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    2|4
+    11|22
+}
+
+# FIXME(pg-system-columns): a table of tursopg has no system columns, so
+# tursopg refuses a system column of OLD.
+@compat-gap "syntax:system-column"
+test when-condition-reads-old-system-column {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.ctid IS NOT NULL) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2;
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# The condition skips the trigger when an UPDATE keeps all the values of the
+# row.
+test when-condition-compares-whole-rows {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION skip_row();
+    UPDATE t SET b = 2 RETURNING a;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    2
+    1|1
+    2|2
+}
+
+# A row IS NOT NULL when each of its columns is not NULL.
+test when-condition-reads-whole-new-row {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW IS NOT NULL) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 1), (2, NULL);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    2
+}
+
+# The OLD row has the values of its generated columns, so the condition can read
+# the whole row.
+test when-condition-reads-whole-old-row-of-table-with-generated-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (1), (NULL);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD IS NOT NULL) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 5;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|2
+    5|10
+}
+
+# The whole row is the columns that the table has when the trigger fires.
+test when-condition-compares-whole-rows-with-later-column {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION skip_row();
+    ALTER TABLE t ADD COLUMN b int;
+    UPDATE t SET b = 5;
+    SELECT count(b) FROM t;
+}
+expect {
+    0
+}
+
+# The trigger depends on no column, so DROP COLUMN does not fail.
+test when-condition-compares-whole-rows-after-drop-column {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t VALUES (1, 1, 1), (2, 2, 2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION skip_row();
+    ALTER TABLE t DROP COLUMN a;
+    UPDATE t SET c = 2 RETURNING b;
+    SELECT b, c FROM t ORDER BY b;
+}
+expect {
+    2
+    1|1
+    2|2
+}
+
+# The names of the rows alone are the whole rows too. A NULL is equal to a NULL
+# in a comparison of rows.
+test when-condition-compares-whole-rows-with-equality {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c numeric);
+    INSERT INTO t VALUES (1, 'x', NULL), (2, 'y', 1.50);
+    CREATE FUNCTION positive(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 0 $$;
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (positive(OLD.a) AND (OLD = NEW) IS NOT TRUE) EXECUTE FUNCTION skip_row();
+    UPDATE t SET b = 'x' RETURNING a;
+    UPDATE t SET c = 1.5 RETURNING a;
+    UPDATE t SET a = a + 10 RETURNING a;
+}
+expect {
+    1
+    2
+}
+
+# The type json has no equality operator, so the comparison fails when it
+# reaches a json column. CREATE TRIGGER does not fail.
+test when-condition-compares-whole-rows-with-json {
+    CREATE TABLE t (a int, j json);
+    INSERT INTO t VALUES (1, '1');
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2;
+    UPDATE t SET a = 1;
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type json
+}
+
+# The type of the condition is checked before the rows that it reads.
+test when-condition-is-whole-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD.*) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42804
+expect error {
+    argument of WHEN must be type boolean, not type t
+}
+
+# A text literal becomes a boolean.
+test when-condition-is-text-literal {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN ('true') EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# No WHEN condition runs for a row that an earlier trigger skipped. The
+# condition of b_count calls nextval only for the rows 2 and 3.
+test when-condition-runs-only-for-row-that-earlier-trigger-keeps {
+    CREATE TABLE t (a int);
+    CREATE SEQUENCE s;
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER a_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a = 1) EXECUTE FUNCTION skip_row();
+    CREATE TRIGGER b_count BEFORE INSERT ON t FOR EACH ROW WHEN (nextval('s') > 0) EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT currval('s');
+}
+expect {
+    2
+}
+
+# The condition reads the row that the earlier trigger returns. a_keep_old
+# returns OLD, so NEW.a of b_skip is 1, and b_skip does not run.
+test when-condition-reads-row-that-earlier-trigger-returns {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER a_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    CREATE TRIGGER b_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.a <> OLD.a) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2 RETURNING a;
+}
+expect {
+    1
+}
+
+test when-condition-reads-array-elements {
+    CREATE TABLE t (id int, arr int[]);
+    INSERT INTO t VALUES (1, '{1,2}'), (2, '{3,4}');
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.arr[1] = 10 AND (OLD.arr)[2] = 2) EXECUTE FUNCTION skip_row();
+    UPDATE t SET arr = ARRAY[10, arr[2]];
+    SELECT id, arr FROM t ORDER BY id;
+}
+expect {
+    1|{1,2}
+    2|{10,4}
+}
+
+# The items of the list are constants, so they make one array, as in
+# PostgreSQL.
+test when-condition-with-in-list {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a NOT IN (1, 2)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+
+# PostgreSQL compares an item of an IN list that reads a column of NEW or
+# OLD alone, so it computes 1 / NEW.b only when NEW.a is not 1.
+test when-condition-with-in-list-that-reads-a-row {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a IN (1, 1 / NEW.b)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 0), (2, 1);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    2
+}
+
+test when-condition-with-not-in-list-that-reads-a-row {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a NOT IN (1, NEW.b)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 0), (2, 2), (3, 0);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+
+test when-condition-of-insert-trigger-with-in-list-that-reads-old {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a IN (1, OLD.a)) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
+}
+
+# The UPDATE of ON CONFLICT fires the trigger, and its condition reads the
+# row of the UPDATE.
+test when-condition-of-on-conflict-do-update {
+    CREATE TABLE t (a int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.b > 5 AND OLD.b = 1) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|1
+    2|20
+    3|30
+}
+
+# The condition runs for each row, so its error comes from the row that fires
+# the trigger.
+test when-condition-fails-only-for-row-that-fires {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (10 / NEW.a > 1) EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (2);
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# CREATE TRIGGER does not compute the condition. Only a DELETE fires this
+# trigger.
+test when-condition-with-error-is-not-computed-by-create-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE DELETE ON t FOR EACH ROW WHEN (1 / 0 > 1) EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+
+# A statement computes the condition only for a row that fires the trigger,
+# so this UPDATE of no row does not divide by zero.
+test when-condition-with-error-is-not-computed-for-no-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (1 / 0 = 1) EXECUTE FUNCTION keep_row();
+    UPDATE t SET a = 1;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# (NEW).a is the column a of NEW, as NEW.a is, so it is no whole-row
+# reference to a row with a generated column.
+test when-condition-reads-field-of-row {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (1), (2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN ((NEW).a = 7 AND (OLD).a = 1) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 7;
+    SELECT a, g FROM t ORDER BY a;
+}
+expect {
+    1|2
+    7|14
+}
+
+# The condition reads the columns by their numbers, so RENAME COLUMN changes
+# no part of the condition, also when a column gets the old name of another
+# column.
+test when-condition-after-rename-column {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.b > 1 AND NEW.a > 0) EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME COLUMN b TO c;
+    ALTER TABLE t RENAME COLUMN a TO b;
+    UPDATE t SET b = b * 10;
+    SELECT b, c FROM t ORDER BY b;
+}
+expect {
+    2|2
+    10|1
+}
+
+test when-condition-after-rename-table-and-drop-column {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t VALUES (1, 1, 1), (2, 2, 2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.c > 1) EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME TO u;
+    ALTER TABLE u DROP COLUMN a;
+    UPDATE u SET b = b * 10;
+    SELECT b, c FROM u ORDER BY b;
+}
+expect {
+    2|2
+    10|1
+}
+
+# The condition depends on each function of a user that it calls.
+test drop-function-of-when-condition {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION positive(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 0 $$;
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (positive(NEW.a)) EXECUTE FUNCTION keep_row();
+    DROP FUNCTION positive(int);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function positive\(integer\) because other objects depend on it
+}
+
+test drop-function-of-when-condition-cascade {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION positive(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 0 $$;
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (positive(NEW.a)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1), (-1);
+    DROP FUNCTION positive(int) CASCADE;
+    INSERT INTO t VALUES (2);
+    SELECT a FROM t ORDER BY a;
+    SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal;
+}
+expect {
+    -1
+    2
+    0
+}
+
+# The parameters of the body of an SQL function are not columns of the rows.
+# The condition depends on the column b and on the function.
+test when-condition-calls-sql-function-with-parameters {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION in_range(x int, low int, high int) RETURNS boolean LANGUAGE sql AS $$ SELECT x >= low AND x <= high $$;
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (in_range(NEW.b, 2, 5)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 1), (2, 3), (3, 9);
+    SELECT a FROM t ORDER BY a;
+    SELECT refclassid::regclass, refobjsubid FROM pg_depend
+    WHERE classid = 'pg_trigger'::regclass AND deptype = 'n' ORDER BY refclassid, refobjsubid;
+}
+expect {
+    1
+    3
+    pg_proc|0
+    pg_proc|0
+    pg_class|2
+}
+
+# A condition runs the body that an SQL function has when the statement
+# runs.
+test when-condition-calls-replaced-sql-function {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION big(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 10 $$;
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (big(NEW.a)) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (5), (50);
+    CREATE OR REPLACE FUNCTION big(x int) RETURNS boolean LANGUAGE sql AS $$ SELECT x > 1 $$;
+    INSERT INTO t VALUES (6);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    5
 }
 
 # AFTER ROW triggers. PostgreSQL runs them when the statement has changed all
@@ -1151,7 +1986,6 @@ expect {
     0
 }
 
-@compat-gap "syntax:alter-table"
 test renamed-column-stays-in-update-of {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 1);
@@ -1165,11 +1999,51 @@ test renamed-column-stays-in-update-of {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The trigger stays with its column, not with the old name of the column.
+test update-of-follows-renamed-column {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME COLUMN b TO c;
+    ALTER TABLE t ADD COLUMN b int;
+    UPDATE t SET b = 2;
+    UPDATE t SET c = 2;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|2|1
 }
 
-@compat-gap "syntax:alter-table"
+test renamed-other-column-keeps-update-of {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME COLUMN a TO z;
+    UPDATE t SET z = 2;
+    UPDATE t SET b = 2;
+    SELECT z, b FROM t;
+}
+expect {
+    2|1
+}
+
+test renamed-table-keeps-update-of {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME TO u;
+    UPDATE u SET a = 2;
+    UPDATE u SET b = 2;
+    SELECT a, b FROM u;
+}
+expect {
+    2|1
+}
+
 test drop-column-of-update-of {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -1180,11 +2054,70 @@ test drop-column-of-update-of {
 expect error {
     cannot drop column b of table t because other objects depend on it
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 @compat-gap "syntax:alter-table"
+test drop-column-cascade-drops-update-of-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    ALTER TABLE t DROP COLUMN b CASCADE;
+    SELECT count(*) FROM pg_trigger WHERE tgname = 't_keep';
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    0
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE DROP COLUMN CASCADE is not supported
+}
+
+# The other columns keep their numbers, so the trigger keeps its column.
+test drop-other-column-keeps-update-of {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t DROP COLUMN a;
+    UPDATE t SET b = 2;
+    UPDATE t SET c = 2;
+    SELECT b, c FROM t;
+}
+expect {
+    2|1
+}
+
+# The trigger depends on a column of the table, but DROP TABLE drops it with
+# its rows of pg_depend, because it goes away with its table.
+test drop-table-with-update-of-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    DROP TABLE t;
+    SELECT count(*) FROM pg_trigger WHERE tgname = 't_keep';
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    0
+    0
+}
+
+test alter-type-of-update-of-column {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    ALTER TABLE t ALTER COLUMN b TYPE bigint;
+}
+@sqlstate 0A000
+expect error {
+    cannot alter type of a column used in a trigger definition
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE \.\.\. ALTER COLUMN \.\.\. TYPE is not supported
+}
+
 test drop-column-of-when-condition {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -1194,7 +2127,4 @@ test drop-column-of-when-condition {
 @sqlstate 2BP01
 expect error {
     cannot drop column b of table t because other objects depend on it
-}
-@sqlstate 0A000
-expect @tursopg error {
 }

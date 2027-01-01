@@ -1,5 +1,5 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
-use crate::ast::{TableInternalId, TriggerEvent};
+use crate::ast::TableInternalId;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -1167,7 +1167,7 @@ fn delete_firing_statement(
     FiringStatement {
         table,
         namespace,
-        event: FiringEvent::Delete,
+        event: FiringEvent::DELETE,
         conflict_override: None,
     }
 }
@@ -1182,14 +1182,7 @@ pub(in crate::translate) fn delete_fires_triggers(
     connection: &Connection,
 ) -> bool {
     !program.flags.deletes_rows_of_dropped_table()
-        && has_triggers_including_temp(
-            resolver,
-            namespace,
-            TriggerEvent::Delete,
-            None,
-            table,
-            connection,
-        )
+        && has_triggers_including_temp(resolver, namespace, &FiringEvent::DELETE, table, connection)
 }
 
 /// The indexes of `table_name` that a DELETE of its rows writes.

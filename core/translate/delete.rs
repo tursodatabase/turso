@@ -179,20 +179,11 @@ pub(super) fn bind_delete(
     );
 
     if truncate {
-        let dependents = crate::translate::view::dependents_outside_removal(
-            resolver,
+        connection.dialect().checks().check_removal(
             connection,
             target.namespace,
-            &lowercase_name,
-        );
-        resolver.with_schema(target.namespace.database_id, |schema| {
-            connection.dialect().checks().check_truncate(
-                schema,
-                target.namespace.id,
-                &lowercase_name,
-                &dependents,
-            )
-        })?;
+            crate::dialect::Removal::AllRows(&lowercase_name),
+        )?;
     }
 
     let mut commands = vec![command];

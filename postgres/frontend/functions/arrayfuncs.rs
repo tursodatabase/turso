@@ -2174,6 +2174,15 @@ fn requested_dimension(v: &ArrayType<'_>, reqdim: i32) -> Option<usize> {
 
 /// The equality function of the type `element_type`, from the type cache.
 pub(super) fn equality_function<'a>(call: &Call<'a>, element_type: Oid) -> Result<FmgrInfo<'a>> {
+    equality_function_with_collation(call, element_type, call.collation())
+}
+
+/// [equality_function] that compares in the collation `collation`.
+pub(super) fn equality_function_with_collation<'a>(
+    call: &Call<'a>,
+    element_type: Oid,
+    collation: Oid,
+) -> Result<FmgrInfo<'a>> {
     let typentry = lookup_type_cache(call.session(), element_type)?;
     if typentry.eq_opr_func == INVALID_OID {
         return Err(ereport(
@@ -2184,12 +2193,12 @@ pub(super) fn equality_function<'a>(call: &Call<'a>, element_type: Oid) -> Resul
             ),
         ));
     }
-    Ok(FmgrInfo::new(call, typentry.eq_opr_func, call.collation()))
+    Ok(FmgrInfo::new(call, typentry.eq_opr_func, collation))
 }
 
 /// Whether the equality function says that two elements, which are not
 /// NULL, are equal. A NULL result counts as not equal.
-fn elements_equal(
+pub(super) fn elements_equal(
     eq: &FmgrInfo<'_>,
     elt1: ArrayElement<'_>,
     elt2: ArrayElement<'_>,

@@ -636,6 +636,7 @@ pub(crate) fn builtin_relation_attributes(relid: Oid) -> Vec<Attribute> {
         .map(|attr| Attribute {
             attname: attr.attname.to_string(),
             atttypid: attr.atttypid,
+            attcollation: attr.attcollation,
             attisdropped: attr.attisdropped,
         })
         .collect()

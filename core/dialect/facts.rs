@@ -164,9 +164,8 @@ pub struct ForeignKeyFacts {
     /// as DELETE does. Example: with a key that has ON DELETE CASCADE, `DROP TABLE parent`
     /// deletes the child rows in SQLite. PostgreSQL refuses the statement.
     ///
-    /// A dialect can say false only if [crate::dialect::Dialect::relation_dependents] lists the
-    /// foreign keys of other tables that reference the table, and
-    /// [crate::dialect::DialectChecks::check_truncate] refuses them. Then no immediate violation
+    /// A dialect can say false only if [crate::dialect::DialectChecks::check_removal] refuses to
+    /// drop or truncate a table that foreign keys of other tables reference. Then no immediate violation
     /// can remain. The removal does not count rows for deferred keys: a violation that the
     /// transaction counted for a removed row stays counted, and COMMIT fails.
     pub table_removal_runs_actions: bool,

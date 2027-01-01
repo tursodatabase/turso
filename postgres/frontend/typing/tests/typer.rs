@@ -2270,7 +2270,11 @@ fn catalog_hooks() {
         format!(
             "{}|{volatility}|{}",
             if info.strict { "t" } else { "f" },
-            if info.leakproof { "t" } else { "f" }
+            if typer.proc_row(oid).unwrap().proleakproof {
+                "t"
+            } else {
+                "f"
+            }
         )
     };
     t.catalog(

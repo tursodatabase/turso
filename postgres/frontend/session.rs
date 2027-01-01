@@ -10,6 +10,7 @@ use crate::catalog_functions::{
     parse_regclass, regclass_oid_of_text, regtype_oid_of_text, RegClassInput,
 };
 use crate::catalog_statement::CatalogStatement;
+use crate::classes::resolve_policy_role;
 use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
@@ -32,7 +33,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
-use turso_core::{DependentObject, NamespaceId, NamespaceRef};
+use turso_core::{NamespaceId, NamespaceRef};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::errcodes::{
     ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -600,7 +601,7 @@ fn translate_parsed<'a>(
         StatementResultKind::Command
     };
 
-    check_statement_target(&pg_conn.conn, &parse_result)?;
+    check_statement_target(pg_conn, &parse_result)?;
     if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
@@ -798,13 +799,15 @@ fn read_only_transaction_error(error: LimboError, command: CommandTag) -> LimboE
 /// so that a role that may not run the statement learns that first, not that
 /// it lacks USAGE on the schema of one of those names. Core checks the same
 /// privileges again when it prepares the statement.
+/// PostgreSQL looks up the roles of CREATE POLICY even before its table.
 fn check_statement_target(
-    conn: &Arc<Connection>,
+    pg_conn: &PgConnectionInner,
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Result<()> {
     let Some(target) = turso_pg_parser::statement_target(parse_result) else {
         return Ok(());
     };
+    let conn = &pg_conn.conn;
     // As when core prepares the statement, see what other connections
     // committed: a table that one of them created is not missing.
     conn.maybe_update_schema();
@@ -821,6 +824,24 @@ fn check_statement_target(
             check_create_function_in(conn, schema.as_deref())
         }
         StatementTarget::Table(schema, name) => check_table_owner(conn, schema.as_deref(), &name),
+        StatementTarget::Policy {
+            schema,
+            table,
+            roles,
+        } => {
+            if roles.ignores_roles {
+                pg_conn.tx.warn(Warning {
+                    sqlstate: "22023",
+                    message: "ignoring specified roles other than PUBLIC",
+                    hint: Some("All roles are members of the PUBLIC role."),
+                });
+            }
+            let current_schema = conn.current_schema();
+            for role in &roles.roles {
+                resolve_policy_role(&current_schema, conn, role)?;
+            }
+            check_table_owner(conn, schema.as_deref(), &table)
+        }
     }
 }
 
@@ -1005,6 +1026,7 @@ fn tx_state_post_run(
                     tx.warn(Warning {
                         sqlstate: "25001",
                         message: "there is already a transaction in progress",
+                        hint: None,
                     });
                     if let Some(mode) = access_mode {
                         apply_tx_access_mode(&conn, &tx, mode == ast::AccessMode::ReadOnly)?;
@@ -1021,6 +1043,7 @@ fn tx_state_post_run(
                     tx.warn(Warning {
                         sqlstate: "25P01",
                         message: "there is no transaction in progress",
+                        hint: None,
                     });
                     Ok(())
                 }
@@ -3845,15 +3868,9 @@ fn namespace_with_relation(
 fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool) -> Vec<Relation> {
     let mut order: Vec<Relation> = Vec::new();
     for relation in relations {
-        for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
-            let view = match dependent.object {
-                DependentObject::View { namespace, name } => (namespace, name),
-                // A foreign key that references a dropped table is not
-                // dropped. It refuses the DROP of that table, also with
-                // CASCADE.
-                DependentObject::ForeignKey { .. } => continue,
-            };
-
+        // A foreign key that references a dropped table is not dropped. It refuses the DROP of
+        // that table, also with CASCADE.
+        for view in crate::catalog::views_reading(schema, relation.0, &relation.1) {
             if (with_dependents || relations.contains(&view)) && !order.contains(&view) {
                 order.push(view);
             }

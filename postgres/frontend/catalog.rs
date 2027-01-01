@@ -16,7 +16,8 @@ use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
 use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::stored_text::StoredDefinition;
-use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
+use turso_core::schema::{ColumnTyping, RelationKind};
+use turso_core::AnalyzedExpression;
 use turso_core::{
     dialect::{
         ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ResultAliases, ScalarFuncContext,
@@ -26,22 +27,19 @@ use turso_core::{
     schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
     security::policy::RowPolicy,
     security::roles::RoleId,
-    walk_expr, Connection, Dialect, DialectChecks, DialectError, Func, IOResult, LimboError,
-    NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Value, WalkControl,
-    MAIN_DB_ID,
+    walk_expr, Connection, Dialect, DialectChecks, Func, IOResult, LimboError, NamespaceId,
+    NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Value, WalkControl, MAIN_DB_ID,
 };
-use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_UNDEFINED_TABLE,
 };
 use turso_pg_parser::quote_identifier;
 
-use crate::error::{not_supported, sql_parse_error, sqlstate_error, sqlstate_error_with_hint};
+use crate::error::{sql_parse_error, sqlstate_error, sqlstate_error_with_hint};
 use crate::ruleutils::{print_stored_expression, PrintMode};
 
 use turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME;
@@ -122,12 +120,36 @@ impl Dialect for PostgresDialect {
             };
             return crate::plpgsql::write_trigger_body(returned, trigger, builder);
         }
-        // tursopg creates no trigger in sqlite_schema, so such a trigger comes
-        // from another frontend. Its commands are SQLite commands.
-        Err(LimboError::NotSupported(
-            "triggers are not supported".to_string(),
-        ))
+        Err(sqlite_trigger_error())
     }
+
+    fn trigger_condition(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        trigger: &turso_core::schema::Trigger,
+    ) -> Result<Option<turso_core::dialect::TriggerCondition>> {
+        let Some(data) = crate::triggers::PgTriggerData::of(trigger) else {
+            return Err(sqlite_trigger_error());
+        };
+        let Some(when) = &data.when else {
+            return Ok(None);
+        };
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table.name.as_str()))
+            .expect("the table of a trigger of pg_trigger has a class row");
+        // The load of the schema state checks that the table has the columns.
+        // The trigger depends on them, so the table keeps them while it has
+        // the trigger.
+        let condition = when
+            .analyzed(&class.columns)
+            .expect("the table has the columns that the WHEN condition reads");
+        Ok(Some(turso_core::dialect::TriggerCondition::Analyzed(
+            condition,
+        )))
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -323,25 +345,6 @@ impl Dialect for PostgresDialect {
         crate::refusal::refusal_error(refusal)
     }
 
-    fn relation_name_in_messages(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> String {
-        relation_name(connection, schema, namespace, name)
-    }
-
-    fn relation_dependents(
-        &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Vec<Dependent> {
-        relation_dependents(schema, namespace, name)
-    }
-
     fn is_catalog_relation(&self, name: &str) -> bool {
         is_catalog_relation_name(name)
     }
@@ -456,16 +459,16 @@ impl Dialect for PostgresDialect {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &turso_core::trigger_body::FiringEvent<'_>,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
         // The triggers of pg_trigger, and the triggers of sqlite_schema, which
         // compile_trigger_body refuses: a statement does not skip them.
-        let class = crate::classes::class_catalog(schema)
-            .and_then(|classes| classes.get_by_name(namespace, table));
-        class
-            .into_iter()
-            .flat_map(|class| class.reltriggers.iter())
-            .map(|(trigger, _)| Arc::clone(trigger))
-            .chain(schema.get_triggers_for_table(namespace, table).cloned())
+        let of_sqlite_schema = schema
+            .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event));
+        crate::triggers::fired_triggers(schema, namespace, table, event)
+            .chain(of_sqlite_schema)
+            .cloned()
             .collect()
     }
 
@@ -784,6 +787,13 @@ impl PostgresDialect {
     }
 }
 
+/// The error of a statement that fires a trigger of `sqlite_schema`. tursopg
+/// creates no such trigger, so it comes from another frontend, and its WHEN
+/// condition and its commands are in the SQL of SQLite.
+fn sqlite_trigger_error() -> LimboError {
+    LimboError::NotSupported("triggers are not supported".to_string())
+}
+
 impl DialectChecks for PostgresDialect {
     // transformColumnRef reads a name that is no column and names a table of the query as the
     // row of the table (transformWholeRowRef).
@@ -872,93 +882,32 @@ impl DialectChecks for PostgresDialect {
         Err(crate::error::not_supported("capture_data_changes"))
     }
 
-    /// Reads the pg_depend rows, as `findDependentObjects` does.
-    fn check_drop_of_used_relation(
+    fn check_removal(
         &self,
         connection: &Connection,
-        namespace: turso_core::NamespaceRef,
-        dropped: turso_core::dialect::DroppedRelation<'_>,
-        _sequence_uses: &dyn Fn() -> Result<()>,
+        namespace: NamespaceRef,
+        removal: turso_core::dialect::Removal<'_>,
     ) -> Result<()> {
-        crate::depends::refuse_drop_of_used_relation(connection, namespace.id, dropped)
+        crate::removal::check_removal(connection, namespace.id, removal)
     }
 
-    fn check_foreign_key_target<'a>(
+    fn check_new_foreign_key(
         &self,
-        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        schema: &Schema,
+        key: &ForeignKey,
+        table: &BTreeTable,
+        references_new_table: bool,
+        check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
-        let Some(problem) = problem() else {
-            return Ok(());
-        };
-        Err(match problem {
-            ForeignKeyTargetProblem::MissingRelation { relation } => sqlstate_error(
-                ERRCODE_UNDEFINED_TABLE,
-                format!("relation \"{relation}\" does not exist"),
-                None,
-            ),
-            // FIXME(pg-catalog): PostgreSQL refuses a foreign key to a table
-            // of pg_catalog with 42501, because it is a system catalog, and to
-            // a view of pg_catalog with 42809, because it checks the relation
-            // kind first (ATAddForeignKeyConstraint). This code tells the two
-            // apart by name. It sees them only as virtual tables, because
-            // tursopg serves every catalog either as a virtual table or
-            // through a virtual table overlay, so a catalog stored as a plain
-            // B-tree table without an overlay would not be refused. A lookup
-            // of the relnamespace and relkind of the referenced relation in
-            // pg_class would replace it.
-            ForeignKeyTargetProblem::VirtualTable { table }
-                if is_catalog_relation_name(table) && !is_catalog_view_name(table) =>
-            {
-                sqlstate_error(
-                    ERRCODE_INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied: \"{table}\" is a system catalog"),
-                    None,
-                )
-            }
-            ForeignKeyTargetProblem::ViewOrSequence { relation }
-            | ForeignKeyTargetProblem::VirtualTable { table: relation } => sqlstate_error(
-                ERRCODE_WRONG_OBJECT_TYPE,
-                format!("referenced relation \"{relation}\" is not a table"),
-                None,
-            ),
-            // PostgreSQL fails to open an index as a table before it checks
-            // the relation kind.
-            ForeignKeyTargetProblem::Index { index } => sqlstate_error(
-                ERRCODE_WRONG_OBJECT_TYPE,
-                format!("cannot open relation \"{index}\""),
-                Some("This operation is not supported for indexes.".to_owned()),
-            ),
-            ForeignKeyTargetProblem::NoPrimaryKey { table } => sqlstate_error(
-                ERRCODE_UNDEFINED_OBJECT,
-                format!("there is no primary key for referenced table \"{table}\""),
-                None,
-            ),
-            ForeignKeyTargetProblem::MissingColumn { column } => sqlstate_error(
-                ERRCODE_UNDEFINED_COLUMN,
-                format!("column \"{column}\" referenced in foreign key constraint does not exist"),
-                None,
-            ),
-            ForeignKeyTargetProblem::RepeatedColumn => sqlstate_error(
-                ERRCODE_INVALID_FOREIGN_KEY,
-                "foreign key referenced-columns list must not contain duplicates",
-                None,
-            ),
-            ForeignKeyTargetProblem::ColumnCountMismatch => sqlstate_error(
-                ERRCODE_INVALID_FOREIGN_KEY,
-                "number of referencing and referenced columns for foreign key disagree",
-                None,
-            ),
-            ForeignKeyTargetProblem::ColumnsInOtherOrder { table } => not_supported(format!(
-                "a foreign key that references the columns of a unique constraint of table \"{table}\" in another order than the constraint"
-            )),
-            ForeignKeyTargetProblem::NoMatchingUniqueKey { table } => sqlstate_error(
-                ERRCODE_INVALID_FOREIGN_KEY,
-                format!(
-                    "there is no unique constraint matching given keys for referenced table \"{table}\""
-                ),
-                None,
-            ),
-        })
+        crate::new_foreign_key::check_new_foreign_key(
+            self.typer(Some(schema))
+                .expect("the PostgreSQL dialect has a typer"),
+            schema,
+            key,
+            table,
+            references_new_table,
+            check_privilege,
+        )
     }
 
     fn check_row_count_column(
@@ -1017,112 +966,6 @@ impl DialectChecks for PostgresDialect {
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "RETURNING a column of a table of FROM in UPDATE is not supported",
             None,
-        ))
-    }
-
-    fn check_truncate(
-        &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        table: &str,
-        dependents: &[Dependent],
-    ) -> Result<()> {
-        // PostgreSQL names the first referencing table, in the order of
-        // `relation_dependents`.
-        let Some((child_namespace, child_table)) =
-            dependents
-                .iter()
-                .find_map(|dependent| match &dependent.object {
-                    DependentObject::ForeignKey {
-                        namespace, table, ..
-                    } => Some((*namespace, table.as_str())),
-                    DependentObject::View { .. } => None,
-                })
-        else {
-            return Ok(());
-        };
-
-        let child = declared_relation_name(schema, child_namespace, child_table);
-        let target = declared_relation_name(schema, namespace, table);
-
-        Err(LimboError::Dialect(Box::new(DialectError {
-            code: ERRCODE_FEATURE_NOT_SUPPORTED,
-            message: "cannot truncate a table referenced in a foreign key constraint".into(),
-            detail: Some(format!("Table \"{child}\" references \"{target}\".")),
-            hint: Some(format!(
-                "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
-            )),
-        })))
-    }
-
-    fn check_index_removal(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        index: &Index,
-    ) -> Result<()> {
-        // Neither PostgreSQL nor Turso uses a non-unique or partial index for
-        // a foreign key.
-        if !index.unique || index.where_clause.is_some() {
-            return Ok(());
-        }
-
-        let referencing = foreign_keys_referencing(schema, namespace, &index.table_name);
-
-        if referencing.is_empty() {
-            return Ok(());
-        }
-
-        let index_oid = stored_relation_oid(schema, namespace, index.name.as_str());
-        let (depending, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
-            let used = crate::constraints::foreign_key_index_oid(
-                schema,
-                key.child_namespace,
-                key.child,
-                key.fk,
-            );
-            used.is_some() && used == index_oid
-        });
-        let target = format!(
-            "index {}",
-            relation_name(connection, schema, namespace, index.name.as_str())
-        );
-
-        if !depending.is_empty() {
-            let dependents = foreign_key_detail_lines(
-                connection,
-                schema,
-                &depending,
-                &format!("depends on {target}"),
-            );
-            return Err(LimboError::dependent_objects(target, dependents));
-        }
-
-        let mut needing = Vec::new();
-
-        for key in others {
-            if is_only_index_checking_key(schema, index, &key)? {
-                needing.push(key);
-            }
-        }
-
-        if needing.is_empty() {
-            return Ok(());
-        }
-
-        Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported",
-            Some(
-                foreign_key_detail_lines(
-                    connection,
-                    schema,
-                    &needing,
-                    &format!("is checked with {target}"),
-                )
-                .join("\n"),
-            ),
         ))
     }
 
@@ -1189,70 +1032,6 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    fn check_column_removal(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        table: &BTreeTable,
-        column_index: usize,
-    ) -> Result<()> {
-        let mut referencing = foreign_keys_referencing(schema, namespace, table.name.as_str());
-        referencing.retain(|key| {
-            referenced_columns(key.fk, Some(table))
-                .into_iter()
-                .any(|name| {
-                    table
-                        .get_column(name)
-                        .is_some_and(|(pos, _)| pos == column_index)
-                })
-        });
-
-        if referencing.is_empty() {
-            return Ok(());
-        }
-
-        let column_name = table.columns()[column_index].name.as_str();
-        // PostgreSQL drops a key of the table on itself that has the column
-        // among its own columns together with the column. Turso cannot drop
-        // a key, so it refuses the statement when only such keys depend on
-        // the column.
-        let (own_keys, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
-            key.child_namespace == namespace
-                && key.child.name.is(table.name.as_str())
-                && key.fk.child_columns.iter().any(|name| {
-                    table
-                        .get_column(name)
-                        .is_some_and(|(pos, _)| pos == column_index)
-                })
-        });
-
-        if others.is_empty() {
-            return Err(sqlstate_error(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                "DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported",
-                Some(
-                    foreign_key_detail_lines(
-                        connection,
-                        schema,
-                        &own_keys,
-                        &format!("depends on column {column_name}"),
-                    )
-                    .join("\n"),
-                ),
-            ));
-        }
-
-        let target = format!(
-            "column {column_name} of table {}",
-            relation_name(connection, schema, namespace, table.name.as_str())
-        );
-        let dependents =
-            foreign_key_detail_lines(connection, schema, &others, &format!("depends on {target}"));
-
-        Err(LimboError::dependent_objects(target, dependents))
-    }
-
     fn check_names_stored_root_table(
         &self,
         namespace: Option<&str>,
@@ -1285,85 +1064,46 @@ impl DialectChecks for PostgresDialect {
         )))
     }
 
-    fn check_missing_key_column(&self, column: &str) -> Result<()> {
-        // FIXME(pg-system-columns): PostgreSQL finds a system column in each
-        // table, and refuses an index on it later with 0A000, "index creation
-        // on system columns is not supported". A table of tursopg has no such
-        // columns, so core fails with 42703 after the check of the repeated
-        // columns. Tables with the system columns of PostgreSQL would replace
-        // this test of the name.
-        if turso_pg_parser::translator::is_system_column(column) {
-            return Ok(());
+    /// Port of the loop of `transformIndexConstraint` over the keys. For CREATE TABLE it looks for
+    /// each key in the table, and then compares the key with the earlier keys. So
+    /// `UNIQUE (a, b, a, b)` without a column `b` fails for `b`. For ALTER TABLE it does not look
+    /// in the table, because DefineIndex does that later. So `ADD UNIQUE (zz, zz)` without a
+    /// column `zz` fails for the repeated name.
+    fn check_key_columns(
+        &self,
+        new_table: Option<&BTreeTable>,
+        key: &turso_core::schema::UniqueSet,
+    ) -> Result<()> {
+        for (position, column) in key.columns.iter().enumerate() {
+            let name = &column.name;
+            // FIXME(pg-system-columns): PostgreSQL finds a system column in each
+            // table, and refuses an index on it later with 0A000, "index creation
+            // on system columns is not supported". A table of tursopg has no such
+            // columns, so core fails with 42703 after this check. Tables with the
+            // system columns of PostgreSQL would replace this test of the name.
+            if new_table.is_some_and(|table| table.get_column(name).is_none())
+                && !turso_pg_parser::translator::is_system_column(name)
+            {
+                return Err(LimboError::UndefinedColumn(format!(
+                    "column \"{name}\" named in key does not exist"
+                )));
+            }
+            if key.columns[..position]
+                .iter()
+                .any(|earlier| earlier.name == *name)
+            {
+                let constraint = if key.is_primary_key {
+                    "primary key"
+                } else {
+                    "unique"
+                };
+                return Err(LimboError::DuplicateColumn(format!(
+                    "column \"{name}\" appears twice in {constraint} constraint"
+                )));
+            }
         }
-        Err(LimboError::UndefinedColumn(format!(
-            "column \"{column}\" named in key does not exist"
-        )))
+        Ok(())
     }
-
-    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()> {
-        let constraint = if is_primary_key {
-            "primary key"
-        } else {
-            "unique"
-        };
-        Err(LimboError::DuplicateColumn(format!(
-            "column \"{column}\" appears twice in {constraint} constraint"
-        )))
-    }
-}
-
-/// Whether `index` is the only index of the parent table with which Turso can
-/// check the foreign key `key`.
-///
-/// Turso checks a foreign key only with a unique index that has the
-/// referenced columns in the order of the key (`Schema::resolve_fk`), where
-/// PostgreSQL takes any order. Without such an index, each later write to
-/// the child table fails with "foreign key mismatch".
-fn is_only_index_checking_key(
-    schema: &Schema,
-    index: &Index,
-    key: &ReferencingKey,
-) -> Result<bool> {
-    let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
-        Ok(Some(resolved)) if !resolved.parent_uses_rowid => resolved,
-        // No index checks a key on the rowid, or a key whose parent key has
-        // no index in key order, so dropping an index cannot break such a key.
-        Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let checks_key = |candidate: &Index| {
-        schema.index_enforces_parent_key(candidate, &resolved.parent_cols, &resolved.columns)
-    };
-
-    Ok(checks_key(index)
-        && !schema
-            .get_indices(key.fk.parent_namespace, &index.table_name)
-            .any(|other| other.name.as_str() != index.name.as_str() && checks_key(other)))
-}
-
-/// The DETAIL lines that name the foreign keys `keys`, each followed by
-/// `dependency`, such as `depends on index p_uq`.
-fn foreign_key_detail_lines(
-    connection: &Connection,
-    schema: &Schema,
-    keys: &[ReferencingKey],
-    dependency: &str,
-) -> Vec<String> {
-    keys.iter()
-        .map(|key| {
-            let child = relation_name(
-                connection,
-                schema,
-                key.child_namespace,
-                key.child.name.as_str(),
-            );
-
-            format!(
-                "constraint {} on table {child} {dependency}",
-                key.constraint_name()
-            )
-        })
-        .collect()
 }
 
 /// Whether each key of an index is a plain column name and the index has no predicate.
@@ -3198,23 +2938,20 @@ pub(crate) fn relations_read_by_view(
 
 /// The views that depend on the table or view `name` of `namespace` in
 /// pg_depend, directly or through other views, each before the relations it
-/// reads, and then the foreign keys of other tables that reference it.
-pub(crate) fn relation_dependents(
+/// reads.
+pub(crate) fn views_reading(
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
-) -> Vec<Dependent> {
+) -> Vec<(NamespaceId, String)> {
     fn visit(
         relation_oid: i64,
         // The oid of each view with the oids of the relations it reads.
         views: &[(i64, Vec<i64>)],
         classes: &crate::classes::ClassCatalog,
         seen: &mut HashSet<i64>,
-        dependents: &mut Vec<Dependent>,
+        found: &mut Vec<(NamespaceId, String)>,
     ) {
-        let Some(relation) = classes.get_by_oid(relation_oid) else {
-            return;
-        };
         let mut view_oids: Vec<i64> = views
             .iter()
             .filter(|(_, read_oids)| read_oids.contains(&relation_oid))
@@ -3228,14 +2965,8 @@ pub(crate) fn relation_dependents(
             if !seen.insert(view_oid) {
                 continue;
             }
-            visit(view_oid, views, classes, seen, dependents);
-            dependents.push(Dependent {
-                object: DependentObject::View {
-                    namespace: view.relnamespace,
-                    name: view.relname.clone(),
-                },
-                depends_on: (relation.relnamespace, relation.relname.clone()),
-            });
+            visit(view_oid, views, classes, seen, found);
+            found.push((view.relnamespace, view.relname.clone()));
         }
     }
 
@@ -3247,7 +2978,7 @@ pub(crate) fn relation_dependents(
     };
     let mut seen = HashSet::default();
     seen.insert(relation.oid);
-    let mut dependents = Vec::new();
+    let mut found = Vec::new();
     let views: Vec<(i64, Vec<i64>)> = view_rules(schema)
         .into_iter()
         .map(|rule| {
@@ -3255,97 +2986,8 @@ pub(crate) fn relation_dependents(
             (rule.view_oid, read_oids)
         })
         .collect();
-    visit(relation.oid, &views, classes, &mut seen, &mut dependents);
-    // A foreign key depends on the relation alone, and a key of a table on
-    // itself does not stop a DROP of the table. The keys come last, the
-    // latest table first, so that DROP, which reports the list from its end,
-    // names them in the order of their tables.
-    dependents.extend(
-        foreign_keys_referencing(schema, namespace, name)
-            .into_iter()
-            .filter(|key| !(key.child_namespace == namespace && key.child.name.is(name)))
-            .rev()
-            .map(|key| Dependent {
-                object: DependentObject::ForeignKey {
-                    namespace: key.child_namespace,
-                    table: key.child.name.as_str().to_string(),
-                    constraint: key.constraint_name(),
-                },
-                depends_on: (relation.relnamespace, relation.relname.clone()),
-            }),
-    );
-
-    dependents
-}
-
-/// A foreign key that references a table, with the table that declares it.
-struct ReferencingKey<'a> {
-    child_namespace: NamespaceId,
-    child: &'a Arc<BTreeTable>,
-    fk: &'a Arc<ForeignKey>,
-}
-
-impl ReferencingKey<'_> {
-    /// The name of the key as PostgreSQL shows it.
-    fn constraint_name(&self) -> String {
-        self.fk
-            .constraint_name
-            .clone()
-            .expect("the translator names each foreign key")
-    }
-}
-
-/// The foreign keys that reference table `table` of `namespace`, also those
-/// of the table on itself, in the order of their tables in pg_class and then
-/// of the keys in each table.
-// FIXME(pg-depend): This finds the keys by reading every table. The
-// pg_depend rows of `table` replace this scan.
-fn foreign_keys_referencing<'a>(
-    schema: &'a Schema,
-    namespace: NamespaceId,
-    table: &str,
-) -> Vec<ReferencingKey<'a>> {
-    let mut keys = Vec::new();
-
-    for child_namespace in schema.namespace_ids() {
-        for child in schema.tables(child_namespace) {
-            let Table::BTree(btree) = child.as_ref() else {
-                continue;
-            };
-
-            keys.extend(
-                btree
-                    .foreign_keys
-                    .iter()
-                    .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
-                    .map(|fk| ReferencingKey {
-                        child_namespace,
-                        child: btree,
-                        fk,
-                    }),
-            );
-        }
-    }
-
-    // FIXME(pg-constraint): PostgreSQL reports the keys in the order in which
-    // it made them (the oids of their pg_constraint rows). That order is
-    // different for a key that ALTER TABLE ADD CONSTRAINT adds to an older
-    // table, and for a REFERENCES column constraint that comes after a
-    // FOREIGN KEY table constraint, because Turso numbers the column
-    // constraints first. A pg_constraint oid stored with each key would
-    // replace this sort.
-    keys.sort_by_cached_key(|key| {
-        let child = key.child;
-
-        (
-            stored_relation_oid(schema, key.child_namespace, child.name.as_str()),
-            key.child_namespace,
-            child.name.as_str(),
-            key.fk.decl_order,
-        )
-    });
-
-    keys
+    visit(relation.oid, &views, classes, &mut seen, &mut found);
+    found
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
