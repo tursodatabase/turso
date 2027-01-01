@@ -806,27 +806,27 @@ fn emit_update_column_values<'a>(
                         &t_ctx.resolver,
                     )?;
 
+                    // SQLite checks that the new key is an integer here, before its
+                    // BEFORE triggers. A dialect that does not make keys checks the
+                    // key where it checks NOT NULL on the other columns, so a
+                    // BEFORE trigger runs before a NULL key fails, as in PostgreSQL
+                    // (see emit_deferred_notnull_checks).
                     let key_may_be_generated =
                         t_ctx.resolver.facts().writes.generates_integer_primary_keys;
-                    if table_column.is_rowid_alias() && !key_may_be_generated {
-                        emit_notnull_constraint_check(
+                    let checks_key_later = table_column.is_rowid_alias()
+                        && !key_may_be_generated
+                        && skip_notnull_checks;
+                    if !checks_key_later {
+                        emit_new_key_checks(
                             program,
                             table_references,
-                            rowid_set_clause_reg,
+                            column_ctx,
                             table_column,
-                            column_ctx.table_name,
-                            notnull_conflict_resolution(
-                                column_ctx.statement_or_conflict,
-                                table_column,
-                            ),
+                            rowid_set_clause_reg,
                             skip_row_label,
                             &t_ctx.resolver,
                         )?;
                     }
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: rowid_set_clause_reg,
-                        target_pc: None,
-                    });
 
                     program.emit_null(target_reg, None);
                 } else {
@@ -983,11 +983,32 @@ fn emit_deferred_notnull_checks<'a>(
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
 ) -> crate::Result<()> {
+    let key_may_be_generated = t_ctx.resolver.facts().writes.generates_integer_primary_keys;
     for (idx, table_column) in target_table.table.columns().iter().enumerate() {
-        if !table_column.notnull() || table_column.is_rowid_alias() {
+        if !column_ctx.affected_columns.get(idx) || !include_column(table_column) {
             continue;
         }
-        if !column_ctx.affected_columns.get(idx) || !include_column(table_column) {
+        if table_column.is_rowid_alias() {
+            // The new key, which emit_update_column_values leaves to these
+            // checks in a dialect that does not make keys. The register of the
+            // column holds NULL.
+            if let Some(key_reg) = column_ctx
+                .rowid_set_clause_reg
+                .filter(|_| !key_may_be_generated && !column_ctx.is_virtual_table)
+            {
+                emit_new_key_checks(
+                    program,
+                    table_references,
+                    column_ctx,
+                    table_column,
+                    key_reg,
+                    skip_row_label,
+                    &t_ctx.resolver,
+                )?;
+            }
+            continue;
+        }
+        if !table_column.notnull() {
             continue;
         }
         let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
@@ -1002,6 +1023,37 @@ fn emit_deferred_notnull_checks<'a>(
             &t_ctx.resolver,
         )?;
     }
+    Ok(())
+}
+
+/// Checks the new key of the row in `key_reg`, the value that the UPDATE sets in
+/// `key_column`: in a dialect that does not make keys, that a rowid alias key is
+/// not NULL, and then in each dialect, that the key is an integer.
+fn emit_new_key_checks(
+    program: &mut ProgramBuilder,
+    table_references: &TableReferences,
+    column_ctx: &UpdateColumnCtx<'_>,
+    key_column: &Column,
+    key_reg: usize,
+    skip_row_label: BranchOffset,
+    resolver: &Resolver,
+) -> crate::Result<()> {
+    if key_column.is_rowid_alias() && !resolver.facts().writes.generates_integer_primary_keys {
+        emit_notnull_constraint_check(
+            program,
+            table_references,
+            key_reg,
+            key_column,
+            column_ctx.table_name,
+            notnull_conflict_resolution(column_ctx.statement_or_conflict, key_column),
+            skip_row_label,
+            resolver,
+        )?;
+    }
+    program.emit_insn(Insn::MustBeInt {
+        reg: key_reg,
+        target_pc: None,
+    });
     Ok(())
 }
 

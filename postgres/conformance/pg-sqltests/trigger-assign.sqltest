@@ -843,6 +843,64 @@ test insert-trigger-reads-null-key {
 expect error {
 }
 
+# PostgreSQL checks NOT NULL on the new key after the BEFORE UPDATE triggers,
+# so the error of the trigger comes first.
+test update-checks-null-key-after-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (1 / (OLD.id - 1))::text; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    UPDATE t SET id = NULL;
+}
+@sqlstate 22012
+expect error {
+}
+
+test update-null-key-fails-after-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := coalesce(NEW.id::text, 'none'); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    UPDATE t SET id = NULL;
+}
+@sqlstate 23502
+expect error {
+}
+
+test upsert-checks-null-key-after-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (1 / (OLD.id - 1))::text; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET id = NULL;
+}
+@sqlstate 22012
+expect error {
+}
+
+# The key is checked with the other NOT NULL columns, in the order of the
+# table, so the error names id, which comes before z.
+test upsert-null-key-checked-in-table-order {
+    CREATE TABLE t (v text NOT NULL, id int PRIMARY KEY, z text NOT NULL);
+    INSERT INTO t VALUES ('a', 1, 'z');
+    INSERT INTO t VALUES ('a', 1, 'z') ON CONFLICT (id) DO UPDATE SET z = NULL, id = NULL;
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "id" of relation "t" violates not-null constraint
+}
+
+test upsert-null-key-fails-after-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, b text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := coalesce(NEW.id::text, 'none'); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET id = NULL;
+}
+@sqlstate 23502
+expect error {
+}
+
 # A trigger can set the primary key of the row. An integer primary key is the
 # rowid of a table in tursopg, and a trigger cannot set the rowid.
 @compat-gap "syntax:plpgsql-assignment"

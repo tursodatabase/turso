@@ -714,6 +714,9 @@ pub(super) fn emit_upsert(
     let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_database_id = upsert_namespace.database_id;
     let mut new_rowid_reg: Option<usize> = None;
+    // The key that SET gives the rowid alias column, when its checks wait with
+    // the other NOT NULL checks.
+    let mut key_checked_later: Option<usize> = None;
     with_rows_in_registers(
         program,
         resolver,
@@ -755,29 +758,25 @@ pub(super) fn emit_upsert(
                     resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
-                if col.is_rowid_alias() {
-                    // A key is checked here in every dialect: the rowid is read
-                    // from this register right below, and a NULL must fail as a
-                    // NULL.
-                    emit_set_value_notnull_check(
-                        program,
-                        table,
-                        col,
-                        set_value_reg,
-                        key_may_be_generated,
-                    );
-                    // Must be integer; remember the NEW rowid value
-                    let r = program.alloc_register();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: layout.to_register(new_start, *col_idx),
-                        dst_reg: r,
-                        extra_amount: 0,
-                    });
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: r,
-                        target_pc: None,
-                    });
-                    new_rowid_reg = Some(r);
+                if !col.is_rowid_alias() {
+                    continue;
+                }
+                // The key of the new row.
+                let r = program.alloc_register();
+                program.emit_insn(Insn::Copy {
+                    src_reg: set_value_reg,
+                    dst_reg: r,
+                    extra_amount: 0,
+                });
+                new_rowid_reg = Some(r);
+                // SQLite checks that the new key is an integer here, before its
+                // BEFORE triggers. A dialect that does not make keys checks the
+                // key with the NOT NULL checks of the other columns, so a BEFORE
+                // trigger runs before a NULL key fails, as in PostgreSQL.
+                if key_may_be_generated {
+                    emit_do_update_key_checks(program, table, col, r, key_may_be_generated);
+                } else {
+                    key_checked_later = Some(r);
                 }
             }
             Ok(())
@@ -926,14 +925,17 @@ pub(super) fn emit_upsert(
     // As in SQLite and PostgreSQL, the NOT NULL checks of the new row come after
     // all SET values and the BEFORE UPDATE triggers, and they go through the
     // columns in the order of the table. Thus the error names the first column
-    // of the table that is NULL, not the first one in the SET list. The SET
-    // pass above checks the key.
+    // of the table that is NULL, not the first one in the SET list. In a
+    // dialect that makes keys, the SET pass above checks the key.
     for index in changed_positions
         .iter()
         .filter(|&index| index != ROWID_SENTINEL)
     {
         let col = &table.columns()[index];
         if col.is_rowid_alias() {
+            if let Some(key_reg) = key_checked_later {
+                emit_do_update_key_checks(program, table, col, key_reg, key_may_be_generated);
+            }
             continue;
         }
         emit_set_value_notnull_check(
@@ -1653,6 +1655,23 @@ fn emit_do_update_subqueries(
         )?;
     }
     Ok(())
+}
+
+/// Checks the key of the new row in `key_reg`, the value that DO UPDATE sets in
+/// `key_column`: in a dialect that does not make keys, that it is not NULL, and
+/// then that it is an integer.
+fn emit_do_update_key_checks(
+    program: &mut ProgramBuilder,
+    table: &Table,
+    key_column: &Column,
+    key_reg: usize,
+    key_may_be_generated: bool,
+) {
+    emit_set_value_notnull_check(program, table, key_column, key_reg, key_may_be_generated);
+    program.emit_insn(Insn::MustBeInt {
+        reg: key_reg,
+        target_pc: None,
+    });
 }
 
 /// SQLite runs the UPDATE of a DO UPDATE with ABORT whatever the statement's
