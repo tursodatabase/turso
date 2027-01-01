@@ -539,6 +539,12 @@ impl ExtendedQueryHandler for TursoPgHandler {
         let parsed_sql = &portal.statement.statement;
         let query = &parsed_sql.sql;
         if has_no_statements(query)? {
+            binary_formats(
+                &portal.parameter_format,
+                portal.parameter_len(),
+                "parameter",
+            )?;
+            check_parameter_count(portal, 0)?;
             return Ok(Response::EmptyQuery);
         }
 
@@ -1025,8 +1031,14 @@ fn bind_portal_parameters<S: Clone>(
         portal.parameter_len(),
         "parameter",
     )?;
+    let query_parameters = stmt.parameters_count();
+    check_parameter_count(portal, query_parameters)?;
     let types = turso_pg::TextType::of_parameters(stmt);
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
+        // A value for a declared type past the highest $N has no parameter to go to.
+        if i >= query_parameters {
+            break;
+        }
         // Portal parameter i corresponds to PostgreSQL $N where N = i + 1.
         // Look up the internal index that the bytecode compiler assigned to $N.
         let pg_param_name = format!("${}", i + 1);
@@ -1070,6 +1082,30 @@ fn bind_portal_parameters<S: Clone>(
         .map_err(pg_error)?;
     }
     Ok(())
+}
+
+/// Refuses a Bind whose number of values is not the statement's number of
+/// parameters. As in PostgreSQL, that number is the number of types that Parse
+/// declared, or the highest $N if that is more.
+fn check_parameter_count<S: Clone>(
+    portal: &Portal<S>,
+    query_parameters: usize,
+) -> PgWireResult<()> {
+    let required = query_parameters.max(portal.statement.parameter_types.len());
+    let supplied = portal.parameter_len();
+    if supplied == required {
+        return Ok(());
+    }
+    let name = match portal.statement.id.as_str() {
+        DEFAULT_NAME => "",
+        name => name,
+    };
+    Err(wire_error(
+        ERRCODE_PROTOCOL_VIOLATION,
+        format!(
+            "bind message supplies {supplied} parameters, but prepared statement \"{name}\" requires {required}"
+        ),
+    ))
 }
 
 /// Writes `val` in the client's format, with the type's output or send function.
@@ -2115,6 +2151,78 @@ mod tests {
         client.write_message(b'B', &bind).unwrap();
         client.write_message(b'E', b"\0\0\0\0\0").unwrap();
         sync_and_read(client)
+    }
+
+    /// PostgreSQL refuses each of these with 08P01 and the same message, at
+    /// Bind. tursopg still sends BindComplete and refuses at Execute (#11942).
+    #[test]
+    fn a_bind_with_the_wrong_number_of_values_is_refused() {
+        let (mut client, _conn) = copy_test_client();
+        // Query, types declared in Parse, values in Bind, and the number of
+        // parameters of the statement.
+        for (sql, types, values, required) in [
+            ("SELECT 1", 0, 1, 0),
+            ("SELECT $1 AS v", 0, 0, 1),
+            ("SELECT $1 AS v", 0, 2, 1),
+            ("SELECT $1::int + $2::int", 0, 1, 2),
+            ("SELECT $1::int + $2::int", 0, 3, 2),
+            ("SELECT 1", 1, 0, 1),
+            ("SELECT $1::int", 3, 1, 3),
+            ("", 0, 1, 0),
+            (
+                "CREATE TABLE r AS SELECT 1 AS a LIMIT $1 WITH NO DATA",
+                0,
+                0,
+                1,
+            ),
+        ] {
+            let events = parse_bind_execute(&mut client, sql, types, values);
+            let [BackendEvent::Other(b'1'), BackendEvent::Other(b'2'), .., BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(b'I')] =
+                &events[..]
+            else {
+                panic!("{sql:?} with {values} values: {events:?}");
+            };
+            assert_eq!(fields[&b'C'], ERRCODE_PROTOCOL_VIOLATION.as_str());
+            assert_eq!(
+                fields[&b'M'],
+                format!("bind message supplies {values} parameters, but prepared statement \"\" requires {required}")
+            );
+        }
+    }
+
+    /// The statement has one parameter for each declared type, or up to its
+    /// highest $N if that is more, as in PostgreSQL.
+    #[test]
+    fn a_bind_with_one_value_for_each_parameter_runs() {
+        let (mut client, _conn) = copy_test_client();
+        for (sql, types, values, row) in [
+            ("SELECT $1::int + $2::int AS v", 0, 2, "3"),
+            ("SELECT 1 AS v", 1, 1, "1"),
+            ("SELECT $1::int AS v", 3, 3, "1"),
+        ] {
+            let events = parse_bind_execute(&mut client, sql, types, values);
+            assert_eq!(
+                data_rows(&events),
+                [[Some(row.to_owned())]],
+                "{sql:?}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bind_with_the_wrong_number_of_values_aborts_the_transaction_block() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE b (i int)").unwrap();
+        client.simple_query("BEGIN").unwrap();
+        client.simple_query("INSERT INTO b VALUES (1)").unwrap();
+        let events = parse_bind_execute(&mut client, "INSERT INTO b VALUES ($1)", 0, 0);
+        assert!(
+            matches!(events.last(), Some(BackendEvent::ReadyForQuery(b'E'))),
+            "{events:?}"
+        );
+        let events = client.simple_query("COMMIT").unwrap();
+        assert!(matches!(&events[0], BackendEvent::CommandComplete(tag) if tag == "ROLLBACK"));
+        assert_row_count(&mut client, "b", "0");
     }
 
     fn data_rows(events: &[BackendEvent]) -> Vec<Vec<Option<String>>> {
