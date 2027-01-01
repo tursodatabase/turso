@@ -444,8 +444,6 @@ for these assignments:
 - A value that reads a stored generated column of `NEW`. PostgreSQL gives
   `NULL` for it, because it computes the column after the `BEFORE`
   triggers.
-- An assignment to an integer primary key. In tursopg, such a key is the
-  rowid of the table, and a trigger cannot set it.
 - A value with a set-returning function, such as `generate_series(1, 3)`.
   PostgreSQL gives `NULL` when the function returns no row, and fails with
   `21000` when it returns more than one row.

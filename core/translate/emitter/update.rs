@@ -73,6 +73,9 @@ use turso_macros::{turso_assert, turso_assert_eq};
 struct RowidUpdateInfo {
     rowid_alias_index: Option<usize>,
     updates_rowid: bool,
+    /// Whether a SET clause sets the rowid. When only a BEFORE trigger can set it, the new rowid
+    /// is the old one until the trigger sets it.
+    set_clauses_update_rowid: bool,
 }
 
 /// `columns_modified_by_triggers` are the columns that the BEFORE triggers of the UPDATE can
@@ -84,15 +87,16 @@ fn rowid_update_info(
 ) -> RowidUpdateInfo {
     let columns = target_table.table.columns();
     let rowid_alias_index = columns.iter().position(|column| column.is_rowid_alias());
-    let updates_rowid = update_changes_key(
-        columns,
-        set_clauses.iter().map(|set_clause| set_clause.column_index),
-        columns_modified_by_triggers,
-    );
+    let set_columns = || set_clauses.iter().map(|set_clause| set_clause.column_index);
 
     RowidUpdateInfo {
         rowid_alias_index,
-        updates_rowid,
+        updates_rowid: update_changes_key(columns, set_columns(), columns_modified_by_triggers),
+        set_clauses_update_rowid: update_changes_key(
+            columns,
+            set_columns(),
+            &ColumnMask::default(),
+        ),
     }
 }
 
@@ -1179,6 +1183,16 @@ fn emit_update_insns<'a>(
     } else {
         None
     };
+    // NEW's rowid for the BEFORE triggers is this register.
+    if let Some(new_rowid_reg) =
+        rowid_set_clause_reg.filter(|_| !rowid_update.set_clauses_update_rowid)
+    {
+        program.emit_insn(Insn::Copy {
+            src_reg: beg,
+            dst_reg: new_rowid_reg,
+            extra_amount: 0,
+        });
+    }
     let effective_rowid_reg = rowid_set_clause_reg.unwrap_or(beg);
 
     // Effective INTEGER PK conflict resolution: statement-level OR clause takes precedence;

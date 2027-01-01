@@ -168,15 +168,6 @@ fn write_assignment(
             trigger.name
         )));
     }
-    // FIXME(pg-rowid): A trigger cannot set the rowid alias column, which an
-    // integer primary key is in tursopg. A way for the body to set the rowid
-    // of the row replaces this refusal.
-    if column.is_rowid_alias() {
-        return Err(not_supported(format!(
-            "an assignment to the integer primary key NEW.{} in trigger \"{}\"",
-            column.name, trigger.name
-        )));
-    }
     builder.append_new_row_assignment(
         &ast::Name::exact(column.name.clone()),
         assignment.value.expr.clone(),

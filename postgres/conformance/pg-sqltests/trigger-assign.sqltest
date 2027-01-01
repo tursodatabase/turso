@@ -902,8 +902,8 @@ expect error {
 }
 
 # A trigger can set the primary key of the row. An integer primary key is the
-# rowid of a table in tursopg, and a trigger cannot set the rowid.
-@compat-gap "syntax:plpgsql-assignment"
+# rowid of a table in tursopg: the statement reads the key that the triggers
+# give it.
 test trigger-sets-primary-key {
     CREATE TABLE t (id serial PRIMARY KEY, b int);
     CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
@@ -914,9 +914,252 @@ test trigger-sets-primary-key {
 expect {
     101|0
 }
-@sqlstate 0A000
-expect @tursopg error {
-    an assignment to the integer primary key NEW.id in trigger "t_set_id" is not supported
+
+# Each row starts with the DEFAULT of the key, also after a trigger set the
+# key of the row before it.
+test insert-trigger-sets-key-over-constant-default {
+    CREATE TABLE t (id int PRIMARY KEY DEFAULT 1, b int);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + NEW.b; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t (b) VALUES (10), (20);
+    SELECT id, b FROM t ORDER BY id;
+}
+expect {
+    11|10
+    21|20
+}
+
+test insert-trigger-sets-null-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES (1, 10);
+}
+@sqlstate 23502
+expect error {
+}
+
+test insert-trigger-sets-existing-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES (2, 20);
+}
+@sqlstate 23505
+expect error {
+}
+
+# The conflict of an UPSERT is on the key that the BEFORE INSERT triggers give.
+test insert-trigger-key-conflict-does-update {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (10, 1);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id * 10; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET b = excluded.b + excluded.id;
+    SELECT id, b FROM t;
+}
+expect {
+    10|12
+}
+
+test insert-trigger-sets-key-returning {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id * 10; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES (1, 10), (2, 20) RETURNING id, b;
+}
+expect {
+    10|10
+    20|20
+}
+
+test insert-trigger-key-out-of-range {
+    CREATE TABLE t (id smallint PRIMARY KEY, b int);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := 40000; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES (1, 10);
+}
+@sqlstate 22003
+expect error {
+}
+
+# A later trigger reads the key that an earlier trigger sets.
+test triggers-read-key-that-trigger-sets {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    CREATE FUNCTION a_set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id * 10; RETURN NEW; END $$;
+    CREATE FUNCTION b_set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.id + 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_a_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION a_set_id();
+    CREATE TRIGGER t_b_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION b_set_b();
+    CREATE TRIGGER t_a_update BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION a_set_id();
+    CREATE TRIGGER t_b_update BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION b_set_b();
+    INSERT INTO t (id) VALUES (3);
+    UPDATE t SET b = 0;
+    SELECT id, b FROM t;
+}
+expect {
+    300|301
+}
+
+# An UPDATE that a trigger moves to a new key updates the indexes, and does
+# not update a row again at its new key.
+test update-trigger-sets-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int UNIQUE);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE FUNCTION move_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
+    CREATE TRIGGER t_move_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION move_id();
+    UPDATE t SET b = b + 1 RETURNING id, b;
+    SELECT id, b FROM t ORDER BY id;
+    SELECT id FROM t WHERE b = 21;
+    SELECT b FROM t WHERE id = 102;
+}
+expect {
+    101|11
+    102|21
+    101|11
+    102|21
+    102
+    21
+}
+
+test update-trigger-keeps-old-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION keep_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := OLD.id; RETURN NEW; END $$;
+    CREATE TRIGGER t_keep_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_id();
+    UPDATE t SET id = 5, b = 11;
+    SELECT id, b FROM t;
+}
+expect {
+    1|11
+}
+
+test update-trigger-sets-null-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    UPDATE t SET b = 11;
+}
+@sqlstate 23502
+expect error {
+}
+
+test update-trigger-sets-existing-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := 2; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    UPDATE t SET b = 11 WHERE id = 1;
+}
+@sqlstate 23505
+expect error {
+}
+
+test update-trigger-moves-referenced-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    CREATE FUNCTION move_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
+    CREATE TRIGGER p_move_id BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION move_id();
+    UPDATE p SET id = id;
+}
+@sqlstate 23503
+expect error {
+}
+
+test update-trigger-moves-key-cascade {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    CREATE FUNCTION move_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
+    CREATE TRIGGER p_move_id BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION move_id();
+    UPDATE p SET id = id;
+    SELECT id FROM p;
+    SELECT pid FROM c;
+}
+expect {
+    101
+    101
+}
+
+test update-trigger-key-fails-check {
+    CREATE TABLE t (id int PRIMARY KEY CHECK (id < 50), b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION move_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
+    CREATE TRIGGER t_move_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION move_id();
+    UPDATE t SET b = 11;
+}
+@sqlstate 23514
+expect error {
+}
+
+test upsert-trigger-sets-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    CREATE INDEX t_b_id ON t (b, id);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE FUNCTION move_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
+    CREATE TRIGGER t_move_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION move_id();
+    INSERT INTO t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET b = excluded.b RETURNING id, b;
+    SELECT id, b FROM t ORDER BY id;
+    SELECT id FROM t WHERE b = 20 ORDER BY id;
+}
+expect {
+    101|20
+    2|20
+    101|20
+    2
+    101
+}
+
+test upsert-trigger-key-fails-check {
+    CREATE TABLE t (id int PRIMARY KEY CHECK (id < 50), b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION move_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RETURN NEW; END $$;
+    CREATE TRIGGER t_move_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION move_id();
+    INSERT INTO t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23514
+expect error {
+}
+
+test upsert-trigger-sets-null-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23502
+expect error {
+}
+
+# A key that the trigger sets is checked in the order of the table too, so the
+# error names id, which comes before z.
+test upsert-trigger-null-key-checked-in-table-order {
+    CREATE TABLE t (v text NOT NULL, id int PRIMARY KEY, z text NOT NULL);
+    INSERT INTO t VALUES ('a', 1, 'z');
+    CREATE FUNCTION set_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_id();
+    INSERT INTO t VALUES ('a', 1, 'z') ON CONFLICT (id) DO UPDATE SET z = NULL;
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "id" of relation "t" violates not-null constraint
+}
+
+test upsert-trigger-keeps-old-key {
+    CREATE TABLE t (id int PRIMARY KEY, b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE FUNCTION keep_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := OLD.id; RETURN NEW; END $$;
+    CREATE TRIGGER t_keep_id BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_id();
+    INSERT INTO t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET id = 7, b = excluded.b;
+    SELECT id, b FROM t;
+}
+expect {
+    1|20
 }
 
 # PostgreSQL ignores an assignment to a generated column.

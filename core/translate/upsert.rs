@@ -705,9 +705,14 @@ pub(super) fn emit_upsert(
     let set_pairs = &do_update.assignments;
     let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_database_id = upsert_namespace.database_id;
+    let rowid_changed = update_changes_key(
+        table.columns(),
+        set_pairs.iter().map(|(col_idx, _)| *col_idx),
+        before_update_triggers.assigned_new_columns(),
+    );
     let mut new_rowid_reg: Option<usize> = None;
-    // The key that SET gives the rowid alias column, when its checks wait with
-    // the other NOT NULL checks.
+    // The key that SET or a BEFORE trigger gives the rowid alias column, when
+    // its checks wait with the other NOT NULL checks.
     let mut key_checked_later: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -774,6 +779,19 @@ pub(super) fn emit_upsert(
             Ok(())
         },
     )?;
+    // A BEFORE trigger that sets the rowid alias column sets the rowid of NEW,
+    // so the key of the new row needs its own register also when SET does not
+    // change the key. It starts as the old key.
+    if rowid_changed && new_rowid_reg.is_none() {
+        let r = program.alloc_register();
+        program.emit_insn(Insn::Copy {
+            src_reg: ctx.conflict_rowid_reg,
+            dst_reg: r,
+            extra_amount: 0,
+        });
+        new_rowid_reg = Some(r);
+        key_checked_later = Some(r);
+    }
 
     if let Some(bt) = table.btree() {
         emit_input_conversion(
@@ -938,6 +956,20 @@ pub(super) fn emit_upsert(
             key_may_be_generated,
         );
     }
+    // Until the row is written, the register of the rowid alias column holds
+    // the key, as the registers of the other columns hold their values: the
+    // keys of the indexes and the CHECK constraints below read it. A BEFORE
+    // trigger sets the key in the register of the rowid.
+    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
+    let key_set_by_triggers = rowid_alias_idx
+        .filter(|&alias_idx| before_update_triggers.assigned_new_columns().get(alias_idx));
+    if let Some(alias_idx) = key_set_by_triggers {
+        program.emit_insn(Insn::Copy {
+            src_reg: new_rowid_reg.expect("a key that a trigger sets has its own register"),
+            dst_reg: layout.to_register(new_start, alias_idx),
+            extra_amount: 0,
+        });
+    }
 
     // Compute the generated columns of the new row from the SET values and from the
     // columns that the BEFORE triggers changed. This must happen before CHECK
@@ -994,11 +1026,6 @@ pub(super) fn emit_upsert(
 
     let mut directly_changed_cols = collect_changed_cols(table, set_pairs);
     directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
-    let rowid_changed = update_changes_key(
-        table.columns(),
-        set_pairs.iter().map(|(col_idx, _)| *col_idx),
-        before_update_triggers.assigned_new_columns(),
-    );
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
@@ -1007,7 +1034,6 @@ pub(super) fn emit_upsert(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
-    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
     if let Some(bt) = table.btree() {
         if connection.foreign_keys_enabled() {
             let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
