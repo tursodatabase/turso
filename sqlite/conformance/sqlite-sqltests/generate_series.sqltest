@@ -53,6 +53,142 @@ expect {
     0
 }
 
+# A bound on the value column ends the scan early. Without it, these scans read
+# every value up to the default stop of 4294967295.
+test generate-series-value-upper-bound-ends-scan {
+    SELECT count(*) FROM generate_series(3) WHERE value < 6;
+    SELECT group_concat(value) FROM generate_series(3) WHERE value <= 6;
+    SELECT group_concat(value) FROM generate_series(3) WHERE 6 > value;
+}
+expect {
+    3
+    3,4,5,6
+    3,4,5
+}
+
+test generate-series-value-equality-ends-scan {
+    SELECT group_concat(value) FROM generate_series(3) WHERE value = 10;
+    SELECT count(*) FROM generate_series(3) WHERE value = 10.5;
+}
+expect {
+    10
+    0
+}
+
+test generate-series-value-bounds-with-real-and-text {
+    SELECT group_concat(value) FROM generate_series(3) WHERE value < 6.5;
+    SELECT group_concat(value) FROM generate_series(3) WHERE value < 6.0;
+    SELECT group_concat(value) FROM generate_series(3) WHERE value < '6';
+    SELECT count(*) FROM generate_series(3) WHERE value < 'abc';
+}
+expect {
+    3,4,5,6
+    3,4,5
+    3,4,5
+    0
+}
+
+# Like SQLite, text that is not a number and a blob are read as integers, and the
+# WHERE clause does not test the bound again.
+test generate-series-value-bounds-with-text-and-blob-read-as-integers {
+    SELECT group_concat(value) FROM generate_series(0, 15) WHERE value >= '12abc';
+    SELECT group_concat(value) FROM generate_series(0, 15) WHERE value <= '3abc';
+    SELECT group_concat(value) FROM generate_series(0, 15) WHERE value = x'3130';
+    SELECT group_concat(value) FROM generate_series(1, 10) WHERE value > 'abc';
+    SELECT count(*) FROM generate_series(0, 5) WHERE value < 'abc';
+}
+expect {
+    12,13,14,15
+    0,1,2,3
+    10
+    1,2,3,4,5,6,7,8,9,10
+    0
+}
+
+test generate-series-value-bounds-keep-step {
+    SELECT group_concat(value) FROM generate_series(1, 100, 7) WHERE value > 20 AND value < 60;
+    SELECT group_concat(value) FROM generate_series(100, 1, -7) WHERE value > 20 AND value < 60;
+    SELECT rowid, value FROM generate_series(1, 30, 5) WHERE value >= 12 AND value < 22;
+}
+expect {
+    22,29,36,43,50,57
+    58,51,44,37,30,23
+    16|16
+    21|21
+}
+
+test generate-series-value-bounds-at-integer-limits {
+    SELECT group_concat(value) FROM generate_series(9223372036854775800, 9223372036854775807, 3) WHERE value > 9223372036854775801;
+    SELECT group_concat(value) FROM generate_series(9223372036854775807, 9223372036854775800, -2) WHERE value < 9223372036854775807;
+    SELECT count(*) FROM generate_series(3) WHERE value < -9.3e18;
+}
+expect {
+    9223372036854775803,9223372036854775806
+    9223372036854775805,9223372036854775803,9223372036854775801
+    0
+}
+
+# Like SQLite, an upper bound on the value column replaces the default stop when
+# there is no stop and no step argument. A lower bound does not.
+test generate-series-value-upper-bound-replaces-default-stop {
+    SELECT count(*), max(value), max(stop) FROM generate_series(4294967290) WHERE value < 4294967300;
+    SELECT start, stop, step, value FROM generate_series(3) WHERE value BETWEEN 5 AND 6;
+    SELECT count(*), max(value), max(stop) FROM generate_series(4294967290) WHERE value > 3;
+    SELECT count(*), max(value), max(stop) FROM generate_series WHERE start = 4294967290 AND step = 2 AND value < 4294967300;
+}
+expect {
+    10|4294967299|9223372036854775807
+    3|9223372036854775807|1|5
+    3|9223372036854775807|1|6
+    6|4294967295|4294967295
+    3|4294967294|4294967295
+}
+
+# Like SQLite, a =, >=, or > bound on value counts as the start argument.
+# Start defaults to i64::MIN when there is no start and no step argument, and
+# to 0 when step is given.
+test generate-series-value-lower-bound-without-start {
+    SELECT group_concat(value) FROM generate_series WHERE value BETWEEN 1 AND 5;
+    SELECT start, stop, step, value FROM generate_series WHERE value = 7;
+    SELECT group_concat(value) FROM generate_series WHERE stop = 5 AND value >= 3;
+    SELECT group_concat(value) FROM generate_series WHERE stop = 5 AND value > 3;
+    SELECT start, stop, step, value FROM generate_series WHERE stop = 5 AND value >= 4;
+    SELECT group_concat(value) FROM generate_series WHERE value >= 4294967293;
+    SELECT group_concat(value) FROM generate_series WHERE value BETWEEN -2 AND 2;
+    SELECT value FROM generate_series WHERE value = -9223372036854775808;
+    SELECT value FROM generate_series WHERE value = 9223372036854775807;
+}
+expect {
+    1,2,3,4,5
+    -9223372036854775808|9223372036854775807|1|7
+    3,4,5
+    4,5
+    -9223372036854775808|5|1|4
+    -9223372036854775808|5|1|5
+    4294967293,4294967294,4294967295
+    -2,-1,0,1,2
+    -9223372036854775808
+    9223372036854775807
+}
+
+test generate-series-value-lower-bound-with-step-and-no-start {
+    SELECT start, stop, step, value FROM generate_series WHERE step = 2 AND value BETWEEN 1 AND 5;
+    SELECT group_concat(value) FROM generate_series WHERE step = -2 AND stop = -10 AND value >= -5;
+    SELECT count(*) FROM generate_series WHERE step = 2 AND value = 5;
+}
+expect {
+    0|4294967295|2|2
+    0|4294967295|2|4
+    0,-2,-4
+    0
+}
+
+test generate-series-value-upper-bound-only-requires-start {
+    SELECT value FROM generate_series WHERE value <= 5;
+}
+expect error {
+}
+
 test generate-series-hidden-columns-have-no-hidden-type {
     SELECT name, instr(upper(type), 'HIDDEN') FROM pragma_table_xinfo('generate_series') WHERE hidden = 1;
 }
