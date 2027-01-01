@@ -13,7 +13,8 @@ use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
-use crate::connection::CompiledSetting;
+use crate::column_stats::ColumnStats;
+use crate::connection::{CompiledSetting, ListedOption};
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
@@ -22,7 +23,9 @@ use crate::storage::pager::AutoVacuumMode;
 use crate::storage::pager::Pager;
 use crate::storage::sqlite3_ondisk::CacheSize;
 use crate::storage::wal::CheckpointMode;
+use crate::translate::analyze::AnalyzeOption;
 use crate::translate::emitter::{Resolver, TransactionMode};
+use crate::translate::optimizer::OptimizerOption;
 use crate::translate::plan::BitSet;
 use crate::util::{
     normalize_ident, parse_signed_number, parse_string, IOExt as _,
@@ -288,6 +291,7 @@ pub(super) fn translate_pragma(
             PragmaName::IndexInfo
             | PragmaName::IndexXinfo
             | PragmaName::IndexList
+            | PragmaName::ColumnStats
             | PragmaName::ForeignKeyCheck
             | PragmaName::ForeignKeyList
             | PragmaName::TableList
@@ -616,6 +620,7 @@ fn update_pragma(
         PragmaName::IndexInfo => unreachable!("index_info cannot be set"),
         PragmaName::IndexXinfo => unreachable!("index_xinfo cannot be set"),
         PragmaName::IndexList => unreachable!("index_list cannot be set"),
+        PragmaName::ColumnStats => unreachable!("column_stats cannot be set"),
         PragmaName::ForeignKeyCheck => unreachable!("foreign_key_check cannot be set"),
         PragmaName::ForeignKeyList => unreachable!("foreign_key_list cannot be set"),
         PragmaName::TableList => unreachable!("table_list cannot be set"),
@@ -717,6 +722,16 @@ fn update_pragma(
                 let enabled = parse_pragma_enabled(&value);
                 connection.set_pragma_flag(program, CompiledSetting::ForeignKeys, enabled);
             }
+            Ok(TransactionMode::None)
+        }
+        PragmaName::AnalyzeOptions => {
+            let options = AnalyzeOption::parse_list(&pragma_value_text(&value))?;
+            connection.set_listed_options(program, &options);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::OptimizerOptions => {
+            let options = OptimizerOption::parse_list(&pragma_value_text(&value))?;
+            connection.set_listed_options(program, &options);
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
@@ -1273,6 +1288,40 @@ fn query_pragma(
             }
             Ok(TransactionMode::Read)
         }
+        PragmaName::ColumnStats => {
+            let pragma_meta = pragma_for(&pragma);
+            let base_reg = register;
+            program.alloc_registers(pragma_meta.columns.len() - 1);
+            if let Some(ast::Expr::Name(name)) = value {
+                let table_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
+                let table_namespace = resolve_table_pragma_namespace(
+                    resolver,
+                    namespace,
+                    schema_was_explicit,
+                    &table_name,
+                )?;
+                // Only the tables of the main database have column statistics.
+                if table_namespace == NamespaceRef::root_of(crate::MAIN_DB_ID) {
+                    resolver.with_schema(crate::MAIN_DB_ID, |schema| {
+                        let Some(table) = schema.get_btree_table(NamespaceId::ROOT, &table_name)
+                        else {
+                            return;
+                        };
+                        for column in table.columns() {
+                            if let Some(stats) =
+                                schema.analyze_stats.column_stats(&table_name, column)
+                            {
+                                emit_column_stats_row(program, base_reg, &column.name, stats);
+                            }
+                        }
+                    });
+                }
+            }
+            for col_name in pragma_meta.columns.iter() {
+                program.add_pragma_result_column(col_name.to_string());
+            }
+            Ok(TransactionMode::Read)
+        }
         PragmaName::ForeignKeyCheck => {
             let table_name = match value {
                 Some(ast::Expr::Name(name)) => Some(name.as_str().to_string()),
@@ -1774,6 +1823,14 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
+        PragmaName::AnalyzeOptions => {
+            emit_listed_options::<AnalyzeOption>(&connection, program, pragma);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::OptimizerOptions => {
+            emit_listed_options::<OptimizerOption>(&connection, program, pragma);
+            Ok(TransactionMode::None)
+        }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
             let register = program.alloc_register();
             let enabled = connection.get_dml_require_where();
@@ -1851,6 +1908,69 @@ fn query_pragma(
     }
 }
 
+/// Emit one row of `PRAGMA column_stats`: the statistics `stats` of the
+/// column `name`. `base_reg` is the first register of the row.
+fn emit_column_stats_row(
+    program: &mut ProgramBuilder,
+    base_reg: usize,
+    name: &str,
+    stats: &ColumnStats,
+) {
+    // The values of a list as SQL literals, as the function quote() writes
+    // them: a list can have values of each type.
+    fn literals<'a>(values: impl Iterator<Item = &'a Value>) -> String {
+        values
+            .map(|value| value.exec_quote().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    fn emit_value(program: &mut ProgramBuilder, value: Option<&Value>, dest: usize) {
+        match value {
+            None | Some(Value::Null) => program.emit_null(dest, None),
+            Some(Value::Numeric(Numeric::Integer(value))) => program.emit_int(*value, dest),
+            Some(Value::Numeric(Numeric::Float(value))) => program.emit_insn(Insn::Real {
+                value: f64::from(*value),
+                dest,
+            }),
+            Some(Value::Text(value)) => program.emit_string8(value.as_str().to_string(), dest),
+            Some(Value::Blob(value)) => program.emit_insn(Insn::Blob {
+                value: value.clone(),
+                dest,
+            }),
+        }
+    }
+
+    program.emit_string8(name.to_string(), base_reg);
+    for (i, number) in [stats.rows, stats.nulls, stats.wide, stats.distinct]
+        .into_iter()
+        .enumerate()
+    {
+        program.emit_int(number as i64, base_reg + 1 + i);
+    }
+    program.emit_int(stats.exact_distinct as i64, base_reg + 5);
+    program.emit_int(stats.full_scan as i64, base_reg + 6);
+    let (min, max) = stats.min_max.as_ref().map(|(min, max)| (min, max)).unzip();
+    emit_value(program, min, base_reg + 7);
+    emit_value(program, max, base_reg + 8);
+    let most_common = literals(stats.most_common.iter().map(|(value, _)| value));
+    program.emit_string8(most_common, base_reg + 9);
+    // Each frequency is a part of the rows of the table, with 6 decimal
+    // places at most.
+    let frequencies = (0..stats.most_common.len())
+        .map(|position| {
+            let frequency = format!("{:.6}", stats.most_common_part(position));
+            frequency
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    program.emit_string8(frequencies, base_reg + 10);
+    program.emit_string8(literals(stats.histogram.iter()), base_reg + 11);
+    program.emit_result_row(base_reg, 12);
+}
+
 /// Reads the value of a flag pragma: on or off.
 fn parse_pragma_enabled(expr: &Expr) -> bool {
     pragma_boolean(&pragma_value_text(expr), false)
@@ -1864,6 +1984,24 @@ fn pragma_int_value(expr: &Expr) -> i32 {
 
 /// The text of a pragma value as SQLite passes it to a pragma: a plus sign is
 /// not part of it, and a minus sign is.
+/// Emit the row of a pragma that holds a list of options: the names of the
+/// options that are on, with commas between them.
+fn emit_listed_options<T: ListedOption>(
+    connection: &crate::Connection,
+    program: &mut ProgramBuilder,
+    pragma: PragmaName,
+) {
+    let options = T::iter()
+        .filter(|option| connection.listed_option(*option))
+        .map(|option| option.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let register = program.alloc_register();
+    program.emit_string8(options, register);
+    program.emit_result_row(register, 1);
+    program.add_pragma_result_column(pragma.to_string());
+}
+
 fn pragma_value_text(expr: &Expr) -> std::borrow::Cow<'_, str> {
     match expr {
         Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => text.as_str().into(),

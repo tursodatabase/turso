@@ -55,6 +55,7 @@ use std::fmt::Display;
 use std::ops::Deref;
 #[cfg(feature = "simulator")]
 use std::path::Path;
+use strum::IntoEnumIterator;
 #[cfg(not(target_family = "wasm"))]
 use tempfile::TempDir;
 use tracing::{instrument, Level};
@@ -618,6 +619,38 @@ pub(crate) enum CompiledSetting {
     ShortColumnNames,
     TriggersEnabled,
     WritesStoredValues,
+    AnalyzeColumnStatsFullScan,
+    OptimizerIgnoreColumnStats,
+}
+
+/// An option of a pragma that holds a list of option names, such as
+/// `PRAGMA analyze_options`. A new option then needs a new name and not a
+/// new pragma. The name of an option in SQL is the name of its variant in
+/// snake case.
+pub(crate) trait ListedOption:
+    Copy + PartialEq + std::str::FromStr + std::fmt::Display + IntoEnumIterator
+{
+    /// What the options of the pragma control, for the message of an
+    /// unknown name.
+    const SUBJECT: &'static str;
+
+    /// The flag of the connection that holds this option.
+    fn setting(self) -> CompiledSetting;
+
+    /// Parse the value of the pragma: names of options with commas between
+    /// them. An empty text is the empty list. An unknown name is an error,
+    /// so that a wrong spelling cannot silently do nothing.
+    fn parse_list(text: &str) -> Result<Vec<Self>> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                name.parse().map_err(|_| {
+                    LimboError::ParseError(format!("unknown {} option: {name}", Self::SUBJECT))
+                })
+            })
+            .collect()
+    }
 }
 
 /// The MVCC transaction of each attached database, by database id.
@@ -712,6 +745,13 @@ pub struct Connection {
     vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
     dml_require_where: CompiledFlag,
+    /// The option `column_stats_full_scan` of PRAGMA analyze_options: when
+    /// on, ANALYZE also reads each row of each table and collects the
+    /// statistics of each column.
+    analyze_column_stats_full_scan: CompiledFlag,
+    /// The option `ignore_column_stats` of PRAGMA optimizer_options: when
+    /// on, the optimizer does not use the statistics of columns.
+    optimizer_ignore_column_stats: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
     count_changes: CompiledFlag,
@@ -1017,6 +1057,8 @@ impl Connection {
             tx_read_only: CompiledFlag::new(false),
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: CompiledFlag::new(false),
+            analyze_column_stats_full_scan: CompiledFlag::new(false),
+            optimizer_ignore_column_stats: CompiledFlag::new(false),
             count_changes: CompiledFlag::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
             dqs_dml: CompiledFlag::new(true),
@@ -4200,6 +4242,27 @@ impl Connection {
         program.emit_insn(Insn::Expire);
     }
 
+    /// Whether the list of the pragma of `option` has `option`, for example
+    /// the list of `PRAGMA analyze_options`.
+    pub(crate) fn listed_option(&self, option: impl ListedOption) -> bool {
+        self.compiled_flag(option.setting()).get()
+    }
+
+    /// Set the list of a pragma of options to `options`. An option that is
+    /// not in `options` goes off. Like `set_pragma_flag`, the statements
+    /// that are already prepared keep their programs until the PRAGMA runs
+    /// `Expire`.
+    pub(crate) fn set_listed_options<T: ListedOption>(
+        &self,
+        program: &mut ProgramBuilder,
+        options: &[T],
+    ) {
+        for option in T::iter() {
+            self.store_setting(option.setting(), options.contains(&option));
+        }
+        program.emit_insn(Insn::Expire);
+    }
+
     /// Store a compiled flag and do the side effects of its new value.
     /// Returns whether the value changed.
     fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
@@ -4227,6 +4290,8 @@ impl Connection {
             CompiledSetting::ShortColumnNames => &self.short_column_names,
             CompiledSetting::TriggersEnabled => &self.triggers_enabled,
             CompiledSetting::WritesStoredValues => &self.writes_stored_values,
+            CompiledSetting::AnalyzeColumnStatsFullScan => &self.analyze_column_stats_full_scan,
+            CompiledSetting::OptimizerIgnoreColumnStats => &self.optimizer_ignore_column_stats,
         }
     }
 

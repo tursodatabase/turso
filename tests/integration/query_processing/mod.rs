@@ -1,5 +1,6 @@
 mod test_alter_table_reopen;
 mod test_btree;
+mod test_column_stats_estimates;
 mod test_ddl;
 mod test_eqp_json;
 mod test_hash_join_materialization;

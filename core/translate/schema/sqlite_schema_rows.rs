@@ -1239,19 +1239,46 @@ fn emit_create_virtual_table_row(
     )
 }
 
-/// Writes the row of the new table `sqlite_stat1`, whose root page is in `root_reg`.
-/// Returns the table for a cursor that the statement opens on `root_reg`: the root page
-/// of the returned table is 0, because no page has a number at this time.
-///
-/// `sqlite_stat1` is a table of SQLite in a database of each dialect, and sqlite3 reads
-/// its row. So the row has the text that SQLite writes for it.
-pub(crate) fn emit_create_sqlite_stat1_row(
+/// A table in which ANALYZE stores statistics.
+#[derive(Clone, Copy)]
+pub(crate) enum StatsTable {
+    /// `sqlite_stat1`, a table of SQLite in a database of each dialect. sqlite3 reads its
+    /// row, so the row has the text that SQLite writes for it.
+    SqliteStat1,
+    /// The table of the column statistics. Only ANALYZE of the SQLite frontend makes it.
+    ColumnStats,
+}
+
+impl StatsTable {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::SqliteStat1 => crate::stats::STATS_TABLE,
+            Self::ColumnStats => crate::column_stats::COLUMN_STATS_TABLE,
+        }
+    }
+
+    /// The text of the row of `sqlite_schema` for the table.
+    fn sql(self) -> &'static str {
+        match self {
+            Self::SqliteStat1 => "CREATE TABLE sqlite_stat1(tbl,idx,stat)",
+            Self::ColumnStats => {
+                "CREATE TABLE __turso_internal_stats(tbl TEXT,kind TEXT,name TEXT,format INTEGER,stat BLOB)"
+            }
+        }
+    }
+}
+
+/// Writes the row of the new statistics table `stats_table`, whose root page is in
+/// `root_reg`. Returns the table for a cursor that the statement opens on `root_reg`: the
+/// root page of the returned table is 0, because no page has a number at this time.
+pub(crate) fn emit_create_stats_table_row(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
     root_reg: usize,
+    stats_table: StatsTable,
 ) -> Result<BTreeTable> {
-    let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
+    let sql = stats_table.sql();
     let table = engine_table_before_load(resolver, database_id, sql)?;
     let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
     emit_schema_entry(
@@ -1260,8 +1287,8 @@ pub(crate) fn emit_create_sqlite_stat1_row(
         sqlite_schema_cursor_id,
         None,
         SchemaEntryType::Table,
-        "sqlite_stat1",
-        "sqlite_stat1",
+        stats_table.name(),
+        stats_table.name(),
         root_reg,
         Some(sql.to_string()),
     )?;

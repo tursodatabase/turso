@@ -90,6 +90,7 @@ use turso_ext::{ConstraintInfo, ConstraintUsage};
 
 pub(crate) mod access_method;
 mod cardinality;
+mod column_selectivity;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
@@ -99,6 +100,30 @@ pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
 mod untyped_nodes;
+
+/// One option of `PRAGMA optimizer_options`. The pragma holds a list of
+/// these names, so a new switch of the optimizer needs a new name here and
+/// not a new pragma. The list is empty by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter, strum::EnumString, strum::Display)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+pub(super) enum OptimizerOption {
+    /// The optimizer does not use the statistics of columns that ANALYZE
+    /// collects with an option of `PRAGMA analyze_options`. Each estimate is
+    /// then the estimate of a database without these statistics.
+    IgnoreColumnStats,
+}
+
+impl crate::connection::ListedOption for OptimizerOption {
+    const SUBJECT: &'static str = "optimizer";
+
+    fn setting(self) -> crate::connection::CompiledSetting {
+        match self {
+            Self::IgnoreColumnStats => {
+                crate::connection::CompiledSetting::OptimizerIgnoreColumnStats
+            }
+        }
+    }
+}
 
 pub(super) use untyped_nodes::debug_assert_no_untyped_nodes;
 

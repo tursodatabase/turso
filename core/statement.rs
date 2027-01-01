@@ -800,7 +800,7 @@ impl Statement {
                 // for another transaction, and only the caller's scheduler can
                 // let that transaction run. Until it finishes this statement
                 // keeps reporting IO/Yield, then Done.
-                self.analyze_refresh = Some(Box::new(RefreshAnalyzeStatsState::Start));
+                self.analyze_refresh = Some(Box::new(RefreshAnalyzeStatsState::StartAfterAnalyze));
                 return self.drive_analyze_refresh(waker);
             }
         } else {

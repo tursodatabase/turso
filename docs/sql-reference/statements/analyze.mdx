@@ -75,6 +75,158 @@ them.
 
 The `stat` column contains space-separated integers. The first integer is the total number of rows in the table. Subsequent integers estimate the average number of rows that share the same value for the leftmost N columns of the index.
 
+## Column Statistics
+
+<Info>
+**Turso Extension**: column statistics have no SQLite equivalent. SQLite ignores them.
+</Info>
+
+`sqlite_stat1` has statistics only for indexes. With the option `column_stats_full_scan`
+of [`PRAGMA analyze_options`](/docs/sql-reference/pragmas#analyze_options), `ANALYZE` also
+collects statistics for each column of each table. Plain `ANALYZE` does not change.
+
+```sql
+PRAGMA analyze_options = 'column_stats_full_scan';
+ANALYZE;
+PRAGMA column_stats('orders');
+```
+
+The query optimizer uses the column statistics to estimate the number of rows that a
+condition keeps. See [How the Optimizer Uses Column Statistics](#how-the-optimizer-uses-column-statistics).
+
+### What ANALYZE Collects
+
+For each column, `ANALYZE` stores these numbers. [`PRAGMA column_stats`](/docs/sql-reference/pragmas#column_stats)
+shows them.
+
+- The number of rows of the table, and the number of rows that have `NULL` in the column.
+- The number of different values. The number is exact for a column with at most 1,000
+  different values and for a table with at most 30,000 rows. For other columns it is an
+  estimate from a HyperLogLog sketch, with an error of some percent.
+- The most common values with their frequencies: at most 100 values.
+- A histogram of the other values: at most 101 bounds that divide the rows into buckets
+  with equal numbers of rows.
+- The smallest and the largest value.
+
+The rules for the most common values and for the histogram are those of `ANALYZE` of
+PostgreSQL. For a table with more than 30,000 rows, they come from a random sample of
+30,000 rows. The sample has a fixed seed, so the same rows give the same statistics.
+
+A value of more than 1,024 bytes is not stored in the statistics. `ANALYZE` counts each
+such value as one different value.
+
+### Which Columns Get Statistics
+
+`ANALYZE` collects column statistics for the tables of the main database. These tables and
+columns get none:
+
+- A table of the temporary database or of an attached database.
+- A table that Turso makes for itself, and the tables of Change Data Capture and of sync.
+- A virtual generated column.
+- A column with a collation other than `BINARY`, `NOCASE` and `RTRIM`.
+
+`ANALYZE index-name` does the work of plain `ANALYZE` only.
+
+### How the Optimizer Uses Column Statistics
+
+Without column statistics, the optimizer has a fixed number for the part of the rows that
+a condition keeps. For example, it supposes that `status = 'open'` keeps 1 row in 10. With
+column statistics, it computes that part from the values of the column. A better estimate
+of the rows of each table gives a better order of the joins.
+
+The statistics of a column apply to a condition when these three statements are true:
+
+- The table is in the main database, and `ANALYZE` collected statistics for the column.
+- The condition compares the column with a constant: a literal, a literal with a sign, or
+  arithmetic on literals. For a parameter, `=` and `<>` get the estimate of an average
+  value of the column, and the other operators keep the fixed number.
+- The comparison uses the affinity and the collation of the column. For example,
+  `name = 'a' COLLATE NOCASE` on a column with the collation `BINARY` keeps the fixed number.
+
+| Condition | Estimate |
+|-----------|----------|
+| `c = 5`, `c <> 5`, `c IS 5`, `c IS NOT 5` | The frequency of the value if it is one of the most common values. If not, the average frequency of the other values. |
+| `c < 5`, `c <= 5`, `c > 5`, `c >= 5` | The most common values that pass, and the part of the histogram that passes. |
+| `c BETWEEN 5 AND 9`, `c >= 5 AND c < 9` | The two bounds together. |
+| `c IN (1, 2, 3)`, `c NOT IN (1, 2, 3)` | The sum of the estimates of `=` for each value. |
+| `c LIKE 'a%'`, `c GLOB 'a*'`, also with `NOT` | The most common values that match, and the part of the histogram bounds that match. |
+| `c IS NULL`, `c IS NOT NULL` | The part of the rows with `NULL` in the column. |
+
+The rules are those of the PostgreSQL planner. Each condition keeps at least one row in
+the estimate.
+
+These conditions keep the estimate that they have without column statistics:
+
+- A condition on the `rowid`, or on the first column of an index. The statistics of the
+  index in `sqlite_stat1` give its estimate.
+- A condition on an expression of the column, such as `abs(c) < 5`.
+- A comparison of two columns.
+- `REGEXP`, `MATCH`, and `LIKE` with `ESCAPE`.
+
+The option `ignore_column_stats` of
+[`PRAGMA optimizer_options`](/docs/sql-reference/pragmas#optimizer_options) stops the use of
+the column statistics on a connection. Use it to compare the plan of a statement with and
+without the statistics.
+
+```sql
+PRAGMA optimizer_options = 'ignore_column_stats';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE status = 'open';
+PRAGMA optimizer_options = '';
+```
+
+The column statistics change the plan of a statement and not its result.
+
+### Cost
+
+- `ANALYZE` with the option reads each row of each table that it analyzes. Plain `ANALYZE`
+  reads only the indexes.
+- `ANALYZE` is a write statement. While it runs, a write of a different connection gets a
+  busy error, as with each other write statement. With the option, `ANALYZE` runs for a
+  longer time.
+- For each table, `ANALYZE` keeps a sample of at most 30,000 rows in memory, in at most
+  64 MB. A table with large rows gets a smaller sample.
+
+### Where the Statistics Are Stored
+
+`ANALYZE` stores the column statistics in the table `__turso_internal_stats`, with one row
+for each column. The value of a row is binary.
+
+- A statement of the user cannot change the rows of this table.
+- The statistics are derived data. `DROP TABLE __turso_internal_stats` removes them, and the
+  next `ANALYZE` with the option makes them again.
+- A row has copies of values of the column. The copies stay in the database file after the
+  rows of the table are deleted, until the next `ANALYZE` with the option or until the
+  table of the statistics is dropped.
+- `ANALYZE` with the option changes the schema version of the database, as a statement that
+  changes a table does. Thus each connection of the database gets the new column
+  statistics, and each prepared statement is prepared again before its next run.
+- The connections of one process share one copy of the column statistics. A new connection
+  does not read the table of the statistics again.
+
+Statements that change a table keep its statistics correct:
+
+| Statement | Column statistics |
+|-----------|-------------------|
+| `DROP TABLE`, and `DROP VIEW` of a materialized view | The rows of the table are deleted |
+| `ALTER TABLE ... DROP COLUMN`, `ALTER TABLE ... ALTER COLUMN` | The row of the column is deleted |
+| `ALTER TABLE ... RENAME COLUMN` | The row of the column gets the new name |
+| `ALTER TABLE ... RENAME TO` | The rows of the table get the new name |
+| `CREATE TABLE` | Rows with the name of the new table are deleted |
+| `ALTER TABLE ... ADD COLUMN` | A row with the name of the new column is deleted |
+
+After `ALTER TABLE ... RENAME TO`, the rows of `sqlite_stat1` keep the old name of the table,
+as in SQLite. Column statistics apply only together with the row count of `sqlite_stat1`.
+Thus the statistics of a renamed table apply again after the next `ANALYZE`.
+
+A tool that does not know the table, such as `sqlite3`, does not change its rows. Turso
+does not use a row if its table or its column does not exist, or if the collation or the
+type affinity of the column changed. One case stays open: such a tool drops a table or a
+column and makes it again with the same name. Run `ANALYZE` with the option after that.
+
+If the database has a table with the name `__turso_internal_stats` and other columns,
+`ANALYZE` with the option fails. A different tool or a later version of Turso can make such
+a table. Drop the table, and then run `ANALYZE` again.
+
 ## See Also
 
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for creating indexes

@@ -473,6 +473,8 @@ fn new_resolver<'a>(
         resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
+    resolver.ignore_column_stats =
+        connection.listed_option(optimizer::OptimizerOption::IgnoreColumnStats);
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
@@ -894,7 +896,7 @@ fn translate_other_statement(
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input, stored_names)?;
         }
-        ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
+        ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program, connection)?,
         ast::Stmt::Attach { expr, db_name, key } => {
             crate::attach::translate_attach(
                 &expr,

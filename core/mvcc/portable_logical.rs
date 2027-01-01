@@ -20,12 +20,11 @@ const META_FIELD_VALUE_REF: u64 = 2;
 
 const SQLITE_INTERNAL_PREFIX: &str = "sqlite_";
 const TURSO_INTERNAL_PREFIX: &str = "__turso_internal_";
-const TURSO_SYNC_PREFIX: &str = "turso_sync_";
 
 pub(super) fn is_portable_logical_name(name: &str) -> bool {
     !name.starts_with(SQLITE_INTERNAL_PREFIX)
         && !name.starts_with(TURSO_INTERNAL_PREFIX)
-        && !name.starts_with(TURSO_SYNC_PREFIX)
+        && !name.starts_with(crate::schema::SYNC_TABLE_PREFIX)
         && name != TURSO_CDC_DEFAULT_TABLE_NAME
         && name != TURSO_CDC_VERSION_TABLE_NAME
 }

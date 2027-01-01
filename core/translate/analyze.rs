@@ -1,23 +1,64 @@
+use crate::cdc::{
+    CaptureDataChangesExt, TURSO_CDC_DEFAULT_TABLE_NAME, TURSO_CDC_VERSION_TABLE_NAME,
+};
+use crate::column_stats::{
+    self, ColumnSpec, ColumnStatsScanSpec, COLUMN_STATS_FORMAT, COLUMN_STATS_TABLE, KIND_COLUMN,
+};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
+use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::emit_jump_if_other_spelling;
+use crate::translate::expr::{emit_stored_column, maybe_apply_affinity};
 
 use crate::ast;
+use crate::connection::{CompiledSetting, ListedOption};
 use crate::{
     bail_error, bail_parse_error,
     function::{Func, FuncCtx, ScalarFunc},
-    schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
+    schema::{BTreeTable, Column, Index, RESERVED_TABLE_PREFIXES, SYNC_TABLE_PREFIX},
     storage::pager::CreateBTreeFlags,
-    translate::{catalog::CatalogContext, emitter::Resolver, schema::emit_create_sqlite_stat1_row},
+    translate::{
+        catalog::CatalogContext,
+        emitter::Resolver,
+        schema::{emit_create_stats_table_row, StatsTable},
+    },
     util::normalize_ident,
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, ProgramBuilder},
-        insn::{to_u32, CmpInsFlags, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral},
+        CursorID,
     },
-    Result,
+    Connection, Result,
 };
+
+/// One option of `PRAGMA analyze_options`. The pragma holds a list of these
+/// names, so a new behavior of ANALYZE needs a new name here and not a new
+/// pragma. The name of an option in SQL is the name of its variant in
+/// snake case.
+///
+/// A name says what ANALYZE collects and how it reads the data, and a name
+/// keeps its meaning in later versions. A different way to collect the same
+/// statistics, for example from a sample of the pages, gets a new name with
+/// the same first words. A change that applies to each scan of ANALYZE, for
+/// example a scan that does not hold the write lock, gets a name of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter, strum::EnumString, strum::Display)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+pub(super) enum AnalyzeOption {
+    /// ANALYZE also collects the statistics of each column of each table.
+    /// It reads each row of each table.
+    ColumnStatsFullScan,
+}
+
+impl ListedOption for AnalyzeOption {
+    const SUBJECT: &'static str = "ANALYZE";
+
+    fn setting(self) -> CompiledSetting {
+        match self {
+            Self::ColumnStatsFullScan => CompiledSetting::AnalyzeColumnStatsFullScan,
+        }
+    }
+}
 
 /// A table paired with an optional specific index to analyze.
 type AnalyzeTarget = (Arc<BTreeTable>, Option<Arc<Index>>);
@@ -160,10 +201,32 @@ pub(super) fn translate_analyze(
     target_opt: Option<ast::QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
+    connection: &Connection,
 ) -> Result<()> {
     // Resolve the target database and collect analyze targets.
     let (namespace, analyze_targets) = resolve_analyze_targets(&target_opt, &resolver.catalog)?;
     let database_id = namespace.database_id;
+
+    // The column statistics are for the tables of the main database only: a
+    // row of the statistics has the name of its table, and no database.
+    // ANALYZE of one index does today's work only.
+    let collects_column_stats = connection.listed_option(AnalyzeOption::ColumnStatsFullScan)
+        && namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
+        && analyze_targets.iter().any(|(_, index)| index.is_none());
+    if collects_column_stats {
+        let has_other_shape = resolver.with_schema(database_id, |schema| {
+            schema
+                .get_btree_table(NamespaceId::ROOT, COLUMN_STATS_TABLE)
+                .is_some_and(|table| !column_stats::has_known_shape(&table))
+        });
+        if has_other_shape {
+            // The statement does not drop the table: a later version of
+            // Turso can have statistics in it.
+            bail_parse_error!(
+                "the table {COLUMN_STATS_TABLE} does not have the columns of this version of Turso. Drop the table, and then run ANALYZE again"
+            );
+        }
+    }
 
     // Register a write transaction for the target database so that the
     // epilogue emits a Transaction instruction (which starts the MVCC
@@ -178,58 +241,16 @@ pub(super) fn translate_analyze(
         dest_end: None,
     });
 
-    // After preparing/creating sqlite_stat1, we need to OpenWrite it, and how we acquire
-    // the necessary BTreeTable for cursor creation and root page for the instruction changes
-    // depending on which path we take.
-    let sqlite_stat1_btreetable: Arc<BTreeTable>;
-    let sqlite_stat1_source: RegisterOrLiteral<_>;
-
-    let stat1_table: Option<Arc<BTreeTable>> = resolver.with_schema(database_id, |s| {
-        s.get_btree_table(NamespaceId::ROOT, "sqlite_stat1")
-    });
-    if let Some(sqlite_stat1) = stat1_table {
-        sqlite_stat1_btreetable = sqlite_stat1.clone();
-        sqlite_stat1_source = RegisterOrLiteral::Literal(sqlite_stat1.root_page);
-    } else {
-        // FIXME: Emit ReadCookie 0 3 2
-        // FIXME: Emit If 3 +2 0
-        // FIXME: Emit SetCookie 0 2 4
-        // FIXME: Emit SetCookie 0 5 1
-
-        // See the large comment in schema.rs:translate_create_table about
-        // deviating from SQLite codegen, as the same deviation is being done
-        // here.
-
-        // TODO: this code half-copies translate_create_table, because there's
-        // no way to get the table_root_reg back out, and it's needed for later
-        // codegen to open the table we just created.  It's worth a future
-        // refactoring to remove the duplication one the rest of ANALYZE is
-        // implemented.
-        let table_root_reg = program.alloc_register();
-        program.emit_insn(Insn::CreateBtree {
-            db: database_id,
-            root: table_root_reg,
-            flags: CreateBTreeFlags::new_table(),
-        });
-        // The root page of this table is 0. That is not its root page, but the cursor
-        // gets the root page from the register.
-        sqlite_stat1_btreetable = Arc::new(emit_create_sqlite_stat1_row(
-            program,
-            resolver,
-            database_id,
-            table_root_reg,
-        )?);
-        sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
-
-        let parse_schema_where_clause =
-            "tbl_name = 'sqlite_stat1' AND type != 'trigger'".to_string();
-        program.emit_insn(Insn::ParseSchema {
-            db: database_id,
-            where_clause: Some(parse_schema_where_clause),
-            trigger_target_database_id: None,
-        });
-
-        // Bump schema cookie so subsequent statements reparse schema.
+    // Count the number of rows in the target table(s), and insert into sqlite_stat1.
+    let stat_cursor =
+        emit_open_stats_table(program, resolver, database_id, StatsTable::SqliteStat1)?;
+    let column_stats_cursor = if collects_column_stats {
+        // A connection takes the column statistics from the schema of the
+        // database, and reads their table only for a schema that it reads
+        // from the database file. So the statement changes the schema version
+        // as a DDL statement does: its commit gives the schema of this
+        // connection, with the new statistics, to each other connection, and
+        // a different process reads the schema and the table again.
         let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
         program.emit_insn(Insn::SetCookie {
             db: database_id,
@@ -237,16 +258,15 @@ pub(super) fn translate_analyze(
             value: schema_version as i32 + 1,
             p5: 0,
         });
+        Some(emit_open_stats_table(
+            program,
+            resolver,
+            database_id,
+            StatsTable::ColumnStats,
+        )?)
+    } else {
+        None
     };
-
-    // Count the number of rows in the target table(s), and insert into sqlite_stat1.
-    let sqlite_stat1 = sqlite_stat1_btreetable;
-    let stat_cursor = program.alloc_cursor_id(CursorType::BTreeTable(sqlite_stat1));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: stat_cursor,
-        root_page: sqlite_stat1_source,
-        db: database_id,
-    });
 
     for (target_table, target_index) in analyze_targets {
         if !target_table.has_rowid {
@@ -465,11 +485,226 @@ pub(super) fn translate_analyze(
                 database_id,
             );
         }
+        // After the work of plain ANALYZE, which has registers that must
+        // stay side by side.
+        if let (Some(column_stats_cursor), false) = (column_stats_cursor, is_specific_index_target)
+        {
+            emit_column_stats(
+                program,
+                column_stats_cursor,
+                target_cursor,
+                &target_table,
+                connection.mv_store_for_db(database_id).is_some(),
+            );
+        }
     }
 
     // FIXME: Emit LoadAnalysis
     // FIXME: Emit Expire
     Ok(())
+}
+
+/// Opens the statistics table `stats_table` of the database for writing, and
+/// returns its cursor. If the database does not have the table, the statement
+/// makes it first.
+fn emit_open_stats_table(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    database_id: usize,
+    stats_table: StatsTable,
+) -> Result<CursorID> {
+    // How the statement gets the BTreeTable for the cursor and the root page
+    // for the instruction depends on whether the table exists.
+    let existing: Option<Arc<BTreeTable>> = resolver.with_schema(database_id, |s| {
+        s.get_btree_table(NamespaceId::ROOT, stats_table.name())
+    });
+    let (table, root_page) = if let Some(table) = existing {
+        let root_page = RegisterOrLiteral::Literal(table.root_page);
+        (table, root_page)
+    } else {
+        // FIXME: Emit ReadCookie 0 3 2
+        // FIXME: Emit If 3 +2 0
+        // FIXME: Emit SetCookie 0 2 4
+        // FIXME: Emit SetCookie 0 5 1
+
+        // See the large comment in schema.rs:translate_create_table about
+        // deviating from SQLite codegen, as the same deviation is being done
+        // here.
+
+        // TODO: this code half-copies translate_create_table, because there's
+        // no way to get the table_root_reg back out, and it's needed for later
+        // codegen to open the table we just created.  It's worth a future
+        // refactoring to remove the duplication one the rest of ANALYZE is
+        // implemented.
+        let table_root_reg = program.alloc_register();
+        program.emit_insn(Insn::CreateBtree {
+            db: database_id,
+            root: table_root_reg,
+            flags: CreateBTreeFlags::new_table(),
+        });
+        // The root page of this table is 0. That is not its root page, but the cursor
+        // gets the root page from the register.
+        let table = Arc::new(emit_create_stats_table_row(
+            program,
+            resolver,
+            database_id,
+            table_root_reg,
+            stats_table,
+        )?);
+
+        program.emit_insn(Insn::ParseSchema {
+            db: database_id,
+            where_clause: Some(format!(
+                "tbl_name = '{}' AND type != 'trigger'",
+                stats_table.name()
+            )),
+            trigger_target_database_id: None,
+        });
+
+        // Bump schema cookie so subsequent statements reparse schema.
+        let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
+        program.emit_insn(Insn::SetCookie {
+            db: database_id,
+            cookie: Cookie::SchemaVersion,
+            value: schema_version as i32 + 1,
+            p5: 0,
+        });
+        (table, RegisterOrLiteral::Register(table_root_reg))
+    };
+
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id,
+        root_page,
+        db: database_id,
+    });
+    Ok(cursor_id)
+}
+
+/// Emit the code that replaces the column statistics of `table`: delete the
+/// rows of the table from the statistics table, read each row of the table
+/// through `table_cursor`, and write one row for each column that gets
+/// statistics. An empty table gets no rows.
+fn emit_column_stats(
+    program: &mut ProgramBuilder,
+    stats_cursor: CursorID,
+    table_cursor: CursorID,
+    table: &BTreeTable,
+    uses_mvcc: bool,
+) {
+    // Delete each row of the table, of each kind: the rows are older than
+    // the statistics that this statement writes.
+    emit_column_stats_rows_change(
+        program,
+        stats_cursor,
+        table.name.as_str(),
+        ColumnStatsChange::DeleteTable,
+        uses_mvcc,
+    );
+
+    // A table of the engine, of CDC or of sync gets no statistics: the engine
+    // writes it, and its statistics are out of date after each statement.
+    // The CDC table of the connection can have a name that the user selected.
+    let name = table.name.as_str();
+    let is_engine_table = crate::schema::is_system_table(name)
+        || name.starts_with(SYNC_TABLE_PREFIX)
+        || [TURSO_CDC_DEFAULT_TABLE_NAME, TURSO_CDC_VERSION_TABLE_NAME].contains(&name)
+        || program
+            .capture_data_changes_info()
+            .table()
+            .is_some_and(|cdc_table| name.eq_ignore_ascii_case(cdc_table));
+    if is_engine_table {
+        return;
+    }
+    let columns: Vec<(usize, &Column, ColumnSpec)> = table
+        .columns()
+        .iter()
+        .enumerate()
+        .filter_map(|(position, column)| Some((position, column, ColumnSpec::of(column)?)))
+        .collect();
+    if columns.is_empty() {
+        return;
+    }
+
+    program.emit_insn(Insn::ColumnStatsInit {
+        scan: Box::new(ColumnStatsScanSpec {
+            table: name.to_string(),
+            columns: columns
+                .iter()
+                .map(|(_, column, spec)| (column.name.clone(), *spec))
+                .collect(),
+        }),
+    });
+    let values_reg = program.alloc_registers(columns.len());
+    let scan_done = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id: table_cursor,
+        pc_if_empty: scan_done,
+    });
+    let scan_loop = program.allocate_label();
+    program.preassign_label_to_next_insn(scan_loop);
+    for (i, (position, column, _)) in columns.iter().enumerate() {
+        // The value as a statement reads it: the rowid for its alias, the
+        // DEFAULT for a row that is older than its column, and a REAL for an
+        // integer that a REAL column stores.
+        emit_stored_column(program, table_cursor, *position, values_reg + i);
+        maybe_apply_affinity(column, values_reg + i, program);
+    }
+    program.emit_insn(Insn::ColumnStatsStep {
+        start_reg: values_reg,
+    });
+    program.emit_insn(Insn::Next {
+        cursor_id: table_cursor,
+        pc_if_next: scan_loop,
+        fullscan: true,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(scan_done);
+
+    // The registers of a row of the statistics table: tbl, kind, name,
+    // format, stat.
+    let row_reg = program.alloc_registers(5);
+    let record_reg = program.alloc_register();
+    let rowid_reg = program.alloc_register();
+    program.emit_string8(table.name.as_str().to_string(), row_reg);
+    program.emit_string8(KIND_COLUMN.to_string(), row_reg + 1);
+    program.emit_int(COLUMN_STATS_FORMAT, row_reg + 3);
+    let inserts_done = program.allocate_label();
+    for (i, (_, column, _)) in columns.iter().enumerate() {
+        program.emit_insn(Insn::ColumnStatsGet {
+            column: i,
+            dest: row_reg + 4,
+        });
+        // The scan got no row.
+        program.emit_insn(Insn::IsNull {
+            reg: row_reg + 4,
+            target_pc: inserts_done,
+        });
+        program.emit_insn(Insn::String8 {
+            value: column.name.clone(),
+            dest: row_reg + 2,
+        });
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(row_reg),
+            count: to_u32(5),
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::NewRowid {
+            cursor: stats_cursor,
+            rowid_reg,
+            prev_largest_reg: 0,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: stats_cursor,
+            key_reg: rowid_reg,
+            record_reg,
+            flag: Default::default(),
+            table_name: COLUMN_STATS_TABLE.into(),
+        });
+    }
+    program.preassign_label_to_next_insn(inserts_done);
 }
 
 /// Emit VDBE code to gather and insert statistics for a single index.
@@ -673,4 +908,162 @@ fn emit_index_stats(
 
     // Label for empty index case, just skip the insert
     program.preassign_label_to_next_insn(lbl_empty);
+}
+
+/// What a statement does to the stored column statistics of one table.
+#[derive(Clone, Copy)]
+pub(super) enum ColumnStatsChange<'a> {
+    /// Delete the rows of the table: the statistics do not apply to the table
+    /// that has the name after the statement.
+    DeleteTable,
+    /// Delete the row of one column.
+    DeleteColumn(&'a str),
+    /// Write the new name of the table into its rows.
+    RenameTable(&'a str),
+    /// Write the new name of a column into its row.
+    RenameColumn { from: &'a str, to: &'a str },
+}
+
+/// Emit the code of a DDL statement that applies `change` to the stored
+/// column statistics of the table `table_name`. The statement must have a
+/// write transaction on the database of the table.
+///
+/// Emits no code for a table that is not in the main database, and when the
+/// database has no table of column statistics that this version can read.
+/// A different tool does not run this code, so the load of the statistics
+/// has its own checks.
+pub(super) fn emit_column_stats_change(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Connection,
+    namespace: NamespaceRef,
+    table_name: &str,
+    change: ColumnStatsChange<'_>,
+) {
+    if namespace != NamespaceRef::root_of(crate::MAIN_DB_ID) {
+        return;
+    }
+    let Some(stats_table) = resolver.with_schema(crate::MAIN_DB_ID, |schema| {
+        schema
+            .get_btree_table(NamespaceId::ROOT, COLUMN_STATS_TABLE)
+            .filter(|table| column_stats::has_known_shape(table))
+    }) else {
+        return;
+    };
+    let root_page = stats_table.root_page;
+    let stats_cursor = program.alloc_cursor_id(CursorType::BTreeTable(stats_table));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id: stats_cursor,
+        root_page: RegisterOrLiteral::Literal(root_page),
+        db: crate::MAIN_DB_ID,
+    });
+    emit_column_stats_rows_change(
+        program,
+        stats_cursor,
+        table_name,
+        change,
+        connection.mv_store_for_db(crate::MAIN_DB_ID).is_some(),
+    );
+    program.emit_insn(Insn::Close {
+        cursor_id: stats_cursor,
+    });
+}
+
+/// Emit a loop on the open table of column statistics that applies `change`
+/// to the rows of the table `table_name`.
+fn emit_column_stats_rows_change(
+    program: &mut ProgramBuilder,
+    stats_cursor: CursorID,
+    table_name: &str,
+    change: ColumnStatsChange<'_>,
+    uses_mvcc: bool,
+) {
+    // The positions of the columns `tbl` and `name` in a row.
+    const TABLE: usize = 0;
+    const NAME: usize = 2;
+    const COLUMNS: usize = 5;
+
+    let (column, renamed) = match change {
+        ColumnStatsChange::DeleteTable => (None, None),
+        ColumnStatsChange::DeleteColumn(column) => (Some(column), None),
+        ColumnStatsChange::RenameTable(to) => (None, Some((TABLE, to))),
+        ColumnStatsChange::RenameColumn { from, to } => (Some(from), Some((NAME, to))),
+    };
+    let table_name_reg = program.emit_string8_new_reg(table_name.to_string());
+    program.mark_last_insn_constant();
+    let column_name_reg = column.map(|column| {
+        let reg = program.emit_string8_new_reg(column.to_string());
+        program.mark_last_insn_constant();
+        reg
+    });
+
+    program.cursor_loop(stats_cursor, |program, rowid| {
+        let row_reg = program.alloc_registers(COLUMNS);
+        let next_row = program.allocate_label();
+        // The names compare as SQL compares the names of tables and of
+        // columns. A row with NULL in a name is not a row of the table.
+        for (position, name_reg) in [(TABLE, Some(table_name_reg)), (NAME, column_name_reg)] {
+            let Some(name_reg) = name_reg else {
+                continue;
+            };
+            program.emit_insn(Insn::Column {
+                cursor_id: stats_cursor,
+                column: position,
+                dest: row_reg + position,
+                default: None,
+            });
+            program.emit_insn(Insn::Ne {
+                lhs: row_reg + position,
+                rhs: name_reg,
+                target_pc: next_row,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: CollationSeq::Text(TextCollation::NoCase),
+            });
+        }
+        let Some((renamed_position, new_name)) = renamed else {
+            program.emit_insn(Insn::Delete {
+                cursor_id: stats_cursor,
+                table_name: COLUMN_STATS_TABLE.into(),
+                is_part_of_update: false,
+            });
+            program.preassign_label_to_next_insn(next_row);
+            return;
+        };
+        // Write the row again with the new name.
+        for position in (0..COLUMNS).filter(|position| *position != renamed_position) {
+            program.emit_insn(Insn::Column {
+                cursor_id: stats_cursor,
+                column: position,
+                dest: row_reg + position,
+                default: None,
+            });
+        }
+        program.emit_string8(new_name.to_string(), row_reg + renamed_position);
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(row_reg),
+            count: to_u32(COLUMNS),
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        // In MVCC mode, a change of a row is a delete of the old version and
+        // an insert of the new version, as in the rows of sqlite_schema that
+        // ALTER TABLE changes.
+        if uses_mvcc {
+            program.emit_insn(Insn::Delete {
+                cursor_id: stats_cursor,
+                table_name: COLUMN_STATS_TABLE.into(),
+                is_part_of_update: true,
+            });
+        }
+        program.emit_insn(Insn::Insert {
+            cursor: stats_cursor,
+            key_reg: rowid,
+            record_reg,
+            flag: InsertFlags::new().skip_statement_change_count(),
+            table_name: COLUMN_STATS_TABLE.into(),
+        });
+        program.preassign_label_to_next_insn(next_row);
+    });
 }

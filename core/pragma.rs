@@ -42,6 +42,31 @@ pub(crate) fn pragma_for(pragma: &PragmaName) -> Pragma {
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["application_id"],
         ),
+        AnalyzeOptions => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+            &["analyze_options"],
+        ),
+        OptimizerOptions => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+            &["optimizer_options"],
+        ),
+        ColumnStats => Pragma::new(
+            PragmaFlags::NeedSchema | PragmaFlags::Result1 | PragmaFlags::SchemaOpt,
+            &[
+                "name",
+                "rows",
+                "nulls",
+                "wide",
+                "distinct_values",
+                "distinct_exact",
+                "full_scan",
+                "min_value",
+                "max_value",
+                "most_common_values",
+                "most_common_frequencies",
+                "histogram_bounds",
+            ],
+        ),
         CacheSize => Pragma::new(
             PragmaFlags::NeedSchema
                 | PragmaFlags::Result0

@@ -2353,6 +2353,29 @@ pub enum Insn {
         hash_table_id: usize,
     },
 
+    /// Start the scan of the column statistics of a table, for ANALYZE with
+    /// the option `column_stats_full_scan`, and remove the column statistics
+    /// of the table from the schema of the connection. A statement has one
+    /// such scan at a time: this instruction drops the scan before it.
+    ColumnStatsInit {
+        scan: Box<crate::column_stats::ColumnStatsScanSpec>,
+    },
+
+    /// Give a row to the scan of the column statistics. The registers from
+    /// `start_reg` have the value of each column of the scan.
+    ColumnStatsStep {
+        start_reg: usize,
+    },
+
+    /// Write the stored value of the statistics of the column at position
+    /// `column` of the scan into `dest`, or NULL if the scan got no row, and
+    /// put the statistics into the schema of the connection. The first of
+    /// these instructions after a scan makes the statistics of each column.
+    ColumnStatsGet {
+        column: usize,
+        dest: usize,
+    },
+
     /// Mark the current hash table match entry as "matched" (for FULL OUTER JOIN).
     HashMarkMatched {
         hash_table_id: usize,
@@ -2719,6 +2742,9 @@ impl InsnVariants {
             InsnVariants::HashProbe => execute::op_hash_probe,
             InsnVariants::HashNext => execute::op_hash_next,
             InsnVariants::HashClose => execute::op_hash_close,
+            InsnVariants::ColumnStatsInit => execute::op_column_stats_init,
+            InsnVariants::ColumnStatsStep => execute::op_column_stats_step,
+            InsnVariants::ColumnStatsGet => execute::op_column_stats_get,
             InsnVariants::HashClear => execute::op_hash_clear,
             InsnVariants::HashMarkMatched => execute::op_hash_mark_matched,
             InsnVariants::HashProbeInit => execute::op_hash_probe_init,

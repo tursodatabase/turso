@@ -10,6 +10,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
 use crate::sync::Arc;
+use crate::translate::analyze::{emit_column_stats_change, ColumnStatsChange};
 use crate::translate::row_security;
 use crate::translate::stored_names::statement_with_call_schemas;
 use crate::types::StrictType;
@@ -242,7 +243,7 @@ pub(crate) fn eval_constant_default_value(expr: &ast::Expr) -> Result<Value> {
     }
 }
 
-fn apply_affinity_to_value(value: &mut Value, affinity: Affinity) {
+pub(super) fn apply_affinity_to_value(value: &mut Value, affinity: Affinity) {
     if let Some(converted) = affinity.convert(value) {
         *value = match converted {
             Either::Left(ValueRef::Numeric(numeric)) => Value::from(numeric),
@@ -941,6 +942,15 @@ pub(super) fn translate_alter_table(
                 )?;
             }
 
+            emit_column_stats_change(
+                program,
+                resolver,
+                connection,
+                namespace,
+                table_name,
+                ColumnStatsChange::DeleteColumn(column_name),
+            );
+
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
                 cookie: Cookie::SchemaVersion,
@@ -1232,6 +1242,16 @@ pub(super) fn translate_alter_table(
                     statement: input,
                 }),
             )?;
+            // A different tool can drop a column and keep the row of its
+            // column statistics. They are not statistics of the new column.
+            emit_column_stats_change(
+                program,
+                resolver,
+                connection,
+                namespace,
+                table_name,
+                ColumnStatsChange::DeleteColumn(col_def.col_name.as_str()),
+            );
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
                 cookie: Cookie::SchemaVersion,
@@ -1363,6 +1383,18 @@ pub(super) fn translate_alter_table(
                     p5: 0,
                 });
             }
+
+            // The rows of `sqlite_stat1` keep the old name, as in SQLite. So
+            // the column statistics apply again after the next ANALYZE, which
+            // gives the table a row count.
+            emit_column_stats_change(
+                program,
+                resolver,
+                connection,
+                namespace,
+                table_name,
+                ColumnStatsChange::RenameTable(new_name),
+            );
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -1914,6 +1946,21 @@ pub(super) fn translate_alter_table(
                     &indexes_to_rewrite,
                 )?;
             }
+
+            // A new definition can change how the values of the column
+            // compare, so the statistics of the column do not apply to it.
+            emit_column_stats_change(
+                program,
+                resolver,
+                connection,
+                namespace,
+                table_name,
+                if rename {
+                    ColumnStatsChange::RenameColumn { from, to: col_name }
+                } else {
+                    ColumnStatsChange::DeleteColumn(from)
+                },
+            );
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,

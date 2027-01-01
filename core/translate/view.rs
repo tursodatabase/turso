@@ -10,6 +10,7 @@ use crate::schema::view::{extract_view_columns, referenced_tables};
 use crate::schema::{BTreeCharacteristics, BTreeTable, Schema, SchemaObjectType};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
+use crate::translate::analyze::{emit_column_stats_change, ColumnStatsChange};
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::WalkControl;
 use crate::translate::{
@@ -587,6 +588,19 @@ pub(super) fn translate_drop_view(
                 dependents,
             ));
         }
+    }
+
+    // ANALYZE collects column statistics for the table of a materialized
+    // view also.
+    if is_materialized_view {
+        emit_column_stats_change(
+            program,
+            resolver,
+            connection,
+            namespace,
+            &normalized_view_name,
+            ColumnStatsChange::DeleteTable,
+        );
     }
 
     // If this is a materialized view, we need to destroy its btree as well
