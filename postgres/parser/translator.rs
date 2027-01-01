@@ -1316,7 +1316,7 @@ impl PostgreSQLTranslator {
             tbl_name: self.qualified_name_from_range_var(table)?,
             permissive: policy.permissive,
             command,
-            roles: role_list(&policy.roles, "CREATE POLICY")?,
+            roles: policy_roles(policy)?.roles,
             using_expr,
             check_expr,
             using_sql,
@@ -6699,6 +6699,25 @@ pub(crate) fn refused_policy_clause(
         "insert" if policy.qual.is_some() => Some("only WITH CHECK expression allowed for INSERT"),
         _ => None,
     }
+}
+
+/// Port of `policy_role_list_to_array`, which stops at PUBLIC. Example: `TO PUBLIC, r` works
+/// when no role `r` exists, and `TO r, PUBLIC` fails.
+pub(crate) fn policy_roles(
+    policy: &pg_query::protobuf::CreatePolicyStmt,
+) -> Result<crate::PolicyRoles, ParseError> {
+    let mut roles = role_list(&policy.roles, "CREATE POLICY")?;
+    let public = roles
+        .iter()
+        .position(|role| matches!(role, ast::Grantee::Public));
+    let ignores_roles = public.is_some() && roles.len() > 1;
+    if let Some(public) = public {
+        roles.truncate(public + 1);
+    }
+    Ok(crate::PolicyRoles {
+        roles,
+        ignores_roles,
+    })
 }
 
 /// `DROP POLICY name ON table`. A policy has no schema of its own; its name

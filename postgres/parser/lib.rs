@@ -607,6 +607,15 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
     ))
 }
 
+/// The roles of the TO clause of CREATE POLICY.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PolicyRoles {
+    /// The roles in the order of the clause, up to the first PUBLIC.
+    pub roles: Vec<turso_ast::Grantee>,
+    /// Whether the clause names PUBLIC and other roles. PostgreSQL warns about the others.
+    pub ignores_roles: bool,
+}
+
 /// What a statement creates or alters. PostgreSQL checks that the current
 /// role may do that before it resolves the other names of the statement.
 #[derive(Debug, PartialEq, Eq)]
@@ -617,8 +626,15 @@ pub enum StatementTarget {
     /// in.
     FunctionCreatedIn(Option<String>),
     /// The schema, if the statement names one, and the name of the table of
-    /// ALTER TABLE, CREATE INDEX or CREATE POLICY.
+    /// ALTER TABLE or CREATE INDEX.
     Table(Option<String>, String),
+    /// The table of CREATE POLICY, and the roles of its TO clause, which PostgreSQL looks up
+    /// before the table.
+    Policy {
+        schema: Option<String>,
+        table: String,
+        roles: PolicyRoles,
+    },
 }
 
 /// What the statement creates or alters, when PostgreSQL checks the current
@@ -673,7 +689,13 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
         NodeRef::CreatePolicyStmt(policy)
             if translator::refused_policy_clause(policy).is_none() =>
         {
-            table(&policy.table)
+            let relation = policy.table.as_ref()?;
+            Some(StatementTarget::Policy {
+                schema: schema_of(relation),
+                table: relation.relname.clone(),
+                // The translation reports a role list that it cannot read.
+                roles: translator::policy_roles(policy).ok()?,
+            })
         }
         _ => None,
     }
@@ -1434,8 +1456,15 @@ mod tests {
         );
         assert_eq!(target("CREATE INDEX i ON t (x)"), table(None, "t"));
         assert_eq!(
-            target("CREATE POLICY p ON app.t USING (true)"),
-            table(Some("app"), "t")
+            target("CREATE POLICY p ON app.t TO PUBLIC, r USING (true)"),
+            Some(StatementTarget::Policy {
+                schema: app(),
+                table: "t".to_string(),
+                roles: PolicyRoles {
+                    roles: vec![turso_ast::Grantee::Public],
+                    ignores_roles: true,
+                },
+            })
         );
         // Core checks CREATE TABLE IF NOT EXISTS, and the translation refuses
         // the other two.
