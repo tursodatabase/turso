@@ -54,6 +54,9 @@ env:
   ANTITHESIS_DOCKER_HOST: us-central1-docker.pkg.dev
   ANTITHESIS_DOCKER_REPO: ${{ secrets.ANTITHESIS_DOCKER_REPO }}
   ANTITHESIS_REGISTRY_KEY: ${{ secrets.ANTITHESIS_REGISTRY_KEY }}
+  # Each run has images with the tag of its commit. With one tag for all the
+  # runs, two experiments at the same time can mix the images of two commits.
+  ANTITHESIS_IMAGE_TAG: ${{ github.sha }}
 
 jobs:
   test:
@@ -94,8 +97,8 @@ jobs:
         username: ${{ secrets.ANTITHESIS_USER }}
         password: ${{ secrets.ANTITHESIS_PASSWD }}
         github_token: ${{ secrets.ANTITHESIS_GITHUB_TOKEN }}
-        config_image: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-config:antithesis-latest
-        images: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-workload:antithesis-latest
+        config_image: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-config:${{ github.sha }}
+        images: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-workload:${{ github.sha }}
         description: >-
           Turso - ${{ github.event_name }}
           on ${{ github.ref_name }} (${{ github.sha }})
