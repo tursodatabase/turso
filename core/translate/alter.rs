@@ -2091,21 +2091,7 @@ fn translate_add_constraint(
                 btree.name.rules(),
                 dialect.facts().foreign_keys.column_count_check,
             )?);
-            // As for CREATE TABLE, the dialect decides what to do with a
-            // foreign key if its parent table or columns cannot be its key.
-            dialect.checks().check_foreign_key_target(&|| {
-                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
-            })?;
-            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
-            // PostgreSQL checks the privilege before the types.
-            resolver.with_schema(database_id, |s| {
-                let typer = dialect.typer(Some(s));
-                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                else {
-                    return Ok(());
-                };
-                schema::check_foreign_key_column_types(typer, &fk, &btree, &parent)
-            })?;
+            schema::check_new_foreign_key(&fk, &btree, false, namespace, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row
@@ -2260,16 +2246,8 @@ fn emit_unique_index_of_added_set(
         );
     }
     let schema = resolver.schema();
-    // For ALTER TABLE, PostgreSQL's transformIndexConstraint does not look
-    // for the keys in the table. It compares each key with the earlier keys,
-    // and DefineIndex looks for the keys later. So `ADD UNIQUE (zz, zz)`
-    // without a column `zz` fails for the repeated name.
     let checks = resolver.catalog.dialect.checks();
-    for (position, key) in set.columns.iter().enumerate() {
-        if set.names_before(position, table.name.rules()) {
-            checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
-        }
-    }
+    checks.check_key_columns(None, set)?;
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {

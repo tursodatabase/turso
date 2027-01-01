@@ -2,7 +2,7 @@
 
 use super::Refusal;
 use crate::namespace::NamespaceRef;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index};
+use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
@@ -47,18 +47,23 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Refuses a foreign key of a new table whose target cannot be its
-    /// parent key. `problem` finds what is wrong with the table or columns
-    /// that the foreign key references, or None when nothing is. It looks
-    /// the target up in the schema, so a dialect that accepts every target
-    /// does not call it.
+    /// Checks the new foreign key `key` of `table`: the table and the columns that it references,
+    /// the privilege on them, and the types.
+    /// - `references_new_table`: whether CREATE TABLE makes `table` and `key` references it.
+    ///   `schema` does not have the table yet.
+    /// - `check_privilege`: fails when the role may not reference these columns of the parent
+    ///   table, which `schema` has.
     ///
-    /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
+    /// PostgreSQL checks all of them. SQLite accepts the key and reports
     /// "foreign key mismatch" when a statement that writes the table runs
     /// with foreign keys on.
-    fn check_foreign_key_target<'a>(
+    fn check_new_foreign_key(
         &self,
-        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        schema: &Schema,
+        key: &ForeignKey,
+        table: &BTreeTable,
+        references_new_table: bool,
+        check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()>;
 
     /// Checks a statement that names `table`.
@@ -83,24 +88,14 @@ pub trait DialectChecks {
     /// views and indexes in core.
     fn check_taken_relation_name(&self, name: &str) -> Result<()>;
 
-    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE names `column`, and the
-    /// new table has no column with that name. A dialect that accepts here leaves the error
-    /// to core, which fails with [crate::LimboError::UndefinedColumn] after it made
-    /// [Self::check_repeated_key_column] for all the keys.
+    /// Checks the columns that `key`, a PRIMARY KEY or UNIQUE constraint, names. Core calls it
+    /// for each constraint in the order of the statement. Core refuses a missing column after the
+    /// dialect accepts all the constraints.
+    /// - `new_table`: the table that CREATE TABLE makes. None when ALTER TABLE adds `key`.
     ///
-    /// PostgreSQL fails with [crate::LimboError::UndefinedColumn], except for a system
-    /// column such as `ctid`, which each table has. Example:
-    /// `CREATE TABLE t (a int, UNIQUE (ctid, ctid))` fails for the repeated column.
-    /// SQLite accepts here.
-    fn check_missing_key_column(&self, column: &str) -> Result<()>;
-
-    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE or ALTER TABLE names
-    /// `column` a second time. `is_primary_key` says which of the two the constraint is.
-    ///
-    /// PostgreSQL fails with [crate::LimboError::DuplicateColumn]. Example:
-    /// `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes an index with the
-    /// column twice.
-    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()>;
+    /// PostgreSQL refuses `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes
+    /// an index with the column twice.
+    fn check_key_columns(&self, new_table: Option<&BTreeTable>, key: &UniqueSet) -> Result<()>;
 
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column

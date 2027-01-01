@@ -3186,6 +3186,34 @@ mod typing {
             Ok(())
         }
 
+        // The typer checks the types of the columns. The other checks are not made.
+        fn check_new_foreign_key(
+            &self,
+            schema: &turso_core::schema::Schema,
+            key: &turso_core::schema::ForeignKey,
+            table: &BTreeTable,
+            _references_new_table: bool,
+            _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
+        ) -> Result<()> {
+            let parent = schema.get_btree_table(key.parent_namespace, key.parent_table.as_str());
+            let Some(parent) = parent else {
+                return Ok(());
+            };
+            for (child, parent_column) in key.child_columns.iter().zip(&key.parent_columns) {
+                let (_, child) = table.get_column(child).unwrap();
+                let (_, parent_column) = parent.get_column(parent_column).unwrap();
+                self.typer.foreign_key_comparison(
+                    key,
+                    table.name.as_str(),
+                    &child.name,
+                    child.value_type().unwrap(),
+                    &parent_column.name,
+                    parent_column.value_type().unwrap(),
+                )?;
+            }
+            Ok(())
+        }
+
         // The typer checks column types.
         fn check_column_type(
             &self,

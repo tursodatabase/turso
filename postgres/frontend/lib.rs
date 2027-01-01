@@ -29,6 +29,7 @@ mod functions;
 mod identifiers;
 mod indexes;
 mod namespace;
+mod new_foreign_key;
 mod node_text;
 mod node_tree;
 mod oids;

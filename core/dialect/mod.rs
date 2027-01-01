@@ -719,7 +719,7 @@ pub enum ForeignKeyColumnCountCheck {
     /// When the foreign key is parsed, before the referenced table is
     /// looked up, as in SQLite.
     WhenParsed,
-    /// As [crate::schema::ForeignKeyTargetProblem::ColumnCountMismatch], after the
+    /// In [DialectChecks::check_new_foreign_key], after the
     /// referenced table, its columns and its unique key are looked up, as in
     /// PostgreSQL.
     AfterTargetLookup,

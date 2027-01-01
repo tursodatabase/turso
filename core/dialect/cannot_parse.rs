@@ -13,7 +13,7 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SqliteTriggerData, Trigger};
+use crate::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::TriggerBodyBuilder;
@@ -325,9 +325,13 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_foreign_key_target<'a>(
+    fn check_new_foreign_key(
         &self,
-        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        _schema: &Schema,
+        _key: &ForeignKey,
+        _table: &BTreeTable,
+        _references_new_table: bool,
+        _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
         Ok(())
     }
@@ -361,11 +365,11 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_missing_key_column(&self, _column: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_repeated_key_column(&self, _column: &str, _is_primary_key: bool) -> Result<()> {
+    fn check_key_columns(
+        &self,
+        _new_table: Option<&BTreeTable>,
+        _key: &crate::schema::UniqueSet,
+    ) -> Result<()> {
         Ok(())
     }
 
