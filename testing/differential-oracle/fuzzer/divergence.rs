@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use query_result_oracle::{ResultSetDiff, Row, Value};
+use query_result_oracle::{ResultSetDiff, Value};
 
 /// How the engines differ on one statement. The reference engine is SQLite,
 /// or PostgreSQL in PostgreSQL mode.
@@ -274,14 +274,18 @@ impl RowsDifference {
             std::cmp::Ordering::Less => return RowsDifference::FewerRows,
             std::cmp::Ordering::Equal => {}
         }
-        let (turso, reference) = (only_turso[0], only_reference[0]);
-        if turso.len() != reference.len() {
+        if only_turso[0].len() != only_reference[0].len() {
             return RowsDifference::Columns;
         }
         let class = |value: &Option<String>| match value {
             Some(_) => ValueClass::Text,
             None => ValueClass::Null,
         };
+        let (turso, reference) = closest_rows(
+            only_turso.iter().map(|row| row.as_slice()),
+            only_reference.iter().map(|row| row.as_slice()),
+        )
+        .expect("each side has a row");
         let differing = turso.iter().zip(reference).find(|(a, b)| a != b);
         let Some((turso, reference)) = differing else {
             unreachable!("rows that only one side has differ in a value")
@@ -310,32 +314,14 @@ impl RowsDifference {
             std::cmp::Ordering::Less => return RowsDifference::FewerRows,
             std::cmp::Ordering::Equal => {}
         }
-        // The same number of rows on each side: each Turso row stands for a
-        // reference row with other values. Take the pair of rows that
-        // differ in the fewest values, among the first rows of each side.
-        const ROWS_TO_PAIR: usize = 8;
-        let turso_rows: Vec<&Row> = diff.only_in_left().take(ROWS_TO_PAIR).collect();
-        let reference_rows: Vec<&Row> = diff.only_in_right().take(ROWS_TO_PAIR).collect();
-        let differing_values = |turso: &Row, reference: &Row| {
-            turso
-                .0
-                .iter()
-                .zip(&reference.0)
-                .filter(|(a, b)| a != b)
-                .count()
-        };
-        let pair = turso_rows
-            .iter()
-            .flat_map(|turso| {
-                reference_rows
-                    .iter()
-                    .map(move |reference| (*turso, *reference))
-            })
-            .min_by_key(|(turso, reference)| differing_values(turso, reference));
+        let pair = closest_rows(
+            diff.only_in_left().map(|row| row.0.as_slice()),
+            diff.only_in_right().map(|row| row.0.as_slice()),
+        );
         let Some((turso, reference)) = pair else {
             return RowsDifference::Columns;
         };
-        let first = turso.0.iter().zip(&reference.0).find(|(a, b)| a != b);
+        let first = turso.iter().zip(reference).find(|(a, b)| a != b);
         match first {
             Some((Value::Real(a), Value::Real(b)))
                 if ulps_apart(*a, *b).is_some_and(|ulps| ulps <= CLOSE_REAL_ULPS) =>
@@ -361,6 +347,23 @@ impl RowsDifference {
             },
         }
     }
+}
+
+/// The same number of rows is on each side, so each Turso row stands for a
+/// reference row with other values. Returns the pair of rows that differ in
+/// the fewest values, among the first rows of each side.
+fn closest_rows<'a, V: PartialEq>(
+    turso: impl Iterator<Item = &'a [V]>,
+    reference: impl Iterator<Item = &'a [V]>,
+) -> Option<(&'a [V], &'a [V])> {
+    const ROWS_TO_PAIR: usize = 8;
+    let reference: Vec<&[V]> = reference.take(ROWS_TO_PAIR).collect();
+    let differing_values =
+        |turso: &[V], reference: &[V]| turso.iter().zip(reference).filter(|(a, b)| a != b).count();
+    turso
+        .take(ROWS_TO_PAIR)
+        .flat_map(|turso| reference.iter().map(move |reference| (turso, *reference)))
+        .min_by_key(|(turso, reference)| differing_values(turso, reference))
 }
 
 /// The class of an error message: the message without the names and numbers
@@ -427,6 +430,7 @@ pub(crate) fn error_class(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use query_result_oracle::Row;
     use query_result_oracle::{ResultSet, diff_result_sets};
 
     fn rows(rows: Vec<Vec<Value>>) -> ResultSet {
@@ -436,6 +440,26 @@ mod tests {
 
     fn difference(turso: Vec<Vec<Value>>, reference: Vec<Vec<Value>>) -> RowsDifference {
         RowsDifference::of(&diff_result_sets(&rows(turso), &rows(reference)))
+    }
+
+    #[test]
+    fn text_rows_are_paired_by_the_fewest_different_values() {
+        let row = |values: [&str; 2]| values.map(|value| Some(value.to_string())).to_vec();
+        // In sorted order, the first row of Turso stands next to the other
+        // row of the reference. Each row differs from its own row only in
+        // the last digits of the real.
+        let turso = [
+            row(["100.00000000000001", "1"]),
+            row(["9.999999999999998", "2"]),
+        ];
+        let reference = [row(["10", "2"]), row(["100", "1"])];
+        assert_eq!(
+            RowsDifference::of_text_rows(
+                &turso.iter().collect::<Vec<_>>(),
+                &reference.iter().collect::<Vec<_>>()
+            ),
+            RowsDifference::CloseReals
+        );
     }
 
     #[test]
