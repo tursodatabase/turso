@@ -420,7 +420,7 @@ expect @tursopg error {
 }
 
 # UPDATE OF picks the triggers from the SET columns.
-@compat-gap "syntax:create-trigger"
+@compat-gap "syntax:plpgsql-assignment"
 test update-of-reads-set-columns {
     CREATE TABLE t (a int, b int, c text);
     INSERT INTO t VALUES (1, 0, 'x');
@@ -441,7 +441,7 @@ expect @tursopg error {
 
 # UPDATE OF picks the triggers from the SET columns, not from the columns
 # that a BEFORE trigger sets: t_b_mark_c does not fire.
-@compat-gap "syntax:create-trigger"
+@compat-gap "syntax:plpgsql-assignment"
 test update-of-ignores-assigned-columns {
     CREATE TABLE t (a int, b int, c text);
     INSERT INTO t VALUES (1, 0, 'x');

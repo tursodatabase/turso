@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId};
 use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
@@ -50,7 +50,7 @@ use crate::{
             NameSource, NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan,
             SeekKeyComponent, SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
+        trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -1938,8 +1938,7 @@ fn update_write_set_reason(
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
-            TriggerEvent::Update,
-            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
+            &FiringEvent::update(btree_table, UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {

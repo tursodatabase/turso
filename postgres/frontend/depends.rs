@@ -908,7 +908,7 @@ fn typing_oid(oid: i64) -> Option<crate::typing::Oid> {
 }
 
 /// The name of column `column_number` of the table of `class`.
-fn column_name(
+pub(crate) fn column_name(
     conn: &Connection,
     class: &RelationClass,
     column_number: AttrNumber,

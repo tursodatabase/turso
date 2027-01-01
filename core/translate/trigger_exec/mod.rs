@@ -13,7 +13,10 @@
 
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{ident::IdentRules, BTreeTable, Column, Trigger};
+use crate::schema::{
+    ident::{self, IdentRules},
+    BTreeTable, Column, Trigger,
+};
 use crate::security::roles::RoleId;
 use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::RegisterColumn;
@@ -51,24 +54,61 @@ pub(crate) struct FiringStatement<'a> {
     pub(super) conflict_override: Option<ast::ResolveType>,
 }
 
-/// The change that a statement makes to the rows of its table.
-pub(crate) enum FiringEvent<'a> {
+/// The change that a statement makes to the rows of its table. A dialect
+/// selects the triggers that the statement fires with it (see
+/// [crate::Dialect::table_triggers]).
+#[derive(Clone, Copy)]
+pub struct FiringEvent<'a>(RowChange<'a>);
+
+#[derive(Clone, Copy)]
+enum RowChange<'a> {
     Insert,
-    /// `set_columns` selects the `UPDATE OF` triggers.
     Update {
         set_columns: UpdatedColumns<'a>,
+        /// The rules that compare the names of the columns of the table.
+        rules: &'static dyn IdentRules,
     },
     Delete,
 }
 
-impl FiringStatement<'_> {
-    /// The event of the triggers that the statement fires, and the columns
-    /// that it sets.
-    fn trigger_event(&self) -> (TriggerEvent, Option<UpdatedColumns<'_>>) {
-        match self.event {
-            FiringEvent::Insert => (TriggerEvent::Insert, None),
-            FiringEvent::Update { set_columns } => (TriggerEvent::Update, Some(set_columns)),
-            FiringEvent::Delete => (TriggerEvent::Delete, None),
+impl<'a> FiringEvent<'a> {
+    pub(super) const INSERT: Self = Self(RowChange::Insert);
+    pub(super) const DELETE: Self = Self(RowChange::Delete);
+
+    /// An UPDATE of `table` that sets `set_columns`.
+    pub(super) fn update(table: &BTreeTable, set_columns: UpdatedColumns<'a>) -> Self {
+        Self(RowChange::Update {
+            set_columns,
+            rules: table.name.rules(),
+        })
+    }
+
+    /// Whether the statement fires a trigger on `event`.
+    ///
+    /// Like SQLite, compares the names of `UPDATE OF` as written, so
+    /// `SET rowid = ...` fires `UPDATE OF rowid` but not `UPDATE OF oid` or
+    /// `UPDATE OF <INTEGER PRIMARY KEY column>`. A name in `UPDATE OF` that is
+    /// not a column thus never matches.
+    pub fn fires(&self, event: &TriggerEvent) -> bool {
+        match (event, self.0) {
+            (TriggerEvent::Delete, RowChange::Delete)
+            | (TriggerEvent::Insert, RowChange::Insert)
+            | (TriggerEvent::Update, RowChange::Update { .. }) => true,
+            (TriggerEvent::UpdateOf(columns), RowChange::Update { .. }) => columns
+                .iter()
+                .any(|column| self.sets_column(column.as_str())),
+            _ => false,
+        }
+    }
+
+    /// Whether the statement is an UPDATE whose SET list has the column
+    /// `name`.
+    pub fn sets_column(&self, name: &str) -> bool {
+        match self.0 {
+            RowChange::Update { set_columns, rules } => {
+                set_columns.any(|set_column| ident::same(rules, set_column.as_str(), name))
+            }
+            RowChange::Insert | RowChange::Delete => false,
         }
     }
 }
@@ -176,14 +216,12 @@ impl<'r> TriggerFactory<'r> {
         statement: &FiringStatement<'_>,
         time: TriggerTime,
     ) -> Result<FiringTriggers> {
-        let (event, set_columns) = statement.trigger_event();
         let connection = self.resolver.fork_shared.trigger_bodies.connection();
         let triggers = get_triggers_including_temp(
             self.resolver,
             statement.namespace,
-            event,
+            &statement.event,
             time,
-            set_columns,
             statement.table,
             &connection,
         );
@@ -673,57 +711,6 @@ enum FiringBody {
     Failed(crate::LimboError),
 }
 
-/// Check if there are any triggers for a given event (regardless of time).
-/// This is used during plan preparation to determine if materialization is needed.
-fn has_relevant_triggers_type_only(
-    dialect: &dyn crate::Dialect,
-    schema: &crate::schema::Schema,
-    namespace: NamespaceId,
-    event: TriggerEvent,
-    updated_column_names: Option<UpdatedColumns<'_>>,
-    table: &BTreeTable,
-) -> bool {
-    let triggers = dialect.table_triggers(schema, namespace, table.name.as_str());
-    triggers.iter().any(|trigger| {
-        trigger_fires_on_event(table.name.rules(), trigger, &event, updated_column_names)
-    })
-}
-
-/// Check if there are any triggers for a given event (regardless of time).
-/// This is used during plan preparation to determine if materialization is needed.
-fn get_relevant_triggers_type_and_time<'a>(
-    dialect: &dyn crate::Dialect,
-    schema: &crate::schema::Schema,
-    namespace: NamespaceId,
-    event: TriggerEvent,
-    time: TriggerTime,
-    updated_column_names: Option<UpdatedColumns<'a>>,
-    table: &'a BTreeTable,
-) -> impl Iterator<Item = Arc<Trigger>> + 'a + Clone {
-    let triggers = dialect.table_triggers(schema, namespace, table.name.as_str());
-    let rules = table.name.rules();
-
-    // Filter triggers by event
-    triggers.into_iter().filter(move |trigger| {
-        trigger_fires_on_event(rules, trigger, &event, updated_column_names) && trigger.time == time
-    })
-}
-
-/// Like SQLite, compares the names as written, so `SET rowid = ...` fires
-/// `UPDATE OF rowid` but not `UPDATE OF oid` or `UPDATE OF <INTEGER PRIMARY KEY column>`.
-/// Unrecognized column names in UPDATE OF therefore never match.
-fn any_trigger_column_updated(
-    rules: &dyn crate::schema::ident::IdentRules,
-    trigger_cols: &[ast::Name],
-    updated_cols: UpdatedColumns<'_>,
-) -> bool {
-    trigger_cols.iter().any(|trigger_col| {
-        updated_cols.any(|set_col| {
-            crate::schema::ident::same(rules, set_col.as_str(), trigger_col.as_str())
-        })
-    })
-}
-
 impl UpdatedColumns<'_> {
     /// Whether `f` is true for one of the names.
     fn any(self, f: impl FnMut(&ast::Name) -> bool) -> bool {
@@ -737,20 +724,22 @@ impl UpdatedColumns<'_> {
     }
 }
 
-/// Like [`get_relevant_triggers_type_and_time`], but also searches the temp
-/// schema when the table is not in the temp database. Temp triggers on a
-/// non-temp table are stored in the temp schema, so both schemas must be
-/// consulted for DML on any table. Returns a combined, de-duplicated list.
-/// Each trigger comes with the database whose schema has it.
+/// The triggers that a statement with the change `event` to `table` fires at
+/// `time`. Also searches the temp schema when the table is not in the temp
+/// database. Temp triggers on a non-temp table are stored in the temp schema,
+/// so both schemas must be consulted for DML on any table. Returns a combined,
+/// de-duplicated list. Each trigger comes with the database whose schema has
+/// it.
 fn get_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
-    event: TriggerEvent,
+    event: &FiringEvent<'_>,
     time: TriggerTime,
-    updated_column_names: Option<UpdatedColumns<'_>>,
     table: &BTreeTable,
     connection: &crate::Connection,
 ) -> Vec<(usize, Arc<Trigger>)> {
+    let dialect = resolver.catalog.dialect.as_ref();
+    let table_name = table.name.as_str();
     let database_id = namespace.database_id;
     // Non-TEMP triggers are dropped entirely when triggers are off, same as
     // SQLite's SQLITE_DBCONFIG_ENABLE_TRIGGER=0 (trigger.c, triggersReallyExist).
@@ -761,49 +750,39 @@ fn get_triggers_including_temp(
             Vec::new()
         } else {
             resolver.with_schema(database_id, |s| {
-                get_relevant_triggers_type_and_time(
-                    resolver.catalog.dialect.as_ref(),
-                    s,
-                    namespace.id,
-                    event.clone(),
-                    time,
-                    updated_column_names,
-                    table,
-                )
-                .filter(|trigger| {
-                    // In the temp schema, triggers may target a different database.
-                    // Only include triggers whose target matches this database.
-                    match trigger.target_database_id {
-                        Some(target_db) => target_db == database_id,
-                        None => true, // unqualified → targets this schema's own table
-                    }
-                })
-                .map(|trigger| (database_id, trigger))
-                .collect()
+                dialect
+                    .table_triggers(s, namespace.id, table_name, event)
+                    .into_iter()
+                    .filter(|trigger| trigger.time == time)
+                    .filter(|trigger| {
+                        // In the temp schema, triggers may target a different database.
+                        // Only include triggers whose target matches this database.
+                        match trigger.target_database_id {
+                            Some(target_db) => target_db == database_id,
+                            None => true, // unqualified → targets this schema's own table
+                        }
+                    })
+                    .map(|trigger| (database_id, trigger))
+                    .collect()
             })
         };
     if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
         let temp_triggers: Vec<Arc<Trigger>> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            get_relevant_triggers_type_and_time(
-                resolver.catalog.dialect.as_ref(),
-                s,
-                NamespaceId::ROOT,
-                event,
-                time,
-                updated_column_names,
-                table,
-            )
-            .filter(|trigger| match trigger.target_database_id {
-                // Explicit qualifier: include if it matches this database.
-                Some(target_db) => target_db == database_id,
-                // Unqualified: the trigger targets the temp schema's table if one
-                // exists, otherwise it targets main/attached. Include it only when
-                // no temp table with that name shadows it.
-                None => s
-                    .get_table(NamespaceId::ROOT, &trigger.table_name)
-                    .is_none(),
-            })
-            .collect()
+            dialect
+                .table_triggers(s, NamespaceId::ROOT, table_name, event)
+                .into_iter()
+                .filter(|trigger| trigger.time == time)
+                .filter(|trigger| match trigger.target_database_id {
+                    // Explicit qualifier: include if it matches this database.
+                    Some(target_db) => target_db == database_id,
+                    // Unqualified: the trigger targets the temp schema's table if one
+                    // exists, otherwise it targets main/attached. Include it only when
+                    // no temp table with that name shadows it.
+                    None => s
+                        .get_table(NamespaceId::ROOT, &trigger.table_name)
+                        .is_none(),
+                })
+                .collect()
         });
         // TEMP triggers fire before the table's own triggers, and among
         // themselves in creation order. SQLite builds its trigger list by
@@ -825,31 +804,28 @@ fn get_triggers_including_temp(
     triggers
 }
 
-/// Like [`has_relevant_triggers_type_only`], but also checks the temp schema.
-/// Gated on `connection.triggers_enabled()` the same way as
+/// Whether a statement with the change `event` to `table` fires a trigger,
+/// BEFORE or AFTER. Also checks the temp schema. Gated on
+/// `connection.triggers_enabled()` the same way as
 /// [`get_triggers_including_temp`], so the two agree on whether a table has
 /// triggers that will actually fire.
 pub(super) fn has_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
-    event: TriggerEvent,
-    updated_column_names: Option<UpdatedColumns<'_>>,
+    event: &FiringEvent<'_>,
     table: &BTreeTable,
     connection: &crate::Connection,
 ) -> bool {
+    let dialect = resolver.catalog.dialect.as_ref();
+    let table_name = table.name.as_str();
     let database_id = namespace.database_id;
     let found = if database_id != crate::TEMP_DB_ID && !connection.triggers_enabled() {
         false
     } else {
         resolver.with_schema(database_id, |s| {
-            has_relevant_triggers_type_only(
-                resolver.catalog.dialect.as_ref(),
-                s,
-                namespace.id,
-                event.clone(),
-                updated_column_names,
-                table,
-            )
+            !dialect
+                .table_triggers(s, namespace.id, table_name, event)
+                .is_empty()
         })
     };
     if found {
@@ -858,19 +834,9 @@ pub(super) fn has_triggers_including_temp(
     if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
         // Check temp schema for triggers that target this database.
         let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            resolver
-                .catalog
-                .dialect
-                .table_triggers(s, NamespaceId::ROOT, table.name.as_str())
+            dialect
+                .table_triggers(s, NamespaceId::ROOT, table_name, event)
                 .iter()
-                .filter(|trigger| {
-                    trigger_fires_on_event(
-                        table.name.rules(),
-                        trigger,
-                        &event,
-                        updated_column_names,
-                    )
-                })
                 .any(|trigger| match trigger.target_database_id {
                     Some(target_db) => target_db == database_id,
                     None => s
@@ -883,29 +849,6 @@ pub(super) fn has_triggers_including_temp(
         }
     }
     false
-}
-
-/// Returns true when `trigger` fires for a statement of kind `event` that
-/// assigns the columns `updated_column_names`.
-fn trigger_fires_on_event(
-    rules: &dyn crate::schema::ident::IdentRules,
-    trigger: &Trigger,
-    event: &TriggerEvent,
-    updated_column_names: Option<UpdatedColumns<'_>>,
-) -> bool {
-    match (&trigger.event, event) {
-        (TriggerEvent::Delete, TriggerEvent::Delete) => true,
-        (TriggerEvent::Insert, TriggerEvent::Insert) => true,
-        (TriggerEvent::Update, TriggerEvent::Update) => true,
-        (TriggerEvent::UpdateOf(trigger_cols), TriggerEvent::Update) => {
-            // For UPDATE OF, we need to check if any of the specified columns
-            // are in the UPDATE SET clause
-            let updated_cols =
-                updated_column_names.expect("UPDATE should contain some updated columns");
-            any_trigger_column_updated(rules, trigger_cols, updated_cols)
-        }
-        _ => false,
-    }
 }
 
 /// Fires each of `triggers`, which `statement` fires for `row`.

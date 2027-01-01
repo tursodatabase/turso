@@ -17,7 +17,7 @@ use turso_core::dialect::{
 };
 use turso_core::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
-use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::trigger_body::{FiringEvent, TriggerBodyBuilder};
 use turso_core::{
     Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
     Result, ScalarFunc, Value,
@@ -37,10 +37,12 @@ impl Dialect for SqliteDialect {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &FiringEvent<'_>,
     ) -> Vec<Arc<Trigger>> {
         // A SQLite database keeps its triggers in sqlite_schema.
         schema
             .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event))
             .cloned()
             .collect()
     }

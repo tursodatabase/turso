@@ -585,7 +585,6 @@ expect {
 
 # UPDATE OF
 
-@compat-gap "syntax:trigger-update-of"
 test update-of-fires-for-listed-column {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 1);
@@ -599,11 +598,7 @@ test update-of-fires-for-listed-column {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:trigger-update-of"
 test update-of-missing-column {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -613,8 +608,154 @@ test update-of-missing-column {
 expect error {
     column "nosuch" of relation "t" does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# A column of the list fires the trigger also when a row assignment sets it,
+# or when it gets its own value.
+test update-of-fires-for-row-assignment-and-same-value {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET (a, b) = (2, 2);
+    UPDATE t SET (b, c) = (3, 3);
+    UPDATE t SET a = 4, c = c;
+    SELECT a, b, c FROM t;
+}
+expect {
+    2|2|1
+}
+
+# The SET list of ON CONFLICT DO UPDATE decides as the SET list of UPDATE does.
+test update-of-fires-for-on-conflict-do-update {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b int);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1, 2, 2) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+    INSERT INTO t VALUES (1, 3, 3) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+    SELECT id, a, b FROM t;
+}
+expect {
+    1|2|1
+}
+
+# PostgreSQL counts each generated column as a column that an UPDATE sets,
+# when the table has a BEFORE UPDATE trigger FOR EACH ROW. So a generated
+# column in the list fires the trigger for each UPDATE, also when the
+# statement sets no column that the generated column reads.
+test update-of-generated-column-fires-for-each-update {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (id, a, b) VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF g ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET b = 2;
+    INSERT INTO t (id, a, b) VALUES (1, 3, 3) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+    INSERT INTO t (id, a, b) VALUES (2, 4, 4) ON CONFLICT (id) DO UPDATE SET b = excluded.b;
+    SELECT id, a, b, g FROM t ORDER BY id;
+}
+expect {
+    1|1|1|2
+    2|4|4|8
+}
+
+test update-of-on-table-of-other-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int, b int);
+    INSERT INTO app.t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON app.t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE app.t SET a = 2;
+    UPDATE app.t SET b = 2;
+    ALTER TABLE app.t RENAME COLUMN b TO c;
+    UPDATE app.t SET c = 3;
+    SELECT a, c FROM app.t;
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 't_skip';
+}
+expect {
+    2|1
+    CREATE TRIGGER t_skip BEFORE UPDATE OF c ON app.t FOR EACH ROW EXECUTE FUNCTION skip_row()
+}
+
+# The row that the function returns decides as in an UPDATE trigger.
+test update-of-trigger-returns-old {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET a = 2, b = 2;
+    UPDATE t SET a = 3;
+    SELECT a, b FROM t;
+}
+expect {
+    3|1
+}
+
+# A quoted name keeps its case, so "A" is not the column a.
+test update-of-quoted-column {
+    CREATE TABLE t ("A" int, a int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF "A" ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2;
+    UPDATE t SET "A" = 2;
+    SELECT "A", a FROM t;
+}
+expect {
+    1|2
+}
+
+test update-of-quoted-name-of-lowercase-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF "A" ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "A" of relation "t" does not exist
+}
+
+# A system column is not a column of the list.
+test update-of-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF ctid ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "ctid" of relation "t" does not exist
+}
+
+test update-of-column-twice {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF a, b, a ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
+}
+
+# PostgreSQL checks the names of the list in their order.
+test update-of-missing-column-before-repeated-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF a, nosuch, a ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+# PostgreSQL checks the name of the trigger before the columns.
+test update-of-missing-column-after-trigger-name {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    CREATE TRIGGER t_keep BEFORE UPDATE OF nosuch ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42710
+expect error {
+    trigger "t_keep" for relation "t" already exists
 }
 
 # WHEN
@@ -1151,7 +1292,6 @@ expect {
     0
 }
 
-@compat-gap "syntax:alter-table"
 test renamed-column-stays-in-update-of {
     CREATE TABLE t (a int, b int);
     INSERT INTO t VALUES (1, 1);
@@ -1165,11 +1305,51 @@ test renamed-column-stays-in-update-of {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The trigger stays with its column, not with the old name of the column.
+test update-of-follows-renamed-column {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME COLUMN b TO c;
+    ALTER TABLE t ADD COLUMN b int;
+    UPDATE t SET b = 2;
+    UPDATE t SET c = 2;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|2|1
 }
 
-@compat-gap "syntax:alter-table"
+test renamed-other-column-keeps-update-of {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME COLUMN a TO z;
+    UPDATE t SET z = 2;
+    UPDATE t SET b = 2;
+    SELECT z, b FROM t;
+}
+expect {
+    2|1
+}
+
+test renamed-table-keeps-update-of {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME TO u;
+    UPDATE u SET a = 2;
+    UPDATE u SET b = 2;
+    SELECT a, b FROM u;
+}
+expect {
+    2|1
+}
+
 test drop-column-of-update-of {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -1180,8 +1360,68 @@ test drop-column-of-update-of {
 expect error {
     cannot drop column b of table t because other objects depend on it
 }
+
+@compat-gap "syntax:alter-table"
+test drop-column-cascade-drops-update-of-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    ALTER TABLE t DROP COLUMN b CASCADE;
+    SELECT count(*) FROM pg_trigger WHERE tgname = 't_keep';
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    0
+    0
+}
 @sqlstate 0A000
 expect @tursopg error {
+    ALTER TABLE DROP COLUMN CASCADE is not supported
+}
+
+# The other columns keep their numbers, so the trigger keeps its column.
+test drop-other-column-keeps-update-of {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t DROP COLUMN a;
+    UPDATE t SET b = 2;
+    UPDATE t SET c = 2;
+    SELECT b, c FROM t;
+}
+expect {
+    2|1
+}
+
+# The trigger depends on a column of the table, but DROP TABLE drops it with
+# its rows of pg_depend, because it goes away with its table.
+test drop-table-with-update-of-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    DROP TABLE t;
+    SELECT count(*) FROM pg_trigger WHERE tgname = 't_keep';
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    0
+    0
+}
+
+test alter-type-of-update-of-column {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    ALTER TABLE t ALTER COLUMN b TYPE bigint;
+}
+@sqlstate 0A000
+expect error {
+    cannot alter type of a column used in a trigger definition
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE \.\.\. ALTER COLUMN \.\.\. TYPE is not supported
 }
 
 @compat-gap "syntax:alter-table"

@@ -554,6 +554,10 @@ impl ClassCatalog {
             if table.reltriggers.get(&name).is_some() {
                 return Err(corrupt("which has another trigger of the name"));
             }
+            let has_column = |number: &AttrNumber| table.columns.position(*number).is_some();
+            if !data.columns.iter().all(has_column) {
+                return Err(corrupt("which does not have a column of its UPDATE OF"));
+            }
             let table_name = table.engine_name.clone().unwrap_or_default();
             table.reltriggers.push(name, event, data, &table_name);
         }
@@ -2426,7 +2430,8 @@ fn emit_dropped_column_privileges(
 /// in its row, and the schema state has them under the new name. A column
 /// that keeps its name changes no row. The row of an owned sequence in
 /// pg_depend has the number of the column that owns it, which a new name
-/// does not change.
+/// does not change. The rows of a trigger of `UPDATE OF` in pg_trigger and
+/// pg_depend also have the numbers of its columns.
 fn rename_column_in_class_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,

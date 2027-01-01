@@ -197,6 +197,17 @@ impl CatalogLookup for ConnectionSession<'_> {
             })
     }
 
+    // The names of the columns of a table are in the schema of the engine.
+    fn get_attname(&self, relid: Oid, attnum: i16) -> Result<Option<String>> {
+        let schema = self.connection.current_schema();
+        let class = crate::classes::class_catalog(&schema)
+            .and_then(|classes| classes.get_by_oid(i64::from(relid)));
+        let number = crate::attributes::AttrNumber::from_stored(i64::from(attnum));
+        Ok(class.zip(number).and_then(|(class, number)| {
+            crate::depends::column_name(self.connection, class, number)
+        }))
+    }
+
     fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
         self.state.record_type_attributes(typmod)
     }

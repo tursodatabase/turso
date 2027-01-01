@@ -95,6 +95,59 @@ expect {
     0
 }
 
+# tgattr has the numbers of the columns of UPDATE OF, in the order of the
+# statement. The trigger depends on each of these columns. DROP TRIGGER
+# deletes these rows.
+test pg-trigger-tgattr-and-pg-depend-of-update-of {
+    CREATE TABLE t (a int, b int, c int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF c, a ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SELECT tgname, tgtype, tgattr FROM pg_trigger WHERE NOT tgisinternal;
+    SELECT refclassid::regclass, refobjsubid, deptype
+    FROM pg_depend WHERE classid = 'pg_trigger'::regclass ORDER BY refclassid, refobjsubid;
+    DROP TRIGGER tr ON t;
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    tr|19|3 1
+    pg_proc|0|n
+    pg_class|0|a
+    pg_class|1|n
+    pg_class|3|n
+    0
+}
+
+# pg_get_triggerdef names the columns of UPDATE OF with their names now, and
+# quotes a name as PostgreSQL quotes an identifier. A generated column is a
+# column of the list, as the others.
+test pg-get-triggerdef-of-update-of {
+    CREATE TABLE t (a int, "B" int, "select" int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF "select", a, "B" ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER tr_g BEFORE UPDATE OF g ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname;
+    ALTER TABLE t RENAME COLUMN a TO "Z z";
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr BEFORE UPDATE OF "select", a, "B" ON public.t FOR EACH ROW EXECUTE FUNCTION f()
+    CREATE TRIGGER tr_g BEFORE UPDATE OF g ON public.t FOR EACH ROW EXECUTE FUNCTION f()
+    CREATE TRIGGER tr BEFORE UPDATE OF "select", "Z z", "B" ON t FOR EACH ROW EXECUTE FUNCTION f()
+}
+
+# A dropped column keeps its number, so pg_get_triggerdef finds the column of
+# the list after the drop of a column before it.
+test pg-get-triggerdef-of-update-of-after-drop-column {
+    CREATE TABLE t (a int, b int, c int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION f();
+    ALTER TABLE t DROP COLUMN a;
+    SELECT tgattr, pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    3|CREATE TRIGGER tr BEFORE UPDATE OF c ON public.t FOR EACH ROW EXECUTE FUNCTION f()
+}
+
 # A trigger keeps its table when the table gets a new name, and its function
 # when the search path finds another function of the name first. Then
 # pg_get_triggerdef names the function with its schema.
