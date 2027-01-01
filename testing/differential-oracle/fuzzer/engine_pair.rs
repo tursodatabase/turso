@@ -125,6 +125,11 @@ impl EnginePair {
         )?;
         let turso = turso_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         let sqlite = rusqlite::Connection::open_in_memory()?;
+        // The SQLite of rusqlite enforces foreign keys from the start, and
+        // Turso and sqlite3 do not. With them off here, a script shows a
+        // foreign key difference only with its own `PRAGMA foreign_keys=ON`,
+        // so the shrinker cannot delete that line.
+        sqlite.execute_batch(FOREIGN_KEYS_OFF)?;
         Ok(Self {
             turso,
             sqlite,
@@ -1032,6 +1037,10 @@ fn push_candidate(cand: &Stmt, original: &str, seen: &mut HashSet<String>, out: 
         out.push(rendered);
     }
 }
+
+/// The statement that turns foreign keys off in SQLite, where the build of
+/// rusqlite has them on from the start.
+pub(crate) const FOREIGN_KEYS_OFF: &str = "PRAGMA foreign_keys=OFF";
 
 #[cfg(test)]
 mod tests {

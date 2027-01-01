@@ -27,7 +27,7 @@ use sql_gen::{AvoidedGaps, KnownGap};
 use turso_core::Database;
 
 use crate::divergence::{Divergence, Failure, error_class};
-use crate::engine_pair::Checks;
+use crate::engine_pair::{Checks, FOREIGN_KEYS_OFF};
 use crate::findings::{Findings, KnownFailures, Origin};
 use crate::fk_coverage::{FkCoverage, check_required_shapes};
 use crate::generate::{
@@ -552,6 +552,12 @@ impl Fuzzer {
 
         if config.foreign_keys {
             Self::enable_foreign_keys(&turso_conn, &sqlite_conn)?;
+        } else {
+            // The SQLite of rusqlite has foreign keys on from the start and
+            // Turso has them off. Both engines of a run start alike.
+            sqlite_conn
+                .execute(FOREIGN_KEYS_OFF, [])
+                .context("Failed to turn foreign keys off on SQLite")?;
         }
 
         Ok(Self {

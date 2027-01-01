@@ -343,6 +343,30 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_key_is_not_enforced_without_the_pragma_of_the_script() {
+        // sqlite3 and Turso both accept this row, because no statement turns
+        // foreign keys on.
+        let orphan = "CREATE TABLE p(a PRIMARY KEY);\nCREATE TABLE c(x REFERENCES p(a));\n\
+                      INSERT INTO c VALUES (1);\n";
+        let mut lab = SqliteLab::for_flags(false, true, true);
+        assert!(lab.failure(&Repro::from_script(orphan).unwrap()).is_none());
+
+        // SQLite compares the integer with the REAL of the parent key
+        // exactly and refuses the UPDATE. Turso accepts it.
+        let script = "PRAGMA foreign_keys=ON;\n\
+                      CREATE TABLE r(b REAL UNIQUE, d INTEGER REFERENCES r(b));\n\
+                      INSERT INTO r VALUES (9007199254740992.0, NULL);\n\
+                      UPDATE r SET d = 9007199254740993;\n";
+        if lab.failure(&Repro::from_script(script).unwrap()).is_none() {
+            // The engines agree: the difference that this test needs is gone.
+            return;
+        }
+        let shrunk = sqlite_shrink(script);
+        assert_eq!(shrunk.repro.setup[0], "PRAGMA foreign_keys=ON");
+        assert!(shrunk.repro.script().contains("9007199254740993"));
+    }
+
+    #[test]
     fn a_script_whose_engines_differ_before_the_last_statement_shows_no_failure() {
         // The first SELECT leaves nothing behind, but the setup must run
         // with the same outcome on both engines.
