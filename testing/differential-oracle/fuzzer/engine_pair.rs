@@ -269,25 +269,53 @@ impl EnginePair {
             }
             OracleResult::Pass | OracleResult::PassWithUnnestingInvariant => {}
         }
-        if self.turso.foreign_keys_enabled() {
-            if let Some(diff) =
-                foreign_key_violations_differ(&self.turso, &self.sqlite, checks.rowids)
-            {
-                return Some(Failure::new(Divergence::ForeignKeys, diff));
-            }
+        let state = StateChecks {
+            foreign_keys: self.turso.foreign_keys_enabled().then_some(checks.rowids),
+            integrity: checks.integrity && self.turso.get_auto_commit(),
+            schemas: Some(self.keys()),
+        };
+        check_state(&self.turso, &self.sqlite, state).err()
+    }
+}
+
+/// The checks of the state of the engines after a statement that the
+/// oracle passed. A run and a replay choose which of them a statement needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateChecks {
+    /// Compare the rows of `PRAGMA foreign_key_check`, with or without the
+    /// hidden rowids.
+    pub(crate) foreign_keys: Option<HiddenRowids>,
+    /// Run `PRAGMA integrity_check` on both engines.
+    pub(crate) integrity: bool,
+    /// Compare the schemas, with or without the keys of the tables.
+    pub(crate) schemas: Option<Keys>,
+}
+
+/// Run `checks` on the engines. A run and a replay both call this function,
+/// so a state that fails two checks gets the same kind of failure in both,
+/// and a check that is added here runs in both. Returns the schema when
+/// `checks` compares the schemas.
+pub(crate) fn check_state(
+    turso: &Arc<turso_core::Connection>,
+    sqlite: &rusqlite::Connection,
+    checks: StateChecks,
+) -> Result<Option<sql_gen::Schema>, Failure> {
+    if let Some(rowids) = checks.foreign_keys {
+        if let Some(diff) = foreign_key_violations_differ(turso, sqlite, rowids) {
+            return Err(Failure::new(Divergence::ForeignKeys, diff));
         }
-        // The integrity check comes before the schemas, as in the run. A
-        // statement that fails both checks then gets the kind of failure
-        // that the run gave it.
-        if checks.integrity && self.turso.get_auto_commit() {
-            if let Some(reason) = integrity_check_failure(&self.turso, &self.sqlite) {
-                return Some(Failure::new(Divergence::Integrity, reason));
-            }
+    }
+    if checks.integrity {
+        if let Some(reason) = integrity_check_failure(turso, sqlite) {
+            return Err(Failure::new(Divergence::Integrity, reason));
         }
-        if let Err(error) = verify_schemas(&self.turso, &self.sqlite, self.keys()) {
-            return Some(Failure::new(Divergence::Schema, format!("{error:#}")));
-        }
-        None
+    }
+    let Some(keys) = checks.schemas else {
+        return Ok(None);
+    };
+    match verify_schemas(turso, sqlite, keys) {
+        Ok(schema) => Ok(Some(schema)),
+        Err(error) => Err(Failure::new(Divergence::Schema, format!("{error:#}"))),
     }
 }
 

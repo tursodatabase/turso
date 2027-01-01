@@ -27,7 +27,7 @@ use sql_gen::{AvoidedGaps, KnownGap};
 use turso_core::Database;
 
 use crate::divergence::{Divergence, Failure, error_class};
-use crate::engine_pair::{Checks, FOREIGN_KEYS_OFF};
+use crate::engine_pair::{Checks, FOREIGN_KEYS_OFF, StateChecks, check_state};
 use crate::findings::{Findings, KnownFailures, Origin};
 use crate::fk_coverage::{FkCoverage, check_required_shapes};
 use crate::generate::{
@@ -38,8 +38,7 @@ use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
     DifferentialOracle, HiddenRowids, OracleResult, QueryResult, check_differential,
-    foreign_key_violations_differ, integrity_check_failure, table_snapshot_failure,
-    transaction_ended,
+    integrity_check_failure, table_snapshot_failure, transaction_ended,
 };
 use crate::schema::{Keys, SchemaIntrospector, TextRows, verify_schemas};
 use crate::shrinker::Repro;
@@ -787,7 +786,7 @@ impl Fuzzer {
         let checks = Checks {
             rowids: self.hidden_rowids(),
             reexecution: self.config.reexecution_check,
-            integrity: self.config.integrity_check && !self.config.mvcc,
+            integrity: self.checks_integrity(),
         };
         let mut lab = SqliteLab::new(checks, self.config.mvcc, stmt.check_unnesting_invariant);
         let finding = stats.findings.record(
@@ -1233,53 +1232,36 @@ impl Fuzzer {
                 fk_coverage.record(&schema, stmt.written_table.as_deref());
             }
 
-            if self.config.foreign_keys {
-                if let Some(diff) = foreign_key_violations_differ(
-                    &self.turso_conn,
-                    &self.sqlite_conn,
-                    self.hidden_rowids(),
-                ) {
-                    let failure = Failure::new(
-                        Divergence::ForeignKeys,
-                        format!(
-                            "PRAGMA foreign_key_check differs after statement {i}:\n  SQL: {}\n{diff}",
-                            stmt.sql
-                        ),
+            let rollback_ended_transaction = transaction_ended(&self.turso_conn, in_transaction);
+            unchecked_write |= stmt.is_ddl || stmt.mutates_data || rollback_ended_transaction;
+            // The integrity check of a write waits for the end of its
+            // transaction.
+            let integrity = unchecked_write && self.turso_conn.get_auto_commit();
+            let state = StateChecks {
+                foreign_keys: self.config.foreign_keys.then(|| self.hidden_rowids()),
+                integrity: integrity && self.checks_integrity(),
+                schemas: (stmt.is_ddl || rollback_ended_transaction).then(|| self.schema_keys()),
+            };
+            match check_state(&self.turso_conn, &self.sqlite_conn, state) {
+                Ok(checked_schema) => {
+                    unchecked_write &= !integrity;
+                    if let Some(checked_schema) = checked_schema {
+                        schema = checked_schema;
+                        tracing::debug!(
+                            "Schema updated after DDL: {} tables, {} indexes",
+                            schema.tables.len(),
+                            schema.indexes.len()
+                        );
+                    }
+                }
+                Err(mut failure) => {
+                    failure.reason = format!(
+                        "The state of the engines differs after statement {i}:\n  SQL: {}\n{}",
+                        stmt.sql, failure.reason
                     );
                     self.record_failure(stats, executed_sql, &schema, &stmt, &failure, true);
                     return Err(EnginesDiverged.into());
                 }
-            }
-
-            let rollback_ended_transaction = transaction_ended(&self.turso_conn, in_transaction);
-            unchecked_write |= stmt.is_ddl || stmt.mutates_data || rollback_ended_transaction;
-            if unchecked_write && self.turso_conn.get_auto_commit() {
-                unchecked_write = false;
-                if let Some(failure) = self.integrity_failure(&format!("statement {i}")) {
-                    self.record_failure(stats, executed_sql, &schema, &stmt, &failure, true);
-                    return Err(EnginesDiverged.into());
-                }
-            }
-            if stmt.is_ddl || rollback_ended_transaction {
-                schema = match self.introspect_and_verify_schemas() {
-                    Ok(schema) => schema,
-                    Err(e) => {
-                        let failure = Failure::new(
-                            Divergence::Schema,
-                            format!(
-                                "Schema mismatch after DDL statement {i} ({}): {e:#}",
-                                stmt.sql
-                            ),
-                        );
-                        self.record_failure(stats, executed_sql, &schema, &stmt, &failure, true);
-                        return Err(EnginesDiverged.into());
-                    }
-                };
-                tracing::debug!(
-                    "Schema updated after DDL: {} tables, {} indexes",
-                    schema.tables.len(),
-                    schema.indexes.len()
-                );
             }
         }
 
@@ -1305,7 +1287,7 @@ impl Fuzzer {
     /// when either reports corruption. `after` names the statement the check
     /// follows, for the failure message.
     fn integrity_failure(&self, after: &str) -> Option<Failure> {
-        if !self.config.integrity_check || self.config.mvcc {
+        if !self.checks_integrity() {
             return None;
         }
         tracing::debug!("Running integrity check after {after}");
@@ -1315,6 +1297,12 @@ impl Fuzzer {
                 format!("integrity check after {after}: {reason}"),
             )
         })
+    }
+
+    /// Whether the run checks the integrity of the databases. Turso has no
+    /// integrity check in MVCC mode.
+    fn checks_integrity(&self) -> bool {
+        self.config.integrity_check && !self.config.mvcc
     }
 
     /// Introspect schemas from both databases and verify they match.
