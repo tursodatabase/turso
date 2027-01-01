@@ -846,6 +846,10 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
     /// on the index that a plan uses, so this estimate uses the same
     /// knowledge for each plan.
     fn constraint_selectivity(&self, table: usize, constraint: &Constraint) -> f64 {
+        // The statistics of the column have the rows of each value.
+        if constraint.from_column_stats {
+            return constraint.selectivity;
+        }
         let of_one_value = |selectivity: f64| {
             self.selectivity_of_first_key_column(table, constraint)
                 .map_or(selectivity, |of_key| of_key.min(selectivity))

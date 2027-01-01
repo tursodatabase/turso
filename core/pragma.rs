@@ -46,6 +46,10 @@ pub(crate) fn pragma_for(pragma: &PragmaName) -> Pragma {
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["analyze_options"],
         ),
+        OptimizerOptions => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+            &["optimizer_options"],
+        ),
         ColumnStats => Pragma::new(
             PragmaFlags::NeedSchema | PragmaFlags::Result1 | PragmaFlags::SchemaOpt,
             &[

@@ -299,7 +299,10 @@ fn not_in_subquery_counts_the_values_of_the_subquery_column(
     Ok(())
 }
 
-fn explain_query_plan(conn: &Arc<Connection>, query: &str) -> anyhow::Result<serde_json::Value> {
+pub(super) fn explain_query_plan(
+    conn: &Arc<Connection>,
+    query: &str,
+) -> anyhow::Result<serde_json::Value> {
     let rows = limbo_exec_rows(conn, &format!("EXPLAIN QUERY PLAN FORMAT=JSON {query}"));
     let Value::Text(plan) = &rows[0][0] else {
         panic!("query plan must be text");

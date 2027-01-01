@@ -620,6 +620,7 @@ pub(crate) enum CompiledSetting {
     TriggersEnabled,
     WritesStoredValues,
     AnalyzeColumnStatsFullScan,
+    OptimizerIgnoreColumnStats,
 }
 
 /// An option of a pragma that holds a list of option names, such as
@@ -748,6 +749,9 @@ pub struct Connection {
     /// on, ANALYZE also reads each row of each table and collects the
     /// statistics of each column.
     analyze_column_stats_full_scan: CompiledFlag,
+    /// The option `ignore_column_stats` of PRAGMA optimizer_options: when
+    /// on, the optimizer does not use the statistics of columns.
+    optimizer_ignore_column_stats: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
     count_changes: CompiledFlag,
@@ -1054,6 +1058,7 @@ impl Connection {
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: CompiledFlag::new(false),
             analyze_column_stats_full_scan: CompiledFlag::new(false),
+            optimizer_ignore_column_stats: CompiledFlag::new(false),
             count_changes: CompiledFlag::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
             dqs_dml: CompiledFlag::new(true),
@@ -4286,6 +4291,7 @@ impl Connection {
             CompiledSetting::TriggersEnabled => &self.triggers_enabled,
             CompiledSetting::WritesStoredValues => &self.writes_stored_values,
             CompiledSetting::AnalyzeColumnStatsFullScan => &self.analyze_column_stats_full_scan,
+            CompiledSetting::OptimizerIgnoreColumnStats => &self.optimizer_ignore_column_stats,
         }
     }
 

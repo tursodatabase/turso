@@ -25,6 +25,7 @@ use crate::storage::sqlite3_ondisk::CacheSize;
 use crate::storage::wal::CheckpointMode;
 use crate::translate::analyze::AnalyzeOption;
 use crate::translate::emitter::{Resolver, TransactionMode};
+use crate::translate::optimizer::OptimizerOption;
 use crate::translate::plan::BitSet;
 use crate::util::{
     normalize_ident, parse_signed_number, parse_string, IOExt as _,
@@ -725,6 +726,11 @@ fn update_pragma(
         }
         PragmaName::AnalyzeOptions => {
             let options = AnalyzeOption::parse_list(&pragma_value_text(&value))?;
+            connection.set_listed_options(program, &options);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::OptimizerOptions => {
+            let options = OptimizerOption::parse_list(&pragma_value_text(&value))?;
             connection.set_listed_options(program, &options);
             Ok(TransactionMode::None)
         }
@@ -1819,6 +1825,10 @@ fn query_pragma(
         }
         PragmaName::AnalyzeOptions => {
             emit_listed_options::<AnalyzeOption>(&connection, program, pragma);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::OptimizerOptions => {
+            emit_listed_options::<OptimizerOption>(&connection, program, pragma);
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {

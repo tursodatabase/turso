@@ -243,7 +243,7 @@ pub(crate) fn eval_constant_default_value(expr: &ast::Expr) -> Result<Value> {
     }
 }
 
-fn apply_affinity_to_value(value: &mut Value, affinity: Affinity) {
+pub(super) fn apply_affinity_to_value(value: &mut Value, affinity: Affinity) {
     if let Some(converted) = affinity.convert(value) {
         *value = match converted {
             Either::Left(ValueRef::Numeric(numeric)) => Value::from(numeric),

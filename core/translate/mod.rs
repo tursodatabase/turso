@@ -473,6 +473,8 @@ fn new_resolver<'a>(
         resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
+    resolver.ignore_column_stats =
+        connection.listed_option(optimizer::OptimizerOption::IgnoreColumnStats);
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
