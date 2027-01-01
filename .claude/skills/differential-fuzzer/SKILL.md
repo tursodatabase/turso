@@ -131,10 +131,15 @@ does the same check before its first statement. The check replays each file
 in the mode of its `-- mode:` line with every check on, so flags such as
 `--mvcc` or `--no-integrity-check` do not change its result. A file
 without a `-- mode:` line also makes the same failure known in a `--mvcc`
-run. A file with `-- mode: mvcc` is for a failure that only MVCC mode has. When the check fails, the
-fix landed: delete the file and close the issue. On main, CI files one
+run. A file with `-- mode: mvcc` is for a failure that only MVCC mode has. When the check says
+that the script does not fail any more, the fix landed: delete the file and
+close the issue. When it says that a statement before the last one does not
+run alike on both engines, the script says nothing about the bug: write it
+again without that statement. On main, CI files one
 issue per id that has no open issue (`scripts/fuzzer-issues.sh`). An id
-whose issue was closed as "not planned" gets no new issue. The failures of
+whose issue was closed as "not planned" gets no new issue. A finding whose
+script contains the script of another new finding of the run gets no issue
+of its own: the issue of that finding names it. The failures of
 a run that are not fully shrunk go into one issue together.
 
 ## Foreign Key Mode

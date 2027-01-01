@@ -15,6 +15,9 @@
 # - An id whose issue was closed as "not planned" gets no issue: a person
 #   decided that the difference is accepted.
 # - An id whose issue was closed as completed gets a new issue: the bug is back.
+# - An entry whose script contains the script of another entry of the run
+#   (`contains` in findings.json) gets no issue: the issue of that entry
+#   names it.
 #
 # The id of a failure that the fuzzer had no time to shrink names the
 # statement of that run only, so the next run gives another id for the same
@@ -41,7 +44,7 @@ max_title=240
 
 main() {
   local findings="$output_dir/findings.json"
-  local count=0 new=0 index id
+  local count=0 new=0 index id contained
   if [ -s "$findings" ]; then
     count=$(jq length "$findings")
     new=$(jq '[.[] | select(.known == null)] | length' "$findings")
@@ -59,6 +62,14 @@ main() {
     fi
     if [ "$(jq -r ".[$index].shrunk" "$findings")" != complete ]; then
       not_shrunk+=("$index")
+      continue
+    fi
+    # The script of this finding contains the script of another finding of
+    # the run, so it shows that failure again. The issue of that failure
+    # names it.
+    contained=$(jq -r ".[$index].contains // [] | join(\", \")" "$findings")
+    if [ -n "$contained" ]; then
+      echo "$id is a result of $contained: it gets no issue of its own"
       continue
     fi
     if has_issue "$id"; then
@@ -128,11 +139,15 @@ title_of() {
 }
 
 body_of() {
-  local findings=$1 index=$2 id script
+  local findings=$1 index=$2 id script results
   id=$(jq -r ".[$index].id" "$findings")
   script="$output_dir/findings/$id.sql"
+  results=$(jq -r --arg id "$id" '[.[] | select((.contains // []) | index($id)) | .id] | join(", ")' "$findings")
   {
     printf 'The engines differ on the last statement of this script.\n\n```sql\n%s\n```\n\n' "$(head -c "$max_body" "$script")"
+    if [ -n "$results" ]; then
+      printf 'The run also found %s. Their scripts contain this one, so they have no issue of their own. They are in the artifact of the run, in `findings/<id>.sql`.\n\n' "$results"
+    fi
     printf 'Found in %s, in statement %s of:\n\n```\n%s\n```\n\n' \
       "$run_url" "$(jq -r ".[$index].origin.statement" "$findings")" "$reproduce"
     printf 'To run the script again: save it as `%s.sql`, then\n\n```\ncargo run -p differential-fuzzer --bin differential_fuzzer -- shrink %s.sql\n```\n' \
