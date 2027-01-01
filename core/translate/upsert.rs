@@ -38,10 +38,7 @@ use crate::translate::trigger_exec::{
     FiringTriggers, UpdatedColumns,
 };
 use crate::translate::typing::TyperHandle;
-use crate::translate::update::{
-    bind_set_expr, rowid_name_column_index, set_row_subqueries_read_changed_rows, set_row_subquery,
-    split_update_set_values,
-};
+use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
@@ -370,6 +367,14 @@ impl BoundDoUpdate {
                 .map(|(column, value)| (*column, value.as_ref())),
             &self.subqueries,
         )?;
+        // Every value of DO UPDATE is computed when its row is written.
+        before_statement.refuse_shared_reads_of_changed_columns(
+            self.assignments
+                .iter()
+                .map(|(column, value)| (*column, value.as_ref())),
+            &self.subqueries,
+            &self.tables.joined_tables()[0],
+        )?;
         before_statement.read_copies(&mut self.subqueries, program, resolver)?;
         before_statement.read_copies(&mut self.returning.subqueries, program, resolver)
     }
@@ -491,7 +496,6 @@ pub(super) fn bind_do_update(
         completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
-    let mut row_subqueries = Vec::new();
     for set in sets.iter_mut() {
         bind_set_expr(&mut set.expr, &mut |expr| {
             bind_names_and_subqueries(
@@ -503,28 +507,10 @@ pub(super) fn bind_do_update(
                 connection,
             )
         })?;
-        row_subqueries.extend(set_row_subquery(set));
         resolver
             .typing
             .assign_set_values(set, &tables, &*resolver.catalog.dialect)?;
     }
-    resolver
-        .catalog
-        .dialect
-        .checks()
-        .check_set_row_subquery(&|| {
-            set_row_subqueries_read_changed_rows(
-                query
-                    .subqueries
-                    .borrow()
-                    .iter()
-                    .filter(|s| row_subqueries.contains(&s.internal_id)),
-                &tables.joined_tables()[0],
-                sets,
-                false,
-                resolver,
-            )
-        })?;
     // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
         completion: crate::translate::expr::FinishMode::Place(

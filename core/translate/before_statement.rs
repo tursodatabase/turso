@@ -24,6 +24,7 @@ use crate::{
     schema::{FromClauseSubquery, ResolvedFkRef, Table},
     translate::{
         emitter::{Resolver, TranslateCtx},
+        expr::for_each_outer_read,
         plan::{
             plan_has_outer_scope_dependency, ColumnMask, JoinedTable, NameSource,
             NonFromClauseSubquery, Operation, OutputColumnNames, Plan, QueryDestination,
@@ -158,8 +159,67 @@ impl TablesBeforeStatement {
     /// action of one row can change a later row before that row is written. A
     /// value that was computed before the action, as in `SET up = up`, would
     /// then undo the change.
-    pub(super) fn columns_set_at_the_write(&self) -> &ColumnMask {
-        &self.updated_by_actions
+    ///
+    /// A subquery runs at one of the two times, so the other columns of its
+    /// `SET (up, a) = (SELECT ..)` are computed at the write too.
+    pub(super) fn columns_set_at_the_write<'a>(
+        &self,
+        assignments: impl Iterator<Item = (usize, &'a Expr)> + Clone,
+        subqueries: &[NonFromClauseSubquery],
+        target: &JoinedTable,
+    ) -> Result<ColumnMask> {
+        let mut columns = self.updated_by_actions.clone();
+        let at_the_write: Vec<_> = subqueries
+            .iter()
+            .filter(|subquery| {
+                assignments.clone().any(|(column, value)| {
+                    self.updated_by_actions.get(column)
+                        && expr_reads_subquery(value, &[subquery.internal_id])
+                })
+            })
+            .collect();
+        self.refuse_shared_reads_of_changed_columns(
+            assignments.clone(),
+            at_the_write.iter().copied(),
+            target,
+        )?;
+        let ids: Vec<_> = at_the_write.iter().map(|query| query.internal_id).collect();
+        for (column, value) in assignments {
+            if expr_reads_subquery(value, &ids) {
+                columns.set(column)?;
+            }
+        }
+        Ok(columns)
+    }
+
+    /// Refuses a `SET (a, b) = (SELECT ..)` in `assignments` whose subquery runs
+    /// at the write and reads a column of `target` that a foreign key action of
+    /// an earlier row can change. PostgreSQL reads the old value. Example, where
+    /// `up` refers to `t (id)` with ON UPDATE CASCADE:
+    /// `INSERT .. ON CONFLICT (id) DO UPDATE SET (id, a) = (SELECT t.id + 10, t.up)`.
+    ///
+    /// FIXME(pg-ri-triggers): a queue of the actions, which runs after the last
+    /// write of the statement, replaces this.
+    pub(super) fn refuse_shared_reads_of_changed_columns<'a, 'q>(
+        &self,
+        assignments: impl Iterator<Item = (usize, &'a Expr)> + Clone,
+        subqueries: impl IntoIterator<Item = &'q NonFromClauseSubquery>,
+        target: &JoinedTable,
+    ) -> Result<()> {
+        for subquery in subqueries {
+            let readers = assignments
+                .clone()
+                .filter(|(_, value)| expr_reads_subquery(value, &[subquery.internal_id]))
+                .count();
+            if readers > 1 && self.changes_outer_columns_of(subquery, target)? {
+                return Err(LimboError::NotSupported(
+                    "SET of several columns to a subquery that reads a foreign key column that \
+                     the statement changes is not supported"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses the SET `assignments` if a subquery can give the old key of a row
@@ -208,7 +268,7 @@ impl TablesBeforeStatement {
     }
 
     /// Whether one of `subqueries` reads a table that the statement can change.
-    pub(super) fn is_read_by(&self, subqueries: &[NonFromClauseSubquery]) -> bool {
+    fn is_read_by(&self, subqueries: &[NonFromClauseSubquery]) -> bool {
         subqueries.iter().any(|subquery| {
             self.has_trigger
                 || self
@@ -216,6 +276,51 @@ impl TablesBeforeStatement {
                     .iter()
                     .any(|(namespace, name)| subquery.reads_table(*namespace, name))
         })
+    }
+
+    /// Whether one of `subqueries` gives another value when it runs after the
+    /// first write: it reads a table that the statement can change, or a column
+    /// of the updated row of `target` that a foreign key action can change.
+    pub(super) fn changes_reads_of(
+        &self,
+        subqueries: &[NonFromClauseSubquery],
+        target: &JoinedTable,
+    ) -> Result<bool> {
+        if self.is_read_by(subqueries) {
+            return Ok(true);
+        }
+        for subquery in subqueries {
+            if self.changes_outer_columns_of(subquery, target)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the bound `subquery` reads a column of the updated row of
+    /// `target` that a foreign key action can change, or a generated column,
+    /// whose value can depend on such a column.
+    fn changes_outer_columns_of(
+        &self,
+        subquery: &NonFromClauseSubquery,
+        target: &JoinedTable,
+    ) -> Result<bool> {
+        if self.updated_by_actions.is_empty() {
+            return Ok(false);
+        }
+        let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+            unreachable!("a bound subquery has a plan");
+        };
+        let mut reads = false;
+        for_each_outer_read(plan, &mut |outer| {
+            reads |= outer.internal_id == target.internal_id
+                && outer.col_used_mask.iter().any(|column| {
+                    self.updated_by_actions.get(column)
+                        || target.table.columns()[column].is_generated()
+                });
+            Ok(())
+        })?;
+        Ok(reads)
     }
 
     /// Makes the bound `subqueries` read copies of the tables that the

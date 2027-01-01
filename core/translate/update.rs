@@ -7,21 +7,19 @@ use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, TriggerTime};
-use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
+use crate::namespace::NamespaceRef;
+use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
 use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_names_and_subqueries, for_each_outer_read, BindScope, QueryBindContext,
-};
+use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
-use crate::translate::plan::{ColumnMask, Operation, SubqueryState};
+use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
     bail_error, bail_parse_error,
-    schema::{Schema, Table},
+    schema::Table,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
 };
@@ -459,28 +457,29 @@ fn prepare_update_plan(
     let mut set_at_the_write = ColumnMask::default();
     let mut queries_at_the_write = vec![];
     if let Some(before_statement) = &before_statement {
-        if !is_update_from && before_statement.is_read_by(&set_queries) {
+        if !is_update_from && before_statement.changes_reads_of(&set_queries, target)? {
             before_statement.refuse_old_keys(
                 assignments
                     .iter()
                     .map(|set| (set.column_index, set.expr.as_ref())),
                 &set_queries,
             )?;
-            set_at_the_write = before_statement.columns_set_at_the_write().clone();
-            let is_read_by = |query: &NonFromClauseSubquery, at_the_write: bool| {
-                assignments.iter().any(|set| {
-                    set_at_the_write.get(set.column_index) == at_the_write
-                        && expr_reads_subquery(&set.expr, &[query.internal_id])
-                })
-            };
+            set_at_the_write = before_statement.columns_set_at_the_write(
+                assignments
+                    .iter()
+                    .map(|set| (set.column_index, set.expr.as_ref())),
+                &set_queries,
+                target,
+            )?;
             queries_at_the_write = set_queries
-                .extract_if(.., |query| is_read_by(query, true))
+                .extract_if(.., |query| {
+                    assignments.iter().any(|set| {
+                        set_at_the_write.get(set.column_index)
+                            && expr_reads_subquery(&set.expr, &[query.internal_id])
+                    })
+                })
                 .collect();
-            turso_assert!(
-                !queries_at_the_write.iter().any(|query| is_read_by(query, false)),
-                "two columns read one subquery only in SET (a, b) = (SELECT ..), which the typer refuses"
-            );
-            selects_set_values = before_statement.is_read_by(&set_queries);
+            selects_set_values = before_statement.changes_reads_of(&set_queries, target)?;
         }
     }
     if selects_set_values {
@@ -777,7 +776,6 @@ fn bind_update_clauses(
                     completion: crate::translate::expr::FinishMode::ByCaller,
                     ..where_scope.in_clause(set_origin)
                 };
-                let mut row_subqueries = Vec::new();
                 for set in &mut body.sets {
                     bind_set_expr(&mut set.expr, &mut |expr| {
                         bind_names_and_subqueries(
@@ -789,32 +787,11 @@ fn bind_update_clauses(
                             connection,
                         )
                     })?;
-                    row_subqueries.extend(set_row_subquery(set));
                     resolver.typing.assign_set_values(
                         set,
                         &read_scope_tables,
                         &*resolver.catalog.dialect,
                     )?;
-                }
-                // UPDATE ... FROM computes all values before it writes the first row.
-                if !is_update_from {
-                    let subqueries = query.subqueries.borrow();
-                    let target = &read_scope_tables.joined_tables()[0];
-                    resolver
-                        .catalog
-                        .dialect
-                        .checks()
-                        .check_set_row_subquery(&|| {
-                            set_row_subqueries_read_changed_rows(
-                                subqueries
-                                    .iter()
-                                    .filter(|s| row_subqueries.contains(&s.internal_id)),
-                                target,
-                                &body.sets,
-                                true,
-                                resolver,
-                            )
-                        })?;
                 }
                 set_aggregates = query.aggregates.take();
                 set_queries = query.subqueries.take();
@@ -1098,143 +1075,6 @@ pub(super) fn assign_set_values(
     }
     *set.expr = Expr::Parenthesized(values.into_vec());
     Ok(())
-}
-
-/// The subquery of `SET (a, b) = (SELECT ...)`, whose value is bound.
-pub(super) fn set_row_subquery(set: &ast::Set) -> Option<ast::TableInternalId> {
-    let mut expr = set.expr.as_ref();
-    while let Expr::Parenthesized(exprs) = expr {
-        let [inner] = exprs.as_slice() else {
-            return None;
-        };
-        expr = inner;
-    }
-    if let Expr::SubqueryResult { subquery_id, .. } = expr {
-        return (set.col_names.len() > 1).then_some(*subquery_id);
-    }
-    None
-}
-
-/// Whether one of `subqueries`, each written as `SET (a, b) = (SELECT ...)` in `sets`, can read
-/// rows that the statement has already changed.
-/// - `first_run_is_before_first_write`: false for ON CONFLICT DO UPDATE, which runs a subquery at
-///   the first conflict, when earlier rows can already be inserted.
-///
-/// A subquery that reads no column of the updated row runs once. Another one runs for each row.
-pub(super) fn set_row_subqueries_read_changed_rows<'a>(
-    subqueries: impl Iterator<Item = &'a NonFromClauseSubquery>,
-    target: &JoinedTable,
-    sets: &[ast::Set],
-    first_run_is_before_first_write: bool,
-    resolver: &Resolver,
-) -> crate::Result<bool> {
-    let database_id = target.namespace.database_id;
-    let mut cascaded = None;
-    for subquery in subqueries {
-        let runs_for_each_row = subquery.reads_outer_row();
-        if (runs_for_each_row || !first_run_is_before_first_write)
-            && subquery.reads_table(target.namespace, target.table.name())
-        {
-            return Ok(true);
-        }
-        if !runs_for_each_row {
-            continue;
-        }
-        let cascaded = match &cascaded {
-            Some(tables) => tables,
-            None => cascaded.insert(resolver.with_schema(database_id, |schema| {
-                tables_changed_by_cascades(schema, target, sets)
-            })?),
-        };
-        for (id, table, columns) in cascaded {
-            let namespace = NamespaceRef {
-                database_id,
-                id: *id,
-            };
-            if subquery.reads_table(namespace, table.name.as_str()) {
-                return Ok(true);
-            }
-            // The key can be in the updated table itself. Then the cascade of an earlier row can
-            // change the row that the subquery gets its outer columns from.
-            // Example: `up int REFERENCES c ON UPDATE CASCADE` in
-            // `UPDATE c SET (id, a) = (SELECT c.id + 10, c.up)`.
-            if namespace == target.namespace
-                && table.name.as_str() == target.table.name()
-                && subquery_reads_columns_of(subquery, target, columns)?
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `subquery` reads one of `columns` in the updated row of `target`, or a generated column,
-/// whose value can depend on them.
-fn subquery_reads_columns_of(
-    subquery: &NonFromClauseSubquery,
-    target: &JoinedTable,
-    columns: &ColumnMask,
-) -> crate::Result<bool> {
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
-        unreachable!("the subquery of a SET item is bound and not evaluated");
-    };
-    let mut reads = false;
-    for_each_outer_read(plan, &mut |outer| {
-        reads |= outer.internal_id == target.internal_id
-            && outer.col_used_mask.iter().any(|position| {
-                columns.get(position) || target.table.columns()[position].is_generated()
-            });
-        Ok(())
-    })?;
-    Ok(reads)
-}
-
-/// The tables and columns that the ON UPDATE actions of foreign keys change when the columns of
-/// `sets` change in `target`. A changed table can start the actions of the keys that reference it.
-fn tables_changed_by_cascades(
-    schema: &Schema,
-    target: &JoinedTable,
-    sets: &[ast::Set],
-) -> crate::Result<Vec<(NamespaceId, Arc<BTreeTable>, ColumnMask)>> {
-    let Some(table) = target.table.btree() else {
-        return Ok(Vec::new());
-    };
-    let rules = target.table.ident_rules();
-    let set_columns: ColumnMask = sets
-        .iter()
-        .flat_map(|set| set.col_names.iter())
-        .filter_map(|name| target.table.get_column_by_name(&rules.key(name.as_str())))
-        .map(|(position, _)| position)
-        .try_collect()?;
-    let mut changed = Vec::new();
-    let mut followed_keys = Vec::new();
-    let mut pending = vec![(target.namespace.id, table, set_columns)];
-    while let Some((namespace, parent, columns)) = pending.pop() {
-        for key in schema.resolved_fks_referencing(namespace, parent.name.as_str())? {
-            if matches!(
-                key.fk.on_update,
-                ast::RefAct::NoAction | ast::RefAct::Restrict
-            ) || followed_keys.iter().any(|fk| Arc::ptr_eq(fk, &key.fk))
-                || !key.parent_key_may_change(&columns, &parent)?
-            {
-                continue;
-            }
-            let child_columns: ColumnMask = key
-                .columns
-                .iter()
-                .map(|column| column.child_pos)
-                .try_collect()?;
-            changed.push((
-                key.child_namespace,
-                key.child_table.clone(),
-                child_columns.clone(),
-            ));
-            pending.push((key.child_namespace, key.child_table, child_columns));
-            followed_keys.push(key.fk);
-        }
-    }
-    Ok(changed)
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.

@@ -5398,12 +5398,6 @@ impl NonFromClauseSubquery {
         }
     }
 
-    /// Whether the value of the bound subquery depends on a row of the enclosing query.
-    pub(super) fn reads_outer_row(&self) -> bool {
-        matches!(&self.state, SubqueryState::Unevaluated { plan: Some(plan) }
-            if plan_has_outer_scope_dependency(plan))
-    }
-
     /// Whether this RETURNING subquery runs again for each row that the
     /// statement writes to `target`, and not only for the first row. It does
     /// when its result can change between the rows.

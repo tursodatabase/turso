@@ -308,7 +308,6 @@ expect {
 }
 
 # In PostgreSQL the subquery reads the rows as they were before the statement.
-@compat-gap "syntax:scalar-subquery"
 @setup targets_and_sources
 test set-columns-from-other-rows-of-the-updated-table {
     UPDATE t SET (a, b) = (SELECT u.a, u.b FROM t u WHERE u.id = t.id - 1);
@@ -319,12 +318,7 @@ expect {
     2|1|a
     3|2|b
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 @setup targets_and_sources
 test set-columns-from-other-rows-read-through-a-cte-and-a-nested-subquery {
     UPDATE t SET (a, b) = (WITH w AS (SELECT * FROM t)
@@ -336,12 +330,7 @@ expect {
     2|1|n
     3|2|n
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 test set-columns-from-a-child-table-that-the-update-changes {
     CREATE TABLE p (id int PRIMARY KEY, a int, b int);
     CREATE TABLE c (pid int REFERENCES p ON UPDATE CASCADE);
@@ -354,12 +343,7 @@ expect {
     11|2|1
     12|2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 test set-columns-from-a-table-that-a-second-cascade-changes {
     CREATE TABLE p (id int PRIMARY KEY, a int, b int);
     CREATE TABLE c (id int PRIMARY KEY REFERENCES p ON UPDATE CASCADE);
@@ -374,12 +358,7 @@ expect {
     11|2|1
     12|2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 test set-columns-in-on-conflict-from-a-child-table-that-the-update-changes {
     CREATE TABLE p (id int PRIMARY KEY, a int, b int);
     CREATE TABLE c (pid int REFERENCES p ON UPDATE CASCADE);
@@ -393,12 +372,7 @@ expect {
     11|2|1
     12|2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 test set-columns-in-on-conflict-from-the-target-table {
     CREATE TABLE t (id int PRIMARY KEY, a int, b int);
     INSERT INTO t VALUES (1, 1, 1);
@@ -409,10 +383,6 @@ test set-columns-in-on-conflict-from-the-target-table {
 expect {
     1|1|1
     2|2|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
 }
 
 # These read the updated table before the first write.
@@ -478,7 +448,6 @@ expect {
 }
 
 # The UPDATE of row 1 changes `up` in row 2 through the foreign key, before the UPDATE reads row 2.
-@compat-gap "syntax:scalar-subquery"
 test set-columns-from-a-column-that-the-cascade-of-an-earlier-row-changes {
     CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
     INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0);
@@ -489,12 +458,7 @@ expect {
     11||
     12|11|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 test set-columns-from-a-generated-column-that-the-cascade-of-an-earlier-row-changes {
     CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, g int GENERATED ALWAYS AS (up + 1) STORED, a int);
     INSERT INTO t (id, up, a) VALUES (1, NULL, 0), (2, 1, 0);
@@ -504,10 +468,6 @@ test set-columns-from-a-generated-column-that-the-cascade-of-an-earlier-row-chan
 expect {
     11|||
     12|11|12|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
 }
 
 @compat-gap "syntax:scalar-subquery"
@@ -523,7 +483,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
+    SET of several columns to a subquery that reads a foreign key column that the statement changes is not supported
 }
 
 # The cascade changes `up`, and the subquery reads other columns.
@@ -553,4 +513,49 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     \.\* in a row constructor is not supported
+}
+
+# One subquery gives `up`, which the foreign key changes, and `a`. It reads no column of the updated
+# row, so it runs once, before the first write.
+test set-a-foreign-key-and-another-column-from-one-subquery {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, 2, 0);
+    UPDATE t SET id = id + 10, (up, a) = (SELECT min(x.id) + 10, max(x.id) FROM t x);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|3
+    12|11|3
+    13|11|3
+}
+
+# The first subquery runs before the first write, and the second one with the write of each row.
+test set-a-foreign-key-from-one-subquery-and-a-column-from-another {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int, b int);
+    CREATE TABLE src (id int, x int);
+    INSERT INTO t VALUES (1, NULL, 0, 0), (2, 1, 0, 0);
+    INSERT INTO src VALUES (1, 11), (2, 12);
+    UPDATE t SET id = id + 10, b = (SELECT p.id FROM t p WHERE p.id = t.id - 1),
+        (up, a) = (SELECT 11, x FROM src WHERE src.id = t.id);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|11|
+    12|11|12|1
+}
+
+@compat-gap "syntax:scalar-subquery"
+test set-a-foreign-key-and-another-column-from-the-foreign-key {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0);
+    UPDATE t SET id = id + 10, (up, a) = (SELECT t.up, t.up);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11||
+    12|11|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a foreign key column that the statement changes is not supported
 }
