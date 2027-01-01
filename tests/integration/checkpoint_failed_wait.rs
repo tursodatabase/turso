@@ -134,6 +134,23 @@ fn cacheflush_with_failed_submission_keeps_later_commit() {
     }
 }
 
+/// The flush reads pages that are not in the cache any more. The steps fail during the
+/// first read after the flush submits a WAL write.
+#[test]
+fn cacheflush_with_failed_read_wait_keeps_later_commit() {
+    for failed_steps in [1, 3] {
+        commit_after_failed_cacheflush(failed_steps, |io, conn| {
+            conn.execute("PRAGMA cache_size = 200").unwrap();
+            conn.execute(INSERT_1500_PAGES).unwrap();
+            io.clear_records();
+            // Needs a new page, so the cache evicts pages down to its size.
+            conn.execute("INSERT INTO t VALUES (1510, zeroblob(3000))")
+                .unwrap();
+            io.fail_steps_after("-wal", QueuedIoOpKind::Pwritev, failed_steps);
+        });
+    }
+}
+
 /// Inserts rows and fails a flush of the page cache, then rolls the rows back and commits
 /// a row on another connection. `prepare` inserts the rows and injects the failure.
 fn commit_after_failed_cacheflush(

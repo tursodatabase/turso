@@ -4389,6 +4389,9 @@ impl Pager {
                 None => {
                     // Page evicted, need async read from WAL
                     trace!("cacheflush: page {} evicted, reading from WAL", page_id);
+                    // An error of the read ends the flush, and the caller can then release
+                    // the write lock. No earlier batch may be in flight at that time.
+                    self.io.drain_completions(&state.completions)?;
                     let (page, completion) =
                         self.read_page_no_cache(page_id as i64, None, false, None)?;
 

@@ -173,6 +173,12 @@ impl QueuedIo {
         self.state.records.lock().unwrap().clone()
     }
 
+    /// Forgets the requests that ran. A record of a WAL write keeps its pages alive, and
+    /// the page cache cannot evict a page that something else refers to.
+    pub(crate) fn clear_records(&self) {
+        self.state.records.lock().unwrap().clear();
+    }
+
     pub(crate) fn step_at(
         &self,
         index: usize,
