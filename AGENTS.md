@@ -125,7 +125,8 @@ In GitHub Actions (`.github/workflows/claude.yml`) a run has a turn limit. Push 
 progress so that another run can continue it.
 
 Topic guides are in `.claude/skills/<name>/SKILL.md`: testing, debugging, async-io-model,
-transaction-correctness, mvcc, yield-injections, cdc, differential-fuzzer, memory-benchmark.
+transaction-correctness, mvcc, yield-injections, cdc, differential-fuzzer, memory-benchmark,
+stress-server.
 
 A PR description has the four sections of `.github/pull_request_template.md`: Background, Problem,
 Solution and Results. Read the comment at the top of the template before you write the description. The

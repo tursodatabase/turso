@@ -28,6 +28,14 @@ useful flags: `--duration 10m` or `--forever` instead of `--steps`, `--strict` t
 `reachable()` assertions that never fired, and `-v` to stream command output. See the
 [`thesis` README](../../tools/thesis/README.md) for details and for what a seed does not make reproducible.
 
+## The `stress-server` Template
+
+The `stress-server` template runs the stress test `turso_stress_server`: one server process has the database, and
+each test command is one short run of a client. The server runs in a container of its own, `stress-server`. The other
+templates of the stress test (`stress`, `stress-mvcc`, `stress-fts` and more) run the older tool `turso_stress`, which
+is one process. [`testing/stress-server/README.md`](../stress-server/README.md) describes the template, its
+properties and the report of a failure.
+
 ## Disk Faults
 
 In Antithesis, the test databases are on a volume with the `disk_fault` driver, which is mounted at `/data` (see
@@ -46,6 +54,9 @@ and the integrity checks report an injected EIO as a failure, so a run can repor
 
 The container sets `TMPDIR` and its working directory to `/data`. Thus `turso_stress`, `mktemp --tmpdir` and the
 templates that open a database by a relative path all create their files on the faulted volume.
+
+The `stress-server` container has a second volume with the same driver, which is mounted at `/var/lib/turso-stress`.
+The crash fault kills the container that owns the volume, so each container that has databases owns one volume.
 
 ## How to Dump Artifacts from a Test Run
 
