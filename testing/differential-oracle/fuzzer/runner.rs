@@ -80,11 +80,16 @@ fn rewrite_state_ddl(db: &str, name: &str, sql: &str, keyword: &str) -> String {
 /// With `foreign_keys`, the script inserts the data with foreign keys off,
 /// so that the order of the tables does not matter. Then the script turns
 /// foreign keys on, so that a replay runs with them on, as the run did.
+/// With `column_stats`, the script ends with the statements of column
+/// statistics mode, so that a replay plans the failing statement with the
+/// statistics of the state. The run had the statistics of an earlier state,
+/// which only a replay of the history gives.
 fn build_state_dump(
     schema: &sql_gen::Schema,
     failing_sql: &str,
     query: &dyn Fn(&str) -> Vec<Vec<String>>,
     foreign_keys: bool,
+    column_stats: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("-- Reconstructed engine state captured at an oracle failure.\n");
@@ -134,6 +139,14 @@ fn build_state_dump(
                 out.push_str(&rewrite_state_ddl(db, &row[0], &row[1], keyword));
                 out.push_str(";\n");
             }
+        }
+    }
+
+    if column_stats {
+        out.push_str("\n-- column statistics\n");
+        for sql in [COLUMN_STATS_ON, ANALYZE] {
+            out.push_str(sql);
+            out.push_str(";\n");
         }
     }
 
@@ -192,6 +205,11 @@ pub struct SimConfig {
     /// In foreign key mode, fail a completed run in which no statement wrote
     /// to a table of a foreign key shape that the run must reach.
     pub require_fk_shapes: bool,
+    /// Column statistics mode: Turso collects column statistics, and both
+    /// engines run `ANALYZE` after every [ANALYZE_INTERVAL] statements. Turso
+    /// then plans the statements with column statistics, which get old
+    /// between two runs of `ANALYZE`.
+    pub column_stats: bool,
     /// The known gaps that generation steers around.
     pub avoided_gaps: AvoidedGaps,
 }
@@ -217,6 +235,7 @@ impl Default for SimConfig {
             integrity_check: true,
             foreign_keys: false,
             require_fk_shapes: false,
+            column_stats: false,
             avoided_gaps: AvoidedGaps::all(),
         }
     }
@@ -568,16 +587,26 @@ impl Fuzzer {
         let turso_conn = self.turso_conn.clone();
         let turso_query =
             move |sql: &str| dump_rows(SchemaIntrospector::turso_text_query(&turso_conn, sql));
-        let turso_dump =
-            build_state_dump(schema, failing_sql, &turso_query, self.config.foreign_keys);
+        let turso_dump = build_state_dump(
+            schema,
+            failing_sql,
+            &turso_query,
+            self.config.foreign_keys,
+            self.config.column_stats,
+        );
         let sqlite_query = |sql: &str| {
             dump_rows(SchemaIntrospector::sqlite_text_query(
                 &self.sqlite_conn,
                 sql,
             ))
         };
-        let sqlite_dump =
-            build_state_dump(schema, failing_sql, &sqlite_query, self.config.foreign_keys);
+        let sqlite_dump = build_state_dump(
+            schema,
+            failing_sql,
+            &sqlite_query,
+            self.config.foreign_keys,
+            self.config.column_stats,
+        );
         for (name, body) in [
             ("turso-state.sql", turso_dump.as_str()),
             ("sqlite-state.sql", sqlite_dump.as_str()),
@@ -753,6 +782,9 @@ impl Fuzzer {
             executed_sql.push(FOREIGN_KEYS_ON.to_string());
             stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
         }
+        if self.config.column_stats {
+            self.run_column_stats_statement(COLUMN_STATS_ON, stats, executed_sql)?;
+        }
         let mut schema = self.introspect_and_verify_schemas()?;
         let mut ivm_state = self.config.ivm.then(IvmState::new);
 
@@ -898,6 +930,17 @@ impl Fuzzer {
                         executed_sql,
                     )?;
                 }
+            }
+
+            // In column statistics mode, collect the statistics again at
+            // intervals. Only in autocommit, so that a generated ROLLBACK
+            // cannot undo the statistics of one engine only.
+            if self.config.column_stats
+                && i % ANALYZE_INTERVAL == ANALYZE_INTERVAL - 1
+                && self.turso_conn.get_auto_commit()
+            {
+                self.run_column_stats_statement(ANALYZE, stats, executed_sql)?;
+                unchecked_write = true;
             }
 
             let in_transaction = !self.turso_conn.get_auto_commit();
@@ -1090,6 +1133,36 @@ impl Fuzzer {
 
         *coverage_out = generator.take_coverage();
 
+        Ok(())
+    }
+
+    /// Run one statement of column statistics mode on both engines. The
+    /// statement is a line of the history, so a replay of the history gives
+    /// Turso the same statistics. Each engine must run it with no error.
+    fn run_column_stats_statement(
+        &self,
+        sql: &str,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+    ) -> Result<()> {
+        let results = [
+            (
+                "Turso",
+                DifferentialOracle::execute_turso(&self.turso_conn, sql),
+            ),
+            (
+                "SQLite",
+                DifferentialOracle::execute_sqlite(&self.sqlite_conn, sql),
+            ),
+        ];
+        for (engine, result) in results {
+            if let QueryResult::Error(error) = result {
+                stats.oracle_failures += 1;
+                executed_sql.push(format!("-- FAILED: {sql}"));
+                bail!("Column statistics mode: {sql} failed on {engine}: {error}");
+            }
+        }
+        executed_sql.push(sql.to_string());
         Ok(())
     }
 
@@ -1316,6 +1389,18 @@ fn dump_rows(rows: Result<TextRows>) -> Vec<Vec<String>> {
 /// The statement that turns foreign keys on in foreign key mode.
 const FOREIGN_KEYS_ON: &str = "PRAGMA foreign_keys=ON";
 
+/// The statement that makes `ANALYZE` collect column statistics in Turso, in
+/// column statistics mode. SQLite does not know the pragma and ignores it.
+const COLUMN_STATS_ON: &str = "PRAGMA analyze_options = 'column_stats_full_scan'";
+
+/// The statement that collects the statistics in column statistics mode.
+const ANALYZE: &str = "ANALYZE";
+
+/// The number of generated statements between two runs of [ANALYZE] in
+/// column statistics mode. The statements between two runs change the data,
+/// so most statements have statistics that are older than their data.
+const ANALYZE_INTERVAL: usize = 25;
+
 /// The statement that attaches the `aux` database on both engines.
 const ATTACH_AUX: &str = "ATTACH ':memory:' AS aux";
 
@@ -1376,6 +1461,7 @@ mod tests {
             integrity_check: true,
             foreign_keys: false,
             require_fk_shapes: false,
+            column_stats: false,
             avoided_gaps: AvoidedGaps::all(),
         };
         let sim = Fuzzer::new(config);
@@ -1402,7 +1488,13 @@ mod tests {
         )
         .unwrap();
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
-        let dump = build_state_dump(&sql_gen::Schema::default(), "SELECT 1", &query, false);
+        let dump = build_state_dump(
+            &sql_gen::Schema::default(),
+            "SELECT 1",
+            &query,
+            false,
+            false,
+        );
 
         let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
         for sql in ["DROP INDEX temp.idx_unique", "DROP INDEX temp.idx_plain"] {
@@ -1429,7 +1521,7 @@ mod tests {
         .unwrap();
         let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Read).unwrap();
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
-        let dump = build_state_dump(&schema, "SELECT 1", &query, true);
+        let dump = build_state_dump(&schema, "SELECT 1", &query, true, false);
 
         let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
         let (turso, sqlite) = pair.run_both("DELETE FROM p");
@@ -1456,6 +1548,59 @@ mod tests {
             turso.is_error() && sqlite.is_error(),
             "the replay must enforce foreign keys: turso {turso:?}, sqlite {sqlite:?}"
         );
+    }
+
+    #[test]
+    fn column_stats_state_dump_replays_with_column_statistics() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+             INSERT INTO t VALUES (1, 10), (2, 10), (3, 20);",
+        )
+        .unwrap();
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Skip).unwrap();
+        let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
+        let dump = build_state_dump(&schema, "SELECT 1", &query, false, true);
+
+        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        // SQLite ignored the pragma, and only Turso has column statistics.
+        let (turso, sqlite) = pair.run_both("PRAGMA column_stats('t')");
+        let QueryResult::Rows(turso) = turso else {
+            panic!("turso: {turso:?}");
+        };
+        assert_eq!(turso.len(), 2, "one row for each column of t");
+        assert!(!sqlite.is_error(), "sqlite: {sqlite:?}");
+    }
+
+    #[test]
+    fn column_stats_mode_collects_statistics_in_turso() {
+        let fuzzer = Fuzzer::new(SimConfig {
+            seed: 1,
+            num_statements: 2 * ANALYZE_INTERVAL,
+            column_stats: true,
+            ..SimConfig::default()
+        })
+        .unwrap();
+        let mut stats = SimStats::default();
+        let mut executed_sql = Vec::new();
+        fuzzer
+            .run_inner(&mut stats, &mut executed_sql, &mut None)
+            .unwrap();
+        assert_eq!(executed_sql[0], COLUMN_STATS_ON);
+        // The runner skips an ANALYZE that would be in a generated
+        // transaction, so the number of runs depends on the statements.
+        assert!(
+            executed_sql.iter().any(|sql| sql == ANALYZE),
+            "{executed_sql:#?}"
+        );
+        let stored = DifferentialOracle::execute_turso(
+            &fuzzer.turso_conn,
+            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_internal_stats'",
+        );
+        let QueryResult::Rows(stored) = stored else {
+            panic!("{stored:?}");
+        };
+        assert_eq!(stored.rows()[0].to_string(), "[integer(1)]");
     }
 
     #[test]
