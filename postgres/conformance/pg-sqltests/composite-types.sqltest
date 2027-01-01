@@ -365,6 +365,173 @@ expect {
     x
 }
 
+test drop-schema-cascade-drops-the-composite-types-of-the-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.a AS (x int);
+    CREATE TYPE s.b AS (y s.a, z s.a[]);
+    CREATE DOMAIN s.d AS int;
+    DROP SCHEMA s CASCADE;
+    SELECT (SELECT count(*) FROM pg_class WHERE relkind = 'c'),
+           (SELECT count(*) FROM pg_type WHERE oid >= 16384),
+           (SELECT count(*) FROM pg_attribute WHERE attrelid >= 16384),
+           (SELECT count(*) FROM pg_depend WHERE objid >= 16384 OR refobjid >= 16384);
+}
+expect {
+    0|0|0|0
+}
+
+test drop-types-that-depend-on-each-other-in-one-statement {
+    CREATE TYPE a AS (x int);
+    CREATE TYPE b AS (y a);
+    DROP TYPE a, b;
+    SELECT count(*) FROM pg_type WHERE typname IN ('a', 'b', '_a', '_b');
+}
+expect {
+    0
+}
+
+test drop-the-types-in-the-other-order {
+    CREATE TYPE a AS (x int);
+    CREATE TYPE b AS (y a);
+    DROP TYPE b, a;
+    SELECT count(*) FROM pg_type WHERE typname IN ('a', 'b', '_a', '_b');
+}
+expect {
+    0
+}
+
+test drop-type-removes-the-catalog-rows {
+    CREATE TYPE pair AS (a int, b text);
+    DROP TYPE pair;
+    SELECT (SELECT count(*) FROM pg_class WHERE relname = 'pair'),
+           (SELECT count(*) FROM pg_type WHERE typname IN ('pair', '_pair')),
+           (SELECT count(*) FROM pg_attribute WHERE attrelid >= 16384),
+           (SELECT count(*) FROM pg_depend WHERE objid >= 16384 OR refobjid >= 16384);
+}
+expect {
+    0|0|0|0
+}
+
+test drop-type-then-create-it-again {
+    CREATE TYPE pair AS (a int);
+    DROP TYPE pair;
+    CREATE TYPE pair AS (b text);
+    SELECT attname FROM pg_attribute WHERE attrelid = 'pair'::regclass AND attnum > 0;
+}
+expect {
+    b
+}
+
+test drop-type-that-does-not-exist {
+    DROP TYPE no_such_type;
+}
+@sqlstate 42704
+expect error {
+    type "no_such_type" does not exist
+}
+
+test drop-type-if-exists-of-a-composite-type {
+    DROP TYPE IF EXISTS no_such_type;
+    CREATE TYPE pair AS (a int);
+    DROP TYPE IF EXISTS pair;
+    SELECT count(*) FROM pg_type WHERE typname = 'pair';
+}
+expect {
+    0
+}
+
+test drop-the-array-type-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TYPE _pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair\[\] because type pair requires it
+}
+
+test drop-a-composite-type-that-a-column-uses {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE t (p pair);
+    DROP TYPE pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair because other objects depend on it
+}
+
+test drop-a-composite-type-that-an-array-column-uses {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE t (p pair[]);
+    DROP TYPE pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair because other objects depend on it
+}
+
+test drop-a-composite-type-that-another-composite-type-uses {
+    CREATE TYPE pair AS (a int);
+    CREATE TYPE outer_type AS (p pair);
+    DROP TYPE pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair because other objects depend on it
+}
+
+test drop-a-composite-type-after-the-table-that-uses-it {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE t (p pair);
+    DROP TABLE t;
+    DROP TYPE pair;
+    SELECT count(*) FROM pg_type WHERE typname = 'pair';
+}
+expect {
+    0
+}
+
+test drop-the-row-type-of-a-table {
+    CREATE TABLE t (a int);
+    DROP TYPE t;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type t because table t requires it
+}
+
+test drop-schema-cascade-drops-a-domain-that-checks-a-type-of-the-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.ae AS ENUM ('a');
+    CREATE DOMAIN s.zd AS text CHECK ((value::s.ae) IS NOT NULL);
+    CREATE TYPE s.ac AS (a int);
+    CREATE DOMAIN s.zc AS text CHECK ((value::s.ac) IS NOT NULL);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 's');
+}
+expect {
+    0
+}
+
+test drop-a-type-with-the-domain-that-checks-it-in-one-statement {
+    CREATE TYPE ac AS (a int);
+    CREATE DOMAIN zd AS text CHECK ((value::ac) IS NOT NULL);
+    DROP TYPE ac, zd;
+    SELECT count(*) FROM pg_type WHERE typname IN ('ac', 'zd');
+}
+expect {
+    0
+}
+
+test drop-a-type-without-the-domain-that-checks-it-fails {
+    CREATE TYPE ac AS (a int);
+    CREATE DOMAIN zd AS text CHECK ((value::ac) IS NOT NULL);
+    DROP TYPE ac;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type ac because other objects depend on it
+}
+
 test create-type-with-a-field-twice-and-an-unknown-type-fails-with-the-duplicate {
     CREATE TYPE pair AS (a no_such_type, b int, b int);
 }

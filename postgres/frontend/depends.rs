@@ -610,6 +610,50 @@ impl DependCatalog {
         dependents
     }
 
+    /// `targets` in an order in which a DROP can drop them one by one: a target comes after the
+    /// targets that depend on it, directly or through one of their parts. Targets that no
+    /// dependency orders keep their order.
+    pub(crate) fn drop_order(&self, targets: &[Address]) -> Vec<Address> {
+        let of_same_object =
+            |a: &Address, b: &Address| a.catalog_oid == b.catalog_oid && a.oid == b.oid;
+        let owned: Vec<Vec<Address>> = targets
+            .iter()
+            .map(|target| {
+                let mut owned = vec![*target];
+                owned.extend(self.dependents(&[*target]).parts);
+                owned
+            })
+            .collect();
+        let blockers: Vec<Vec<usize>> = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let dependents = self.dependents(&[*target]).normal;
+                let blocked_by = |other: &Vec<Address>| {
+                    dependents
+                        .iter()
+                        .any(|(object, _)| other.iter().any(|part| of_same_object(part, object)))
+                };
+                (0..targets.len())
+                    .filter(|other| *other != index && blocked_by(&owned[*other]))
+                    .collect()
+            })
+            .collect();
+        let mut order: Vec<usize> = Vec::with_capacity(targets.len());
+        while order.len() < targets.len() {
+            let ready = (0..targets.len())
+                .find(|index| {
+                    !order.contains(index)
+                        && blockers[*index]
+                            .iter()
+                            .all(|blocker| order.contains(blocker))
+                })
+                .expect("the objects of a DROP do not depend on each other in a cycle");
+            order.push(ready);
+        }
+        order.into_iter().map(|index| targets[index]).collect()
+    }
+
     /// Port of `findDependentObjects`: adds `object` to `found`, after the
     /// objects that depend on it. `visiting` has the objects that the search
     /// came through. The port does not refuse a target that is an internal
@@ -906,17 +950,14 @@ fn typing_oid(oid: i64) -> Option<crate::typing::Oid> {
     crate::typing::Oid::try_from(oid).ok()
 }
 
-/// The name of column `column_number` of the table of `class`.
+/// The name of column `column_number` of the table of `class`, or of the field of its composite
+/// type.
 pub(crate) fn column_name(
     conn: &Connection,
     class: &RelationClass,
     column_number: AttrNumber,
 ) -> Option<String> {
-    let table = conn
-        .current_schema()
-        .get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
-    let position = class.columns.position(column_number)?;
-    Some(table.columns()[position].name.clone())
+    class.attribute_name(&conn.current_schema(), column_number)
 }
 
 /// `getRelationDescription`: kind and name, qualified when the search path

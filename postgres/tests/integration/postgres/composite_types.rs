@@ -46,6 +46,23 @@ fn a_rollback_undoes_create_type(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn a_rollback_undoes_drop_type(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE pair AS (a int, b text)").unwrap();
+    let created = rows_of_catalogs(&conn);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TYPE pair").unwrap();
+    assert_eq!(sqlstate_of(&conn, "SELECT '(1,x)'::pair"), "42704");
+    conn.execute("ROLLBACK").unwrap();
+
+    assert_eq!(rows_of_catalogs(&conn), created);
+    assert_eq!(
+        query(&conn, "SELECT '(1,x)'::pair::text"),
+        [[Value::build_text("(1,x)")]]
+    );
+}
+
+#[turso_macros::test(mvcc)]
 fn a_composite_type_and_its_table_survive_a_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TYPE pair AS (a int, b text)").unwrap();
@@ -69,8 +86,25 @@ fn a_composite_type_and_its_table_survive_a_reopen(db: TempDatabase) {
             Value::build_text("(\"(3,z)\",4)"),
         ]]
     );
+    assert_eq!(sqlstate_of(&conn, "DROP TYPE pair"), "2BP01");
     conn.execute("INSERT INTO t (id, p) VALUES (2, '(5,w)')")
         .unwrap();
+    conn.execute("DROP TABLE t").unwrap();
+    conn.execute("DROP TYPE nested").unwrap();
+    conn.execute("DROP TYPE pair").unwrap();
+}
+
+#[turso_macros::test(mvcc)]
+fn a_dropped_composite_type_stays_dropped_after_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE pair AS (a int, b text)").unwrap();
+    conn.execute("DROP TYPE pair").unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(rows_of_catalogs(&conn), [[0, 0, 0, 0].map(Value::from_i64)]);
+    conn.execute("CREATE TYPE pair AS (c text)").unwrap();
 }
 
 #[turso_macros::test(mvcc)]
@@ -90,6 +124,10 @@ fn another_connection_sees_a_composite_type(db: TempDatabase) {
         query(&second, "SELECT p::text FROM t"),
         [[Value::build_text("(2,y)")]]
     );
+    assert_eq!(sqlstate_of(&first, "DROP TYPE pair"), "2BP01");
+    first.execute("DROP TABLE t").unwrap();
+    first.execute("DROP TYPE pair").unwrap();
+    assert_eq!(sqlstate_of(&second, "SELECT '(1,x)'::pair"), "42704");
 }
 
 #[turso_macros::test(mvcc)]

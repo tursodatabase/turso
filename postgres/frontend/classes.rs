@@ -321,6 +321,17 @@ impl RelationClass {
     pub(crate) fn composite_fields(&self) -> Option<&[attributes::Attribute]> {
         (self.relkind == ClassKind::CompositeType).then(|| &*self.fields)
     }
+
+    /// The name of the attribute of this relation that has the number `number`: a field of a
+    /// composite type, or a column of the table that `schema` has.
+    pub(crate) fn attribute_name(&self, schema: &Schema, number: AttrNumber) -> Option<String> {
+        let position = self.columns.position(number)?;
+        if let Some(fields) = self.composite_fields() {
+            return Some(fields.get(position)?.name.clone());
+        }
+        let table = schema.get_btree_table(self.relnamespace, self.engine_name.as_deref()?)?;
+        Some(table.columns().get(position)?.name.clone())
+    }
 }
 
 /// The class rows of a database, loaded as the engine's opaque dialect
@@ -2105,6 +2116,16 @@ pub(crate) fn emit_new_composite_type(
         .expect("a composite type has a class row");
     let of_types = emit_new_columns(program, ctx.schema, oid_reg, fields)?;
     depends::emit_dependencies(program, ctx.schema, of_types)
+}
+
+/// Deletes the rows of the composite type of `class`: its class row, its fields and its row type.
+pub(crate) fn emit_drop_composite_type(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    class: &RelationClass,
+) -> turso_core::Result<()> {
+    let rows = open_class_rows(program, ctx)?;
+    rows.dropped_class(program, class, ClassDropped::Oid(class.oid))
 }
 
 /// [`ClassRowWriter::open`] for a statement that must write class rows: a composite type has no
@@ -4137,6 +4158,7 @@ enum ClassDropped {
         namespace: NamespaceId,
         name: String,
     },
+    Oid(i64),
     RowidPrimaryKeyIndexOf {
         table_oid: i64,
     },
@@ -4151,6 +4173,9 @@ impl ClassDropped {
         match self {
             Self::EngineName { namespace, name } => {
                 classes.remove(*namespace, name);
+            }
+            Self::Oid(oid) => {
+                classes.remove_by_oid(*oid);
             }
             Self::RowidPrimaryKeyIndexOf { table_oid } => {
                 let oid = classes

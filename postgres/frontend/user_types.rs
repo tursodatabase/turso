@@ -314,11 +314,10 @@ impl TypeCatalog {
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    /// The types that DROP SCHEMA drops in `namespace`. Array types and row types are
-    /// left out, because they go with their owner. Domains come first, because a
-    /// domain depends on its base type.
-    pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
-        let mut names: Vec<(bool, String)> = self
+    /// The types that DROP SCHEMA drops in `namespace`, by name. Array types and the row types
+    /// of tables are left out, because they go with their owner.
+    fn types_in_schema(&self, namespace: Oid) -> Vec<&StoredType> {
+        let mut types: Vec<&StoredType> = self
             .by_oid
             .values()
             .filter(|stored| {
@@ -329,10 +328,9 @@ impl TypeCatalog {
                     .get(&stored.typelem)
                     .is_none_or(|element| element.typarray != stored.oid)
             })
-            .map(|stored| (stored.typtype != 'd', stored.typname.clone()))
             .collect();
-        names.sort();
-        names.into_iter().map(|(_, name)| name).collect()
+        types.sort_by(|a, b| a.typname.cmp(&b.typname));
+        types
     }
 
     pub(crate) fn by_name(&self, namespace: Oid, name: &str) -> Option<&StoredType> {
@@ -1904,7 +1902,7 @@ fn emit_drop_types(
                 Some(format!("You can drop type {element} instead.")),
             ));
         }
-        if stored.typrelid != 0 {
+        if state.types.is_row_type_of_relation(stored) {
             // A row type belongs to its relation, so only the relation can drop it.
             let relation = crate::depends::relation_description(
                 ctx.connection,
@@ -1932,6 +1930,14 @@ fn emit_drop_types(
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     for stored in dropped {
+        if state.types.is_composite_relation(stored.typrelid) {
+            let class = state
+                .classes
+                .get_by_oid(i64::from(stored.typrelid))
+                .expect("a composite type has a class row");
+            crate::classes::emit_drop_composite_type(program, ctx, class)?;
+            continue;
+        }
         // Labels and domain constraints go with the type.
         for label in state.types.labels(stored.oid) {
             let row = emit_seek(program, &enums, label.oid);
@@ -2469,7 +2475,7 @@ fn check_no_dependents(
                 .parts
                 .iter()
                 .all(|part| dropped.iter().any(|stored| goes_with(state, stored, part))),
-            "only the array type and the constraints of a domain go with a type: {:?}",
+            "only the array type, the class of a composite type and the constraints of a domain go with a type: {:?}",
             dependents.parts
         );
     }
@@ -2492,16 +2498,39 @@ fn check_no_dependents(
     crate::depends::refuse_drop_with_dependents(conn, state, &descriptions, &dependents)
 }
 
-/// Whether the object `part` goes with the type `stored` when a DROP drops it: its array type, or a
-/// constraint of a domain.
+/// Whether the object `part` goes with the type `stored` when a DROP drops it: its array type, the
+/// class of a composite type, or a constraint of a domain.
 fn goes_with(state: &SchemaState, stored: &StoredType, part: &Address) -> bool {
     *part == Address::whole(i64::from(PgType::OID), i64::from(stored.typarray))
+        || state.types.is_composite_relation(stored.typrelid)
+            && *part == Address::whole(i64::from(PgClass::OID), i64::from(stored.typrelid))
         || part.catalog_oid == i64::from(PgConstraint::OID)
             && state
                 .types
                 .domain_constraints(stored.oid)
                 .iter()
                 .any(|constraint| i64::from(constraint.oid) == part.oid)
+}
+
+/// The names of the types that DROP SCHEMA drops in `namespace`, each after the types of the
+/// schema that depend on it.
+pub(crate) fn types_in_drop_order(state: &SchemaState, namespace: Oid) -> Vec<String> {
+    let types = state.types.types_in_schema(namespace);
+    let address =
+        |stored: &StoredType| Address::whole(i64::from(PgType::OID), i64::from(stored.oid));
+    let targets: Vec<Address> = types.iter().map(|stored| address(stored)).collect();
+    state
+        .depends
+        .drop_order(&targets)
+        .into_iter()
+        .map(|target| {
+            let stored = types.iter().find(|stored| address(stored) == target);
+            stored
+                .expect("a target of the order is a type of the schema")
+                .typname
+                .clone()
+        })
+        .collect()
 }
 
 /// The `count` oids that `statement` wrote, from the values of its

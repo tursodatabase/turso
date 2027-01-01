@@ -4080,7 +4080,8 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
     sequences.sort();
     // Without frontend state, the database has no user types.
     let types = match crate::schema_state::schema_state(&current) {
-        Some(state) => state.types.names_in_schema(
+        Some(state) => crate::user_types::types_in_drop_order(
+            state,
             crate::typing::Oid::try_from(crate::namespace::namespace_oid(namespace))
                 .expect("the oid of a schema is an oid"),
         ),
