@@ -165,3 +165,129 @@ fn shuttle_test_passive_truncate_preserves_late_commit() {
         );
     });
 }
+
+/// Counts the copies with frames over all schedules. It is a std atomic, not a
+/// shuttle atomic, because the test reads it after the schedules ran.
+static COPIES_WITH_FRAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Writes rows, runs TRUNCATE checkpoints and copies the logical log on three
+/// threads. Checks that each read returns a copy or `Busy`, that the end
+/// offset of a copy agrees with its frames, and that a copy with the same salt
+/// as the copy before it extends that copy. It does not check that the copy
+/// holds the checkpoint lock: without the lock the read returns `Busy` after a
+/// checkpoint. `copy_blocks_a_checkpoint_during_the_read` in
+/// `tests/integration/mvcc/logical_log_copy.rs` checks the lock.
+fn logical_log_copy_scenario() {
+    const WRITES: usize = 200;
+    const CHECKPOINTS: usize = 6;
+    const CHECKPOINT_ATTEMPTS: usize = 200;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let io: std::sync::Arc<dyn turso_core::IO> =
+        std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
+    let db = turso_core::Database::open_file(
+        io,
+        path.to_str().unwrap(),
+        std::sync::Arc::new(turso_sqlite::SqliteDialect),
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(turso_core::ConnectOpts::new(
+            turso_core::SessionRole::Superuser,
+        ))
+        .unwrap()
+    };
+    let setup = connect();
+    setup.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")
+        .unwrap();
+
+    let checkpoints_done = std::sync::Arc::new(shuttle::sync::atomic::AtomicBool::new(false));
+    let writer_conn = connect();
+    let writer_done = checkpoints_done.clone();
+    let writer = shuttle::thread::spawn(move || {
+        for id in 0..WRITES {
+            if writer_done.load(shuttle::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            match writer_conn.execute(format!("INSERT INTO t VALUES({id}, 'row-{id}')")) {
+                Ok(())
+                | Err(turso_core::LimboError::Busy | turso_core::LimboError::BusySnapshot) => {}
+                Err(err) => panic!("writer failed: {err:?}"),
+            }
+        }
+    });
+    let checkpoint_conn = connect();
+    let done = checkpoints_done.clone();
+    let checkpointer = shuttle::thread::spawn(move || {
+        let mut succeeded = 0;
+        for _ in 0..CHECKPOINT_ATTEMPTS {
+            match checkpoint_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)") {
+                Ok(()) => succeeded += 1,
+                Err(turso_core::LimboError::Busy | turso_core::LimboError::BusySnapshot) => {}
+                Err(err) => panic!("checkpoint failed: {err:?}"),
+            }
+            if succeeded == CHECKPOINTS {
+                break;
+            }
+            shuttle::thread::yield_now();
+        }
+        done.store(true, shuttle::sync::atomic::Ordering::SeqCst);
+    });
+    let reader_conn = connect();
+    let reader = shuttle::thread::spawn(move || {
+        let mut last: Option<turso_core::mvcc::persistent_storage::LogicalLogCopy> = None;
+        while !checkpoints_done.load(shuttle::sync::atomic::Ordering::SeqCst) {
+            let copy = match reader_conn.read_mvcc_logical_log() {
+                Ok(Some(copy)) => copy,
+                Ok(None) => panic!("the database does not use MVCC"),
+                Err(turso_core::LimboError::Busy) => {
+                    shuttle::thread::yield_now();
+                    continue;
+                }
+                Err(err) => panic!("copy of the logical log failed: {err:?}"),
+            };
+            let header_size =
+                turso_core::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64;
+            if copy.frames.is_empty() {
+                assert!(
+                    copy.end_offset == 0 || copy.end_offset == header_size,
+                    "a copy with no frames ends at {}",
+                    copy.end_offset
+                );
+            } else {
+                assert_eq!(copy.end_offset, header_size + copy.frames.len() as u64);
+                COPIES_WITH_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(last) = &last {
+                if copy.salt.is_some() && copy.salt == last.salt {
+                    assert!(
+                        copy.frames.starts_with(&last.frames),
+                        "a copy with the same salt does not extend the copy before it"
+                    );
+                }
+            }
+            last = Some(copy);
+            shuttle::thread::yield_now();
+        }
+    });
+    writer.join().unwrap();
+    checkpointer.join().unwrap();
+    reader.join().unwrap();
+}
+
+#[test]
+fn shuttle_test_logical_log_copy_with_truncate_checkpoints() {
+    let scheduler = shuttle::scheduler::RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(logical_log_copy_scenario);
+    assert!(
+        COPIES_WITH_FRAMES.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "no schedule copied a log with frames, so the test checked nothing"
+    );
+}

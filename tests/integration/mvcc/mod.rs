@@ -9,6 +9,7 @@ mod database;
 mod group_commit;
 mod hermitage;
 mod logical_log;
+mod logical_log_copy;
 mod persistence;
 mod store;
 mod test_db;

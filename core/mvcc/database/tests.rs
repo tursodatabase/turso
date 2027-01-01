@@ -586,6 +586,21 @@ fn mvcc_active_read_tx_blocks_vacuum_gate() {
     db.mvcc_store.release_vacuum_gate();
 }
 
+/// VACUUM holds the checkpoint lock in write mode and rewrites the database,
+/// so a copy of the logical log must return Busy until VACUUM releases it.
+#[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+#[test]
+fn logical_log_copy_is_busy_while_vacuum_holds_the_gate() {
+    let db = MvccTestDb::new();
+    db.mvcc_store.try_begin_vacuum_gate().unwrap();
+    assert!(matches!(
+        db.mvcc_store.read_logical_log(db.db.io.as_ref()),
+        Err(LimboError::Busy)
+    ));
+    db.mvcc_store.release_vacuum_gate();
+    db.mvcc_store.read_logical_log(db.db.io.as_ref()).unwrap();
+}
+
 #[test]
 fn mvcc_active_write_tx_blocks_vacuum_gate() {
     let db = MvccTestDb::new();

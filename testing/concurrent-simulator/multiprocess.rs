@@ -793,6 +793,8 @@ impl MultiprocessWhopper {
                         sim_state: &self.sim_state,
                         opts: &self.opts,
                         enable_mvcc: self.enable_mvcc,
+                        // Only the in-process simulator runs this operation.
+                        can_check_logical_log_copy: false,
                         tables_vec: self.sim_state.tables_vec(),
                     };
                     let Some(op) = workload.generate(&ctx, &mut self.rng) else {
