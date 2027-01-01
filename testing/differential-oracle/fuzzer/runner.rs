@@ -1389,9 +1389,11 @@ fn dump_rows(rows: Result<TextRows>) -> Vec<Vec<String>> {
 /// The statement that turns foreign keys on in foreign key mode.
 const FOREIGN_KEYS_ON: &str = "PRAGMA foreign_keys=ON";
 
-/// The statement that makes `ANALYZE` collect column statistics in Turso, in
-/// column statistics mode. SQLite does not know the pragma and ignores it.
-const COLUMN_STATS_ON: &str = "PRAGMA analyze_options = 'column_stats_full_scan'";
+/// The statement that makes `ANALYZE` collect column statistics and row
+/// samples in Turso, in column statistics mode. SQLite does not know the
+/// pragma and ignores it.
+const COLUMN_STATS_ON: &str =
+    "PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan'";
 
 /// The statement that collects the statistics in column statistics mode.
 const ANALYZE: &str = "ANALYZE";

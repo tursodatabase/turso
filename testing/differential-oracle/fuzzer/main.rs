@@ -108,9 +108,10 @@ struct Args {
     #[arg(long)]
     require_fk_shapes: bool,
 
-    /// Column statistics mode: Turso collects column statistics (`PRAGMA
-    /// analyze_options = 'column_stats_full_scan'`), and both engines run
-    /// `ANALYZE` at intervals. Turso then plans the statements with column
+    /// Column statistics mode: Turso collects column statistics and row
+    /// samples (`PRAGMA analyze_options =
+    /// 'column_stats_full_scan,row_sample_full_scan'`), and both engines run
+    /// `ANALYZE` at intervals. Turso then plans the statements with these
     /// statistics, which get old between two runs of `ANALYZE`.
     #[arg(long)]
     column_stats: bool,

@@ -55,10 +55,11 @@ applies; a run that stops on an oracle failure reports that failure.
 cargo run --bin differential_fuzzer -- --seed 12345 --profile joins --column-stats
 ```
 
-`--column-stats` sets `PRAGMA analyze_options = 'column_stats_full_scan'` and
-runs `ANALYZE` on both engines after every 25 statements, outside a
-transaction. SQLite ignores the pragma. Turso then plans the statements with
-column statistics, which are older than the data for most statements. The
+`--column-stats` sets `PRAGMA analyze_options =
+'column_stats_full_scan,row_sample_full_scan'` and runs `ANALYZE` on both
+engines after every 25 statements, outside a transaction. SQLite ignores the
+pragma. Turso then plans the statements with column statistics and row
+samples, which are older than the data for most statements. The
 pragma and each `ANALYZE` are lines of `test.sql`, so a replay gives Turso the
 same statistics. The state dumps end with the two statements: their replay has
 the statistics of the state at the failure, not those of the run.
