@@ -400,7 +400,7 @@ impl TyperHandle {
             tables.ident_rules(),
             name,
         ) {
-            Some(merged) => merged.expr,
+            Some((_, merged)) => merged.expr,
             None => {
                 assert!(
                     matches!(left, Expr::Column { .. }),
@@ -439,21 +439,10 @@ impl TyperHandle {
     /// The typed value of the column `name` that the last join that merges it gives, or None
     /// when no join merges it or the statement has no typer.
     /// Example: `i` in `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`.
+    /// Also gives the first table of the left side of that join. The tables before it are outside
+    /// the join, so their columns of this name are not merged.
     /// - `tables`: the tables that the name can read, from left to right.
     pub(super) fn merged_using_value(
-        &self,
-        tables: impl DoubleEndedIterator<Item = TableInternalId>,
-        rules: &dyn crate::schema::ident::IdentRules,
-        name: &str,
-    ) -> Option<ResolvedColumn> {
-        self.last_merged_using_column(tables, rules, name)
-            .map(|(_, value)| value)
-    }
-
-    /// Like [Self::merged_using_value], but also gives the first table of the left side of the
-    /// join. The tables before it are outside the join, so their columns of this name are not
-    /// merged.
-    pub(super) fn last_merged_using_column(
         &self,
         tables: impl DoubleEndedIterator<Item = TableInternalId>,
         rules: &dyn crate::schema::ident::IdentRules,

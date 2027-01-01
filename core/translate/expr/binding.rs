@@ -5246,7 +5246,7 @@ fn merged_using_column<'a>(
     name: &str,
     resolver: &Resolver<'_>,
 ) -> Result<Option<ResolvedColumn>> {
-    let Some((first_left_table, value)) = resolver.typing.last_merged_using_column(
+    let Some((first_left_table, value)) = resolver.typing.merged_using_value(
         tables.clone().map(|(table_id, _)| table_id),
         rules,
         name,
