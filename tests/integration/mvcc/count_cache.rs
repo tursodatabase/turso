@@ -2,7 +2,11 @@
 //! rows that are not committed are invisible, committed rows are visible,
 //! deletes are reflected, and index rows are not counted.
 
+use super::checkpoint::get_rows;
+use super::test_db::MvccTestDbNoConn;
 use crate::common::{ExecRows, TempDatabase};
+use turso_core::Value;
+use turso_core::MAIN_DB_ID;
 
 #[turso_macros::test]
 fn test_count_tracks_insert_of_concurrent_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
@@ -77,4 +81,41 @@ fn test_count_ignores_cache_while_transaction_has_uncommitted_writes(
     assert_eq!(rows, vec![(2,)]);
 
     Ok(())
+}
+
+/// A snapshot that begins after a writer's commit timestamp sees the writer's
+/// rows speculatively while the writer is Preparing. The cache seeded by an
+/// older snapshot must not answer the newer snapshot.
+#[test]
+fn test_count_snapshot_after_preparing_commit_sees_rows() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+    let writer_tx_id = writer.get_mv_tx().unwrap().0;
+
+    // An older snapshot must see 0 rows and would seed the cache with 0.
+    let old = db.connect();
+    old.execute("BEGIN CONCURRENT").unwrap();
+    let rows = get_rows(&old, "SELECT COUNT(*) FROM t");
+    assert_eq!(rows, vec![vec![Value::from_i64(0)]]);
+
+    // The writer gets a commit timestamp newer than the old snapshot but
+    // stays Preparing, so the old snapshot still sees 0 rows.
+    let mvcc_store = db.get_mvcc_store();
+    mvcc_store.start_commit_for_testing(writer_tx_id);
+
+    // A snapshot that starts after the writer's commit timestamp sees its row.
+    let new = db.connect();
+    new.execute("BEGIN CONCURRENT").unwrap();
+    let rows = get_rows(&new, "SELECT COUNT(*) FROM t");
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+
+    mvcc_store.rollback_tx(writer_tx_id, writer.get_pager(), &writer, MAIN_DB_ID);
+    let _ = old.execute("ROLLBACK");
+    let _ = new.execute("ROLLBACK");
 }

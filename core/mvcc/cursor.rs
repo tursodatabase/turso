@@ -2537,11 +2537,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         if self.count_state.is_none() {
             let epoch = self.db.row_count_epoch();
             self.count_epoch = Some(epoch);
-            let is_latest = self.snapshot.begin_ts
-                >= self
-                    .db
-                    .last_committed_tx_ts
-                    .load(std::sync::atomic::Ordering::Acquire);
+            let is_latest = self.db.is_latest_committed_snapshot(self.snapshot.begin_ts);
             let has_own_writes = self.tx_shared.writes.load(AtomicOrdering::SeqCst) != 0;
             if is_latest && !has_own_writes {
                 if let Some(&(count, cached_epoch)) =
@@ -2610,11 +2606,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         // is at the latest snapshot and this transaction
                         // has no uncommitted writes: the row-by-row count
                         // is then the latest committed count.
-                        let is_latest = self.snapshot.begin_ts
-                            >= self
-                                .db
-                                .last_committed_tx_ts
-                                .load(std::sync::atomic::Ordering::Acquire);
+                        let is_latest =
+                            self.db.is_latest_committed_snapshot(self.snapshot.begin_ts);
                         let has_own_writes =
                             self.tx_shared.writes.load(AtomicOrdering::SeqCst) != 0;
                         if is_latest && !has_own_writes {
