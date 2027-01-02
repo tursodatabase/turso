@@ -587,12 +587,8 @@ expect {
     3|3
 }
 
-# The first use of $1 leaves it unknown, and the second gives it the type
-# int4. PostgreSQL then runs check_variable_parameters over the statement,
-# and refuses the first use, whose node kept the type unknown. tursopg does
-# not run that check. See FIXME(pg-typer-hooks) in
-# postgres/frontend/typing/statement.rs.
-@compat-gap "syntax:parameter typed by a later use"
+# $1 has no type in its first use, and is int4 in the second. PostgreSQL refuses
+# this at the end of the statement, in check_variable_parameters.
 test parameter-typed-by-a-later-use {
     PREPARE p AS SELECT $1 IS NULL AND $1 = 1;
     SELECT 1;
@@ -601,6 +597,224 @@ test parameter-typed-by-a-later-use {
 expect error {
     could not determine data type of parameter \$1
 }
-expect @tursopg {
-    1
+
+test parameter-for-a-column-and-an-argument-of-any-type {
+    CREATE TABLE pt (a int4, b text);
+    PREPARE p AS INSERT INTO pt VALUES ($1, concat($1, 'x'));
+    EXECUTE p(4);
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+test parameter-of-any-type-before-a-cast {
+    PREPARE p AS SELECT concat($1, 'x'), $1::int;
+    EXECUTE p(4);
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+test parameter-for-two-columns-of-an-update {
+    CREATE TABLE pt (a int4, b text);
+    PREPARE p AS UPDATE pt SET a = $1, b = $1;
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    inconsistent types deduced for parameter \$1
+}
+
+test parameter-for-a-column-and-an-argument-of-any-type-in-update {
+    CREATE TABLE pt (a int4, b text);
+    PREPARE p AS UPDATE pt SET a = $1, b = concat($1, 'x');
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+test parameter-for-two-columns-of-an-upsert {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    PREPARE p AS INSERT INTO pt VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET a = $1, b = $1;
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    inconsistent types deduced for parameter \$1
+}
+
+test parameter-for-two-integer-columns-of-an-update {
+    CREATE TABLE pt (a int4, b int4);
+    INSERT INTO pt VALUES (1, 2);
+    PREPARE p AS UPDATE pt SET a = $1, b = $1 + 1;
+    EXECUTE p(5);
+    SELECT a, b FROM pt;
+}
+expect {
+    5|6
+}
+
+# PostgreSQL binds ON before the select list, so $1 gets its type from ON.
+test parameter-typed-by-on-before-the-select-list {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS SELECT concat($1, 'x') FROM pt JOIN pu ON pt.a = $1;
+    EXECUTE p(3);
+}
+expect {
+    3x
+}
+
+# PostgreSQL binds the VALUES of an INSERT, then DO UPDATE, then RETURNING.
+test parameter-typed-by-a-row-before-returning {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS INSERT INTO pt VALUES ($1, 'x'), (2, 'y') RETURNING concat($1, 'z');
+    EXECUTE p(7);
+}
+expect {
+    7z
+    7z
+}
+
+test parameter-typed-by-do-update-before-returning {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS INSERT INTO pt VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET a = $1 RETURNING concat($1, 'z');
+    EXECUTE p(7);
+}
+expect {
+    7z
+}
+
+# PostgreSQL converts each row of VALUES before it binds the next row.
+test parameter-typed-by-an-earlier-row {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS INSERT INTO pt VALUES ($1, 'x'), (8, concat($1, 'y')) RETURNING b;
+    EXECUTE p(7);
+}
+expect {
+    x
+    7y
+}
+
+# PostgreSQL binds a CTE before the query that uses it.
+test parameter-typed-by-a-cte-before-its-use {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS WITH c AS (SELECT a FROM pt WHERE a = $1) SELECT concat($1, 'x'), (SELECT a FROM c);
+    EXECUTE p(3);
+}
+expect {
+    3x|3
+}
+
+# The `$1 IS NULL` in EXISTS never runs, but it is still a use of $1 without a type: an error.
+test untyped-parameter-in-the-select-list-of-exists {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS SELECT EXISTS (SELECT $1 IS NULL) AND $1 = 1;
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+test untyped-parameter-in-between {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS SELECT ($1 IS NULL) BETWEEN false AND ($1 = 1);
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+test untyped-parameter-in-a-cte {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS WITH c AS (SELECT $1 IS NULL) SELECT $1 + 1 FROM c;
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+# PostgreSQL binds the FROM items and their ON clauses from left to right.
+test parameter-typed-by-on-before-a-from-subquery {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS SELECT s.x FROM pt JOIN pu ON pt.a = $1 JOIN (SELECT concat($1, 'y') AS x) s ON true;
+    EXECUTE p(3);
+}
+expect {
+    3y
+}
+
+test parameter-typed-by-on-before-a-from-subquery-of-an-update {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    CREATE TABLE pu (a int4);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    INSERT INTO pu VALUES (3);
+    PREPARE p AS UPDATE pt SET b = s.x FROM pu JOIN pu v ON v.a = $1 JOIN (SELECT concat($1, 'y') AS x) s ON true WHERE pt.a = pu.a;
+    EXECUTE p(3);
+    SELECT a, b FROM pt ORDER BY a;
+}
+expect {
+    1|z
+    3|3y
+}
+
+# In WITH RECURSIVE, PostgreSQL binds a CTE after the CTEs that it names.
+test parameter-typed-by-a-later-cte-that-the-first-one-names {
+    PREPARE p AS WITH RECURSIVE i AS (SELECT $1 IS NULL AS x, (SELECT y FROM j) AS y), j AS (SELECT 1 + $1 AS y) SELECT x, y FROM i;
+    EXECUTE p(3);
+}
+expect {
+    f|4
+}
+
+test untyped-parameter-as-an-operand-of-between {
+    PREPARE p AS SELECT $1 BETWEEN ($1 + 1) AND 5, $1 BETWEEN 1 AND ($1 + 1);
+    EXECUTE p(3);
+}
+expect {
+    f|t
+}
+
+# The select list equals the GROUP BY term, so the error is about $1, and not about `b`.
+test untyped-parameter-in-a-group-by-term {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    PREPARE p AS SELECT concat(b, $1) FROM pt GROUP BY concat(b, $1);
+    SELECT 1;
+}
+@sqlstate 42P18
+expect error {
+    could not determine data type of parameter \$1
 }

@@ -23,6 +23,7 @@ mod mvcc_passive_checkpoint;
 mod mvcc_recovery;
 mod namespace;
 mod nested_expressions;
+mod parameter_types;
 mod parse_edge_cases;
 mod role;
 mod row_security;

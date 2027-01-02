@@ -152,6 +152,17 @@ impl TyperHandle {
             .map_or(0, |typing| typing.volatile_calls.get())
     }
 
+    /// Runs `bind` for a query that never runs. Its volatile calls do not count in
+    /// [Self::volatile_calls].
+    pub(super) fn without_volatile_calls_of<T>(&self, bind: impl FnOnce() -> T) -> T {
+        let before = self.volatile_calls();
+        let result = bind();
+        if let Some(typing) = &self.0 {
+            typing.volatile_calls.set(before);
+        }
+        result
+    }
+
     /// The columns of the row of `table`, when the statement names the row: `t` or `(t).a`.
     pub(super) fn whole_row_columns(&self, table: TableInternalId) -> Option<Vec<usize>> {
         self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
@@ -168,11 +179,11 @@ impl TyperHandle {
     pub(super) fn assign_insert_value<'c>(
         &self,
         value: &mut Expr,
-        column: impl FnOnce() -> Option<&'c Column>,
+        column: impl FnOnce() -> Result<Option<&'c Column>>,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => typing.assign_insert_value(value, column(), tables),
+            Some(typing) => typing.assign_insert_value(value, column()?, tables),
             None => Ok(()),
         }
     }
@@ -839,6 +850,11 @@ impl StatementTypingState {
         keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
     ) -> Result<()> {
         for column in columns.iter_mut() {
+            // A parameter without a type is text here, as in any other result list.
+            if matches!(&column.expr, Expr::Typed(node) if matches!(**node, ast::Typed::Param { .. }))
+            {
+                self.finish_result_exprs(&mut [&mut column.expr], ResultListUse::Query, tables)?;
+            }
             keep_evaluated_parts(&mut column.expr)?;
             if matches!(column.expr, Expr::Literal(ast::Literal::Null)) {
                 self.type_node(&mut column.expr, Some(tables))?;

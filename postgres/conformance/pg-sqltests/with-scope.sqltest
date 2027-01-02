@@ -120,3 +120,120 @@ expect {
     2
     2|3|2
 }
+
+# PostgreSQL checks a CTE even if no query uses it.
+
+test with-query-that-no-query-uses-is-checked {
+    WITH c AS (SELECT nosuch) SELECT 1;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup tables
+test with-query-in-an-unused-with-query-is-checked {
+    WITH c AS (WITH d AS (SELECT nosuch FROM wy) SELECT 1) SELECT 1;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+# sum(wy.a) belongs to the query that reads wy, even if no query uses the CTE. So that query
+# returns one row.
+@setup tables
+test with-query-that-calls-an-aggregate-of-the-query-around-it {
+    SELECT (WITH c AS (SELECT sum(wy.a) AS s) SELECT s FROM c) FROM wy;
+    SELECT (WITH c AS (SELECT sum(wy.a) AS s) SELECT 7) FROM wy;
+}
+expect {
+    3
+    7
+}
+
+# sum() reads the CTE, and not wy.a, so it does not belong to the query that reads wy. That query
+# returns its two rows.
+@setup tables
+test aggregate-of-a-with-query-that-reads-the-query-around-it {
+    SELECT (WITH c AS (SELECT wy.a AS x) SELECT sum((SELECT x FROM c)) FROM wb) FROM wy ORDER BY 1;
+}
+expect {
+    1
+    2
+}
+
+# A role needs no privilege on the tables of a CTE that no query uses. It does need the
+# privilege on a column that the CTE reads from the query around it.
+# PostgreSQL shares roles between databases, so each test has its own role.
+test unused-with-query-that-reads-a-private-table {
+    CREATE TABLE ws_private (a int);
+    CREATE ROLE ws_reader_of_no_table;
+    SET ROLE ws_reader_of_no_table;
+    WITH c AS (SELECT a FROM ws_private) SELECT 1;
+}
+expect {
+    1
+}
+
+test unused-with-query-that-reads-a-private-column-of-the-query-around-it {
+    CREATE TABLE ws_partly_private (a int, b int);
+    INSERT INTO ws_partly_private VALUES (1, 2);
+    CREATE ROLE ws_reader_of_one_column;
+    GRANT SELECT (a) ON ws_partly_private TO ws_reader_of_one_column;
+    SET ROLE ws_reader_of_one_column;
+    SELECT (WITH c AS (SELECT ws_partly_private.b) SELECT 1) FROM ws_partly_private;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ws_partly_private
+}
+
+# No query uses `c`, so random() never runs, and tursopg accepts the statement.
+test unused-with-query-with-a-volatile-call-in-a-window-argument {
+    CREATE TABLE ws_two_rows (a int);
+    INSERT INTO ws_two_rows VALUES (1), (2);
+    SELECT count((WITH c AS (SELECT random()) SELECT 1)) OVER () FROM ws_two_rows;
+}
+expect {
+    2
+    2
+}
+
+@compat-gap "syntax:window-function"
+test with-query-with-a-volatile-call-that-a-window-argument-reads {
+    CREATE TABLE ws_two_rows (a int);
+    INSERT INTO ws_two_rows VALUES (1), (2);
+    SELECT count((WITH c AS (SELECT random()) SELECT 1 FROM c)) OVER () FROM ws_two_rows;
+}
+expect {
+    2
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function in a subquery of a window function call is not supported
+}
+
+# A CTE can name only its first columns. The other columns keep their names.
+test column-list-with-fewer-names-than-columns {
+    WITH c(x) AS (SELECT 1, 2) SELECT 1;
+    WITH c(x) AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM c;
+    WITH c(x) AS (VALUES (3, 4)) SELECT * FROM c;
+    WITH RECURSIVE c(x) AS (SELECT 1, 2 AS y UNION ALL SELECT x + 1, y + 1 FROM c WHERE x < 2) SELECT * FROM c;
+}
+expect {
+    1
+    1|2
+    3|4
+    1|2
+    2|3
+}
+
+test error-column-list-with-more-names-than-columns {
+    WITH c(x, y, z) AS (SELECT 1, 2) SELECT 1;
+}
+@sqlstate 42P10
+expect error {
+    WITH query "c" has 2 columns available but 3 columns specified
+}

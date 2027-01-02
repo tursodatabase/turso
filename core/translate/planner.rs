@@ -700,14 +700,13 @@ pub(super) fn parse_where(
     Ok(())
 }
 
-/// Binds the names of the ON terms in `where_terms`. They can name the tables
-/// that [TableReferences::tables_hidden_from_term] does not hide, and in
-/// SQLite also the tables to the right of their join. They can name the
+/// Binds the names of the ON terms in `where_terms`. They can read the tables
+/// of `table_references` that `scope` does not hide, and the
 /// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
 /// is the scope of the SELECT core without its aliases.
 ///
-/// Like SQLite, a term of an outer join, or of any join in a FROM clause that
-/// has a RIGHT or FULL join, cannot name a table to the right of its join.
+/// Like SQLite, a term of an outer join cannot read a table to the right of its
+/// join. If FROM has a RIGHT or FULL join, this is true for a term of each join.
 pub(super) fn bind_join_conditions(
     where_terms: &mut [WhereTerm],
     table_references: &mut TableReferences,
@@ -717,10 +716,6 @@ pub(super) fn bind_join_conditions(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let reads_only_tables_since_comma = resolver
-        .facts()
-        .names
-        .join_condition_reads_only_tables_since_comma;
     let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
         table
             .join_info
@@ -738,25 +733,22 @@ pub(super) fn bind_join_conditions(
             .skip(1)
             .map(|table| table.internal_id)
             .collect();
-        let mut hidden_tables = table_references
-            .tables_hidden_from_term(term.origin)
-            .to_vec();
-        if reads_only_tables_since_comma {
-            hidden_tables.extend_from_slice(&tables_to_the_right);
-        } else {
-            // LATERAL is not SQLite syntax. Like PostgreSQL, an ON term cannot
-            // read a LATERAL subquery to its right.
-            hidden_tables.extend(
-                table_references
-                    .joined_tables()
-                    .iter()
-                    .filter(|table| {
-                        tables_to_the_right.contains(&table.internal_id)
-                            && table.join_info.as_ref().is_some_and(|join| join.lateral)
-                    })
-                    .map(|table| table.internal_id),
-            );
-        }
+        // As in PostgreSQL, an ON term cannot read a LATERAL subquery to its right.
+        // SQLite has no LATERAL.
+        let lateral_tables_to_the_right = table_references
+            .joined_tables()
+            .iter()
+            .filter(|table| {
+                tables_to_the_right.contains(&table.internal_id)
+                    && table.join_info.as_ref().is_some_and(|join| join.lateral)
+            })
+            .map(|table| table.internal_id);
+        let hidden_tables: Vec<TableInternalId> = scope
+            .hidden_tables
+            .iter()
+            .copied()
+            .chain(lateral_tables_to_the_right)
+            .collect();
         let names = clause_visibility(
             resolver,
             ClauseKind::On,

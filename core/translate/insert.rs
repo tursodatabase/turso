@@ -28,11 +28,10 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_names_and_subqueries, emit_returning_results, emit_returning_scan_back,
-            emit_typed_constraint_values_output, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, BindScope, NoConstantOptReason, QueryBindContext, ReturningBufferCtx,
-            WalkControl,
+            emit_returning_results, emit_returning_scan_back, emit_typed_constraint_values_output,
+            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
+            NoConstantOptReason, QueryBindContext, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -43,10 +42,10 @@ use crate::{
             QueryDestination, ResultSetColumn, SubqueryOrigin, TableReferences,
         },
         planner::{names_row_id, ROWID_STRS},
-        select::{bind_query, compile_query, BoundQuery},
+        select::{bind_query, compile_query, BoundQuery, InsertTargetColumn, QueryUse},
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
-            bind_returning, emit_non_from_clause_subqueries_for_eval_at,
+            bind_returning, bind_values_row, emit_non_from_clause_subqueries_for_eval_at,
             emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
         },
         trigger_exec::{
@@ -266,7 +265,7 @@ pub(super) fn bind_insert_statement(
     // A WITH clause of the source puts its CTEs on top of them, as SQLite's
     // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], resolver, binder))
+        .map(|with| CteScope::new(with, root, &[], resolver, binder, connection))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -325,25 +324,63 @@ pub(super) fn bind_insert_statement(
         }
         false
     };
+    let dialect = &*resolver.catalog.dialect;
     let gives_default_values = matches!(body, InsertBody::DefaultValues);
     let all_defaults = gives_default_values && columns.is_empty();
     let default_positions = positions_of_only_defaults(&table, &body);
     let is_default =
         |position: usize| all_defaults || default_positions.get(position).copied().unwrap_or(false);
-    let BoundInsertValues {
+    // SQLite and PostgreSQL bind the column list, then the source, then ON CONFLICT, then
+    // RETURNING. The order decides which error comes first. In PostgreSQL it also decides the type
+    // of a parameter: in `INSERT INTO t VALUES ($1), (2) RETURNING concat($1, 'x')`, `$1` has the
+    // type of the column.
+    let has_column_list = !columns.is_empty();
+    let mut targets = bind_insert_columns(&table, columns, dialect)?;
+    let upsert = match &mut body {
+        InsertBody::Select(_, upsert) => upsert.take(),
+        InsertBody::DefaultValues => None,
+    };
+    let check_count =
+        |values| check_insert_value_count(&table, targets.len(), has_column_list, values, dialect);
+    let BoundInsertSource {
+        source,
         values,
         value_subqueries,
-        mut upsert_actions,
-        inserting_multiple_rows,
-    } = bind_insert_values(
+    } = bind_insert_source(
+        body,
+        &table,
+        &targets,
+        &|num_values, position| {
+            check_count(num_values)?;
+            // DEFAULT for a generated column is a NULL in the source. Do not convert it: a domain can
+            // refuse NULL. Convert any other value, although the INSERT refuses it later. In PostgreSQL
+            // the error for a bad value, such as 'x' for an int column, comes first.
+            Ok(targets
+                .get(position)
+                .and_then(|target| target.column(&table))
+                .filter(|column| !column.is_generated() || !is_default(position)))
+        },
+        binder,
+        resolver,
+        connection,
+        &scope,
+    )?;
+    let num_values = match &source {
+        InsertSource::Query(query) => query.plan.select_result_columns().len(),
+        InsertSource::SingleRow => values.len(),
+    };
+    check_count(num_values)?;
+    // If there are fewer values than columns, the other columns get their defaults.
+    targets.truncate(num_values);
+    let rowid = BoundRowid::bind(&table, &targets, resolver);
+    let mut upsert_actions = bind_upsert_targets(
+        upsert,
         binder,
         connection,
         resolver,
         &scope,
-        &table,
-        &columns,
-        &mut body,
         namespace,
+        &table,
         tbl_name.alias.as_ref(),
     )?;
     let updates_on_conflict = upsert_actions
@@ -356,56 +393,8 @@ pub(super) fn bind_insert_statement(
     } else {
         Vec::new()
     };
-    let (mut table_references, returning) = bind_insert_returning(
-        binder,
-        resolver,
-        &table,
-        table_name.as_str(),
-        namespace,
-        &mut returning,
-        &scope,
-        connection,
-    )?;
-    let returning_reads = roles::columns_read_of(
-        &resolver.typing,
-        table_references.joined_tables()[0].internal_id,
-        returning.columns.iter().map(|column| &column.expr),
-        &returning.subqueries,
-    )?;
-    let reads_columns = updates_on_conflict
-        || upsert_actions
-            .iter()
-            .any(|(_, upsert)| upsert.index.is_some())
-        || returning_reads.any();
-    require_upsert_privileges(
-        &table_references,
-        &upsert_actions,
-        returning_reads,
-        resolver,
-    )?;
-    let mut row_checks = row_security::new_row_checks(
-        resolver,
-        namespace,
-        table_name.as_str(),
-        crate::security::policy::Command::Insert,
-        reads_columns,
-    );
-    let mut upsert_row_checks = if updates_on_conflict {
-        crate::translate::row_security::upsert_row_checks(resolver, namespace, table_name.as_str())
-    } else {
-        Default::default()
-    };
-    row_security::bind_checks(
-        row_checks
-            .iter_mut()
-            .chain(&mut upsert_row_checks.conflicting_row)
-            .chain(&mut upsert_row_checks.updated_row),
-        &table_references.joined_tables()[0],
-        resolver,
-    )?;
-    // The rowid determines which UPSERT arms can run. Resolve it before
-    // binding those arms, but keep target errors after the source query.
-    let rowid = BoundRowid::bind(&table, &columns, resolver);
+    let mut table_references =
+        insert_target_table(binder, resolver, &table, table_name.as_str(), namespace);
     let constraints = if let Some(btree_table) = table.btree() {
         build_constraints_to_check(
             table_name.as_str(),
@@ -467,34 +456,65 @@ pub(super) fn bind_insert_statement(
         require_target_reads(&table_references, &read, resolver);
         do_updates.push(Some(do_update));
     }
-
-    let source = bind_insert_source(
-        body,
-        inserting_multiple_rows,
+    let returning = bind_returning(
         binder,
+        &mut table_references,
+        &mut returning,
+        &scope,
         resolver,
         connection,
-        &scope,
     )?;
-    let num_values = match &source {
-        InsertSource::Query(query) => query.plan.select_result_columns().len(),
-        _ => values.len(),
-    };
-    let targets = bind_insert_columns(
-        &table,
-        columns,
-        num_values,
-        &is_default,
-        &*resolver.catalog.dialect,
-    )?;
-    if !overriding_system_value && !connection.writes_stored_values() {
-        for (position, target) in targets.iter().enumerate() {
-            match target.column(&table) {
-                Some(column) if !is_default(position) => column.ensure_insert_value_allowed()?,
-                _ => {}
-            }
+    // A generated column accepts only DEFAULT. PostgreSQL checks this after it binds all clauses.
+    for (position, target) in targets.iter().enumerate() {
+        let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
+            continue;
+        };
+        if column.is_generated() {
+            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn {
+                column: &column.name,
+            }));
+        }
+        if !overriding_system_value && !connection.writes_stored_values() {
+            column.ensure_insert_value_allowed()?;
         }
     }
+    let returning_reads = roles::columns_read_of(
+        &resolver.typing,
+        table_references.joined_tables()[0].internal_id,
+        returning.columns.iter().map(|column| &column.expr),
+        &returning.subqueries,
+    )?;
+    let reads_columns = updates_on_conflict
+        || upsert_actions
+            .iter()
+            .any(|(_, upsert)| upsert.index.is_some())
+        || returning_reads.any();
+    require_upsert_privileges(
+        &table_references,
+        &upsert_actions,
+        returning_reads,
+        resolver,
+    )?;
+    let mut row_checks = row_security::new_row_checks(
+        resolver,
+        namespace,
+        table_name.as_str(),
+        crate::security::policy::Command::Insert,
+        reads_columns,
+    );
+    let mut upsert_row_checks = if updates_on_conflict {
+        crate::translate::row_security::upsert_row_checks(resolver, namespace, table_name.as_str())
+    } else {
+        Default::default()
+    };
+    row_security::bind_checks(
+        row_checks
+            .iter_mut()
+            .chain(&mut upsert_row_checks.conflicting_row)
+            .chain(&mut upsert_row_checks.updated_row),
+        &table_references.joined_tables()[0],
+        resolver,
+    )?;
     roles::require_write_privileges(
         resolver,
         namespace,
@@ -507,26 +527,6 @@ pub(super) fn bind_insert_statement(
         },
         &roles::ColumnsRead::default(),
     );
-    let source = match source {
-        // The typer converts each value to its column's type, for any table.
-        InsertSource::Query(query) => {
-            let plan = resolver.typing.assign_insert_source(
-                query.plan,
-                &|position| {
-                    // The INSERT computes a generated column. The source has a NULL there, so do
-                    // not convert it: a domain can refuse NULL.
-                    targets
-                        .get(position)
-                        .and_then(|target| target.column(&table))
-                        .filter(|column| !column.is_generated())
-                },
-                || binder.table_reference_counter.next(),
-                resolver,
-            )?;
-            InsertSource::Query(Box::new(BoundQuery { plan }))
-        }
-        InsertSource::SingleRow => InsertSource::SingleRow,
-    };
     let columns = InsertColumns::bind(&table, targets, rowid, resolver)?;
     let upserts = if upsert_actions.is_empty() {
         turso_assert!(
@@ -568,7 +568,7 @@ pub(super) struct BoundInsert {
     source: InsertSource,
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    /// See [BoundInsertValues::value_subqueries].
+    /// See [BoundInsertSource::value_subqueries].
     value_subqueries: Vec<NonFromClauseSubquery>,
     pub(super) table_references: TableReferences,
     pub(super) returning: BoundReturning,
@@ -2374,15 +2374,6 @@ fn require_target_reads(
     );
 }
 
-struct BoundInsertValues {
-    #[allow(clippy::vec_box)]
-    values: Vec<Box<Expr>>,
-    /// The subqueries that `values` reads.
-    value_subqueries: Vec<NonFromClauseSubquery>,
-    upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
-    inserting_multiple_rows: bool,
-}
-
 /// Whether `expr` or one of its children is a subquery that is not bound yet.
 pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     let mut found_subquery = false;
@@ -2427,7 +2418,7 @@ fn positions_of_only_defaults(table: &Table, body: &InsertBody) -> Vec<bool> {
 fn resolve_defaults_in_row(
     row: &mut [Box<Expr>],
     table: &Table,
-    columns: &[ast::Name],
+    targets: &[InsertTarget],
     resolver: &Resolver,
 ) -> Result<()> {
     for (i, expr) in row.iter_mut().enumerate() {
@@ -2436,30 +2427,13 @@ fn resolve_defaults_in_row(
         }
         // An omitted column gets the DEFAULT as the schema bound it. Like PostgreSQL,
         // the statement needs no USAGE on what the DEFAULT names.
-        *expr = match insert_target_column(table, columns, i, &*resolver.catalog.dialect) {
+        *expr = match targets.get(i).and_then(|target| target.column(table)) {
             Some(col) if !col.is_generated() => column_default_expr(col, resolver)?,
             // The row computes a generated column, and nothing reads this NULL.
             _ => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
     Ok(())
-}
-
-/// The column that the value at `position` of an INSERT row is written to.
-fn insert_target_column<'a>(
-    table: &'a Table,
-    columns: &[ast::Name],
-    position: usize,
-    dialect: &dyn crate::Dialect,
-) -> Option<&'a Column> {
-    if columns.is_empty() {
-        return positional_columns(table, dialect)
-            .nth(position)
-            .map(|(_, column)| column);
-    }
-    columns
-        .get(position)
-        .and_then(|name| table.get_column_by_name(name.as_str()).map(|(_, col)| col))
 }
 
 /// The columns that the values of an INSERT without a column list go to, in order, each with
@@ -2501,116 +2475,27 @@ pub(super) fn bound_column_default<'a>(
         .map(Cow::Owned))
 }
 
+/// Binds the conflict target of each ON CONFLICT clause, in the order in which they are written.
 #[expect(clippy::too_many_arguments)]
-#[turso_macros::trace_stack]
-fn bind_insert_values(
+fn bind_upsert_targets(
+    mut upsert: Option<Box<Upsert>>,
     binder: &mut super::bind::BindContext<'_>,
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
     scope: &BindScope,
-    table: &Table,
-    columns: &[ast::Name],
-    body: &mut InsertBody,
     namespace: NamespaceRef,
+    table: &Table,
     alias: Option<&ast::Name>,
-) -> Result<BoundInsertValues> {
-    let mut values: Vec<Box<Expr>> = vec![];
-    let value_query = QueryBindContext::default();
-    let mut upsert: Option<Box<Upsert>> = None;
-    let mut upsert_actions = Vec::new();
-    let mut inserting_multiple_rows = false;
-    match body {
-        InsertBody::DefaultValues => {
-            // Generate default values for the table.
-            values = positional_columns(table, &*resolver.catalog.dialect)
-                .map(|(_, column)| column_default_expr(column, resolver))
-                .collect::<Result<_>>()?;
-        }
-        InsertBody::Select(select, upsert_opt) => {
-            if is_values_list_of_insert(select, resolver) {
-                // DEFAULT is a value only in a VALUES list that is the source
-                // itself. In a compound SELECT it stays, and binding refuses it.
-                if let OneSelect::Values(values_expr) = &mut select.body.select {
-                    for row in values_expr.iter_mut() {
-                        resolve_defaults_in_row(row, table, columns, resolver)?;
-                    }
-                }
-                match &mut select.body.select {
-                    // With ORDER BY or LIMIT, the VALUES list is bound as a query, which refuses
-                    // them.
-                    OneSelect::Values(rows)
-                        if rows.len() <= 1
-                            && select.order_by.is_empty()
-                            && select.limit.is_none() =>
-                    {
-                        let Some(mut row) = rows.pop() else {
-                            crate::bail_parse_error!("no values to insert");
-                        };
-                        // The row can read no table. So a name in double quotes is a string when
-                        // DQS is on, and any other name is an error. SQLite ignores the WITH clause
-                        // here.
-                        let mut no_tables = TableReferences::new(vec![], vec![]);
-                        let value_scope = BindScope {
-                            completion: crate::translate::expr::FinishMode::ByCaller,
-                            clause: SubqueryOrigin::ExprWithoutFromClause,
-                            query: Some(&value_query),
-                            ..*scope
-                        };
-                        // PostgreSQL finds the types of all values in the row before it converts
-                        // one. Example: `VALUES ($1, $1)` into an integer and a text column is an
-                        // error.
-                        for expr in row.iter_mut() {
-                            bind_names_and_subqueries(
-                                expr,
-                                Some(&mut no_tables),
-                                &value_scope,
-                                resolver,
-                                binder,
-                                connection,
-                            )?;
-                        }
-                        for (position, expr) in row.iter_mut().enumerate() {
-                            let dialect = &*resolver.catalog.dialect;
-                            resolver.typing.assign_insert_value(
-                                expr,
-                                || insert_target_column(table, columns, position, dialect),
-                                Some(&no_tables),
-                            )?;
-                        }
-                        values = row;
-                    }
-                    _ => inserting_multiple_rows = true,
-                }
-            } else {
-                inserting_multiple_rows = true;
-            }
-            upsert = upsert_opt.take();
-        }
+) -> Result<Vec<(ResolvedUpsertTarget, Box<Upsert>)>> {
+    let mut actions = Vec::new();
+    while let Some(mut clause) = upsert {
+        upsert = clause.next.take();
+        let target = resolve_upsert_target(
+            binder, connection, resolver, scope, namespace, table, alias, &clause,
+        )?;
+        actions.push((target, clause));
     }
-    while let Some(mut upsert_opt) = upsert.take() {
-        let next = upsert_opt.next.take();
-        upsert_actions.push((
-            // resolve the constrained target for UPSERT in the chain
-            resolve_upsert_target(
-                binder,
-                connection,
-                resolver,
-                scope,
-                namespace,
-                table,
-                alias,
-                &upsert_opt,
-            )?,
-            upsert_opt,
-        ));
-        upsert = next;
-    }
-    Ok(BoundInsertValues {
-        values,
-        value_subqueries: value_query.subqueries.into_inner(),
-        upsert_actions,
-        inserting_multiple_rows,
-    })
+    Ok(actions)
 }
 
 enum InsertSource {
@@ -2618,29 +2503,109 @@ enum InsertSource {
     Query(Box<BoundQuery>),
 }
 
-/// Binds the source of an INSERT. [bind_insert_values] already bound a source with one row. The
-/// other sources use a coroutine whose registers are assigned during compilation.
+struct BoundInsertSource {
+    source: InsertSource,
+    /// The values of [InsertSource::SingleRow]. Empty for a query.
+    #[allow(clippy::vec_box)]
+    values: Vec<Box<Expr>>,
+    /// The subqueries that `values` reads.
+    value_subqueries: Vec<NonFromClauseSubquery>,
+}
+
+/// Binds the source of an INSERT, and converts each value to the type of its column. A source
+/// with many rows, or with a SELECT, uses a coroutine whose registers are assigned during
+/// compilation.
+#[expect(clippy::too_many_arguments)]
+#[turso_macros::trace_stack]
 fn bind_insert_source(
     body: InsertBody,
-    multiple: bool,
+    table: &Table,
+    targets: &[InsertTarget],
+    target_column: InsertTargetColumn<'_, '_>,
     binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     scope: &BindScope,
-) -> Result<InsertSource> {
-    match body {
-        InsertBody::DefaultValues => Ok(InsertSource::SingleRow),
-        InsertBody::Select(_, _) if !multiple => Ok(InsertSource::SingleRow),
-        InsertBody::Select(select, _) => Ok(InsertSource::Query(Box::new(bind_query(
-            select,
-            resolver,
-            binder,
-            QueryDestination::Unset,
-            connection,
-            scope,
-            true,
-        )?))),
+) -> Result<BoundInsertSource> {
+    let mut select = match body {
+        InsertBody::DefaultValues => {
+            let values = targets
+                .iter()
+                .filter_map(|target| target.column(table))
+                .map(|column| column_default_expr(column, resolver))
+                .collect::<Result<_>>()?;
+            return Ok(BoundInsertSource {
+                source: InsertSource::SingleRow,
+                values,
+                value_subqueries: Vec::new(),
+            });
+        }
+        InsertBody::Select(select, _) => select,
+    };
+    let is_values_list = is_values_list_of_insert(&select, resolver);
+    // DEFAULT is allowed only when the VALUES list is the source itself. Anywhere else it stays in
+    // the tree, and binding refuses it.
+    if let (OneSelect::Values(rows), true) = (&mut select.body.select, is_values_list) {
+        for row in rows.iter_mut() {
+            resolve_defaults_in_row(row, table, targets, resolver)?;
+        }
+        // VALUES with ORDER BY or LIMIT is an error. [bind_query] below reports it.
+        if rows.len() <= 1 && select.order_by.is_empty() && select.limit.is_none() {
+            let Some(row) = rows.pop() else {
+                crate::bail_parse_error!("no values to insert");
+            };
+            // The row cannot read the CTEs of the WITH clause, as in SQLite.
+            return bind_insert_row(row, target_column, binder, resolver, connection, scope);
+        }
     }
+    let query = bind_query(
+        select,
+        resolver,
+        binder,
+        QueryDestination::Unset,
+        connection,
+        scope,
+        QueryUse::InsertSource(target_column),
+    )?;
+    Ok(BoundInsertSource {
+        source: InsertSource::Query(Box::new(query)),
+        values: Vec::new(),
+        value_subqueries: Vec::new(),
+    })
+}
+
+/// Binds the values of an INSERT with one row.
+#[allow(clippy::vec_box)]
+fn bind_insert_row(
+    mut values: Vec<Box<Expr>>,
+    target_column: InsertTargetColumn<'_, '_>,
+    binder: &mut super::bind::BindContext<'_>,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    scope: &BindScope,
+) -> Result<BoundInsertSource> {
+    let query = QueryBindContext::default();
+    // The row can read no table. So a name in double quotes is a string when DQS is on, and any
+    // other name is an error.
+    bind_values_row(
+        &mut values,
+        &mut TableReferences::new_empty(),
+        &BindScope {
+            completion: crate::translate::expr::FinishMode::ByCaller,
+            clause: SubqueryOrigin::ExprWithoutFromClause,
+            query: Some(&query),
+            ..*scope
+        },
+        Some(target_column),
+        resolver,
+        binder,
+        connection,
+    )?;
+    Ok(BoundInsertSource {
+        source: InsertSource::SingleRow,
+        values,
+        value_subqueries: query.subqueries.into_inner(),
+    })
 }
 
 /// Whether the source is the VALUES list of the INSERT itself. Only there can a value be DEFAULT.
@@ -2960,14 +2925,9 @@ impl InsertColumns {
     fn bind(
         table: &Table,
         targets: Vec<InsertTarget>,
-        mut rowid: BoundRowid,
+        rowid: BoundRowid,
         resolver: &Resolver,
     ) -> Result<Self> {
-        // `rowid` was bound before the values were counted. With fewer values than
-        // columns, the rowid alias can be a column that gets its default.
-        if let BoundRowid::Alias { value_index, .. } = &mut rowid {
-            *value_index = value_index.filter(|index| *index < targets.len());
-        }
         let mut record: smallvec::SmallVec<[_; 4]> = table
             .columns()
             .iter()
@@ -3031,60 +2991,31 @@ impl InsertTarget {
     }
 }
 
-/// Returns the column that each value goes to. `is_default` tells for the position of a value
-/// whether every row has DEFAULT there. A generated column takes no other value, and in SQLite
-/// mode it takes no value at all.
+/// Returns the columns that an INSERT gives values to: those in its column list `names`. Without a
+/// list, it is all columns that are not hidden. SQLite also leaves out the generated columns.
 fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
-    num_values: usize,
-    is_default: &dyn Fn(usize) -> bool,
     dialect: &dyn crate::Dialect,
 ) -> Result<Vec<InsertTarget>> {
-    let positional = positional_columns(table, dialect);
-    let expected = if names.is_empty() {
-        positional.clone().count()
-    } else {
-        names.len()
-    };
-    if expected != num_values {
-        let refusal = Refusal::InsertValueCount {
-            table,
-            columns: expected,
-            values: num_values,
-        };
-        if names.is_empty() && num_values < expected {
-            dialect.checks().check_insert_fewer_values(refusal)?;
-        } else {
-            return Err(dialect.refusal_error(refusal));
-        }
-    }
-    let check_generated = |position: usize, column: &Column, name: &str| {
-        let takes_value =
-            dialect.facts().writes.insert_counts_generated_columns && is_default(position);
-        if column.is_generated() && !takes_value {
-            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: name }));
-        }
-        Ok(())
-    };
     if names.is_empty() {
-        // With fewer values than columns, the other columns get their defaults.
-        return positional
-            .take(num_values)
-            .enumerate()
-            .map(|(position, (index, column))| {
-                check_generated(position, column, &column.name)?;
-                Ok(InsertTarget::Column(index))
-            })
-            .collect();
+        return Ok(positional_columns(table, dialect)
+            .map(|(index, _)| InsertTarget::Column(index))
+            .collect());
     }
     names
         .into_iter()
-        .enumerate()
-        .map(|(position, name)| {
+        .map(|name| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
-                check_generated(position, column, &key)?;
+                // In PostgreSQL, the column list can name a generated column. Its value must be
+                // DEFAULT.
+                let takes_default = dialect.facts().writes.insert_counts_generated_columns;
+                if column.is_generated() && !takes_default {
+                    return Err(
+                        dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
+                    );
+                }
                 Ok(InsertTarget::Column(index))
             } else if names_row_id(dialect, &key) {
                 Ok(InsertTarget::Rowid(name))
@@ -3096,6 +3027,29 @@ fn bind_insert_columns(
             }
         })
         .collect()
+}
+
+/// Refuses an INSERT of `num_values` values into `num_columns` columns. PostgreSQL accepts fewer
+/// values than columns if the INSERT has no column list.
+fn check_insert_value_count(
+    table: &Table,
+    num_columns: usize,
+    has_column_list: bool,
+    num_values: usize,
+    dialect: &dyn crate::Dialect,
+) -> Result<()> {
+    if num_columns == num_values {
+        return Ok(());
+    }
+    let refusal = Refusal::InsertValueCount {
+        table,
+        columns: num_columns,
+        values: num_values,
+    };
+    if has_column_list || num_values > num_columns {
+        return Err(dialect.refusal_error(refusal));
+    }
+    dialect.checks().check_insert_fewer_values(refusal)
 }
 
 /// Assign registers to the columns of a bound INSERT.
@@ -3175,8 +3129,12 @@ enum BoundRowid {
 }
 
 impl BoundRowid {
-    fn bind(table: &Table, columns: &[ast::Name], resolver: &Resolver) -> Self {
-        let value_index = rowid_value_index(table, columns, &*resolver.catalog.dialect);
+    fn bind(table: &Table, targets: &[InsertTarget], resolver: &Resolver) -> Self {
+        // If more than one value is for the rowid, the last one is used, as in SQLite's
+        // sqlite3Insert (ipkColumn).
+        let value_index = targets
+            .iter()
+            .rposition(|target| target.column(table).is_none_or(Column::is_rowid_alias));
         let Some((column_index, _)) = table
             .columns()
             .iter()
@@ -3209,25 +3167,6 @@ impl BoundRowid {
     /// An omitted alias whose value comes from a default can also conflict.
     fn is_supplied(&self) -> bool {
         !matches!(self, Self::Generated)
-    }
-}
-
-/// The index of the value that gives the rowid, if a value gives it. The last
-/// value that names the rowid wins, as in SQLite's sqlite3Insert (ipkColumn).
-fn rowid_value_index(
-    table: &Table,
-    columns: &[ast::Name],
-    dialect: &dyn crate::Dialect,
-) -> Option<usize> {
-    if columns.is_empty() {
-        positional_columns(table, dialect).position(|(_, column)| column.is_rowid_alias())
-    } else {
-        columns
-            .iter()
-            .rposition(|name| match table.get_column_by_name(name.as_str()) {
-                Some((_, column)) => column.is_rowid_alias(),
-                None => names_row_id(dialect, name.as_str()),
-            })
     }
 }
 
@@ -4130,21 +4069,15 @@ fn translate_virtual_table_insert(
     Ok(())
 }
 
-/// Builds the table references of an INSERT, which hold only the target table,
-/// and plans the INSERT's RETURNING clause against them: its CTEs, its
-/// subqueries and its result columns.
-#[expect(clippy::too_many_arguments)]
-fn bind_insert_returning(
+/// Returns the table references of an INSERT: only the target table.
+fn insert_target_table(
     binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,
     table: &Table,
     table_name: &str,
     namespace: NamespaceRef,
-    returning: &mut [ResultColumn],
-    scope: &BindScope,
-    connection: &Arc<Connection>,
-) -> Result<(TableReferences, BoundReturning)> {
-    let mut table_references = TableReferences::new(
+) -> TableReferences {
+    TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
             identifier: resolver.schema().ident_rules().key(table_name).into(),
@@ -4163,17 +4096,7 @@ fn bind_insert_returning(
             permissions: None,
         }],
         vec![],
-    );
-
-    let returning = bind_returning(
-        binder,
-        &mut table_references,
-        returning,
-        scope,
-        resolver,
-        connection,
-    )?;
-    Ok((table_references, returning))
+    )
 }
 
 /// Emits the RETURNING row of an INSERT from the registers that hold the

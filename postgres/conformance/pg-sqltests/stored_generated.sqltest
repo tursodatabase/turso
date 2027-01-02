@@ -1141,6 +1141,62 @@ expect {
     3|6|4
 }
 
+# PostgreSQL converts all values of the row before it refuses a value for a generated column.
+test error-value-of-another-column-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t VALUES ('x', 1);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+test error-type-of-the-value-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t (g) VALUES (true);
+}
+@sqlstate 42804
+expect error {
+    column "g" is of type integer but expression is of type boolean
+}
+
+test error-type-of-a-row-of-several-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t (g) VALUES (true), (false);
+}
+@sqlstate 42804
+expect error {
+    column "g" is of type integer but expression is of type boolean
+}
+
+test error-type-of-a-query-column-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t (g) SELECT true;
+}
+@sqlstate 42804
+expect error {
+    column "g" is of type integer but expression is of type boolean
+}
+
+# PostgreSQL binds all clauses before it refuses a value for a generated column.
+test error-in-returning-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t VALUES (1, 5) RETURNING nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+test error-in-on-conflict-comes-before-the-identity-column {
+    CREATE TABLE t (a int PRIMARY KEY, i int GENERATED ALWAYS AS IDENTITY);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET a = 'x';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
 # DEFAULT stores the computed value in a generated column, and not NULL.
 test insert-default-for-a-constant-generated-column-in-several-rows {
     CREATE TABLE sgc (a int, b int GENERATED ALWAYS AS (1) STORED, c int);

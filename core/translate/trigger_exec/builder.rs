@@ -31,7 +31,7 @@ use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{emit_output_text, BindScope};
 use crate::translate::plan::{ColumnMask, Plan, QueryDestination};
-use crate::translate::select::{bind_query, compile_query, translate_select};
+use crate::translate::select::{bind_query, compile_query, translate_select, QueryUse};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
@@ -254,7 +254,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             scalar_destination(reg),
             self.connection,
             &BindScope::default(),
-            false,
+            QueryUse::Query,
         )?;
         refuse_set_returning_call(&query.plan, "a text of an error of a trigger")?;
         let value_type = query.plan.result_value_types();
@@ -511,7 +511,7 @@ fn emit_typed_value(
         scalar_destination(reg),
         connection,
         &BindScope::default(),
-        true,
+        QueryUse::AssignedValue,
     )?;
     refuse_set_returning_call(&query.plan, "a value that a trigger assigns to NEW")?;
     resolver

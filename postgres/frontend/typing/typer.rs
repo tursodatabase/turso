@@ -7,6 +7,8 @@
 //! PostgreSQL's `ParseState` with the hooks of parse_param.c.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -52,7 +54,7 @@ impl TyperState {
     pub(crate) fn statement(&self) -> StatementTyperState {
         StatementTyperState {
             typer: self.clone(),
-            params: Params { types: Vec::new() },
+            params: Params::default(),
             callers: Vec::new(),
         }
     }
@@ -75,9 +77,41 @@ impl TypeLookup for TyperState {
 
 /// The parameter types of a statement (`VarParamState`). 0 means unused, and
 /// `unknown` means no use has typed it yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Params {
     pub(super) types: Vec<Oid>,
+    /// The uses of parameters that have no type. Maps the `untyped_use` of a [Typed::Param] to the
+    /// number of the parameter. Example: `$1` in `$1 IS NULL`.
+    untyped_uses: BTreeMap<NonZeroU32, usize>,
+    /// The number of untyped uses so far, including those that have a type now.
+    untyped_use_count: u32,
+}
+
+impl Params {
+    /// Adds a use of parameter `paramno`, which has no type yet. Returns the ID of the use.
+    fn add_untyped_use(&mut self, paramno: usize) -> NonZeroU32 {
+        self.untyped_use_count += 1;
+        let number = NonZeroU32::new(self.untyped_use_count).expect("the count is not 0");
+        self.untyped_uses.insert(number, paramno);
+        number
+    }
+
+    /// Removes a use that now has a type. Does nothing if it was already removed, because copies of a
+    /// node have the same number.
+    pub(super) fn remove_untyped_use(&mut self, number: Option<NonZeroU32>) {
+        if let Some(number) = number {
+            self.untyped_uses.remove(&number);
+        }
+    }
+
+    /// Returns a parameter that has no type in one use and has a type in another. Example: `$1` in
+    /// `$1 IS NULL AND $1 = 1`. Port of `check_variable_parameters`.
+    pub(super) fn ambiguous_parameter(&self) -> Option<usize> {
+        self.untyped_uses
+            .values()
+            .copied()
+            .find(|paramno| self.types[*paramno - 1] != UNKNOWNOID)
+    }
 }
 
 /// The typing of one statement.
@@ -170,6 +204,7 @@ impl ParseState<'_> {
                 parameter: parameter.clone(),
                 ty: dialect_type(ty.id.0, -1),
                 collation: CollationId(self.get_typcollation(ty.id.0)),
+                untyped_use: None,
             }));
         }
         if let ParameterKind::CallerColumn { .. } = parameter.kind {
@@ -212,10 +247,12 @@ impl ParseState<'_> {
             *pptype = UNKNOWNOID;
         }
         let paramtype = *pptype;
+        let untyped_use = (paramtype == UNKNOWNOID).then(|| self.params.add_untyped_use(paramno));
         Ok(typed(Typed::Param {
             parameter: parameter.clone(),
             ty: dialect_type(paramtype, -1),
             collation: CollationId(self.get_typcollation(paramtype)),
+            untyped_use,
         }))
     }
 
@@ -225,7 +262,12 @@ impl ParseState<'_> {
         let Expr::Typed(param) = node else {
             unreachable!("the caller checked that the node is a Param");
         };
-        let Typed::Param { parameter, .. } = *param else {
+        let Typed::Param {
+            parameter,
+            untyped_use,
+            ..
+        } = *param
+        else {
             unreachable!("the caller checked that the node is a Param");
         };
         let paramno = parameter.index.get() as usize;
@@ -251,11 +293,13 @@ impl ParseState<'_> {
             ))
             .into());
         }
+        self.params.remove_untyped_use(untyped_use);
         // The typmod stays -1, so a length conversion still runs.
         Ok(typed(Typed::Param {
             parameter,
             ty: dialect_type(target_type_id, -1),
             collation: CollationId(self.get_typcollation(target_type_id)),
+            untyped_use: None,
         }))
     }
 

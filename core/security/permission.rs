@@ -392,6 +392,19 @@ impl RequiredPermissions {
         }
     }
 
+    /// Runs `bind` for a query that never runs, such as a CTE that no query uses. The statement
+    /// then needs no privilege on the tables of that query. It still needs the privilege on a
+    /// column that the query reads from a query around it, as in PostgreSQL.
+    pub(crate) fn without_relations_of<T>(&self, bind: impl FnOnce() -> T) -> T {
+        let count = |list: &Mutex<RequiredPermissionsState>| list.lock().relations.len();
+        let before = self.0.as_deref().map(count);
+        let result = bind();
+        if let (Some(list), Some(before)) = (&self.0, before) {
+            list.lock().relations.truncate(before);
+        }
+        result
+    }
+
     /// Records that the statement needs `privilege` on relation `name` of
     /// `namespace` for the role that `check_as_user` says. `is_target` says
     /// that the relation is the table that the statement writes. Returns the

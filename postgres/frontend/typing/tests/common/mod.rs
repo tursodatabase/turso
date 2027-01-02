@@ -762,6 +762,7 @@ fn render_typed(node: &Typed) -> String {
             parameter,
             ty,
             collation,
+            ..
         } => format!(
             "(param {} {} {} {})",
             parameter.index, ty.id.0, ty.modifier.0, collation.0
