@@ -20,6 +20,11 @@ cargo run --bin differential_fuzzer -- loop 50                     # 50 runs wit
 
 Run with `--help` for all options (statement count, tables, columns, `--profile`, `--verbose`).
 
+`--profile window-functions` makes half of the result columns window
+functions. `--window-function-probability 0.3` sets that share for each
+profile: it adds window functions to another profile, and `0` removes them
+from `window-functions`.
+
 ## Findings
 
 A run does not stop at the first failure. For each failure the fuzzer:
