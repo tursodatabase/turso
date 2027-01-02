@@ -47,11 +47,11 @@ conflict in an attached database also rolls back the writes to the main database
 
 `TxReadSet` in `core/mvcc/database/read_set.rs` has three kinds of reads.
 
-| Read | Who records it | What COMMIT asks |
-|------|----------------|------------------|
-| Probed key | A probe for one key: the rowid of a parent row, or a prefix of a key of a parent UNIQUE index or of a child index | Does each key with this value exist at `end_ts` as it did at `begin_ts`? (`CommitCheck::KeyExistence`) |
-| Range | A walk of more than one key, such as a scan of a child table that COMMIT cannot check by key | Did a version in the range begin or end in the window? (`CommitCheck::AnyChange`) |
-| New-row check | A scan of a child table without an index on the foreign key columns, for the child rows of one parent key (`Insn::CheckNewRowsAtCommit`) | Did another transaction give a row this key, with an INSERT or an UPDATE, and is the row still there? |
+| Read          | Who records it                                                                                                                                                                                                                                                          | What COMMIT asks                                                                                       |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Probed key    | A probe for one key: the rowid of a parent row, or a prefix of a key of a parent UNIQUE index or of a child index                                                                                                                                                       | Does each key with this value exist at `end_ts` as it did at `begin_ts`? (`CommitCheck::KeyExistence`) |
+| Range         | A walk of more than one key, such as a scan of a child table that COMMIT cannot check by key                                                                                                                                                                            | Did a version in the range begin or end in the window? (`CommitCheck::AnyChange`)                      |
+| New-row check | A scan of a child table without an index on the foreign key columns, when a removed parent key looks for child rows of one parent key (`Insn::CheckNewRowsAtCommit`); a scan that repairs counted violations when a parent key is added records the whole table instead | Did another transaction give a row this key, with an INSERT or an UPDATE, and is the row still there?  |
 
 A cursor records nothing unless the translator marks it. `translate/fkeys.rs` marks the
 cursors of the checks. These cursors have no mark:

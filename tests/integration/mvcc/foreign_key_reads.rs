@@ -2684,6 +2684,132 @@ fn statement_that_is_not_reset_does_not_widen_the_check_of_its_transaction() {
     }
 }
 
+/// What this test checks: When a parent INSERT or UPDATE scans child rows to
+/// repair a counted deferred foreign key violation, COMMIT conflicts if another
+/// transaction deleted or updated the matching child row after the snapshot.
+/// Why this matters: A new-row check inspects only versions that began after
+/// the snapshot, so without a full-table check on unindexed repair scans, a
+/// concurrent child delete or update leaves an unrepaired orphan row committed.
+#[test]
+fn fk_parent_repair_scan_conflicts_with_child_delete_or_update() {
+    let parent_repairs = [
+        "INSERT INTO parent VALUES (2)",
+        "UPDATE parent SET id = 2 WHERE id = 1",
+    ];
+    let child_cleanups = [
+        "DELETE FROM child WHERE id = 10",
+        "UPDATE child SET parent_id = NULL WHERE id = 10",
+    ];
+
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for parent_repair in parent_repairs {
+            for child_cleanup in child_cleanups {
+                let db = MvccTestDbNoConn::new_with_random_db();
+                let setup = connect(&db);
+                setup
+                    .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                setup
+                    .execute(
+                        "CREATE TABLE child(\
+                            id INTEGER PRIMARY KEY, \
+                            parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED\
+                        )",
+                    )
+                    .unwrap();
+
+                if child_indexes == ChildIndexes::Yes {
+                    setup
+                        .execute("CREATE INDEX child_parent_id ON child(parent_id)")
+                        .unwrap();
+                }
+
+                setup.execute("INSERT INTO parent VALUES (1)").unwrap();
+                fk_connect(&db, false)
+                    .execute("INSERT INTO child VALUES (10, 2)")
+                    .unwrap();
+
+                let writer = begin(&db);
+                connect(&db).execute(child_cleanup).unwrap();
+
+                writer
+                    .execute("INSERT INTO child VALUES (99, 999)")
+                    .unwrap();
+                writer.execute(parent_repair).unwrap();
+                assert_conflict(writer.execute("COMMIT"), child_indexes);
+
+                let orphan_ids = ints(
+                    &connect(&db),
+                    "SELECT id FROM child \
+                     WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM parent)",
+                );
+                assert_eq!(
+                    orphan_ids,
+                    Vec::<i64>::new(),
+                    "{child_indexes:?}, {parent_repair}, {child_cleanup}"
+                );
+            }
+        }
+    }
+}
+
+/// What this test checks: With `PRAGMA foreign_keys = ON` on every connection
+/// from table creation, a multi-row self-referencing INSERT whose second row
+/// repairs an immediate violation counted on its first row conflicts at COMMIT
+/// if another transaction deleted the child row that matched the repair scan.
+/// Why this matters: Even when no connection ever disables foreign keys, an
+/// unindexed repair scan that checked only new rows at COMMIT would commit an
+/// orphan row.
+#[test]
+fn fk_immediate_multirow_insert_repair_scan_conflicts_with_child_delete() {
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute(
+                "CREATE TABLE node(\
+                    id INTEGER PRIMARY KEY, \
+                    u BLOB UNIQUE, \
+                    ref_u INTEGER REFERENCES node(u)\
+                )",
+            )
+            .unwrap();
+
+        if child_indexes == ChildIndexes::Yes {
+            setup
+                .execute("CREATE INDEX node_ref_u ON node(ref_u)")
+                .unwrap();
+        }
+
+        setup
+            .execute("INSERT INTO node VALUES (1, 2, NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO node VALUES (10, NULL, 2)")
+            .unwrap();
+
+        let writer = connect(&db);
+        writer.execute("BEGIN CONCURRENT").unwrap();
+        assert_eq!(ints(&writer, "SELECT count(*) FROM node"), vec![2]);
+
+        let cleaner = connect(&db);
+        cleaner.execute("DELETE FROM node WHERE id = 10").unwrap();
+        cleaner.execute("DELETE FROM node WHERE id = 1").unwrap();
+
+        writer
+            .execute("INSERT INTO node VALUES (99, NULL, 999), (2, '2', NULL)")
+            .unwrap();
+        assert_conflict(writer.execute("COMMIT"), child_indexes);
+
+        let orphan_ids = ints(
+            &connect(&db),
+            "SELECT id FROM node \
+             WHERE ref_u IS NOT NULL AND ref_u NOT IN (SELECT u FROM node WHERE u IS NOT NULL)",
+        );
+        assert_eq!(orphan_ids, Vec::<i64>::new(), "{child_indexes:?}");
+    }
+}
+
 /// Commits the transaction `reader`, whose foreign key check read a key, and
 /// the transaction `writer`, which changed that key: `reader` first if
 /// `reader_commits_first`. The second COMMIT must fail with a read-write

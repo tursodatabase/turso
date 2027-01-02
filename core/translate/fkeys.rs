@@ -1243,10 +1243,15 @@ fn emit_fk_parent_key_probe(
         label
     });
 
+    let search = match pass {
+        ParentProbePass::Old => ChildRowsSearch::CountViolations,
+        ParentProbePass::New => ChildRowsSearch::RepairViolations,
+    };
+
     emit_scan_fk_children(
         program,
         fk_ref,
-        ChildRowsSearch::ScanChildren,
+        search,
         parent_key_start,
         self_exclude_rowid,
         database_id,
@@ -2354,10 +2359,16 @@ fn new_row_check_columns(
     search: ChildRowsSearch,
     database_id: usize,
 ) -> Result<Option<Box<[NewRowCheckColumn]>>> {
+    // A repair scan decrements the violation counter for each matching child
+    // row in the snapshot, so a concurrent delete or update of that row would
+    // invalidate the repair and must conflict via `CommitCheck::AnyChange`.
     // Only an MVCC transaction checks its reads, and the temp database never
     // uses MVCC. For an attached database in the WAL mode, the instruction does
     // nothing.
-    if !program.is_mvcc_enabled() || database_id == crate::TEMP_DB_ID {
+    if !search.only_new_rows_can_break_read()
+        || !program.is_mvcc_enabled()
+        || database_id == crate::TEMP_DB_ID
+    {
         return Ok(None);
     }
 
@@ -2597,7 +2608,7 @@ fn emit_fk_delete_parent_existence_check_single(
     emit_scan_fk_children(
         program,
         fk_ref,
-        ChildRowsSearch::ScanChildren,
+        ChildRowsSearch::CountViolations,
         parent_key_start,
         // The row does not count as a child of itself, because it goes away.
         fk_ref.is_self_referencing().then_some(parent_rowid_reg),
@@ -2860,11 +2871,18 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum ChildRowsSearch {
     /// `parent_col = child_col` with the affinities of the two columns, as in
-    /// SQLite's `fkScanChildren`. The count of violations uses it. The
-    /// RESTRICT check of a dialect that checks RESTRICT before the actions
-    /// uses it too, because PostgreSQL compares the key values with the
-    /// equality of their type, and the RESTRICT trigger is a SQLite rule.
-    ScanChildren,
+    /// SQLite's `fkScanChildren`, when a removed parent key looks for child
+    /// rows that still reference it. The count of violations uses it. The
+    /// RESTRICT check of a dialect that checks RESTRICT before the actions uses
+    /// it too, because PostgreSQL compares the key values with the equality of
+    /// their type, and the RESTRICT trigger is a SQLite rule.
+    CountViolations,
+
+    /// `parent_col = child_col` with the affinities of the two columns, as in
+    /// SQLite's `fkScanChildren`, when an added parent key decrements the
+    /// violation counter for each child row that references it.
+    RepairViolations,
+
     /// `OLD.parent_col = child_col`, as in SQLite's RESTRICT trigger. The
     /// RESTRICT check at its turn uses it.
     RestrictTrigger,
@@ -2873,8 +2891,15 @@ pub(super) enum ChildRowsSearch {
 impl ChildRowsSearch {
     fn affinity(self, column: &ForeignKeyColumn) -> Affinity {
         match self {
-            Self::ScanChildren => column.comparison_affinity,
+            Self::CountViolations | Self::RepairViolations => column.comparison_affinity,
             Self::RestrictTrigger => column.restrict_trigger_affinity,
+        }
+    }
+
+    fn only_new_rows_can_break_read(self) -> bool {
+        match self {
+            Self::CountViolations | Self::RestrictTrigger => true,
+            Self::RepairViolations => false,
         }
     }
 }
