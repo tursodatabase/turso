@@ -1122,8 +1122,8 @@ impl DialectChecks for PostgresDialect {
         // PostgreSQL relations, so a stored table in the root namespace without a catalog
         // overlay is refused. A pg_class lookup would replace this.
         let relation = match namespace {
-            // The parser maps pg_catalog and information_schema to `main` and refuses `main`,
-            // so the error says pg_catalog.
+            // The parser maps pg_catalog to `main` and refuses `main`, so the error says
+            // pg_catalog.
             Some("main") => format!("pg_catalog.{table}"),
             Some(namespace) => format!("{namespace}.{table}"),
             None => table.to_owned(),
@@ -1410,11 +1410,11 @@ pub(crate) static BUILTIN_CATALOGS: LazyLock<Vec<(i64, &'static str, RelationKin
 /// stores in the order of their names.
 fn schema_names(conn: &Connection) -> impl Iterator<Item = (i64, String)> {
     let schema = conn.current_schema();
-    // The built-in `public` is a namespace of core and a built-in schema,
-    // so the built-in schemas have it already.
+    // A new database has the built-in schemas as namespaces of core, so
+    // the built-in schemas have them already.
     let mut stored: Vec<_> = schema
         .namespaces()
-        .filter(|(id, _)| *id != crate::namespace::PUBLIC_NAMESPACE)
+        .filter(|(id, _)| turso_pg_catalog::PgNamespace::by_oid(id.as_u32()).is_none())
         .map(|(id, name)| (name.to_string(), id))
         .collect();
     stored.sort();
@@ -1442,8 +1442,7 @@ fn builtin_schema_names(schema: &Schema) -> impl Iterator<Item = (i64, String)> 
 
 pub(crate) const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
 
-/// The built-in schemas that hold no relations of users, with their OIDs in
-/// `PG_NAMESPACE`.
+/// The schemas of [`BUILTIN_SCHEMA_NAMES`], with their OIDs in `PG_NAMESPACE`.
 pub(crate) fn builtin_schemas() -> impl Iterator<Item = (turso_pg_catalog::Oid, &'static str)> {
     turso_pg_catalog::PG_NAMESPACE
         .iter()
@@ -1451,11 +1450,10 @@ pub(crate) fn builtin_schemas() -> impl Iterator<Item = (turso_pg_catalog::Oid, 
         .map(|row| (row.oid, row.nspname))
 }
 
-/// Whether pg_namespace lists schema `name`: one of the schemas that
-/// PostgreSQL always has, or a namespace stored in the main database,
-/// which is what CREATE SCHEMA creates and what public is.
+/// Whether pg_namespace lists schema `name`: pg_catalog, which is the root
+/// namespace of core, or another namespace of the main database.
 pub(crate) fn namespace_exists(conn: &Connection, name: &str) -> bool {
-    BUILTIN_SCHEMA_NAMES.contains(&name)
+    name == "pg_catalog"
         || conn
             .qualifier(name)
             .is_some_and(|namespace| !namespace.is_database())
@@ -1466,7 +1464,7 @@ pub(crate) fn namespace_exists(conn: &Connection, name: &str) -> bool {
 struct SchemataTable;
 
 impl SnapshotRows for SchemataTable {
-    const NAME: &'static str = "pg_information_schema_schemata";
+    const NAME: &'static str = "schemata";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 5;
@@ -1548,10 +1546,10 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
                 ClassKind::View => true,
                 _ => return None,
             };
-            let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
-            if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
+            if class.relnamespace.is_root() {
                 return None;
             }
+            let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
             Some(InformationSchemaRelation {
                 oid: class.oid,
                 schema: schema.clone(),
@@ -1569,12 +1567,9 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
 /// - The catalogs are virtual tables. They build all their rows again each time a scan
 ///   starts, and they cannot look up a row by key. A view that joins them rescans a whole
 ///   catalog for each row of another one, so it is far slower than this table.
-/// - A view that is created in `information_schema` is kept in the root namespace of the
-///   engine, and it makes the database file impossible to open.
 ///
 /// For a view to replace this table, a catalog has to build its rows once for each
-/// statement and to look up a row by key, and a statement that creates an object in
-/// `information_schema` has to fail, as it does in PostgreSQL.
+/// statement and to look up a row by key.
 ///
 /// FIXME(pg-information-schema): This ports the `tables` view of PostgreSQL's
 /// `information_schema.sql`. It hand-codes `table_type`, `is_insertable_into` and
@@ -1586,7 +1581,7 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
 struct InformationSchemaTablesTable;
 
 impl SnapshotRows for InformationSchemaTablesTable {
-    const NAME: &'static str = "pg_information_schema_tables";
+    const NAME: &'static str = "tables";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 100;
@@ -1629,7 +1624,7 @@ impl SnapshotRows for InformationSchemaTablesTable {
 struct InformationSchemaColumnPrivilegesTable;
 
 impl SnapshotRows for InformationSchemaColumnPrivilegesTable {
-    const NAME: &'static str = "pg_information_schema_column_privileges";
+    const NAME: &'static str = "column_privileges";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 1000;
@@ -1949,7 +1944,7 @@ fn information_schema_type(
 struct InformationSchemaColumnsTable;
 
 impl SnapshotRows for InformationSchemaColumnsTable {
-    const NAME: &'static str = "pg_information_schema_columns";
+    const NAME: &'static str = "columns";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 1000;
@@ -2912,26 +2907,43 @@ const SEQUENCES_CYCLE: usize = 8;
 const SEQUENCES_CACHE_SIZE: usize = 9;
 const SEQUENCES_LAST_VALUE: usize = 10;
 
+/// Whether the relation `name` of `namespace` is a view of information_schema. The views are
+/// the only virtual tables outside the root namespace. They have no class row.
+pub(crate) fn is_information_schema_view(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> bool {
+    !namespace.is_root()
+        && schema
+            .get_table(namespace, name)
+            .is_some_and(|table| matches!(table.as_ref(), Table::Virtual(_)))
+}
+
 fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_snapshot_catalogs(options);
-    options = options.native_module(
-        "pg_information_schema_schemata",
-        VTabKind::TableValuedFunction,
+    let information_schema = builtin_schemas()
+        .find(|(_, name)| *name == "information_schema")
+        .map(|(oid, _)| NamespaceId::new(oid))
+        .expect("pg_namespace has information_schema");
+    options = options.namespace_function(
+        information_schema,
+        SchemataTable::NAME,
         SnapshotCatalog::<SchemataTable>::new(),
     );
-    options = options.native_module(
-        "pg_information_schema_tables",
-        VTabKind::TableValuedFunction,
+    options = options.namespace_function(
+        information_schema,
+        InformationSchemaTablesTable::NAME,
         SnapshotCatalog::<InformationSchemaTablesTable>::new(),
     );
-    options = options.native_module(
-        "pg_information_schema_columns",
-        VTabKind::TableValuedFunction,
+    options = options.namespace_function(
+        information_schema,
+        InformationSchemaColumnsTable::NAME,
         SnapshotCatalog::<InformationSchemaColumnsTable>::new(),
     );
-    options = options.native_module(
-        "pg_information_schema_column_privileges",
-        VTabKind::TableValuedFunction,
+    options = options.namespace_function(
+        information_schema,
+        InformationSchemaColumnPrivilegesTable::NAME,
         SnapshotCatalog::<InformationSchemaColumnPrivilegesTable>::new(),
     );
 

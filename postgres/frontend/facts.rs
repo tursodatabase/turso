@@ -1,6 +1,6 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
-use crate::namespace::PUBLIC_NAMESPACE;
+use crate::namespace::DEFAULT_NAMESPACES;
 use turso_core::dialect::{
     CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnsCheck,
     ForeignKeyFacts, ForeignKeyOrder, FrameOffsetEvaluation, LimitOffsetEvaluation, NameFacts,
@@ -86,7 +86,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
-        insert_values_with_ctes_is_query: true,
         update_sets_generated_columns_to_default: true,
         converts_values_before_not_null: true,
         constraint_errors_show_values: true,
@@ -101,7 +100,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     schema: SchemaFacts {
         supports_namespaces: true,
         catalog_namespace_name: Some("pg_catalog"),
-        default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
+        default_namespaces: &DEFAULT_NAMESPACES,
         registers_engine_table_modules: false,
         binds_names_at_create: true,
         constraint_index_name: ConstraintIndexName::OfConstraint,

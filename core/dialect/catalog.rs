@@ -216,9 +216,9 @@ pub struct StoredSchema<'a> {
     pub state_rows: StateRows<'a>,
     #[keep_visibility("a catalog outside core reads it to build the schema")]
     pub schema_cookie: u32,
-    /// The table-valued functions of the schema.
+    /// The table-valued functions of the schema, each with its namespace.
     #[keep_visibility("a catalog outside core reads it to build the schema")]
-    pub table_valued_functions: &'a [crate::sync::Arc<VirtualTable>],
+    pub table_valued_functions: &'a [(NamespaceId, crate::sync::Arc<VirtualTable>)],
 }
 
 /// Says which expression of a table [`Catalog::stored_analysis`] asks for.

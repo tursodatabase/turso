@@ -156,7 +156,7 @@ fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
 // has the base type. `is_nullable` is `yes_or_no`, varchar(3) in PostgreSQL, here varchar.
 fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match name {
-        "pg_information_schema_columns" => &[
+        "columns" => &[
             ("table_catalog", "name"),
             ("table_schema", "name"),
             ("table_name", "name"),
@@ -202,7 +202,7 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
             ("generation_expression", "varchar"),
             ("is_updatable", "varchar"),
         ],
-        "pg_information_schema_column_privileges" => &[
+        "column_privileges" => &[
             ("grantor", "name"),
             ("grantee", "name"),
             ("table_catalog", "name"),
@@ -296,7 +296,7 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
             ("hastriggers", "bool"),
             ("rowsecurity", "bool"),
         ],
-        "pg_information_schema_schemata" => &[
+        "schemata" => &[
             ("catalog_name", "name"),
             ("schema_name", "name"),
             ("schema_owner", "name"),
@@ -305,7 +305,7 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
             ("default_character_set_name", "name"),
             ("sql_path", "varchar"),
         ],
-        "pg_information_schema_tables" => &[
+        "tables" => &[
             ("table_catalog", "name"),
             ("table_schema", "name"),
             ("table_name", "name"),

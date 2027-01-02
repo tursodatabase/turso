@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::divergence::Failure;
+use crate::divergence::{Divergence, Failure};
 use crate::shrinker::{Classifier, Lab, Repro, shrink};
 use crate::signature::{self, Signature};
 
@@ -110,6 +110,10 @@ pub struct Findings {
     /// Where to write the findings after each failure, and the known
     /// failures to mark in them (see [`Findings::saved_to`]).
     save: Option<(PathBuf, KnownFailures)>,
+    /// The refusals that the run shrank completely: the kind of the
+    /// failure, the error of the engine as it wrote it, and the position of
+    /// the finding.
+    shrunk_refusals: Vec<(Divergence, String, usize)>,
 }
 
 impl Findings {
@@ -119,6 +123,7 @@ impl Findings {
             time_per_failure,
             time_left: time_for_run,
             save: None,
+            shrunk_refusals: Vec::new(),
         }
     }
 
@@ -175,6 +180,40 @@ impl Findings {
 
     /// [`Findings::record`], which returns the position of the finding.
     fn record_at(
+        &mut self,
+        lab: &mut dyn Lab,
+        starts: &[Repro],
+        failure: &Failure,
+        mode: &str,
+        origin: Origin,
+    ) -> usize {
+        // A statement that fires a trigger which one engine refuses shows
+        // the same refusal for each later write to the table. The id of a
+        // refusal needs the shrunk script, but the error of the engine with
+        // the names of the run is the same each time. When the run shrank
+        // a refusal with this error completely, one more of them needs no
+        // shrinking.
+        let refusal = failure.refusal.as_ref();
+        let shrunk = refusal.and_then(|error| {
+            self.shrunk_refusals
+                .iter()
+                .find(|(divergence, known, _)| *divergence == failure.divergence && known == error)
+        });
+        if let Some(&(_, _, position)) = shrunk {
+            self.findings[position].occurrences += 1;
+            return position;
+        }
+        let position = self.shrink_and_record(lab, starts, failure, mode, origin);
+        if let (Some(error), Shrunk::Complete) = (refusal, self.findings[position].shrunk) {
+            self.shrunk_refusals
+                .push((failure.divergence.clone(), error.clone(), position));
+        }
+        position
+    }
+
+    /// Shrinks the failure and adds it to the finding with its id, or to a
+    /// new finding. Returns the position of the finding.
+    fn shrink_and_record(
         &mut self,
         lab: &mut dyn Lab,
         starts: &[Repro],
@@ -562,7 +601,6 @@ pub fn known_failure_state(known: &KnownFailure, lab: &mut dyn Lab) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::divergence::Divergence;
     use crate::shrinker::{Ran, RanRows};
 
     /// A lab where a script fails when SQLite can run it and its last
@@ -667,6 +705,82 @@ mod tests {
         fn replays_on_a_server(&self) -> bool {
             false
         }
+    }
+
+    /// A lab where Turso refuses each statement that names the table
+    /// `refused`. It counts the scripts that it runs.
+    struct RefusalLab {
+        runs: usize,
+    }
+
+    impl Lab for RefusalLab {
+        fn failure(&mut self, repro: &Repro) -> Option<Failure> {
+            self.runs += 1;
+            repro.statement.contains("refused").then(|| {
+                Failure::refusal(
+                    Divergence::TursoRefusal("no such table: ?".to_string()),
+                    "no such table: refused",
+                    "Turso refuses",
+                )
+            })
+        }
+
+        fn runtime_errors(&mut self, _repro: &Repro) -> Option<(String, String)> {
+            None
+        }
+
+        fn results(&mut self, _repro: &Repro) -> Option<(Ran, Ran)> {
+            None
+        }
+
+        fn forget_engines(&mut self) {}
+
+        fn replays_on_a_server(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_the_run_has_shrunk_is_counted_without_a_run_of_the_lab() {
+        let mut findings = Findings::new(Duration::from_secs(30), Duration::from_secs(60));
+        let mut lab = RefusalLab { runs: 0 };
+        let mut record = |lab: &mut RefusalLab, sql: &str, error: &str| {
+            let failure = Failure::refusal(
+                Divergence::TursoRefusal("no such table: ?".to_string()),
+                error,
+                "original",
+            );
+            let start =
+                Repro::from_script(&format!("CREATE TABLE refused (a);\n{sql};\n")).unwrap();
+            let origin = Origin {
+                seed: 7,
+                statement: 1,
+                sql: sql.to_string(),
+            };
+            findings
+                .record(lab, &[start], &failure, "", origin)
+                .id
+                .clone()
+        };
+        let insert = "INSERT INTO refused VALUES (1)";
+        let update = "UPDATE refused SET a = 2 WHERE a = 1";
+        let first = record(&mut lab, insert, "no such table: refused");
+        let runs = lab.runs;
+        assert!(runs > 0);
+        let second = record(&mut lab, update, "no such table: refused");
+        assert_eq!(first, second);
+        assert_eq!(lab.runs, runs);
+
+        // A refusal with another error can have another cause, so the run
+        // shrinks it.
+        let third = record(&mut lab, update, "no such table: other");
+        assert_eq!(first, third);
+        assert!(lab.runs > runs);
+
+        let finding = findings.iter().next().unwrap();
+        assert_eq!(finding.occurrences, 3);
+        assert_eq!(finding.shrunk, Shrunk::Complete);
+        assert_eq!(findings.len(), 1);
     }
 
     #[test]

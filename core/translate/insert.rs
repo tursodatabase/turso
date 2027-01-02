@@ -2511,16 +2511,6 @@ struct BoundInsertSource {
     value_subqueries: Vec<NonFromClauseSubquery>,
 }
 
-impl BoundInsertSource {
-    fn from_query(query: BoundQuery) -> Self {
-        Self {
-            source: InsertSource::Query(Box::new(query)),
-            values: Vec::new(),
-            value_subqueries: Vec::new(),
-        }
-    }
-}
-
 /// Binds the source of an INSERT, and converts each value to the type of its column. A source
 /// with more than one row, or with a SELECT, uses a coroutine whose registers are assigned during
 /// compilation.
@@ -2551,37 +2541,18 @@ fn bind_insert_source(
         }
         InsertBody::Select(select, _) => select,
     };
-    if is_values_query(&select, resolver) {
-        let mut query = bind_query(
-            select,
-            resolver,
-            binder,
-            QueryDestination::Unset,
-            connection,
-            scope,
-            QueryUse::Query,
-        )?;
-        resolver
-            .typing
-            .assign_insert_source(&mut query.plan, target_column)?;
-        return Ok(BoundInsertSource::from_query(query));
-    }
     // DEFAULT is a value only in a VALUES list that is the source itself. In a compound SELECT it
     // stays, and binding refuses it.
     if let (OneSelect::Values(rows), []) = (&mut select.body.select, &*select.body.compounds) {
         for row in rows.iter_mut() {
             resolve_defaults_in_row(row, table, targets, resolver)?;
         }
-        if rows.len() <= 1 {
+        // A query refuses ORDER BY and LIMIT after VALUES.
+        if rows.len() <= 1 && select.order_by.is_empty() && select.limit.is_none() {
             let Some(row) = rows.pop() else {
                 crate::bail_parse_error!("no values to insert");
             };
-            super::select::check_values_has_no_order_or_limit(
-                &select.order_by,
-                select.limit.as_ref(),
-            )?;
-            // SQLite drops the WITH clause of a source with one row, so the row reads
-            // the table `c` in `INSERT INTO t WITH c AS (..) VALUES (1 IN c)`.
+            // The WITH clause is not in scope in the row: SQLite ignores it here.
             return bind_insert_row(row, target_column, binder, resolver, connection, scope);
         }
     }
@@ -2594,7 +2565,11 @@ fn bind_insert_source(
         scope,
         QueryUse::InsertSource(target_column),
     )?;
-    Ok(BoundInsertSource::from_query(query))
+    Ok(BoundInsertSource {
+        source: InsertSource::Query(Box::new(query)),
+        values: Vec::new(),
+        value_subqueries: Vec::new(),
+    })
 }
 
 /// Binds the only row of a VALUES source.
@@ -2629,15 +2604,6 @@ fn bind_insert_row(
         values,
         value_subqueries: query.subqueries.into_inner(),
     })
-}
-
-/// Whether `source` is a VALUES list that the dialect reads as a query, because it has a WITH
-/// clause ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
-fn is_values_query(source: &ast::Select, resolver: &Resolver) -> bool {
-    resolver.facts().writes.insert_values_with_ctes_is_query
-        && source.with.is_some()
-        && source.body.compounds.is_empty()
-        && matches!(source.body.select, OneSelect::Values(_))
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values

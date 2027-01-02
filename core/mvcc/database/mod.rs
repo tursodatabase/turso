@@ -4391,12 +4391,12 @@ pub enum BootstrapState {
     Start,
     /// Pre-metadata: reconcile an interrupted checkpoint (non-blocking).
     PreCheckpoint {
-        tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         checkpoint_st: CompleteCheckpointState,
     },
     /// Pre-metadata: reparse the schema (non-blocking).
     PreReparse {
-        tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         reparse_st: crate::connection::ReparseSchemaState,
     },
     /// Reading the persistent tx-ts-max from the MVCC metadata table to decide
@@ -4550,22 +4550,22 @@ pub enum RecoverLogicalLogState {
     Start,
     ReadHeader {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
     },
     ReadTxTs {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         header_present: bool,
         txts_st: ReadPersistentTxTsMaxState,
     },
     ReadCookie {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         persistent_tx_ts_max: u64,
     },
     QuerySchema {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         persistent_tx_ts_max: u64,
         cookie: u32,
         stmt: Option<Box<crate::Statement>>,
@@ -4581,7 +4581,7 @@ pub enum RecoverLogicalLogState {
 /// `next_frame` IO yields. See [`MvStore::maybe_recover_logical_log`].
 pub struct RecoverCtx {
     reader: Box<StreamingLogicalLogReader>,
-    preserved_table_valued_functions: Vec<Arc<crate::vtab::VirtualTable>>,
+    preserved_table_valued_functions: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
     /// Schema cookie of the database file header, for when `global_header` is unset.
     cookie: u32,
     persistent_tx_ts_max: u64,
@@ -4928,27 +4928,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         !connection.db.is_in_memory_db()
     }
 
-    /// Captures table-valued functions (e.g. generate_series) from the schema before
-    /// reparse_schema() drops them. Built-in TVFs are registered programmatically and
-    /// don't survive schema re-parsing from sqlite_schema; we save and re-inject them.
-    fn capture_table_valued_functions(schema: &Schema) -> Vec<Arc<crate::vtab::VirtualTable>> {
-        schema
-            .tables(NamespaceId::ROOT)
-            .filter_map(|table| match table.as_ref() {
-                Table::Virtual(vtab)
-                    if matches!(vtab.kind, turso_ext::VTabKind::TableValuedFunction) =>
-                {
-                    Some(vtab.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     fn rehydrate_connection_table_valued_functions(
         &self,
         connection: &Arc<Connection>,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        table_valued_functions: &[(NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) -> Result<()> {
         connection.with_schema_mut(|schema| {
             schema.add_table_valued_functions(table_valued_functions);
@@ -5471,7 +5454,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 BootstrapState::Start => {
                     // Capture built-in table-valued functions before the schema
                     // reparse drops them (sync, no IO).
-                    let tvfs = Self::capture_table_valued_functions(&bootstrap_conn.schema.read());
+                    let tvfs = bootstrap_conn.schema.read().table_valued_functions();
                     *st = BootstrapState::PreCheckpoint {
                         tvfs,
                         checkpoint_st: CompleteCheckpointState::default(),
@@ -9694,8 +9677,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     let file = self.get_logical_log_file();
                     let enc_ctx = self.storage.encryption_ctx();
                     let reader = Box::new(StreamingLogicalLogReader::new(file, enc_ctx));
-                    let preserved_tvfs =
-                        Self::capture_table_valued_functions(&connection.schema.read());
+                    let preserved_tvfs = connection.schema.read().table_valued_functions();
                     *st = RecoverLogicalLogState::ReadHeader {
                         reader,
                         preserved_tvfs,
@@ -10346,7 +10328,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
         state_rows: StateRows<'_>,
         schema_cookie: u32,
-        preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        preserved_table_valued_functions: &[(NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) -> Result<Arc<Schema>> {
         let mut schema_rows: Vec<(i64, &[u8])> = schema_rows.into_iter().collect();
         schema_rows.sort_unstable_by_key(|(rowid, _)| *rowid);

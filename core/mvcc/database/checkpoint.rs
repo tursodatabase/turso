@@ -4133,9 +4133,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     .schema_rows
                     .as_ref()
                     .expect("sqlite_schema is scanned before the state tables");
-                let tvfs = MvStore::<Clock, A>::capture_table_valued_functions(
-                    &self.connection.schema.read(),
-                );
+                let tvfs = self.connection.schema.read().table_valued_functions();
                 let schema_cookie = match self.mvstore.global_schema_cookie() {
                     Some(schema_cookie) => schema_cookie,
                     None => {

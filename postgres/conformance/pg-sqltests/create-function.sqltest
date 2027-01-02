@@ -4306,7 +4306,7 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {
-    relation "main\.routines" does not exist
+    relation "information_schema\.routines" does not exist
 }
 
 @compat-gap "syntax:catalog"
@@ -4321,7 +4321,7 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {
-    relation "main\.parameters" does not exist
+    relation "information_schema\.parameters" does not exist
 }
 
 # ALTER FUNCTION
