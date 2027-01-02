@@ -1043,6 +1043,7 @@ pub(super) fn emit_upsert(
                 upsert_namespace,
                 resolver,
                 &layout,
+                &mut ctx.fk_steps,
             )?;
         }
     }

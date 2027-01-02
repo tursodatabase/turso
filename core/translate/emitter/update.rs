@@ -2673,6 +2673,7 @@ fn emit_update_index_and_fk_checks(
                 update_namespace,
                 &t_ctx.resolver,
                 layout,
+                &mut t_ctx.fk_steps,
             )?;
         }
     }

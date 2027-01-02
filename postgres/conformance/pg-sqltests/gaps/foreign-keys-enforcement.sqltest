@@ -998,3 +998,31 @@ expect {
     11|
     12|12
 }
+
+# The CASCADE of row 1 gives the child row the key 7 before the RESTRICT check of
+# row 2, which had no child row when the statement wrote it.
+test fk-on-update-restrict-after-a-cascade-gives-a-child-row-the-old-key {
+    CREATE TABLE p (x int UNIQUE, y int UNIQUE);
+    CREATE TABLE c (a int, FOREIGN KEY (a) REFERENCES p (x) ON UPDATE CASCADE, FOREIGN KEY (a) REFERENCES p (y) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (5, 5), (6, 7), (8, 9);
+    INSERT INTO c VALUES (5);
+    UPDATE p SET x = CASE x WHEN 5 THEN 7 ELSE x END, y = CASE y WHEN 7 THEN 8 WHEN 9 THEN 7 ELSE y END;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_a_fkey1" on table "c"
+}
+
+test fk-on-update-restrict-of-a-row-without-a-child-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (p int REFERENCES p (id) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1), (2), (3);
+    INSERT INTO c VALUES (2);
+    UPDATE p SET id = id + 10 WHERE id <> 2;
+    SELECT id FROM p ORDER BY id;
+}
+expect {
+    2
+    11
+    13
+}

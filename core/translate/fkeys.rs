@@ -680,6 +680,7 @@ pub(super) fn emit_fk_update_checks(
     namespace: NamespaceRef,
     resolver: &Resolver,
     layout: &ColumnLayout,
+    queue: &mut FkStepQueue,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let table_name = table_btree.name.as_str();
@@ -789,6 +790,7 @@ pub(super) fn emit_fk_update_checks(
         resolver,
     )?;
 
+    queue.has_child_regs.clear();
     // Phase 2: Parent OLD checks, in dialect.facts().foreign_keys.order.
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
@@ -815,6 +817,7 @@ pub(super) fn emit_fk_update_checks(
             layout,
             database_id,
             resolver,
+            queue,
         )?;
         program.preassign_label_to_next_insn(skip);
     }
@@ -1015,15 +1018,25 @@ fn emit_fk_parent_old_probes(
     layout: &ColumnLayout,
     database_id: usize,
     resolver: &Resolver,
+    queue: &mut FkStepQueue,
 ) -> Result<()> {
     for fk_ref in fks {
         let is_self_ref = fk_ref.is_self_referencing();
         let self_exclude_rowid = is_self_ref.then_some(old_rowid_reg);
+        let has_child_reg =
+            needs_no_step_without_child(resolver, fk_ref, FkActionParentChange::Update).then(
+                || {
+                    let reg = program.alloc_register();
+                    program.emit_int(0, reg);
+                    queue.has_child_regs.push((fk_ref.fk.clone(), reg));
+                    reg
+                },
+            );
         emit_fk_parent_key_probe(
             program,
             fk_ref,
             old_key_start,
-            ParentProbePass::Old,
+            ParentProbePass::Old { has_child_reg },
             self_exclude_rowid,
             database_id,
             resolver,
@@ -1189,7 +1202,10 @@ fn emit_fk_parent_new_probes(
 
 #[derive(Clone, Copy)]
 enum ParentProbePass {
-    Old,
+    /// - `has_child_reg`: see [FkStep::has_child_reg].
+    Old {
+        has_child_reg: Option<usize>,
+    },
     New,
 }
 
@@ -1230,13 +1246,18 @@ fn emit_fk_parent_key_probe(
             // OLD key referenced by a child: removing/changing this parent key
             // creates a violation unless a later row or statement repairs it.
             // A RESTRICT key is also checked at its turn, in [FkStep::run].
-            ParentProbePass::Old => emit_fk_referenced_parent_violation(
-                p,
-                resolver,
-                fk_ref,
-                (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
-                fk_ref.fk.on_update,
-            ),
+            ParentProbePass::Old { has_child_reg } => {
+                if let Some(reg) = has_child_reg {
+                    p.emit_int(1, reg);
+                }
+                emit_fk_referenced_parent_violation(
+                    p,
+                    resolver,
+                    fk_ref,
+                    (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
+                    fk_ref.fk.on_update,
+                )
+            }
 
             // NEW key referenced by a child: this parent key repairs a
             // violation that an earlier row or statement counted. The
@@ -2325,6 +2346,9 @@ fn fire_fk_action(
 pub(super) struct FkStep {
     fk_ref: ResolvedFkRef,
     ctx: FkActionContext,
+    /// Holds 1 if the row had a child row when the statement wrote it. Without
+    /// one, the step has nothing to do. None when a child row can appear later.
+    has_child_reg: Option<usize>,
 }
 
 /// The check that a foreign key of a written row has a parent row. The count
@@ -2375,7 +2399,7 @@ impl FkStep {
         connection: &Arc<Connection>,
         database_id: usize,
     ) -> Result<()> {
-        let Self { fk_ref, ctx } = self;
+        let Self { fk_ref, ctx, .. } = self;
         if self.action() != RefAct::Restrict {
             return fire_fk_action(program, resolver, fk_ref, connection, ctx, database_id);
         }
@@ -2431,6 +2455,8 @@ pub(super) struct FkStepQueue {
     /// opens it, and sets the register to 1. None until code adds a record.
     table: Option<(usize, usize)>,
     steps: Vec<QueuedStep>,
+    /// [FkStep::has_child_reg] of the keys that reference the row that an UPDATE is writing.
+    has_child_regs: Vec<(Arc<ForeignKey>, usize)>,
 }
 
 impl FkStepQueue {
@@ -2445,7 +2471,16 @@ impl FkStepQueue {
         database_id: usize,
     ) -> Result<()> {
         if resolver.facts().foreign_keys.runs_actions_after_last_row {
+            let no_child = program.allocate_label();
+            if let Some(reg) = step.has_child_reg {
+                program.emit_insn(Insn::IfNot {
+                    reg,
+                    target_pc: no_child,
+                    jump_if_null: true,
+                });
+            }
             self.add(QueuedStep::Action(step), program);
+            program.preassign_label_to_next_insn(no_child);
             Ok(())
         } else {
             step.run(program, resolver, connection, database_id)
@@ -2766,11 +2801,20 @@ pub(super) fn prepare_fk_delete_actions(
         // it deletes or updates. A child row that the action does not
         // change (for example due to an affinity mismatch or
         // RAISE(IGNORE)) leaves a count that fails the statement.
+        let has_child_reg =
+            needs_no_step_without_child(resolver, &fk_ref, FkActionParentChange::Delete).then(
+                || {
+                    let reg = program.alloc_register();
+                    program.emit_int(0, reg);
+                    reg
+                },
+            );
         emit_fk_delete_parent_existence_check_single(
             program,
             &fk_ref,
             key_regs_start,
             parent_rowid_reg,
+            has_child_reg,
             database_id,
             resolver,
         )?;
@@ -2778,7 +2822,11 @@ pub(super) fn prepare_fk_delete_actions(
         if has_step_after_change(resolver, fk_ref.fk.on_delete) {
             let ctx =
                 FkActionContext::new_for_delete((key_regs_start..key_regs_start + ncols).collect());
-            steps.push(FkStep { fk_ref, ctx });
+            steps.push(FkStep {
+                fk_ref,
+                ctx,
+                has_child_reg,
+            });
         }
     }
 
@@ -2786,15 +2834,35 @@ pub(super) fn prepare_fk_delete_actions(
     Ok(steps)
 }
 
+/// Whether the queue needs no step for a deleted row, or a row with a changed key, that has no
+/// child row through `fk_ref`. The statement itself writes only the parent table, so only an
+/// action can give a child row the old key of that row. ON DELETE, only SET DEFAULT does. ON
+/// UPDATE, CASCADE does too.
+fn needs_no_step_without_child(
+    resolver: &Resolver,
+    fk_ref: &ResolvedFkRef,
+    change: FkActionParentChange,
+) -> bool {
+    let gives_a_key = |fk: &Arc<ForeignKey>| {
+        [fk.on_delete, fk.on_update].contains(&RefAct::SetDefault)
+            || (change == FkActionParentChange::Update && fk.on_update == RefAct::Cascade)
+    };
+    resolver.facts().foreign_keys.runs_actions_after_last_row
+        && !fk_ref.is_self_referencing()
+        && !fk_ref.child_table.foreign_keys.iter().any(gives_a_key)
+}
+
 /// Counts each child row that references the parent key in `parent_key_start`
 /// before the row is deleted, like SQLite's `sqlite3FkCheck`. A violation of a
 /// deferred key counts for COMMIT, and another violation fails the statement
-/// unless a later step of the statement removes it.
+/// unless a later step of the statement removes it. A child row also sets
+/// `has_child_reg` to 1.
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
     parent_rowid_reg: usize,
+    has_child_reg: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -2808,6 +2876,9 @@ fn emit_fk_delete_parent_existence_check_single(
         database_id,
         resolver,
         |p| {
+            if let Some(reg) = has_child_reg {
+                p.emit_int(1, reg);
+            }
             emit_fk_referenced_parent_violation(
                 p,
                 resolver,
@@ -3023,9 +3094,17 @@ pub(super) fn fire_fk_update_actions(
             (new_key_start..new_key_start + ncols).collect(),
             new_key_is_stored,
         );
-        let fk_ref = fk_ref.clone();
+        let has_child_reg = queue
+            .has_child_regs
+            .iter()
+            .find(|(fk, _)| Arc::ptr_eq(fk, &fk_ref.fk))
+            .map(|(_, reg)| *reg);
         queue.run_or_add(
-            FkStep { fk_ref, ctx },
+            FkStep {
+                fk_ref: fk_ref.clone(),
+                ctx,
+                has_child_reg,
+            },
             program,
             resolver,
             connection,
