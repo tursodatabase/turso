@@ -1755,6 +1755,125 @@ fn native_modules_require_trigger_permission_for_both_table_kinds() {
     }
 }
 
+/// A statement in a trigger cannot read a virtual table that is not innocuous.
+#[test]
+fn trigger_statements_read_only_innocuous_virtual_tables() {
+    let module = RowsModule {
+        queue: Arc::new(Mutex::new(Vec::new())),
+        rows: Arc::new(Mutex::new(Vec::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+        writable: false,
+    };
+    let kind = VTabKind::VirtualTable;
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .native_module("restricted_rows", kind, module.clone())
+            .native_module("allowed_rows", kind, InnocuousModule(module)),
+    );
+    conn.execute("CREATE VIRTUAL TABLE restricted USING restricted_rows")
+        .unwrap();
+    conn.execute("CREATE VIRTUAL TABLE allowed USING allowed_rows")
+        .unwrap();
+    conn.execute("CREATE TABLE w(y)").unwrap();
+    let statements = [
+        "SELECT value FROM vt",
+        "INSERT INTO w VALUES ((SELECT count(*) FROM vt))",
+        "INSERT INTO w VALUES (1 IN vt)",
+        "INSERT INTO w VALUES ((SELECT count(*) FROM vt)), (1)",
+        "INSERT INTO w SELECT value FROM vt",
+        "UPDATE w SET y = (SELECT count(*) FROM vt)",
+        "UPDATE w SET y = 1 WHERE EXISTS (SELECT 1 FROM vt)",
+        "UPDATE w SET y = vt.value FROM vt",
+        "DELETE FROM w WHERE y = (SELECT (SELECT count(*) FROM vt))",
+        "DELETE FROM w WHERE y IN (SELECT value FROM vt UNION ALL SELECT 1)",
+    ];
+    for (index, statement) in statements.iter().enumerate() {
+        for (table, is_refused) in [("restricted", true), ("allowed", false)] {
+            let statement = statement.replace("vt", table);
+            let target = format!("t_{table}_{index}");
+            conn.execute(format!("CREATE TABLE {target}(a)")).unwrap();
+            conn.execute(format!(
+                "CREATE TRIGGER tr_{target} AFTER INSERT ON {target} BEGIN {statement}; END"
+            ))
+            .unwrap();
+            // The body of the trigger is compiled when the INSERT is prepared.
+            let error = conn
+                .prepare(format!("INSERT INTO {target} VALUES (1)"))
+                .err()
+                .map(|error| error.to_string());
+            if is_refused {
+                let error = error.unwrap_or_else(|| panic!("accepted: {statement}"));
+                assert!(
+                    error.contains("unsafe use of virtual table \"restricted\""),
+                    "{statement}: {error}"
+                );
+            } else {
+                assert_eq!(error, None, "{statement}");
+            }
+        }
+    }
+}
+
+/// The WHEN clause of a trigger cannot read a virtual table that is not innocuous.
+#[test]
+fn trigger_when_clause_reads_only_innocuous_virtual_tables() {
+    let module = RowsModule {
+        queue: Arc::new(Mutex::new(Vec::new())),
+        rows: Arc::new(Mutex::new(Vec::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+        writable: false,
+    };
+    let kind = VTabKind::VirtualTable;
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .native_module("restricted_rows", kind, module.clone())
+            .native_module("allowed_rows", kind, InnocuousModule(module)),
+    );
+    for sql in [
+        "CREATE VIRTUAL TABLE restricted USING restricted_rows",
+        "CREATE VIRTUAL TABLE allowed USING allowed_rows",
+        "CREATE TABLE log(y)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for table in ["restricted", "allowed"] {
+        for sql in [
+            format!("CREATE TABLE inner_{table}(a)"),
+            format!("CREATE TABLE outer_{table}(a)"),
+            format!(
+                "CREATE TRIGGER when_{table} AFTER INSERT ON inner_{table}
+                 WHEN (SELECT count(*) FROM {table}) = 0
+                 BEGIN INSERT INTO log VALUES (new.a); END"
+            ),
+            format!(
+                "CREATE TRIGGER fires_when_{table} AFTER INSERT ON outer_{table}
+                 BEGIN INSERT INTO inner_{table} VALUES (new.a); END"
+            ),
+        ] {
+            conn.execute(sql).unwrap();
+        }
+    }
+    // The WHEN clause is compiled when the INSERT is prepared.
+    for target in ["inner", "outer"] {
+        let error = conn
+            .prepare(format!("INSERT INTO {target}_restricted VALUES (1)"))
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {target}"))
+            .to_string();
+        assert!(
+            error.contains("unsafe use of virtual table \"restricted\""),
+            "{target}: {error}"
+        );
+        conn.prepare(format!("INSERT INTO {target}_allowed VALUES (1)"))
+            .unwrap();
+    }
+    // RETURNING belongs to the INSERT and not to the trigger, so it can read the table.
+    conn.prepare(
+        "INSERT INTO inner_allowed VALUES (1) RETURNING (SELECT count(*) FROM restricted)",
+    )
+    .unwrap();
+}
+
 /// A view or trigger of an attached database resolves a name without a
 /// database in its own database, as SQLite's fixer binds it there, so it does
 /// not see a virtual table of main.

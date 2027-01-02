@@ -54,6 +54,8 @@ struct ExtensionCtx {
     /// The dialect of the database, which parses the schema that a
     /// table-valued function module declares.
     dialect: Arc<dyn crate::dialect::Dialect>,
+    /// See [`VTabImpl::innocuous`].
+    innocuous: bool,
 }
 
 unsafe extern "C" fn register_vtab_module(
@@ -77,6 +79,7 @@ unsafe extern "C" fn register_vtab_module(
     let vmodule = VTabImpl {
         module_kind: kind,
         implementation: ModuleImplementation::C(module),
+        innocuous: ext_ctx.innocuous,
     };
 
     unsafe {
@@ -107,6 +110,8 @@ unsafe extern "C" fn register_vtab_module(
 pub struct VTabImpl {
     pub(crate) module_kind: VTabKind,
     pub implementation: ModuleImplementation,
+    /// Whether a trigger can read the tables of the module.
+    pub(crate) innocuous: bool,
 }
 
 /// Registers a function that core implements through the extension API.
@@ -300,6 +305,9 @@ impl Database {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: std::ptr::null(),
             dialect: self.dialect(),
+            // Only `generate_series` is registered here. A trigger can read it, as it only computes
+            // numbers.
+            innocuous: true,
         }));
         #[allow(unused)]
         let mut ext_api = ExtensionApi {
@@ -407,6 +415,7 @@ impl Connection {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: &self.prepare_context_generation as *const _,
             dialect: self.dialect(),
+            innocuous: false,
         };
         let ctx = Box::into_raw(Box::new(ctx)) as *mut c_void;
         ExtensionApi {

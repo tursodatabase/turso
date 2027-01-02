@@ -1027,14 +1027,19 @@ fn emit_trigger_when_clause(
         // The statement that fires the trigger runs on the connection of the
         // bodies, which the factory also reads (see TriggerFactory::of).
         let connection = resolver.fork_shared.trigger_bodies.connection();
-        plan_subqueries_in_expr_without_from_clause(
+        // Set the trigger here, so that the WHEN clause cannot read a virtual table that is
+        // not innocuous. Example: `WHEN (SELECT count(*) FROM csv_table) > 0` is an error.
+        let firing_program_trigger = program.trigger.replace(trigger.trigger.clone());
+        let planned = plan_subqueries_in_expr_without_from_clause(
             program,
             &mut subqueries,
             &mut when_expr,
             &BindScope::default(),
             resolver,
             &connection,
-        )?;
+        );
+        program.trigger = firing_program_trigger;
+        planned?;
         // Emit the planned subqueries so their results are available when we evaluate the WHEN expression.
         // Always treat these as correlated (no `Once` caching) because the WHEN clause is evaluated
         // per-row, and trigger bodies may modify the tables referenced by the subquery between evaluations.
