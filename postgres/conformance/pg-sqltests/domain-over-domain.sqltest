@@ -1,0 +1,401 @@
+# A domain whose base type is another domain. A value that is converted to the
+# domain meets the constraints of each domain under it too. The checks of a
+# base domain run before the checks of the domain over it. The expected values
+# come from PostgreSQL 18.6.
+
+@database :memory:
+
+setup stack {
+    CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+    CREATE DOMAIN small_pos AS pos CHECK (VALUE < 10);
+    CREATE DOMAIN tiny AS small_pos NOT NULL CHECK (VALUE < 5);
+}
+
+@setup stack
+test value-that-meets-the-checks-of-each-domain {
+    SELECT 3::small_pos, 4::tiny, pg_typeof(3::tiny);
+}
+expect {
+    3|4|tiny
+}
+
+@setup stack
+test check-of-the-base-domain-refuses-a-value {
+    SELECT 0::small_pos;
+}
+@sqlstate 23514
+expect error {
+    value for domain small_pos violates check constraint "pos_check"
+}
+
+@setup stack
+test check-of-the-domain-refuses-a-value {
+    SELECT 11::small_pos;
+}
+@sqlstate 23514
+expect error {
+    value for domain small_pos violates check constraint "small_pos_check"
+}
+
+@setup stack
+test check-of-the-top-domain-of-three-refuses-a-value {
+    SELECT 7::tiny;
+}
+@sqlstate 23514
+expect error {
+    value for domain tiny violates check constraint "tiny_check"
+}
+
+# 20 fails small_pos_check and tiny_check. The error names the check of the
+# lower domain, which runs first.
+@setup stack
+test checks-of-the-base-domains-run-first {
+    SELECT 20::tiny;
+}
+@sqlstate 23514
+expect error {
+    value for domain tiny violates check constraint "small_pos_check"
+}
+
+@setup stack
+test check-of-the-lowest-domain-refuses-a-value-for-the-top-domain {
+    SELECT 0::tiny;
+}
+@sqlstate 23514
+expect error {
+    value for domain tiny violates check constraint "pos_check"
+}
+
+@setup stack
+test not-null-of-the-top-domain-refuses-null {
+    SELECT NULL::tiny;
+}
+@sqlstate 23502
+expect error {
+    domain tiny does not allow null values
+}
+
+@setup stack
+test null-goes-through-the-checks-of-each-domain {
+    SELECT NULL::small_pos IS NULL;
+}
+expect {
+    t
+}
+
+test not-null-of-the-base-domain-refuses-null {
+    CREATE DOMAIN nn AS int NOT NULL;
+    CREATE DOMAIN nn2 AS nn;
+    SELECT NULL::nn2;
+}
+@sqlstate 23502
+expect error {
+    domain nn2 does not allow null values
+}
+
+@setup stack
+test column-keeps-values-that-meet-the-checks {
+    CREATE TABLE t (a small_pos, b tiny DEFAULT 1);
+    INSERT INTO t VALUES (5, 2);
+    INSERT INTO t (a) VALUES (6);
+    SELECT a, b FROM t ORDER BY a;
+    SELECT a + b, pg_typeof(a + b) FROM t ORDER BY 1;
+}
+expect {
+    5|2
+    6|1
+    7|integer
+    7|integer
+}
+
+@setup stack
+test insert-fails-the-check-of-the-domain {
+    CREATE TABLE t (a small_pos, b tiny DEFAULT 1);
+    INSERT INTO t VALUES (50, 2);
+}
+@sqlstate 23514
+expect error {
+    value for domain small_pos violates check constraint "small_pos_check"
+}
+
+@setup stack
+test update-fails-the-check-of-the-base-domain {
+    CREATE TABLE t (a small_pos, b tiny DEFAULT 1);
+    INSERT INTO t VALUES (5, 2);
+    UPDATE t SET a = -1;
+}
+@sqlstate 23514
+expect error {
+    value for domain small_pos violates check constraint "pos_check"
+}
+
+@setup stack
+test update-keeps-a-value-that-meets-the-checks {
+    CREATE TABLE t (a small_pos, b tiny DEFAULT 1);
+    INSERT INTO t VALUES (5, 2);
+    UPDATE t SET a = a + 1 RETURNING a, b;
+}
+expect {
+    6|2
+}
+
+@setup stack
+test array-of-the-domain-checks-each-element {
+    SELECT '{1,2}'::small_pos[];
+}
+expect {
+    {1,2}
+}
+
+@setup stack
+test array-of-the-domain-refuses-an-element {
+    SELECT '{1,20}'::small_pos[];
+}
+@sqlstate 23514
+expect error {
+    value for domain small_pos violates check constraint "small_pos_check"
+}
+
+@setup stack
+test pg-type-shows-the-base-domain {
+    SELECT t.typname, b.typname, t.typtype, t.typnotnull, t.typtypmod
+    FROM pg_type t JOIN pg_type b ON b.oid = t.typbasetype
+    WHERE t.typname IN ('pos', 'small_pos', 'tiny') ORDER BY t.typname;
+}
+expect {
+    pos|int4|d|f|-1
+    small_pos|pos|d|f|-1
+    tiny|small_pos|d|t|-1
+}
+
+@setup stack
+test pg-constraint-keeps-each-check-with-its-own-domain {
+    SELECT conname, contypid::regtype FROM pg_constraint
+    WHERE contypid <> 0 AND connamespace = 'public'::regnamespace ORDER BY 1;
+}
+expect {
+    pos_check|pos
+    small_pos_check|small_pos
+    tiny_check|tiny
+    tiny_not_null|tiny
+}
+
+@setup stack
+test drop-of-the-base-domain-is-refused {
+    DROP DOMAIN pos;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pos because other objects depend on it
+}
+
+@setup stack
+test drop-from-the-top-domain-down {
+    DROP DOMAIN tiny;
+    DROP DOMAIN small_pos;
+    DROP DOMAIN pos;
+    SELECT count(*) FROM pg_type WHERE typname IN ('pos', 'small_pos', 'tiny');
+}
+expect {
+    0
+}
+
+test drop-domain-of-a-domain-and-the-domain-over-it {
+    CREATE DOMAIN d AS int;
+    CREATE DOMAIN d2 AS d;
+    DROP DOMAIN d, d2;
+    SELECT count(*) FROM pg_type WHERE typname IN ('d', 'd2');
+}
+expect {
+    0
+}
+
+test drop-domain-of-a-domain-and-its-base-domain {
+    CREATE DOMAIN d AS int;
+    CREATE DOMAIN d2 AS d;
+    DROP DOMAIN d2, d;
+    SELECT count(*) FROM pg_type WHERE typname IN ('d', 'd2');
+}
+expect {
+    0
+}
+
+# The value gets the type modifier of the lowest domain before the checks.
+test type-modifier-of-the-base-domain-applies-before-the-check {
+    CREATE DOMAIN vc AS varchar(3);
+    CREATE DOMAIN vc2 AS vc CHECK (length(VALUE) = 3);
+    SELECT 'abcdef'::vc2;
+}
+expect {
+    abc
+}
+
+test check-sees-the-value-after-the-type-modifier {
+    CREATE DOMAIN vc AS varchar(3);
+    CREATE DOMAIN vc2 AS vc CHECK (length(VALUE) = 3);
+    SELECT 'ab'::vc2;
+}
+@sqlstate 23514
+expect error {
+    value for domain vc2 violates check constraint "vc2_check"
+}
+
+test default-of-the-domain-replaces-the-default-of-its-base-domain {
+    CREATE DOMAIN dflt AS int DEFAULT 7;
+    CREATE DOMAIN dflt3 AS dflt DEFAULT 9;
+    CREATE TABLE u (id int, y dflt3);
+    INSERT INTO u (id) VALUES (1);
+    SELECT * FROM u;
+}
+expect {
+    1|9
+}
+
+test default-null-of-the-domain-replaces-the-default-of-its-base-domain {
+    CREATE DOMAIN df AS int DEFAULT 7;
+    CREATE DOMAIN df3 AS df DEFAULT NULL;
+    CREATE TABLE tdf (id int, x df3);
+    INSERT INTO tdf (id) VALUES (1);
+    SELECT id, x IS NULL FROM tdf;
+}
+expect {
+    1|t
+}
+
+test domain-over-a-domain-whose-default-is-null {
+    CREATE DOMAIN dn AS int DEFAULT NULL;
+    CREATE DOMAIN dn2 AS dn;
+    CREATE TABLE tdn (id int, x dn2);
+    INSERT INTO tdn (id) VALUES (1);
+    SELECT id, x IS NULL FROM tdn;
+}
+expect {
+    1|t
+}
+
+# PostgreSQL converts the DEFAULT to the base domain when it creates the domain,
+# so its error names the base domain. tursopg converts it to the domain only.
+test default-that-fails-the-check-of-the-base-domain {
+    CREATE DOMAIN p AS int CHECK (VALUE > 0);
+    CREATE DOMAIN p2 AS p DEFAULT -5;
+    CREATE TABLE tp (a p2, b int);
+    INSERT INTO tp (b) VALUES (1);
+}
+@sqlstate 23514
+expect error {
+    value for domain p violates check constraint "p_check"
+}
+@sqlstate 23514
+expect @tursopg error {
+    value for domain p2 violates check constraint "p_check"
+}
+
+test default-null-over-a-base-domain-that-is-not-null {
+    CREATE DOMAIN n AS int NOT NULL;
+    CREATE DOMAIN n2 AS n DEFAULT NULL;
+    CREATE TABLE tn (a n2, b int);
+    INSERT INTO tn (b) VALUES (1);
+}
+@sqlstate 23502
+expect error {
+    domain n does not allow null values
+}
+@sqlstate 23502
+expect @tursopg error {
+    domain n2 does not allow null values
+}
+
+test check-error-over-a-base-domain-with-a-default {
+    CREATE DOMAIN a AS int DEFAULT 1;
+    CREATE DOMAIN b AS a CHECK (nosuchfn(VALUE));
+}
+@sqlstate 42883
+expect error {
+    function nosuchfn\(a\) does not exist
+}
+
+test duplicate-constraint-over-a-base-domain-with-a-default {
+    CREATE DOMAIN a AS int DEFAULT 1;
+    CREATE DOMAIN b AS a CONSTRAINT c CHECK (VALUE > 0) CONSTRAINT c CHECK (VALUE > 1);
+}
+@sqlstate 42710
+expect error {
+    constraint "c" for domain "b" already exists
+}
+
+test domain-takes-the-default-of-its-base-domain {
+    CREATE DOMAIN dflt AS int DEFAULT 7;
+    CREATE DOMAIN dflt2 AS dflt;
+    CREATE TABLE u (id int, x dflt2);
+    INSERT INTO u (id) VALUES (1);
+    SELECT * FROM u;
+}
+expect {
+    1|7
+}
+
+test pg-type-shows-the-default-of-the-base-domain-in-each-domain-over-it {
+    CREATE DOMAIN dflt AS int DEFAULT 7;
+    CREATE DOMAIN dflt2 AS dflt;
+    CREATE DOMAIN dflt3 AS dflt2;
+    CREATE DOMAIN dflt4 AS dflt3 DEFAULT 9;
+    SELECT typname, typdefault FROM pg_type WHERE typname LIKE 'dflt_' OR typname = 'dflt' ORDER BY 1;
+}
+expect {
+    dflt|7
+    dflt2|7
+    dflt3|7
+    dflt4|9
+}
+
+test check-of-the-domain-refuses-the-default-of-its-base-domain {
+    CREATE DOMAIN dflt AS int DEFAULT 7;
+    CREATE DOMAIN low AS dflt CHECK (VALUE < 5);
+    CREATE TABLE u (id int, x low);
+    INSERT INTO u (id) VALUES (1);
+}
+@sqlstate 23514
+expect error {
+    value for domain low violates check constraint "low_check"
+}
+
+test domain-depends-on-the-sequence-of-the-default-of-its-base-domain {
+    CREATE SEQUENCE sq;
+    CREATE DOMAIN nx AS bigint DEFAULT nextval('sq');
+    CREATE DOMAIN nx2 AS nx;
+    SELECT objid::regtype FROM pg_depend
+    WHERE refobjid = 'sq'::regclass AND classid = 'pg_type'::regclass ORDER BY 1;
+    CREATE TABLE u (id int, x nx2);
+    INSERT INTO u (id) VALUES (1), (2);
+    SELECT * FROM u ORDER BY id;
+}
+expect {
+    nx
+    nx2
+    1|1
+    2|2
+}
+
+test drop-of-a-sequence-that-the-default-of-the-base-domain-uses {
+    CREATE SEQUENCE sq;
+    CREATE DOMAIN nx AS bigint DEFAULT nextval('sq');
+    CREATE DOMAIN nx2 AS nx;
+    DROP SEQUENCE sq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop sequence sq because other objects depend on it
+}
+
+@compat-gap "syntax:create-domain"
+test domain-over-a-built-in-domain {
+    CREATE DOMAIN cn AS information_schema.cardinal_number;
+    SELECT 'created';
+}
+expect {
+    created
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over a built-in domain is not supported
+}

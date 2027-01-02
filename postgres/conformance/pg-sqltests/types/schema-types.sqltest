@@ -280,7 +280,6 @@ expect error {
     schema "main" does not exist
 }
 
-@compat-gap "syntax:create-domain"
 test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
     CREATE SCHEMA s;
     CREATE DOMAIN s.a AS int;
@@ -290,10 +289,6 @@ test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a domain over another domain is not supported
 }
 
 @compat-gap "syntax:create-view"
