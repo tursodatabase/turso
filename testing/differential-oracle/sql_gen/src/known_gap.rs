@@ -146,7 +146,7 @@ pub enum KnownGap {
     /// differ when one statement changes several keys of a table that refers to
     /// itself through other tables (seed 13700109510681127414). Avoided by
     /// giving ON UPDATE NO ACTION to every key to the table itself.
-    TursopgRunsKeyActionsPerRow,
+    TursopgRunsNestedKeyActionsFirst,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a
     /// call fails with 42883 (undefined_function) on tursopg only. Avoided
@@ -677,7 +677,7 @@ impl KnownGap {
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
             | KnownGap::TursopgChecksNoActionAtStatementEnd
-            | KnownGap::TursopgRunsKeyActionsPerRow
+            | KnownGap::TursopgRunsNestedKeyActionsFirst
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
@@ -698,7 +698,7 @@ impl KnownGap {
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
             | KnownGap::TursopgChecksNoActionAtStatementEnd
-            | KnownGap::TursopgRunsKeyActionsPerRow
+            | KnownGap::TursopgRunsNestedKeyActionsFirst
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
