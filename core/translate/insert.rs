@@ -2521,7 +2521,7 @@ fn bind_insert_values(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            if select.body.compounds.is_empty() {
+            if select.body.compounds.is_empty() && !is_values_query(select, resolver) {
                 // DEFAULT is a value only in a VALUES list that is the source
                 // itself. In a compound SELECT it stays, and binding refuses it.
                 if let OneSelect::Values(values_expr) = &mut select.body.select {
@@ -2541,17 +2541,7 @@ fn bind_insert_values(
                         )?;
                         // SQLite drops the WITH clause of a source with one row, so the row reads
                         // the table `c` in `INSERT INTO t WITH c AS (..) VALUES (1 IN c)`.
-                        let source_ctes = select
-                            .with
-                            .take()
-                            .filter(|_| {
-                                resolver
-                                    .facts()
-                                    .writes
-                                    .single_insert_row_reads_ctes_of_source
-                            })
-                            .map(|with| CteScope::new(with, scope.ctes, &[], resolver, binder))
-                            .transpose()?;
+                        select.with = None;
                         // No tables are in scope, so a double-quoted name is a
                         // string when DQS is on and any other name is an error.
                         let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -2559,7 +2549,6 @@ fn bind_insert_values(
                             completion: crate::translate::expr::FinishMode::ByCaller,
                             clause: SubqueryOrigin::ExprWithoutFromClause,
                             query: Some(&value_query),
-                            ctes: source_ctes.as_ref().or(scope.ctes),
                             ..*scope
                         };
                         let mut row = values_expr.pop().expect("VALUES has one row");
@@ -2643,16 +2632,28 @@ fn bind_insert_source(
     match body {
         InsertBody::DefaultValues => Ok(InsertSource::SingleRow),
         InsertBody::Select(_, _) if !multiple => Ok(InsertSource::SingleRow),
-        InsertBody::Select(select, _) => Ok(InsertSource::Query(Box::new(bind_query(
-            select,
-            resolver,
-            binder,
-            QueryDestination::Unset,
-            connection,
-            scope,
-            true,
-        )?))),
+        InsertBody::Select(select, _) => {
+            let is_insert_source = !is_values_query(&select, resolver);
+            Ok(InsertSource::Query(Box::new(bind_query(
+                select,
+                resolver,
+                binder,
+                QueryDestination::Unset,
+                connection,
+                scope,
+                is_insert_source,
+            )?)))
+        }
     }
+}
+
+/// Whether `source` is a VALUES list that the dialect reads as a query, because it has a WITH
+/// clause ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
+fn is_values_query(source: &ast::Select, resolver: &Resolver) -> bool {
+    resolver.facts().writes.insert_values_with_ctes_is_query
+        && source.with.is_some()
+        && source.body.compounds.is_empty()
+        && matches!(source.body.select, OneSelect::Values(_))
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values

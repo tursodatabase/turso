@@ -82,7 +82,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
-        single_insert_row_reads_ctes_of_source: true,
+        insert_values_with_ctes_is_query: true,
         update_sets_generated_columns_to_default: true,
         converts_values_before_not_null: true,
         constraint_errors_show_values: true,
