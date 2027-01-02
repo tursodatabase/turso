@@ -249,12 +249,10 @@ fn strtoul(s: &[u8]) -> Option<(u64, bool, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::tests::Raised;
 
-    fn code<T: std::fmt::Debug>(result: Result<T>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn code<T: std::fmt::Debug>(result: Result<T>) -> Raised {
+        result.unwrap_err().into()
     }
 
     #[test]

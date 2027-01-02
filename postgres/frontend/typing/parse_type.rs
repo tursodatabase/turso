@@ -337,7 +337,8 @@ impl TyperState {
         Ok((tup, typmod))
     }
 
-    /// Fails when `tup` is the row type of a user table, or an array of one.
+    /// Fails when `tup` is the row type of a user table, or an array of one. A composite type is
+    /// not a table.
     fn refuse_row_type_of_user_relation(&self, tup: &TypeRow) -> Result<()> {
         let element = match get_element_type(self, tup.oid)? {
             INVALID_OID => None,
@@ -346,6 +347,9 @@ impl TyperState {
         let row_type = element.as_ref().unwrap_or(tup);
         if row_type.typrelid < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
             // Not a row type, or a built-in table, which is never dropped.
+            return Ok(());
+        }
+        if self.catalog.relation_is_composite_type(row_type.typrelid) {
             return Ok(());
         }
         // FIXME(pg-depend): Workaround for the missing pg_depend. Without it, DROP TABLE

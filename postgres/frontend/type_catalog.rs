@@ -160,6 +160,10 @@ impl Catalog for PgCatalog {
         Some(self.types.row_type_of(relation)?.oid)
     }
 
+    fn relation_is_composite_type(&self, relid: Oid) -> bool {
+        self.types.is_composite_relation(relid)
+    }
+
     fn namespace_by_name(&self, name: &str) -> Option<Oid> {
         let Some(namespaces) = &self.namespaces else {
             return Builtins.namespace_by_name(name);

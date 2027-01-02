@@ -113,3 +113,15 @@ test upsert-checks-generated-column-type-before-trigger-deletes-row {
 expect error {
     cannot store TEXT value in INT column t.g
 }
+
+# SQLite checks the type of a new rowid before the triggers fire, so a NULL
+# key fails also when the trigger skips the row.
+test upsert-null-rowid-fails-before-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET a = NULL;
+}
+expect error {
+    datatype mismatch
+}

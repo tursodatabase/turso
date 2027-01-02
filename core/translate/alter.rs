@@ -3451,11 +3451,11 @@ fn rewrite_trigger_sql_for_column_rename(
             time,
             new_event,
             for_each_row,
-            new_when_clause.as_deref().cloned(),
             temporary,
             Some(target_database_id),
             Arc::new(SqliteTriggerData {
                 sql: new_sql.clone(),
+                when_clause: new_when_clause.as_deref().cloned(),
                 commands: new_commands.clone(),
             }),
         );
@@ -4450,8 +4450,9 @@ fn validate_trigger_columns_after_drop(
         altered_database_id,
     };
 
+    let data = SqliteTriggerData::of(trigger);
     // Validate WHEN clause — NEW/OLD refs resolve against the trigger's owning table
-    if let Some(ref when_expr) = trigger.when_clause {
+    if let Some(ref when_expr) = data.when_clause {
         if check.owning_table_columns.is_some() {
             if let Some(bad) = check.expr(when_expr, &[])? {
                 return Ok(Some(bad));
@@ -4459,7 +4460,7 @@ fn validate_trigger_columns_after_drop(
         }
     }
 
-    for cmd in &SqliteTriggerData::of(trigger).commands {
+    for cmd in &data.commands {
         match cmd {
             ast::TriggerCmd::Update {
                 tbl_name,

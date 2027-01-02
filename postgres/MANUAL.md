@@ -391,24 +391,90 @@ CREATE [ OR REPLACE ] FUNCTION name () RETURNS trigger
 
 Defines a trigger function in PL/pgSQL. When the function is created,
 tursopg compiles its body with the PL/pgSQL compiler of PostgreSQL. A body
-that does not compile gets `0A000`, because the compiler gives the message
-of its error, but not its SQLSTATE. PostgreSQL gives the error of its
-compiler, such as `42601` for a syntax error. With `check_function_bodies`
-off, PostgreSQL does not compile the body and accepts the function. tursopg
-needs the compiled body, so it compiles the body also then.
+that does not compile gets the error of the compiler, with the SQLSTATE and
+the HINT of PostgreSQL, such as `42601` for a syntax error. A body that has
+the word `DECLARE` and does not compile gets `0A000`: the compiler in tursopg
+has no catalog, so it can refuse a body that PostgreSQL compiles, such as one
+with a variable of a domain type. A body that nests too deeply for the parser
+of tursopg, such as 700 blocks in each other, also gets `0A000`. With
+`check_function_bodies` off, PostgreSQL does not compile the body and accepts
+the function. tursopg needs the compiled body, so it compiles the body also
+then, and a body that does not compile gets `0A000`.
 
-The body can only return `NEW`, `OLD` or `NULL`, and a trigger runs it (see
-`CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
+The body can assign to columns of `NEW` and return `NEW`, `OLD` or `NULL`,
+and a trigger runs it (see `CREATE TRIGGER`):
+
+```sql
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  NEW.email := lower(NEW.email);
+  RETURN NEW;
+END $$;
+```
+
+An assignment `NEW.column := value`, or `NEW.column = value`, sets a column
+of the row that the statement writes. The value can read `NEW.column` and
+`OLD.column`, and a later assignment and a later trigger read the new
+value. The value is converted to the type of the column as PL/pgSQL
+converts it: with an implicit or an assignment cast when one exists, and else
+through text, so `NEW.f := 1` stores `true` in a `boolean` column. Then the
+type modifier of the column applies. An assignment to a generated column has
+no effect on the row, as in PostgreSQL.
+
+PostgreSQL reports an error of an assignment when a row fires the trigger,
+such as `42703` for a field that `NEW` or `OLD` does not have. tursopg
+reports it when it prepares the statement that fires the trigger, also when
+the statement changes no row.
+
+A value finds a table without a schema by the search path, as a statement
+does. tursopg takes the search path when it prepares the statement that
+fires the trigger, and PostgreSQL takes it when the trigger fires. The
+value reads a table with the privileges of the role that fires the
+trigger, as in PostgreSQL: the role needs SELECT on the table and USAGE on
+its schema.
+
+A statement that fires the trigger fails with `0A000` when it is prepared
+for these assignments:
+
+- An assignment in a `DELETE` trigger. PostgreSQL gives `NEW` as a `NULL`
+  row there, and an assignment makes it a row.
+- A value that reads `OLD` in an `INSERT` trigger. PostgreSQL gives `OLD` as
+  a `NULL` row there.
+- A value that reads a stored generated column of `NEW`. PostgreSQL gives
+  `NULL` for it, because it computes the column after the `BEFORE`
+  triggers.
+- A value with a set-returning function, such as `generate_series(1, 3)`.
+  PostgreSQL gives `NULL` when the function returns no row, and fails with
+  `21000` when it returns more than one row.
+- A value with a subquery in a function that is `STABLE` or `IMMUTABLE`.
+  Such a function reads the tables as the statement found them, and does not
+  see the rows that the statement wrote before. In tursopg, the subquery
+  sees them.
+
+PostgreSQL refuses a call of a trigger function in SQL with
 `0A000` when the call runs, and refuses many uses of its result before that.
 tursopg refuses each call with `0A000` when it prepares the statement, also
 a call that does not run.
 
 These are errors with SQLSTATE `0A000`:
 
-- A function in `plpgsql` that does not return `trigger`, and
-  `RETURNS SETOF trigger`.
+- A function in `plpgsql` that does not return `trigger` or that has
+  parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
+  such a function.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+  statement other than an assignment, `RETURN NEW`, `RETURN OLD` and
+  `RETURN NULL`.
+- An assignment to `OLD`, to the whole row `NEW`, to an element of an
+  array, to a field of a field or to a variable, such as `TG_OP`.
+- A value of an assignment that reads a variable other than a field of
+  `NEW` or `OLD`, such as `TG_OP` or `FOUND`, that reads the whole row `NEW`
+  or `OLD`, a system column or a parameter, or that is a query with `FROM`
+  or another clause, such as `NEW.b := v FROM t`. Also a query in the value
+  that names a table or an alias `new` or `old` in any case, a qualifier
+  that differs from `new` or `old` only in case, such as `"NEW".a`, and a
+  query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose
+  result has a field of `NEW` or `OLD` without an alias.
 - A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`
   when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
@@ -437,17 +503,17 @@ dropped: the statement fails with `2BP01`, as in PostgreSQL, also with
 `IF EXISTS`. A function that does not exist is reported before the role is
 checked, as in PostgreSQL.
 
-`DROP FUNCTION` fails with `2BP01` while a default, a `CHECK` constraint or
-a default or a `CHECK` constraint calls the function, as in PostgreSQL. The error names each object
-that calls it. With `CASCADE`, PostgreSQL
+`DROP FUNCTION` fails with `2BP01` while a default or a `CHECK` constraint
+calls the function, as in PostgreSQL. The error names each object that calls
+it. With `CASCADE`, PostgreSQL
 drops that default or constraint too; tursopg fails with `0A000`.
 Drop the object that calls the function first. The body of another function
 that calls the function does not keep it: as in PostgreSQL, the function is
 dropped, and a call of the other function then fails.
 
-A trigger that executes the function also makes `DROP FUNCTION` fail with
-`2BP01`. With `CASCADE`, the trigger is dropped with the function, as in
-PostgreSQL, but without a NOTICE.
+A trigger that executes the function, or whose `WHEN` condition calls it,
+also makes `DROP FUNCTION` fail with `2BP01`. With `CASCADE`, the trigger is
+dropped with the function, as in PostgreSQL, but without a NOTICE.
 
 `DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
 `0A000` while an object of another schema calls one of them. A trigger of a
@@ -456,8 +522,9 @@ table in another schema that executes one of them is dropped.
 ### `CREATE TRIGGER` — define a trigger
 
 ```sql
-CREATE TRIGGER name BEFORE { INSERT | UPDATE | DELETE }
+CREATE TRIGGER name BEFORE { INSERT | UPDATE [ OF column_name [, ...] ] | DELETE }
     ON table_name FOR EACH ROW
+    [ WHEN ( condition ) ]
     EXECUTE { FUNCTION | PROCEDURE } function_name ( [ argument [, ...] ] )
 ```
 
@@ -467,6 +534,31 @@ arguments are strings, numbers or names, which the function gets as text.
 The trigger is listed in `pg_trigger`, and `pg_get_triggerdef` gives its
 statement. It depends on its function and on its table in `pg_depend`. A
 trigger name is unique for each table.
+
+A trigger of `UPDATE OF` fires only for an `UPDATE`, or an `INSERT ... ON
+CONFLICT DO UPDATE`, whose `SET` list names a column of its list. A column
+that a `BEFORE` trigger changes does not count. As in PostgreSQL, a generated
+column in the list makes the trigger fire for each `UPDATE` of the table.
+`pg_trigger.tgattr` has the numbers of the columns of the list, and the
+trigger depends on each of these columns in `pg_depend`. `ALTER TABLE ...
+RENAME COLUMN` keeps the trigger on its column, and `pg_get_triggerdef` gives
+the new name. `ALTER TABLE ... DROP COLUMN` of a column of the list fails with
+`2BP01`. With `CASCADE`, PostgreSQL drops the trigger too, and tursopg fails
+with `0A000`.
+
+A trigger with a `WHEN` condition runs the function only for a row where the
+condition is true. The condition reads the columns of the row as
+`NEW.column` and `OLD.column`. It runs after the earlier triggers of the row,
+and reads the row that they return. No condition runs for a row that an
+earlier trigger skips. As in PostgreSQL, the condition cannot read `OLD` in an
+`INSERT` trigger, `NEW` in a `DELETE` trigger, or a system column or a
+generated column of `NEW`, and it cannot have a subquery, an aggregate, a
+window function or a set-returning function. A column without `NEW` or `OLD`
+is ambiguous. The trigger depends on each column that the condition reads and
+on each function that it calls: `DROP COLUMN` and `DROP FUNCTION` fail with
+`2BP01`. `RENAME COLUMN` keeps the condition on its columns, and
+`pg_get_triggerdef` gives the new names. `pg_trigger.tgqual` has the
+condition as the typed tree of tursopg, not as the node tree of PostgreSQL.
 
 A statement that fires the trigger runs the function for each row, before
 it writes or deletes the row. The triggers of a row run in the order of
@@ -484,11 +576,7 @@ trigger. A row that the statement skips is not changed and not counted,
 and the later triggers of the row do not run. An `UPDATE` that writes the
 old row counts it, and the later triggers read the old row in `NEW`.
 
-On a table with an integer primary key, a statement that fires a `BEFORE
-UPDATE` trigger whose function returns `OLD` fails with `0A000` when it is
-prepared. In tursopg, such a key is the rowid of the table, and a trigger
-cannot set it, so the row cannot keep its old key. `TRUNCATE` fires no
-trigger, as in PostgreSQL.
+`TRUNCATE` fires no trigger, as in PostgreSQL.
 
 A foreign key action, such as `ON DELETE CASCADE` or `ON UPDATE CASCADE`,
 fires the triggers of the child table. When such a trigger skips the child
@@ -502,13 +590,18 @@ the child row, and tursopg refuses the statement with `0A000`.
 The errors are those of PostgreSQL: `42P01` for a table that does not exist,
 `42809` for a view, a sequence, an index or a materialized view, `42883` for
 a function without parameters that does not exist, `42P17` for a function
-that does not return `trigger`, and `42710` for a name that a trigger of the
-table has. Only a role with the `TRIGGER` privilege on the table creates a
-trigger on it. These are errors with SQLSTATE `0A000`:
+that does not return `trigger`, `42710` for a name that a trigger of the
+table has, `42703` for a name in `UPDATE OF` that no column of the table has
+(also a system column, such as `ctid`), and `42701` for a column that
+`UPDATE OF` names twice. The errors of a `WHEN` condition are those of
+PostgreSQL too, such as `42P17` for `OLD` in an `INSERT` trigger and `42804`
+for a condition that is not boolean. Only a role with the `TRIGGER` privilege
+on the table creates a trigger on it. These are errors with SQLSTATE `0A000`:
 
 - `AFTER`, `INSTEAD OF`, `FOR EACH STATEMENT` (the default without `FOR
-  EACH`), `TRUNCATE`, more than one event, `UPDATE OF`, `WHEN`,
-  `REFERENCING`, `CONSTRAINT TRIGGER` and `OR REPLACE`.
+  EACH`), `TRUNCATE`, more than one event, `REFERENCING`,
+  `CONSTRAINT TRIGGER` and `OR REPLACE`.
+- A `WHEN` condition that reads a system column of `OLD`.
 - A trigger on a temporary table.
 - A built-in trigger function of PostgreSQL, such as
   `suppress_redundant_updates_trigger()`.

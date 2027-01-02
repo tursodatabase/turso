@@ -23,6 +23,7 @@ use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
 use crate::vtab::VirtualTableType;
 use crate::AggregateClause;
+use compact_str::CompactString;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
 /// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
@@ -45,10 +46,12 @@ pub struct BindScope<'a> {
     pub(in crate::translate) aliases: &'a [ResultSetColumn],
     /// A bare name is an alias before it is a column, as in ORDER BY.
     pub(in crate::translate) aliases_before_columns: bool,
-    /// True when an alias that is a whole term means the result column itself, as a column number
-    /// does, so a subquery in the column is not copied. Example: `ORDER BY m` in
-    /// `SELECT (SELECT max(y) FROM u) AS m FROM t ORDER BY m` in PostgreSQL.
-    pub(in crate::translate) alias_is_result_column: bool,
+    /// The name of the clause, such as `ORDER BY`, when the term is a name that can name a
+    /// result column as in [crate::dialect::ResultAliases::WholeTerm]. The name can then also
+    /// be the name of a column without an alias: `a` names `t.a`. The term means the result
+    /// column itself, as a column number does, so a subquery in the column is not copied.
+    /// Example: `ORDER BY m` in `SELECT (SELECT max(y) FROM u) AS m FROM t ORDER BY m`.
+    pub(in crate::translate) output_name_clause: Option<&'static str>,
     /// Joined tables of the query that the clause cannot name.
     pub(in crate::translate) hidden_tables: &'a [TableInternalId],
     /// Tables of the clause that are a row in registers, in no FROM clause:
@@ -818,6 +821,10 @@ pub enum AnalyzedExpression<'a> {
     Policy(&'a Table),
     /// A `(SELECT value)` without FROM in a policy condition ([bind_policy_subquery_value]).
     PolicySubqueryValue(&'a Table),
+    /// The WHEN condition of a trigger on the table, which the catalog of a typed dialect stores
+    /// ([crate::dialect::TriggerCondition::Analyzed]). It reads the rows `old` and `new` of the
+    /// table ([TableInternalId::OLD_ROW] and [TableInternalId::NEW_ROW]).
+    TriggerWhen(&'a Table),
 }
 
 /// Binds and types a stored expression, and keeps each SQL function call as an
@@ -852,6 +859,19 @@ pub(crate) fn analyze_stored_expression(
             analyze_policy_subquery_value(expr, table, id, namespace, true, resolver)?.1
         }
         AnalyzedExpression::DomainCheck => analyze_domain_check(expr, true, resolver)?,
+        AnalyzedExpression::TriggerWhen(table) => {
+            let row = |name: &str, id| {
+                table_reference(table, CompactString::from(name), true, id, namespace)
+            };
+            let mut rows = TableReferences::new(
+                vec![
+                    row("old", TableInternalId::OLD_ROW),
+                    row("new", TableInternalId::NEW_ROW),
+                ],
+                vec![],
+            );
+            analyze_names(expr, Some(&mut rows), &trigger_when_scope(), resolver, None)?
+        }
         AnalyzedExpression::IndexKey(table) => {
             self_reference(expr, table, SelfReference::IndexExpression)?
         }
@@ -951,6 +971,9 @@ pub(crate) fn finish_stored_analysis(
         | AnalyzedExpression::PolicySubqueryValue(_) => {
             unreachable!("no catalog stores the typed tree of an expression of this kind")
         }
+        AnalyzedExpression::TriggerWhen(_) => {
+            unreachable!("finish_trigger_when finishes the condition of a trigger")
+        }
     };
     let mut tables = match table {
         Some(table) => {
@@ -958,8 +981,25 @@ pub(crate) fn finish_stored_analysis(
         }
         None => TableReferences::new(vec![], vec![]),
     };
+    finish_in_scope(expr, &mut tables, &scope, resolver)
+}
+
+/// Does the two steps of [finish_stored_analysis] for the saved WHEN condition of a trigger. The
+/// caller first replaces each column of the OLD and NEW rows with its value.
+pub(crate) fn finish_trigger_when(expr: &mut Expr, resolver: &Resolver<'_>) -> Result<()> {
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    finish_in_scope(expr, &mut no_tables, &trigger_when_scope(), resolver)
+}
+
+/// Does the two steps of [finish_stored_analysis] for an expression that reads `tables`.
+fn finish_in_scope(
+    expr: &mut Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
     let mut binding = NameBinding {
-        tables: Some(&mut tables),
+        tables: Some(tables),
         subquery_context: None,
         error: None,
         inlinable_calls: 0,
@@ -970,7 +1010,7 @@ pub(crate) fn finish_stored_analysis(
         checks_function_body: false,
     };
     let typing = resolver.typing.typer();
-    wrap_calls_of_stored_analysis(&mut binding, expr, &scope, resolver, typing)?;
+    wrap_calls_of_stored_analysis(&mut binding, expr, scope, resolver, typing)?;
     let analyzed = Analyzed {
         inlinable_calls: binding.inlinable_calls,
     };
@@ -1062,29 +1102,42 @@ fn self_table_references(
     namespace: NamespaceRef,
     resolver: &Resolver<'_>,
 ) -> TableReferences {
+    let name = resolver.schema().ident_rules().key(table.name()).into();
     TableReferences::new(
-        vec![crate::translate::plan::JoinedTable {
-            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
-                iter_dir: crate::translate::plan::IterationDirection::Forwards,
-                index: None,
-            }),
-            unmatched_right_rows_plan: None,
-            table: table.clone(),
-            identifier: resolver.schema().ident_rules().key(table.name()).into(),
-            has_alias: false,
-            internal_id,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-            permissions: None,
-        }],
+        vec![table_reference(table, name, false, internal_id, namespace)],
         vec![],
     )
+}
+
+/// `table` with the name `identifier` and the id `internal_id`, for an expression that no query
+/// has. `has_alias` says that `identifier` is not the name of the table.
+fn table_reference(
+    table: &Table,
+    identifier: CompactString,
+    has_alias: bool,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+) -> crate::translate::plan::JoinedTable {
+    crate::translate::plan::JoinedTable {
+        op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
+            iter_dir: crate::translate::plan::IterationDirection::Forwards,
+            index: None,
+        }),
+        unmatched_right_rows_plan: None,
+        table: table.clone(),
+        identifier,
+        has_alias,
+        internal_id,
+        join_info: None,
+        col_used_mask: ColumnUsedMask::default(),
+        column_use_counts: Vec::new(),
+        expression_index_usages: Vec::new(),
+        namespace,
+        indexed: None,
+        plan_estimate: None,
+        row_filter: None,
+        permissions: None,
+    }
 }
 
 /// The scope of a schema expression of `kind`.
@@ -1097,6 +1150,16 @@ fn self_reference_scope(
         self_reference: Some(kind),
         stored_schema,
         completion,
+        ..BindScope::default()
+    }
+}
+
+/// The scope of [AnalyzedExpression::TriggerWhen]. The condition is not an expression of one
+/// table's schema, so it has no [SelfReference].
+fn trigger_when_scope() -> BindScope<'static> {
+    BindScope {
+        stored_schema: true,
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "WHEN" }),
         ..BindScope::default()
     }
 }
@@ -1400,7 +1463,7 @@ fn bind_name(
             check_column_has_type(*table, *column, binding.tables.as_deref())?;
         }
         Expr::Literal(_) => {}
-        Expr::RowId { .. } if scope.self_reference.is_some() => {
+        Expr::RowId { .. } if scope.self_reference.is_some() || scope.stored_schema => {
             return Err(LimboError::NotSupported(
                 "the row id of a table in a stored expression is not supported".to_string(),
             ));
@@ -3576,12 +3639,12 @@ fn bind_id(
     // The key borrows the name when the name is already in key form.
     let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
-    let alias = find_result_column_by_alias(
-        resolver.schema().ident_rules(),
-        scope.aliases,
-        &normalized_id,
-    );
-    if alias.is_none() || !scope.aliases_before_columns {
+    let mut named_result_column = None;
+    if scope.aliases_before_columns {
+        named_result_column =
+            find_result_column(scope, referenced_tables, &normalized_id, resolver)?;
+    }
+    if named_result_column.is_none() {
         let joined_tables = referenced_tables.joined_tables();
         // First check joined tables
         if let Some(resolved_column) = resolve_unqualified_column_except(
@@ -3628,11 +3691,16 @@ fn bind_id(
                 }
             }
         }
+
+        // Like SQLite, this query's own aliases come after its columns, unless
+        // the clause names aliases first, and before the enclosing queries.
+        if !scope.aliases_before_columns {
+            named_result_column =
+                find_result_column(scope, referenced_tables, &normalized_id, resolver)?;
+        }
     }
 
-    // Like SQLite, this query's own aliases come after its columns, unless
-    // the clause names aliases first, and before the enclosing queries.
-    if let Some(result_column) = alias {
+    if let Some(result_column) = named_result_column {
         // Like SQLite's lookupName. It reports both errors,
         // and the last one wins.
         if !scope.allows_windows && contains_over_clause(&result_column.expr) {
@@ -3647,7 +3715,7 @@ fn bind_id(
             crate::bail_parse_error!("misuse of aliased aggregate {}", normalized_id);
         }
         *expr = result_column.expr.clone();
-        if scope.alias_is_result_column {
+        if scope.output_name_clause.is_some() {
             if scope.clause == SubqueryOrigin::SelectGroupBy {
                 let query = scope.query.expect("a GROUP BY clause belongs to a query");
                 check_result_column_reads_no_aggregate(expr, query)?;
@@ -5199,6 +5267,33 @@ fn outer_result_column_value(
         expr: result_column.expr.clone(),
         source_columns,
     })
+}
+
+/// The result column of the query of `scope` that `name` names in the clause of `scope`.
+/// Fails when [BindScope::output_name_clause] is set and result columns with different
+/// expressions have the name.
+fn find_result_column<'a>(
+    scope: &BindScope<'a>,
+    tables: &TableReferences,
+    name: &str,
+    resolver: &Resolver<'_>,
+) -> Result<Option<&'a ResultSetColumn>> {
+    let rules = resolver.schema().ident_rules();
+    let Some(clause) = scope.output_name_clause else {
+        return Ok(find_result_column_by_alias(rules, scope.aliases, name));
+    };
+    let mut columns = scope.aliases.iter().filter(|column| {
+        column
+            .name(tables)
+            .is_some_and(|column_name| crate::schema::ident::same(rules, column_name, name))
+    });
+    let Some(first) = columns.next() else {
+        return Ok(None);
+    };
+    if columns.any(|other| !crate::util::exprs_are_equivalent(&first.expr, &other.expr)) {
+        crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
+    }
+    Ok(Some(first))
 }
 
 /// The first result column whose alias is `name`.

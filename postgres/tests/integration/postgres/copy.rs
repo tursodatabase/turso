@@ -868,7 +868,7 @@ fn copy_finds_a_catalog_table_before_a_table_that_comes_later_in_the_search_path
         for sql in [from.as_str(), "COPY pg_am TO STDOUT"] {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 ("0A000", "COPY of a catalog table is not supported"),
                 "{path}: {sql}"
             );

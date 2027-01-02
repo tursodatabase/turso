@@ -10,12 +10,12 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId};
 use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
-use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
+use crate::translate::plan::{update_changes_key, BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
@@ -24,9 +24,7 @@ use crate::{
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     namespace::NamespaceId,
     numeric::Numeric,
-    schema::{
-        BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table, ROWID_SENTINEL,
-    },
+    schema::{BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table},
     stats::STATS_TABLE,
     translate::{
         expr::{
@@ -50,7 +48,7 @@ use crate::{
             NameSource, NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan,
             SeekKeyComponent, SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
+        trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -1938,8 +1936,7 @@ fn update_write_set_reason(
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
-            TriggerEvent::Update,
-            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
+            &FiringEvent::update(btree_table, UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {
@@ -2005,15 +2002,13 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
-            set_clause.column_index != ROWID_SENTINEL
-                && btree_table.columns()[set_clause.column_index].is_rowid_alias()
-        });
-        let direct_rowid_update = plan
-            .set_clauses
-            .iter()
-            .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        let updates_rowid = rowid_alias_used || direct_rowid_update;
+        let updates_rowid = update_changes_key(
+            btree_table.columns(),
+            plan.set_clauses
+                .iter()
+                .map(|set_clause| set_clause.column_index),
+            &plan.columns_modified_by_triggers,
+        );
 
         // REPLACE deletes the conflicting rows from the table and from all of its
         // indexes, also from the index that the scan iterates. The REPLACE can come
@@ -4794,7 +4789,9 @@ impl Optimizable for ast::Expr {
             Expr::Typed(typed) => {
                 // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
                 // and an aggregate or a window call from the rows. PostgreSQL never folds
-                // CoerceToDomain, so its checks fail only when a row needs the value.
+                // CoerceToDomain, so its checks fail only when a row needs the value. An ExecParam
+                // reads a register that the program writes, as Expr::Register does: the column of
+                // the NEW row that a trigger WHEN condition reads changes from row to row.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
@@ -4802,6 +4799,7 @@ impl Optimizable for ast::Expr {
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
                         | ast::Typed::WindowFunc { .. }
+                        | ast::Typed::ExecParam { .. }
                 ) && resolver.catalog.typer().node_properties(typed).volatility
                     == crate::dialect::FunctionVolatility::Immutable;
                 typed.for_each_child(&mut |child| {

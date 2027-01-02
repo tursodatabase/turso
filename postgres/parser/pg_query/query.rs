@@ -44,8 +44,8 @@ fn parse_inner(statement: &str, parser_options: ParserOptions) -> Result<ParseRe
     let input = CString::new(statement)?;
     let result = unsafe { pg_query_parse_protobuf_opts(input.as_ptr(), parser_options.bits()) };
     let parse_result = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len as usize) };
         let stderr = unsafe { CStr::from_ptr(result.stderr_buffer) }.to_string_lossy().to_string();
@@ -116,8 +116,8 @@ pub fn deparse(protobuf: &protobuf::ParseResult, options: DeparseOptions) -> Res
     let result = unsafe { pg_query_deparse_protobuf_opts(protobuf, opts) };
 
     let deparse_result = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let query = unsafe { CStr::from_ptr(result.query) }.to_string_lossy().to_string();
         Ok(query)
@@ -155,8 +155,8 @@ pub fn deparse_comments_for_query(query: &str) -> Result<Vec<DeparseComment>> {
     let input = CString::new(query)?;
     let result = unsafe { pg_query_deparse_comments_for_query(input.as_ptr()) };
     let comments = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Scan(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Scan { message, sqlstate, hint })
     } else {
         let comments = if result.comment_count == 0 {
             Vec::new()
@@ -195,8 +195,8 @@ pub fn normalize(statement: &str) -> Result<String> {
     let input = CString::new(statement)?;
     let result = unsafe { pg_query_normalize(input.as_ptr()) };
     let normalized_query = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let n = unsafe { CStr::from_ptr(result.normalized_query) };
         Ok(n.to_string_lossy().to_string())
@@ -256,8 +256,8 @@ fn fingerprint_inner(statement: &str, parser_options: ParserOptions, fingerprint
     let input = CString::new(statement)?;
     let result = unsafe { pg_query_fingerprint_opts(input.as_ptr(), parser_options.bits(), fingerprint_options.bits()) };
     let fingerprint = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let hex = unsafe { CStr::from_ptr(result.fingerprint_str) };
         Ok(Fingerprint { value: result.fingerprint, hex: hex.to_string_lossy().to_string() })
@@ -289,8 +289,8 @@ pub fn parse_plpgsql(stmt: &str) -> Result<serde_json::Value> {
     let input = CString::new(stmt)?;
     let result = unsafe { pg_query_parse_plpgsql(input.as_ptr()) };
     let structure = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let raw = unsafe { CStr::from_ptr(result.plpgsql_funcs) };
         serde_json::from_str(&raw.to_string_lossy()).map_err(|e| Error::InvalidJson(e.to_string()))
@@ -336,8 +336,8 @@ pub fn parse_plpgsql_protobuf(stmt: &str) -> Result<protobuf::PLpgSqlParseResult
     let input = CString::new(stmt)?;
     let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
     let parse_result = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len as usize) };
         protobuf::PLpgSqlParseResult::decode(data).map_err(Error::Decode)
@@ -416,8 +416,8 @@ pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
     let input = CString::new(sql)?;
     let result = unsafe { pg_query_scan(input.as_ptr()) };
     let scan_result = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Scan(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Scan { message, sqlstate, hint })
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.pbuf.data as *const u8, result.pbuf.len as usize) };
         protobuf::ScanResult::decode(data).map_err(Error::Decode)
@@ -445,8 +445,8 @@ pub fn scan_tokens(sql: &str) -> Result<Vec<protobuf::ScanToken>> {
     let input = CString::new(sql)?;
     let result = unsafe { pg_query_scan_tokens(input.as_ptr()) };
     let tokens = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Scan(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Scan { message, sqlstate, hint })
     } else {
         Ok(unsafe { std::slice::from_raw_parts(result.tokens, result.n_tokens as usize) }
             .iter()

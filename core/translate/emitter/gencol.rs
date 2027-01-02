@@ -1,8 +1,12 @@
 use crate::schema::{BTreeTable, ColumnsTopologicalSort};
-use crate::translate::expr::{emit_stored_column, maybe_apply_affinity, translate_expr};
+use crate::translate::expr::{
+    emit_stored_column, maybe_apply_affinity, translate_expr, translate_expr_no_constant_opt,
+    NoConstantOptReason,
+};
 use crate::vdbe::builder::{DmlColumnContext, SelfTableContext};
 use crate::{Arc, Result};
 
+use super::new_values::emit_generated_column_type_check;
 use super::{ProgramBuilder, Resolver};
 
 /// Read the row at `cursor_id` into `column_regs`: each stored column once, then each
@@ -37,6 +41,75 @@ pub(in crate::translate) fn emit_row_from_cursor(
     )
 }
 
+/// Writes the generated columns of NEW, whose registers `new_row` maps, before a statement
+/// fires its BEFORE triggers on a row of `table`. When the dialect computes them before the
+/// triggers ([crate::dialect::WriteFacts::computes_generated_columns_before_triggers]), as SQLite
+/// does, this computes them and checks their types. `start_reg` is the register of the first
+/// column of the row. Else NEW holds NULL for them, as in PostgreSQL, and
+/// [emit_generated_columns_after_before_triggers] computes them.
+pub(in crate::translate) fn emit_generated_columns_before_triggers(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    new_row: &DmlColumnContext,
+    start_reg: usize,
+) -> Result<()> {
+    if !table.has_generated_columns() {
+        return Ok(());
+    }
+    if resolver
+        .facts()
+        .writes
+        .computes_generated_columns_before_triggers
+    {
+        compute_generated_columns(
+            program,
+            &table.columns_topo_sort()?,
+            new_row,
+            resolver,
+            table,
+        )?;
+        return emit_generated_column_type_check(program, table, start_reg);
+    }
+    for (idx, column) in table.columns().iter().enumerate() {
+        if column.is_generated() {
+            program.emit_null(new_row.to_column_reg(idx), None);
+        }
+    }
+    Ok(())
+}
+
+/// Computes the generated columns of the row, whose registers `row` maps, after a statement
+/// fires its BEFORE triggers on a row of `table`, when the dialect computes them only then, as
+/// PostgreSQL does. So they come before the NOT NULL and CHECK constraints of the row, as in
+/// PostgreSQL. The statement computes them again with the rest of the row, as in SQLite.
+pub(in crate::translate) fn emit_generated_columns_after_before_triggers(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    row: &DmlColumnContext,
+) -> Result<()> {
+    if !table.has_generated_columns()
+        || resolver
+            .facts()
+            .writes
+            .computes_generated_columns_before_triggers
+    {
+        return Ok(());
+    }
+    // The registers held NULL in the triggers, and a trigger can assign a
+    // generated column, so a constant expression is loaded for each row.
+    emit_generated_columns(
+        program,
+        &table.columns_topo_sort()?,
+        row,
+        resolver,
+        table,
+        GeneratedColumns::All,
+        Some(NoConstantOptReason::GeneratedAfterTriggers),
+    )
+}
+
 /// Emit bytecode to compute the generated columns of a row being written, in dependency order.
 ///
 /// INSERT, UPDATE and UPSERT use it to compute every generated column of the new row, also the
@@ -67,6 +140,7 @@ pub(in crate::translate) fn compute_generated_columns(
         resolver,
         table,
         GeneratedColumns::All,
+        None,
     )
 }
 
@@ -86,6 +160,7 @@ pub(in crate::translate) fn compute_virtual_columns(
         resolver,
         table,
         GeneratedColumns::VirtualOnly,
+        None,
     )
 }
 
@@ -95,6 +170,8 @@ enum GeneratedColumns {
     VirtualOnly,
 }
 
+/// Computes the generated columns that `which` selects. A constant expression is loaded one time
+/// for the program, unless `no_constant_opt` gives the reason to load it for each row.
 fn emit_generated_columns(
     program: &mut ProgramBuilder,
     columns: &ColumnsTopologicalSort<'_>,
@@ -102,6 +179,7 @@ fn emit_generated_columns(
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
     which: GeneratedColumns,
+    no_constant_opt: Option<NoConstantOptReason>,
 ) -> Result<()> {
     let ctx = SelfTableContext::ForDML {
         dml_ctx: dml_ctx.clone(),
@@ -116,7 +194,16 @@ fn emit_generated_columns(
                 continue;
             };
             let target_reg = dml_ctx.to_column_reg(idx);
-            translate_expr(program, None, expr, target_reg, resolver)?;
+            match no_constant_opt {
+                Some(reason) => {
+                    translate_expr_no_constant_opt(
+                        program, None, expr, target_reg, resolver, reason,
+                    )?;
+                }
+                None => {
+                    translate_expr(program, None, expr, target_reg, resolver)?;
+                }
+            }
             program.emit_column_affinity(target_reg, column.affinity());
         }
         Ok(())

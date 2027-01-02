@@ -98,17 +98,12 @@ expect @tursopg error {
     column "a" has unsupported type int4range
 }
 
-@compat-gap "type:pg_namespace"
 test a-column-of-the-row-type-of-a-catalog-table {
     CREATE TABLE t (a pg_namespace);
     SELECT 'created';
 }
 expect {
     created
-}
-@sqlstate 0A000
-expect @tursopg error {
-    column "a" has unsupported type pg_namespace
 }
 
 test a-column-of-a-type-with-ported-input-and-output-functions-is-accepted {
