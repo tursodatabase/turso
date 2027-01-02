@@ -4543,16 +4543,13 @@ fn op_transaction_inner(
                     && is_main_db
                     && auto_commit
                     && state.auto_txn_cleanup == TxnCleanup::None
+                    && connection.active_root_statements() > 1
                 {
-                    let active_root_statements =
-                        connection.n_active_root_statements.load(Ordering::SeqCst);
-                    if active_root_statements > 1 {
-                        // A sibling statement opened the implicit transaction
-                        // before this statement joined it. Mark this statement
-                        // so the last remaining sibling can close the
-                        // transaction.
-                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
-                    }
+                    // A sibling statement opened the implicit transaction
+                    // before this statement joined it. Mark this statement
+                    // so the last remaining sibling can close the
+                    // transaction.
+                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 }
                 state.pc += 1;
                 state.active_op_state.clear();
@@ -18768,7 +18765,7 @@ fn op_vacuum_into_inner(
                 // This VACUUM INTO statement itself is the one active root
                 // statement. Any count other than 1 means some other
                 // top-level statement on the same connection is still active.
-                if connection.n_active_root_statements.load(Ordering::SeqCst) != 1 {
+                if connection.active_root_statements() != 1 {
                     return Err(LimboError::TxError(
                         "cannot VACUUM - SQL statements in progress".to_string(),
                     )

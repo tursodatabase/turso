@@ -827,7 +827,7 @@ pub struct Connection {
     /// This is Turso's equivalent of SQLite's top-level active-VDBE count
     /// (`db->nVdbeActive`) for user statements, excluding internal helpers and
     /// subprogram execution.
-    pub(crate) n_active_root_statements: AtomicI32,
+    n_active_root_statements: AtomicI32,
     /// How many of `n_active_root_statements` are parked incremental blob
     /// handles. A blob handle keeps a Root statement open from `blob_open`
     /// until close, but between blob operations it just sits on its row, so
@@ -835,7 +835,7 @@ pub struct Connection {
     /// statements in progress (SQLite checkpoints fine with open blob
     /// handles; a handle re-positions on its next blob operation after the
     /// checkpoint's cache clear).
-    pub(crate) n_active_blob_statements: AtomicI32,
+    n_active_blob_statements: AtomicI32,
     /// How many unfinished statements have opened a transaction with a
     /// `Transaction` instruction, that is, read or write a database file.
     /// SQLite's `db->nVdbeRead`. Each [`Reading`] counts as one.
@@ -846,7 +846,7 @@ pub struct Connection {
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
     /// only the statement stepping the commit may step (see `Statement::_step`).
-    pub(crate) n_active_mvcc_commits: AtomicI32,
+    n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -1090,8 +1090,10 @@ impl Connection {
         self.context.as_deref()?.downcast_ref()
     }
 
-    pub fn has_active_root_statement(&self) -> bool {
-        self.n_active_root_statements.load(Ordering::SeqCst) > 0
+    /// How many root statements run on this connection now. A root statement
+    /// that asks is one of them.
+    pub fn active_root_statements(&self) -> i32 {
+        self.n_active_root_statements.load(Ordering::SeqCst)
     }
 
     pub(crate) fn hooks(&self) -> Option<&dyn ConnectionHooks> {
@@ -2656,7 +2658,7 @@ impl Connection {
         }
         // Rolling back a transaction whose commit has built its log record
         // would remove its rows in memory while recovery still replays them.
-        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+        if self.has_active_mvcc_commit() {
             return Err(LimboError::StatementsInProgress(
                 "cannot close a connection while a commit is in progress",
             ));
@@ -5219,13 +5221,6 @@ impl Connection {
         self.interrupt_requested.load(Ordering::SeqCst)
     }
 
-    /// Clear the connection interrupt once no root statements remain active.
-    pub(crate) fn clear_interrupt_if_idle(&self) {
-        if self.n_active_root_statements.load(Ordering::SeqCst) == 0 {
-            self.interrupt_requested.store(false, Ordering::SeqCst);
-        }
-    }
-
     /// A statement starts to read a database file. `frees_btree` is true for
     /// a statement that frees a b-tree, as DROP TABLE and DROP INDEX do.
     ///
@@ -5276,7 +5271,31 @@ impl Connection {
         active_writers == 1
     }
 
-    pub(crate) fn start_root_statement(&self) -> Result<()> {
+    /// An MVCC commit state machine of this connection starts. Its drop calls
+    /// [`Self::end_mvcc_commit`].
+    pub(crate) fn begin_mvcc_commit(&self) {
+        self.n_active_mvcc_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// An MVCC commit state machine that [`Self::begin_mvcc_commit`] counted
+    /// is dropped.
+    pub(crate) fn end_mvcc_commit(&self) {
+        let previous = self.n_active_mvcc_commits.fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(previous > 0, "n_active_mvcc_commits went below 0");
+    }
+
+    /// Returns true while an MVCC commit state machine of this connection
+    /// exists.
+    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+        self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
+    }
+
+    /// A root statement starts to run. `is_blob_handle` is true for the
+    /// parked statement of an incremental blob handle. Fails while an explicit
+    /// checkpoint is active. When the statement finishes, fails or is reset,
+    /// the caller calls [`Self::end_root_statement`] with the same
+    /// `is_blob_handle`.
+    pub(crate) fn begin_root_statement(&self, is_blob_handle: bool) -> Result<()> {
         let activity = self.statement_activity.lock();
         if activity.explicit_checkpoint_active {
             return Err(LimboError::StatementsInProgress(
@@ -5284,7 +5303,44 @@ impl Connection {
             ));
         }
         self.n_active_root_statements.fetch_add(1, Ordering::SeqCst);
+        // After the root count, so that the subtraction of the checkpoint
+        // guard can only read a count that is too high (see
+        // `end_root_statement`).
+        if is_blob_handle {
+            self.n_active_blob_statements.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    /// A root statement that [`Self::begin_root_statement`] counted ends.
+    pub(crate) fn end_root_statement(&self, is_blob_handle: bool) {
+        // The blob count goes down before the root count, so that a
+        // checkpoint guard that reads the two counts never sees fewer
+        // statements that are not blob handles than are really active. A
+        // count that is too high only causes a spurious StatementsInProgress,
+        // never a missed one.
+        if is_blob_handle {
+            let previous_blobs = self.n_active_blob_statements.fetch_sub(1, Ordering::SeqCst);
+            turso_assert!(
+                previous_blobs > 0,
+                "ending a blob handle that the connection does not count"
+            );
+        }
+        let previous = self.n_active_root_statements.fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(
+            previous > 0,
+            "ending a root statement that the connection does not count"
+        );
+        if previous == 1 {
+            self.clear_interrupt_if_idle();
+        }
+    }
+
+    /// Clear the connection interrupt once no root statements remain active.
+    fn clear_interrupt_if_idle(&self) {
+        if self.n_active_root_statements.load(Ordering::SeqCst) == 0 {
+            self.interrupt_requested.store(false, Ordering::SeqCst);
+        }
     }
 
     /// `from_statement` is true when the checkpoint runs inside a root

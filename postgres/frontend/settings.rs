@@ -211,7 +211,8 @@ impl PgSessionState {
 
     pub(crate) fn mutate(&self, conn: &Connection, mutate: impl FnOnce(&mut ConnectionSettings)) {
         let mut settings = self.settings.lock().unwrap();
-        settings.save_memo_before_change(conn.has_active_root_statement(), !conn.get_auto_commit());
+        settings
+            .save_memo_before_change(conn.active_root_statements() > 0, !conn.get_auto_commit());
         mutate(&mut settings);
     }
 
