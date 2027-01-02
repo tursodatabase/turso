@@ -1,0 +1,47 @@
+@database :memory:
+
+# A new object key that comes from a path label is stored as TEXTRAW
+# (header 0x1A), and as TEXT5 when the label is quoted and has a backslash.
+test jsonb-set-new-key-is-textraw {
+    SELECT hex(jsonb_set('{"a":1}', '$.b', 3));
+}
+expect {
+    8C176113311A621333
+}
+
+test jsonb-insert-new-key-is-textraw {
+    SELECT hex(jsonb_insert('{}', '$.b', 3));
+}
+expect {
+    4C1A621333
+}
+
+test jsonb-set-new-nested-keys-are-textraw {
+    SELECT hex(jsonb_set('{}', '$.b.c', 3));
+}
+expect {
+    7C1A624C1A631333
+}
+
+test jsonb-set-new-key-before-array-is-textraw {
+    SELECT hex(jsonb_set('{}', '$.b[0]', 3));
+}
+expect {
+    5C1A622B1333
+}
+
+test jsonb-set-new-quoted-keys {
+    SELECT hex(jsonb_set('{}', '$."a b"', 3)), hex(jsonb_set('{}', '$."a\"b"', 3));
+}
+expect {
+    6C3A6120621333|7C49615C22621333
+}
+
+# An unquoted label can hold a double quote. Stored as TEXTRAW, the key
+# is valid JSONB and is escaped when the value is written as JSON text.
+test jsonb-set-new-unquoted-key-with-quote {
+    SELECT hex(jsonb_set('{}', '$.a"b', 1)), json_valid(jsonb_set('{}', '$.a"b', 1), 8), json(jsonb_set('{}', '$.a"b', 1));
+}
+expect {
+    6C3A6122621331|1|{"a\"b":1}
+}
