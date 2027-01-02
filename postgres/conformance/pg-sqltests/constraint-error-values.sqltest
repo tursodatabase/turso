@@ -125,3 +125,16 @@ test unique-error-on-a-timestamptz-column {
 expect error {
     (?-i)duplicate key value violates unique constraint "t_at_key"
 }
+
+# A DO UPDATE gives its row an integer key that another row has. An INSERT and
+# an UPDATE give the same error for this key.
+# DETAIL:  Key (id)=(2) already exists.
+test unique-error-on-an-integer-key-that-do-update-sets {
+    CREATE TABLE t (id int PRIMARY KEY, v int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET id = 2;
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "t_pkey"
+}
