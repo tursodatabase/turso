@@ -1005,12 +1005,14 @@ pub(super) fn bind_subqueries_from_values(
     Ok(())
 }
 
-/// Binds one row of a VALUES clause. When an INSERT stores the row, converts each value to the type
-/// of its column.
+/// Binds one row of a VALUES list. If the row is for an INSERT, also converts each value to the
+/// type of its column.
 ///
-/// PostgreSQL types a whole row, converts it, and then types the next row. Examples:
-/// `VALUES ($1, $1)` into int and text columns fails, and `VALUES ($1, 'x'), (2, concat($1, 'y'))`
-/// works.
+/// PostgreSQL finds the types of all values in a row, then converts the row, then reads the next
+/// row. Examples for an integer and a text column:
+///
+/// VALUES ($1, $1)                       -- error: $1 cannot be an integer and text
+/// VALUES ($1, 'x'), (2, concat($1, 'y')) -- works: $1 is an integer after the first row
 pub(super) fn bind_values_row(
     row: &mut [Box<ast::Expr>],
     table_references: &mut TableReferences,

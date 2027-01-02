@@ -573,9 +573,8 @@ impl<'a> Resolver<'a> {
         fork
     }
 
-    /// Runs `bind`, which binds a query that the statement does not run, such as a CTE that no
-    /// query uses. Drops what the query records about its run: the relations that it reads and its
-    /// volatile calls.
+    /// Runs `bind` for a query that never runs, such as a CTE that no query uses. The statement
+    /// then needs no privilege on its tables, and its volatile calls do not count.
     pub(super) fn bind_without_running<T>(&self, bind: impl FnOnce() -> T) -> T {
         self.typing
             .without_volatile_calls_of(|| self.required_permissions.without_relations_of(bind))

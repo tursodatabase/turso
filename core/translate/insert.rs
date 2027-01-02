@@ -331,9 +331,9 @@ pub(super) fn bind_insert_statement(
     let is_default =
         |position: usize| all_defaults || default_positions.get(position).copied().unwrap_or(false);
     // SQLite and PostgreSQL bind the column list, then the source, then ON CONFLICT, then
-    // RETURNING. The order decides which error comes first, and in PostgreSQL also which use of a
-    // parameter types it. Example: `INSERT INTO t VALUES ($1), (2) RETURNING concat($1, 'x')` gives
-    // `$1` the column's type.
+    // RETURNING. The order decides which error comes first. In PostgreSQL it also decides the type
+    // of a parameter: in `INSERT INTO t VALUES ($1), (2) RETURNING concat($1, 'x')`, `$1` has the
+    // type of the column.
     let has_column_list = !columns.is_empty();
     let mut targets = bind_insert_columns(&table, columns, dialect)?;
     let upsert = match &mut body {
@@ -352,8 +352,9 @@ pub(super) fn bind_insert_statement(
         &targets,
         &|num_values, position| {
             check_count(num_values)?;
-            // The row computes a generated column. For DEFAULT, the source has a NULL there, which a
-            // domain can refuse. PostgreSQL converts any other value before it refuses it.
+            // DEFAULT for a generated column is a NULL in the source. Do not convert it: a domain
+            // can refuse NULL. Convert any other value, as PostgreSQL does before it refuses the
+            // value.
             Ok(targets
                 .get(position)
                 .and_then(|target| target.column(&table))
@@ -369,7 +370,7 @@ pub(super) fn bind_insert_statement(
         InsertSource::SingleRow => values.len(),
     };
     check_count(num_values)?;
-    // With fewer values than columns, the other columns get their defaults.
+    // If there are fewer values than columns, the other columns get their defaults.
     targets.truncate(num_values);
     let rowid = BoundRowid::bind(&table, &targets, resolver);
     let mut upsert_actions = bind_upsert_targets(
@@ -463,7 +464,7 @@ pub(super) fn bind_insert_statement(
         resolver,
         connection,
     )?;
-    // PostgreSQL refuses these values when it rewrites the statement, after it binds all clauses.
+    // A generated column accepts only DEFAULT. PostgreSQL checks this after it binds all clauses.
     for (position, target) in targets.iter().enumerate() {
         let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
             continue;
@@ -2474,7 +2475,7 @@ pub(super) fn bound_column_default<'a>(
         .map(Cow::Owned))
 }
 
-/// The conflict target of each ON CONFLICT clause, in the order in which they are written.
+/// Binds the conflict target of each ON CONFLICT clause, in the order in which they are written.
 #[expect(clippy::too_many_arguments)]
 fn bind_upsert_targets(
     mut upsert: Option<Box<Upsert>>,
@@ -2512,7 +2513,7 @@ struct BoundInsertSource {
 }
 
 /// Binds the source of an INSERT, and converts each value to the type of its column. A source
-/// with more than one row, or with a SELECT, uses a coroutine whose registers are assigned during
+/// with many rows, or with a SELECT, uses a coroutine whose registers are assigned during
 /// compilation.
 #[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
@@ -2541,9 +2542,9 @@ fn bind_insert_source(
         }
         InsertBody::Select(select, _) => select,
     };
-    let is_query = is_query_source(&select, resolver);
-    // DEFAULT is a value only in a VALUES list that is the source itself. In a compound SELECT it
-    // stays, and binding refuses it.
+    let is_query = source_is_already_typed(&select, resolver);
+    // DEFAULT is allowed only when the VALUES list is the source itself. Anywhere else it stays in
+    // the tree, and binding refuses it.
     if let (OneSelect::Values(rows), false) = (&mut select.body.select, is_query) {
         for row in rows.iter_mut() {
             resolve_defaults_in_row(row, table, targets, resolver)?;
@@ -2553,7 +2554,7 @@ fn bind_insert_source(
             let Some(row) = rows.pop() else {
                 crate::bail_parse_error!("no values to insert");
             };
-            // The WITH clause is not in scope in the row: SQLite ignores it here.
+            // The row cannot read the CTEs of the WITH clause, as in SQLite.
             return bind_insert_row(row, target_column, binder, resolver, connection, scope);
         }
     }
@@ -2585,7 +2586,7 @@ fn bind_insert_source(
     })
 }
 
-/// Binds the only row of a VALUES source.
+/// Binds the values of an INSERT with one row.
 #[allow(clippy::vec_box)]
 fn bind_insert_row(
     mut values: Vec<Box<Expr>>,
@@ -2596,8 +2597,8 @@ fn bind_insert_row(
     scope: &BindScope,
 ) -> Result<BoundInsertSource> {
     let query = QueryBindContext::default();
-    // No tables are in scope, so a double-quoted name is a
-    // string when DQS is on and any other name is an error.
+    // The row can read no table. So a name in double quotes is a string when DQS is on, and any
+    // other name is an error.
     bind_values_row(
         &mut values,
         &mut TableReferences::new_empty(),
@@ -3010,8 +3011,8 @@ impl InsertTarget {
     }
 }
 
-/// Finds the columns that an INSERT gives values to: those of its column list `names`, or without
-/// a list each column that takes a value.
+/// Returns the columns that an INSERT gives values to: those in its column list `names`. Without
+/// a list, it is each column that accepts a value.
 fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
@@ -3027,7 +3028,8 @@ fn bind_insert_columns(
         .map(|name| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
-                // In PostgreSQL a generated column can have DEFAULT as its value.
+                // In PostgreSQL, the column list can name a generated column. Its value must be
+                // DEFAULT.
                 let takes_default = dialect.facts().writes.insert_counts_generated_columns;
                 if column.is_generated() && !takes_default {
                     return Err(
@@ -3047,8 +3049,8 @@ fn bind_insert_columns(
         .collect()
 }
 
-/// Refuses a source with `num_values` values for an INSERT into `num_columns` columns. Without a
-/// column list, PostgreSQL accepts fewer values.
+/// Refuses an INSERT of `num_values` values into `num_columns` columns. PostgreSQL accepts fewer
+/// values than columns if the INSERT has no column list.
 fn check_insert_value_count(
     table: &Table,
     num_columns: usize,
@@ -3148,7 +3150,8 @@ enum BoundRowid {
 
 impl BoundRowid {
     fn bind(table: &Table, targets: &[InsertTarget], resolver: &Resolver) -> Self {
-        // The last value that names the rowid wins, as in SQLite's sqlite3Insert (ipkColumn).
+        // If more than one value is for the rowid, the last one is used, as in SQLite's
+        // sqlite3Insert (ipkColumn).
         let value_index = targets
             .iter()
             .rposition(|target| target.column(table).is_none_or(Column::is_rowid_alias));
@@ -4086,7 +4089,7 @@ fn translate_virtual_table_insert(
     Ok(())
 }
 
-/// Builds the table references of an INSERT, which hold only the target table.
+/// Returns the table references of an INSERT: only the target table.
 fn insert_target_table(
     binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,

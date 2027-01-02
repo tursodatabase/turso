@@ -1141,7 +1141,7 @@ expect {
     3|6|4
 }
 
-# PostgreSQL converts the values of the row before it refuses a value for a generated column.
+# PostgreSQL converts all values of the row before it refuses a value for a generated column.
 test error-value-of-another-column-comes-before-the-generated-column {
     CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
     INSERT INTO t VALUES ('x', 1);
@@ -1178,7 +1178,7 @@ expect error {
     column "g" is of type integer but expression is of type boolean
 }
 
-# PostgreSQL refuses a value for a generated column after it reads all clauses of the statement.
+# PostgreSQL binds all clauses before it refuses a value for a generated column.
 test error-in-returning-comes-before-the-generated-column {
     CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
     INSERT INTO t VALUES (1, 5) RETURNING nosuch;

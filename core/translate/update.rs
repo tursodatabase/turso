@@ -1152,11 +1152,11 @@ fn tables_changed_by_cascades(
 }
 
 /// Binds the values of `sets`, the SET clause of an UPDATE or of ON CONFLICT DO UPDATE, and
-/// converts each to the type of its column. Returns the subqueries that give a row of values, as in
-/// `SET (a, b) = (SELECT 1, 2)`.
+/// converts each value to the type of its column. Returns the subqueries that give many values, as
+/// in `SET (a, b) = (SELECT 1, 2)`.
 ///
-/// PostgreSQL gives types to all values before it converts the first one. Example:
-/// `SET a = $1, b = $1` with int `a` and text `b` fails.
+/// PostgreSQL finds the types of all values before it converts one. Example: `SET a = $1, b = $1`
+/// fails if `a` is an integer and `b` is text.
 pub(super) fn bind_set_values(
     sets: &mut [ast::Set],
     tables: &mut TableReferences,

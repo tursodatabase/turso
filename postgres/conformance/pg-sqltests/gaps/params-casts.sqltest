@@ -587,9 +587,8 @@ expect {
     3|3
 }
 
-# The first use of $1 leaves it unknown, and the second gives it the type
-# int4. PostgreSQL then runs check_variable_parameters over the statement,
-# and refuses the first use, whose node kept the type unknown.
+# $1 has no type in its first use, and is int4 in the second. PostgreSQL refuses
+# this at the end of the statement, in check_variable_parameters.
 test parameter-typed-by-a-later-use {
     PREPARE p AS SELECT $1 IS NULL AND $1 = 1;
     SELECT 1;
@@ -659,7 +658,7 @@ expect {
     5|6
 }
 
-# PostgreSQL reads ON before the select list, so ON gives $1 its type.
+# PostgreSQL binds ON before the select list, so $1 gets its type from ON.
 test parameter-typed-by-on-before-the-select-list {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -672,7 +671,7 @@ expect {
     3x
 }
 
-# An INSERT reads its rows, then DO UPDATE, then RETURNING.
+# PostgreSQL binds the VALUES of an INSERT, then DO UPDATE, then RETURNING.
 test parameter-typed-by-a-row-before-returning {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -698,7 +697,7 @@ expect {
     7z
 }
 
-# Each row of VALUES is converted before the next row is read.
+# PostgreSQL converts each row of VALUES before it binds the next row.
 test parameter-typed-by-an-earlier-row {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -712,7 +711,7 @@ expect {
     7y
 }
 
-# A CTE is read where it is written, before the query that uses it.
+# PostgreSQL binds a CTE before the query that uses it.
 test parameter-typed-by-a-cte-before-its-use {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -725,7 +724,7 @@ expect {
     3x|3
 }
 
-# PostgreSQL checks the select list of EXISTS, which is never computed.
+# PostgreSQL checks the select list of EXISTS, but never computes it.
 test untyped-parameter-in-the-select-list-of-exists {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -765,7 +764,7 @@ expect error {
     could not determine data type of parameter \$1
 }
 
-# PostgreSQL reads the items of FROM and their ON clauses from left to right.
+# PostgreSQL binds the FROM items and their ON clauses from left to right.
 test parameter-typed-by-on-before-a-from-subquery {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -792,7 +791,7 @@ expect {
     3|3y
 }
 
-# With RECURSIVE, PostgreSQL reads a CTE after the CTEs that it names.
+# In WITH RECURSIVE, PostgreSQL binds a CTE after the CTEs that it names.
 test parameter-typed-by-a-later-cte-that-the-first-one-names {
     PREPARE p AS WITH RECURSIVE i AS (SELECT $1 IS NULL AS x, (SELECT y FROM j) AS y), j AS (SELECT 1 + $1 AS y) SELECT x, y FROM i;
     EXECUTE p(3);
@@ -809,7 +808,7 @@ expect {
     f|t
 }
 
-# The error is about the parameter, and not about a column that GROUP BY does not have.
+# The error must name the parameter, and not a column that is missing in GROUP BY.
 test untyped-parameter-in-a-group-by-term {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     PREPARE p AS SELECT concat(b, $1) FROM pt GROUP BY concat(b, $1);

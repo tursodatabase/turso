@@ -182,7 +182,7 @@ expect error {
     INSERT has more target columns than expressions
 }
 
-# PostgreSQL counts the values before it converts them to the types of their columns.
+# PostgreSQL counts the values before it converts them.
 @setup tables
 test more-values-than-columns-with-a-value-of-a-wrong-type {
     INSERT INTO t (a) VALUES (true, 2);

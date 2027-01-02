@@ -5668,7 +5668,7 @@ fn typer_converts_the_values_of_update() {
         ],
         None,
     );
-    // Every value gets its type before the first one is cast to its column.
+    // All values get a type before the first one is cast to its column.
     check(
         "UPDATE t SET a = 1, b = 'x'",
         &[

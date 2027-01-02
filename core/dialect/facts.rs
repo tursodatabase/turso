@@ -32,13 +32,13 @@ pub struct NameFacts {
     /// PostgreSQL fails with 42703.
     pub qualified_column_uses_nearest_table_only: bool,
 
-    /// Whether the condition of a join is bound at its join in FROM, before the FROM items to its
-    /// right. Then it can name only the tables that the join combines, which are those since the
-    /// last comma. Example: `SELECT * FROM a, b JOIN c ON a.x = c.x` fails in PostgreSQL. SQLite
-    /// binds ON as a part of WHERE, so it can name each table of FROM. The order also decides
-    /// which use of a parameter types it. Example: in
-    /// `SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1`, PostgreSQL gives `$1` the type of
-    /// `t.a`.
+    /// Whether an ON clause is bound at its join, before the FROM items to its right.
+    /// - PostgreSQL: yes. ON sees only the tables of its own join, so
+    ///   `SELECT * FROM a, b JOIN c ON a.x = c.x` fails: `a` is not in that join.
+    /// - SQLite: no. ON is bound with WHERE, and sees all tables of FROM.
+    ///
+    /// The order also decides which use of a parameter gives it its type. Example: in
+    /// `SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1`, PostgreSQL gives `$1` the type of `t.a`.
     pub binds_join_condition_at_join: bool,
 
     /// Whether RETURNING names the written row by the table name of the target, not by its
@@ -47,11 +47,12 @@ pub struct NameFacts {
     /// `main.t.a`, fails too.
     pub returning_uses_table_name: bool,
 
-    /// Whether a CTE is bound at its WITH clause, before the query that uses it, and also when no
-    /// query uses it. Then its body sees only the queries around the query that has the WITH
-    /// clause. Example: `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` fails with 42703
-    /// in PostgreSQL. SQLite binds a CTE where a FROM clause names it, so there the body reads
-    /// `t.a`. The order also decides which use of a parameter types it. Example: in
+    /// Whether a CTE is bound at its WITH clause, also when no query uses it.
+    /// Example: `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t`.
+    /// - PostgreSQL: yes. The CTE cannot see `t`, so `a` does not exist (42703).
+    /// - SQLite: no. The CTE is bound where FROM names it, and there `a` is `t.a`.
+    ///
+    /// The order also decides which use of a parameter gives it its type. Example: in
     /// `WITH c AS (SELECT a FROM t WHERE a = $1) SELECT concat($1, 'x'), (SELECT a FROM c)`,
     /// PostgreSQL gives `$1` the type of `t.a`.
     pub binds_ctes_at_with_clause: bool,
