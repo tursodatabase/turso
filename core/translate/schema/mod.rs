@@ -11,7 +11,7 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, ConstraintIndexName, CreateSchema, CreateTable,
-    CreateVirtualTable, DropSchema, DropTable, ForeignKeyColumnCountCheck, Removal, TableText,
+    CreateVirtualTable, DropSchema, DropTable, ForeignKeyColumnsCheck, Removal, TableText,
 };
 
 use crate::sync::Arc;
@@ -680,7 +680,7 @@ fn validate(
             0,
             resolver.dialect.facts().schema.supports_namespaces,
             resolver.schema().ident_rules(),
-            resolver.dialect.facts().foreign_keys.column_count_check,
+            resolver.dialect.facts().foreign_keys.columns_check,
             resolver.dialect.facts().schema.constraint_index_name,
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
@@ -751,7 +751,7 @@ fn validate(
             // where older Turso versions stored such tables still open.
             for constraint in constraints {
                 if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
-                    check_foreign_key_columns_exist(&table, columns)?;
+                    check_foreign_key_columns_exist(&table, columns, binder)?;
                 }
             }
             if !table.has_rowid {
@@ -852,11 +852,16 @@ pub(super) fn check_new_foreign_key(
 }
 
 /// Fails when `columns`, the child columns of a FOREIGN KEY table
-/// constraint, name a column that `table` does not have.
+/// constraint, name a column that `table` does not have, unless the dialect checks it later.
 pub(super) fn check_foreign_key_columns_exist(
     table: &BTreeTable,
     columns: &[ast::IndexedColumn],
+    resolver: &Resolver,
 ) -> Result<()> {
+    match resolver.facts().foreign_keys.columns_check {
+        ForeignKeyColumnsCheck::WhenParsed => {}
+        ForeignKeyColumnsCheck::AfterTargetLookup => return Ok(()),
+    }
     if let Some(unknown) = columns
         .iter()
         .find(|c| table.get_column(c.col_name.as_str()).is_none())
@@ -1136,7 +1141,7 @@ fn emit_ctas_insert(
         resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
-        ForeignKeyColumnCountCheck::WhenParsed,
+        ForeignKeyColumnsCheck::WhenParsed,
         resolver.facts().schema.constraint_index_name,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
@@ -1438,7 +1443,7 @@ pub(super) fn translate_create_table(
         0,
         resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
-        resolver.facts().foreign_keys.column_count_check,
+        resolver.facts().foreign_keys.columns_check,
         resolver.facts().schema.constraint_index_name,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),

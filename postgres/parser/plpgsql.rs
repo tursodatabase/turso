@@ -5,7 +5,7 @@
 //! that libpg_query contains, which gives the parse tree of the function.
 //! The frontend decides from the tree which bodies tursopg can run.
 
-use pg_query::protobuf::{node, Node, PLpgSqlExpr, PLpgSqlFunction};
+use pg_query::protobuf::{a_const, node, Node, PLpgSqlExpr, PLpgSqlFunction};
 use turso_ast as ast;
 
 use crate::pg_query;
@@ -41,6 +41,78 @@ pub fn compile_stored_trigger_function(
     compile(&format!(
         "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS '{source}'"
     ))
+}
+
+/// Refuses a RAISE in `body`, the text of a PL/pgSQL function, whose format
+/// is an empty string and that has options of USING, such as
+/// `RAISE EXCEPTION '' USING MESSAGE = 'm'`.
+// FIXME(pg-plpgsql-tree): the tree of the PL/pgSQL compiler in libpg_query
+// gives an empty format as no format, so the frontend reads this RAISE as
+// `RAISE EXCEPTION USING MESSAGE = 'm'`, where PostgreSQL fails with 42601
+// because MESSAGE comes two times. The SQL tokens of the body show the
+// format. A tree that keeps an empty format apart from no format replaces
+// this scan.
+pub(crate) fn refuse_empty_format_before_using(body: &str) -> Result<(), ParseError> {
+    use pg_query::protobuf::Token;
+    let tokens = pg_query::scan_tokens(body).map_err(crate::parse_error)?;
+    let tokens: Vec<_> = tokens
+        .iter()
+        .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment))
+        .collect();
+    let text = |index: usize| {
+        tokens.get(index).map(|token| {
+            (
+                token.token(),
+                &body[token.start as usize..token.end as usize],
+            )
+        })
+    };
+    for index in 0..tokens.len() {
+        if !text(index).is_some_and(|(_, word)| word.eq_ignore_ascii_case("raise")) {
+            continue;
+        }
+        // The level of the RAISE comes before the format.
+        let mut format = index + 1;
+        if text(format).is_some_and(|(_, word)| {
+            ["exception", "warning", "notice", "info", "log", "debug"]
+                .iter()
+                .any(|level| word.eq_ignore_ascii_case(level))
+        }) {
+            format += 1;
+        }
+        let empty_format = text(format)
+            .is_some_and(|(token, word)| token == Token::Sconst && is_empty_string(word));
+        if empty_format && text(format + 1).is_some_and(|(token, _)| token == Token::Using) {
+            return Err(ParseError::not_supported(
+                "a RAISE with an empty format and USING",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `literal`, the text of a string constant, is an empty string. The
+/// parser reads the constant, also one whose quoted parts on separate lines
+/// join into one string.
+fn is_empty_string(literal: &str) -> bool {
+    let Ok(parsed) = crate::parse(&format!("SELECT {literal}")) else {
+        return false;
+    };
+    matches!(
+        one_selected_value(&parsed).and_then(|value| value.node.as_ref()),
+        Some(node::Node::AConst(constant))
+            if matches!(&constant.val, Some(a_const::Val::Sval(text)) if text.sval.is_empty())
+    )
+}
+
+/// [selected_value], as the parser reads it and as the translator translates
+/// it.
+pub fn value(expr: &PLpgSqlExpr) -> Result<Option<(Node, ast::Expr)>, ParseError> {
+    let Some(node) = selected_value(expr)? else {
+        return Ok(None);
+    };
+    let value = PostgreSQLTranslator::new().translate_expr(&node)?;
+    Ok(Some((node, value)))
 }
 
 /// The one value that the expression `expr` of a PL/pgSQL statement selects.
@@ -115,4 +187,34 @@ fn parse(expr: &PLpgSqlExpr) -> Result<pg_query::ParseResult, ParseError> {
             expr.query
         )),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refuse_empty_format_before_using;
+
+    #[test]
+    fn a_raise_with_an_empty_format_before_using_is_refused() {
+        for body in [
+            "BEGIN RAISE EXCEPTION '' USING MESSAGE = 'm'; END",
+            "BEGIN RAISE E'' USING HINT = 'h'; END",
+            "BEGIN raise notice $x$$x$ /* a comment */ USING DETAIL = 'd'; END",
+            "BEGIN RAISE EXCEPTION ''\n'' USING MESSAGE = 'm'; END",
+            "BEGIN RAISE EXCEPTION E'' -- a comment\n  '' USING MESSAGE = 'm'; END",
+        ] {
+            assert!(refuse_empty_format_before_using(body).is_err(), "{body}");
+        }
+        for body in [
+            "BEGIN RAISE EXCEPTION USING MESSAGE = 'm'; END",
+            "BEGIN RAISE EXCEPTION 'x' USING HINT = 'h'; END",
+            "BEGIN RAISE EXCEPTION '$$$$' USING HINT = 'h'; END",
+            "BEGIN RAISE EXCEPTION ''\n'x' USING HINT = 'h'; END",
+            "BEGIN RAISE EXCEPTION '' -- a comment\r'x' USING HINT = 'h'; END",
+            "BEGIN RAISE EXCEPTION '''' USING HINT = 'h'; END",
+            "BEGIN RAISE EXCEPTION ''; END",
+            "BEGIN NEW.raise := ''; RETURN NEW; END",
+        ] {
+            assert!(refuse_empty_format_before_using(body).is_ok(), "{body}");
+        }
+    }
 }

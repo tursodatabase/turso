@@ -13,7 +13,6 @@ use super::emitter::gencol::{
     emit_generated_columns_before_triggers, emit_row_from_cursor,
 };
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
-use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::ErrorAction;
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -41,7 +40,7 @@ use crate::translate::trigger_exec::{
 use crate::translate::typing::TyperHandle;
 use crate::translate::update::{
     bind_set_expr, rowid_name_column_index, set_row_subqueries_read_changed_rows, set_row_subquery,
-    split_update_set_values,
+    set_value, split_update_set_values,
 };
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
@@ -1769,12 +1768,11 @@ fn collect_set_clauses_for_upsert(
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", cn.as_str())?;
-                    col.ensure_update_value_allowed(&e, cn.as_str())?;
-                    if matches!(e.as_ref(), ast::Expr::Default) {
-                        e = column_default_expr(col, resolver)?;
-                    }
+                    let Some(value) = set_value(&table.columns()[*idx], cn.as_str(), e, resolver)?
+                    else {
+                        continue;
+                    };
+                    e = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
