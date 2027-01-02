@@ -340,7 +340,7 @@ fn open_db(setting: Setting) -> MvccTestDbNoConn {
     }
 }
 
-fn passive_opts() -> DatabaseOpts {
+pub(super) fn passive_opts() -> DatabaseOpts {
     DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true)
 }
 
