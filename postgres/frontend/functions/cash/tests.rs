@@ -5,10 +5,11 @@
 //! a `money` where the SQL statement had the `money` of that integer.
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::call::{oid_function_call, Site};
 use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::session::FixedSession;
-use crate::functions::tests::{error_of, i, int32, run};
+use crate::functions::tests::{error_of, i, int32, run, Raised};
 use turso_pg_catalog::PgProc;
 
 /// The result of a statement of the server: a value, or the SQLSTATE and
@@ -17,10 +18,10 @@ type Answer<T> = std::result::Result<T, (&'static str, &'static str)>;
 
 const MIN: i64 = i64::MIN;
 
-fn answer(result: Result<Value>) -> std::result::Result<Value, (&'static str, String)> {
-    result.map_err(|error| match error {
-        LimboError::Dialect(error) => (error.code, error.message),
-        other => panic!("{other:?}"),
+fn answer(result: Result<Value>) -> std::result::Result<Value, (String, String)> {
+    result.map_err(|error| {
+        let error = PgError::expect(&error).clone();
+        (error.code.to_string(), error.message)
     })
 }
 
@@ -36,7 +37,7 @@ fn check<T: std::fmt::Debug>(
     let result = answer(crate::functions::tests::call(symbol, args));
     let expected = match expected {
         Ok(expected) => Ok(value(expected)),
-        Err((code, message)) => Err((*code, message.to_string())),
+        Err((code, message)) => Err((code.to_string(), message.to_string())),
     };
     assert_eq!(result, expected, "{symbol} {args:?}");
 }
@@ -337,7 +338,11 @@ fn input() {
                 );
             }
             Err((code, message)) => {
-                assert_eq!(result, Err((*code, message.to_string())), "{text:?}");
+                assert_eq!(
+                    result,
+                    Err((code.to_string(), message.to_string())),
+                    "{text:?}"
+                );
             }
         }
     }
@@ -1076,7 +1081,7 @@ fn other_locales_are_refused() {
         assert_eq!(
             result,
             Err((
-                "0A000",
+                "0A000".to_string(),
                 "the lc_monetary locale \"en_US.utf8\" is not supported".to_string()
             )),
             "{symbol}"
@@ -1184,7 +1189,7 @@ fn casts_to_and_from_numeric() {
     let call_function =
         |function: Oid, args: &[Value]| oid_function_call(function, &Site::DIRECT, &session, args);
     if !numeric_is_ported() {
-        let (code, _) = error_of("cash_numeric", &[cash(12345)]);
+        let Raised(code, _) = error_of("cash_numeric", &[cash(12345)]);
         assert_eq!(code, "0A000");
         return;
     }

@@ -10,6 +10,27 @@ use crate::ParseError;
 use turso_ast as ast;
 
 impl PostgreSQLTranslator {
+    /// The type of a column or of a field of a composite type. `array_dimensions` is `attndims`,
+    /// the number of array bounds, though the type ignores it.
+    pub(crate) fn translate_attribute_type_name(
+        &self,
+        type_name: &pg_query::protobuf::TypeName,
+    ) -> Result<ast::Type, ParseError> {
+        let mut ty = self.translate_type_name(type_name)?;
+        ty.array_dimensions = u32::try_from(type_name.array_bounds.len())
+            .ok()
+            .filter(|dimensions| *dimensions <= ast::MAX_ARRAY_DIMENSIONS)
+            // FIXME(pg-array-dims): PostgreSQL takes any number of array bounds. Core
+            // keeps at most MAX_ARRAY_DIMENSIONS. A wider attndims removes this.
+            .ok_or_else(|| {
+                ParseError::not_supported(format!(
+                    "a column type with more than {} array bounds",
+                    ast::MAX_ARRAY_DIMENSIONS
+                ))
+            })?;
+        Ok(ty)
+    }
+
     /// The type that `type_name` names. `array_dimensions` is 1 for any array type, because
     /// `int[]`, `int[][]` and `int ARRAY[3]` are the same type in PostgreSQL.
     pub(crate) fn translate_type_name(

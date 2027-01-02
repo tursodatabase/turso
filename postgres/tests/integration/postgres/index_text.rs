@@ -63,7 +63,7 @@ fn expression_and_partial_indexes_are_kept_after_reopening() {
             .execute("INSERT INTO t VALUES (6, 12, 2, 'f')")
             .unwrap_err();
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (
                 "23505",
                 "duplicate key value violates unique constraint \"t_part\""
@@ -265,7 +265,7 @@ fn string_constant_in_an_index_key_is_not_the_name_of_a_column() {
     conn.execute("CREATE TABLE t (a int)").unwrap();
     let error = conn.execute("CREATE INDEX t_a ON t (('a'))").unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         (
             "42704",
             "data type unknown has no default operator class for access method \"btree\""

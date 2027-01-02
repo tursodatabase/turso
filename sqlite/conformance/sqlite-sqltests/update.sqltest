@@ -1261,6 +1261,19 @@ expect error {
     NOT NULL constraint failed: t.c
 }
 
+# SQLite checks the type of a new rowid before the triggers fire, so a NULL
+# key fails also when the trigger skips the row.
+@cross-check-integrity
+test update-null-rowid-fails-before-trigger {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(IGNORE); END;
+    UPDATE t SET id = NULL;
+}
+expect error {
+    datatype mismatch
+}
+
 @cross-check-integrity
 test update-before-trigger-uses-not-null-on-conflict-clause {
     CREATE TABLE t(a INT, b TEXT NOT NULL ON CONFLICT IGNORE);

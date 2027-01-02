@@ -13,11 +13,11 @@ use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, DialectFacts,
     DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext, SqliteCatalog,
-    Visibility, SQLITE_FACTS,
+    TriggerCondition, Visibility, SQLITE_FACTS,
 };
 use turso_core::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
-use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::trigger_body::{FiringEvent, TriggerBodyBuilder};
 use turso_core::{
     Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
     Result, ScalarFunc, Value,
@@ -37,10 +37,12 @@ impl Dialect for SqliteDialect {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &FiringEvent<'_>,
     ) -> Vec<Arc<Trigger>> {
         // A SQLite database keeps its triggers in sqlite_schema.
         schema
             .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event))
             .cloned()
             .collect()
     }
@@ -68,6 +70,19 @@ impl Dialect for SqliteDialect {
             builder.append_statement(statement)?;
         }
         Ok(())
+    }
+
+    fn trigger_condition(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>> {
+        // As in SQLite's codeRowTrigger, the names of the condition are
+        // resolved when the trigger fires, and not at CREATE TRIGGER.
+        let when_clause = SqliteTriggerData::of(trigger).when_clause.clone();
+        Ok(when_clause.map(TriggerCondition::Written))
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {

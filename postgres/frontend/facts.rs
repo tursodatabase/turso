@@ -23,6 +23,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
         checks_window_clause: true,
+        trigger_body_looks_up_tables_as_statement: true,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
@@ -94,6 +95,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
         // quoted name, as PostgreSQL does, makes this order the same.
         fires_triggers_in_name_order: true,
+        computes_generated_columns_before_triggers: false,
     },
     schema: SchemaFacts {
         supports_namespaces: true,

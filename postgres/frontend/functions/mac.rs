@@ -315,7 +315,7 @@ fn scan_hex(str: &[u8], pos: &mut usize, width: Option<u32>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functions::tests::{error_of, i, int32, run};
+    use crate::functions::tests::{error_of, i, int32, run, Raised};
 
     fn mac(text: &str) -> Value {
         run("macaddr_in", &[datum::cstring(text)])
@@ -329,7 +329,7 @@ mod tests {
         out(mac(text))
     }
 
-    fn in_error(text: &str) -> (&'static str, String) {
+    fn in_error(text: &str) -> Raised {
         error_of("macaddr_in", &[datum::cstring(text)])
     }
 

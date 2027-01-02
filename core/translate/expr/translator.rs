@@ -2,7 +2,7 @@ use super::*;
 use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum NoConstantOptReason {
     /// The expression translation involves reusing register(s),
     /// so hoisting those register assignments is not safe.
@@ -17,6 +17,12 @@ pub enum NoConstantOptReason {
     /// loads into that register one time keeps the value that the trigger set
     /// for an earlier row.
     TriggerAssignment,
+    /// The statement computes a generated column after its BEFORE triggers,
+    /// because the dialect computes it only then. In the triggers, the register
+    /// of the column held NULL, or the value that a trigger assigned. A
+    /// constant that the statement loads into that register one time does not
+    /// replace these values for each row.
+    GeneratedAfterTriggers,
 }
 
 /// Controls how binary expressions are emitted.

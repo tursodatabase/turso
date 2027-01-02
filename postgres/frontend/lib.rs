@@ -49,6 +49,7 @@ mod settings;
 mod sql_functions;
 mod statement;
 mod time_zone;
+mod trigger_when;
 mod triggers;
 mod type_catalog;
 #[cfg(test)]

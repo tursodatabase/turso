@@ -44,7 +44,8 @@ pub use binding::AnalyzedExpression;
 pub use binding::SelfReference;
 pub(crate) use binding::{
     analyze_stored_expression, bind_column_default, bind_self_reference,
-    bind_stored_self_reference, bound_to_table, finish_stored_analysis, QueryBindContext,
+    bind_stored_self_reference, bound_to_table, finish_stored_analysis, finish_trigger_when,
+    QueryBindContext,
 };
 pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;
