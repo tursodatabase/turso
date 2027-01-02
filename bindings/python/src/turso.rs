@@ -256,7 +256,11 @@ impl PyTursoConnection {
             .prepare_first(sql)
             .map_err(turso_error_to_py_err)?
         {
-            Some((statement, tail_idx)) => Ok(Some((PyTursoStatement { statement }, tail_idx))),
+            Some((statement, tail_idx)) => {
+                // A Python str is indexed by code point, and `tail_idx` counts UTF-8 bytes.
+                let tail_idx = sql[..tail_idx].chars().count();
+                Ok(Some((PyTursoStatement { statement }, tail_idx)))
+            }
             None => Ok(None),
         }
     }

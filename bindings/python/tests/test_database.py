@@ -462,6 +462,30 @@ def test_connection_executescript(provider):
 
 
 @pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_connection_executescript_non_ascii(provider):
+    conn = connect(provider, ":memory:")
+    conn.executescript("""
+        CREATE TABLE test (id INTEGER, name TEXT); -- é
+        INSERT INTO test VALUES (1, 'é€😀');
+        INSERT INTO test VALUES (2, 'bob');
+    """)
+
+    assert conn.execute("SELECT * FROM test").fetchall() == [(1, "é€😀"), (2, "bob")]
+
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_execute_rejects_second_statement_after_non_ascii(provider):
+    conn = connect(provider, ":memory:")
+    # The first statement has more extra UTF-8 bytes than the second one has characters.
+    with pytest.raises(Exception, match="one statement at a time") as excinfo:
+        conn.execute("SELECT 'ééééééééé'; SELECT 2")
+    assert type(excinfo.value).__name__ == "ProgrammingError"
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
 def test_row_factory(provider):
     conn = connect(provider, ":memory:")
     conn.row_factory = turso.Row if provider == "turso" else sqlite3.Row

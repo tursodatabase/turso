@@ -275,7 +275,7 @@ export class Database {
         }
 
         // Move to next statement
-        remaining = sql.substring(result.tailIdx).trim();
+        remaining = remaining.substring(utf8OffsetToIndex(remaining, result.tailIdx)).trim();
       }
     } finally {
       this._execLock.release();
@@ -512,4 +512,19 @@ export class Database {
       throw new Error('Database not connected. Call connect() first.');
     }
   }
+}
+
+/**
+ * Convert an offset in the UTF-8 encoding of a string to an index in the string.
+ * A JavaScript string is indexed by UTF-16 code unit.
+ */
+function utf8OffsetToIndex(text: string, utf8Offset: number): number {
+  let bytes = 0;
+  let index = 0;
+  while (bytes < utf8Offset && index < text.length) {
+    const codePoint = text.codePointAt(index)!;
+    bytes += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+    index += codePoint < 0x10000 ? 1 : 2;
+  }
+  return index;
 }

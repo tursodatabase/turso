@@ -25,6 +25,7 @@ export interface NativeDatabase {
  */
 export interface NativeConnection {
   prepareSingle(sql: string): NativeStatement;
+  /** `tailIdx` is the offset right after the first statement, in bytes of the UTF-8 encoding of `sql`. */
   prepareFirst(sql: string): { statement: NativeStatement; tailIdx: number } | null;
   lastInsertRowid(): number;
   getAutocommit(): boolean;
