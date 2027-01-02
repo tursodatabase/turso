@@ -2874,9 +2874,20 @@ impl ProgramBuilder {
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
         // need statement-level rollback. Both flags default to true; specific translate paths
         // (e.g., single-row INSERT) set is_multi_write=false to opt out.
+        //
+        // With change capture on, a write to another database also writes the CDC
+        // table in the main database. The change id of that row is allocated after
+        // the other database was written, and the allocation can return Busy. In
+        // MVCC mode, the rollback of a first statement then ends only the
+        // transaction on the main database.
+        let captures_changes_of_other_database = self.capture_data_changes_info.is_some()
+            && self.write_databases.get(crate::MAIN_DB_ID)
+            && (&self.write_databases)
+                .into_iter()
+                .any(|db_id| db_id != crate::MAIN_DB_ID);
         let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
-            && self.flags.is_multi_write()
-            && self.may_abort();
+            && (captures_changes_of_other_database
+                || (self.flags.is_multi_write() && self.may_abort()));
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,

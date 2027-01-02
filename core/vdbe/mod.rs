@@ -1333,10 +1333,9 @@ pub struct ProgramState {
     /// None until the first bloom filter is made, because most programs have
     /// none.
     bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
-    /// The deferred foreign key violations when the statement started.
-    /// When a statement subtransaction rolls back, the connection's deferred foreign key violations
-    /// are reset to this value.
-    fk_deferred_violations_when_stmt_started: crate::connection::DeferredFkViolations,
+    /// The state that the connection gets back when the statement subtransaction
+    /// or the transaction in `pending_fresh_tx` rolls back.
+    pub(crate) rollback_state_when_stmt_started: crate::connection::RollbackState,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
@@ -1350,6 +1349,10 @@ pub struct ProgramState {
     /// active write; abort() compares against it to tell whether the
     /// statement wrote anything before failing.
     write_baseline: WriteBaseline,
+    /// Present in a COMMIT statement from `CommitCheck` on: the write activity
+    /// on the main database at that instruction. A COMMIT writes no other
+    /// database before `AutoCommit`.
+    commit_baseline: Option<WriteBaseline>,
     /// Whether the transaction was READ ONLY when this statement started
     /// writing. The write opcodes reject database writes under it, the
     /// backstop behind the compile-time and sequence read-only checks. A
@@ -1459,7 +1462,7 @@ impl ProgramState {
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
-            fk_deferred_violations_when_stmt_started: Default::default(),
+            rollback_state_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
             dialect_array_loops: None,
@@ -1472,6 +1475,7 @@ impl ProgramState {
             reading: None,
             tx_read_only_at_start: false,
             write_baseline: WriteBaseline::None,
+            commit_baseline: None,
             has_stmt_transaction: false,
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
@@ -1699,18 +1703,16 @@ impl ProgramState {
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
-        // Drop any in-flight sequence inner-tx commit-state-machine. If
-        // it was mid-step the inner mv_tx has already been swapped back
-        // (we handle that on every code path inside
-        // `op_sequence_commit_inner_tx`) so dropping the state machine
-        // here only releases its references.
-        self.sequence_inner_commit = None;
+        turso_assert!(
+            self.sequence_inner_tx_pending.is_none() && self.sequence_inner_commit.is_none(),
+            "a statement must end its sequence inner transaction before it is reset"
+        );
         self.op_vacuum_state = VacuumOpState::None;
         self.view_delta_state = ViewDeltaApplyState::NotStarted;
         self.populate_matviews_state = None;
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
-        self.fk_deferred_violations_when_stmt_started = Default::default();
+        self.rollback_state_when_stmt_started = Default::default();
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
@@ -1730,6 +1732,7 @@ impl ProgramState {
         self.end_write(connection);
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
+        self.commit_baseline = None;
         self.has_stmt_transaction = false;
         self.attached_savepoint_pagers.clear();
         *self.n_change.get_mut() = 0;
@@ -2113,6 +2116,33 @@ impl ProgramState {
         }
     }
 
+    /// If the statement stopped between `SequenceBeginInnerTx` and
+    /// `SequenceCommitInnerTx`, ends the inner transaction and makes the user's
+    /// transaction the current one of the connection again.
+    pub(crate) fn end_sequence_inner_tx(&mut self, connection: &Connection) {
+        let Some(pending) = self.sequence_inner_tx_pending.take() else {
+            return;
+        };
+        // A commit that started ends the transaction when it is dropped. It
+        // also decides if the transaction is already durable.
+        if self.sequence_inner_commit.take().is_none() {
+            let mv_store = connection
+                .mv_store_for_db(pending.db)
+                .expect("the database of a sequence inner transaction must have an MvStore");
+            if mv_store.is_tx_rollbackable(pending.inner_tx_id) {
+                mv_store.rollback_tx(
+                    pending.inner_tx_id,
+                    connection
+                        .get_pager_from_database_index(&pending.db)
+                        .expect("the database of a sequence inner transaction must have a pager"),
+                    connection,
+                    pending.db,
+                );
+            }
+        }
+        connection.set_mv_tx_for_db(pending.db, pending.saved_outer);
+    }
+
     /// Begin a statement subtransaction.
     ///
     /// Creates a savepoint on the main DB's MvStore (or pager for WAL mode),
@@ -2150,16 +2180,21 @@ impl ProgramState {
             }
         }
 
+        self.save_connection_state_for_stmt_rollback(connection);
+        Ok(IOResult::Done(()))
+    }
+
+    /// Marks the statement subtransaction as open, and saves the state of the
+    /// connection that `end_statement` gives back when the statement rolls back.
+    fn save_connection_state_for_stmt_rollback(&mut self, connection: &Connection) {
         self.has_stmt_transaction = true;
 
-        // Store the deferred foreign key violations at the start of the statement.
-        // This is used to ensure that if an interactive transaction had deferred FK violations and a statement subtransaction rolls back,
-        // the deferred FK violations are not lost.
-        self.fk_deferred_violations_when_stmt_started = connection.deferred_fk_violations();
+        // Earlier statements of an interactive transaction can have left deferred FK violations
+        // and CDC rows, which a rollback of this statement must not forget.
+        self.rollback_state_when_stmt_started = connection.rollback_state();
         // Reset immediate foreign key violations for this statement. If any
         // remain when the statement completes, the statement rolls back.
         self.fk_violations.clear();
-        Ok(IOResult::Done(()))
     }
 
     /// End a statement subtransaction.
@@ -2168,7 +2203,7 @@ impl ProgramState {
     /// savepoint management and FK violation counter restoration are independent
     /// concerns: pager savepoints may be skipped (e.g. autocommit optimization)
     /// while FK bookkeeping still needs cleanup.
-    fn end_statement(
+    pub(crate) fn end_statement(
         &mut self,
         connection: &Connection,
         pager: &Arc<Pager>,
@@ -2285,11 +2320,10 @@ impl ProgramState {
                     None
                 };
 
-                // Always restore FK violation counters on statement rollback,
+                // Always restore this state on statement rollback,
                 // regardless of whether a pager savepoint was opened.
                 // Mirrors SQLite's vdbeCloseStatement (vdbeaux.c:3243-3246).
-                connection
-                    .restore_deferred_fk_violations(self.fk_deferred_violations_when_stmt_started);
+                connection.restore_rollback_state(self.rollback_state_when_stmt_started);
 
                 match pager_err {
                     Some(e) => Err(e),
@@ -2336,11 +2370,6 @@ impl ProgramState {
     /// Sets the statement's immediate FK violation state.
     pub(crate) fn set_fk_immediate_violations(&mut self, violations: StmtFkViolations) {
         self.fk_violations = violations;
-    }
-
-    /// Resets the statement's immediate FK violation state to empty.
-    fn clear_fk_immediate_violations(&mut self) {
-        self.fk_violations.clear();
     }
 
     /// Keeps the RESTRICT violation that `FkRestrict` found in place of the
@@ -2550,7 +2579,7 @@ impl PendingCounts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Action to take at the end of a statement subtransaction.
-enum EndStatement {
+pub(crate) enum EndStatement {
     /// Release (commit) the savepoint -- effectively removing the savepoint as it is no longer needed for undo purposes.
     ReleaseSavepoint,
     /// Rollback (abort) to the newest savepoint: read pages from the subjournal and restore them to the page cache.
@@ -4401,39 +4430,10 @@ impl Program {
         if self.is_trigger_subprogram() && state.execution_state.is_running() {
             connection.executing_triggers.pop();
         }
-        // Roll back any in-flight autonomous sequence inner-tx and restore
-        // the connection's `mv_tx` slot to the saved outer tx BEFORE the
-        // statement-savepoint rollback path runs below. Without this, the
-        // savepoint rollback below reads `connection.get_mv_tx_id()` and
-        // gets the now-dead inner tx id — there is no savepoint on the
-        // inner tx, so the outer tx's statement-level changes (rows
-        // inserted before the failing nextval) never get rolled back.
-        // Roll back the statement-level MVCC savepoint on the OUTER tx
-        // before any downstream cleanup re-targets `connection.mv_tx`.
-        // The savepoint was opened by `begin_statement` against the outer
-        // tx; if a `SequenceBeginInnerTx` swap happened mid-statement the
-        // connection's `mv_tx` slot now points at the (failed) inner tx,
-        // and `end_statement`'s `rollback_first_savepoint` would walk the
-        // wrong tx — leaving the outer tx's pre-error writes durable on
-        // commit. Use `saved_outer` from the pending inner-tx record to
-        // pick the right tx id, run the savepoint rollback explicitly,
-        // and let the existing `Statement::cleanup_orphaned_seq_inner_tx`
-        // (called from `Statement::step` after this abort returns)
-        // perform the inner-tx rollback + mv_tx restoration.
-        if err.is_some() && !pager.is_checkpointing() {
-            if let Some(pending) = state.sequence_inner_tx_pending.as_ref() {
-                if let Some((outer_tx_id, _)) = pending.saved_outer {
-                    if let Some(mv_store) = connection.mv_store_for_db(pending.db) {
-                        if let Err(e) = mv_store.rollback_first_savepoint(outer_tx_id) {
-                            tracing::error!(
-                                "Failed to rollback outer-tx savepoint after sequence \
-                                 inner-tx aborted: {e}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        // The rest of the cleanup is about the user's transaction, for example
+        // the rollback of the statement savepoint, so make that transaction
+        // the current one again first.
+        state.end_sequence_inner_tx(connection);
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
@@ -4447,7 +4447,8 @@ impl Program {
             let poison_tx = unfinished_statement_reset_or_drop
                 && inside_explicit_transaction
                 && unfinished_writer
-                && !can_rollback_just_this_statement;
+                && !can_rollback_just_this_statement
+                && !self.is_commit_without_writes(connection, pager, state);
             if poison_tx {
                 // Example: BEGIN; UPDATE rows SET ... writes one row, then
                 // returns IO before reaching Done. If the caller drops that
@@ -4607,14 +4608,6 @@ impl Program {
                     // These MVCC errors mean the current transaction cannot
                     // commit. Roll it back even if this statement opened a
                     // statement savepoint, as DDL does.
-                    if let Err(err) = self.rollback_pending_sequence_outer_tx(state, connection) {
-                        capture_abort_error(
-                            &mut abort_error,
-                            err,
-                            "Failed to rollback saved outer transaction after sequence conflict",
-                        );
-                    }
-
                     self.rollback_current_txn(connection, pager);
                     connection.set_changes(0);
                 }
@@ -4738,46 +4731,24 @@ impl Program {
         connection.set_cdc_transaction_id(-1);
     }
 
-    /// MVCC sequence operations run in a separate inner tx, which temporarily
-    /// replaces the connection's `mv_tx` slot. If a transaction-level conflict
-    /// happens while that swap is active, the user transaction lives only in
-    /// `saved_outer`, not in `connection.mv_tx`. Roll it back here and clear
-    /// `saved_outer` so later statement cleanup cannot restore a transaction
-    /// that has already been aborted.
-    fn rollback_pending_sequence_outer_tx(
+    /// Whether this is a COMMIT statement that has written nothing in its
+    /// transaction, for example because it waits to allocate the change id of
+    /// its CDC record. If it is dropped, the transaction can still commit.
+    fn is_commit_without_writes(
         &self,
+        connection: &Connection,
+        pager: &Pager,
         state: &mut ProgramState,
-        connection: &Arc<Connection>,
-    ) -> Result<()> {
-        let Some(pending) = state.sequence_inner_tx_pending.as_mut() else {
-            return Ok(());
+    ) -> bool {
+        let baseline = match state.commit_baseline {
+            None | Some(WriteBaseline::None) => return false,
+            Some(baseline) => baseline,
         };
-        let db = pending.db;
-        let (outer_tx_id, _) = pending.saved_outer.take().ok_or_else(|| {
-            LimboError::InternalError(
-                "sequence conflict rollback had pending inner transaction without saved outer \
-                 transaction"
-                    .to_string(),
-            )
-        })?;
-        let mv_store = connection.mv_store_for_db(db).ok_or_else(|| {
-            LimboError::InternalError(
-                "sequence inner transaction has no MV store during conflict rollback".to_string(),
-            )
-        })?;
-        let pager = connection.get_pager_from_database_index(&db)?;
-        if !mv_store.is_tx_rollbackable(outer_tx_id) {
-            return Err(LimboError::InternalError(format!(
-                "saved sequence outer transaction {outer_tx_id} is not rollbackable during \
-                 conflict rollback"
-            )));
-        }
-        mv_store.rollback_tx(outer_tx_id, pager, connection, db);
-        // `rollback_tx` clears the connection's MVCC tx slot for this db. The caller's
-        // generic rollback then has no current tx to inspect, so it will not flip
-        // autocommit for us.
-        connection.auto_commit.store(true, Ordering::SeqCst);
-        Ok(())
+        !baseline.advanced(
+            state.mv_store(connection).map(Arc::as_ref),
+            connection,
+            pager,
+        )
     }
 
     fn is_trigger_subprogram(&self) -> bool {

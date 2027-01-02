@@ -29,7 +29,7 @@ use crate::{
             EXPLAIN_COLUMNS_TYPE, EXPLAIN_QUERY_PLAN_COLUMNS_TYPE,
             EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE,
         },
-        ProgramStep,
+        EndStatement, ProgramStep,
     },
     Connection, EqpFormat, LimboError, MvStore, Pager, QueryMode, Result, TransactionState, Value,
     EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS, EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
@@ -848,17 +848,8 @@ impl Statement {
                 .reset_defer_foreign_keys_after_statement(&self.connection);
         }
 
-        // If the bytecode aborted between SequenceBeginInnerTx and
-        // SequenceCommitInnerTx, the connection's mv_tx is still pointing
-        // at the orphan inner; subsequent statements (e.g. reparse_schema
-        // SELECTs from _step's own reprepare path) would inherit it and
-        // deadlock in commit_txn's WaitForDependencies. Roll back and
-        // restore the outer eagerly here — reset_internal alone is not
-        // enough because callers do not always reset on error before
-        // running another statement.
         if res.is_err() {
             self.rollback_pending_fresh_tx_if_needed();
-            self.cleanup_orphaned_seq_inner_tx();
         }
 
         // When the step returns Busy (no more busy-handler retries) and we
@@ -873,11 +864,22 @@ impl Statement {
         // and later instructions (e.g. OpenWrite for DDL) find no MVCC tx.
         if matches!(res, Ok(StepResult::Busy)) {
             let had_pending_tx = self.state.pending_fresh_tx.is_some() && !self.has_returned_row;
+            if had_pending_tx {
+                self.state.end_sequence_inner_tx(&self.connection);
+                // The rollback of the MVCC transaction does not undo writes to
+                // other databases, for example to a temp table.
+                if let Err(err) = self.state.end_statement(
+                    &self.connection,
+                    &self.pager,
+                    EndStatement::RollbackSavepoint,
+                ) {
+                    res = Err(err.into());
+                }
+            }
             self.rollback_pending_fresh_tx_if_needed();
             if had_pending_tx {
                 // The retry starts as a new reader and writer at
                 // Insn::Transaction.
-                self.state.end_write(&self.connection);
                 self.state.end_read(&self.connection);
                 self.state.reset(&self.connection, None, None);
             }
@@ -1635,13 +1637,8 @@ impl Statement {
             .map_err(|error| self.format_error(error))
     }
 
-    /// If `Insn::SequenceBeginInnerTx` swapped the connection's mv_tx to
-    /// an inner tx and the statement aborted before `SequenceCommitInnerTx`
-    /// could clean it up, roll back the inner and restore the outer
-    /// mv_tx. Otherwise the inner is leaked: it stays in `mv_store.txs`
-    /// (so subsequent `commit_dep_counter` walks may wait on it forever)
-    /// and the connection's mv_tx points to a dead tx, breaking the
-    /// next statement that runs on the connection.
+    /// Rolls back the MVCC transaction that this statement opened as the first
+    /// statement of a `BEGIN`, so that the next statement opens a new one.
     fn rollback_pending_fresh_tx_if_needed(&mut self) {
         let Some((db, concurrent)) = self.state.pending_fresh_tx.take() else {
             return;
@@ -1656,35 +1653,8 @@ impl Statement {
                 self.pager.end_read_tx();
             }
         }
+        conn.restore_rollback_state(self.state.rollback_state_when_stmt_started);
         conn.set_tx_state(TransactionState::Pending { concurrent });
-    }
-
-    fn cleanup_orphaned_seq_inner_tx(&mut self) {
-        let Some(pending) = self.state.sequence_inner_tx_pending.take() else {
-            return;
-        };
-        let conn = self.connection.clone();
-        let Some(mv_store) = conn.mv_store_for_db(pending.db) else {
-            return;
-        };
-        if mv_store.is_tx_rollbackable(pending.inner_tx_id) {
-            mv_store.rollback_tx(pending.inner_tx_id, self.pager.clone(), &conn, pending.db);
-        }
-        conn.set_mv_tx_for_db(pending.db, pending.saved_outer);
-        // When the inner tx aborted via the vdbe's catch-all error path
-        // (e.g. SequenceExhausted), rollback_current_txn_state
-        // rolled back what mv_tx pointed at — the inner — and set
-        // auto_commit=true under the assumption it was the only live tx.
-        // Restoring mv_tx to the outer without also restoring auto_commit=false
-        // leaves the connection in an inconsistent state where auto_commit=true
-        // but mv_tx points to a live outer tx, which causes subsequent BEGINs
-        // to silently no-op and pins the caller to the outer's stale snapshot.
-        if pending.saved_outer.is_some() {
-            conn.auto_commit.store(false, Ordering::SeqCst);
-        }
-        // The commit-state-machine, if any was in flight, is now dead:
-        // the inner tx it was committing is gone.
-        self.state.sequence_inner_commit = None;
     }
 
     pub(crate) fn reset_best_effort(&mut self) {
@@ -1710,7 +1680,6 @@ impl Statement {
     /// already handled trigger execution tracking. Only resets ProgramState
     /// fields so the subprogram can run again from the beginning.
     pub(crate) fn reset_for_subprogram_reuse(&mut self) {
-        self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(&self.connection, None, None);
         self.state
             .n_change
@@ -1876,7 +1845,6 @@ impl Statement {
             self.release_active_root_if_counted(statement_failed);
         }
         self.state.end_read(&self.connection);
-        self.cleanup_orphaned_seq_inner_tx();
         self.state
             .reset(&self.connection, max_registers, max_cursors);
         self.busy = false;

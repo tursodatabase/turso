@@ -2211,6 +2211,15 @@ fn insn_to_row(
                 *p5 as i64,
                 "".to_string(),
             ),
+            Insn::CommitCheck => (
+                "CommitCheck",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
             Insn::AutoCommit {
                 auto_commit,
                 rollback,

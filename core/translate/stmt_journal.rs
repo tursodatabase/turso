@@ -27,6 +27,10 @@
 //!   RAISE(ABORT) or a window frame offset check) and trigger bodies that
 //!   may abort as it emits them (`ProgramBuilder::may_abort`).
 //!
+//! One case does not use these flags: with change data capture on, a statement
+//! that writes the main database and another database always gets a statement
+//! journal (see `ProgramBuilder::build_prepared_program`).
+//!
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
 
