@@ -5412,7 +5412,7 @@ pub(in crate::translate) fn lookup_unqualified_column(
 ) -> ColumnLookup {
     let Some(join_columns) = table.parenthesized_join_columns() else {
         return match table.get_column_by_name(column_name) {
-            Some((column_index, _)) if table.is_repeated_function_column(column_index) => {
+            Some((column_index, _)) if table.has_ambiguous_name(column_index) => {
                 ColumnLookup::Ambiguous
             }
             Some((column_index, _)) => ColumnLookup::Found(column_index),
@@ -5670,9 +5670,7 @@ fn match_qualified_name_in_table(
     }
     Ok(
         match resolve_qualified_on_ref(dialect, table, table_id, column_name)? {
-            Some(QualifiedMatch::Column { col_idx, .. })
-                if table.is_repeated_function_column(col_idx) =>
-            {
+            Some(QualifiedMatch::Column { col_idx, .. }) if table.has_ambiguous_name(col_idx) => {
                 QualifiedTableMatch::Ambiguous
             }
             Some(column) => QualifiedTableMatch::Found(column),

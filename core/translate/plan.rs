@@ -3751,6 +3751,7 @@ fn subquery_output_columns(
         .map(|(index, (name_in_query, _))| RenamedColumn {
             index,
             name_in_query,
+            is_ambiguous: !resolver.facts().names.repeated_columns_get_new_names,
         })
         .try_collect::<alloc::Vec<_>>()?;
     Ok((columns, renamed_columns))

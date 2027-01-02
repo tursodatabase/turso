@@ -5147,20 +5147,26 @@ impl Table {
         }
     }
 
-    /// Whether this table is a function in FROM and a later column has the name of column `index`,
-    /// so the name is ambiguous. Example: both columns of `unnest(a, b)` are named `unnest`.
-    /// It is false for other tables. In a CSV table with two columns `a`, `a` is the first one.
-    pub(crate) fn is_repeated_function_column(&self, index: usize) -> bool {
-        let Self::Virtual(table) = self else {
-            return false;
-        };
-        if !matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)) {
-            return false;
+    /// Whether a later column has the name of column `index`, so that the name is ambiguous, in
+    /// a function or a subquery in FROM. Example: both columns of `unnest(a, b)` are named
+    /// `unnest`. It is false for other tables. In a CSV table with two columns `a`, `a` is the
+    /// first one.
+    pub(crate) fn has_ambiguous_name(&self, index: usize) -> bool {
+        let name = &self.columns()[index].name;
+        let is_same = |other: &str| crate::schema::ident::same(self.ident_rules(), other, name);
+        match self {
+            Self::Virtual(table) => {
+                matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_))
+                    && table.columns[index + 1..]
+                        .iter()
+                        .any(|other| is_same(&other.name))
+            }
+            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => self
+                .renamed_columns()
+                .iter()
+                .any(|renamed| renamed.is_ambiguous && is_same(&renamed.name_in_query)),
+            Self::BTree(_) => false,
         }
-        let (column, later) = (&table.columns[index], &table.columns[index + 1..]);
-        later
-            .iter()
-            .any(|other| crate::schema::ident::same(self.ident_rules(), &other.name, &column.name))
     }
 
     /// The name that the query gave column `index`. It differs from the name
@@ -5177,18 +5183,21 @@ impl Table {
         {
             return column_name;
         }
-        let renamed_columns = match self {
-            Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
-            Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
-            Self::BTree(_) | Self::Virtual(_) => &[],
-        };
-        renamed_columns
+        self.renamed_columns()
             .iter()
             .find(|renamed| renamed.index == index)
             .map_or_else(
                 || self.columns()[index].name.as_str(),
                 |renamed| renamed.name_in_query.as_str(),
             )
+    }
+
+    fn renamed_columns(&self) -> &[RenamedColumn] {
+        match self {
+            Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
+            Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
+            Self::BTree(_) | Self::Virtual(_) => &[],
+        }
     }
 
     /// Whether each row has a row id that a statement can read.
@@ -6305,6 +6314,9 @@ pub(crate) struct RenamedColumn {
     pub(crate) index: usize,
     /// The name that the query gave the column.
     pub(crate) name_in_query: String,
+    /// Whether the dialect keeps `name_in_query` as the name, so that it is ambiguous when
+    /// another column has it too.
+    pub(crate) is_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

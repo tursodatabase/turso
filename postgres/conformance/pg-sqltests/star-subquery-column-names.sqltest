@@ -141,3 +141,50 @@ expect {
 expect @tursopg error {
     CREATE TABLE AS of a column of type public.d, which is not in pg_catalog, is not supported
 }
+
+test name-of-two-columns-of-a-subquery-is-ambiguous {
+    SELECT x FROM (SELECT 1 AS x, 2 AS x) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
+}
+
+test name-of-two-columns-of-a-function-in-a-subquery-is-ambiguous {
+    SELECT x FROM (SELECT * FROM unnest(ARRAY[1], ARRAY[2]) u(x, x)) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
+}
+
+test qualified-name-of-two-columns-of-a-subquery-is-ambiguous {
+    SELECT s.x FROM (SELECT 1 AS x, 2 AS x) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
+}
+
+test name-of-two-columns-of-a-cte-is-ambiguous {
+    WITH w AS (SELECT 1 AS x, 2 AS x) SELECT 1 FROM w WHERE x = 1;
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
+}
+
+test other-names-and-star-of-a-subquery-with-a-repeated-column-name {
+    SELECT y FROM (SELECT 1 AS x, 2 AS x, 3 AS y) s;
+    SELECT * FROM (SELECT 1 AS x, 2 AS x, 3 AS y) s;
+    SELECT s.* FROM (SELECT * FROM (SELECT 1 AS x, 2 AS x) r) s;
+    SELECT x, "X" FROM (SELECT 1 AS x, 2 AS "X") s;
+    SELECT b FROM (SELECT 1 AS x, 2 AS x) s (a, b);
+}
+expect {
+    3
+    1|2|3
+    1|2
+    1|2
+    2
+}

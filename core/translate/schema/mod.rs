@@ -959,11 +959,7 @@ fn derive_ctas_schema(
                 .map_or_else(|| col.expr.to_string(), String::from)
         })
         .collect();
-    if resolver
-        .facts()
-        .names
-        .create_table_as_renames_repeated_columns
-    {
+    if resolver.facts().names.repeated_columns_get_new_names {
         crate::translate::plan::make_column_names_unique(
             resolver.schema().ident_rules(),
             &mut names,

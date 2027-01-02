@@ -20,7 +20,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // since PostgreSQL 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
         parenthesized_join_names_row_ids: false,
-        create_table_as_renames_repeated_columns: false,
+        repeated_columns_get_new_names: false,
         binding_stops_at_first_error: true,
         checks_window_clause: true,
         trigger_body_looks_up_tables_as_statement: true,
