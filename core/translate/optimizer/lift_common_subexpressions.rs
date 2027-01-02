@@ -239,7 +239,7 @@ fn sole_indexed_column(
 ///
 /// The column can be on either side of `=`.
 /// The value must be a numeric, text, BLOB, or Boolean literal.
-fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
+pub(super) fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
     let (lhs, Operator::Equals, rhs) = as_comparison(unwrap_parens(expr).ok()?)? else {
         return None;
     };

@@ -376,6 +376,10 @@ expect {
     1|0|0|MULTI-INDEX OR t (txy, txy)
 }
 
+# The estimate of the rows is the estimate of the OR term. Each equality keeps
+# a tenth of the rows, so each branch keeps a hundredth of the rows. The
+# filters `x IN (1, 2)` and `y IN (1, 2)` that the OR term implies do not
+# remove more rows.
 @skip-if sqlite "Turso reports its row estimates in JSON"
 test derived-or-filter-skips-correlated-columns {
     CREATE TABLE correlated_values(x INTEGER, y INTEGER);
@@ -391,7 +395,7 @@ test derived-or-filter-skips-correlated-columns {
     WHERE (x = 1 AND y = 1) OR (x = 2 AND y = 2);
 }
 expect pattern {
-    "rows_per_input":1000
+    "rows_per_input":19\.9
 }
 
 @setup implied_or_plan_schema

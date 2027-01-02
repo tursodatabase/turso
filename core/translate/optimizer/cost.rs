@@ -174,11 +174,146 @@ pub(super) fn estimate_btree_depth(row_count: f64, rows_per_page: f64) -> f64 {
     }
 }
 
+/// What the cost of an index search knows about the tables of its statement.
+///
+/// The tables share the cache. Repeated searches of a B-tree read the same
+/// pages again and again, and a page that is in the cache needs no read.
+/// [StatementTables::pages_fetched] gives the pages that such searches read
+/// from the disk.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StatementTables {
+    /// [CostModelParams::effective_cache_pages].
+    cache_pages: f64,
+    /// The pages of all tables of the statement.
+    table_pages: f64,
+    /// Whether the statement reads one table.
+    one_table: bool,
+}
+
+impl StatementTables {
+    /// For a statement that reads tables with the row counts
+    /// `base_table_rows`.
+    pub(super) fn new(base_table_rows: &[RowCountEstimate], params: &CostModelParams) -> Self {
+        Self {
+            cache_pages: params.effective_cache_pages,
+            table_pages: base_table_rows
+                .iter()
+                .map(|rows| (**rows / params.rows_per_table_page).max(1.0))
+                .sum(),
+            one_table: base_table_rows.len() == 1,
+        }
+    }
+
+    /// The CPU cost of `searches` searches of a B-tree of `rows` rows:
+    /// [search_cpu_cost] for each search that
+    /// [Self::searches_with_measured_cpu] counts, and
+    /// [CostModelParams::cpu_cost_per_seek] for each other search.
+    pub(super) fn searches_cpu_cost(
+        self,
+        searches: f64,
+        rows: f64,
+        params: &CostModelParams,
+    ) -> f64 {
+        let measured = self.searches_with_measured_cpu(searches);
+        (searches - measured) * params.cpu_cost_per_seek + measured * search_cpu_cost(rows, params)
+    }
+
+    /// The number of the `searches` whose CPU cost is [search_cpu_cost],
+    /// and whose table rows cost a search each.
+    ///
+    /// In a statement with one table, the first search is not one of them:
+    /// it costs [CostModelParams::cpu_cost_per_seek], and its table rows
+    /// have no search cost, as before the cost had the size of the B-tree.
+    /// The cost of that search decides between an index and a scan of the
+    /// table. This choice also depends on things that the model does not
+    /// know: the selectivity of a range without statistics is a fixed
+    /// number, and a LIMIT stops a search early. Thus a statement with one
+    /// table keeps its plan. A correlated subquery with one table searches
+    /// one time for each call, and each search after the first one counts.
+    pub(super) fn searches_with_measured_cpu(self, searches: f64) -> f64 {
+        if self.one_table {
+            (searches - 1.0).max(0.0)
+        } else {
+            searches
+        }
+    }
+
+    /// The number of page reads from the disk for `fetches` fetches of pages
+    /// of a B-tree that has `pages` pages. `index_pages` is the number of
+    /// pages of the index of the search.
+    ///
+    /// This is the approximation of Mackert and Lohman ("Index Scans Using a
+    /// Finite LRU Buffer: A Validated I/O Model", ACM Transactions on
+    /// Database Systems 14(3), 1989), in the form of index_pages_fetched() of
+    /// PostgreSQL (costsize.c):
+    ///
+    /// ```text
+    /// min(2TNs/(2T+Ns), T)             when T <= b
+    /// 2TNs/(2T+Ns)                     when T > b and Ns <= 2Tb/(2T-b)
+    /// b + (Ns - 2Tb/(2T-b))*(T-b)/T    when T > b and Ns > 2Tb/(2T-b)
+    /// ```
+    ///
+    /// T is the pages of the B-tree, Ns is the number of fetches, and b is
+    /// the pages of the cache for the B-tree. As in PostgreSQL, the tables
+    /// of the statement and the index share the cache, and b is the share of
+    /// the B-tree: `effective_cache_pages * T / (pages of the tables of the
+    /// statement + pages of the index)`. PostgreSQL rounds b and the result
+    /// up to complete pages. This function does not, so that the cost
+    /// changes without steps.
+    fn pages_fetched(self, fetches: f64, pages: f64, index_pages: f64) -> f64 {
+        let pages = pages.max(1.0);
+        let competing_pages = (self.table_pages + index_pages).max(pages);
+        let cache_pages = (self.cache_pages * pages / competing_pages).max(1.0);
+        if pages <= cache_pages {
+            ((2.0 * pages * fetches) / (2.0 * pages + fetches)).min(pages)
+        } else {
+            let fetches_that_fill_cache = (2.0 * pages * cache_pages) / (2.0 * pages - cache_pages);
+            if fetches <= fetches_that_fill_cache {
+                (2.0 * pages * fetches) / (2.0 * pages + fetches)
+            } else {
+                cache_pages + (fetches - fetches_that_fill_cache) * (pages - cache_pages) / pages
+            }
+        }
+    }
+}
+
 /// Estimate IO and CPU cost for index-based access.
 ///
 /// This properly separates the number of B-tree seeks from the number of rows
 /// returned per seek. A range scan does ONE seek followed by sequential leaf
 /// page reads, not one seek per row.
+///
+/// One search reads the pages from the root to a leaf, the leaf pages of its
+/// rows, and the pages of the table rows when the index does not have each
+/// column that the statement reads. For repeated searches,
+/// [StatementTables::pages_fetched] gives the leaf pages and the table pages that
+/// the searches read from the disk. PostgreSQL uses the formula in the same
+/// way: genericcostestimate() for the pages of the index, and cost_index()
+/// for the pages of the table when the order of the index is the order of
+/// the table. PostgreSQL multiplies these pages by `random_page_cost`. This
+/// model has one cost for each page read, so it does not. The pages that one
+/// search reads do not change.
+///
+/// A repeated scan of all rows of an index is not a search. It keeps the
+/// cost rule of a repeated scan of a table ([estimate_scan_cost]), so that
+/// the two scans compare as before.
+///
+/// The CPU cost has three parts: the searches, the rows, and the table rows.
+/// A row of an index that does not have each column needs its table row,
+/// and the table is a B-tree with the rowid as its key. Thus each such row
+/// costs one more search. SQLite counts this work in the same way: "we also
+/// have to add in the cost of doing pNew->nOut searches to locate the row in
+/// the main table that corresponds to the index entry"
+/// (whereLoopAddBtreeIndex() in where.c).
+///
+/// Two kinds of searches keep the CPU cost that they had before:
+///
+/// - The first search of a statement with one table
+///   ([StatementTables::searches_with_measured_cpu]).
+/// - A scan of all rows of an index: its table rows have no search cost.
+///   With that cost, a scan of an index in the order of ORDER BY costs about
+///   as much as a scan of the table and a sort, and a LIMIT stops only the
+///   scan of the index after a few rows.
 ///
 /// # Arguments
 /// * `base_row_count` - Total rows in the table (for estimating tree depth and page counts)
@@ -187,6 +322,7 @@ pub(super) fn estimate_btree_depth(row_count: f64, rows_per_page: f64) -> f64 {
 /// * `input_cardinality` - Number of searches, usually one per outer row
 /// * `rows_per_seek` - Expected rows returned per seek (1 for point lookup, more for range)
 /// * `params` - Cost model parameters
+/// * `statement_tables` - The tables of the statement
 pub(super) fn estimate_index_cost(
     base_row_count: f64,
     tree_depth: f64,
@@ -194,71 +330,117 @@ pub(super) fn estimate_index_cost(
     input_cardinality: f64,
     rows_per_seek: f64,
     params: &CostModelParams,
+    statement_tables: StatementTables,
 ) -> Cost {
     // Detect full index scan: when rows_per_seek equals base_row_count, we're scanning
     // the entire index, not seeking to specific positions.
     let is_full_scan = (rows_per_seek - base_row_count).abs() < 1.0;
 
-    let seek_cost = if is_full_scan {
+    let index_leaf_pages_count = (rows_per_seek / index_info.rows_per_leaf_page).max(1.0);
+    // For non-covering indexes, we need to fetch from the table for each row.
+    let table_pages_count = (base_row_count / params.rows_per_table_page).max(1.0);
+    let table_pages_per_seek = if index_info.covering {
+        0.0
+    } else {
+        let selectivity = rows_per_seek / base_row_count.max(1.0);
+        selectivity * table_pages_count
+    };
+
+    let io_cost = if is_full_scan {
         // Full scan: one seek to start, then sequential reads.
         // When re-scanned (nested loop inner), first scan is cold, rest are cached.
-        if input_cardinality <= 1.0 {
-            tree_depth
-        } else {
-            tree_depth + (input_cardinality - 1.0) * tree_depth * params.cache_reuse_factor
-        }
+        let scans_from_cache = (input_cardinality - 1.0).max(0.0) * params.cache_reuse_factor;
+        (tree_depth + index_leaf_pages_count) * (1.0 + scans_from_cache)
+            + input_cardinality * table_pages_per_seek
     } else if input_cardinality <= 1.0 {
-        input_cardinality * tree_depth
-    } else {
-        let cached_root_page_cost = params.cache_reuse_factor;
-        let leaf_page_costed_below = if rows_per_seek > 1.0 { 1.0 } else { 0.0 };
-        let repeated_tree_search_cost = (tree_depth - 1.0 + cached_root_page_cost
-            - leaf_page_costed_below)
-            .max(cached_root_page_cost);
-        tree_depth + (input_cardinality - 1.0) * repeated_tree_search_cost
-    };
-
-    let index_leaf_pages_count = (rows_per_seek / index_info.rows_per_leaf_page).max(1.0);
-    let leaf_scan_cost = if is_full_scan {
-        // Full scan of all leaf pages. Repeated scans benefit from caching.
-        if input_cardinality <= 1.0 {
+        let leaf_scan_cost = if rows_per_seek > 1.0 {
             index_leaf_pages_count
         } else {
-            index_leaf_pages_count
-                + (input_cardinality - 1.0) * index_leaf_pages_count * params.cache_reuse_factor
-        }
-    } else if rows_per_seek <= 1.0 {
-        // Point lookup: the leaf page is the last page of the B-tree traversal,
-        // already counted in seek_cost.
-        0.0
-    } else if input_cardinality <= 1.0 {
-        index_leaf_pages_count
+            // Point lookup: the leaf page is the last page of the B-tree traversal,
+            // already counted in the tree depth.
+            0.0
+        };
+        input_cardinality * tree_depth + leaf_scan_cost + input_cardinality * table_pages_per_seek
     } else {
-        // Range scan in a nested-loop join: after the first iteration the inner
-        // table's pages are largely in the buffer pool.  Apply the same caching
-        // discount as full scans.
-        index_leaf_pages_count
-            + (input_cardinality - 1.0) * index_leaf_pages_count * params.cache_reuse_factor
+        // The first search reads the pages above the leaf pages, and they
+        // stay in the cache. PostgreSQL gives these pages no read at all:
+        // "they tend to stay in cache" (btcostestimate()).
+        let upper_pages = (tree_depth - 1.0).max(0.0);
+        let index_pages = (base_row_count / index_info.rows_per_leaf_page).max(1.0);
+        let leaf_pages = statement_tables.pages_fetched(
+            input_cardinality * index_leaf_pages_count,
+            index_pages,
+            index_pages,
+        );
+        let table_pages = statement_tables.pages_fetched(
+            input_cardinality * table_pages_per_seek,
+            table_pages_count,
+            index_pages,
+        );
+        upper_pages + leaf_pages + table_pages
     };
 
-    // For non-covering indexes, we need to fetch from the table for each row.
-    let table_lookup_cost = if index_info.covering {
-        0.0
-    } else {
-        let table_pages_count = (base_row_count / params.rows_per_table_page).max(1.0);
-        let selectivity = rows_per_seek / base_row_count.max(1.0);
-        input_cardinality * selectivity * table_pages_count
-    };
-
-    let io_cost = seek_cost + leaf_scan_cost + table_lookup_cost;
-
-    // CPU cost: key comparisons during seeks + row processing
+    // CPU cost: the searches, the rows, and the table row of each row.
     let total_rows = input_cardinality * rows_per_seek;
-    let cpu_cost =
-        input_cardinality * params.cpu_cost_per_seek + total_rows * params.cpu_cost_per_row;
+    let (searches_cpu, table_rows_cpu) = if is_full_scan {
+        // A scan of all rows starts at the first row without a search.
+        (input_cardinality * params.cpu_cost_per_seek, 0.0)
+    } else {
+        let table_rows_cpu = if index_info.covering {
+            0.0
+        } else {
+            statement_tables.searches_with_measured_cpu(input_cardinality)
+                * rows_per_seek
+                * search_cpu_cost(base_row_count, params)
+        };
+        (
+            statement_tables.searches_cpu_cost(input_cardinality, base_row_count, params),
+            table_rows_cpu,
+        )
+    };
+    let cpu_cost = searches_cpu + total_rows * params.cpu_cost_per_row + table_rows_cpu;
 
     Cost((io_cost + cpu_cost - params.index_bonus).max(0.001))
 }
+
+/// The CPU cost of one search of a B-tree of `rows` rows whose pages are in
+/// the page cache.
+///
+/// A search does a binary search in each page from the root to a leaf, which
+/// is about log2(rows) key comparisons. btcostestimate() of PostgreSQL has
+/// the same number: "we still have to do about log2(N) comparisons to
+/// descend a btree of N leaf tuples".
+/// [CostModelParams::cpu_cost_per_seek] is the cost for 1,000 rows
+/// ([LOG2_OF_ROWS_OF_SEEK_COST]).
+///
+/// These are the instructions of a release build that callgrind counted.
+/// Each statement made 200,000 searches with keys in a random order:
+///
+/// ```text
+/// rows of the B-tree        100   1,000  10,000  100,000  1,000,000
+/// search of the rowid         -   1,136   1,263    1,883      3,611
+/// search of an index      1,629   2,406   2,896    3,746      4,838
+/// table row of index row  1,231   1,937   2,071    2,686      5,188
+/// this function           1,050   1,575   2,100    2,625      3,149
+/// ```
+///
+/// One row of a table scan was 472 instructions, and the cost of that row is
+/// [CostModelParams::cpu_cost_per_row]. The last line is this function in
+/// that unit. The B-trees of 1,000,000 rows have more pages than the page
+/// cache (2,000 pages), so their numbers also have the work to get a page
+/// that is not in the page cache.
+pub(super) fn search_cpu_cost(rows: f64, params: &CostModelParams) -> f64 {
+    params.cpu_cost_per_seek * rows.max(2.0).log2() / LOG2_OF_ROWS_OF_SEEK_COST
+}
+
+/// The rows of the B-tree for which one search costs
+/// [CostModelParams::cpu_cost_per_seek].
+#[cfg(test)]
+const ROWS_OF_SEEK_COST: f64 = 1000.0;
+
+/// log2 of 1,000, the rows of the B-tree for which one search costs
+/// [CostModelParams::cpu_cost_per_seek].
+const LOG2_OF_ROWS_OF_SEEK_COST: f64 = 9.965_784_284_662_087;
 
 fn is_unique_point_lookup(
     index_info: IndexInfo,
@@ -415,7 +597,7 @@ pub(super) fn estimate_rows_per_seek(
 /// Default number of rows that match `=` on the first column of an index
 /// without ANALYZE stats. This is the value SQLite's sqlite3DefaultRowEst()
 /// uses for a one-column prefix.
-const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
+pub(super) const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
 
 /// Rows per seek with `=` on only the first column of a unique index with
 /// several columns, such as a composite primary key, when ANALYZE has no
@@ -602,6 +784,7 @@ pub(super) fn estimate_cost_for_scan_or_seek(
     is_index_ordered: bool,
     params: &CostModelParams,
     analyze_ctx: Option<&AnalyzeCtx>,
+    statement_tables: StatementTables,
 ) -> Cost {
     let Some(index_info) = index_info else {
         // Full table scan (no index)
@@ -618,11 +801,19 @@ pub(super) fn estimate_cost_for_scan_or_seek(
         is_index_ordered,
         params,
         analyze_ctx,
+        statement_tables,
+        1.0,
     )
 }
 
 /// [estimate_cost_for_scan_or_seek] with an index, where `tree_depth` is the
 /// [estimate_btree_depth] of `base_row_count` and `rows_per_table_page`.
+///
+/// `searches_with_rows` is the part of the searches whose value is in the
+/// index. The estimate of the index is the rows of such a value. The caller
+/// gives less than 1 when the estimate of the join knows that only a part of
+/// the search values are in the index
+/// ([super::cardinality::KeyContainment]).
 #[expect(clippy::too_many_arguments)]
 #[turso_macros::spec(
     requires: tree_depth == estimate_btree_depth(*base_row_count, params.rows_per_table_page)
@@ -637,6 +828,8 @@ pub(super) fn estimate_seek_cost(
     is_index_ordered: bool,
     params: &CostModelParams,
     analyze_ctx: Option<&AnalyzeCtx>,
+    statement_tables: StatementTables,
+    searches_with_rows: f64,
 ) -> Cost {
     let base_row_count = *base_row_count;
 
@@ -646,9 +839,10 @@ pub(super) fn estimate_seek_cost(
             base_row_count,
             tree_depth,
             index_info,
-            input_cardinality, // num_seeks = outer cardinality
-            1.0,               // rows_per_seek = 1 for unique point lookup
+            input_cardinality,  // num_seeks = outer cardinality
+            searches_with_rows, // one row for each search that finds rows
             params,
+            statement_tables,
         );
     }
 
@@ -658,13 +852,19 @@ pub(super) fn estimate_seek_cost(
         usable_constraint_refs,
         RowCountEstimate::AnalyzeStats(base_row_count),
         analyze_ctx,
-    );
+    ) * searches_with_rows;
 
     // An IN column makes one seek for each IN value. `rows_per_seek` counts
     // the rows of all of these seeks. The IN values of one search have the
     // same key before the IN column, so their seeks read the pages that the
     // first seek read. These pages are in the cache, and a seek after the
     // first one costs only the comparisons of a binary search in each page.
+    //
+    // This cost of a comparison is about 10 times the cost that
+    // [search_cpu_cost] has for the first seek. The cost of an IN term as a
+    // filter ([CostModelParams::cpu_cost_per_where_step] for each value) is
+    // too high by about the same factor, and the choice between the two
+    // depends on their ratio. Thus the two stay as they are.
     let in_seeks = in_seeks_per_search(usable_constraint_refs);
     let comparisons_per_seek = tree_depth * index_info.rows_per_leaf_page.max(2.0).log2();
     let base_cost = estimate_index_cost(
@@ -674,6 +874,7 @@ pub(super) fn estimate_seek_cost(
         input_cardinality, // num_seeks = outer cardinality
         rows_per_seek,
         params,
+        statement_tables,
     ) + Cost(
         input_cardinality * (in_seeks - 1.0) * comparisons_per_seek * params.cpu_cost_per_seek,
     );
@@ -715,40 +916,350 @@ mod tests {
         }
     }
 
-    #[test]
-    fn repeated_point_seeks_keep_non_root_page_costs() {
-        let cost =
-            estimate_index_cost(100_000.0, 4.0, covering_index(), 10.0, 1.0, &DEFAULT_PARAMS);
-        let repeated_tree_search_cost = 3.0 + DEFAULT_PARAMS.cache_reuse_factor;
-        let expected_tree_search_cost = 4.0 + 9.0 * repeated_tree_search_cost;
-        let expected_cpu_cost =
-            10.0 * DEFAULT_PARAMS.cpu_cost_per_seek + 10.0 * DEFAULT_PARAMS.cpu_cost_per_row;
-        let expected = expected_tree_search_cost + expected_cpu_cost - DEFAULT_PARAMS.index_bonus;
-        assert!((cost.0 - expected).abs() < f64::EPSILON);
+    /// A statement that reads tables with `table_rows` rows.
+    fn statement_tables(table_rows: &[f64], params: &CostModelParams) -> StatementTables {
+        let rows = table_rows
+            .iter()
+            .map(|rows| RowCountEstimate::AnalyzeStats(*rows))
+            .collect::<Vec<_>>();
+        StatementTables::new(&rows, params)
     }
 
+    /// The CPU cost of `searches` searches of a covering index of
+    /// `index_rows` rows, each of which finds `rows_per_search` rows, in a
+    /// statement with one table.
+    fn cpu_cost(searches: f64, rows_per_search: f64, index_rows: f64) -> f64 {
+        statement_tables(&[index_rows], &DEFAULT_PARAMS).searches_cpu_cost(
+            searches,
+            index_rows,
+            &DEFAULT_PARAMS,
+        ) + searches * rows_per_search * DEFAULT_PARAMS.cpu_cost_per_row
+    }
+
+    /// In a statement with one table, the first search costs
+    /// `cpu_cost_per_seek` for a B-tree of each size, and each later search
+    /// costs more for a B-tree with more rows. In a join, each search has
+    /// the cost of its size.
     #[test]
-    fn repeated_range_seeks_reuse_cached_root_and_leaf_pages() {
+    fn first_search_of_a_statement_with_one_table_costs_the_same_cpu_for_each_size() {
+        let seek = DEFAULT_PARAMS.cpu_cost_per_seek;
+        let one_table = statement_tables(&[1_000_000.0], &DEFAULT_PARAMS);
+        let join = statement_tables(&[1_000_000.0, 1_000.0], &DEFAULT_PARAMS);
+        for rows in [2.0, 1_000.0, 1_000_000.0] {
+            assert_eq!(
+                one_table.searches_cpu_cost(1.0, rows, &DEFAULT_PARAMS),
+                seek
+            );
+            assert_eq!(
+                one_table.searches_cpu_cost(0.5, rows, &DEFAULT_PARAMS),
+                0.5 * seek
+            );
+            assert_eq!(
+                join.searches_cpu_cost(1.0, rows, &DEFAULT_PARAMS),
+                search_cpu_cost(rows, &DEFAULT_PARAMS)
+            );
+        }
+        let three_searches = one_table.searches_cpu_cost(3.0, 1_000_000.0, &DEFAULT_PARAMS);
+        assert!((three_searches - (seek + 2.0 * 2.0 * seek)).abs() < 1e-12);
+        let three_searches = join.searches_cpu_cost(3.0, 1_000_000.0, &DEFAULT_PARAMS);
+        assert!((three_searches - 3.0 * 2.0 * seek).abs() < 1e-12);
+    }
+
+    /// A search of 1,000 rows costs `cpu_cost_per_seek`, and the cost grows
+    /// with the logarithm of the rows.
+    #[test]
+    fn search_of_more_rows_costs_more_cpu() {
+        assert_eq!(LOG2_OF_ROWS_OF_SEEK_COST, ROWS_OF_SEEK_COST.log2());
+        let seek = DEFAULT_PARAMS.cpu_cost_per_seek;
+        let cost = |rows| search_cpu_cost(rows, &DEFAULT_PARAMS);
+        assert!((cost(1_000.0) - seek).abs() < 1e-12);
+        assert!((cost(1_000_000.0) - 2.0 * seek).abs() < 1e-12);
+        assert!((cost(1_000_000_000.0) - 3.0 * seek).abs() < 1e-12);
+        // A B-tree of one row or of no rows has a search of one comparison.
+        assert_eq!(cost(0.0), cost(2.0));
+        assert!(cost(2.0) > 0.0);
+    }
+
+    /// An index of 1,000 rows has 10 leaf pages. 10,000 searches read each
+    /// of them one time, and the page above them one time.
+    #[test]
+    fn repeated_searches_read_each_page_of_a_small_index_one_time() {
+        let cache = statement_tables(&[1_000.0], &DEFAULT_PARAMS);
+        let cost = estimate_index_cost(
+            1_000.0,
+            2.0,
+            covering_index(),
+            10_000.0,
+            1.0,
+            &DEFAULT_PARAMS,
+            cache,
+        );
+        let expected = 1.0 + 10.0 + cpu_cost(10_000.0, 1.0, 1_000.0) - DEFAULT_PARAMS.index_bonus;
+        assert!((cost.0 - expected).abs() < 1e-9, "{} != {expected}", cost.0);
+    }
+
+    /// An index of 100,000 rows has 1,000 leaf pages. 10 searches read
+    /// almost 10 different leaf pages, and the 3 pages above them one time.
+    #[test]
+    fn few_searches_of_a_large_index_read_a_leaf_page_each() {
+        let cache = statement_tables(&[100_000.0], &DEFAULT_PARAMS);
         let cost = estimate_index_cost(
             100_000.0,
             4.0,
             covering_index(),
             10.0,
-            100.0,
+            1.0,
             &DEFAULT_PARAMS,
+            cache,
         );
-        let repeated_tree_search_cost = 2.0 + DEFAULT_PARAMS.cache_reuse_factor;
-        let expected_tree_search_cost = 4.0 + 9.0 * repeated_tree_search_cost;
-        let expected_leaf_cost = 1.0 + 9.0 * DEFAULT_PARAMS.cache_reuse_factor;
-        let expected_cpu_cost =
-            10.0 * DEFAULT_PARAMS.cpu_cost_per_seek + 1_000.0 * DEFAULT_PARAMS.cpu_cost_per_row;
-        let expected = expected_tree_search_cost + expected_leaf_cost + expected_cpu_cost
+        let leaf_pages = 2.0 * 1_000.0 * 10.0 / (2.0 * 1_000.0 + 10.0);
+        assert!(leaf_pages > 9.9 && leaf_pages < 10.0);
+        let expected =
+            3.0 + leaf_pages + cpu_cost(10.0, 1.0, 100_000.0) - DEFAULT_PARAMS.index_bonus;
+        assert!((cost.0 - expected).abs() < 1e-9, "{} != {expected}", cost.0);
+    }
+
+    /// An index that does not have each column of the statement reads the
+    /// rows of the table. Repeated searches read each page of the table one
+    /// time when the table is in the cache, and each row needs a search of
+    /// the table.
+    #[test]
+    fn repeated_searches_read_each_table_page_one_time() {
+        let index = IndexInfo {
+            covering: false,
+            ..covering_index()
+        };
+        let cache = statement_tables(&[10_000.0], &DEFAULT_PARAMS);
+        let cost =
+            estimate_index_cost(10_000.0, 3.0, index, 1_000.0, 500.0, &DEFAULT_PARAMS, cache);
+        let leaf_pages = 100.0;
+        let table_pages = 10_000.0 / DEFAULT_PARAMS.rows_per_table_page;
+        let table_searches = 999.0 * 500.0 * search_cpu_cost(10_000.0, &DEFAULT_PARAMS);
+        let expected =
+            2.0 + leaf_pages + table_pages + cpu_cost(1_000.0, 500.0, 10_000.0) + table_searches
+                - DEFAULT_PARAMS.index_bonus;
+        assert!((cost.0 - expected).abs() < 1e-6, "{} != {expected}", cost.0);
+    }
+
+    /// When only a part of the searches find rows, the cost counts the rows
+    /// of these searches.
+    #[test]
+    fn seek_reads_the_rows_of_the_searches_that_find_rows() {
+        let rows = RowCountEstimate::AnalyzeStats(100_000.0);
+        let depth = estimate_btree_depth(100_000.0, DEFAULT_PARAMS.rows_per_table_page);
+        let cache = statement_tables(&[100_000.0], &DEFAULT_PARAMS);
+        let seek_cost = |searches_with_rows| {
+            estimate_seek_cost(
+                covering_index(),
+                &[],
+                &[],
+                1_000.0,
+                rows,
+                depth,
+                false,
+                &DEFAULT_PARAMS,
+                None,
+                cache,
+                searches_with_rows,
+            )
+        };
+        let index_cost = |rows_per_seek| {
+            estimate_index_cost(
+                100_000.0,
+                depth,
+                covering_index(),
+                1_000.0,
+                rows_per_seek,
+                &DEFAULT_PARAMS,
+                cache,
+            )
+        };
+        // Without constraints, the estimate of the index is each row.
+        assert_eq!(seek_cost(1.0), index_cost(100_000.0));
+        assert_eq!(seek_cost(0.01), index_cost(1_000.0));
+        assert!(seek_cost(0.01) < seek_cost(1.0));
+    }
+
+    /// The 1,000 leaf pages of an index do not fit in a cache of 100 pages.
+    /// 5,000 searches then read pages again that left the cache.
+    #[test]
+    fn searches_read_pages_again_when_the_index_is_larger_than_the_cache() {
+        let small_cache_params = CostModelParams {
+            effective_cache_pages: 100.0,
+            ..DEFAULT_PARAMS.clone()
+        };
+        // The statement reads no table other than the table of the index,
+        // whose pages do not count here: the index is the only B-tree.
+        let cache = StatementTables {
+            cache_pages: small_cache_params.effective_cache_pages,
+            table_pages: 0.0,
+            one_table: true,
+        };
+        let fetched = cache.pages_fetched(5_000.0, 1_000.0, 1_000.0);
+        let fetches_that_fill_cache = 2.0 * 1_000.0 * 100.0 / (2.0 * 1_000.0 - 100.0);
+        let expected = 100.0 + (5_000.0 - fetches_that_fill_cache) * 900.0 / 1_000.0;
+        assert!((fetched - expected).abs() < 1e-9, "{fetched} != {expected}");
+        assert!(fetched > 1_000.0);
+
+        let large_cache = StatementTables {
+            cache_pages: DEFAULT_PARAMS.effective_cache_pages,
+            table_pages: 0.0,
+            one_table: true,
+        };
+        assert_eq!(
+            large_cache.pages_fetched(5_000.0, 1_000.0, 1_000.0),
+            1_000.0
+        );
+    }
+
+    /// The tables of a statement share the cache. A B-tree gets the part of
+    /// the cache that its pages are of all pages.
+    #[test]
+    fn tables_of_a_statement_share_the_cache() {
+        let params = CostModelParams {
+            effective_cache_pages: 1_000.0,
+            ..DEFAULT_PARAMS.clone()
+        };
+        // Two tables of 100,000 rows have 4,000 pages together.
+        let cache = statement_tables(&[100_000.0, 100_000.0], &params);
+        assert_eq!(cache.table_pages, 4_000.0);
+        // An index of 1,000 pages gets 1,000 * 1,000 / 5,000 = 200 pages.
+        let fetched = cache.pages_fetched(10_000.0, 1_000.0, 1_000.0);
+        let fetches_that_fill_cache = 2.0 * 1_000.0 * 200.0 / (2.0 * 1_000.0 - 200.0);
+        let expected = 200.0 + (10_000.0 - fetches_that_fill_cache) * 800.0 / 1_000.0;
+        assert!((fetched - expected).abs() < 1e-9, "{fetched} != {expected}");
+    }
+
+    /// One search costs the same with each cache: the cache changes the cost
+    /// of repeated searches only.
+    #[test]
+    fn one_search_does_not_depend_on_the_cache() {
+        let small_cache_params = CostModelParams {
+            effective_cache_pages: 1.0,
+            ..DEFAULT_PARAMS.clone()
+        };
+        for rows_per_seek in [1.0, 100.0] {
+            let costs = [&DEFAULT_PARAMS, &small_cache_params].map(|params| {
+                estimate_index_cost(
+                    100_000.0,
+                    4.0,
+                    covering_index(),
+                    1.0,
+                    rows_per_seek,
+                    params,
+                    statement_tables(&[100_000.0], params),
+                )
+            });
+            assert_eq!(costs[0], costs[1]);
+        }
+    }
+
+    /// A repeated scan of all rows of an index is not a search. A page that
+    /// the scan read before costs the cache reuse factor, as in a repeated
+    /// scan of a table.
+    #[test]
+    fn repeated_scan_of_all_rows_keeps_the_cache_reuse_factor() {
+        let cache = statement_tables(&[100_000.0], &DEFAULT_PARAMS);
+        let cost = estimate_index_cost(
+            100_000.0,
+            4.0,
+            covering_index(),
+            10.0,
+            100_000.0,
+            &DEFAULT_PARAMS,
+            cache,
+        );
+        let pages_of_one_scan = 4.0 + 1_000.0;
+        let expected = pages_of_one_scan * (1.0 + 9.0 * DEFAULT_PARAMS.cache_reuse_factor)
+            + 10.0 * DEFAULT_PARAMS.cpu_cost_per_seek
+            + 10.0 * 100_000.0 * DEFAULT_PARAMS.cpu_cost_per_row
             - DEFAULT_PARAMS.index_bonus;
-        assert!((cost.0 - expected).abs() < f64::EPSILON);
+        assert!((cost.0 - expected).abs() < 1e-6, "{} != {expected}", cost.0);
+    }
+
+    /// One search of an index that is not covering costs what it cost
+    /// before: its table rows have no search cost. The table rows of a scan
+    /// of all rows of the index have none for each number of scans.
+    #[test]
+    fn table_rows_of_one_search_and_of_a_scan_of_all_rows_have_no_search_cost() {
+        let index = IndexInfo {
+            covering: false,
+            ..covering_index()
+        };
+        let cache = statement_tables(&[100_000.0], &DEFAULT_PARAMS);
+        let cost = |searches, rows_per_seek| {
+            estimate_index_cost(
+                100_000.0,
+                4.0,
+                index,
+                searches,
+                rows_per_seek,
+                &DEFAULT_PARAMS,
+                cache,
+            )
+        };
+        let table_pages = 100_000.0 / DEFAULT_PARAMS.rows_per_table_page;
+        let bonus = DEFAULT_PARAMS.index_bonus;
+        let row = DEFAULT_PARAMS.cpu_cost_per_row;
+        let seek = DEFAULT_PARAMS.cpu_cost_per_seek;
+
+        // One search that finds half of the rows.
+        let one_search = 4.0 + 500.0 + table_pages / 2.0 + seek + 50_000.0 * row - bonus;
+        assert!((cost(1.0, 50_000.0).0 - one_search).abs() < 1e-6);
+
+        // Three scans of all rows: two of them read the pages of the index
+        // from the cache.
+        let reuse = DEFAULT_PARAMS.cache_reuse_factor;
+        let three_scans = (4.0 + 1_000.0) * (1.0 + 2.0 * reuse)
+            + 3.0 * table_pages
+            + 3.0 * seek
+            + 300_000.0 * row
+            - bonus;
+        assert!((cost(3.0, 100_000.0).0 - three_scans).abs() < 1e-6);
+
+        // Three searches that find half of the rows: the rows of the two
+        // later searches need a search of the table each.
+        let search_cpu = search_cpu_cost(100_000.0, &DEFAULT_PARAMS);
+        let three_searches = cost(3.0, 50_000.0).0;
+        let without_table_searches = three_searches - 2.0 * 50_000.0 * search_cpu;
+        let covering = estimate_index_cost(
+            100_000.0,
+            4.0,
+            covering_index(),
+            3.0,
+            50_000.0,
+            &DEFAULT_PARAMS,
+            cache,
+        );
+        // The covering index reads no table pages. Each search reads the
+        // table pages of half of the rows.
+        let table_pages_read = cache.pages_fetched(3.0 * table_pages / 2.0, table_pages, 1_000.0);
+        assert!((without_table_searches - (covering.0 + table_pages_read)).abs() < 1e-6);
+    }
+
+    /// In a join, the table rows of each search cost a search, also for one
+    /// search: a join can start with a table of one row.
+    #[test]
+    fn table_rows_of_one_search_of_a_join_cost_a_search_each() {
+        let index = IndexInfo {
+            covering: false,
+            ..covering_index()
+        };
+        let join = statement_tables(&[100_000.0, 10.0], &DEFAULT_PARAMS);
+        let cost = estimate_index_cost(100_000.0, 4.0, index, 1.0, 50_000.0, &DEFAULT_PARAMS, join);
+        let table_pages = 100_000.0 / DEFAULT_PARAMS.rows_per_table_page;
+        let search_cpu = search_cpu_cost(100_000.0, &DEFAULT_PARAMS);
+        let expected = 4.0
+            + 500.0
+            + table_pages / 2.0
+            + search_cpu
+            + 50_000.0 * (DEFAULT_PARAMS.cpu_cost_per_row + search_cpu)
+            - DEFAULT_PARAMS.index_bonus;
+        assert!((cost.0 - expected).abs() < 1e-6, "{} != {expected}", cost.0);
     }
 
     #[test]
-    fn lower_cache_reuse_factor_reduces_repeated_read_cost() {
+    fn lower_cache_reuse_factor_reduces_repeated_scan_cost() {
         let low_reuse_cost = CostModelParams {
             cache_reuse_factor: 0.8,
             ..DEFAULT_PARAMS.clone()
@@ -762,24 +1273,5 @@ mod tests {
             estimate_scan_cost(100_000.0, 10.0, &high_reuse_cost)
                 < estimate_scan_cost(100_000.0, 10.0, &low_reuse_cost)
         );
-        for rows_per_seek in [1.0, 100.0] {
-            assert!(
-                estimate_index_cost(
-                    100_000.0,
-                    4.0,
-                    covering_index(),
-                    10.0,
-                    rows_per_seek,
-                    &high_reuse_cost,
-                ) < estimate_index_cost(
-                    100_000.0,
-                    4.0,
-                    covering_index(),
-                    10.0,
-                    rows_per_seek,
-                    &low_reuse_cost,
-                )
-            );
-        }
     }
 }

@@ -64,11 +64,12 @@ use crate::{
     LimboError, Result,
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
+use cardinality::JoinCardinality;
 use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, null_test, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
-use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
+use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, StatementTables, TableRows};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
     CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
@@ -88,6 +89,7 @@ use std::{
 use turso_ext::{ConstraintInfo, ConstraintUsage};
 
 pub(crate) mod access_method;
+mod cardinality;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
@@ -2704,7 +2706,17 @@ fn base_row_estimate(
             }
             _ => RowCountEstimate::hardcoded_fallback(params),
         },
-        _ => RowCountEstimate::hardcoded_fallback(params),
+        // The recursive step of a recursive CTE reads one row of the CTE at a
+        // time.
+        Table::RecursiveCteInput(_) => RowCountEstimate::HardcodedFallback(1.0),
+        // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
+        // most set-returning functions). The dialect does not return the estimate yet.
+        Table::Virtual(vtab)
+            if matches!(vtab.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+        {
+            RowCountEstimate::HardcodedFallback(1000.0)
+        }
+        Table::Virtual(_) => RowCountEstimate::hardcoded_fallback(params),
     }
 }
 
@@ -3367,8 +3379,19 @@ fn find_table_access_plan(
         subqueries,
         where_clause,
         params,
+        statement_tables: StatementTables::new(&base_table_rows, params),
     };
 
+    // Each row count of the plan comes from this estimate: the rows of each
+    // join, also the join of one table, and the calls of each subquery.
+    let cardinality = JoinCardinality::new(
+        planning_context,
+        table_references.joined_tables(),
+        &constraints_per_table,
+        &base_table_rows,
+        &index_method_candidates,
+        initial_input_cardinality,
+    )?;
     let Some(best_join_order_result) = compute_best_join_order_with_context(
         table_references.joined_tables(),
         initial_input_cardinality,
@@ -3377,6 +3400,7 @@ fn find_table_access_plan(
         &base_table_rows,
         &mut access_methods_arena,
         &index_method_candidates,
+        &cardinality,
     )?
     else {
         return Ok(None);
@@ -3416,10 +3440,10 @@ fn find_table_access_plan(
     };
     let subquery_calls = count_subquery_calls_for_plan(
         &planning_context,
+        &cardinality,
         &best_plan,
         &access_methods_arena,
         &constraints_per_table,
-        initial_input_cardinality,
     )?;
     let unmatched_right_rows_plans =
         plan_unmatched_right_rows(&planning_context, &base_table_rows, &best_plan)?;
@@ -3609,6 +3633,7 @@ fn plan_unmatched_right_rows(
             table_rows: TableRows::new(base_row_count, params),
             // This read is planned once, so there is no work to share.
             multi_index_work: None,
+            key_containment: None,
         };
         let Some(access_method) = search.find_best_access_method()? else {
             // The rowid candidate, or the INDEXED BY candidate, can always scan the table.
