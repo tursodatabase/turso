@@ -172,7 +172,7 @@ fn new_generator(config: &PgSimConfig, rng: &mut ChaCha8Rng) -> SqlGenBackend {
     SqlGenBackend::new_with_options(
         rng.next_u64(),
         SqlGenOptions {
-            window_function_probability: 0.0,
+            window_function_probability: None,
             profile: config.weight_profile,
             ivm: false,
             foreign_keys: config.foreign_keys,

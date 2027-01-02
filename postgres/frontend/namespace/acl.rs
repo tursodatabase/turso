@@ -153,10 +153,7 @@ pub(crate) fn schema_permission_denied(name: &str, privilege: ast::Privilege) ->
     )))
 }
 
-/// Whether the current role of `conn` can look up the objects of schema
-/// `name`. A schema without a row of its own in the main database, such as
-/// pg_catalog, has the USAGE that PUBLIC has on it, which no statement can
-/// revoke.
+/// Whether the current role of `conn` can look up the objects of schema `name`.
 pub(crate) fn has_schema_usage(conn: &Connection, name: &str) -> bool {
     has_schema_privilege(conn, name, ast::Privilege::Usage)
 }
@@ -165,21 +162,17 @@ pub(crate) fn has_schema_usage(conn: &Connection, name: &str) -> bool {
 /// name that is not a schema of the main database has every privilege here:
 /// the caller decides about it.
 fn has_schema_privilege(conn: &Connection, name: &str, privilege: ast::Privilege) -> bool {
-    let Some(qualifier) = conn.qualifier(name) else {
+    let Ok(namespace) = schema_named(conn, name) else {
         return true;
     };
-    if qualifier.is_database() || qualifier.database_id() != MAIN_DB_ID {
-        return true;
-    }
     let role = conn.current_role();
     conn.with_schema(MAIN_DB_ID, |schema| {
-        role_has_namespace_privilege(schema, qualifier.target.id, role, privilege)
+        role_has_namespace_privilege(schema, namespace, role, privilege)
     })
 }
 
-/// The namespace of schema `name`, for has_schema_privilege: a schema that
-/// pg_namespace lists, found by its exact name. Fails as PostgreSQL does
-/// when there is none.
+/// The namespace of schema `name`: a schema that pg_namespace lists, found by
+/// its exact name. Fails as PostgreSQL does when there is none.
 pub(crate) fn schema_named(conn: &Connection, name: &str) -> turso_core::Result<NamespaceId> {
     if let Some((oid, _)) = builtin_schemas().find(|(_, builtin)| *builtin == name) {
         return Ok(NamespaceId::new(oid));
