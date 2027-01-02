@@ -12,6 +12,11 @@
 # - An entry that is a known failure (testing/differential-oracle/known-failures)
 #   gets no issue.
 # - An id with an open issue gets no issue.
+# - An id for which an earlier call in the same CI job filed an issue gets
+#   no issue. The search of GitHub can miss an issue that is a few seconds
+#   old, so the calls of one job share the file $FUZZER_ISSUES_FILED, which
+#   has one line for each issue that the job filed. Without the variable,
+#   the script keeps no such list.
 # - An id whose issue was closed as "not planned" gets no issue: a person
 #   decided that the difference is accepted.
 # - An id whose issue was closed as completed gets a new issue: the bug is back.
@@ -27,6 +32,12 @@
 # is a timeout or a crash, and status 1 without a new failure is an error of
 # the fuzzer itself. For these runs the script files one issue with the end
 # of the log, also when the run saved failures before it stopped.
+#
+# These two kinds of issue have no id. With $FUZZER_ISSUES_FILED, a CI job
+# files one issue for the failures without a shrunk script, and one for
+# each exit code of a run that stopped: one hang that each seed of the job
+# meets gives one issue. The artifact of the job has the files of each
+# failed seed.
 #
 # With DRY_RUN=1 the script prints each issue and files nothing.
 
@@ -50,7 +61,12 @@ main() {
     new=$(jq '[.[] | select(.known == null)] | length' "$findings")
   fi
   if [ "$exit_code" -ne 1 ] || [ "$new" -eq 0 ]; then
-    file_issue "differential fuzzer stopped with exit code $exit_code: $reproduce" "$(stopped_body)"
+    if filed_in_this_job "exit code $exit_code"; then
+      echo "an earlier seed of this job filed the issue for a run that stopped with exit code $exit_code"
+    else
+      file_issue "differential fuzzer stopped with exit code $exit_code: $reproduce" "$(stopped_body)"
+      record_filed "exit code $exit_code"
+    fi
   fi
 
   local -a not_shrunk=()
@@ -76,16 +92,22 @@ main() {
       continue
     fi
     file_issue "$(title_of "$findings" "$index")" "$(body_of "$findings" "$index")"
+    record_filed "$id"
   done
   if [ "${#not_shrunk[@]}" -gt 0 ]; then
-    file_issue "differential fuzzer: ${#not_shrunk[@]} failure(s) without a shrunk script: $reproduce" \
-      "$(not_shrunk_body "$findings" "${not_shrunk[@]}")"
+    if filed_in_this_job "not shrunk"; then
+      echo "an earlier seed of this job filed the issue for failures without a shrunk script: ${#not_shrunk[@]} more"
+    else
+      file_issue "differential fuzzer: ${#not_shrunk[@]} failure(s) without a shrunk script: $reproduce" \
+        "$(not_shrunk_body "$findings" "${not_shrunk[@]}")"
+      record_filed "not shrunk"
+    fi
   fi
 }
 
 # The body of the issue for a run that stopped: the end of its log.
 stopped_body() {
-  printf 'Exit code %s in %s\n\n```\n%s\n```\n\nLast 100 lines of output:\n\n````\n%s\n````\n' \
+  printf 'Exit code %s in %s\n\n```\n%s\n```\n\nA job files this issue for its first seed that stops with this exit code. The log of the job shows the other seeds.\n\nLast 100 lines of output:\n\n````\n%s\n````\n' \
     "$exit_code" "$run_url" "$reproduce" "$(tail -n 100 "$log" | tail -c 50000)"
 }
 
@@ -101,7 +123,7 @@ not_shrunk_body() {
     done
     id=$(jq -r ".[$first].id" "$findings")
     printf '\nThe script of %s:\n\n```sql\n%s\n```\n\n' "$id" "$(head -c 20000 "$output_dir/findings/$id.sql")"
-    printf 'Found in %s with:\n\n```\n%s\n```\n\nThe other scripts are in the artifact of the run, in `findings/<id>.sql`.\n' \
+    printf 'Found in %s with:\n\n```\n%s\n```\n\nThe other scripts are in the artifact of the run, in `<seed>/findings/<id>.sql`. A job files this issue for its first seed with such failures. The other seeds of the job can have more, in the same artifact.\n' \
       "$run_url" "$reproduce"
   } | head -c "$max_body"
 }
@@ -109,6 +131,10 @@ not_shrunk_body() {
 # Whether the id needs no new issue. Prints the reason.
 has_issue() {
   local id=$1 issues
+  if filed_in_this_job "$id"; then
+    echo "$id has an issue that an earlier seed of this job filed"
+    return 0
+  fi
   # A search that fails says nothing about the issues. Stop, so that the run
   # does not file an issue that exists. `set -e` does not apply here,
   # because the caller is the condition of an `if`.
@@ -146,13 +172,25 @@ body_of() {
   {
     printf 'The engines differ on the last statement of this script.\n\n```sql\n%s\n```\n\n' "$(head -c "$max_body" "$script")"
     if [ -n "$results" ]; then
-      printf 'The run also found %s. Their scripts contain this one, so they have no issue of their own. They are in the artifact of the run, in `findings/<id>.sql`.\n\n' "$results"
+      printf 'The run also found %s. Their scripts contain this one, so they have no issue of their own. They are in the artifact of the run, in `<seed>/findings/<id>.sql`.\n\n' "$results"
     fi
     printf 'Found in %s, in statement %s of:\n\n```\n%s\n```\n\n' \
       "$run_url" "$(jq -r ".[$index].origin.statement" "$findings")" "$reproduce"
     printf 'To run the script again: save it as `%s.sql`, then\n\n```\ncargo run -p differential-fuzzer --bin differential_fuzzer -- shrink %s.sql\n```\n' \
       "$id" "$id"
   } | head -c "$max_body"
+}
+
+# Whether an earlier call of this CI job filed the issue with this key. A
+# key is the id of a failure, "not shrunk" or "exit code <n>".
+filed_in_this_job() {
+  [ -n "${FUZZER_ISSUES_FILED:-}" ] && grep -qxF "$1" "$FUZZER_ISSUES_FILED" 2>/dev/null
+}
+
+record_filed() {
+  if [ -n "${FUZZER_ISSUES_FILED:-}" ]; then
+    echo "$1" >>"$FUZZER_ISSUES_FILED"
+  fi
 }
 
 file_issue() {

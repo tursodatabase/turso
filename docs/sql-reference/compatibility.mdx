@@ -222,8 +222,13 @@ Turso refuses these statements with SQLSTATE 0A000, where PostgreSQL lets a supe
 
 - a new type, domain or function in `pg_catalog`, such as `CREATE TYPE x AS ENUM ('a')` with
   `pg_catalog` as the first schema
-- a new table or sequence in `information_schema`, such as
-  `CREATE TABLE information_schema.x (a int)`
+- a new type, domain or function in `information_schema`, such as
+  `CREATE TYPE information_schema.x AS ENUM ('a')`
+
+A superuser can create a table or a sequence in `information_schema`, as in PostgreSQL. When
+`search_path` lists `information_schema`, its views are found without the schema name: with
+`SET search_path = information_schema, public`, `SELECT * FROM tables` reads
+`information_schema.tables`, also when `public` has a table `tables`.
 
 The body of a built-in SQL function looks up names only in `pg_catalog`, whatever `search_path`
 is.

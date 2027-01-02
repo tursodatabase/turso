@@ -480,20 +480,19 @@ pub(super) fn bind_insert_statement(
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
         _ => values.len(),
     };
-    let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
-    for (position, target) in targets.iter().enumerate() {
-        let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
-            continue;
-        };
-        if column.is_generated() {
-            return Err(resolver.catalog.dialect.refusal_error(
-                Refusal::InsertIntoGeneratedColumn {
-                    column: &column.name,
-                },
-            ));
-        }
-        if !overriding_system_value && !connection.writes_stored_values() {
-            column.ensure_insert_value_allowed()?;
+    let targets = bind_insert_columns(
+        &table,
+        columns,
+        num_values,
+        &is_default,
+        &*resolver.catalog.dialect,
+    )?;
+    if !overriding_system_value && !connection.writes_stored_values() {
+        for (position, target) in targets.iter().enumerate() {
+            match target.column(&table) {
+                Some(column) if !is_default(position) => column.ensure_insert_value_allowed()?,
+                _ => {}
+            }
         }
     }
     roles::require_write_privileges(
@@ -2521,7 +2520,7 @@ fn bind_insert_values(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            if select.body.compounds.is_empty() && !is_values_query(select, resolver) {
+            if select.body.compounds.is_empty() {
                 // DEFAULT is a value only in a VALUES list that is the source
                 // itself. In a compound SELECT it stays, and binding refuses it.
                 if let OneSelect::Values(values_expr) = &mut select.body.select {
@@ -2530,20 +2529,18 @@ fn bind_insert_values(
                     }
                 }
                 match &mut select.body.select {
-                    // TODO see how to avoid clone
-                    OneSelect::Values(values_expr) if values_expr.len() <= 1 => {
-                        if values_expr.is_empty() {
+                    // A query refuses ORDER BY and LIMIT after VALUES.
+                    OneSelect::Values(rows)
+                        if rows.len() <= 1
+                            && select.order_by.is_empty()
+                            && select.limit.is_none() =>
+                    {
+                        let Some(mut row) = rows.pop() else {
                             crate::bail_parse_error!("no values to insert");
-                        }
-                        super::select::check_values_has_no_order_or_limit(
-                            &select.order_by,
-                            select.limit.as_ref(),
-                        )?;
-                        // SQLite drops the WITH clause of a source with one row, so the row reads
-                        // the table `c` in `INSERT INTO t WITH c AS (..) VALUES (1 IN c)`.
-                        select.with = None;
+                        };
                         // No tables are in scope, so a double-quoted name is a
                         // string when DQS is on and any other name is an error.
+                        // The WITH clause is not in scope either: SQLite ignores it here.
                         let mut no_tables = TableReferences::new(vec![], vec![]);
                         let value_scope = BindScope {
                             completion: crate::translate::expr::FinishMode::ByCaller,
@@ -2551,8 +2548,9 @@ fn bind_insert_values(
                             query: Some(&value_query),
                             ..*scope
                         };
-                        let mut row = values_expr.pop().expect("VALUES has one row");
-                        for expr in &mut row {
+                        // PostgreSQL types the whole row before it converts a value, so
+                        // `VALUES ($1, $1)` into int and text columns is an error.
+                        for expr in row.iter_mut() {
                             bind_names_and_subqueries(
                                 expr,
                                 Some(&mut no_tables),
@@ -2562,22 +2560,14 @@ fn bind_insert_values(
                                 connection,
                             )?;
                         }
-                        let num_values = row.len();
-                        resolver.typing.assign_insert_row(
-                            &mut row,
-                            || {
-                                // PostgreSQL checks the target columns and the number of values
-                                // before it converts a value.
-                                let targets = bind_insert_columns(
-                                    table,
-                                    columns.to_vec(),
-                                    num_values,
-                                    &*resolver.catalog.dialect,
-                                )?;
-                                Ok(targets.iter().map(|target| target.column(table)).collect())
-                            },
-                            Some(&no_tables),
-                        )?;
+                        for (position, expr) in row.iter_mut().enumerate() {
+                            let dialect = &*resolver.catalog.dialect;
+                            resolver.typing.assign_insert_value(
+                                expr,
+                                || insert_target_column(table, columns, position, dialect),
+                                Some(&no_tables),
+                            )?;
+                        }
                         values = row;
                     }
                     _ => inserting_multiple_rows = true,
@@ -2632,28 +2622,16 @@ fn bind_insert_source(
     match body {
         InsertBody::DefaultValues => Ok(InsertSource::SingleRow),
         InsertBody::Select(_, _) if !multiple => Ok(InsertSource::SingleRow),
-        InsertBody::Select(select, _) => {
-            let is_insert_source = !is_values_query(&select, resolver);
-            Ok(InsertSource::Query(Box::new(bind_query(
-                select,
-                resolver,
-                binder,
-                QueryDestination::Unset,
-                connection,
-                scope,
-                is_insert_source,
-            )?)))
-        }
+        InsertBody::Select(select, _) => Ok(InsertSource::Query(Box::new(bind_query(
+            select,
+            resolver,
+            binder,
+            QueryDestination::Unset,
+            connection,
+            scope,
+            true,
+        )?))),
     }
-}
-
-/// Whether `source` is a VALUES list that the dialect reads as a query, because it has a WITH
-/// clause ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
-fn is_values_query(source: &ast::Select, resolver: &Resolver) -> bool {
-    resolver.facts().writes.insert_values_with_ctes_is_query
-        && source.with.is_some()
-        && source.body.compounds.is_empty()
-        && matches!(source.body.select, OneSelect::Values(_))
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values
@@ -3030,12 +3008,14 @@ impl InsertTarget {
     }
 }
 
-/// Returns the column that each value goes to. Refuses a generated column that the column list
-/// names when the dialect takes no value for it, also not DEFAULT.
+/// Returns the column that each value goes to. `is_default` tells for the position of a value
+/// whether every row has DEFAULT there. A generated column takes no other value, and in SQLite
+/// mode it takes no value at all.
 fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
     num_values: usize,
+    is_default: &dyn Fn(usize) -> bool,
     dialect: &dyn crate::Dialect,
 ) -> Result<Vec<InsertTarget>> {
     let positional = positional_columns(table, dialect);
@@ -3056,25 +3036,32 @@ fn bind_insert_columns(
             return Err(dialect.refusal_error(refusal));
         }
     }
+    let check_generated = |position: usize, column: &Column, name: &str| {
+        let takes_value =
+            dialect.facts().writes.insert_counts_generated_columns && is_default(position);
+        if column.is_generated() && !takes_value {
+            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: name }));
+        }
+        Ok(())
+    };
     if names.is_empty() {
         // With fewer values than columns, the other columns get their defaults.
-        return Ok(positional
+        return positional
             .take(num_values)
-            .map(|(index, _)| InsertTarget::Column(index))
-            .collect());
+            .enumerate()
+            .map(|(position, (index, column))| {
+                check_generated(position, column, &column.name)?;
+                Ok(InsertTarget::Column(index))
+            })
+            .collect();
     }
     names
         .into_iter()
-        .map(|name| {
+        .enumerate()
+        .map(|(position, name)| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
-                // In PostgreSQL a generated column can have DEFAULT as its value.
-                let takes_default = dialect.facts().writes.insert_counts_generated_columns;
-                if column.is_generated() && !takes_default {
-                    return Err(
-                        dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
-                    );
-                }
+                check_generated(position, column, &key)?;
                 Ok(InsertTarget::Column(index))
             } else if names_row_id(dialect, &key) {
                 Ok(InsertTarget::Rowid(name))

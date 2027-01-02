@@ -3545,10 +3545,7 @@ fn bind_node(
         // INSERT replaces a DEFAULT in VALUES with the column's default
         // before binding, so any DEFAULT left is misplaced.
         Expr::Default => {
-            return Err(resolver
-                .catalog
-                .dialect
-                .refusal_error(crate::dialect::Refusal::MisplacedDefault));
+            crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
         _ => {}
     }
