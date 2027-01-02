@@ -161,7 +161,9 @@ for each row. The function can assign to columns of `NEW`, as in
 `NULL` skips the row, and `OLD` makes an `UPDATE` write the old row. The
 statement computes stored generated columns only after the triggers. So they
 read the values that the triggers set, and the statement does not compute them
-for a row that a trigger skips. `TRUNCATE` fires no trigger.
+for a row that a trigger skips. The statement checks `NOT NULL` after the
+triggers, also for an integer primary key, so a trigger reads a `NULL` key in
+`NEW` and can skip its row. `TRUNCATE` fires no trigger.
 
 A trigger of `UPDATE OF` fires when the `SET` list names a column of its list,
 as in PostgreSQL. A generated column in the list makes it fire for each
