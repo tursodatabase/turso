@@ -238,6 +238,17 @@ pub struct WriteFacts {
     /// names. Example: after `CREATE TRIGGER a` and `CREATE TRIGGER b` on one table, PostgreSQL
     /// runs `a` first. SQLite runs the newest trigger first, so `b`.
     pub fires_triggers_in_name_order: bool,
+
+    /// Whether a statement computes the generated columns of the new row before its BEFORE
+    /// triggers, so that the triggers read their values in NEW. SQLite does, and computes them
+    /// again after the triggers. PostgreSQL computes them only after the BEFORE triggers, and
+    /// before the NOT NULL and CHECK constraints. Its triggers read NULL for them in NEW, and
+    /// the expressions read the values that the triggers set, and do not run for a row that a
+    /// trigger skips. Example: with `g int GENERATED ALWAYS AS (10 / b) STORED`, a BEFORE
+    /// INSERT trigger that returns NULL skips `INSERT INTO t VALUES (1, 0)` in PostgreSQL. In
+    /// SQLite, `g AS (abs(b))` fails with integer overflow for `b = -9223372036854775808`, also
+    /// when a trigger skips the row.
+    pub computes_generated_columns_before_triggers: bool,
 }
 
 /// What a database contains, and how its schema is loaded.
@@ -333,6 +344,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
+        computes_generated_columns_before_triggers: true,
     },
     schema: SchemaFacts {
         supports_namespaces: false,

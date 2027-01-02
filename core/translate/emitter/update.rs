@@ -1,7 +1,8 @@
-use super::gencol::{compute_generated_columns, emit_row_from_cursor};
-use super::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_row_affinity, StatementValues,
+use super::gencol::{
+    compute_generated_columns, emit_generated_columns_after_before_triggers,
+    emit_generated_columns_before_triggers, emit_row_from_cursor,
 };
+use super::new_values::{emit_input_conversion, emit_row_affinity, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerTime};
@@ -1368,19 +1369,13 @@ fn emit_update_insns<'a>(
                 // use the new rowid register; otherwise use the current rowid (beg).
                 let new_rowid_reg = effective_rowid_reg;
 
-                // Compute virtual columns for NEW values.
-                if let Table::BTree(ref btree) = target_table.table {
-                    let new_ctx =
-                        DmlColumnContext::layout(columns, start, new_rowid_reg, layout.clone());
-                    compute_generated_columns(
-                        program,
-                        &btree.columns_topo_sort()?,
-                        &new_ctx,
-                        &t_ctx.resolver,
-                        btree,
-                    )?;
-                }
-                emit_generated_column_type_check(program, &btree_table, start)?;
+                emit_generated_columns_before_triggers(
+                    program,
+                    &t_ctx.resolver,
+                    &btree_table,
+                    &DmlColumnContext::layout(columns, start, new_rowid_reg, layout.clone()),
+                    start,
+                )?;
 
                 let new_registers = (0..col_len)
                     .map(|i| layout.to_register(start, i))
@@ -1448,7 +1443,7 @@ fn emit_update_insns<'a>(
     // sqlite> update t set c0 = c1+1;
     // sqlite> select * from t;
     // 2|666|666
-    if target_table.table.btree().is_some() && has_before_triggers {
+    if let Some(btree_table) = target_table.table.btree().filter(|_| has_before_triggers) {
         let skip_set_clauses = true;
         // Re-read non-SET columns (triggers may have changed them).
         // NOT NULL checks are NOT skipped here — they cover non-SET columns.
@@ -1462,6 +1457,17 @@ fn emit_update_insns<'a>(
             skip_row_label,
             false,
             columns_modified_by_triggers,
+        )?;
+        emit_generated_columns_after_before_triggers(
+            program,
+            &t_ctx.resolver,
+            &btree_table,
+            &DmlColumnContext::layout(
+                btree_table.columns(),
+                start,
+                effective_rowid_reg,
+                layout.clone(),
+            ),
         )?;
 
         // Now emit NOT NULL checks for SET clause columns that were deferred
@@ -1478,7 +1484,7 @@ fn emit_update_insns<'a>(
             |column| !column.is_generated(),
         )?;
         // OR REPLACE can put a DEFAULT in place of a NULL.
-        if let Some(btree_table) = target_table.table.btree().filter(|btree| !btree.is_strict) {
+        if !btree_table.is_strict {
             emit_row_affinity(program, &btree_table, start, &layout);
         }
     }
