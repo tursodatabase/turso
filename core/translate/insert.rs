@@ -371,19 +371,6 @@ pub(super) fn bind_insert_statement(
     check_count(num_values)?;
     // With fewer values than columns, the other columns get their defaults.
     targets.truncate(num_values);
-    for (position, target) in targets.iter().enumerate() {
-        let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
-            continue;
-        };
-        if column.is_generated() {
-            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn {
-                column: &column.name,
-            }));
-        }
-        if !overriding_system_value && !connection.writes_stored_values() {
-            column.ensure_insert_value_allowed()?;
-        }
-    }
     let rowid = BoundRowid::bind(&table, &targets, resolver);
     let mut upsert_actions = bind_upsert_targets(
         upsert,
@@ -476,6 +463,20 @@ pub(super) fn bind_insert_statement(
         resolver,
         connection,
     )?;
+    // PostgreSQL refuses these values when it rewrites the statement, after it binds all clauses.
+    for (position, target) in targets.iter().enumerate() {
+        let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
+            continue;
+        };
+        if column.is_generated() {
+            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn {
+                column: &column.name,
+            }));
+        }
+        if !overriding_system_value && !connection.writes_stored_values() {
+            column.ensure_insert_value_allowed()?;
+        }
+    }
     let returning_reads = roles::columns_read_of(
         &resolver.typing,
         table_references.joined_tables()[0].internal_id,
