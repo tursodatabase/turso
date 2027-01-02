@@ -239,7 +239,8 @@ pub enum AssignKind {
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.
-/// A chain of set operations calls the hook once per operation, from the left.
+/// A chain of set operations calls the hook once per operation, from the left, each time with two
+/// inputs. An input that is a VALUES list or a set operation is a [Typed::CaseTest] with its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnifyKind {
     Union,

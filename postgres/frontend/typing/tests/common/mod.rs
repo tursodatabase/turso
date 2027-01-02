@@ -1231,15 +1231,17 @@ impl T {
                 }
                 steps => {
                     assert_eq!(steps.len() + 1, inputs.len(), "one kind per set operation");
-                    // Core's unify_compound_columns: each operation unifies all arms to its left.
-                    let mut ty = None;
-                    for (index, step) in steps.iter().enumerate() {
-                        let mut refs: Vec<&mut Expr> = inputs[..index + 2].iter_mut().collect();
-                        let contexts: Vec<&dyn ColumnTypes> =
-                            refs.iter().map(|_| &CX as _).collect();
-                        ty = Some(typer.unify(&mut refs, &contexts, *step)?);
+                    // Core's unify_compound_columns: the left input of a later operation is a column.
+                    let mut inputs = inputs.into_iter();
+                    let mut left = inputs.next().expect("a set operation has two arms");
+                    for (step, mut right) in steps.iter().zip(inputs) {
+                        let ty = typer.unify(&mut [&mut left, &mut right], &[&CX, &CX], *step)?;
+                        left = Expr::Typed(Box::new(Typed::CaseTest {
+                            ty: ty.ty,
+                            collation: ty.collation,
+                        }));
                     }
-                    Ok(render_value_type(ty.expect("a set operation has two arms")))
+                    Ok(render_value_type(typer.value_type(&left, &CX)?))
                 }
             }
         })();

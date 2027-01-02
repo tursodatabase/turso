@@ -289,3 +289,12 @@ expect error {}
 expect @tursopg error {
     invalid UNION/INTERSECT/EXCEPT ORDER BY clause
 }
+
+# The set operation casts the second column to numeric. The columns keep their names.
+test order-by-a-name-that-two-columns-of-a-star-have-after-a-cast {
+    SELECT * FROM (SELECT 1 AS a, 20 AS a) q UNION ALL SELECT 2, 10.5 ORDER BY a;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "a" is ambiguous
+}

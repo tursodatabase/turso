@@ -1014,7 +1014,6 @@ pub(super) fn unify_recursive_cte_columns(
             "a recursive term that is a set operation",
         ));
     };
-    let place = crate::translate::collate::unify_place(operator);
     let mut initial = selects_of_recursive_cte_query(initial_query);
     for index in 0..recursive.result_columns.len() {
         let declared = initial[0].result_columns[index]
@@ -1022,13 +1021,14 @@ pub(super) fn unify_recursive_cte_columns(
             .expect("a finished typed result list has its types");
         // The initial query already has one type, so the typer changes nothing when the recursive
         // query matches it. Another common type fails the check below.
-        let mut inputs = Vec::new();
-        let mut tables = Vec::new();
-        for select in initial.iter_mut() {
-            crate::translate::collate::push_column_inputs(select, index, &mut inputs, &mut tables);
-        }
-        crate::translate::collate::push_column_inputs(recursive, index, &mut inputs, &mut tables);
-        let overall = typing.unify(&mut inputs, &tables, place)?;
+        let overall = crate::translate::collate::unify_set_operation(
+            &mut initial,
+            declared,
+            recursive,
+            operator,
+            index,
+            typing,
+        )?;
         typing.check_recursive_column(cte_name, index, declared, overall)?;
         for select in initial.iter_mut() {
             select.result_columns[index].value_type = Some(overall);

@@ -308,28 +308,33 @@ impl StatementTyperState {
             "each input has its typing context"
         );
         match place {
-            UnifyKind::Values => self.unify_values(inputs, contexts),
-            UnifyKind::Union => self.unify_set_operation(inputs, contexts, "UNION", false),
-            UnifyKind::UnionAll => self.unify_set_operation(inputs, contexts, "UNION", true),
-            UnifyKind::Intersect => self.unify_set_operation(inputs, contexts, "INTERSECT", false),
-            UnifyKind::Except => self.unify_set_operation(inputs, contexts, "EXCEPT", false),
+            UnifyKind::Values => self.unify_columns(inputs, contexts, "VALUES", true),
+            // Only UNION ALL accepts different implicit collations, and then the column has none.
+            UnifyKind::Union => self.unify_columns(inputs, contexts, "UNION", false),
+            UnifyKind::UnionAll => self.unify_columns(inputs, contexts, "UNION", true),
+            UnifyKind::Intersect => self.unify_columns(inputs, contexts, "INTERSECT", false),
+            UnifyKind::Except => self.unify_columns(inputs, contexts, "EXCEPT", false),
             UnifyKind::JoinUsing => self.unify_join_using(inputs, contexts),
         }
     }
 
-    /// Port of the part of `transformValuesClause` that types one column of a VALUES list.
-    fn unify_values(
+    /// Port of the part of `transformValuesClause` that types one column of a VALUES list, and of
+    /// the part of `transformSetOperationTree` that types one column of a set operation.
+    /// - `none_ok`: inputs with different implicit collations give a column with no collation.
+    fn unify_columns(
         &mut self,
         inputs: &mut [&mut Expr],
         contexts: &[&dyn ColumnTypes],
+        context_name: &str,
+        none_ok: bool,
     ) -> Result<ValueType> {
         let types = self.input_types(inputs, contexts)?;
-        let coltype = self.typer.select_common_type(&types, Some("VALUES"))?;
+        let coltype = self.typer.select_common_type(&types, Some(context_name))?;
         for (input, context) in inputs.iter_mut().zip(contexts) {
             let node = std::mem::take(&mut **input);
-            **input = self
-                .parse_state(*context)
-                .coerce_to_common_type(node, coltype, "VALUES")?;
+            **input =
+                self.parse_state(*context)
+                    .coerce_to_common_type(node, coltype, context_name)?;
         }
         let coltypmod = select_common_typmod(
             coltype,
@@ -338,123 +343,10 @@ impl StatementTyperState {
                 .copied()
                 .zip(inputs.iter().map(|input| &**input)),
         )?;
-        // Values with different collations give a column with no collation.
         let colcoll = self
             .common_collation(inputs, contexts)?
-            .common_collation(&self.typer, true)?;
+            .common_collation(&self.typer, none_ok)?;
         Ok(value_type(coltype, coltypmod, colcoll))
-    }
-
-    /// Port of the part of `transformSetOperationTree` that types one column of a set operation.
-    /// Types it as a left-deep tree of two-input operations, as PostgreSQL does.
-    /// - `inputs`: one input per arm, up to the last operation. The caller makes one call per
-    ///   operation, from the left, as core does. Only the call of an operation checks its
-    ///   collations. Example: in `tc UNION tp UNION t` the first call fails with 42P21.
-    /// - `all`: whether the last operation is UNION ALL.
-    fn unify_set_operation(
-        &mut self,
-        inputs: &mut [&mut Expr],
-        contexts: &[&dyn ColumnTypes],
-        context_name: &str,
-        all: bool,
-    ) -> Result<ValueType> {
-        if inputs.len() == 1 {
-            let parse = self.parse_state(contexts[0]);
-            parse.assign_expr_collations(inputs[0])?;
-            return Ok(value_type(
-                parse.expr_type(inputs[0])?,
-                parse.expr_typmod(inputs[0])?,
-                parse.expr_collation(inputs[0])?,
-            ));
-        }
-        // The column's type after the operations to the left of `index`.
-        let mut left: Option<ValueType> = None;
-        for index in 1..inputs.len() {
-            let (done, rest) = inputs.split_at_mut(index);
-            let rcolnode = &mut *rest[0];
-            let rcontext = contexts[index];
-            let mut placeholder = left.map(|left| {
-                typed(Typed::CaseTest {
-                    ty: left.ty,
-                    collation: left.collation,
-                })
-            });
-            let lcoltype = match &placeholder {
-                Some(placeholder) => self.parse_state(contexts[0]).expr_type(placeholder)?,
-                None => self.parse_state(contexts[0]).expr_type(done[0])?,
-            };
-            let rcoltype = self.parse_state(rcontext).expr_type(rcolnode)?;
-            let rescoltype = self
-                .typer
-                .select_common_type(&[lcoltype, rcoltype], Some(context_name))?;
-
-            // PostgreSQL's planner converts the other inputs later (generate_setop_tlist).
-            // Core has no such step, so convert every input here.
-            match &mut placeholder {
-                None => self.convert_set_operation_input(
-                    done[0],
-                    contexts[0],
-                    rescoltype,
-                    context_name,
-                )?,
-                Some(placeholder) => {
-                    self.convert_set_operation_input(
-                        placeholder,
-                        contexts[0],
-                        rescoltype,
-                        context_name,
-                    )?;
-                    if lcoltype != rescoltype {
-                        for (input, context) in done.iter_mut().zip(contexts) {
-                            self.convert_set_operation_input(
-                                input,
-                                *context,
-                                rescoltype,
-                                context_name,
-                            )?;
-                            self.parse_state(*context).assign_expr_collations(input)?;
-                        }
-                    }
-                }
-            }
-            self.convert_set_operation_input(rcolnode, rcontext, rescoltype, context_name)?;
-
-            let lcolnode: &mut Expr = match &mut placeholder {
-                Some(placeholder) => placeholder,
-                None => &mut *done[0],
-            };
-            let mut state = CollationState::new();
-            let lparse = self.parse_state(contexts[0]);
-            let (ltype, ltypmod) = (lparse.expr_type(lcolnode)?, lparse.expr_typmod(lcolnode)?);
-            lparse.merge_expr_collation(lcolnode, &mut state)?;
-            let rparse = self.parse_state(rcontext);
-            let (rtype, rtypmod) = (rparse.expr_type(rcolnode)?, rparse.expr_typmod(rcolnode)?);
-            rparse.merge_expr_collation(rcolnode, &mut state)?;
-            let rescoltypmod = if ltype == rescoltype && rtype == rescoltype && ltypmod == rtypmod {
-                ltypmod
-            } else {
-                -1
-            };
-            // Only UNION ALL accepts different implicit collations, and then the column has none.
-            // The earlier call of an operation to the left checked it, with its own kind.
-            let none_ok = all || index + 1 < inputs.len();
-            let rescolcoll = state.common_collation(&self.typer, none_ok)?;
-            left = Some(value_type(rescoltype, rescoltypmod, rescolcoll));
-        }
-        Ok(left.expect("the loop ran for two or more inputs"))
-    }
-
-    fn convert_set_operation_input(
-        &mut self,
-        input: &mut Expr,
-        context: &dyn ColumnTypes,
-        rescoltype: Oid,
-        context_name: &str,
-    ) -> Result<()> {
-        let mut parse = self.parse_state(context);
-        let node = std::mem::take(input);
-        *input = parse.coerce_to_common_type(node, rescoltype, context_name)?;
-        Ok(())
     }
 
     /// Port of `buildMergedJoinVar`: converts the two JOIN USING columns to the merged type.
