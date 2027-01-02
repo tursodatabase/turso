@@ -13095,10 +13095,10 @@ pub(super) fn op_sequence_compute_next(
 
 /// Record the value produced by a nextval/setval call as this connection's
 /// currval for the named sequence. Pure synchronous register operation —
-/// backing-table compaction and `sqlite_sequence` synchronization for
-/// AUTOINCREMENT sequences are emitted as inline bytecode by the translator
-/// (see `core/translate/sequence.rs::emit_backing_table_compaction` and
-/// `emit_autoincrement_sqlite_sequence_sync`).
+/// the delete of the replaced backing-table row and `sqlite_sequence`
+/// synchronization for AUTOINCREMENT sequences are emitted as inline bytecode
+/// by the translator (see `emit_replaced_row_delete` and
+/// `emit_autoincrement_sqlite_sequence_sync` in `core/translate/sequence.rs`).
 pub(super) fn op_set_sequence_currval(
     _program: &Program,
     state: &mut ProgramState,

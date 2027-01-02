@@ -2999,3 +2999,83 @@ fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
         "the allocation reads the hidden rows more than once: {work:?}"
     );
 }
+
+/// A sequence keeps its state in one row of its backing table, and the key of that row
+/// is the value of the sequence. So each `nextval`, and each insert into an AUTOINCREMENT
+/// table, writes a new row and deletes the old one, and the deleted rows stay in the
+/// MvStore until a checkpoint. A write must not read the rows that the earlier writes
+/// deleted: after 4N writes it must do the same work as after N.
+#[test]
+fn test_sequence_write_does_not_read_the_rows_of_earlier_writes() {
+    const AUTOINCREMENT: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a)";
+    // The statement that creates the sequence, the statement that opens a transaction
+    // for all the writes, the write, and the write that the test measures.
+    let cases: [(&str, Option<&str>, &str, &str); 8] = [
+        (AUTOINCREMENT, None, "INSERT INTO t(a) VALUES (0)", ""),
+        (
+            AUTOINCREMENT,
+            Some("BEGIN CONCURRENT"),
+            "INSERT INTO t(a) VALUES (0)",
+            "",
+        ),
+        (
+            AUTOINCREMENT,
+            Some("BEGIN"),
+            "INSERT INTO t(a) VALUES (0)",
+            "",
+        ),
+        // An explicit rowid moves the sequence past it.
+        (
+            AUTOINCREMENT,
+            None,
+            "INSERT INTO t(id, a) VALUES ({i}, 0)",
+            "INSERT INTO t(id, a) VALUES (1000000, 0)",
+        ),
+        ("CREATE SEQUENCE s", None, "SELECT nextval('s')", ""),
+        (
+            "CREATE SEQUENCE s",
+            Some("BEGIN"),
+            "SELECT nextval('s')",
+            "",
+        ),
+        (
+            "CREATE SEQUENCE s INCREMENT -1",
+            Some("BEGIN"),
+            "SELECT nextval('s')",
+            "",
+        ),
+        (
+            "CREATE SEQUENCE s MAXVALUE 1000000 CYCLE",
+            None,
+            "SELECT nextval('s')",
+            "",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (create, begin, write, measured) in cases {
+        let measured = if measured.is_empty() { write } else { measured };
+        let build = |n: usize| {
+            let db = MvccTestDbNoConn::new_with_random_db();
+            let conn = db.connect();
+            run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+            run(&conn, create);
+            if let Some(begin) = begin {
+                run(&conn, begin);
+            }
+            for i in 1..=n {
+                run(&conn, &write.replace("{i}", &i.to_string()));
+            }
+            (db, conn)
+        };
+        let (small, large) = work_at_n_and_4n(build, measured);
+        let grown = violations(Class::Constant, &small, &large);
+        if !grown.is_empty() {
+            failures.push(format!("`{create}`, {begin:?}, `{measured}`: {grown:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "the work of a write grows with the earlier writes:\n{}",
+        failures.join("\n")
+    );
+}

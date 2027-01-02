@@ -546,3 +546,21 @@ test query-only-rejects-setval {
 expect error {
     readonly
 }
+
+# An insert writes the new value over the sqlite_sequence row of its table,
+# as in SQLite, so the row keeps its rowid.
+test mvcc-autoincrement-keeps-the-rowid-of-the-sqlite-sequence-row {
+    PRAGMA journal_mode = 'mvcc';
+    CREATE TABLE a (id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    INSERT INTO a (v) VALUES (1);
+    INSERT INTO b (v) VALUES (1);
+    INSERT INTO a (v) VALUES (2);
+    INSERT INTO a (v) VALUES (3);
+    SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid;
+}
+expect {
+    mvcc
+    1|a|3
+    2|b|1
+}

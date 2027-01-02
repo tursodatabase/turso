@@ -4,12 +4,17 @@
 // Key invariant: every nextval() must INSERT a row into the backing table
 // (`__turso_internal_seq_<name>`). This makes MVCC allocations conflict-free.
 //
-// Compaction and `sqlite_sequence` synchronization are emitted INLINE
-// here at translate time — they are NOT performed at commit time by a
-// vdbe handler issuing nested `prepare_internal()` calls, which would
-// drive `pager.io.step()` synchronously and break the vdbe async
-// contract (the outer `Statement::step()` must return
-// `StepResult::IO` rather than blocking).
+// The delete of the row that a write replaces and the `sqlite_sequence`
+// synchronization are emitted INLINE here at translate time — they are NOT
+// performed at commit time by a vdbe handler issuing nested
+// `prepare_internal()` calls, which would drive `pager.io.step()`
+// synchronously and break the vdbe async contract (the outer
+// `Statement::step()` must return `StepResult::IO` rather than blocking).
+//
+// A write never scans the backing table for the rows to delete. Under MVCC
+// a deleted row stays in the MvStore until a checkpoint, and a scan from
+// the start of the table reads each of them, so each nextval would cost as
+// much as the number of nextvals before it.
 
 use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
@@ -51,9 +56,9 @@ pub(crate) fn sequence_backing_table_name(seq_name: &str) -> String {
 pub(super) fn sequence_backing_table_sql(seq_name: &str) -> String {
     let escaped_table_name = sequence_backing_table_name(seq_name).replace('"', "\"\"");
     // INTEGER PRIMARY KEY makes `value` the rowid alias: nextval inserts are
-    // keyed by the sequence value itself (no synthetic rowid) and the inline
-    // compaction emitted by `emit_backing_table_compaction` collapses each
-    // backing table down to a single watermark row via DELETE-all + INSERT.
+    // keyed by the sequence value itself (no synthetic rowid), and the delete
+    // emitted by `emit_replaced_row_delete` removes the row that the insert
+    // replaces, so the backing table keeps a single watermark row.
     format!(
         "CREATE TABLE \"{escaped_table_name}\"(\
          value INTEGER PRIMARY KEY,\
@@ -277,6 +282,9 @@ pub(crate) fn emit_disk_read_nextval(
     let database_id = namespace.database_id;
 
     let col_base = program.alloc_registers(7);
+    // The value of the state row that this nextval replaces. It stays NULL
+    // when the backing table has no row.
+    let replaced_value_reg = program.alloc_register();
     let was_empty_reg = program.alloc_register();
     let have_row_label = program.allocate_label();
     let empty_label = program.allocate_label();
@@ -285,8 +293,12 @@ pub(crate) fn emit_disk_read_nextval(
         dest: was_empty_reg,
         value: 0,
     });
+    program.emit_insn(Insn::Null {
+        dest: replaced_value_reg,
+        dest_end: None,
+    });
     emit_seek_state_row(program, cursor_id, seq, empty_label);
-    program.emit_column_or_rowid(cursor_id, 0, col_base);
+    program.emit_column_or_rowid(cursor_id, 0, replaced_value_reg);
     program.emit_column_or_rowid(cursor_id, 1, col_base + 1);
     program.emit_insn(Insn::Goto {
         target_pc: have_row_label,
@@ -303,7 +315,7 @@ pub(crate) fn emit_disk_read_nextval(
             db: database_id,
             namespace: namespace.id,
             seq_name: seq_name.to_string(),
-            in_value_reg: col_base,
+            in_value_reg: replaced_value_reg,
             in_is_called_reg: col_base + 1,
             was_empty_reg,
             out_value_reg: target_register,
@@ -320,7 +332,7 @@ pub(crate) fn emit_disk_read_nextval(
         value: 1,
     });
     emit_backing_table_row_insert(program, cursor_id, seq, col_base, target_register, seq_name);
-    write.emit_compaction(program, seq, seq_name, target_register);
+    write.emit_replaced_row_delete(program, seq, seq_name, replaced_value_reg, target_register);
 
     program.emit_insn(Insn::Close { cursor_id });
 
@@ -457,7 +469,13 @@ pub(super) fn emit_disk_advance_past(
 
     let done_seek_label = program.allocate_label();
     let do_advance_label = program.allocate_label();
+    // The value of the current watermark row. It stays NULL when the
+    // backing table has no row.
     let col_value_reg = program.alloc_register();
+    program.emit_insn(Insn::Null {
+        dest: col_value_reg,
+        dest_end: None,
+    });
 
     // Direction-aware seek to the current watermark row. If the backing
     // table is empty, we always advance.
@@ -536,11 +554,11 @@ pub(super) fn emit_disk_advance_past(
     });
     // `advance_past` is only emitted for AUTOINCREMENT (its call sites are
     // gated on `mv_store_for_db`), and AUTOINCREMENT sequences are never
-    // CYCLE, so the CYCLE arm of the compaction is unreachable today. The
-    // non-CYCLE arm fires in the narrow case of an explicit-rowid INSERT
-    // inside `BEGIN ... COMMIT` (MVCC exclusive → SKIPPED path) and is
-    // otherwise skipped on the WRAPPED path.
-    write.emit_compaction(program, seq, seq_name, value_reg);
+    // CYCLE, so the CYCLE arm of the delete is unreachable today. The
+    // non-CYCLE arm fires for an explicit-rowid INSERT in an exclusive
+    // transaction (SKIPPED path) and is otherwise skipped on the WRAPPED
+    // path.
+    write.emit_replaced_row_delete(program, seq, seq_name, col_value_reg, value_reg);
 
     // Mirror the watermark into `sqlite_sequence` ONLY when the
     // advance branch actually fired. If `value_reg` does not advance the
@@ -635,65 +653,93 @@ impl BackingTableWrite {
         })
     }
 
-    /// Emits the compaction of the backing table after the insert of the
-    /// watermark row whose value is in `keep_value_reg`.
-    fn emit_compaction(
+    /// Emits the delete of the state row that the write replaces, after the
+    /// insert of the new state row whose value is in `keep_value_reg`.
+    /// `replaced_value_reg` has the value of the state row that the write
+    /// read before the insert, NULL when the backing table had no row.
+    fn emit_replaced_row_delete(
         &self,
         program: &mut ProgramBuilder,
         seq: &Sequence,
         seq_name: &str,
+        replaced_value_reg: usize,
         keep_value_reg: usize,
     ) {
-        // Inline backing-table compaction has two distinct cases:
+        // The delete of the replaced row has two distinct cases:
         //
         //   * CYCLE: load-bearing for wrap-correctness. After a wrap the
         //     new value re-enters a range whose rows the backing table
-        //     still holds, so Last/Rewind can pick up the *old* row
-        //     rather than the wrapped one. Compaction must run on every
-        //     nextval regardless of path. The contention this creates
-        //     under MVCC concurrent is fundamental to CYCLE semantics
-        //     (every wrap is a logical "advance the shared pointer" that
-        //     PG also serializes); the inner-tx retry budget absorbs it.
+        //     would still hold, so Last/Rewind would pick up the *old* row
+        //     rather than the wrapped one. The delete must run on every
+        //     nextval regardless of path, so the backing table always has
+        //     one row. The contention this creates under MVCC concurrent
+        //     is fundamental to CYCLE semantics (every wrap is a logical
+        //     "advance the shared pointer" that PG also serializes); the
+        //     inner-tx retry budget absorbs it.
         //
         //   * Non-CYCLE: bookkeeping only. Every nextval produces a *new*
         //     value, and `value INTEGER PRIMARY KEY` guarantees the row
         //     lands on a distinct B-tree key. The watermark is
         //     recoverable from Last/Rewind regardless of how many
         //     historical rows sit in the table. We therefore gate the
-        //     compaction loop on `path_kind_reg`:
+        //     delete on `path_kind_reg`:
         //
         //       - SKIPPED path (0) — WAL single-writer OR MVCC exclusive
-        //         outer tx. No concurrent allocator can race the prior-
-        //         watermark row, so the original WW-on-shared-row
-        //         argument doesn't apply. Compact inline so the backing
-        //         table stays at one row per sequence instead of
-        //         accumulating one row per nextval forever. Especially
-        //         important in WAL/rollback mode, where there is no
-        //         checkpoint-time `SeqCompactDriver` and a long-running
-        //         workload would otherwise bloat the DB without bound.
+        //         outer tx (autocommit or BEGIN). No concurrent allocator
+        //         can race the prior-watermark row, so the original
+        //         WW-on-shared-row argument doesn't apply. Delete the
+        //         replaced row inline
+        //         so the backing table does not get one row per nextval
+        //         forever. Especially important in WAL/rollback mode,
+        //         where there is no checkpoint-time `SeqCompactDriver`
+        //         and a long-running workload would otherwise bloat the
+        //         DB without bound.
         //
-        //       - WRAPPED path (1) — MVCC autocommit or BEGIN CONCURRENT.
-        //         Skip compaction; deleting the shared prior-watermark
+        //       - WRAPPED path (1) — MVCC BEGIN CONCURRENT.
+        //         Skip the delete; deleting the shared prior-watermark
         //         row would produce avoidable WW conflicts on the hot
         //         path. The MVCC checkpoint's `SeqCompactDriver`
-        //         reclaims the rows asynchronously.
+        //         reclaims the rows asynchronously. A write on the
+        //         SKIPPED path does not delete them: it deletes only
+        //         the row that it replaces.
         //
         // The "MVCC concurrent stays conflict-free" half of this contract
         // is enforced by `test_nextval_no_inner_tx_retry_on_concurrent_mvcc`.
-        if seq.cycle {
-            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
-        } else {
-            let skip_compact_label = program.allocate_label();
+        let done_label = program.allocate_label();
+        if !seq.cycle {
             // If path_kind_reg is truthy (== SEQ_PATH_WRAPPED), jump past
-            // the compaction loop; fall through and compact otherwise.
+            // the delete; fall through and delete otherwise.
             program.emit_insn(Insn::If {
                 reg: self.path_kind_reg,
-                target_pc: skip_compact_label,
+                target_pc: done_label,
                 jump_if_null: false,
             });
-            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
-            program.preassign_label_to_next_insn(skip_compact_label);
         }
+        program.emit_insn(Insn::IsNull {
+            reg: replaced_value_reg,
+            target_pc: done_label,
+        });
+        // A state row that is not called yet has the next value, so the
+        // insert wrote over it.
+        program.emit_insn(Insn::Eq {
+            lhs: replaced_value_reg,
+            rhs: keep_value_reg,
+            target_pc: done_label,
+            flags: CmpInsFlags::default(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        program.emit_insn(Insn::NotExists {
+            cursor: self.cursor_id,
+            rowid_reg: replaced_value_reg,
+            target_pc: done_label,
+        });
+        program.emit_insn(Insn::Delete {
+            cursor_id: self.cursor_id,
+            table_name: seq_name.into(),
+            // The delete is internal bookkeeping, not a SQL row change.
+            is_part_of_update: true,
+        });
+        program.preassign_label_to_next_insn(done_label);
     }
 
     /// Emits the commit of the inner transaction, and the jump back to its
@@ -790,56 +836,6 @@ pub(super) fn emit_autonomous_setval(
     );
     write.commit(program);
     Ok(())
-}
-
-/// Emit a scan-and-delete loop over a sequence backing table that
-/// keeps only the row whose `value` (== rowid, since `value` is the
-/// table's `INTEGER PRIMARY KEY`) equals `keep_value_reg`. Runs every
-/// time nextval / advance_past inserts a new watermark row, so the
-/// backing table stays at exactly one row across the run.
-///
-/// Replaces the legacy commit-time compaction that ran via
-/// `prepare_internal()` from inside a vdbe handler. Keeping the loop
-/// here (in bytecode emitted at prepare time) preserves the vdbe async
-/// contract — every page read is a normal `StepResult::IO` yield, not
-/// a synchronous `pager.io.step()` drive.
-fn emit_backing_table_compaction(
-    program: &mut ProgramBuilder,
-    cursor_id: usize,
-    seq_name: &str,
-    keep_value_reg: usize,
-) {
-    let skip_label = program.allocate_label();
-    let loop_top_label = program.allocate_label();
-    let skip_delete_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
-    });
-    program.preassign_label_to_next_insn(loop_top_label);
-    let row_value_reg = program.alloc_register();
-    program.emit_column_or_rowid(cursor_id, 0, row_value_reg);
-    program.emit_insn(Insn::Eq {
-        lhs: row_value_reg,
-        rhs: keep_value_reg,
-        target_pc: skip_delete_label,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.emit_insn(Insn::Delete {
-        cursor_id,
-        table_name: seq_name.into(),
-        // Sequence compaction is internal bookkeeping, not a SQL row change.
-        is_part_of_update: true,
-    });
-    program.preassign_label_to_next_insn(skip_delete_label);
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_top_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(skip_label);
 }
 
 /// If `seq_name` names an AUTOINCREMENT-backing sequence (its name begins
@@ -980,10 +976,11 @@ pub fn emit_sqlite_sequence_row_read(
 }
 
 /// Emits the bytecode that makes `value_reg` the `seq` of the
-/// `sqlite_sequence` row named `name`, by deleting the rows of that name
-/// and inserting one. `sseq_table` is the `sqlite_sequence` table of
-/// database `database_id`. The write counts neither for `changes()` nor
-/// for `last_insert_rowid()`.
+/// `sqlite_sequence` row named `name`. It writes over the first row of that
+/// name and deletes the other rows of that name, or inserts a row when there
+/// is none. `sseq_table` is the `sqlite_sequence` table of database
+/// `database_id`. The write counts neither for `changes()` nor for
+/// `last_insert_rowid()`.
 pub fn emit_sqlite_sequence_row_write(
     program: &mut ProgramBuilder,
     sseq_table: Arc<BTreeTable>,
@@ -1002,9 +999,9 @@ pub fn emit_sqlite_sequence_row_write(
 }
 
 /// As [`emit_sqlite_sequence_row_write`], for the row of an AUTOINCREMENT
-/// table. `name` is the table name as CREATE TABLE wrote it. The write also
-/// deletes the rows named `normalized_name`, which older Turso versions
-/// wrote.
+/// table. `name` is the table name as CREATE TABLE wrote it. A row named
+/// `normalized_name`, which older Turso versions wrote, is also a row of the
+/// table, and the write gives it `name`.
 fn emit_sqlite_sequence_row_write_of_table(
     program: &mut ProgramBuilder,
     sseq_table: Arc<BTreeTable>,
@@ -1023,32 +1020,54 @@ fn emit_sqlite_sequence_row_write_of_table(
     });
 
     let name_reg = program.emit_string8_new_reg(name.to_string());
+    // The rowid of the first row named `name` or `normalized_name`, which
+    // the write keeps. NULL when there is none.
+    let rowid_reg = program.alloc_register();
+    program.emit_insn(Insn::Null {
+        dest: rowid_reg,
+        dest_end: None,
+    });
 
-    // Delete every existing row matching `name` or `normalized_name`.
-    let insert_label = program.allocate_label();
+    // Keep the row at its rowid, as SQLite does. A delete of the row and an
+    // insert at a new rowid for each write would leave a deleted row in the
+    // MvStore each time, and this scan reads each of them.
+    let write_label = program.allocate_label();
     let loop_top_label = program.allocate_label();
-    let skip_delete_label = program.allocate_label();
+    let next_label = program.allocate_label();
     program.emit_insn(Insn::Rewind {
         cursor_id: sseq_cursor,
-        pc_if_empty: insert_label,
+        pc_if_empty: write_label,
     });
     program.preassign_label_to_next_insn(loop_top_label);
     let col_name_reg = program.alloc_register();
     program.emit_column_or_rowid(sseq_cursor, 0, col_name_reg);
-    let delete_label = program.allocate_label();
+    let named_label = program.allocate_label();
     crate::translate::emitter::emit_jump_if_other_spelling(
         program,
         col_name_reg,
         normalized_name,
         name,
-        delete_label,
+        named_label,
     );
     program.emit_insn(Insn::Ne {
         lhs: col_name_reg,
         rhs: name_reg,
-        target_pc: skip_delete_label,
+        target_pc: next_label,
         flags: CmpInsFlags::default().jump_if_null(),
         collation: CollationSeq::for_internal_values(),
+    });
+    program.preassign_label_to_next_insn(named_label);
+    let delete_label = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg: rowid_reg,
+        target_pc: delete_label,
+    });
+    program.emit_insn(Insn::RowId {
+        cursor_id: sseq_cursor,
+        dest: rowid_reg,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: next_label,
     });
     program.preassign_label_to_next_insn(delete_label);
     program.emit_insn(Insn::Delete {
@@ -1057,16 +1076,17 @@ fn emit_sqlite_sequence_row_write_of_table(
         // sqlite_sequence maintenance is excluded from changes().
         is_part_of_update: true,
     });
-    program.preassign_label_to_next_insn(skip_delete_label);
+    program.preassign_label_to_next_insn(next_label);
     program.emit_insn(Insn::Next {
         cursor_id: sseq_cursor,
         pc_if_next: loop_top_label,
         fullscan: false,
         is_index: false,
     });
-    program.preassign_label_to_next_insn(insert_label);
+    program.preassign_label_to_next_insn(write_label);
 
-    // Insert the new (name, seq) row with an auto-allocated rowid.
+    // Write the (name, seq) row at the rowid of the kept row, or at a new
+    // rowid when there is no row.
     let col_base = program.alloc_registers(2);
     program.emit_insn(Insn::Copy {
         src_reg: name_reg,
@@ -1086,12 +1106,17 @@ fn emit_sqlite_sequence_row_write_of_table(
         index_name: None,
         affinity_str: None,
     });
-    let rowid_reg = program.alloc_register();
+    let insert_label = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg: rowid_reg,
+        target_pc: insert_label,
+    });
     program.emit_insn(Insn::NewRowid {
         cursor: sseq_cursor,
         rowid_reg,
         prev_largest_reg: 0,
     });
+    program.preassign_label_to_next_insn(insert_label);
     program.emit_insn(Insn::Insert {
         cursor: sseq_cursor,
         key_reg: rowid_reg,
