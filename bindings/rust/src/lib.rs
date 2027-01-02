@@ -448,6 +448,10 @@ impl Statement {
     /// Query the database with this prepared statement.
     pub async fn query(&mut self, params: impl IntoParams) -> Result<Rows> {
         let operation_guard = self.conn.acquire_shared_operation()?;
+        self.conn
+            .maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
+
         self.query_with_operation_guard(params, Some(operation_guard))
             .await
     }
@@ -459,7 +463,7 @@ impl Statement {
         self.query_with_operation_guard(params, None).await
     }
 
-    async fn query_with_operation_guard(
+    pub(crate) async fn query_with_operation_guard(
         &mut self,
         params: impl IntoParams,
         operation_guard: Option<connection::ConnectionOperationGuard>,
@@ -489,6 +493,10 @@ impl Statement {
     /// Execute this prepared statement.
     pub async fn execute(&mut self, params: impl IntoParams) -> Result<u64> {
         let operation_guard = self.conn.acquire_shared_operation()?;
+        self.conn
+            .maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
+
         self.execute_with_operation_guard(params, Some(operation_guard))
             .await
     }
@@ -500,7 +508,7 @@ impl Statement {
         self.execute_with_operation_guard(params, None).await
     }
 
-    async fn execute_with_operation_guard(
+    pub(crate) async fn execute_with_operation_guard(
         &mut self,
         params: impl IntoParams,
         operation_guard: Option<connection::ConnectionOperationGuard>,

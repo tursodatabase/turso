@@ -2185,6 +2185,85 @@ async fn commit_rolls_back_when_commit_leaves_transaction_open() {
     }
 }
 
+#[tokio::test]
+async fn dropped_transaction_is_handled_by_prepared_statements_prepare_and_clones() {
+    let mut conn = Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    conn.execute("CREATE TABLE items(x INTEGER)", ())
+        .await
+        .unwrap();
+
+    // 1. Pre-prepared Statement::execute rolls back a dropped Transaction
+    //    first.
+    let mut insert_stmt = conn.prepare("INSERT INTO items VALUES (?1)").await.unwrap();
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("INSERT INTO items VALUES (1)", ())
+            .await
+            .unwrap();
+    }
+    insert_stmt.execute((2,)).await.unwrap();
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT sum(x) FROM items").await, 2);
+
+    // 2. Pre-prepared Statement::query rolls back a dropped Transaction first.
+    let mut count_stmt = conn.prepare("SELECT count(*) FROM items").await.unwrap();
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("INSERT INTO items VALUES (10)", ())
+            .await
+            .unwrap();
+    }
+    let mut rows = count_stmt.query(()).await.unwrap();
+    let count = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+    drop(rows);
+    assert_eq!(count, 1);
+    assert!(conn.is_autocommit().unwrap());
+
+    // 3. Connection::prepare and prepare_cached roll back a dropped Transaction
+    // before compiling against uncommitted DDL.
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("CREATE TABLE dropped_ddl(x INTEGER)", ())
+            .await
+            .unwrap();
+    }
+    assert!(conn.prepare("SELECT x FROM dropped_ddl").await.is_err());
+    assert!(conn.is_autocommit().unwrap());
+
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("CREATE TABLE dropped_cached_ddl(x INTEGER)", ())
+            .await
+            .unwrap();
+    }
+    assert!(conn
+        .prepare_cached("SELECT x FROM dropped_cached_ddl")
+        .await
+        .is_err());
+    assert!(conn.is_autocommit().unwrap());
+
+    // 4. A Connection cloned before the Transaction was created shares
+    // dangling_tx and rolls back the dropped Transaction before running.
+    let cloned = conn.clone();
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("INSERT INTO items VALUES (100)", ())
+            .await
+            .unwrap();
+    }
+    cloned
+        .execute("INSERT INTO items VALUES (3)", ())
+        .await
+        .unwrap();
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT sum(x) FROM items").await, 5);
+}
+
 /// The COMMIT of a batch fails while another connection holds the exclusive
 /// lock. The error of the batch is that conflict.
 #[tokio::test]

@@ -63,7 +63,8 @@ pub struct Connection {
     /// We cannot do this eagerly on Drop because drop is not async.
     ///
     /// By default, the value is [DropBehavior::Ignore] which effectively does nothing.
-    pub(crate) dangling_tx: AtomicDropBehavior,
+    pub(crate) dangling_tx: Arc<AtomicDropBehavior>,
+
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
     operation_gate: Arc<ConnectionOperationGate>,
 }
@@ -75,7 +76,7 @@ impl Clone for Connection {
         Self {
             inner: self.inner.clone(),
             transaction_behavior: self.transaction_behavior,
-            dangling_tx: AtomicDropBehavior::new(self.dangling_tx.load(Ordering::SeqCst)),
+            dangling_tx: self.dangling_tx.clone(),
             extra_io: self.extra_io.clone(),
             operation_gate: self.operation_gate.clone(),
         }
@@ -91,7 +92,7 @@ impl Connection {
         let connection = Connection {
             inner: Some(conn),
             transaction_behavior: TransactionBehavior::Deferred,
-            dangling_tx: AtomicDropBehavior::new(DropBehavior::Ignore),
+            dangling_tx: Arc::new(AtomicDropBehavior::new(DropBehavior::Ignore)),
             extra_io,
             operation_gate: Arc::new(ConnectionOperationGate::new()),
         };
@@ -99,39 +100,32 @@ impl Connection {
     }
 
     pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
-        match self.dangling_tx_behavior()? {
-            DropBehavior::Rollback => {
-                let mut stmt = self.prepare("ROLLBACK").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Commit => {
-                let mut stmt = self.prepare("COMMIT").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => {
-                panic!("Transaction dropped unexpectedly.");
-            }
-        }
-        Ok(())
+        let _operation = self.acquire_shared_operation()?;
+
+        self.maybe_handle_dangling_tx_without_operation_guard()
+            .await
     }
 
     /// Query the database with SQL.
     pub async fn query(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<Rows> {
-        self.maybe_handle_dangling_tx().await?;
-        let mut stmt = self.prepare(sql).await?;
-        stmt.query(params).await
+        let operation_guard = self.acquire_shared_operation()?;
+        self.maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
+        let mut stmt = self.prepare_inner(sql)?;
+
+        stmt.query_with_operation_guard(params, Some(operation_guard))
+            .await
     }
 
     /// Execute SQL statement on the database.
     pub async fn execute(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<u64> {
-        self.maybe_handle_dangling_tx().await?;
-        let mut stmt = self.prepare(sql).await?;
-        stmt.execute(params).await
+        let operation_guard = self.acquire_shared_operation()?;
+        self.maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
+        let mut stmt = self.prepare_inner(sql)?;
+
+        stmt.execute_with_operation_guard(params, Some(operation_guard))
+            .await
     }
 
     /// get the inner connection
@@ -323,7 +317,7 @@ impl Connection {
     /// Execute one statement of a batch, buffering its rows.
     async fn execute_batch_statement(&self, stmt: BatchStatement) -> Result<BatchResult> {
         let rowid_before = self.last_insert_rowid();
-        let mut prepared = self.prepare(&stmt.sql).await?;
+        let mut prepared = self.prepare_inner(&stmt.sql)?;
         let mut rows = prepared.query_without_operation_guard(stmt.params).await?;
         let columns = rows.columns();
         let mut buffered = Vec::new();
@@ -352,19 +346,18 @@ impl Connection {
 
     /// Prepare a SQL statement for later execution.
     pub async fn prepare(&self, sql: impl AsRef<str>) -> Result<Statement> {
-        let conn = self.get_inner_connection()?;
-        let stmt = conn.prepare_single(sql)?;
+        let _operation = self.acquire_shared_operation()?;
+        self.maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        self.prepare_inner(sql)
     }
 
     /// Prepare a SQL statement for later execution, caching it in the connection.
     pub async fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Statement> {
+        let _operation = self.acquire_shared_operation()?;
+        self.maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
         let conn = self.get_inner_connection()?;
         let stmt = conn.prepare_cached(sql)?;
 
@@ -413,20 +406,37 @@ impl Connection {
         self.operation_gate.acquire_exclusive()
     }
 
-    async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
+    pub(super) async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
         match self.dangling_tx_behavior()? {
             DropBehavior::Rollback => {
-                self.execute_without_operation_guard("ROLLBACK", ()).await?;
                 self.dangling_tx
                     .store(DropBehavior::Ignore, Ordering::SeqCst);
+
+                if let Err(error) = self.execute_without_operation_guard("ROLLBACK", ()).await {
+                    self.dangling_tx
+                        .store(DropBehavior::Rollback, Ordering::SeqCst);
+                    return Err(error);
+                }
             }
             DropBehavior::Commit => {
-                self.execute_without_operation_guard("COMMIT", ()).await?;
                 self.dangling_tx
                     .store(DropBehavior::Ignore, Ordering::SeqCst);
+
+                if let Err(error) = self.execute_without_operation_guard("COMMIT", ()).await {
+                    if !self.is_autocommit().unwrap_or(true) {
+                        self.dangling_tx
+                            .store(DropBehavior::Commit, Ordering::SeqCst);
+                    }
+
+                    return Err(error);
+                }
             }
             DropBehavior::Ignore => {}
-            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+            DropBehavior::Panic => {
+                self.dangling_tx
+                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+                panic!("Transaction dropped unexpectedly.");
+            }
         }
         Ok(())
     }
@@ -451,8 +461,21 @@ impl Connection {
         sql: impl AsRef<str>,
         params: impl IntoParams,
     ) -> Result<u64> {
-        let mut stmt = self.prepare(sql).await?;
+        let mut stmt = self.prepare_inner(sql)?;
         stmt.execute_without_operation_guard(params).await
+    }
+
+    fn prepare_inner(&self, sql: impl AsRef<str>) -> Result<Statement> {
+        let conn = self.get_inner_connection()?;
+        let stmt = conn.prepare_single(sql)?;
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let statement = Statement {
+            conn: self.clone(),
+            inner: Arc::new(Mutex::new(stmt)),
+        };
+
+        Ok(statement)
     }
 
     /// Query a pragma.
