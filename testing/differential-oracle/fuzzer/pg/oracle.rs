@@ -160,16 +160,12 @@ fn compare_outcomes(
             }
         }
         (Outcome::Command | Outcome::Rows(_) | Outcome::Error { .. }, _) => {
-            // The SQLSTATE and the words of the message name the error.
-            // The message of tursopg says what it does not support.
-            let class =
-                |sqlstate: &str, message: &str| format!("{sqlstate} {}", error_class(message));
             let divergence = match (postgres, turso) {
                 (Outcome::Error { sqlstate, message }, _) => {
-                    Divergence::ReferenceError(class(sqlstate, message))
+                    Divergence::ReferenceError(class_of_error(sqlstate, message))
                 }
                 (_, Outcome::Error { sqlstate, message }) => {
-                    Divergence::TursoError(class(sqlstate, message))
+                    Divergence::TursoError(class_of_error(sqlstate, message))
                 }
                 (Outcome::Command | Outcome::Rows(_), Outcome::Command | Outcome::Rows(_)) => {
                     Divergence::ResultKind
@@ -184,6 +180,58 @@ fn compare_outcomes(
                 ),
             ))
         }
+    }
+}
+
+/// The class of an error that one engine alone gives: the SQLSTATE and the
+/// words of the message. The message of tursopg says what it does not
+/// support.
+fn class_of_error(sqlstate: &str, message: &str) -> String {
+    format!("{sqlstate} {}", error_class(message))
+}
+
+/// Whether the outcome of a statement on tursopg alone rules out the
+/// divergence `target` for the statement: [`compare_steps`] does not give
+/// `target` with that outcome, whatever PostgreSQL does. The shrinker runs
+/// tursopg first, and a statement that is ruled out needs no run on the
+/// server.
+///
+/// `turso` runs the statement. It is not called for a divergence that the
+/// outcome of tursopg does not decide, such as tables that differ after the
+/// statement. `false` says nothing.
+pub(super) fn turso_rules_out(
+    target: &Divergence,
+    turso: impl FnOnce() -> Option<Outcome>,
+) -> bool {
+    match target {
+        Divergence::TursoError(class) => turso().is_some_and(|outcome| match outcome {
+            Outcome::Error { sqlstate, message } => *class != class_of_error(&sqlstate, &message),
+            Outcome::Command | Outcome::Rows(_) => true,
+        }),
+        Divergence::ErrorCodes { turso: code, .. } => {
+            turso().is_some_and(|outcome| match outcome {
+                Outcome::Error { sqlstate, .. } => *code != sqlstate,
+                Outcome::Command | Outcome::Rows(_) => true,
+            })
+        }
+        // Two errors give `ErrorCodes` or no failure.
+        Divergence::ReferenceError(_) | Divergence::ResultKind => {
+            turso().is_some_and(|outcome| matches!(outcome, Outcome::Error { .. }))
+        }
+        Divergence::Rows(_) => turso().is_some_and(|outcome| !matches!(outcome, Outcome::Rows(_))),
+        Divergence::TursoRefusal(_)
+        | Divergence::ReferenceRefusal(_)
+        | Divergence::Tables(_)
+        | Divergence::TransactionState
+        | Divergence::ForeignKeys
+        | Divergence::Schema
+        | Divergence::Integrity
+        | Divergence::Reexecution
+        | Divergence::Unnesting
+        | Divergence::MaterializedView
+        | Divergence::Panic(_)
+        | Divergence::Harness
+        | Divergence::SkippedExpression(_) => false,
     }
 }
 
@@ -567,6 +615,90 @@ mod tests {
             false,
         );
         assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
+    }
+
+    /// The outcomes of the two engines for the tests of
+    /// [`turso_rules_out`]: each kind, and two of each kind that differ.
+    fn outcomes() -> Vec<Outcome> {
+        vec![
+            Outcome::Command,
+            rows(&[&[Some("1")]]),
+            rows(&[&[Some("2")]]),
+            error("22012"),
+            error("22003"),
+            error("42601"),
+        ]
+    }
+
+    #[test]
+    fn the_outcome_of_tursopg_never_rules_out_the_divergence_of_the_comparison() {
+        for postgres in outcomes() {
+            for turso in outcomes() {
+                let verdict = compare(
+                    &step(postgres.clone(), TxState::Idle),
+                    &step(turso.clone(), TxState::Idle),
+                    false,
+                );
+                let Verdict::Mismatch(failure) = verdict else {
+                    continue;
+                };
+                assert!(
+                    !turso_rules_out(&failure.divergence, || Some(turso.clone())),
+                    "{postgres:?} and {turso:?} give {:?}",
+                    failure.divergence
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_outcome_of_tursopg_rules_out_each_divergence_that_needs_another_outcome() {
+        // Each divergence of a pair of outcomes, with each outcome of
+        // tursopg: it is ruled out when no outcome of PostgreSQL gives it.
+        let mut ruled_out = 0;
+        for postgres in outcomes() {
+            for turso in outcomes() {
+                let verdict = compare(
+                    &step(postgres.clone(), TxState::Idle),
+                    &step(turso.clone(), TxState::Idle),
+                    false,
+                );
+                let Verdict::Mismatch(failure) = verdict else {
+                    continue;
+                };
+                for other in outcomes() {
+                    let possible = outcomes().into_iter().any(|postgres| {
+                        let verdict = compare(
+                            &step(postgres, TxState::Idle),
+                            &step(other.clone(), TxState::Idle),
+                            false,
+                        );
+                        matches!(verdict, Verdict::Mismatch(f) if f.divergence == failure.divergence)
+                    });
+                    let rules_out = turso_rules_out(&failure.divergence, || Some(other.clone()));
+                    // A rows difference has a class, and the rows of
+                    // tursopg alone do not decide the class.
+                    if !matches!(failure.divergence, Divergence::Rows(_)) {
+                        assert_eq!(
+                            rules_out, !possible,
+                            "{:?} with the tursopg outcome {other:?}",
+                            failure.divergence
+                        );
+                    }
+                    assert!(!rules_out || !possible);
+                    ruled_out += usize::from(rules_out);
+                }
+            }
+        }
+        assert!(ruled_out > 20, "{ruled_out}");
+    }
+
+    #[test]
+    fn a_divergence_that_tursopg_does_not_decide_needs_no_run_of_tursopg() {
+        let tables = Divergence::Tables(RowsDifference::Columns);
+        assert!(!turso_rules_out(&tables, || panic!("tursopg ran")));
+        // Without an outcome of tursopg, nothing is ruled out.
+        assert!(!turso_rules_out(&Divergence::ResultKind, || None));
     }
 
     #[test]

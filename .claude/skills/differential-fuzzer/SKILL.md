@@ -309,15 +309,22 @@ schemas `public`, `auth` and `billing`. The oracle compares the outcome kind
 `fuzzer/pg/oracle.rs`), the rows as multisets, and the transaction state.
 After writes and DDL it compares every table and checks that tursopg has no
 orphan rows; after DDL it also compares the catalogs. Findings work as in
-SQLite mode: the run continues after a failure, each failure is shrunk
-(on one PostgreSQL database that is emptied for each attempt), and a known
-failure file has the line `-- mode: postgres`. `shrink` and `check-known`
+SQLite mode: the run continues after a failure, each failure is shrunk,
+and a known failure file has the line `-- mode: postgres`. The shrinker
+uses one PostgreSQL database. An attempt runs on tursopg first, and it
+runs on PostgreSQL only when the result of tursopg can still be the
+failure. Attempts with the same setup run on the same tables: a
+transaction or a savepoint undoes a statement that writes or that is in
+an open transaction. The database is emptied when the setup changes and
+for each attempt of a script that names a sequence, and
+the shrunk script runs once more on an empty database. `shrink` and `check-known`
 take `--dialect postgres`. When one engine alone fails inside a transaction,
 the kind of the failure is the error, and the message also gives the
-transaction states. A replay runs a query that has a LIMIT two more times on
-PostgreSQL, with the rows that its ORDER BY does not order in ascending and
-in descending order. When the two results differ, other rows of the same
-number from tursopg are only a warning. `simulator-output/test.sql` holds the full
+transaction states. When a replay of a query that has a LIMIT gives other
+rows in the two engines, the query runs two more times on PostgreSQL, with
+the rows that its ORDER BY does not order in ascending and in descending
+order. When the two results differ, other rows of the same number from
+tursopg are only a warning. `simulator-output/test.sql` holds the full
 history, with the command that reproduces the run and the setup statements,
 and `psql -f` replays it on an empty database. A statement that failed is a
 `-- FAILED:` comment.

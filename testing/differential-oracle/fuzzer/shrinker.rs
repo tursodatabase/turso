@@ -79,6 +79,15 @@ pub trait Lab {
     /// engines differ before the last statement.
     fn failure(&mut self, repro: &Repro) -> Option<Failure>;
 
+    /// Whether the failure of `repro` is `target`. The shrinker asks this
+    /// for each script that it tries, and most of them do not show the
+    /// failure. A lab that can tell so without a full run of the script
+    /// answers here without one.
+    fn shows(&mut self, repro: &Repro, target: &Divergence) -> bool {
+        self.failure(repro)
+            .is_some_and(|failure| failure.divergence == *target)
+    }
+
     /// The classes of the errors (Turso, reference) of the last statement
     /// of `repro`, when both engines fail while the statement runs: the
     /// statement is valid, and a value makes it fail. Returns `None` in
@@ -211,6 +220,31 @@ impl<'a> Classifier<'a> {
     /// The lab without the classes.
     pub(crate) fn plain(&mut self) -> &mut dyn Lab {
         self.lab
+    }
+
+    /// The class of `plain`, which is the divergence that the inner lab
+    /// gives for `repro`: the class when there is a proof for it, and
+    /// `plain` itself without one.
+    fn class_of(&mut self, repro: &Repro, plain: &Divergence) -> Divergence {
+        if *plain == Divergence::Rows(RowsDifference::EqualNumbers) {
+            return if self.chose_another_duplicate(repro) {
+                Divergence::Rows(RowsDifference::ChosenDuplicate)
+            } else {
+                plain.clone()
+            };
+        }
+        let Some((turso, reference)) = plain.one_sided_errors() else {
+            return plain.clone();
+        };
+        // The error of each engine must be the error of an expression that
+        // the result does not need.
+        let proven = turso.is_none_or(|error| self.skipped(repro, Side::Turso, error))
+            && reference.is_none_or(|error| self.skipped(repro, Side::Reference, error));
+        if proven {
+            Divergence::SkippedExpression(Box::new(plain.clone()))
+        } else {
+            plain.clone()
+        }
     }
 
     /// Whether `error`, which the engine `side` gives for the last
@@ -368,29 +402,18 @@ impl<'a> Classifier<'a> {
 impl Lab for Classifier<'_> {
     fn failure(&mut self, repro: &Repro) -> Option<Failure> {
         let failure = self.lab.failure(repro)?;
-        if failure.divergence == Divergence::Rows(RowsDifference::EqualNumbers) {
-            if self.chose_another_duplicate(repro) {
-                return Some(Failure::new(
-                    Divergence::Rows(RowsDifference::ChosenDuplicate),
-                    failure.reason,
-                ));
-            }
-            return Some(failure);
-        }
-        let Some((turso, reference)) = failure.divergence.one_sided_errors() else {
-            return Some(failure);
-        };
-        // The error of each engine must be the error of an expression that
-        // the result does not need.
-        let proven = turso.is_none_or(|error| self.skipped(repro, Side::Turso, error))
-            && reference.is_none_or(|error| self.skipped(repro, Side::Reference, error));
-        if !proven {
-            return Some(failure);
-        }
-        Some(Failure::new(
-            Divergence::SkippedExpression(Box::new(failure.divergence)),
-            failure.reason,
-        ))
+        let divergence = self.class_of(repro, &failure.divergence);
+        Some(Failure {
+            divergence,
+            ..failure
+        })
+    }
+
+    fn shows(&mut self, repro: &Repro, target: &Divergence) -> bool {
+        // A class is a class of one divergence of the inner lab, so a
+        // script with another divergence needs no search for a proof.
+        let plain = target.without_proof();
+        self.lab.shows(repro, &plain) && self.class_of(repro, &plain) == *target
     }
 
     fn runtime_errors(&mut self, repro: &Repro) -> Option<(String, String)> {
@@ -443,12 +466,13 @@ pub(crate) fn shrink(
         judge.reproduces(&script).then_some(script)
     })?;
 
-    // A lab keeps its engines for the next script when the statement only
-    // reads and the setup is the same. When the setup replays on a server,
-    // the edits of such a statement are much cheaper than the edits of the
-    // setup, so they come first: a shrink that runs out of time has a
-    // short statement at least. In other labs the setup comes first: with
-    // few rows a slow statement runs fast.
+    // A lab keeps its engines for the next script with the same setup
+    // when the statement left them as they were. When the setup replays
+    // on a server, the edits of a query are much cheaper than the edits of
+    // the setup, so they come first: a shrink that runs out of time has a
+    // short statement at least. In other labs, and for a statement that
+    // writes, the setup comes first: with few rows a slow statement runs
+    // fast.
     let statement_first = judge.lab.replays_on_a_server()
         && GeneratedStatement::replayed(&script.repro().statement).is_read_only();
     loop {
@@ -632,9 +656,7 @@ impl Judge<'_> {
             return false;
         }
         self.attempts += 1;
-        self.lab
-            .failure(&repro)
-            .is_some_and(|failure| failure.divergence == self.target)
+        self.lab.shows(&repro, &self.target)
     }
 
     /// Put `candidate` in place of `script` when it is smaller and still
@@ -1758,6 +1780,8 @@ pub(crate) mod tests {
         reference: Vec<(&'static str, &'static str)>,
         alone: Vec<(&'static str, &'static str, &'static str)>,
         row_when: Option<&'static str>,
+        /// How often a classifier asked for the errors of a statement.
+        error_checks: usize,
     }
 
     impl Lab for ModelLab {
@@ -1777,6 +1801,7 @@ pub(crate) mod tests {
         }
 
         fn runtime_errors(&mut self, repro: &Repro) -> Option<(String, String)> {
+            self.error_checks += 1;
             self.alone
                 .iter()
                 .find(|(statement, _, _)| *statement == repro.statement)
@@ -1911,6 +1936,35 @@ pub(crate) mod tests {
             classified(&mut lab, SKIPPED),
             Divergence::TursoError(DIVISION.to_string())
         );
+    }
+
+    #[test]
+    fn a_classifier_looks_for_a_proof_only_when_the_script_shows_the_divergence() {
+        let only_turso = Divergence::TursoError(DIVISION.to_string());
+        let skipped = Divergence::SkippedExpression(Box::new(only_turso.clone()));
+        let mut lab = ModelLab {
+            turso: vec![("1 / 0", DIVISION)],
+            alone: vec![("SELECT 1 / 0", DIVISION, DIVISION)],
+            ..ModelLab::default()
+        };
+        let repro = Repro::from_script(SKIPPED).unwrap();
+        // `shows` gives the answer of `failure`.
+        let mut classifier = Classifier::new(&mut lab);
+        assert!(classifier.shows(&repro, &skipped));
+        assert!(!classifier.shows(&repro, &only_turso));
+
+        // The script fails with a division by zero. For another error it
+        // needs no search for an expression that fails by itself.
+        let checks = lab.error_checks;
+        assert!(checks > 0);
+        let overflow = Divergence::TursoError(OVERFLOW.to_string());
+        for target in [
+            overflow.clone(),
+            Divergence::SkippedExpression(Box::new(overflow)),
+        ] {
+            assert!(!Classifier::new(&mut lab).shows(&repro, &target));
+        }
+        assert_eq!(lab.error_checks, checks);
     }
 
     #[test]
