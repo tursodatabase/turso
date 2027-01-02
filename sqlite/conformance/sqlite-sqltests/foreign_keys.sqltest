@@ -8092,3 +8092,94 @@ expect {
     1,NULL
     NULL,NULL
 }
+
+# A UNIQUE expression index whose formatted text matches a referenced parent
+# column name must not be selected ahead of a real UNIQUE constraint.
+@cross-check-integrity
+test fk-parent-unique-ignores-expression-index {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(a INT, "a + 1" INT UNIQUE);
+    CREATE UNIQUE INDEX u_expr ON p(a + 1);
+    CREATE TABLE c(id INT PRIMARY KEY, ref INT REFERENCES p("a + 1") ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES (10, 100);
+    INSERT INTO c VALUES (1, 100);
+    UPDATE c SET ref = 100 WHERE id = 1;
+    UPDATE p SET "a + 1" = 200 WHERE a = 10;
+    SELECT id, ref FROM c;
+    PRAGMA foreign_key_check;
+    DELETE FROM c WHERE id = 1;
+    INSERT INTO c VALUES (2, 200);
+    DELETE FROM p WHERE a = 10;
+    SELECT count(*) FROM c;
+
+    CREATE TABLE p_self(a INT, "a + 1" INT UNIQUE, pref INT REFERENCES p_self("a + 1") ON DELETE CASCADE);
+    CREATE UNIQUE INDEX u_self_expr ON p_self(a + 1);
+    INSERT INTO p_self VALUES (1, 10, NULL);
+    INSERT INTO p_self VALUES (2, 20, 10);
+    PRAGMA foreign_key_check(p_self);
+    DELETE FROM p_self WHERE a = 1;
+    SELECT count(*) FROM p_self;
+
+    CREATE TABLE mp(a INT, b INT, "b + 1" INT, UNIQUE(a, "b + 1"));
+    CREATE UNIQUE INDEX u_mp_expr ON mp(a, b + 1);
+    CREATE TABLE mc(x INT, y INT, FOREIGN KEY(x, y) REFERENCES mp(a, "b + 1"));
+    INSERT INTO mp VALUES (1, 10, 100);
+    INSERT INTO mc VALUES (1, 100);
+    PRAGMA foreign_key_check(mc);
+    SELECT x, y FROM mc;
+}
+expect {
+    1|200
+    0
+    0
+    1|100
+}
+
+# With both a real UNIQUE constraint and an expression index on (a + 1), a child
+# value matching only the expression (11) must be rejected.
+@cross-check-integrity
+test fk-parent-unique-rejects-expression-value-not-in-column {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(a INT, "a + 1" INT UNIQUE);
+    CREATE UNIQUE INDEX u_expr ON p(a + 1);
+    CREATE TABLE c(ref INT REFERENCES p("a + 1"));
+    INSERT INTO p VALUES (10, 100);
+    INSERT INTO c VALUES (11);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# A UNIQUE expression index alone does not satisfy a foreign-key parent key.
+@cross-check-integrity
+test fk-parent-expression-unique-index-only-mismatch {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(a INT, "a + 1" INT);
+    CREATE UNIQUE INDEX u_expr ON p(a + 1);
+    CREATE TABLE c(ref INT REFERENCES p("a + 1"));
+    INSERT INTO p VALUES (10, 100);
+    INSERT INTO c VALUES (100);
+}
+expect error {
+    foreign key mismatch - "c" referencing "p"
+}
+
+# A UNIQUE index on a virtual generated column remains a valid parent key.
+@cross-check-integrity
+test fk-parent-virtual-generated-column-unique-index {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(a INT, g INT GENERATED ALWAYS AS (a + 1) VIRTUAL);
+    CREATE UNIQUE INDEX u_gen ON p(g);
+    CREATE TABLE c(ref INT REFERENCES p(g) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p(a) VALUES (10);
+    INSERT INTO c VALUES (11);
+    UPDATE p SET a = 20;
+    SELECT ref FROM c;
+    PRAGMA foreign_key_check(c);
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    21
+    0
+}

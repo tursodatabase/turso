@@ -243,3 +243,25 @@ test pragma-foreign-key-check-number-argument {
 expect error {
     no such table: 1
 }
+
+test pragma-foreign-key-check-parent-expression-unique-index-only {
+    CREATE TABLE parent(a, "a + 1");
+    CREATE UNIQUE INDEX parent_expr ON parent(a + 1);
+    CREATE TABLE child(ref REFERENCES parent("a + 1"));
+    PRAGMA foreign_key_check(child);
+}
+expect error {
+    foreign key mismatch - "child" referencing "parent"
+}
+
+test pragma-foreign-key-check-parent-unique-with-expression-index {
+    CREATE TABLE parent(a, "a + 1" UNIQUE);
+    CREATE UNIQUE INDEX parent_expr ON parent(a + 1);
+    CREATE TABLE child(ref REFERENCES parent("a + 1"));
+    INSERT INTO parent VALUES (10, 100);
+    INSERT INTO child VALUES (100), (11);
+    PRAGMA foreign_key_check(child);
+}
+expect {
+    child|2|parent|0
+}

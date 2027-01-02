@@ -4260,6 +4260,9 @@ impl Schema {
                 && r.columns.len() == fk.child_columns.len()
                 && (!r.parent_uses_rowid || r.parent_unique_index.is_none())
                 && (r.parent_uses_rowid || !require_unique || r.parent_unique_index.is_some())
+                && r.parent_unique_index
+                    .as_ref()
+                    .is_none_or(|idx| idx.columns.iter().all(|c| c.expression().is_none()))
         }),
     )]
     fn resolve_fk(
@@ -4421,7 +4424,8 @@ impl Schema {
                 .zip(parent_cols.iter())
                 .zip(columns.iter())
                 .all(|((ic, pc), column)| {
-                    ident::same(self.ident_rules, &ic.name, pc)
+                    ic.expression().is_none()
+                        && ident::same(self.ident_rules, &ic.name, pc)
                         && ic.collation == column.parent.collation
                 })
     }
