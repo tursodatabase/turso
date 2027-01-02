@@ -73,7 +73,10 @@ enum ExistsState {
 
 #[derive(Debug, Clone, Copy)]
 enum SeekState {
-    /// The MvStore head is set. Seek the B-tree next.
+    /// The MvStore head is set, and the B-tree seek did not start. Return the MvStore head
+    /// if it is the only match, else seek the B-tree.
+    LandOnMvcc,
+    /// The MvStore head is set. Seek the B-tree, or continue a seek that waited for I/O.
     SeekBtree,
     /// Both heads are set. Walk them to the first visible row.
     Walk,
@@ -608,6 +611,8 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     tx_shared: Arc<TxSharedState>,
     /// The value of the write counter before the MVCC peek was taken.
     mvcc_peek_tx_writes: u64,
+    /// The value of the rollback counter of the cursor's transaction when the step, edge walk or seek in progress started.
+    move_tx_rollbacks: u64,
     /// The work counters of the statement that opened the cursor.
     /// See [`crate::vdbe::metrics::CursorWork`].
     work: CursorWorkHandle,
@@ -742,6 +747,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             mvcc_peek_epoch: 0,
             tx_shared,
             mvcc_peek_tx_writes: 0,
+            move_tx_rollbacks: 0,
             work: new_cursor_work_handle(),
         })
     }
@@ -1053,6 +1059,26 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         false
     }
 
+    /// Records the rollback counter of the transaction when a step, edge walk or seek starts.
+    fn note_move_started(&mut self) {
+        self.move_tx_rollbacks = self.tx_shared.rollbacks.load(AtomicOrdering::SeqCst);
+    }
+
+    /// Whether a savepoint rollback of the cursor's transaction came after the step, edge
+    /// walk or seek in progress started. The walk can have skipped B-tree rows that a delete
+    /// or update of the transaction hid, and the rollback can make these rows visible again.
+    /// The B-tree head is then past rows that the walk must return, so the move must start
+    /// again. A rollback between two moves needs nothing: a walk skips only rows before the
+    /// row that it returns.
+    fn rolled_back_during_move(&mut self) -> bool {
+        let rollbacks = self.tx_shared.rollbacks.load(AtomicOrdering::SeqCst);
+        if rollbacks == self.move_tx_rollbacks {
+            return false;
+        }
+        self.move_tx_rollbacks = rollbacks;
+        true
+    }
+
     /// Moves the cursor one row in `dir`. This is the body of `next` and `prev`.
     fn step(&mut self, dir: IterationDirection) -> IOResultOr<()> {
         match &self.state {
@@ -1066,6 +1092,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             Some(state) => panic!("invalid state for a step: {state:?}"),
             None => {
                 self.drop_eq_bound_unless_kept();
+                self.note_move_started();
                 match &self.current_pos {
                     CursorPosition::End if dir == IterationDirection::Forwards => {
                         return Ok(IOResult::Done(()));
@@ -1087,6 +1114,15 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 self.state = Some(MvccLazyCursorState::Walk(dir));
                 inject_io_yield!(self, CursorYieldPoint::NextStart);
             }
+        }
+        if self.rolled_back_during_move() {
+            // The step returned no row yet, so it can start again from the current row.
+            self.state = None;
+            if matches!(self.current_pos, CursorPosition::Loaded { .. }) {
+                return self.seek_past_current_row(dir);
+            }
+            self.start_at_edge(dir)?;
+            self.state = Some(MvccLazyCursorState::Walk(dir));
         }
         if self.mvcc_head_is_stale() {
             // The write can come before the step, or while the step waits on IO.
@@ -1113,7 +1149,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Call it only when the seek key matches at most one row: the B-tree then has no other
     /// visible match, so the seek does not read the B-tree. A later step positions the B-tree
     /// past the row.
-    #[spec(requires: self.eq_bound.as_ref().is_some_and(|bound| bound.one_row))]
+    ///
+    /// Call it only before the B-tree seek starts. The B-tree cursor keeps the position of a
+    /// seek that waits for I/O, and its next seek continues from there, also for another key.
+    #[spec(requires: matches!(self.state, Some(MvccLazyCursorState::Seek(SeekState::LandOnMvcc, _)))
+        && self.eq_bound.as_ref().is_some_and(|bound| bound.one_row))]
     fn land_on_visible_mvcc_head(&mut self, dir: IterationDirection) -> Result<bool> {
         let Some(key) = self.walkable_key(&self.dual_peek.mvcc_peek).cloned() else {
             return Ok(false);
@@ -1164,8 +1204,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             // A cursor may be NullRow'd during outer-join unmatched emission.
             // Repositioning to a real row must clear that synthetic NULL state.
             self.set_null_flag(false);
+            self.note_move_started();
             self.start_at_edge(dir)?;
             self.state = Some(MvccLazyCursorState::Walk(dir));
+        } else if self.rolled_back_during_move() {
+            // The walk returned no row yet, so it can start both sources at the edge again.
+            // See `rolled_back_during_move`.
+            self.start_at_edge(dir)?;
         } else if self.mvcc_head_is_stale() {
             // A write of this cursor's own transaction while the walk waited on IO can add
             // an MvStore version of a row that the MvStore iterator already passed. The walk
@@ -2152,6 +2197,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         loop {
             match self.state.clone() {
                 None => {
+                    self.note_move_started();
                     self.reset_dual_peek();
                     self.invalidate_record();
                     // We need to clear the null flag for the table cursor before seeking,
@@ -2161,8 +2207,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
                     let direction = op.iteration_direction();
                     self.position_mvcc_head_at_seek_key(&seek_key, op)?;
-                    self.state = Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction));
+                    self.state = Some(MvccLazyCursorState::Seek(SeekState::LandOnMvcc, direction));
                     inject_io_yield!(self, CursorYieldPoint::SeekStart);
+                }
+                Some(MvccLazyCursorState::Seek(_, direction)) if self.rolled_back_during_move() => {
+                    // The seek returned no row yet, so it can seek both sources again.
+                    // See `rolled_back_during_move`.
+                    self.position_mvcc_head_at_seek_key(&seek_key, op)?;
+                    self.state = Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction));
                 }
                 Some(MvccLazyCursorState::Seek(_, _)) if self.mvcc_head_is_stale() => {
                     // A write of the own transaction came while the seek waited. The seek
@@ -2170,13 +2222,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                     // B-tree head stays: the transaction does not write to the B-tree.
                     self.position_mvcc_head_at_seek_key(&seek_key, op)?;
                 }
-                Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction)) => {
+                Some(MvccLazyCursorState::Seek(SeekState::LandOnMvcc, direction)) => {
                     if self.eq_bound.as_ref().is_some_and(|bound| bound.one_row)
                         && self.land_on_visible_mvcc_head(direction)?
                     {
                         self.state = None;
                         return Ok(IOResult::Done(SeekResult::Found));
                     }
+                    self.state = Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction));
+                }
+                Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction)) => {
                     if self.is_btree_allocated() {
                         let seek_result =
                             return_if_io!(self.btree_cursor_mut().seek(seek_key.clone(), op));

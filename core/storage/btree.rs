@@ -2141,9 +2141,9 @@ impl BTreeCursor {
 
     /// Non-blocking variant of [`BTreeCursor::move_to_root`].
     ///
-    /// Re-entrancy: `seek_state`, `going_upwards`, `stack.clear()` and
-    /// `stack.push(root)` are all idempotent across re-entry — clearing an
-    /// already-cleared stack and pushing the same root yields the same state.
+    /// Re-entrancy: the state resets, `stack.clear()` and `stack.push(root)`
+    /// are all idempotent across re-entry — clearing an already-cleared stack
+    /// and pushing the same root yields the same state.
     /// The disk-read completion (if any) is returned as the `Done` payload for
     /// the caller to yield itself, matching the contract of the legacy
     /// `move_to_root`.
@@ -2151,6 +2151,10 @@ impl BTreeCursor {
     fn move_to_root_nonblock(&mut self) -> IOResultOr<Option<Completion>> {
         self.seek_state = CursorSeekState::Start;
         self.going_upwards = false;
+        // The caller can abandon a `next` or `prev` that waits for I/O and start a new move.
+        // The child page that the old move waited for is not below the new position.
+        self.advance_state = AdvanceState::Start;
+        self.iteration_pending_descent = None;
         tracing::trace!(root_page = self.root_page);
         // The stack still holds the pinned root page from the last descent
         // unless the cursor was invalidated, which clears the stack. Keep it

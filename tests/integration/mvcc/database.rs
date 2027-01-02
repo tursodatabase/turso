@@ -10,6 +10,7 @@ use super::checkpoint::{
 };
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::{generate_simple_string_row, get_record_value, write_synthetic_row};
+use crate::queued_io::QueuedIo;
 use crate::unreliable_io::UnreliableIo;
 use rand::Rng;
 use rand::SeedableRng;
@@ -73,7 +74,8 @@ use turso_core::StatementStatusCounter;
 use turso_core::TransactionMode;
 use turso_core::ValueRef;
 use turso_core::{
-    CheckpointMode, ConnectOpts, Connection, LimboError, SessionRole, StepResult, Value,
+    CheckpointMode, ConnectOpts, Connection, LimboError, OpenOptions, SessionRole, StepResult,
+    Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -7034,6 +7036,627 @@ fn test_open_select_continues_after_a_rollback_and_a_write() {
         "1|a,2|b,3|c"
     );
     assert_eq!(get_rows(conn, "SELECT id FROM t").len(), 4);
+}
+
+/// A scan that stops inside a step, at `point`, must follow a `ROLLBACK TO` of
+/// its own transaction that runs on the same connection during the stop. Rows
+/// 10, 30 and 50 are in the B-tree. The rolled-back rows (5, 20 and 40) are in
+/// MVCC memory only: they are not returned, and the scan does not end early.
+#[test]
+fn test_scan_stopped_inside_step_follows_rollback_to() {
+    for (scan_sql, savepoint_rows, rows_before_stop, point, expected) in [
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "(20,1),(40,1)",
+            1,
+            CursorYieldPoint::AdvanceBtreeForwardProgress,
+            vec![10, 30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k >= 1",
+            "(20,1),(40,1)",
+            1,
+            CursorYieldPoint::AdvanceBtreeForwardProgress,
+            vec![10, 30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1 ORDER BY id DESC",
+            "(20,1),(40,1)",
+            1,
+            CursorYieldPoint::AdvanceBtreeBackwardProgress,
+            vec![50, 30, 10],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k <= 1 ORDER BY k DESC",
+            "(20,1),(40,1)",
+            1,
+            CursorYieldPoint::AdvanceBtreeBackwardProgress,
+            vec![50, 30, 10],
+        ),
+        (
+            "SELECT id FROM t NOT INDEXED ORDER BY id DESC",
+            "(20,1),(40,1)",
+            1,
+            CursorYieldPoint::AdvanceBtreeBackwardProgress,
+            vec![50, 30, 10],
+        ),
+        // The seek of the first step takes row 5 from MVCC memory, then stops.
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "(5,1),(20,1)",
+            0,
+            CursorYieldPoint::SeekStart,
+            vec![10, 30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "(5,1),(20,1)",
+            0,
+            CursorYieldPoint::SeekBtreeProgress,
+            vec![10, 30, 50],
+        ),
+    ] {
+        let db = MvccTestDb::new();
+        let conn = &db.conn;
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)")
+            .unwrap();
+        conn.execute("CREATE INDEX t_k ON t(k)").unwrap();
+        conn.execute("INSERT INTO t VALUES (10,1),(30,1),(50,1)")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        conn.execute(format!("INSERT INTO t VALUES {savepoint_rows}"))
+            .unwrap();
+
+        let mut scan = conn.prepare(scan_sql).unwrap();
+        let mut ids: Vec<i64> = Vec::new();
+        let mut stopped = false;
+        loop {
+            if !stopped && ids.len() == rows_before_stop {
+                conn.set_yield_injector(Some(FixedYieldInjector::new([point.point()])));
+                let result = scan.step().unwrap();
+                conn.set_yield_injector(None);
+                assert!(
+                    matches!(result, StepResult::Yield),
+                    "{scan_sql} {point:?}: {result:?}"
+                );
+                conn.execute("ROLLBACK TO s").unwrap();
+                stopped = true;
+            }
+            match scan.step().unwrap() {
+                StepResult::Row => ids.push(scan.row().unwrap().get::<i64>(0).unwrap()),
+                StepResult::IO => scan.get_pager().io.step().unwrap(),
+                StepResult::Done => break,
+                other => panic!("unexpected step result {other:?}"),
+            }
+        }
+        assert_eq!(ids, expected, "{scan_sql} {point:?}");
+    }
+}
+
+/// Yields at the `hit`-th time a cursor reaches `point`, and never again.
+#[derive(Debug)]
+struct YieldAtHit {
+    point: YieldPoint,
+    hits_left: AtomicU64,
+}
+
+impl YieldAtHit {
+    fn new(point: CursorYieldPoint, hit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            point: point.point(),
+            hits_left: AtomicU64::new(hit),
+        })
+    }
+}
+
+impl YieldInjector for YieldAtHit {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == self.point && self.hits_left.fetch_sub(1, Ordering::Relaxed) == 1
+    }
+}
+
+/// A scan must return a B-tree row whose delete or update a `ROLLBACK TO`
+/// undoes, when the scan skipped the row as hidden before the rollback but has
+/// not returned a row past it. The rollback runs on the same connection, during
+/// a stop of the scan inside a step at the `hit`-th `point`, or between two
+/// steps when `stop` is `None`. Rows 10, 30 and 50 are in the B-tree, and the
+/// transaction inserts row 20 before `SAVEPOINT s`.
+#[test]
+fn test_scan_returns_btree_row_that_rollback_to_restores() {
+    use CursorYieldPoint::*;
+    for (scan_sql, write, rows_before_write, rows_before_stop, stop, expected) in [
+        // The step after row 20 skips 30 and moves to 50, then stops.
+        (
+            "SELECT id FROM t NOT INDEXED",
+            "DELETE FROM t WHERE id = 30",
+            0,
+            2,
+            Some((AdvanceBtreeForwardProgress, 1)),
+            vec![10, 20, 30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "DELETE FROM t WHERE id = 30",
+            0,
+            2,
+            Some((AdvanceBtreeForwardProgress, 1)),
+            vec![10, 20, 30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "UPDATE t SET k = 2 WHERE id = 30",
+            0,
+            2,
+            Some((AdvanceBtreeForwardProgress, 1)),
+            vec![10, 20, 30, 50],
+        ),
+        // The step after row 50 skips 30 and moves to 10, then stops.
+        (
+            "SELECT id FROM t NOT INDEXED ORDER BY id DESC",
+            "DELETE FROM t WHERE id = 30",
+            0,
+            1,
+            Some((AdvanceBtreeBackwardProgress, 2)),
+            vec![50, 30, 20, 10],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1 ORDER BY id DESC",
+            "UPDATE t SET k = 2 WHERE id = 30",
+            0,
+            1,
+            Some((AdvanceBtreeBackwardProgress, 2)),
+            vec![50, 30, 20, 10],
+        ),
+        // The seek of the first step skips the first B-tree match, then stops.
+        (
+            "SELECT id FROM t NOT INDEXED WHERE id > 20",
+            "DELETE FROM t WHERE id = 30",
+            0,
+            0,
+            Some((AdvanceBtreeForwardProgress, 1)),
+            vec![30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "DELETE FROM t WHERE id = 10",
+            0,
+            0,
+            Some((AdvanceBtreeForwardProgress, 1)),
+            vec![10, 20, 30, 50],
+        ),
+        // The rewind or last of the first step skips the first row, then stops.
+        (
+            "SELECT id FROM t NOT INDEXED",
+            "DELETE FROM t WHERE id = 10",
+            0,
+            0,
+            Some((AdvanceBtreeForwardProgress, 2)),
+            vec![10, 20, 30, 50],
+        ),
+        (
+            "SELECT id FROM t NOT INDEXED ORDER BY id DESC",
+            "DELETE FROM t WHERE id = 50",
+            0,
+            0,
+            Some((AdvanceBtreeBackwardProgress, 2)),
+            vec![50, 30, 20, 10],
+        ),
+        // Row 30 is deleted after the scan returns 20. The next step finds
+        // that its B-tree head, 30, is hidden, then stops after it moves on.
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            "DELETE FROM t WHERE id = 30",
+            2,
+            2,
+            Some((AdvanceBtreeForwardProgress, 1)),
+            vec![10, 20, 30, 50],
+        ),
+        // The rollback runs between two steps, before the scan reaches 30.
+        (
+            "SELECT id FROM t NOT INDEXED",
+            "DELETE FROM t WHERE id = 30",
+            0,
+            2,
+            None,
+            vec![10, 20, 30, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1 ORDER BY id DESC",
+            "DELETE FROM t WHERE id = 10",
+            0,
+            3,
+            None,
+            vec![50, 30, 20, 10],
+        ),
+    ] {
+        let db = MvccTestDb::new();
+        let conn = &db.conn;
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)")
+            .unwrap();
+        conn.execute("CREATE INDEX t_k ON t(k)").unwrap();
+        conn.execute("INSERT INTO t VALUES (10,1),(30,1),(50,1)")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (20,1)").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+
+        let mut scan = conn.prepare(scan_sql).unwrap();
+        let mut ids: Vec<i64> = Vec::new();
+        let mut written = false;
+        let mut rolled_back = false;
+        loop {
+            if !written && ids.len() == rows_before_write {
+                conn.execute(write).unwrap();
+                written = true;
+            }
+            if !rolled_back && ids.len() == rows_before_stop {
+                if let Some((point, hit)) = stop {
+                    conn.set_yield_injector(Some(YieldAtHit::new(point, hit)));
+                    let result = scan.step().unwrap();
+                    conn.set_yield_injector(None);
+                    assert!(
+                        matches!(result, StepResult::Yield),
+                        "{scan_sql} {write} {stop:?}: {result:?}"
+                    );
+                }
+                conn.execute("ROLLBACK TO s").unwrap();
+                rolled_back = true;
+            }
+            match scan.step().unwrap() {
+                StepResult::Row => ids.push(scan.row().unwrap().get::<i64>(0).unwrap()),
+                StepResult::IO => scan.get_pager().io.step().unwrap(),
+                StepResult::Done => break,
+                other => panic!("unexpected step result {other:?}"),
+            }
+        }
+        assert!(rolled_back, "{scan_sql} {write} {stop:?}");
+        assert_eq!(ids, expected, "{scan_sql} {write} {stop:?}");
+    }
+}
+
+/// When a scan moves its B-tree side again after a `ROLLBACK TO`, that move
+/// can also skip a hidden row and stop for I/O. A second `ROLLBACK TO` during
+/// this stop must make the scan move its B-tree side once more.
+#[test]
+fn test_scan_follows_rollback_to_during_btree_reposition() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (10,1),(30,1),(50,1)")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (20,1)").unwrap();
+    conn.execute("SAVEPOINT a").unwrap();
+    conn.execute("DELETE FROM t WHERE id = 30").unwrap();
+    conn.execute("SAVEPOINT b").unwrap();
+    conn.execute("DELETE FROM t WHERE id = 50").unwrap();
+
+    let mut scan = conn.prepare("SELECT id FROM t NOT INDEXED").unwrap();
+    let mut ids: Vec<i64> = Vec::new();
+    let mut rolled_back = false;
+    loop {
+        if !rolled_back && ids == [10, 20] {
+            rolled_back = true;
+            // The step after 20 skips 30, which is hidden, moves to 50, then stops.
+            // The rollback restores 50.
+            for savepoint in ["b", "a"] {
+                conn.set_yield_injector(Some(YieldAtHit::new(
+                    CursorYieldPoint::AdvanceBtreeForwardProgress,
+                    1,
+                )));
+                let result = scan.step().unwrap();
+                conn.set_yield_injector(None);
+                assert!(matches!(result, StepResult::Yield), "{result:?}");
+                conn.execute(format!("ROLLBACK TO {savepoint}")).unwrap();
+                // The step then seeks the B-tree side past 20 again. The seek
+                // skips 30, which is still hidden, moves to 50 and stops. The
+                // second rollback restores 30.
+            }
+        }
+        match scan.step().unwrap() {
+            StepResult::Row => ids.push(scan.row().unwrap().get::<i64>(0).unwrap()),
+            StepResult::IO => scan.get_pager().io.step().unwrap(),
+            StepResult::Done => break,
+            other => panic!("unexpected step result {other:?}"),
+        }
+    }
+    assert_eq!(ids, vec![10, 20, 30, 50]);
+}
+
+/// When a scan moves its B-tree side again after a `ROLLBACK TO`, the seek of
+/// that move can stop for I/O. The next step must finish the seek and not use
+/// a B-tree side that has no position. Each B-tree leaf holds few rows, and the
+/// transaction deletes rows 11 to 49. The scan returns 10, then stops while it
+/// skips the deleted rows. During the stop, a `ROLLBACK TO` undoes a write to
+/// another table, and the leaves that the scan skipped leave the page cache.
+/// The seek past row 10 then reads them again.
+#[test]
+fn test_scan_finishes_btree_reposition_that_stops_for_io() {
+    use CursorYieldPoint::*;
+    for (scan_sql, point, expected) in [
+        (
+            "SELECT id FROM t NOT INDEXED WHERE k = 1",
+            AdvanceBtreeForwardProgress,
+            vec![10, 50],
+        ),
+        (
+            "SELECT id FROM t NOT INDEXED WHERE k = 1 ORDER BY id DESC",
+            AdvanceBtreeBackwardProgress,
+            vec![50, 10],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1",
+            AdvanceBtreeForwardProgress,
+            vec![10, 50],
+        ),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1 ORDER BY pad DESC",
+            AdvanceBtreeBackwardProgress,
+            vec![50, 10],
+        ),
+    ] {
+        // `QueuedIo` completes a read only in `io.step()`, so a read of a page
+        // that is not in the page cache stops the step.
+        let io = Arc::new(QueuedIo::new());
+        let db = Database::open(
+            io.clone(),
+            "scan-reposition-io.db",
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX t_k ON t(k, pad)").unwrap();
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        conn.execute(
+            "INSERT INTO t SELECT value, 1, printf('%.3000d', value) \
+             FROM generate_series(10, 50)",
+        )
+        .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DELETE FROM t WHERE id BETWEEN 11 AND 49")
+            .unwrap();
+
+        let mut scan = conn.prepare(scan_sql).unwrap();
+        let mut ids: Vec<i64> = Vec::new();
+        let mut stopped = false;
+        loop {
+            if !stopped && ids.len() == 1 {
+                stopped = true;
+                conn.set_yield_injector(Some(YieldAtHit::new(point, 20)));
+                let result = loop {
+                    match scan.step().unwrap() {
+                        StepResult::IO => io.step().unwrap(),
+                        result => break result,
+                    }
+                };
+                conn.set_yield_injector(None);
+                assert!(
+                    matches!(result, StepResult::Yield),
+                    "{scan_sql}: {result:?}"
+                );
+                conn.execute("SAVEPOINT s").unwrap();
+                conn.execute("INSERT INTO u VALUES (1)").unwrap();
+                conn.execute("ROLLBACK TO s").unwrap();
+                conn.get_pager().test_evict_all_unpinned_clean();
+            }
+            match scan.step().unwrap() {
+                StepResult::Row => ids.push(scan.row().unwrap().get::<i64>(0).unwrap()),
+                StepResult::IO => io.step().unwrap(),
+                StepResult::Done => break,
+                other => panic!("unexpected step result {other:?}"),
+            }
+        }
+        assert_eq!(ids, expected, "{scan_sql}");
+    }
+}
+
+/// A `ROLLBACK TO` can make a scan seek its B-tree side again while the move of
+/// the B-tree cursor to the next leaf waits for the read of that leaf. The scan
+/// must drop this unfinished move and still return every row one time. A second
+/// scan with the same SQL starts the read of the leaf, so the first scan stops
+/// before its B-tree cursor enters the leaf.
+#[test]
+fn test_scan_waiting_for_btree_leaf_follows_rollback_to() {
+    for (scan_sql, first, last) in [
+        ("SELECT id FROM t NOT INDEXED", 10, 50),
+        ("SELECT id FROM t NOT INDEXED ORDER BY id DESC", 50, 10),
+        ("SELECT id FROM t NOT INDEXED WHERE id > 14", 15, 50),
+        (
+            "SELECT id FROM t NOT INDEXED WHERE id < 46 ORDER BY id DESC",
+            45,
+            10,
+        ),
+        ("SELECT id FROM t INDEXED BY t_k WHERE k = 1", 10, 50),
+        (
+            "SELECT id FROM t INDEXED BY t_k WHERE k = 1 ORDER BY pad DESC",
+            50,
+            10,
+        ),
+    ] {
+        // `QueuedIo` completes a read only in `io.step()`.
+        let io = Arc::new(QueuedIo::new());
+        let db = Database::open(
+            io.clone(),
+            "scan-waits-for-leaf.db",
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX t_k ON t(k, pad)").unwrap();
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        // A leaf holds about four rows, and no row has overflow pages.
+        conn.execute(
+            "INSERT INTO t SELECT value, 1, printf('%.900d', value) \
+             FROM generate_series(10, 50)",
+        )
+        .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        conn.execute("INSERT INTO u VALUES (1)").unwrap();
+
+        let next_id = |statement: &mut Statement| loop {
+            match statement.step().unwrap() {
+                StepResult::Row => break Some(statement.row().unwrap().get::<i64>(0).unwrap()),
+                // A scan that waits for a read of the other scan yields.
+                StepResult::IO | StepResult::Yield => io.step().unwrap(),
+                StepResult::Done => break None,
+                other => panic!("{scan_sql}: unexpected step result {other:?}"),
+            }
+        };
+        let mut scan = conn.prepare(scan_sql).unwrap();
+        let mut other_scan = conn.prepare(scan_sql).unwrap();
+        let mut ids = vec![next_id(&mut scan).unwrap()];
+        assert_eq!(next_id(&mut other_scan), Some(first), "{scan_sql}");
+        // Both scans go to the last row of the leaf. The other scan then starts
+        // the read of the next leaf.
+        loop {
+            conn.get_pager().test_evict_all_unpinned_clean();
+            match other_scan.step().unwrap() {
+                StepResult::Row => ids.push(next_id(&mut scan).unwrap()),
+                StepResult::IO => break,
+                other => panic!("{scan_sql}: unexpected step result {other:?}"),
+            }
+        }
+        let result = scan.step().unwrap();
+        assert!(
+            matches!(result, StepResult::Yield),
+            "{scan_sql}: {result:?}"
+        );
+        conn.execute("ROLLBACK TO s").unwrap();
+        while let Some(id) = next_id(&mut scan) {
+            ids.push(id);
+        }
+        let expected: Vec<i64> = if first < last {
+            (first..=last).collect()
+        } else {
+            (last..=first).rev().collect()
+        };
+        assert_eq!(ids, expected, "{scan_sql}");
+    }
+}
+
+/// An equality seek of a join waits for a B-tree page while a statement on the same
+/// connection makes the row of the seek visible in MVCC memory. The seek must not
+/// leave its B-tree seek unfinished: the seek for the next key would continue it and
+/// miss its row. The write runs at each I/O stop of the first seek in turn.
+#[test]
+fn test_join_seek_waiting_for_btree_page_follows_own_write() {
+    let insert_51 = "INSERT INTO t VALUES (51, printf('%.900d', 51))";
+    for join_sql in [
+        "SELECT t.id FROM o CROSS JOIN t WHERE t.id = o.x",
+        "SELECT t.id FROM o CROSS JOIN t INDEXED BY t_u WHERE t.u = o.u",
+    ] {
+        for (before, during) in [
+            (
+                vec![insert_51, "SAVEPOINT s", "DELETE FROM t WHERE id = 51"],
+                "ROLLBACK TO s",
+            ),
+            (vec![], insert_51),
+        ] {
+            let mut stops_in_first_seek = 0;
+            for write_at_stop in 1.. {
+                // `QueuedIo` completes a read only in `io.step()`.
+                let io = Arc::new(QueuedIo::new());
+                let db = Database::open(
+                    io.clone(),
+                    "join-seek-waits-for-page.db",
+                    OpenOptions::new(Arc::new(SqliteDialect)),
+                )
+                .unwrap();
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+                conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+                    .unwrap();
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT)")
+                    .unwrap();
+                conn.execute("CREATE UNIQUE INDEX t_u ON t(u)").unwrap();
+                conn.execute("CREATE TABLE o(n INTEGER PRIMARY KEY, x INTEGER, u TEXT)")
+                    .unwrap();
+                // A leaf holds about four rows, and no row has overflow pages.
+                conn.execute(
+                    "INSERT INTO t SELECT value * 2, printf('%.900d', value * 2)                      FROM generate_series(1, 100)",
+                )
+                .unwrap();
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                conn.execute("BEGIN").unwrap();
+                for (n, x) in [(1, 51), (2, 150), (3, 20), (4, 100)] {
+                    conn.execute(format!(
+                        "INSERT INTO o VALUES ({n}, {x}, printf('%.900d', {x}))"
+                    ))
+                    .unwrap();
+                }
+                for sql in &before {
+                    conn.execute(sql).unwrap();
+                }
+                let mut join = conn.prepare(join_sql).unwrap();
+                conn.get_pager().test_evict_all_unpinned_clean();
+
+                let mut ids: Vec<i64> = Vec::new();
+                let mut stops = 0;
+                let mut wrote_in_first_seek = false;
+                loop {
+                    match join.step().unwrap() {
+                        StepResult::Row => ids.push(join.row().unwrap().get::<i64>(0).unwrap()),
+                        StepResult::IO => {
+                            stops += 1;
+                            if stops == write_at_stop && ids.is_empty() {
+                                wrote_in_first_seek = true;
+                                conn.execute(during).unwrap();
+                            }
+                            io.step().unwrap();
+                        }
+                        StepResult::Done => break,
+                        other => panic!("{join_sql}: unexpected step result {other:?}"),
+                    }
+                }
+                if !wrote_in_first_seek || ids.first() != Some(&51) {
+                    // The seek for 51 ended before this stop.
+                    assert_eq!(ids, vec![150, 20, 100], "{join_sql} {during}");
+                    break;
+                }
+                stops_in_first_seek += 1;
+                assert_eq!(
+                    ids,
+                    vec![51, 150, 20, 100],
+                    "{join_sql} {during} at stop {write_at_stop}"
+                );
+            }
+            // The seek waits at least for an interior page and for a leaf.
+            assert!(
+                stops_in_first_seek >= 2,
+                "{join_sql} {during}: {stops_in_first_seek} stops"
+            );
+        }
+    }
 }
 
 /// Steps `scan_sql` on `conn` and runs `write_sql` on `writer` once the scan has
