@@ -108,6 +108,7 @@ pub const SQLITE_DONE: ffi::c_int = 101; /* sqlite3_step() has finished executin
 
 /* extended error-codes */
 pub const SQLITE_ABORT_ROLLBACK: ffi::c_int = SQLITE_ABORT | (2 << 8);
+#[cfg(test)]
 const SQLITE_BUSY_SNAPSHOT: ffi::c_int = SQLITE_BUSY | (2 << 8);
 
 pub const SQLITE_STATE_OPEN: u8 = 0x76;
@@ -1427,7 +1428,8 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> ffi::c_int {
     let result = stmt_run_to_completion(stmt);
     if let Err(err) = stmt.stmt.reset() {
         if result == SQLITE_OK {
-            return handle_limbo_err(err, std::ptr::null_mut());
+            let mut db_inner = stmt.db.inner.lock().unwrap();
+            return set_db_err(&mut db_inner, err);
         }
     }
     stmt.prev_search_count = 0;
@@ -3811,19 +3813,12 @@ fn limbo_err_code(err: &LimboError) -> i32 {
         // The snapshot of the transaction is too old for its writes. A
         // ReadWriteConflict has also rolled the transaction back, which
         // sqlite3_get_autocommit shows.
-        LimboError::BusySnapshot | LimboError::ReadWriteConflict { .. } => SQLITE_BUSY_SNAPSHOT,
+        LimboError::BusySnapshot | LimboError::ReadWriteConflict { .. } => {
+            err.sqlite_extended_result_code()
+        }
         LimboError::SchemaUpdated | LimboError::SchemaConflict => SQLITE_SCHEMA,
         _ => SQLITE_ERROR,
     }
-}
-
-fn handle_limbo_err(err: LimboError, container: *mut *mut ffi::c_char) -> i32 {
-    let code = limbo_err_code(&err);
-    if !container.is_null() {
-        let err_msg = format!("{err}");
-        unsafe { *container = CString::new(err_msg).unwrap().into_raw() };
-    }
-    code
 }
 
 /// Store a LimboError on the database handle, returning the SQLite error code.
