@@ -34,6 +34,7 @@ A view is a virtual table defined by a SELECT statement. It does not store data 
 - Views are read-only. INSERT, UPDATE, and DELETE on a view are not supported unless an INSTEAD OF trigger is defined on the view.
 - The SELECT statement is stored in the `sqlite_schema` table and parsed each time the view is referenced.
 - If a table referenced by the view is dropped or altered in an incompatible way, queries against the view produce an error.
+- As in SQLite, CREATE VIEW does not check the joins of the view. A view whose NATURAL join finds two columns of one name, or whose `USING` column a table does not have, is created, and a database that has such a view opens. Only a query against the view produces the error.
 
 ## Examples
 

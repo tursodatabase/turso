@@ -952,3 +952,44 @@ fn create_database_with_sqlite(
     rusqlite::Connection::open(&db_path)?.execute_batch(sql)?;
     Ok((tmp_dir, db_path))
 }
+
+/// As in SQLite, a view that cannot be read does not stop the open: only a
+/// statement that reads the view fails. SQLite makes such views, as with a
+/// NATURAL join that finds two columns of one name, or a USING column that a
+/// table does not have. Before, the open of such a file failed, so no
+/// statement could run, not even DROP VIEW.
+#[test]
+fn view_that_cannot_be_read_does_not_stop_the_open_of_a_sqlite_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_that_cannot_be_read.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t1(a);
+             CREATE TABLE t2(a);
+             CREATE TABLE t3(a);
+             CREATE TABLE t4(b);
+             CREATE VIEW v AS SELECT * FROM t1, t2 NATURAL FULL JOIN t3;
+             CREATE VIEW u AS SELECT * FROM t1 JOIN t4 USING (b);",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT 7");
+    assert_eq!(rows, vec![(7,)]);
+    for (view, error) in [
+        ("v", "ambiguous reference to a in USING()"),
+        (
+            "u",
+            "cannot join using column b - column not present in both tables",
+        ),
+    ] {
+        let Err(actual) = conn.execute(format!("SELECT * FROM {view}")) else {
+            panic!("SELECT * FROM {view} must fail");
+        };
+        assert!(actual.to_string().contains(error), "{view}: {actual}");
+        conn.execute(format!("DROP VIEW {view}")).unwrap();
+    }
+}
