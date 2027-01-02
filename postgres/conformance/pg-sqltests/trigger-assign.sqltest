@@ -109,6 +109,23 @@ expect {
     3|8
 }
 
+# An INSERT with a query runs the trigger for each row of the query. Each row
+# starts from the DEFAULT, not from the row that the trigger made before it.
+test insert-select-reads-assignment {
+    CREATE TABLE source (a int);
+    INSERT INTO source VALUES (1), (2), (3);
+    CREATE TABLE t (a int, b int DEFAULT 5);
+    CREATE FUNCTION add_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b + NEW.a * 100; RETURN NEW; END $$;
+    CREATE TRIGGER t_add_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_a();
+    INSERT INTO t (a) SELECT a FROM source;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|105
+    2|205
+    3|305
+}
+
 test returning-reads-assignment {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -1565,6 +1582,95 @@ test fk-action-trigger-reads-without-row-security {
 expect {
     2|2
     11|1
+}
+
+# A foreign key checks the key that a trigger sets in the child row.
+test update-foreign-key-reads-assignment {
+    CREATE TABLE parent (k int UNIQUE);
+    CREATE TABLE child (k int REFERENCES parent (k), n int);
+    INSERT INTO parent VALUES (10), (20);
+    INSERT INTO child VALUES (10, 0);
+    CREATE FUNCTION set_k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.k := NEW.n; RETURN NEW; END $$;
+    CREATE TRIGGER child_set_k BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION set_k();
+    UPDATE child SET n = 20;
+    SELECT k, n FROM child;
+}
+expect {
+    20|20
+}
+
+test update-foreign-key-refuses-assignment {
+    CREATE TABLE parent (k int UNIQUE);
+    CREATE TABLE child (k int REFERENCES parent (k), n int);
+    INSERT INTO parent VALUES (10), (20);
+    INSERT INTO child VALUES (10, 0);
+    CREATE FUNCTION set_k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.k := NEW.n; RETURN NEW; END $$;
+    CREATE TRIGGER child_set_k BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION set_k();
+    UPDATE child SET n = 30;
+}
+@sqlstate 23503
+expect error {
+}
+
+# ON UPDATE CASCADE gives the child rows the key that a trigger sets in the
+# parent row.
+test update-cascade-reads-assignment {
+    CREATE TABLE parent (k int UNIQUE, n int);
+    CREATE TABLE child (k int REFERENCES parent (k) ON UPDATE CASCADE);
+    INSERT INTO parent VALUES (10, 0);
+    INSERT INTO child VALUES (10);
+    CREATE FUNCTION set_k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.k := NEW.n; RETURN NEW; END $$;
+    CREATE TRIGGER parent_set_k BEFORE UPDATE ON parent FOR EACH ROW EXECUTE FUNCTION set_k();
+    UPDATE parent SET n = 100;
+    SELECT k FROM parent;
+    SELECT k FROM child;
+}
+expect {
+    100
+    100
+}
+
+test upsert-foreign-key-reads-assignment {
+    CREATE TABLE parent (k int UNIQUE);
+    CREATE TABLE child (id int PRIMARY KEY, k int REFERENCES parent (k), n int);
+    INSERT INTO parent VALUES (10), (20);
+    INSERT INTO child VALUES (1, 10, 0);
+    CREATE FUNCTION set_k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.k := NEW.n; RETURN NEW; END $$;
+    CREATE TRIGGER child_set_k BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION set_k();
+    INSERT INTO child VALUES (1, 10, 20) ON CONFLICT (id) DO UPDATE SET n = excluded.n;
+    SELECT k, n FROM child;
+}
+expect {
+    20|20
+}
+
+test upsert-foreign-key-refuses-assignment {
+    CREATE TABLE parent (k int UNIQUE);
+    CREATE TABLE child (id int PRIMARY KEY, k int REFERENCES parent (k), n int);
+    INSERT INTO parent VALUES (10), (20);
+    INSERT INTO child VALUES (1, 10, 0);
+    CREATE FUNCTION set_k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.k := NEW.n; RETURN NEW; END $$;
+    CREATE TRIGGER child_set_k BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION set_k();
+    INSERT INTO child VALUES (1, 10, 30) ON CONFLICT (id) DO UPDATE SET n = excluded.n;
+}
+@sqlstate 23503
+expect error {
+}
+
+test upsert-cascade-reads-assignment {
+    CREATE TABLE parent (id int PRIMARY KEY, k int UNIQUE, n int);
+    CREATE TABLE child (k int REFERENCES parent (k) ON UPDATE CASCADE);
+    INSERT INTO parent VALUES (1, 10, 0);
+    INSERT INTO child VALUES (10);
+    CREATE FUNCTION set_k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.k := NEW.n; RETURN NEW; END $$;
+    CREATE TRIGGER parent_set_k BEFORE UPDATE ON parent FOR EACH ROW EXECUTE FUNCTION set_k();
+    INSERT INTO parent VALUES (1, 99, 100) ON CONFLICT (id) DO UPDATE SET n = excluded.n;
+    SELECT k FROM parent;
+    SELECT k FROM child;
+}
+expect {
+    100
+    100
 }
 
 # A trigger is not a relation, so its name does not give 42P07.

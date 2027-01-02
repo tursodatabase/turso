@@ -3,7 +3,9 @@
 //! the row count of a statement. The SQL behavior that PostgreSQL shares is in
 //! `plpgsql/triggers.sqltest`.
 
-use crate::common::TempDatabase;
+use super::descriptions::integrity_check;
+use super::functions::sqlstate_of;
+use crate::common::{query_output_texts, TempDatabase};
 use std::io::Write;
 use turso_core::Value;
 use turso_pg::PgConnection;
@@ -18,6 +20,28 @@ fn trigger_rows(conn: &PgConnection) -> Vec<Vec<Value>> {
         conn,
         "SELECT tgname, tgnargs FROM pg_trigger ORDER BY tgname",
     )
+}
+
+/// The rows of `sql` as a client receives them, each row as its values
+/// joined with `|`. NULL is empty.
+fn rows(conn: &PgConnection, sql: &str) -> Vec<String> {
+    query_output_texts(conn, sql)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(Option::unwrap_or_default)
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// Runs each statement of `sql`.
+fn execute_all(conn: &PgConnection, sql: &[&str]) {
+    for sql in sql {
+        conn.execute(*sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
 }
 
 /// The number of rows that `sql` changes, which PostgreSQL gives in the
@@ -396,4 +420,95 @@ fn a_replaced_trigger_function_changes_the_trigger_on_another_connection() {
         query(&reader, "SELECT a FROM t ORDER BY a"),
         [[Value::from_i64(2)], [Value::from_i64(3)]]
     );
+}
+
+/// A BEFORE UPDATE trigger sets a column that SET does not change, and a
+/// column that SET changes, from OLD and NEW. The UPDATE changes the indexes
+/// of these columns, and checks their UNIQUE constraint. The test is in Rust
+/// because it checks the indexes with `PRAGMA integrity_check`, which
+/// PostgreSQL does not have.
+#[turso_macros::test(mvcc)]
+fn an_update_trigger_changes_the_indexes_of_the_columns_that_it_sets(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    execute_all(
+        &conn,
+        &[
+            "CREATE TABLE t (a int, b int, c text)",
+            "CREATE INDEX t_b ON t (b)",
+            "CREATE UNIQUE INDEX t_c ON t (c)",
+            "INSERT INTO t VALUES (1, 0, 'x'), (2, 0, 'y')",
+            "CREATE FUNCTION set_b_and_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             NEW.b := NEW.a * 10; NEW.c := OLD.c || NEW.c; RETURN NEW; END $$",
+            "CREATE TRIGGER t_set BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b_and_c()",
+            "UPDATE t SET a = a + 1, c = 'z'",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, "SELECT a, b, c FROM t ORDER BY a"),
+        ["2|20|xz", "3|30|yz"]
+    );
+    assert_eq!(rows(&conn, "SELECT a FROM t WHERE b = 30"), ["3"]);
+    assert_eq!(rows(&conn, "SELECT a FROM t WHERE c = 'xz'"), ["2"]);
+    assert_eq!(rows(&conn, "SELECT count(*) FROM t WHERE b = 0"), ["0"]);
+    assert_eq!(integrity_check(&conn), ["ok"]);
+
+    conn.execute(
+        "CREATE OR REPLACE FUNCTION set_b_and_c() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.c := 'same'; RETURN NEW; END $$",
+    )
+    .unwrap();
+    assert_eq!(sqlstate_of(&conn, "UPDATE t SET a = a + 1"), "23505");
+    assert_eq!(
+        rows(&conn, "SELECT a, b, c FROM t ORDER BY a"),
+        ["2|20|xz", "3|30|yz"]
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+/// The DO UPDATE of an upsert runs the BEFORE UPDATE triggers. A trigger sets
+/// a SET column and a column that SET does not change. The statement changes
+/// the index, and checks the constraints of the row that the trigger makes,
+/// not of the SET values. The test is in Rust because it checks the index
+/// with `PRAGMA integrity_check`, which PostgreSQL does not have.
+#[turso_macros::test(mvcc)]
+fn an_upsert_runs_the_update_trigger_that_sets_columns(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    let upsert = "INSERT INTO t VALUES (1, 'z', 5, 0) ON CONFLICT (a) DO UPDATE SET b = 'z'";
+    let set = |body: &str| {
+        conn.execute(format!(
+            "CREATE OR REPLACE FUNCTION set_row() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN {body} RETURN NEW; END $$"
+        ))
+        .unwrap();
+    };
+    execute_all(
+        &conn,
+        &[
+            "CREATE TABLE t (a int PRIMARY KEY, b text, c int NOT NULL, d int CHECK (d >= 0))",
+            "CREATE INDEX t_c ON t (c)",
+            "INSERT INTO t VALUES (1, 'x', 0, 0)",
+            "CREATE FUNCTION set_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             NEW.b := NEW.b || '!'; NEW.c := NEW.a * 10; RETURN NEW; END $$",
+            "CREATE TRIGGER t_set BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_row()",
+            "INSERT INTO t VALUES (1, 'y', 5, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b",
+        ],
+    );
+    assert_eq!(rows(&conn, "SELECT a, b, c, d FROM t"), ["1|y!|10|0"]);
+    assert_eq!(rows(&conn, "SELECT a FROM t WHERE c = 10"), ["1"]);
+    assert_eq!(integrity_check(&conn), ["ok"]);
+
+    set("NEW.c := NULL;");
+    assert_eq!(sqlstate_of(&conn, upsert), "23502");
+    set("NEW.d := -1;");
+    assert_eq!(sqlstate_of(&conn, upsert), "23514");
+    assert_eq!(rows(&conn, "SELECT a, b, c, d FROM t"), ["1|y!|10|0"]);
+
+    set("NEW.c := 20; NEW.d := 3;");
+    conn.execute(
+        "INSERT INTO t VALUES (1, 'z', 5, 0) ON CONFLICT (a) DO UPDATE SET c = NULL, d = -1",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b, c, d FROM t"), ["1|y!|20|3"]);
+    assert_eq!(rows(&conn, "SELECT a FROM t WHERE c = 20"), ["1"]);
+    assert_eq!(integrity_check(&conn), ["ok"]);
 }
