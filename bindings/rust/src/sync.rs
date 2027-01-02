@@ -3131,6 +3131,268 @@ mod tests {
         );
     }
 
+    /// Pull test: local and remote drop the same column, then local pulls.
+    /// Local replays its own DROP COLUMN after the remote changes, so the
+    /// replay must skip a column that the table no longer has.
+    #[tokio::test]
+    async fn test_sync_pull_drop_column_that_remote_dropped() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(x TEXT PRIMARY KEY, y TEXT, b TEXT)")
+            .await
+            .unwrap();
+
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+
+        server.db_sql("ALTER TABLE t DROP COLUMN b").await.unwrap();
+        conn.execute("ALTER TABLE t DROP COLUMN b", ())
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO t(x, y) VALUES ('b', 'beta')", ())
+            .await
+            .unwrap();
+
+        db.pull().await.unwrap();
+        let mut rows = conn
+            .query("SELECT name FROM pragma_table_info('t') ORDER BY cid", ())
+            .await
+            .unwrap();
+        let mut columns = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            columns.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(columns, vec!["x".to_string(), "y".to_string()]);
+        let mut rows = conn.query("SELECT x, y FROM t", ()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "b");
+        assert_eq!(row.get::<String>(1).unwrap(), "beta");
+        assert!(rows.next().await.unwrap().is_none());
+
+        db.push().await.unwrap();
+        assert_eq!(
+            server.db_sql("SELECT x, y FROM t").await.unwrap(),
+            vec![vec![
+                Value::Text("b".to_string()),
+                Value::Text("beta".to_string())
+            ]]
+        );
+    }
+
+    /// Push test: local drops a table, an index or a column, and the remote
+    /// either still has it or already dropped it (e.g. another client pushed
+    /// the same migration first). The push must succeed, the object must be
+    /// gone from the remote, and the other changes must reach the remote.
+    #[tokio::test]
+    async fn test_sync_push_drop_idempotent() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let cases = [
+            (
+                "CREATE TABLE old(v TEXT)",
+                "DROP TABLE old",
+                "SELECT 1 FROM sqlite_schema WHERE name = 'old'",
+            ),
+            (
+                "CREATE INDEX t_y ON t(y)",
+                "DROP INDEX t_y",
+                "SELECT 1 FROM sqlite_schema WHERE name = 't_y'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN z TEXT",
+                "ALTER TABLE t DROP COLUMN z",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'z'",
+            ),
+            // these names also refer to the rowid of t
+            (
+                "ALTER TABLE t ADD COLUMN rowid TEXT",
+                "ALTER TABLE t DROP COLUMN rowid",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'rowid'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN OID TEXT",
+                "ALTER TABLE t DROP COLUMN OID",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'OID'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN _rowid_ TEXT",
+                "ALTER TABLE t DROP COLUMN _rowid_",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = '_rowid_'",
+            ),
+        ];
+        for (create, drop, find_dropped) in cases {
+            for remote_drops_first in [false, true] {
+                let server = TursoServer::new().await.unwrap();
+                server
+                    .db_sql("CREATE TABLE t(x TEXT PRIMARY KEY, y TEXT)")
+                    .await
+                    .unwrap();
+                server.db_sql(create).await.unwrap();
+
+                let db = crate::sync::Builder::new_remote(":memory:")
+                    .with_remote_url(server.db_url())
+                    .build()
+                    .await
+                    .unwrap();
+                let conn = db.connect().await.unwrap();
+
+                if remote_drops_first {
+                    server.db_sql(drop).await.unwrap();
+                }
+                conn.execute(drop, ()).await.unwrap();
+                conn.execute("INSERT INTO t(x, y) VALUES ('b', 'beta')", ())
+                    .await
+                    .unwrap();
+
+                let result = db.push().await;
+                assert!(
+                    result.is_ok(),
+                    "{drop} (remote_drops_first={remote_drops_first}): push failed: {result:?}"
+                );
+                assert_eq!(
+                    server.db_sql(find_dropped).await.unwrap(),
+                    Vec::<Vec<Value>>::new(),
+                    "{drop} (remote_drops_first={remote_drops_first})"
+                );
+                assert_eq!(
+                    server.db_sql("SELECT x, y FROM t").await.unwrap(),
+                    vec![vec![
+                        Value::Text("b".to_string()),
+                        Value::Text("beta".to_string())
+                    ]],
+                    "{drop} (remote_drops_first={remote_drops_first})"
+                );
+            }
+        }
+    }
+
+    /// Push test: a step fails before a DROP COLUMN that the remote already ran.
+    /// The push skips the DROP COLUMN, but must not commit the steps after it.
+    #[tokio::test]
+    async fn test_sync_push_skipped_drop_column_does_not_hide_error() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(x TEXT PRIMARY KEY, z TEXT)")
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+
+        server.db_sql("ALTER TABLE t DROP COLUMN z").await.unwrap();
+        server
+            .db_sql("INSERT INTO t VALUES ('remote')")
+            .await
+            .unwrap();
+        // the remote rejects this statement because its table has a row
+        conn.execute("ALTER TABLE t ADD COLUMN n TEXT NOT NULL", ())
+            .await
+            .unwrap();
+        conn.execute("ALTER TABLE t DROP COLUMN z", ())
+            .await
+            .unwrap();
+        conn.execute("CREATE TABLE later(v TEXT)", ())
+            .await
+            .unwrap();
+
+        // the second push fails too, because the remote did not record the change
+        // id of the first one
+        for _ in 0..2 {
+            let err = db.push().await.unwrap_err().to_string();
+            assert!(err.contains("Cannot add a NOT NULL column"), "{err}");
+            assert_eq!(
+                server
+                    .db_sql("SELECT 1 FROM sqlite_schema WHERE name = 'later'")
+                    .await
+                    .unwrap(),
+                Vec::<Vec<Value>>::new()
+            );
+        }
+    }
+
+    /// Local and remote run migrations that share a DROP. The push, with or
+    /// without a pull before it, must skip each DROP that has no object left, and
+    /// the other changes must reach the remote.
+    #[tokio::test]
+    async fn test_sync_migration_with_drop_that_remote_ran() {
+        let _ = tracing_subscriber::fmt::try_init();
+        const DROP_COLUMN: &str = "ALTER TABLE t DROP COLUMN b";
+        const ADD_COLUMN: &str = "ALTER TABLE t ADD COLUMN z TEXT";
+        const DROP_TABLE: &str = "DROP TABLE t";
+        const CREATE_TABLE: &str = "CREATE TABLE t2(id INTEGER, a TEXT, b TEXT)";
+        let cases: [(&[&str], &[&str]); 7] = [
+            (&[DROP_COLUMN, ADD_COLUMN], &[DROP_COLUMN, ADD_COLUMN]),
+            (&[DROP_COLUMN], &[DROP_COLUMN, ADD_COLUMN]),
+            (&[DROP_COLUMN, DROP_TABLE], &[DROP_COLUMN, DROP_TABLE]),
+            (&[DROP_COLUMN, DROP_TABLE], &[DROP_COLUMN]),
+            (&[DROP_COLUMN], &[DROP_COLUMN, DROP_TABLE]),
+            (&[DROP_TABLE, CREATE_TABLE], &[DROP_TABLE, CREATE_TABLE]),
+            (&[DROP_TABLE], &[DROP_TABLE, CREATE_TABLE]),
+        ];
+        for (local, remote) in cases {
+            for (mvcc, pulls) in [(false, 0), (false, 2), (true, 0), (true, 2)] {
+                let context = format!("local={local:?}, remote={remote:?}, mvcc={mvcc}, {pulls}");
+                let server = TursoServer::new().await.unwrap();
+                if mvcc {
+                    server.db_sql("PRAGMA journal_mode = 'mvcc'").await.unwrap();
+                }
+                for sql in [
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)",
+                    "CREATE TABLE log(v TEXT)",
+                ] {
+                    server.db_sql(sql).await.unwrap();
+                }
+                let db = crate::sync::Builder::new_remote(":memory:")
+                    .with_remote_url(server.db_url())
+                    .build()
+                    .await
+                    .unwrap();
+                let conn = db.connect().await.unwrap();
+                for sql in local {
+                    conn.execute(sql, ()).await.unwrap();
+                }
+                conn.execute("INSERT INTO log VALUES ('b')", ())
+                    .await
+                    .unwrap();
+                for sql in remote {
+                    server.db_sql(sql).await.unwrap();
+                }
+
+                for i in 0..pulls {
+                    // a new remote change makes each pull replay the local changes
+                    server
+                        .db_sql(&format!("CREATE TABLE fresh{i}(v TEXT)"))
+                        .await
+                        .unwrap();
+                    db.pull().await.expect(&context);
+                }
+                db.push().await.expect(&context);
+                db.pull().await.expect(&context);
+                assert_eq!(
+                    server.db_sql("SELECT v FROM log").await.unwrap(),
+                    vec![vec![Value::Text("b".to_string())]],
+                    "{context}"
+                );
+                assert_eq!(
+                    server
+                        .db_sql("SELECT 1 FROM pragma_table_info('t') WHERE name = 'b'")
+                        .await
+                        .unwrap(),
+                    Vec::<Vec<Value>>::new(),
+                    "{context}"
+                );
+            }
+        }
+    }
+
     /// Read-only consumer: pull + checkpoint loop with concurrent readers must
     /// not panic with `frame_count must be not less than frame_watermark` when
     /// a checkpoint backfills every frame and the next write tx restarts the
