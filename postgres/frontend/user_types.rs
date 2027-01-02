@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::EnumType;
-use crate::typing::{Oid, TyperState};
+use crate::typing::{Builtins, Catalog, Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{Schema, Table};
@@ -1925,9 +1925,7 @@ fn emit_drop_types(
                 None,
             ));
         }
-        if let FoundType::User(stored) = ty {
-            check_owner(ctx.connection, ctx.schema, state, stored)?;
-        }
+        check_owner(ctx.connection, ctx.schema, state, &ty)?;
         found.push(ty);
     }
     let named: Vec<Address> = found
@@ -2262,7 +2260,7 @@ fn find_enum_to_alter<'a>(
         FoundType::User(stored) if stored.typtype != 'e' => return not_an_enum(stored.oid),
         FoundType::User(stored) => stored,
     };
-    check_owner(ctx.connection, ctx.schema, state, stored)?;
+    check_owner(ctx.connection, ctx.schema, state, &FoundType::User(stored))?;
     Ok(stored)
 }
 
@@ -2482,24 +2480,42 @@ pub(crate) fn format_type(
     format_type_be(&typer, oid).map_err(|error| LimboError::InternalError(error.to_string()))
 }
 
-/// Fails when the current role does not own the type.
+/// Fails when the current role does not own the type. The message names the element type
+/// of an array type (`aclcheck_error_type`).
 fn check_owner(
     conn: &Connection,
     schema: &Schema,
     state: &SchemaState,
-    stored: &StoredType,
+    found: &FoundType<'_>,
 ) -> turso_core::Result<()> {
-    if conn.current_role_is_superuser()
-        || crate::roles::schema_roles(schema)
-            .has_privileges_of(conn.current_role(), type_owner(stored))
-    {
+    if conn.current_role_is_superuser() {
         return Ok(());
     }
+    let reported = match found {
+        FoundType::User(stored) => {
+            if crate::roles::schema_roles(schema)
+                .has_privileges_of(conn.current_role(), type_owner(stored))
+            {
+                return Ok(());
+            }
+            if is_array_of_its_element(state, stored) {
+                stored.typelem
+            } else {
+                stored.oid
+            }
+        }
+        // The bootstrap superuser owns every built-in type.
+        FoundType::Builtin(oid) => Builtins
+            .type_by_oid(*oid)
+            .and_then(|found| Builtins.type_by_oid(found.typelem))
+            .filter(|element| element.typarray == *oid)
+            .map_or(*oid, |element| element.oid),
+    };
     Err(sqlstate_error(
         ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!(
             "must be owner of type {}",
-            format_type(conn, state, stored.oid)?
+            format_type(conn, state, reported)?
         ),
         None,
     ))

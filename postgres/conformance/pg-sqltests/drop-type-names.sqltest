@@ -225,3 +225,35 @@ test drop-type-cascade-of-an-enum-before-the-array-of-a-domain-over-it {
 expect {
     0
 }
+
+# The owner is checked before the dependencies, and the message names the element type.
+test drop-type-of-the-array-of-another-owners-type {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE ROLE reader_of_dropped_array_type;
+    SET ROLE reader_of_dropped_array_type;
+    DROP TYPE mood[];
+}
+@sqlstate 42501
+expect error {
+    must be owner of type mood
+}
+
+test drop-type-of-a-built-in-type-as-another-role {
+    CREATE ROLE reader_of_dropped_builtin_type;
+    SET ROLE reader_of_dropped_builtin_type;
+    DROP TYPE IF EXISTS int4;
+}
+@sqlstate 42501
+expect error {
+    must be owner of type integer
+}
+
+test drop-type-of-the-array-of-a-built-in-type-as-another-role {
+    CREATE ROLE reader_of_dropped_builtin_array;
+    SET ROLE reader_of_dropped_builtin_array;
+    DROP TYPE int4[];
+}
+@sqlstate 42501
+expect error {
+    must be owner of type integer
+}
