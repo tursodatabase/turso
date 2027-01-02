@@ -14,7 +14,7 @@ use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::translate::stored_names::statement_with_call_schemas;
 use crate::types::StrictType;
-use crate::{turso_assert, turso_assert_eq, turso_assert_ne};
+use crate::{turso_assert, turso_assert_eq};
 use compact_str::CompactString;
 
 use super::{
@@ -592,9 +592,9 @@ pub(super) fn translate_alter_table(
         ast::AlterTableBody::DropColumn(column_name) => {
             let column_name = column_name.as_str();
 
-            // Tables always have at least one column.
-            turso_assert_ne!(btree.columns().len(), 0);
-
+            // A PostgreSQL table can have no columns at all, so the lookup comes
+            // before every check that counts the columns: on such a table it
+            // reports the missing column.
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
                 LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
@@ -632,10 +632,6 @@ pub(super) fn translate_alter_table(
                 })
             };
 
-            if btree.columns().len() == 1 {
-                return Err(refuse_drop(DropOfColumnReason::OnlyColumn));
-            }
-
             // Column cannot be dropped if:
             // - The column is a PRIMARY KEY or part of one.
             // - The column has a UNIQUE constraint.
@@ -652,13 +648,22 @@ pub(super) fn translate_alter_table(
                 return Err(refuse_drop(DropOfColumnReason::PrimaryKey));
             }
 
-            if column.unique()
-                || btree.unique_sets.iter().any(|set| {
-                    set.columns.iter().any(|c| {
-                        c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
-                    })
+            if column.unique() {
+                return Err(refuse_drop(DropOfColumnReason::Unique));
+            }
+
+            // SQLite refuses a column with its own PRIMARY KEY or UNIQUE before it
+            // checks that another column would remain, and a column named in a
+            // UNIQUE table constraint after.
+            if btree.columns().len() == 1 {
+                return Err(refuse_drop(DropOfColumnReason::OnlyColumn));
+            }
+
+            if btree.unique_sets.iter().any(|set| {
+                set.columns.iter().any(|c| {
+                    c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
                 })
-            {
+            }) {
                 return Err(refuse_drop(DropOfColumnReason::Unique));
             }
 

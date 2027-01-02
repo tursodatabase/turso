@@ -599,6 +599,50 @@ expect error {
     no such column: "b"
 }
 
+test alter-table-drop-only-column-is-refused {
+    CREATE TABLE t (a);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop column "a": no other columns exist
+}
+
+# SQLite refuses a column with its own PRIMARY KEY or UNIQUE before it checks
+# that another column would remain, and a column named in a UNIQUE table
+# constraint after. SQLite and Turso word the PRIMARY KEY and UNIQUE refusals
+# differently, so the patterns match both.
+test alter-table-drop-only-column-that-is-primary-key {
+    CREATE TABLE t (a PRIMARY KEY);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop .*PRIMARY KEY
+}
+
+test alter-table-drop-only-column-in-a-table-primary-key {
+    CREATE TABLE t (a, PRIMARY KEY (a));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop .*PRIMARY KEY
+}
+
+test alter-table-drop-only-column-that-is-unique {
+    CREATE TABLE t (a UNIQUE);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop .*UNIQUE
+}
+
+test alter-table-drop-only-column-named-in-table-unique {
+    CREATE TABLE t (a, UNIQUE (a));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop column "a": no other columns exist
+}
+
 @cross-check-integrity
 test alter-table-drop-column-special-name {
     CREATE TABLE t (a, b, "c c");
