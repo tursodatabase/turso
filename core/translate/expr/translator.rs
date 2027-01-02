@@ -803,12 +803,34 @@ fn translate_case_expr(
         }
         None => None,
     };
+    if let Some((base_expr, base_reg)) = base.as_ref() {
+        if case_arms_are_hash_lookup_eligible(
+            referenced_tables,
+            base_expr,
+            when_then_pairs,
+            else_expr.as_deref(),
+            resolver,
+        ) {
+            return translate_case_hash_lookup(
+                program,
+                referenced_tables,
+                base_expr,
+                *base_reg,
+                when_then_pairs,
+                else_expr.as_deref(),
+                target_register,
+                resolver,
+                return_label,
+            );
+        }
+    }
     for (when_expr, then_expr) in when_then_pairs {
         match base {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
             Some((base_expr, base_reg)) => {
                 // As in SQLite, a constant is computed one time and not for each row.
-                let when_reg = resolve_expr(program, referenced_tables, when_expr, resolver)?;
+                let when_reg =
+                    resolve_expr(program, referenced_tables, when_expr.as_ref(), resolver)?;
                 program.emit_insn(Insn::Ne {
                     lhs: base_reg,
                     rhs: when_reg,
@@ -823,7 +845,7 @@ fn translate_case_expr(
                     ),
                     collation: comparison_collation(
                         base_expr,
-                        when_expr,
+                        when_expr.as_ref(),
                         &ExprContext::new(referenced_tables, resolver),
                     )?,
                 });
@@ -833,7 +855,7 @@ fn translate_case_expr(
                 translate_jump_if_not_true(
                     program,
                     referenced_tables,
-                    when_expr,
+                    when_expr.as_ref(),
                     ConditionKind::Operand,
                     next_case_label,
                     resolver,
@@ -844,7 +866,7 @@ fn translate_case_expr(
         translate_expr_no_constant_opt(
             program,
             referenced_tables,
-            then_expr,
+            then_expr.as_ref(),
             target_register,
             resolver,
             NoConstantOptReason::RegisterReuse,
@@ -876,6 +898,268 @@ fn translate_case_expr(
             });
         }
     };
+    program.preassign_label_to_next_insn(return_label);
+    Ok(target_register)
+}
+
+/// Whether every arm of a `CASE base WHEN ...` is an integer constant, so the
+/// arms can be built into an ephemeral lookup index.
+fn case_arm_is_integer_constant(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Parameter(_) => true,
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => text.parse::<i64>().is_ok(),
+        ast::Expr::Literal(ast::Literal::Null) => true,
+        ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
+            matches!(inner.as_ref(), ast::Expr::Literal(ast::Literal::Numeric(text)) if text.parse::<i64>().is_ok())
+        }
+        _ => false,
+    }
+}
+
+fn case_arms_are_hash_lookup_eligible(
+    referenced_tables: Option<&TableReferences>,
+    base_expr: &ast::Expr,
+    when_then_pairs: &[(std::boxed::Box<ast::Expr>, std::boxed::Box<ast::Expr>)],
+    else_expr: Option<&ast::Expr>,
+    resolver: &Resolver,
+) -> bool {
+    if when_then_pairs.len() < 8 {
+        return false;
+    }
+    let ctx = ExprContext::new(referenced_tables, resolver);
+    let Ok(collation) = crate::translate::collate::comparison_collation(
+        base_expr,
+        when_then_pairs[0].0.as_ref(),
+        &ctx,
+    ) else {
+        return false;
+    };
+    let crate::translate::collate::CollationSeq::Text(
+        crate::translate::collate::TextCollation::Binary,
+    ) = collation
+    else {
+        return false;
+    };
+    let affinity = crate::translate::expr::affinity::comparison_affinity(
+        base_expr,
+        when_then_pairs[0].0.as_ref(),
+        &ExprContext::new(referenced_tables, resolver),
+    );
+    if !matches!(
+        affinity,
+        crate::vdbe::affinity::Affinity::Integer | crate::vdbe::affinity::Affinity::Numeric
+    ) {
+        return false;
+    }
+    when_then_pairs.iter().all(|(when, then)| {
+        when.as_ref().is_constant(resolver)
+            && then.as_ref().is_constant(resolver)
+            && case_arm_is_integer_constant(when.as_ref())
+            && case_arm_is_integer_constant(then.as_ref())
+    }) && else_expr.is_none_or(|else_expr| {
+        else_expr.is_constant(resolver) && case_arm_is_integer_constant(else_expr)
+    })
+}
+/// Translate a `CASE base WHEN const THEN const ...` with many constant arms into a
+/// one-time ephemeral lookup index plus one seek per row, instead of a linear chain
+/// of comparisons that runs once per row per arm.
+#[expect(clippy::too_many_arguments)]
+fn translate_case_hash_lookup(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    base_expr: &ast::Expr,
+    base_reg: usize,
+    when_then_pairs: &[(std::boxed::Box<ast::Expr>, std::boxed::Box<ast::Expr>)],
+    else_expr: Option<&ast::Expr>,
+    target_register: usize,
+    resolver: &Resolver,
+    return_label: crate::vdbe::BranchOffset,
+) -> Result<usize> {
+    let else_label = program.allocate_label();
+    let affinity = crate::translate::expr::affinity::comparison_affinity(
+        base_expr,
+        when_then_pairs[0].0.as_ref(),
+        &ExprContext::new(referenced_tables, resolver),
+    );
+    let collation = crate::translate::collate::comparison_collation(
+        base_expr,
+        when_then_pairs[0].0.as_ref(),
+        &ExprContext::new(referenced_tables, resolver),
+    )?;
+    let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
+
+    let ephemeral_index = Arc::new(crate::schema::Index {
+        name: crate::schema::ident::Ident::internal(String::new()),
+        table_name: String::new(),
+        root_page: 0,
+        columns: crate::alloc::try_vec![
+            crate::schema::IndexColumn {
+                name: String::new(),
+                order: crate::ast::SortOrder::Asc,
+                nulls_order: None,
+                pos_in_table: 0,
+                collation: collation.clone(),
+                explicit_collation: None,
+                default: None,
+                expr: None,
+            },
+            crate::schema::IndexColumn {
+                name: String::new(),
+                order: crate::ast::SortOrder::Asc,
+                nulls_order: None,
+                pos_in_table: 1,
+                collation: collation.clone(),
+                explicit_collation: None,
+                default: None,
+                expr: None,
+            }
+        ]?,
+        unique: false,
+        ephemeral: true,
+        has_rowid: false,
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint: None,
+        bound: None,
+    });
+    let eph_cursor = program.alloc_cursor_id(crate::CursorType::BTreeIndex(ephemeral_index));
+
+    // A NULL base matches no WHEN arm: SQLite takes ELSE for it.
+    program.emit_insn(Insn::IsNull {
+        reg: base_reg,
+        target_pc: else_label,
+    });
+
+    let once_end = program.allocate_label();
+    program.emit_insn(Insn::Once {
+        target_pc_when_reentered: once_end,
+    });
+    program.emit_insn(Insn::OpenEphemeral {
+        cursor_id: eph_cursor,
+        is_table: false,
+    });
+    let val_reg = program.alloc_registers(2);
+    let then_reg = val_reg + 1;
+    let record_reg = program.alloc_register();
+    let mut seen_when: Vec<i64> = Vec::new();
+    for (when_box, then_box) in when_then_pairs.iter() {
+        let when_expr = when_box.as_ref();
+        let then_expr = then_box.as_ref();
+        // A NULL WHEN arm never matches; skip it.
+        if matches!(when_expr, ast::Expr::Literal(ast::Literal::Null)) {
+            continue;
+        }
+        // First arm wins on a duplicate WHEN value: skip later duplicates.
+        let when_literal_value = match when_expr {
+            ast::Expr::Literal(ast::Literal::Numeric(text)) => text.parse::<i64>().ok(),
+            ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => match inner.as_ref() {
+                ast::Expr::Literal(ast::Literal::Numeric(text)) => {
+                    text.parse::<i64>().ok().map(|v| -v)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(value) = when_literal_value {
+            if seen_when.contains(&value) {
+                continue;
+            }
+            seen_when.push(value);
+        }
+        translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            when_expr,
+            val_reg,
+            resolver,
+            NoConstantOptReason::InListEphemeral,
+        )?;
+        translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            then_expr,
+            then_reg,
+            resolver,
+            NoConstantOptReason::InListEphemeral,
+        )?;
+        program.emit_insn(Insn::Affinity {
+            start_reg: val_reg,
+            count: std::num::NonZeroUsize::MIN,
+            affinities: affinity_str.clone(),
+        });
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: crate::to_u32(val_reg),
+            count: 2,
+            dest_reg: crate::to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::IdxInsert {
+            cursor_id: eph_cursor,
+            record_reg,
+            unpacked_start: Some(val_reg),
+            unpacked_count: Some(1),
+            flags: crate::vdbe::insn::IdxInsertFlags::new(),
+        });
+    }
+    program.preassign_label_to_next_insn(once_end);
+
+    // Per row: seek the first entry >= base and confirm its WHEN column equals base.
+    let cmp_reg = program.alloc_register();
+    program.emit_insn(Insn::SeekGE {
+        cursor_id: eph_cursor,
+        start_reg: base_reg,
+        num_regs: 1,
+        target_pc: else_label,
+        is_index: true,
+        eq_only: false,
+        null_matching_mask: Default::default(),
+    });
+    program.emit_insn(Insn::Column {
+        cursor_id: eph_cursor,
+        column: 0,
+        dest: cmp_reg,
+        default: None,
+    });
+    program.emit_insn(Insn::Ne {
+        lhs: cmp_reg,
+        rhs: base_reg,
+        target_pc: else_label,
+        flags: CmpInsFlags::default()
+            .jump_if_null()
+            .with_affinity(affinity),
+        collation,
+    });
+    program.emit_insn(Insn::Column {
+        cursor_id: eph_cursor,
+        column: 1,
+        dest: target_register,
+        default: None,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: return_label,
+    });
+    program.preassign_label_to_next_insn(else_label);
+    match else_expr {
+        Some(expr) => {
+            translate_expr_no_constant_opt(
+                program,
+                referenced_tables,
+                expr,
+                target_register,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        }
+        None => {
+            program.emit_insn(Insn::Null {
+                dest: target_register,
+                dest_end: None,
+            });
+        }
+    }
     program.preassign_label_to_next_insn(return_label);
     Ok(target_register)
 }
