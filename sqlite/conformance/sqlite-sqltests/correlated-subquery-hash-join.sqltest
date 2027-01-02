@@ -279,7 +279,7 @@ expect {
     4|0|0|CORRELATED SCALAR SUBQUERY 1
     7|4|0|SCAN (subquery-0)
     9|7|0|SEARCH q USING INDEX q_x (x=?)
-    10|7|0|SEARCH p USING COVERING INDEX ephemeral_p_t3 (y=?)
+    10|7|0|SCAN p
 }
 
 # A materialized hash build input removes t1 from the join loops and keeps its

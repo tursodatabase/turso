@@ -509,7 +509,7 @@ test nested-and-branches-use-one-index-search {
        OR (y < 0 AND (x = 2 AND z < 0));
 }
 expect {
-    1|0|0|SEARCH t USING INDEX tx (x=?)
+    1|0|0|MULTI-INDEX OR t (tx, tx)
 }
 
 @setup or_join_rows

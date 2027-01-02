@@ -9065,7 +9065,7 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     //   ABSINT, so `r`'s row id is no key, and the cast value is the key for `k`.
     check(
         "SELECT r.id FROM k JOIN r ON r.id = k.n WHERE k.a = 1",
-        &["SCAN r", "SEARCH k USING INDEX sqlite_autoindex_k_1 (n=?)"],
+        &["SEARCH k USING INDEX k_a (a=?)", "SCAN r"],
         &["3"],
     );
     // A comparison function's error is the statement's error.

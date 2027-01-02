@@ -79,6 +79,7 @@ impl std::ops::Deref for Cost {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexInfo {
     pub(super) unique: bool,
+    pub(super) ephemeral: bool,
     pub(super) column_count: usize,
     /// Whether the index satisfies the query without table lookups.
     /// True for genuinely covering indexes and for multi-index branches
@@ -210,11 +211,13 @@ pub(super) fn estimate_index_cost(
     } else if input_cardinality <= 1.0 {
         input_cardinality * tree_depth
     } else {
+        // A range search and a point lookup read the same pages above the
+        // leaf, so a repeated search costs the same for both. The rows that
+        // the range reads on its leaf pages are charged below, so a search
+        // that returns more rows can never cost less than a point lookup.
         let cached_root_page_cost = params.cache_reuse_factor;
-        let leaf_page_costed_below = if rows_per_seek > 1.0 { 1.0 } else { 0.0 };
-        let repeated_tree_search_cost = (tree_depth - 1.0 + cached_root_page_cost
-            - leaf_page_costed_below)
-            .max(cached_root_page_cost);
+        let repeated_tree_search_cost =
+            (tree_depth - 1.0 + cached_root_page_cost).max(cached_root_page_cost);
         tree_depth + (input_cardinality - 1.0) * repeated_tree_search_cost
     };
 
@@ -291,12 +294,14 @@ pub(super) fn index_access_is_unique_point_lookup(
     let index_info = match index {
         Some(index) => IndexInfo {
             unique: index.unique,
+            ephemeral: index.ephemeral,
             column_count: index.columns.len(),
             covering: false,
             rows_per_leaf_page: 0.0,
         },
         None => IndexInfo {
             unique: true,
+            ephemeral: false,
             column_count: 1,
             covering: false,
             rows_per_leaf_page: 0.0,
@@ -382,7 +387,7 @@ pub(super) fn estimate_rows_per_seek(
         }
     }
 
-    if let Some(rows) = default_rows_for_first_column_of_unique_key(
+    if let Some(rows) = default_rows_for_first_column_of_index(
         index_info,
         constraints,
         usable_constraint_refs,
@@ -417,31 +422,60 @@ pub(super) fn estimate_rows_per_seek(
 /// uses for a one-column prefix.
 const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
 
-/// Rows per seek with `=` on only the first column of a unique index with
-/// several columns, such as a composite primary key, when ANALYZE has no
-/// stats. Returns `None` for any other seek.
+/// Rows per seek with `=` on only the first column of a non-temporary index
+/// when ANALYZE has no stats. Returns `None` for any other seek.
 ///
-/// The per-column estimate for that column is a fixed fraction of the table,
-/// so `l_orderkey = ?` on TPC-H's PRIMARY KEY (l_orderkey, l_linenumber)
-/// estimates thousands of rows of a 6M-row lineitem table, where the first
-/// key column usually matches a few rows. Like SQLite, the estimate is 10
-/// rows, times the selectivity of any range constraint on the next column.
-/// Longer prefixes keep the product of the per-column estimates, which
-/// includes the factor of every column that leads no index.
-fn default_rows_for_first_column_of_unique_key(
+/// This follows SQLite's sqlite3DefaultRowEst(): the first column of any
+/// non-temporary index matches 10 rows without statistics. The per-column
+/// estimate for that column is a fixed fraction of the table, so without the
+/// default `l_orderkey = ?` on TPC-H's PRIMARY KEY (l_orderkey,
+/// l_linenumber) estimates thousands of rows of a 6M-row lineitem table,
+/// where the first key column usually matches a few rows. The same default
+/// keeps a join-column index competitive with a constant-prefix index on the
+/// inner table, and a non-join equality competitive with a constant-prefix
+/// unique index.
+///
+/// The estimate is 10 rows, times the selectivity of any range constraint on
+/// the next column. Longer prefixes keep the product of the per-column
+/// estimates, which includes the factor of every column that leads no index.
+/// A unique point lookup on a complete key returns earlier.
+fn default_rows_for_first_column_of_index(
     index_info: IndexInfo,
     constraints: &[Constraint],
     usable_constraint_refs: &[RangeConstraintRef],
     base_row_count: RowCountEstimate,
 ) -> Option<f64> {
-    if !index_info.unique || index_info.column_count < 2 {
-        return None;
-    }
     let eq_prefix_len = usable_constraint_refs
         .iter()
         .take_while(|cref| cref.eq.is_some())
         .count();
-    if eq_prefix_len != 1 {
+    // The leading equality constrains the first column of the index. Apply the
+    // flat default to every non-temporary index, like sqlite3DefaultRowEst.
+    // Ephemeral/build indexes are excluded so hash-join-vs-build-index cost
+    // decisions keep their existing estimates. An `IS` equality alone is
+    // excluded like the ANALYZE path excludes it: a NULL bucket can hold any
+    // number of rows, so a typical-key default says nothing about it. A null
+    // prefix followed by an equality on the next key column keeps the default
+    // for the column that the equality constrains, like SQLite's covering
+    // composite index plans.
+    let leading_null_prefix = eq_prefix_len >= 2
+        && usable_constraint_refs[0]
+            .eq
+            .as_ref()
+            .is_some_and(|eq| eq.null_matching)
+        && usable_constraint_refs[1]
+            .eq
+            .as_ref()
+            .is_some_and(|eq| !eq.null_matching)
+        && usable_constraint_refs[0].index_col_pos == 0
+        && usable_constraint_refs[1].index_col_pos == 1;
+    let eligible = (eq_prefix_len == 1
+        && !usable_constraint_refs[0]
+            .eq
+            .as_ref()
+            .is_some_and(|eq| eq.null_matching))
+        || leading_null_prefix;
+    if !eligible || index_info.ephemeral {
         return None;
     }
     let range_selectivity: f64 = usable_constraint_refs[1..]
@@ -709,6 +743,7 @@ mod tests {
     fn covering_index() -> IndexInfo {
         IndexInfo {
             unique: false,
+            ephemeral: false,
             column_count: 2,
             covering: true,
             rows_per_leaf_page: 100.0,
@@ -728,6 +763,21 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_range_seek_costs_at_least_a_point_seek() {
+        let point_cost =
+            estimate_index_cost(100_000.0, 4.0, covering_index(), 10.0, 1.0, &DEFAULT_PARAMS);
+        let range_cost = estimate_index_cost(
+            100_000.0,
+            4.0,
+            covering_index(),
+            10.0,
+            DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX,
+            &DEFAULT_PARAMS,
+        );
+        assert!(point_cost < range_cost);
+    }
+
+    #[test]
     fn repeated_range_seeks_reuse_cached_root_and_leaf_pages() {
         let cost = estimate_index_cost(
             100_000.0,
@@ -737,7 +787,7 @@ mod tests {
             100.0,
             &DEFAULT_PARAMS,
         );
-        let repeated_tree_search_cost = 2.0 + DEFAULT_PARAMS.cache_reuse_factor;
+        let repeated_tree_search_cost = 3.0 + DEFAULT_PARAMS.cache_reuse_factor;
         let expected_tree_search_cost = 4.0 + 9.0 * repeated_tree_search_cost;
         let expected_leaf_cost = 1.0 + 9.0 * DEFAULT_PARAMS.cache_reuse_factor;
         let expected_cpu_cost =
