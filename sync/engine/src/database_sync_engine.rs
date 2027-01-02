@@ -2423,12 +2423,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             new_revision = revision;
         }
 
-        let revert_wal_file = self.io.open_file(
-            &self.revert_db_wal_path,
-            turso_core::OpenFlags::Create,
-            false,
-        )?;
-        reset_wal_file(coro, revert_wal_file, 0).await?;
+        self.truncate_revert_wal(coro).await?;
 
         self.update_meta(coro, |m| {
             m.revert_since_wal_watermark = revert_since_wal_watermark;
@@ -2441,6 +2436,15 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         })
         .await?;
         Ok(())
+    }
+
+    async fn truncate_revert_wal<Ctx>(&self, coro: &Coro<Ctx>) -> Result<()> {
+        let revert_wal_file = self.io.open_file(
+            &self.revert_db_wal_path,
+            turso_core::OpenFlags::Create,
+            false,
+        )?;
+        reset_wal_file(coro, revert_wal_file, 0).await
     }
 
     async fn apply_logical_mvcc_changes_internal<Ctx>(
