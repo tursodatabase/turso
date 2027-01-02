@@ -224,6 +224,16 @@ class Renderer:
             # sublink itself are syntax, which core keeps.
             kind = {"1": "all", "2": "in"}[node["subLinkType"]]
             test = node["testexpr"]
+            if test[""] == "ROWCOMPAREEXPR":
+                # A row's test of an order: `(a, b) < ANY (SELECT x, y ..)`. Prints the operator
+                # and collation of each pair, as the ROWCOMPAREEXPR case does.
+                pairs = []
+                fields = zip(test["opnos"][1:], test["inputcollids"][1:], test["largs"], test["rargs"])
+                for column, (opno, collation, left, right) in enumerate(fields, start=1):
+                    self.sublink_column = column
+                    pairs.append(f"{opno} {collation} {self.render(left)} {self.render(right)}")
+                strategy = ROW_COMPARE[int(test["cmptype"])]
+                return f"({kind}_sublink_row {strategy}" + "".join(f" ({pair})" for pair in pairs) + ")"
             # A row's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`, or the OR
             # of one `<>` per field.
             row = test[""] == "BOOLEXPR"

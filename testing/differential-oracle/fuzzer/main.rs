@@ -68,9 +68,10 @@ struct Args {
 
     /// Probability (0.0..=1.0) that each expression-list SELECT column
     /// is generated as a window function. Set high (e.g. `0.6`) to
-    /// stress-test the window function emit pipeline.
-    #[arg(long, default_value_t = 0.0)]
-    window_function_probability: f64,
+    /// stress-test the window function emit pipeline. Without the flag,
+    /// the profile decides: 0.5 for `window-functions`, 0 for the others.
+    #[arg(long)]
+    window_function_probability: Option<f64>,
 
     /// Focus sql-gen-prop on bounded recursive CTE SELECT workloads.
     #[arg(long, requires = "generator")]
@@ -665,7 +666,9 @@ fn run_single_inner(args: &Args) -> Result<RunOutcome> {
             TreeMode::Simplified
         },
         mvcc: args.mvcc,
-        window_function_probability: args.window_function_probability.clamp(0.0, 1.0),
+        window_function_probability: args
+            .window_function_probability
+            .map(|probability| probability.clamp(0.0, 1.0)),
         recursive_cte_focus: args.recursive_cte_focus,
         weight_profile: args.profile,
         ivm: args.ivm,
@@ -729,8 +732,13 @@ fn reject_flags_without_postgres_mode(args: &Args) -> Result<()> {
         ),
         (args.mvcc, "--mvcc (tursopg always uses MVCC)"),
         (
-            args.window_function_probability != 0.0,
+            args.window_function_probability
+                .is_some_and(|probability| probability != 0.0),
             "--window-function-probability (the PostgreSQL dialect generates no window functions)",
+        ),
+        (
+            args.profile == WeightProfile::WindowFunctions,
+            "--profile window-functions (the PostgreSQL dialect generates no window functions)",
         ),
         (
             matches!(args.generator, GeneratorKind::SqlGenProp),

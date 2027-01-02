@@ -152,8 +152,14 @@ pub(super) fn assign_insert_source(
         bound_clauses,
         ..
     } = &mut **select;
-    // [bind_values_row] converted the values of each row.
     if !values.is_empty() {
+        for row in values.iter_mut() {
+            let num_values = row.len();
+            for (position, value) in row.iter_mut().enumerate() {
+                let target = target_column(num_values, position)?;
+                typing.assign_insert_value(value, target, Some(&*table_references))?;
+            }
+        }
         return Ok(());
     }
     if bound_clauses
@@ -420,7 +426,9 @@ pub(super) fn bind_select_arms(
             connection,
         )?
     };
-    if let QueryUse::InsertSource(target_column) = query_use {
+    // [bind_values_row] converts each row of a VALUES source before it reads the next row.
+    let is_converted = matches!(&plan, Plan::Select(select) if !select.values.is_empty());
+    if let (QueryUse::InsertSource(target_column), false) = (query_use, is_converted) {
         resolver
             .typing
             .assign_insert_source(&mut plan, target_column)?;

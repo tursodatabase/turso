@@ -200,3 +200,59 @@ test unknown-column-in-the-column-list-before-the-values {
 expect error {
     column "nosuch" of relation "t" does not exist
 }
+
+# A VALUES list with its own WITH clause is a query, and not the list of the INSERT.
+setup default_and_text {
+    CREATE TABLE e (a int DEFAULT 42, b text);
+}
+
+@setup default_and_text
+test error-values-with-ctes-untyped-literal-is-text {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES ('9');
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test error-values-with-ctes-untyped-literals-of-two-rows-are-text {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES ('9'), ('8');
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test error-values-with-ctes-default {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES (DEFAULT, 'x');
+}
+@sqlstate 42601
+expect error {
+    DEFAULT is not allowed in this context
+}
+
+@setup default_and_text
+test error-values-with-ctes-default-in-one-of-two-rows {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES (DEFAULT), (2);
+}
+@sqlstate 42601
+expect error {
+    DEFAULT is not allowed in this context
+}
+
+@setup default_and_text
+test values-with-ctes-converts-typed-values {
+    INSERT INTO e WITH c AS (SELECT 5 AS x) VALUES (1.6, 'n');
+    INSERT INTO e WITH c AS (SELECT 5 AS x) VALUES ((SELECT x FROM c), NULL);
+    WITH c AS (SELECT 1) INSERT INTO e VALUES ('10', 'outer');
+    WITH c AS (SELECT 1) INSERT INTO e VALUES (DEFAULT, 'outer');
+    SELECT * FROM e ORDER BY a;
+}
+expect {
+    2|n
+    5|
+    10|outer
+    42|outer
+}

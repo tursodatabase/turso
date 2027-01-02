@@ -2510,6 +2510,16 @@ struct BoundInsertSource {
     value_subqueries: Vec<NonFromClauseSubquery>,
 }
 
+impl BoundInsertSource {
+    fn from_query(query: BoundQuery) -> Self {
+        Self {
+            source: InsertSource::Query(Box::new(query)),
+            values: Vec::new(),
+            value_subqueries: Vec::new(),
+        }
+    }
+}
+
 /// Binds the source of an INSERT, and converts each value to the type of its column. A source
 /// with more than one row, or with a SELECT, uses a coroutine whose registers are assigned during
 /// compilation.
@@ -2540,6 +2550,21 @@ fn bind_insert_source(
         }
         InsertBody::Select(select, _) => select,
     };
+    if is_values_query(&select, resolver) {
+        let mut query = bind_query(
+            select,
+            resolver,
+            binder,
+            QueryDestination::Unset,
+            connection,
+            scope,
+            QueryUse::Query,
+        )?;
+        resolver
+            .typing
+            .assign_insert_source(&mut query.plan, target_column)?;
+        return Ok(BoundInsertSource::from_query(query));
+    }
     // DEFAULT is a value only in a VALUES list that is the source itself. In a compound SELECT it
     // stays, and binding refuses it.
     if let (OneSelect::Values(rows), []) = (&mut select.body.select, &*select.body.compounds) {
@@ -2554,15 +2579,9 @@ fn bind_insert_source(
                 &select.order_by,
                 select.limit.as_ref(),
             )?;
-            return bind_insert_row(
-                row,
-                select.with,
-                target_column,
-                binder,
-                resolver,
-                connection,
-                scope,
-            );
+            // SQLite drops the WITH clause of a source with one row, so the row reads
+            // the table `c` in `INSERT INTO t WITH c AS (..) VALUES (1 IN c)`.
+            return bind_insert_row(row, target_column, binder, resolver, connection, scope);
         }
     }
     let query = bind_query(
@@ -2574,35 +2593,19 @@ fn bind_insert_source(
         scope,
         QueryUse::InsertSource(target_column),
     )?;
-    Ok(BoundInsertSource {
-        source: InsertSource::Query(Box::new(query)),
-        values: Vec::new(),
-        value_subqueries: Vec::new(),
-    })
+    Ok(BoundInsertSource::from_query(query))
 }
 
-/// Binds the only row of a VALUES source. `with` is the WITH clause of the source.
+/// Binds the only row of a VALUES source.
 #[allow(clippy::vec_box)]
 fn bind_insert_row(
     mut values: Vec<Box<Expr>>,
-    with: Option<With>,
     target_column: InsertTargetColumn<'_, '_>,
     binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     scope: &BindScope,
 ) -> Result<BoundInsertSource> {
-    // SQLite drops the WITH clause of a source with one row, so the row reads
-    // the table `c` in `INSERT INTO t WITH c AS (..) VALUES (1 IN c)`.
-    let ctes = with
-        .filter(|_| {
-            resolver
-                .facts()
-                .writes
-                .single_insert_row_reads_ctes_of_source
-        })
-        .map(|with| CteScope::new(with, scope, &[], resolver, binder, connection))
-        .transpose()?;
     let query = QueryBindContext::default();
     // No tables are in scope, so a double-quoted name is a
     // string when DQS is on and any other name is an error.
@@ -2613,7 +2616,6 @@ fn bind_insert_row(
             completion: crate::translate::expr::FinishMode::ByCaller,
             clause: SubqueryOrigin::ExprWithoutFromClause,
             query: Some(&query),
-            ctes: ctes.as_ref().or(scope.ctes),
             ..*scope
         },
         Some(target_column),
@@ -2626,6 +2628,15 @@ fn bind_insert_row(
         values,
         value_subqueries: query.subqueries.into_inner(),
     })
+}
+
+/// Whether `source` is a VALUES list that the dialect reads as a query, because it has a WITH
+/// clause ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
+fn is_values_query(source: &ast::Select, resolver: &Resolver) -> bool {
+    resolver.facts().writes.insert_values_with_ctes_is_query
+        && source.with.is_some()
+        && source.body.compounds.is_empty()
+        && matches!(source.body.select, OneSelect::Values(_))
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values

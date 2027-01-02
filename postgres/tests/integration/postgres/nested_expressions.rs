@@ -42,3 +42,33 @@ fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
         .join()
         .expect("worker thread panicked");
 }
+
+/// The query of a table in pg_catalog is prepared to find its errors before the table is refused.
+/// That prepare must fit in the stack too.
+#[test]
+fn nested_arithmetic_in_a_refused_create_table_as_runs_on_a_2_mib_stack() {
+    std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(|| {
+            let db = Database::open(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                OpenOptions::new(Arc::<turso_pg::PostgresDialect>::default()),
+            )
+            .unwrap();
+            let conn = turso_pg::Connection::connect(&db).unwrap();
+            // The decoder counts CREATE TABLE AS as one more level.
+            for depth in 1..DEEPEST_DECODED_ARITHMETIC {
+                let sql = format!(
+                    "CREATE TABLE pg_catalog.x AS SELECT {}1{}",
+                    "1+(".repeat(depth),
+                    ")".repeat(depth)
+                );
+                let err = conn.execute(&sql).unwrap_err();
+                assert_eq!(err.sqlstate, "42501", "depth {depth}: {err}");
+            }
+        })
+        .expect("failed to spawn worker thread")
+        .join()
+        .expect("worker thread panicked");
+}

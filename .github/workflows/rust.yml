@@ -805,7 +805,7 @@ jobs:
       matrix:
         # Each profile focuses a different workload so CI covers more than the
         # default statement distribution.
-        profile: [balanced, ddl, triggers, writes, correlated-subqueries, joins, ordered-aggregates]
+        profile: [balanced, ddl, triggers, writes, correlated-subqueries, joins, ordered-aggregates, window-functions]
         flags: [""]
         foreign_key_mode: [false]
         include:

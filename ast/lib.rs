@@ -880,12 +880,30 @@ pub enum SubqueryType {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SubqueryRowTest {
-    /// The test of a row is the OR of its column tests, not the AND.
-    /// Example: `(a, b) <> ANY (SELECT x, y ..)` tests `a <> x OR b <> y`.
-    pub any_column: bool,
+    pub columns: SubqueryColumnTests,
     /// The comparison is `x op ALL (subquery)`: the test of each row must be true, so a row whose
     /// test is false decides the result, not a row whose test is true.
     pub all_rows: bool,
+}
+
+/// How the column tests of one row of a typed [SubqueryType::In] give the test of that row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SubqueryColumnTests {
+    /// The AND of the column tests.
+    /// Example: `(a, b) = ANY (SELECT x, y ..)` tests `a = x AND b = y`.
+    #[default]
+    All,
+    /// The OR of the column tests.
+    /// Example: `(a, b) <> ANY (SELECT x, y ..)` tests `a <> x OR b <> y`.
+    Any,
+    /// The first pair of columns that is not equal decides, as in the row comparison
+    /// `(a, b) < (x, y)`. The function of each column test is the btree comparison function of
+    /// the pair (pg_amproc support function 1), which returns a negative, zero or positive
+    /// integer. The strategy is not `Equal`.
+    /// Example: `(a, b) < ANY (SELECT x, y ..)` is true for the row (1, 9) when `a` is 1 and `b`
+    /// is 2.
+    Order(typed::Strategy),
 }
 
 impl Expr {
