@@ -52,6 +52,20 @@ enum CompareType {
     Ne = 6,
 }
 
+impl CompareType {
+    /// The order that a row comparison with this meaning tests, such as `Less` for `<`.
+    /// None for `=` and `<>`, which test each pair of fields.
+    fn row_order(self) -> Option<Strategy> {
+        match self {
+            CompareType::Lt => Some(Strategy::Less),
+            CompareType::Le => Some(Strategy::LessEqual),
+            CompareType::Ge => Some(Strategy::GreaterEqual),
+            CompareType::Gt => Some(Strategy::Greater),
+            CompareType::Eq | CompareType::Ne => None,
+        }
+    }
+}
+
 /// What an operator means in one btree family (`OpIndexInterpretation`).
 /// Example: `<` on int4 is `Lt` in the family `integer_ops`.
 #[derive(Debug, Clone, Copy)]
@@ -525,7 +539,7 @@ impl ParseState<'_> {
         let Expr::SubqueryResult { subquery_id, .. } = subquery else {
             // In the condition of a policy, the one value of `(SELECT value)` is here. ANY and ALL
             // of one row are the comparison with that row.
-            let (mut comparisons, _) = self.sublink_comparisons(name, left, vec![subquery])?;
+            let (mut comparisons, _, _) = self.sublink_comparisons(name, left, vec![subquery])?;
             return Ok(comparisons.remove(0));
         };
         let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
@@ -571,7 +585,9 @@ impl ParseState<'_> {
             })
             .collect();
         let is_row = is_row_expr(&lhs);
-        let (comparisons, any_column) = self.sublink_comparisons(opname, lhs, columns)?;
+        let (comparisons, column_tests, compares) =
+            self.sublink_comparisons(opname, lhs, columns)?;
+        let mut compares = compares.into_iter();
         let mut lefts = Vec::with_capacity(comparisons.len());
         let mut tests = Vec::with_capacity(comparisons.len());
         for mut comparison in comparisons {
@@ -580,7 +596,8 @@ impl ParseState<'_> {
             lefts.push(left);
             tests.push(InSubqueryColumnTest {
                 operator,
-                function,
+                // A test of the order calls the comparison function of the pair.
+                function: compares.next().unwrap_or(function),
                 input_collation,
                 value,
             });
@@ -602,11 +619,7 @@ impl ParseState<'_> {
             tests,
             scan: false,
             row_test: ast::SubqueryRowTest {
-                columns: if any_column {
-                    ast::SubqueryColumnTests::Any
-                } else {
-                    ast::SubqueryColumnTests::All
-                },
+                columns: column_tests,
                 all_rows: all,
             },
         };
@@ -737,48 +750,22 @@ impl ParseState<'_> {
         let Some((cmptype, opinfo_lists)) = interpretation else {
             return Ok(opexprs.remove(0));
         };
-        // `=` needs every pair equal. `<>` needs one pair not equal.
-        let (or, strategy) = match cmptype {
-            CompareType::Eq => (false, None),
-            CompareType::Ne => (true, None),
-            CompareType::Lt => (false, Some(Strategy::Less)),
-            CompareType::Le => (false, Some(Strategy::LessEqual)),
-            CompareType::Ge => (false, Some(Strategy::GreaterEqual)),
-            CompareType::Gt => (false, Some(Strategy::Greater)),
-        };
-        let Some(strategy) = strategy else {
+        let Some(strategy) = cmptype.row_order() else {
+            // `=` needs every pair equal. `<>` needs one pair not equal.
+            let or = cmptype == CompareType::Ne;
             let mut opexprs = opexprs.into_iter();
             let first = opexprs.next().expect("more than one comparison");
             return Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)));
         };
-        // For each pair, uses the first btree family that lists the operator with the shared
-        // meaning, and that family's comparison function, as PostgreSQL does (ExecInitExprRec).
         let nopers = opexprs.len();
         let mut operators = Vec::with_capacity(nopers);
         let mut compares = Vec::with_capacity(nopers);
         let mut left = Vec::with_capacity(nopers);
         let mut right = Vec::with_capacity(nopers);
         for (opexpr, opinfos) in opexprs.into_iter().zip(opinfo_lists) {
-            let opinfo = opinfos
-                .into_iter()
-                .find(|opinfo| opinfo.cmptype == cmptype)
-                .expect("each operator has the common meaning");
-            let proc = self.get_opfamily_proc(
-                opinfo.opfamily_id,
-                opinfo.oplefttype,
-                opinfo.oprighttype,
-                BTORDER_PROC,
-            );
-            if !oid_is_valid(proc) {
-                return Err(Report::internal(format!(
-                    "missing support function {BTORDER_PROC}({},{}) in opfamily {}",
-                    opinfo.oplefttype, opinfo.oprighttype, opinfo.opfamily_id
-                ))
-                .into());
-            }
+            compares.push(self.row_compare_function(cmptype, opinfos)?);
             let (operator, _, larg, rarg, _, _) = op_parts(opexpr);
             operators.push(operator);
-            compares.push(FunctionId(proc));
             left.push(larg);
             right.push(rarg);
         }
@@ -791,6 +778,35 @@ impl ParseState<'_> {
             left,
             right,
         }))
+    }
+
+    /// The comparison function of one pair of fields of a row comparison that tests an order,
+    /// such as `<`. It is the comparison function of the first btree family that lists the
+    /// operator of the pair with the meaning `cmptype`, as in PostgreSQL (ExecInitExprRec).
+    /// - `opinfos`: what the operator of the pair means in each btree family.
+    fn row_compare_function(
+        &self,
+        cmptype: CompareType,
+        opinfos: Vec<OpIndexInterpretation>,
+    ) -> Result<FunctionId> {
+        let opinfo = opinfos
+            .into_iter()
+            .find(|opinfo| opinfo.cmptype == cmptype)
+            .expect("each operator has the common meaning");
+        let proc = self.get_opfamily_proc(
+            opinfo.opfamily_id,
+            opinfo.oplefttype,
+            opinfo.oprighttype,
+            BTORDER_PROC,
+        );
+        if !oid_is_valid(proc) {
+            return Err(Report::internal(format!(
+                "missing support function {BTORDER_PROC}({},{}) in opfamily {}",
+                opinfo.oplefttype, opinfo.oprighttype, opinfo.opfamily_id
+            ))
+            .into());
+        }
+        Ok(FunctionId(proc))
     }
 
     /// Types the comparison of each pair of fields (the first part of `make_row_comparison_op`).
@@ -1411,13 +1427,15 @@ impl ParseState<'_> {
 
     /// The test of an ANY or ALL sublink for one row of the subquery: `lefthand opname column` for
     /// each of `right_list`, the subquery's columns. A row compares each field with one column.
-    /// The flag is true for [ast::SubqueryColumnTests::Any].
+    /// Also returns how the tests of the fields give the test of the row. For a test of the order,
+    /// such as `(a, b) < ANY (SELECT x, y ..)`, the last item is the comparison function of each
+    /// pair, as PostgreSQL's RowCompareExpr has it. Else it is empty.
     fn sublink_comparisons(
         &mut self,
         opname: &OperatorName,
         lefthand: Expr,
         right_list: Vec<Expr>,
-    ) -> Result<(Vec<Expr>, bool)> {
+    ) -> Result<(Vec<Expr>, ast::SubqueryColumnTests, Vec<FunctionId>)> {
         let left_list = if is_row_expr(&lefthand) {
             row_args(lefthand)
         } else {
@@ -1426,21 +1444,27 @@ impl ParseState<'_> {
         check_sublink_column_count(left_list.len(), right_list.len())?;
         let (comparisons, interpretation) =
             self.row_comparison_columns(opname, left_list, right_list)?;
-        // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is `a <> x OR b <> y`.
-        let any_column = match interpretation {
-            None | Some((CompareType::Eq, _)) => false,
-            Some((CompareType::Ne, _)) => true,
-            Some(_) => {
-                // FIXME(pg-row-compare): `(a, b) < ANY (SELECT x, y ..)` fails with 0A000.
-                // PostgreSQL tests it with a RowCompareExpr. A test in core that reads all columns
-                // of a row would replace this.
-                return Err(Report::unsupported(
-                    "a comparison of a row with ANY or ALL of a subquery is not supported, except with = and <>",
-                )
-                .into());
-            }
+        let Some((cmptype, opinfo_lists)) = interpretation else {
+            return Ok((comparisons, ast::SubqueryColumnTests::All, Vec::new()));
         };
-        Ok((comparisons, any_column))
+        let Some(strategy) = cmptype.row_order() else {
+            // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is `a <> x OR b <> y`.
+            let column_tests = if cmptype == CompareType::Ne {
+                ast::SubqueryColumnTests::Any
+            } else {
+                ast::SubqueryColumnTests::All
+            };
+            return Ok((comparisons, column_tests, Vec::new()));
+        };
+        let compares = opinfo_lists
+            .into_iter()
+            .map(|opinfos| self.row_compare_function(cmptype, opinfos))
+            .collect::<Result<_>>()?;
+        Ok((
+            comparisons,
+            ast::SubqueryColumnTests::Order(strategy),
+            compares,
+        ))
     }
 }
 
