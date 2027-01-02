@@ -7,9 +7,9 @@
 //! of core, with the public methods of the builder.
 //!
 //! tursopg runs a body that is one block of assignments to columns of NEW,
-//! such as `NEW.b := NEW.a * 10`, of RAISE EXCEPTION statements, and of
-//! `RETURN NEW`, `RETURN OLD` and `RETURN NULL` statements, without variables
-//! and without an EXCEPTION section. CREATE FUNCTION refuses the
+//! such as `NEW.b := NEW.a * 10`, of IF and RAISE EXCEPTION statements, and
+//! of `RETURN NEW`, `RETURN OLD` and `RETURN NULL` statements, without
+//! variables and without an EXCEPTION section. CREATE FUNCTION refuses the
 //! other bodies with feature_not_supported.
 
 use serde_json::Value;
@@ -26,7 +26,7 @@ use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as StatementNode;
 use turso_pg_parser::pg_query::protobuf::{
     Node as Tree, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRaiseOptionType, PLpgSqlStmt,
-    PLpgSqlStmtAssign, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
+    PLpgSqlStmtAssign, PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
 use turso_pg_parser::SqlState;
@@ -49,17 +49,21 @@ enum Statement {
     Assign(Assignment),
     /// A RETURN, which ends the function with a row.
     Return(ReturnedRow),
+    If(If),
     /// A RAISE EXCEPTION, which ends the function with an error.
     Raise(Raise),
 }
 
 impl Statement {
-    /// Whether the function ends at this statement, so that no statement
-    /// after it runs.
+    /// Whether the function ends at this statement on each path through it,
+    /// so that no statement after it runs.
     fn ends(&self) -> bool {
         match self {
             Self::Assign(_) => false,
             Self::Return(_) | Self::Raise(_) => true,
+            Self::If(stmt) => {
+                stmt.branches.iter().all(|(_, body)| ends(body)) && ends(&stmt.otherwise)
+            }
         }
     }
 }
@@ -87,6 +91,15 @@ struct Assignment {
     /// table of the trigger.
     column: String,
     value: Expression,
+}
+
+/// An IF statement, with its ELSIF and ELSE parts.
+#[derive(Debug, Clone)]
+struct If {
+    /// The condition and the statements of IF, then those of each ELSIF.
+    branches: Vec<(Expression, Vec<Statement>)>,
+    /// The statements of ELSE. An IF without ELSE has none.
+    otherwise: Vec<Statement>,
 }
 
 /// A RAISE EXCEPTION statement.
@@ -193,6 +206,27 @@ fn write_statements(
                 write_assignment(assignment, volatility, trigger, builder)?
             }
             Statement::Return(row) => write_return(*row, trigger, builder)?,
+            Statement::If(stmt) => {
+                // The conditions of all branches are checked first, because
+                // the builder computes them only after this check.
+                let conditions = stmt
+                    .branches
+                    .iter()
+                    .map(|(condition, _)| condition.checked(volatility, trigger, builder.table()))
+                    .collect::<Result<Vec<_>>>()?;
+                builder.append_if(
+                    conditions
+                        .into_iter()
+                        .zip(&stmt.branches)
+                        .map(|(condition, (_, body))| {
+                            let write = |builder: &mut TriggerBodyBuilder<'_>| {
+                                write_statements(body, volatility, trigger, builder)
+                            };
+                            (condition, write)
+                        }),
+                    |builder| write_statements(&stmt.otherwise, volatility, trigger, builder),
+                )?;
+            }
             Statement::Raise(raise) => write_raise(raise, volatility, trigger, builder)?,
         }
     }
@@ -211,11 +245,13 @@ fn write_return(
         (TriggerEvent::UpdateOf(_), _) => {
             unreachable!("a trigger of pg_trigger has the columns of UPDATE OF in tgattr")
         }
-        // The statement writes or deletes the row after the body, which ends
-        // with the RETURN.
+        // The statement writes or deletes the row.
         (TriggerEvent::Insert | TriggerEvent::Update, ReturnedRow::New)
-        | (TriggerEvent::Delete, ReturnedRow::Old) => {}
-        (TriggerEvent::Update, ReturnedRow::Old) => keep_old_row(builder)?,
+        | (TriggerEvent::Delete, ReturnedRow::Old) => builder.append_return(),
+        (TriggerEvent::Update, ReturnedRow::Old) => {
+            keep_old_row(builder)?;
+            builder.append_return();
+        }
         // The statement does not write or delete the row, and the later
         // triggers of the row do not run, as when a BEFORE trigger of
         // PostgreSQL returns NULL.
@@ -430,6 +466,7 @@ fn compile_statement(function: &PLpgSqlFunction, statement: &PLpgSqlStmt) -> Res
             Statement::Return(row)
         }
         StatementNode::StmtAssign(stmt) => Statement::Assign(compile_assignment(function, stmt)?),
+        StatementNode::StmtIf(stmt) => Statement::If(compile_if(function, stmt)?),
         StatementNode::StmtRaise(stmt) => Statement::Raise(compile_raise(function, stmt)?),
         other => return Err(not_supported(statement_name(other))),
     })
@@ -509,6 +546,31 @@ fn compile_assignment(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtAssign) -> R
     Ok(Assignment {
         column: column.clone(),
         value: compile_expression(function, &tree, value)?,
+    })
+}
+
+/// Compiles the IF statement `stmt` of `function`, with its ELSIF and ELSE
+/// parts.
+fn compile_if(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtIf) -> Result<If> {
+    let condition = |expr: Option<&PLpgSqlExpr>| {
+        let expr =
+            expr.ok_or_else(|| LimboError::InternalError("an IF without a condition".into()))?;
+        compile_value(function, expr, "a condition")
+    };
+    let mut branches = Vec::with_capacity(1 + stmt.elsif_list.len());
+    branches.push((
+        condition(stmt.cond.as_ref())?,
+        compile_statements(function, &stmt.then_body)?,
+    ));
+    for elsif in &stmt.elsif_list {
+        branches.push((
+            condition(elsif.cond.as_ref())?,
+            compile_statements(function, &elsif.stmts)?,
+        ));
+    }
+    Ok(If {
+        branches,
+        otherwise: compile_statements(function, &stmt.else_body)?,
     })
 }
 
