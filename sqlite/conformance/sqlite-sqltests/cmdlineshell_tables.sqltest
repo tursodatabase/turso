@@ -9,3 +9,13 @@ test tables-includes-views {
 expect raw {
 t1 v1
 }
+
+@backend cli
+test tables-pattern-with-single-quote {
+    CREATE TABLE "customer's orders"(a);
+    CREATE TABLE other(a);
+    .tables "customer's orders"
+}
+expect raw {
+customer's orders
+}
