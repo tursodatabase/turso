@@ -342,7 +342,6 @@ pub(super) fn bind_insert_statement(
         &scope,
         &table,
         &columns,
-        &is_default,
         &mut body,
         namespace,
         tbl_name.alias.as_ref(),
@@ -2504,7 +2503,6 @@ fn bind_insert_values(
     scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
-    is_default: &dyn Fn(usize) -> bool,
     body: &mut InsertBody,
     namespace: NamespaceRef,
     alias: Option<&ast::Name>,
@@ -2579,12 +2577,13 @@ fn bind_insert_values(
                             &mut row,
                             || {
                                 // PostgreSQL checks the target columns and the number of values
-                                // before it converts a value.
+                                // before it converts a value. It refuses a value for a generated
+                                // column after it converts the row, so this call accepts one.
                                 let targets = bind_insert_columns(
                                     table,
                                     columns.to_vec(),
                                     num_values,
-                                    is_default,
+                                    &|_| true,
                                     &*resolver.catalog.dialect,
                                 )?;
                                 Ok(targets.iter().map(|target| target.column(table)).collect())
