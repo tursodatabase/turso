@@ -5222,7 +5222,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         ],
         None,
     );
-    // A column of DISTINCT is a key, so it is completed as one before LIMIT is read.
+    // DISTINCT compares `a`, so `a` is finished as a key before LIMIT is bound.
     check(
         "SELECT DISTINCT a FROM t",
         &[
@@ -6119,8 +6119,7 @@ fn typer_types_subqueries_in_every_clause() {
     );
 }
 
-/// The typer chooses an aggregate after its arguments and FILTER are complete, and before its
-/// ORDER BY.
+/// The typer picks an aggregate after its arguments and FILTER have types, and before ORDER BY.
 #[test]
 fn typer_chooses_aggregates() {
     let (dialect, _db, conn) = typing_db("typer_chooses_aggregates.db");
@@ -6217,7 +6216,7 @@ fn typer_chooses_aggregates() {
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
-    // Core binds a window after all clauses, so WHERE comes before its key.
+    // Core binds the window last, so the steps of WHERE come before the ORDER BY of the window.
     check(
         "SELECT rank() OVER (ORDER BY a) FROM t WHERE a = 1",
         &[
@@ -6254,8 +6253,8 @@ fn typer_chooses_window_calls() {
         ],
         None,
     );
-    // Core binds the WINDOW clause only once, also when a call builds on it. The typer checks the
-    // frame, then gives the offset its type.
+    // Core binds the WINDOW clause once, even if a call builds on it. The typer checks the frame,
+    // and then types the offset.
     check(
         "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
         &[

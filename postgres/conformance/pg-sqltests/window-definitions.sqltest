@@ -589,7 +589,7 @@ setup late_windows {
     INSERT INTO lw VALUES (1, 'z'), (2, 'y'), (3, 'x');
 }
 
-# PostgreSQL reads the windows after all other clauses, so another clause gives $1 its type.
+# PostgreSQL binds the windows after all other clauses, so another clause gives $1 its type.
 @setup late_windows
 test inline-window-reads-a-parameter-that-where-types {
     PREPARE p AS SELECT a, count(*) OVER (ORDER BY concat($1, 'x')) FROM lw WHERE a > $1 ORDER BY a;
@@ -619,7 +619,7 @@ expect error {
     could not determine data type of parameter \$1
 }
 
-# The first offset becomes a bigint before the second one is read.
+# PostgreSQL makes the first offset a bigint before it binds the second one.
 @setup late_windows
 test first-frame-offset-types-a-parameter-of-the-second {
     PREPARE p AS SELECT a, count(*) OVER (ORDER BY a ROWS BETWEEN $1 PRECEDING AND length(concat($1, 'x')) FOLLOWING) FROM lw ORDER BY a;

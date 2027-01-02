@@ -261,11 +261,12 @@ pub trait StatementTyper {
     /// Aggregate and window calls go to [StatementTyper::resolve_call] instead.
     fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::ColumnTypes) -> Result<()>;
 
-    /// Converts the last of `operands`, which core just typed, when the dialect does so before it
-    /// types the next operand of `parent`. Core calls this for each operand, from left to right.
-    /// `parent` still has its shape, but holds an empty expression in place of each operand.
-    /// Example: PostgreSQL makes `$1` boolean in `$1 AND f($1)` before it types `f($1)`, so
-    /// the call gets a boolean argument.
+    /// Converts the last of `operands`, if the dialect does this before it types the next operand
+    /// of `parent`. Core calls this after it types each operand, from left to right. Example: in
+    /// `$1 AND f($1)`, PostgreSQL makes `$1` boolean before it types `f($1)`. So `f` gets a
+    /// boolean.
+    ///
+    /// In `parent`, an empty expression is in the place of each operand.
     fn coerce_operand(
         &mut self,
         parent: &ast::Expr,
@@ -273,11 +274,11 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// Picks the function that a call means from its argument types, and casts the arguments.
-    /// The ORDER BY of an aggregate is not typed yet, because the cast of an argument can give a
-    /// parameter in it a type.
-    /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
-    /// Core asks early in the bind, because only the picked function says if it is an aggregate.
+    /// Picks the function of a call from the types of its arguments, and casts the arguments.
+    /// Example: `round(2.5)` is `round(numeric)`, not `round(float8)`.
+    /// Core calls this early, because only the function tells whether the call is an aggregate.
+    /// The ORDER BY of an aggregate has no types yet: a cast of an argument can give a type to a
+    /// parameter in ORDER BY.
     /// Fails for a window call in an argument of a window call, as in `rank(rank() OVER ()) OVER ()`.
     /// Core does not check this.
     fn resolve_call(
@@ -286,11 +287,10 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
 
-    /// Applies the rules of ORDER BY and DISTINCT of an aggregate call that
-    /// [StatementTyper::resolve_call] picked. The ORDER BY is typed.
+    /// Checks the ORDER BY and DISTINCT of an aggregate, after ORDER BY has its types.
     /// Example: `sum(DISTINCT a ORDER BY b)` fails in PostgreSQL.
-    /// Then fails for an aggregate or window call in a part of the call where the dialect does not
-    /// allow it, as in `sum(count(*))`. Core does not check this.
+    /// Also fails for an aggregate or window call in a place that the dialect does not allow, as in
+    /// `sum(count(*))`. Core does not check this.
     fn finish_aggregate(
         &mut self,
         call: &mut ast::Expr,

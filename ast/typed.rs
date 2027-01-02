@@ -1611,9 +1611,9 @@ fn inlinable_call_node_mut(call: &mut Expr) -> &mut Typed {
 }
 
 impl Unresolved {
-    /// Calls `visit` on each direct sub-expression, in the order that they
-    /// are written. The exception is [Unresolved::QuantifiedSubLink]: the subquery comes before
-    /// `left`, because PostgreSQL binds it first (`transformSubLink`).
+    /// Calls `visit` on each direct child of the node, in the order in which they are written. Only
+    /// in [Unresolved::QuantifiedSubLink] the subquery comes before `left`, because PostgreSQL
+    /// binds it first (`transformSubLink`).
     pub fn for_each_child<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr)) {
         match self {
             Unresolved::Operator { left, right, .. } => {

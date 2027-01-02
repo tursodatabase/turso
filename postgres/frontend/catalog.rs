@@ -993,8 +993,8 @@ impl DialectChecks for PostgresDialect {
         clauses: &[&str],
         column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
     ) -> Result<()> {
-        // Only a clause that PostgreSQL accepts can give 0A000, so that error waits until
-        // every clause is checked.
+        // Check all clauses before this returns 0A000, because another clause can have an error
+        // that PostgreSQL reports too.
         let mut enclosing_column_in = None;
         for (i, clause) in clauses.iter().enumerate() {
             match column(i)? {

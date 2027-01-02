@@ -1108,8 +1108,8 @@ fn bind_select_clauses(
                 binder,
                 connection,
             )?;
-            // As in WHERE, the split comes after the binding, because AND itself has a type
-            // rule: `HAVING 1 AND true` names AND in its error.
+            // Split HAVING at AND only after it is bound, as for WHERE. AND has its own type
+            // rule, and the error for `HAVING 1 AND true` names AND.
             let mut predicates = vec![];
             break_predicate_at_and_boundaries(*having, &mut predicates);
             having_predicates = Some(predicates);
@@ -1163,8 +1163,8 @@ fn bind_select_clauses(
             }
         }
 
-        // DISTINCT compares the columns, so PostgreSQL makes an untyped one text here, before it
-        // reads LIMIT. Example: `SELECT DISTINCT $1 LIMIT length(concat($1, 'x'))`.
+        // DISTINCT compares the columns, so PostgreSQL makes a column without a type text here,
+        // before it binds LIMIT. Example: `SELECT DISTINCT $1 LIMIT length(concat($1, 'x'))`.
         if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
             && !columns_never_evaluated
         {
@@ -1882,13 +1882,13 @@ fn bind_result_columns(
     }
     Ok(())
 }
-/// The named windows of `window_clause` that a result column or an ORDER BY
-/// term of the query uses, with their bases resolved. A dialect with
-/// [crate::dialect::NameFacts::checks_window_clause] uses [bind_window_definitions] instead.
+/// Returns the windows of `window_clause` that a result column or an ORDER BY
+/// term of the query uses. A window that builds on another one has the keys of
+/// both. A dialect with [crate::dialect::NameFacts::checks_window_clause] uses
+/// [bind_window_definitions] instead.
 ///
-/// [bind_expanded_select] is on the stack one time for each level of nested
-/// subquery. This function is not inlined, so that its values are not in that
-/// frame while the nested subqueries are bound.
+/// This function is not inlined, to keep the stack small when subqueries are
+/// nested in [bind_expanded_select].
 #[inline(never)]
 fn bind_window_clause(
     window_clause: &[ast::WindowDef],

@@ -116,9 +116,9 @@ impl ParseState<'_> {
         Ok(())
     }
 
-    /// Converts the last of `operands`, the children of `parent` that are typed so far, where
-    /// `transformExprRecurse` converts a child before it transforms the next one. The other kinds
-    /// of nodes convert their children after the last one is typed.
+    /// Converts the last of `operands`, the children of `parent` that have types so far. Only for
+    /// the nodes where `transformExprRecurse` converts a child before it types the next one. The
+    /// other nodes convert their children after all of them have types.
     pub(super) fn coerce_operand(&mut self, parent: &Expr, operands: &mut [Expr]) -> Result<()> {
         match parent {
             Expr::Binary(_, operator @ (Operator::And | Operator::Or), _) => {
@@ -145,7 +145,8 @@ impl ParseState<'_> {
         Ok(())
     }
 
-    /// Converts the test value or a WHEN of `transformCaseExpr`.
+    /// Converts the last of `operands` if it is the test value or a WHEN of a CASE, as
+    /// `transformCaseExpr` does.
     fn coerce_case_operand(
         &mut self,
         has_arg: bool,
@@ -157,11 +158,11 @@ impl ParseState<'_> {
             let [test] = arg else {
                 unreachable!("the test value of a CASE is its first operand");
             };
-            // An untyped test value is text, so each `=` has a typed operand.
+            // If the test value has no type, make it text, so that `=` can compare it.
             if self.expr_type(test)? == UNKNOWNOID {
                 *test = self.coerce_to_common_type(std::mem::take(test), TEXTOID, "CASE")?;
             }
-            // The comparisons read the value through a placeholder, which needs its collation.
+            // Each WHEN compares a [Typed::CaseTest] placeholder, which needs the collation.
             return self.assign_expr_collations(test);
         };
         // The operands are WHEN, THEN, WHEN, THEN, .., ELSE.
@@ -222,7 +223,7 @@ impl ParseState<'_> {
                 Ok(*exprs.pop().expect("the list has one expression"))
             }
             Expr::Unresolved(node) => self.transform_unresolved(*node),
-            // `coerce_operand` made both operands boolean.
+            // `coerce_operand` already made both operands boolean.
             Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) => {
                 Ok(make_bool_expr(operator == Operator::Or, *left, *right))
             }
@@ -1121,8 +1122,8 @@ impl ParseState<'_> {
         })
     }
 
-    /// The end of `transformCaseExpr`: converts the results to their common type.
-    /// [Self::coerce_case_operand] converted `arg` and the conditions.
+    /// The last part of `transformCaseExpr`: converts the results to their common type.
+    /// [Self::coerce_case_operand] already converted `arg` and the conditions.
     fn transform_case_expr(
         &mut self,
         arg: Option<Expr>,

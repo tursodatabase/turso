@@ -277,8 +277,8 @@ expect error {
     LIMIT must not be negative
 }
 
-# PostgreSQL reads OFFSET before LIMIT, so OFFSET gives the first error and types a parameter
-# first.
+# PostgreSQL binds OFFSET before LIMIT. So OFFSET gives the first error, and the type of a
+# parameter.
 test offset-is-read-before-limit {
     SELECT 1 LIMIT nope1 OFFSET nope2;
 }
@@ -303,7 +303,7 @@ expect error {
     could not determine data type of parameter \$1
 }
 
-# DISTINCT compares the result columns, so an untyped one becomes text before LIMIT is read.
+# DISTINCT compares the result columns, so one without a type is text before LIMIT is bound.
 test distinct-types-a-parameter-before-limit {
     PREPARE p AS SELECT DISTINCT $1 LIMIT length(concat($1, 'x'));
     EXECUTE p('a');

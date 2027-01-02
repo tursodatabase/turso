@@ -186,7 +186,8 @@ pub(crate) struct QueryBindContext {
         Vec<crate::translate::plan::Window>,
         Vec<crate::translate::plan::NamedWindowDef>,
     )>,
-    /// The windows of a query with a typer. [bind_window_definitions] moves them to `windows`.
+    /// The windows of a query with a typer, before they are bound. [bind_window_definitions] binds
+    /// them and moves them to `windows`.
     typed_windows: std::cell::RefCell<TypedWindows>,
     /// Goes to [crate::translate::plan::SelectPlan::constant_frame_offsets].
     pub(in crate::translate) constant_frame_offsets: std::cell::RefCell<Vec<Expr>>,
@@ -203,7 +204,7 @@ pub(crate) struct QueryBindContext {
 }
 
 impl QueryBindContext {
-    /// Gives the query its WINDOW clause, which [bind_window_definitions] binds.
+    /// Stores the WINDOW clause of the query. [bind_window_definitions] binds it later.
     pub(in crate::translate) fn set_window_clause(
         &mut self,
         window_clause: Vec<ast::WindowDef>,
@@ -222,24 +223,25 @@ impl QueryBindContext {
     }
 }
 
-/// The windows of a query, as written, and the calls that use them. This is `p_windowdefs` of
-/// PostgreSQL's ParseState.
+/// The windows of a query before they are bound, and the calls that use them. Same as
+/// `p_windowdefs` in PostgreSQL's ParseState.
 #[derive(Debug, Default)]
 struct TypedWindows {
-    /// First the WINDOW clause, then each OVER clause that is not the same as an earlier window.
-    /// The `window` of an [ast::Typed::WindowFunc] is an index in this list.
+    /// The windows of the WINDOW clause, and then the windows that are written in an OVER clause.
+    /// Two equal OVER clauses share one. The `window` of an [ast::Typed::WindowFunc] is an index in
+    /// this list.
     definitions: Vec<WindowDefinition>,
     calls: Vec<WindowCall>,
 }
 
 #[derive(Debug)]
 struct WindowDefinition {
-    /// None for an OVER clause.
+    /// None for a window that is written in an OVER clause.
     name: Option<String>,
     window: ast::Window,
 }
 
-/// A window function call that is bound, but not yet its window.
+/// A bound window function call. Its window is not bound yet.
 #[derive(Debug)]
 struct WindowCall {
     /// An index in [TypedWindows::definitions].
@@ -251,9 +253,9 @@ struct WindowCall {
 
 #[derive(Debug)]
 enum WindowCallFunction {
-    /// Such as `rank()`.
+    /// For example `rank()`.
     Window(crate::dialect::DialectWindowFunc),
-    /// Such as `sum(x)`. The frame of the window decides which code computes it
+    /// For example `sum(x)`. The frame of the window decides which code computes it
     /// ([rows_can_leave_aggregate]).
     Aggregate {
         function: ast::FunctionId,
@@ -595,15 +597,16 @@ pub(in crate::translate) fn bind_names_and_subqueries(
     )
 }
 
-/// Binds every window of a query with a typer, and puts each window call in its window. Returns
-/// the windows without their calls, also those that no call uses. Same job
-/// as PostgreSQL's transformWindowDefinitions, and at the same time: after all other clauses. So
-/// in `SELECT count(*) OVER (ORDER BY concat($1, 'x')) FROM t WHERE a > $1` the WHERE clause gives
-/// `$1` its type. A bad name is an error also in a window that no call uses: `SELECT a FROM t
-/// WINDOW w AS (ORDER BY nosuch)`.
+/// Binds all windows of a query with a typer. Adds each window call to its window in `query`.
+/// Returns the windows without their calls, also a window that no call uses.
 ///
-/// FIXME(pg-window): PostgreSQL also computes the keys of a window that no call uses. `WINDOW w AS
-/// (ORDER BY 1 / (a - 1))` can fail there with a division by zero. Here it never does.
+/// Same job as PostgreSQL's transformWindowDefinitions. It runs after all other clauses are bound:
+/// - In `SELECT count(*) OVER (ORDER BY concat($1, 'x')) FROM t WHERE a > $1`, WHERE gives `$1` its
+///   type.
+/// - `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)` is an error, although no call uses `w`.
+///
+/// FIXME(pg-window): PostgreSQL also computes the keys of a window that no call uses, so
+/// `WINDOW w AS (ORDER BY 1 / (a - 1))` can fail with a division by zero. Here it never fails.
 #[inline(never)]
 pub(in crate::translate) fn bind_window_definitions(
     tables: &mut TableReferences,
@@ -1505,8 +1508,8 @@ fn bind_and_type(
     wrap_as_inlinable_call(binding, expr, None, false, scope, resolver, typing)
 }
 
-/// Binds and types the children of `parent` from left to right. The typer can convert each one
-/// before the next one is typed.
+/// Binds and types the children of `parent` from left to right. The typer can convert a child
+/// before the next child is typed.
 fn bind_operands(
     binding: &mut NameBinding<'_, '_, '_>,
     parent: &mut Expr,
@@ -2176,9 +2179,13 @@ fn array_literal_elements(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     }
 }
 
-/// Binds and types a function call in PostgreSQL's order: the arguments and WITHIN GROUP, then
-/// FILTER, then the typer chooses the function and casts the arguments, then ORDER BY. Only the
-/// chosen function tells whether the call is an aggregate.
+/// Binds and types a function call, in the same order as PostgreSQL:
+/// 1. the arguments and WITHIN GROUP,
+/// 2. FILTER,
+/// 3. the typer picks the function and casts the arguments,
+/// 4. ORDER BY.
+///
+/// Only the picked function tells whether the call is an aggregate.
 fn bind_typed_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -2253,8 +2260,8 @@ fn bind_typed_call(
     for argument in arguments {
         bind_and_type(binding, argument, &arguments_scope, resolver, typing)?;
     }
-    // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
-    // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+    // The keys of WITHIN GROUP are arguments, so they need types before the typer picks the
+    // function. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
     if within_group {
         for key in order_by {
             bind_and_type(binding, key, &parts_scope, resolver, typing)?;
@@ -2596,8 +2603,8 @@ fn sort_keys_as_stored(mut keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColum
     keys
 }
 
-/// Turns a call with OVER into an [ast::Typed::WindowFunc] node and adds it to the query's calls,
-/// for [bind_window_definitions]. Same job as PostgreSQL's transformWindowFuncCall.
+/// Makes an [ast::Typed::WindowFunc] node from a call with OVER, and adds the call to the query for
+/// [bind_window_definitions]. Same job as PostgreSQL's transformWindowFuncCall.
 fn bind_typed_window(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -2672,8 +2679,9 @@ fn bind_typed_window(
         collation: chosen.result.collation,
         input_collation: chosen.input_collation,
     }));
-    // We copy this call into the list of calls below. Do stage 2 ([simplify]) first, so that the copy
-    // is the same as the call. The typer leaves a window call as it is, so give it each part.
+    // The list of calls below gets a copy of this call. Simplify the call first ([simplify]), so
+    // that both are the same. The typer does not simplify inside a window call, so do it for each
+    // child.
     let Expr::Typed(call) = &mut *expr else {
         unreachable!("the call is the WindowFunc node that this function made");
     };
@@ -2684,8 +2692,8 @@ fn bind_typed_window(
     if binding.inlinable_calls > 0 {
         inline_sql_function_bodies(expr)?;
     }
-    // The copy in the list of calls needs its collations, so finish the call before we copy it. The
-    // clause finishes it again later. That is fine, the result is the same.
+    // The copy also needs its collations, so finish the call now. The clause finishes it again
+    // later, with the same result.
     typing.finish_expr(
         expr,
         crate::dialect::ExprClauseKind::Result,
@@ -2704,7 +2712,7 @@ fn bind_typed_window(
     };
     let function = match window_func {
         Some(window_func) => WindowCallFunction::Window(window_func),
-        // Make this after the call is finished, because max(text) needs to know the collation.
+        // Needs the finished call, because max(text) uses the collation.
         None => WindowCallFunction::Aggregate {
             function,
             site: aggregate_call_site(binding, typed, args.iter(), *input_collation, resolver),
@@ -2726,7 +2734,8 @@ fn bind_typed_window(
     Ok(())
 }
 
-/// Finds the window of an OVER clause in the query's definitions, or adds it.
+/// Returns the index of the window of an OVER clause in the query's windows. Adds the window if it
+/// is not there.
 fn window_definition_of_call(
     over: ast::Over,
     query: &QueryBindContext,
@@ -2756,7 +2765,7 @@ fn window_definition_of_call(
     }
 }
 
-/// Puts `call` in the window of the query that has the definition of `window`, or in a new one.
+/// Adds `call` to the window in `query` that equals `window`. Adds the window if it is not there.
 fn add_window_call(
     call: WindowCall,
     mut window: Window,
@@ -2774,9 +2783,9 @@ fn add_window_call(
             crate::function::AccumulatorFunc::Window(window_func.func)
         }
         WindowCallFunction::Aggregate { function, site } => {
-            // When the first row of the frame moves, as in `ROWS 1 PRECEDING`, a row can leave the
-            // aggregate. NoOthers drops nothing, but it tells the window code to keep the rows of
-            // the frame, so that it can take them out or read the frame again.
+            // If the start of the frame moves, as in `ROWS 1 PRECEDING`, rows leave the frame.
+            // NoOthers excludes no row, but it makes the window code keep the rows of the frame, so
+            // that it can remove them from the aggregate or read them again.
             if !matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) {
                 window
                     .frame
@@ -2792,7 +2801,7 @@ fn add_window_call(
                 crate::dialect::DialectAggregate {
                     site,
                     func: resolver.catalog.typer().agg_func(request)?,
-                    // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
+                    // Direct arguments need WITHIN GROUP, which the typer refuses with OVER.
                     direct_count: 0,
                 },
             )))
@@ -2800,9 +2809,9 @@ fn add_window_call(
     };
     let volatile = expr_is_volatile(&expr, resolver)?;
     let windows = &mut query.windows.borrow_mut().0;
-    // The same call twice in one window runs only once, as in PostgreSQL. PostgreSQL runs a
-    // volatile call each time, unless one of the two is an ORDER BY key of the query. We find the
-    // value of a call by comparing expressions, so we cannot tell the two apart.
+    // If a window has the same call two times, it runs once, as in PostgreSQL. But PostgreSQL runs
+    // a volatile call two times, unless one of them is an ORDER BY key of the query. We cannot do
+    // that, because we find the value of a call by comparing expressions.
     let is_listed = windows
         .iter()
         .flat_map(|window| &window.functions)
@@ -2816,8 +2825,8 @@ fn add_window_call(
         }
         return Ok(());
     }
-    // Calls with the same PARTITION BY, ORDER BY and frame share one window, as in `sum(a) OVER
-    // w, count(*) OVER w`. PostgreSQL does the same.
+    // Calls with the same PARTITION BY, ORDER BY and frame share one window, as in PostgreSQL.
+    // Example: `sum(a) OVER w, count(*) OVER w`.
     let index = windows
         .iter()
         .position(|listed| listed.has_same_definition(&window))
@@ -2898,8 +2907,9 @@ fn use_own_frame_of_function(
     Ok(())
 }
 
-/// Works out one window: PARTITION BY, ORDER BY, the frame, and what it takes from an earlier
-/// window of the WINDOW clause, which is in `named`.
+/// Binds one window: PARTITION BY, ORDER BY and the frame. If the window builds on an earlier one,
+/// as in `WINDOW w2 AS (w1 ORDER BY a)`, also copies the keys of that one. `named` has the earlier
+/// windows of the WINDOW clause.
 fn bind_window_definition(
     binding: &mut NameBinding<'_, '_, '_>,
     definition: &WindowDefinition,

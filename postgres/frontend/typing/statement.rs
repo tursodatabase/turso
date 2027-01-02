@@ -65,7 +65,7 @@ impl StatementTyperState {
         crate::typing::expr::simplify_bool_arms(expr);
     }
 
-    /// [turso_core::dialect::StatementTyper::coerce_operand].
+    /// See [turso_core::dialect::StatementTyper::coerce_operand].
     pub(crate) fn coerce_operand(
         &mut self,
         parent: &Expr,
@@ -75,7 +75,7 @@ impl StatementTyperState {
         self.parse_state(context).coerce_operand(parent, operands)
     }
 
-    /// [turso_core::dialect::StatementTyper::finish_aggregate].
+    /// See [turso_core::dialect::StatementTyper::finish_aggregate].
     pub(crate) fn finish_aggregate(
         &mut self,
         call: &mut Expr,

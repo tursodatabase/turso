@@ -659,9 +659,9 @@ impl ParseState<'_> {
         Ok(chosen)
     }
 
-    /// The part of `transformAggregateCall` that types ORDER BY, WITHIN GROUP and DISTINCT, and
-    /// then checks the calls in the parts of the aggregate. `count(DISTINCT sum(a) ORDER BY a)`
-    /// fails with 42P10, because the check of DISTINCT comes first.
+    /// The last part of `transformAggregateCall`. Types ORDER BY, WITHIN GROUP and DISTINCT, and
+    /// then looks for calls that are not allowed in an aggregate. DISTINCT is checked first, so
+    /// `count(DISTINCT sum(a) ORDER BY a)` fails with 42P10.
     pub(super) fn transform_aggregate_call(&mut self, call: &mut Expr) -> Result<()> {
         let (distinctness, args, order_by, within_group, filter_over) = match call {
             Expr::FunctionCall {
@@ -686,8 +686,7 @@ impl ParseState<'_> {
             self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
         }
         if matches!(distinctness, Some(Distinctness::Distinct)) {
-            // With DISTINCT, each sort key must be an argument. The typed tree has no text
-            // location, as equal() ignores it.
+            // With DISTINCT, each sort key must be an argument.
             if order_by.iter().any(|sorted| !args.contains(&sorted.expr)) {
                 return Err(Report::new(
                     errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
@@ -698,8 +697,8 @@ impl ParseState<'_> {
             for arg in args.iter_mut() {
                 self.add_distinct_aggregate_argument(arg)?;
             }
-            // The input is sorted by the argument, NULLs last: `array_agg(DISTINCT x)`
-            // returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
+            // DISTINCT sorts the input by the argument, with NULL last: `array_agg(DISTINCT x)`
+            // returns `{1,3,NULL}`. Add that ORDER BY for core.
             if let ([arg], true) = (args.as_slice(), order_by.is_empty()) {
                 order_by.push(SortedColumn {
                     expr: arg.clone(),

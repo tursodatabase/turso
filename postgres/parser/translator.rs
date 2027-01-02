@@ -4176,9 +4176,9 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// Port of `transformAExprBetween`: `x BETWEEN a AND b` is `x >= a AND x <= b`, and `x NOT
-    /// BETWEEN a AND b` is `x < a OR x > b`. SYMMETRIC also tests with `a` and `b` in the other order.
-    /// PostgreSQL types and evaluates each copy of `x` on its own.
+    /// Port of `transformAExprBetween`: `x BETWEEN a AND b` becomes `x >= a AND x <= b`, and `x NOT
+    /// BETWEEN a AND b` becomes `x < a OR x > b`. SYMMETRIC also tests with `a` and `b` swapped.
+    /// PostgreSQL types and computes each copy of `x` on its own.
     fn translate_between_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -9726,8 +9726,8 @@ fn subscripted(base: ast::Expr, indices: Vec<ast::SubscriptIndex>) -> ast::Expr 
     unresolved(ast::Unresolved::Subscript { base, indices })
 }
 
-/// `expr` as an operand of an operator or test, in parentheses when it is itself an operator or
-/// test. Without them, `(1+2)*3` in a stored DEFAULT would print as `1 + 2 * 3`.
+/// Puts `expr` in parentheses if it is an operator or a test. Without them, `(1+2)*3` in a stored
+/// DEFAULT prints as `1 + 2 * 3`.
 fn as_operand(expr: ast::Expr) -> ast::Expr {
     let is_written_without_brackets = match &expr {
         ast::Expr::Binary(..)

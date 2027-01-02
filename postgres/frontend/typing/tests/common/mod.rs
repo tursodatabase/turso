@@ -498,7 +498,7 @@ fn bind(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(),
     typer.type_node(expr, cx)
 }
 
-/// The children of `expr`, in the order that core binds them.
+/// Returns the children of `expr`, in the order in which core binds them.
 fn children(expr: &mut Expr) -> Vec<&mut Expr> {
     match expr {
         Expr::Unresolved(node) => {
