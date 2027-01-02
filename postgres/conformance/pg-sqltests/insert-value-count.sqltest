@@ -182,7 +182,7 @@ expect error {
     INSERT has more target columns than expressions
 }
 
-# A VALUES list with its own WITH clause is a query, and not the list of the INSERT.
+# In PostgreSQL, WITH .. VALUES is a query. So '9' is text, and DEFAULT is an error.
 setup default_and_text {
     CREATE TABLE e (a int DEFAULT 42, b text);
 }
@@ -229,7 +229,7 @@ expect {
     42|outer
 }
 
-# The source gets its types first, and then the INSERT converts its columns.
+# UNION, EXCEPT and DISTINCT compare the values before the INSERT converts them.
 setup numbers {
     CREATE TABLE s (x numeric, y text);
     INSERT INTO s VALUES (1.4, 'p'), (1.2, 'q'), (1.2, 'q'), (7.6, NULL);
