@@ -2142,6 +2142,49 @@ async fn finish_returns_the_error_of_a_failed_commit() {
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
 }
 
+#[tokio::test]
+async fn commit_rolls_back_when_commit_leaves_transaction_open() {
+    use turso::transaction::DropBehavior;
+
+    let mut conn = Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .await
+    .unwrap();
+
+    for drop_behavior in [
+        DropBehavior::Rollback,
+        DropBehavior::Commit,
+        DropBehavior::Panic,
+    ] {
+        let mut tx = conn.transaction().await.unwrap();
+        tx.set_drop_behavior(drop_behavior);
+        tx.execute("INSERT INTO child VALUES (99)", ())
+            .await
+            .unwrap();
+        let result = tx.commit().await;
+
+        assert!(
+            matches!(result, Err(Error::Constraint(_))),
+            "{drop_behavior:?}: {result:?}"
+        );
+        assert!(conn.is_autocommit().unwrap(), "{drop_behavior:?}");
+        assert_eq!(
+            query_i64(&conn, "SELECT count(*) FROM child").await,
+            0,
+            "{drop_behavior:?}"
+        );
+    }
+}
+
 /// The COMMIT of a batch fails while another connection holds the exclusive
 /// lock. The error of the batch is that conflict.
 #[tokio::test]

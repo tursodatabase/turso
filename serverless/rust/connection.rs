@@ -731,6 +731,35 @@ mod tests {
         conn.execute("ROLLBACK", ()).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn commit_rolls_back_when_commit_leaves_transaction_open() {
+        let server = PipelineTestServer::start().await;
+        let mut conn = crate::Builder::new_remote(server.url())
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+
+        for drop_behavior in [
+            DropBehavior::Rollback,
+            DropBehavior::Commit,
+            DropBehavior::Panic,
+        ] {
+            let mut tx = conn.transaction().await.unwrap();
+            tx.set_drop_behavior(drop_behavior);
+            tx.execute("FAIL_COMMIT_DEFERRED_FK", ()).await.unwrap();
+            let result = tx.commit().await;
+
+            assert!(
+                matches!(result, Err(Error::Constraint(_))),
+                "{drop_behavior:?}: {result:?}"
+            );
+            assert!(conn.is_autocommit().unwrap(), "{drop_behavior:?}");
+            conn.execute("SELECT 1", ()).await.unwrap();
+        }
+    }
+
     #[derive(Default)]
     struct PipelineStreamState {
         autocommit: bool,
