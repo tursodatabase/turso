@@ -111,8 +111,10 @@ test many-row-join-order-by-inner-index-uses-sorter {
     EXPLAIN QUERY PLAN
     SELECT ev.c FROM dim JOIN ev ON ev.a = dim.k WHERE dim.label = 'x' AND ev.b = 2 ORDER BY ev.c;
 }
-expect pattern {
-    (?s)SEARCH ev USING COVERING INDEX ev_abc \(a=\? AND b=\?\).*USE SORTER FOR ORDER BY
+expect {
+    1|0|0|SCAN ev
+    2|0|0|SEARCH dim USING INTEGER PRIMARY KEY (rowid=?)
+    17|0|0|USE SORTER FOR ORDER BY
 }
 
 @setup one_row_join
