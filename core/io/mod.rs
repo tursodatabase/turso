@@ -24,9 +24,11 @@ cfg_block! {
 
     #[cfg(all(target_family = "unix", not(miri)))] {
         mod unix;
+        mod unix_lock;
         #[cfg(feature = "fs")]
         pub use unix::UnixIO;
         pub use unix::UnixIO as PlatformIO;
+        pub use unix_lock::LockableFile;
         pub use PlatformIO as SyscallIO;
     }
 
@@ -92,12 +94,18 @@ impl FileId {
 /// Return the OS-level file identity for a path.
 #[cfg(unix)]
 pub fn get_file_id(path: &str) -> Result<FileId, std::io::Error> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)?;
-    Ok(FileId {
-        dev: m.dev(),
-        ino: m.ino(),
-    })
+    Ok(FileId::from(&std::fs::metadata(path)?))
+}
+
+#[cfg(unix)]
+impl From<&std::fs::Metadata> for FileId {
+    fn from(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        FileId {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
 }
 
 #[cfg(windows)]

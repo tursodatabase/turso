@@ -1872,6 +1872,52 @@ mod tests {
         LimboError, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, Value,
     };
 
+    /// SQLite in another process must not get a lock on the file while the first database is
+    /// open. An OFD lock conflicts with a POSIX lock as a lock of another process does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_open_of_a_path_keeps_the_file_lock() {
+        use turso_core::{io::SharedWalLockKind, IO};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("lock.db");
+        let path = path.to_str().unwrap();
+        for vfs in [IoBackend::Default, IoBackend::Syscall] {
+            let open = || {
+                let db = TursoDatabase::new(TursoDatabaseConfig {
+                    path: path.to_string(),
+                    experimental_features: None,
+                    async_io: false,
+                    encryption: None,
+                    vfs: vfs.clone(),
+                    io: None,
+                    db_file: None,
+                    page_codec: None,
+                    open_flags: OpenFlags::default(),
+                });
+                assert!(!db.open().unwrap().is_io());
+                db
+            };
+            let first = open();
+            let probe = turso_core::UnixIO::new()
+                .unwrap()
+                .open_file(path, OpenFlags::NoLock, false)
+                .unwrap();
+            let is_locked = || {
+                !probe
+                    .shared_wal_probe_exclusive_byte(0, SharedWalLockKind::LinuxOfd)
+                    .unwrap()
+            };
+            assert!(is_locked());
+
+            drop(open());
+            assert!(is_locked());
+
+            drop(first);
+            assert!(!is_locked());
+        }
+    }
+
     #[test]
     fn structured_constraint_errors_keep_sqlite_codes() {
         for kind in [

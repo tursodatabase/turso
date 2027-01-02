@@ -9,17 +9,17 @@ use crate::io::clock::{Clock, DefaultClock, MonotonicInstant, WallClockInstant};
 use crate::io::unix::{
     unix_shared_wal_lock_byte, unix_shared_wal_map, unix_shared_wal_unlock_byte,
 };
+use crate::io::unix_lock::LockableFile;
 use crate::storage::wal::CKPT_BATCH_PAGES;
 use crate::sync::Mutex;
 use crate::turso_assert;
 use crate::{CompletionError, LimboError, Result};
-use rustix::fs::{self, FlockOperation};
 use std::ptr::NonNull;
 use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
     ops::Deref,
-    os::{fd::AsFd, unix::io::AsRawFd},
+    os::unix::io::AsRawFd,
     sync::Arc,
 };
 use tracing::{debug, trace, warn};
@@ -459,15 +459,7 @@ impl IO for UringIO {
 
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn File>> {
         trace!("open_file(path = {})", path);
-        let mut file = std::fs::File::options();
-        file.read(true);
-
-        if !flags.contains(OpenFlags::ReadOnly) {
-            file.write(true);
-            file.create(flags.contains(OpenFlags::Create));
-        }
-
-        let file = file.open(path).map_err(|e| io_error(e, "open"))?;
+        let file = LockableFile::open(path, flags)?;
         let uring_file = Arc::new(UringFile {
             ring: self.ring.clone(),
             state: self.state.clone(),
@@ -691,7 +683,7 @@ struct UringFile {
     ring: Arc<io_uring::IoUring>,
     state: Arc<Mutex<RingState>>,
     caps: Arc<UringCapabilities>,
-    file: std::fs::File,
+    file: LockableFile,
 }
 
 impl Deref for UringFile {
@@ -707,40 +699,11 @@ crate::assert::assert_send_sync!(UringFile);
 
 impl File for UringFile {
     fn lock_file(&self, exclusive: bool) -> Result<()> {
-        let fd = self.file.as_fd();
-        // F_SETLK is a non-blocking lock. The lock will be released when the file is closed
-        // or the process exits or after an explicit unlock.
-        fs::fcntl_lock(
-            fd,
-            if exclusive {
-                FlockOperation::NonBlockingLockExclusive
-            } else {
-                FlockOperation::NonBlockingLockShared
-            },
-        )
-        .map_err(|e| {
-            let io_error = std::io::Error::from(e);
-            let message = match io_error.kind() {
-                ErrorKind::WouldBlock => {
-                    "Failed locking file. File is locked by another process".to_string()
-                }
-                _ => format!("Failed locking file, {io_error}"),
-            };
-            LimboError::LockingError(message)
-        })?;
-
-        Ok(())
+        self.file.lock(exclusive)
     }
 
     fn unlock_file(&self) -> Result<()> {
-        let fd = self.file.as_fd();
-        fs::fcntl_lock(fd, FlockOperation::NonBlockingUnlock).map_err(|e| {
-            LimboError::LockingError(format!(
-                "Failed to release file lock: {}",
-                std::io::Error::from(e)
-            ))
-        })?;
-        Ok(())
+        self.file.unlock()
     }
 
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
@@ -909,12 +872,6 @@ impl File for UringFile {
     }
 }
 
-impl Drop for UringFile {
-    fn drop(&mut self) {
-        self.unlock_file().expect("Failed to unlock file");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,6 +880,11 @@ mod tests {
     #[test]
     fn test_multiple_processes_cannot_open_file() {
         common::tests::test_multiple_processes_cannot_open_file(UringIO::new);
+    }
+
+    #[test]
+    fn drop_of_a_second_handle_keeps_the_file_lock() {
+        common::tests::test_drop_of_a_second_handle_keeps_the_file_lock(UringIO::new);
     }
 
     #[test]

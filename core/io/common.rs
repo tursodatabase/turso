@@ -59,4 +59,33 @@ pub mod tests {
         run_test_child_process(create_io).unwrap();
         run_test_parent_process(create_io);
     }
+
+    /// The probe uses an OFD lock, which conflicts with a POSIX lock of the same process.
+    #[cfg(target_os = "linux")]
+    pub(in crate::io) fn test_drop_of_a_second_handle_keeps_the_file_lock<T: IO>(
+        create_io: fn() -> Result<T>,
+    ) {
+        use crate::io::{OpenFlags, SharedWalLockKind};
+
+        for second_flags in [OpenFlags::None, OpenFlags::ReadOnly, OpenFlags::NoLock] {
+            let temp_file = NamedTempFile::new().unwrap();
+            let path = temp_file.path().to_str().unwrap();
+            let io = create_io().unwrap();
+            let probe = io.open_file(path, OpenFlags::NoLock, false).unwrap();
+            let is_locked = || {
+                !probe
+                    .shared_wal_probe_exclusive_byte(0, SharedWalLockKind::LinuxOfd)
+                    .unwrap()
+            };
+
+            let first = io.open_file(path, OpenFlags::None, false).unwrap();
+            assert!(is_locked(), "{second_flags:?}");
+
+            drop(io.open_file(path, second_flags, false).unwrap());
+            assert!(is_locked(), "{second_flags:?}");
+
+            drop(first);
+            assert!(!is_locked(), "{second_flags:?}");
+        }
+    }
 }
