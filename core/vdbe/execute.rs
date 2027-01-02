@@ -529,6 +529,7 @@ pub(super) fn op_checkpoint(
         },
         insn
     );
+    connection.check_reload_after_external_restore_of_db(*database)?;
     if *database == crate::TEMP_DB_ID && connection.temp.database.read().is_none() {
         set_not_in_wal_result(state, *dest);
         state.pc += 1;
@@ -3946,6 +3947,7 @@ fn op_transaction_inner(
             "Transaction instruction should not be used in trigger subprograms"
         );
     }
+    connection.check_reload_after_external_restore_of_db(*db)?;
     let write = matches!(
         tx_mode,
         TransactionMode::Write | TransactionMode::Concurrent
