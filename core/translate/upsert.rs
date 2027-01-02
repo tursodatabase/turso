@@ -480,17 +480,15 @@ pub(super) fn bind_do_update(
         .dialect
         .checks()
         .check_set_row_subquery(&|| {
-            set_row_subqueries_read_changed_rows(
+            Ok(set_row_subqueries_read_changed_rows(
                 query
                     .subqueries
                     .borrow()
                     .iter()
                     .filter(|s| row_subqueries.contains(&s.internal_id)),
                 &tables.joined_tables()[0],
-                sets,
                 false,
-                resolver,
-            )
+            ))
         })?;
     // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
