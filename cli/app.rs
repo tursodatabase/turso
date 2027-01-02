@@ -1708,7 +1708,8 @@ impl Limbo {
             let prefix = (name != "main").then_some(&name);
             let sql = match pattern {
                 Some(pattern) => format!(
-                    "SELECT name FROM {name}.sqlite_schema WHERE type in ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name LIKE '{pattern}' ORDER BY 1"
+                    "SELECT name FROM {name}.sqlite_schema WHERE type in ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name LIKE '{}' ORDER BY 1",
+                    pattern.replace('\'', "''")
                 ),
                 None => format!(
                     "SELECT name FROM {name}.sqlite_schema WHERE type in ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY 1"
