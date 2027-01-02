@@ -6196,14 +6196,13 @@ pub(crate) enum ParenthesizedJoinColumnSource {
     /// Turso keeps these names separate because quoted names can contain dots.
     /// SQLite's dot-separated string cannot represent those names.
     Table {
-        /// The namespace of a stored table or a virtual table.
-        namespace: Option<NamespaceRef>,
+        database_id: Option<usize>,
         table_name: String,
         column_name: String,
     },
     /// An implicit rowid keeps its table name but matches each rowid alias.
     RowId {
-        namespace: Option<NamespaceRef>,
+        database_id: Option<usize>,
         table_name: String,
         /// [crate::dialect::NameFacts::row_id_names] of the dialect.
         names: &'static [&'static str],
@@ -6214,22 +6213,22 @@ impl ParenthesizedJoinColumnSource {
     pub(crate) fn matches_table(
         &self,
         rules: &dyn IdentRules,
-        namespace: Option<NamespaceRef>,
+        database_id: Option<usize>,
         table_name: &str,
     ) -> bool {
         match self {
             Self::Using { .. } => false,
             Self::Table {
-                namespace: saved_namespace,
+                database_id: saved_database,
                 table_name: saved_table,
                 ..
             }
             | Self::RowId {
-                namespace: saved_namespace,
+                database_id: saved_database,
                 table_name: saved_table,
                 ..
             } => {
-                namespace.is_none_or(|namespace| *saved_namespace == Some(namespace))
+                database_id.is_none_or(|database| *saved_database == Some(database))
                     && ident::same(rules, saved_table, table_name)
             }
         }
@@ -6247,14 +6246,6 @@ impl ParenthesizedJoinColumnSource {
             Self::RowId { names, .. } => names
                 .iter()
                 .any(|name| ident::same(rules, name, column_name)),
-        }
-    }
-
-    /// The namespace of the source table, if it is a stored table or a virtual table.
-    pub(crate) fn namespace(&self) -> Option<NamespaceRef> {
-        match self {
-            Self::Using { .. } => None,
-            Self::Table { namespace, .. } | Self::RowId { namespace, .. } => *namespace,
         }
     }
 

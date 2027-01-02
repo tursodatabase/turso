@@ -1860,8 +1860,8 @@ fn parenthesized_join_output_columns(
             })
         };
 
-        let namespace = matches!(source_table.table, Table::BTree(_) | Table::Virtual(_))
-            .then_some(source_table.namespace);
+        let database_id = matches!(source_table.table, Table::BTree(_) | Table::Virtual(_))
+            .then_some(source_table.namespace.database_id);
         let source_join_columns = source_table.table.parenthesized_join_columns();
         for (column_index, column) in source_table.columns().iter().enumerate() {
             let column_name = column.name.as_str();
@@ -1872,7 +1872,7 @@ fn parenthesized_join_output_columns(
                 None if column.hidden() => continue,
                 None => ParenthesizedJoinColumn {
                     source: ParenthesizedJoinColumnSource::Table {
-                        namespace,
+                        database_id,
                         table_name: alias_or_stored_name(source_table).to_string(),
                         column_name: column_name.to_string(),
                     },
@@ -1913,7 +1913,7 @@ fn parenthesized_join_output_columns(
             ));
             join_columns.push(ParenthesizedJoinColumn {
                 source: ParenthesizedJoinColumnSource::RowId {
-                    namespace,
+                    database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
                     names: row_id_names,
                 },
@@ -2727,11 +2727,6 @@ fn parse_join(
         from_scope,
         connection,
     )?;
-    let (added_table, earlier_tables) = table_references
-        .joined_tables()
-        .split_last()
-        .expect("the joined table was just added");
-    check_table_names_in_from(earlier_tables, added_table, resolver)?;
     plan_join_constraint(
         join_operator,
         constraint,
@@ -2741,79 +2736,6 @@ fn parse_join(
         has_right_or_full_join,
         from_item_start,
     )
-}
-
-/// Asks the dialect whether `added` may have the name of one of `earlier`, the tables before it in
-/// the same FROM clause. SQLite allows the name and finds the ambiguity when it looks up a column.
-/// A table of a parenthesized join without an alias has its name in the query around the join too.
-#[inline(never)]
-pub(super) fn check_table_names_in_from(
-    earlier: &[JoinedTable],
-    added: &JoinedTable,
-    resolver: &Resolver,
-) -> Result<()> {
-    let rules = resolver.schema().ident_rules();
-    let mut added_names = Vec::new();
-    collect_names_in_from(added, &mut added_names);
-    let mut earlier_names = Vec::new();
-    for table in earlier {
-        collect_names_in_from(table, &mut earlier_names);
-    }
-    for added in &added_names {
-        for earlier in &earlier_names {
-            if crate::schema::ident::same(rules, added.name, earlier.name) {
-                resolver
-                    .catalog
-                    .dialect
-                    .checks()
-                    .check_repeated_table_name(
-                        added.name,
-                        matches!(
-                            (added.stored_in, earlier.stored_in),
-                            (Some(added), Some(earlier)) if added != earlier
-                        ),
-                    )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The name of a table in a FROM clause.
-struct NameInFrom<'a> {
-    name: &'a str,
-    /// The namespace of a stored table that has no alias.
-    stored_in: Option<crate::namespace::NamespaceRef>,
-}
-
-/// Adds the name of `table` to `names`. A parenthesized join adds the names of its tables, and a
-/// subquery without an alias adds none.
-fn collect_names_in_from<'a>(table: &'a JoinedTable, names: &mut Vec<NameInFrom<'a>>) {
-    if let Table::FromClauseSubquery(subquery) = &table.table {
-        if subquery.parenthesized_join_columns.is_some() {
-            let Plan::Select(join) = &*subquery.plan else {
-                unreachable!("a parenthesized join is one SELECT plan");
-            };
-            for table in join.table_references.joined_tables() {
-                collect_names_in_from(table, names);
-            }
-            return;
-        }
-        if !table.has_alias && subquery.cte.is_none() {
-            return;
-        }
-    }
-    let is_stored = match &table.table {
-        Table::BTree(_) => true,
-        Table::Virtual(table) => {
-            !matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_))
-        }
-        Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
-    };
-    names.push(NameInFrom {
-        name: &table.identifier,
-        stored_in: (is_stored && !table.has_alias).then_some(table.namespace),
-    });
 }
 
 /// Plans the join operator and the join constraint of the table that a join
@@ -2862,6 +2784,8 @@ fn plan_join_constraint(
         crate::bail_parse_error!("a NATURAL join may not have an ON or USING clause");
     }
 
+    // SQLite allows duplicate table names/aliases in FROM clauses.
+    // Ambiguity is detected later during column resolution.
     // The condition can name the tables from `first_visible_table` on.
     let first_visible_table = if resolver
         .facts()
@@ -3111,7 +3035,6 @@ fn names_of_star(tables: &[JoinedTable], resolver: &Resolver) -> Vec<ast::Name> 
 ///
 /// SQLite merges all earlier copies when a RIGHT or FULL JOIN exists anywhere
 /// in the FROM list. It also rejects an unmerged duplicate in that mode.
-/// PostgreSQL mode uses the result only for a column that no earlier join merged.
 fn find_left_using_column(
     tables: &[JoinedTable],
     column_name: &str,
@@ -3188,6 +3111,7 @@ fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Res
         .find(|table| read_table_ids.contains(&table.internal_id))
         .map(|table| table.identifier.as_str()))
 }
+/// PostgreSQL mode uses the result only for a column that no earlier join merged.
 
 /// Replaces each `*` and `table.*` in the result columns with one result
 /// column for each column that it selects. This function is not inlined, so
@@ -3245,7 +3169,6 @@ pub(super) fn expand_star(
     let column_count = tables.iter().map(|table| table.columns().len()).sum();
     out_columns.reserve(column_count);
     let using_makes_new_column = resolver.facts().names.using_makes_new_column;
-    let star_looks_up_names = resolver.facts().names.star_looks_up_names;
     // Most tables have few columns, so the reads of 8 columns are inline.
     let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
         SmallVec::with_capacity(column_count);
@@ -3262,12 +3185,11 @@ pub(super) fn expand_star(
         // If this table's identifier appears more than once in the FROM clause,
         // expanding * would produce ambiguous column references (matches SQLite).
         // However, columns deduplicated by USING/NATURAL are not ambiguous.
-        let has_duplicate_identifier = star_looks_up_names
-            && tables
-                .iter()
-                .filter(|t| t.identifier == table.identifier)
-                .count()
-                > 1;
+        let has_duplicate_identifier = tables
+            .iter()
+            .filter(|t| t.identifier == table.identifier)
+            .count()
+            > 1;
         if has_duplicate_identifier {
             // Collect all USING columns from duplicate tables (both this table's
             // own join_info and the join_info of other tables with the same identifier).
@@ -3309,9 +3231,6 @@ pub(super) fn expand_star(
                 ));
             }
         } else {
-            // SQLite fails when the merged name of a parenthesized join is ambiguous in it, also
-            // for `*`. Example: `SELECT * FROM (a JOIN b USING (i) JOIN e) s`, where `e` has a
-            // column `i` too.
             for join_column in join_columns.unwrap_or_default() {
                 if let ParenthesizedJoinColumnSource::Using { column_name } = &join_column.source {
                     find_unqualified_column(&table.table, column_name)?;
@@ -3337,9 +3256,8 @@ pub(super) fn expand_star(
                 if tables.len() == 1 && !using_makes_new_column {
                     column_index = rebind_parenthesized_star_column(table, column_name)?;
                 }
-            } else if star_looks_up_names
-                && parenthesized_star_source_match(tables, table_index, column_name)
-                    == StarSourceMatch::Ambiguous
+            } else if parenthesized_star_source_match(tables, table_index, column_name)
+                == StarSourceMatch::Ambiguous
             {
                 if matches!(&table.table, Table::BTree(_) | Table::Virtual(_)) {
                     let database_name = resolver
@@ -3386,7 +3304,6 @@ fn expand_table_star(
     long_names: bool,
 ) -> crate::Result<()> {
     let using_makes_new_column = resolver.facts().names.using_makes_new_column;
-    let star_looks_up_names = resolver.facts().names.star_looks_up_names;
     let normalized_name = crate::util::normalize_ident(resolver.schema().ident_rules(), table_name);
     let tables = table_references.joined_tables();
 
@@ -3395,11 +3312,7 @@ fn expand_table_star(
             && alias_or_stored_name(table) == normalized_name
     });
     let first_direct_match = direct_matches.next();
-    let has_second_match = direct_matches.next().is_some();
-    if !star_looks_up_names {
-        // PostgreSQL first looks for the table of the name.
-        check_star_names_one_table(tables, &normalized_name, resolver)?;
-    } else if let (Some((_, first_table)), true) = (first_direct_match, has_second_match) {
+    if let (Some((_, first_table)), Some(_)) = (first_direct_match, direct_matches.next()) {
         let column_name = first_table
             .columns()
             .iter()
@@ -3415,8 +3328,7 @@ fn expand_table_star(
 
     // SQLite binds each column after it expands `<table>.*`. A table outside
     // the group conflicts with one inside only if both contain that column.
-    let first_checked_match = first_direct_match.filter(|_| star_looks_up_names);
-    if let Some(column_name) = first_checked_match.and_then(|(table_index, table)| {
+    if let Some(column_name) = first_direct_match.and_then(|(table_index, table)| {
         table
             .columns_for_star()
             .map(|(_, column)| column.name.as_str())
@@ -3508,25 +3420,6 @@ fn expand_table_star(
     Ok(())
 }
 
-/// Fails when two tables of `tables` have the name `name` of `name.*`, in a dialect that looks for
-/// the table first. Example: `SELECT a.* FROM s1.a, s2.a` fails in PostgreSQL.
-fn check_star_names_one_table(
-    tables: &[JoinedTable],
-    name: &str,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    let tables = tables
-        .iter()
-        .map(|table| (table.identifier.as_str(), &table.table));
-    if crate::translate::expr::name_several_tables(tables, name) {
-        return Err(resolver
-            .catalog
-            .dialect
-            .refusal_error(crate::dialect::Refusal::AmbiguousTable { table: name }));
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StarSourceMatch {
     NoMatch,
@@ -3543,8 +3436,8 @@ fn parenthesized_star_source_match(
 ) -> StarSourceMatch {
     let direct_table = &tables[direct_table_index];
     let rules = direct_table.table.ident_rules();
-    let namespace = matches!(&direct_table.table, Table::BTree(_) | Table::Virtual(_))
-        .then_some(direct_table.namespace);
+    let database_id = matches!(&direct_table.table, Table::BTree(_) | Table::Virtual(_))
+        .then_some(direct_table.namespace.database_id);
     let mut first_table_index = None;
     for (group_index, table) in tables.iter().enumerate() {
         let Some(columns) = table.table.parenthesized_join_columns() else {
@@ -3554,7 +3447,7 @@ fn parenthesized_star_source_match(
             !column.source.is_rowid()
                 && column
                     .source
-                    .matches_table(rules, namespace, &direct_table.identifier)
+                    .matches_table(rules, database_id, &direct_table.identifier)
                 && column.source.matches_column_name(rules, column_name)
         });
         if !same_source_column {

@@ -365,27 +365,6 @@ impl DialectChecks for DialectThatCannotParse {
         }
     }
 
-    fn check_repeated_table_name(
-        &self,
-        _name: &str,
-        _are_different_stored_tables: bool,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_unread_names_of_update_from(
-        &self,
-        ambiguous_name: &dyn Fn() -> Option<String>,
-    ) -> Result<()> {
-        ambiguous_name().map_or(Ok(()), |column| {
-            Err(Refusal::AmbiguousColumn {
-                table: None,
-                column: &column,
-            }
-            .sqlite_error())
-        })
-    }
-
     fn check_join_using_column(
         &self,
         _column: &str,

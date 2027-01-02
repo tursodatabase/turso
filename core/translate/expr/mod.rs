@@ -40,7 +40,6 @@ mod metadata;
 mod affinity;
 mod binary;
 mod binding;
-pub(super) use binding::name_several_tables;
 pub use binding::AnalyzedExpression;
 pub use binding::SelfReference;
 pub(crate) use binding::{

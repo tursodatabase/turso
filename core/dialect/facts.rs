@@ -29,8 +29,7 @@ pub struct NameFacts {
     /// Whether `t.c` reads only the nearest query that has a table named `t`. If not, the
     /// search goes on in the outer queries when that table has no column `c`. Example:
     /// `SELECT (SELECT t.b FROM (SELECT 1 AS x) AS t) FROM t` reads the outer `t.b` in SQLite.
-    /// PostgreSQL fails with 42703. If true, the name also fails when that query has two tables
-    /// `t`, such as `s1.t` and `s2.t`, and only one has the column.
+    /// PostgreSQL fails with 42703.
     pub qualified_column_uses_nearest_table_only: bool,
 
     /// Whether the ON, USING or NATURAL condition of a join can name only the tables since the
@@ -49,11 +48,6 @@ pub struct NameFacts {
     /// SQLite 3.50; SQLite 3.54 gives `a.i`). It also decides the order of the columns of NATURAL
     /// JOIN, and whether `*` of a parenthesized join keeps another column with the merged name.
     pub using_makes_new_column: bool,
-
-    /// Whether `*` and `t.*` stand for column names that are looked up again. SQLite then fails for
-    /// a name that two tables of the same name have: `SELECT * FROM t, t`. PostgreSQL reads each
-    /// column of each table, so `SELECT * FROM s1.t, s2.t` works.
-    pub star_looks_up_names: bool,
 
     /// Whether RETURNING names the written row by the table name of the target, not by its
     /// alias. Example: `DELETE FROM t AS x RETURNING t.a` works in SQLite and `x.a` fails. In
@@ -323,7 +317,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         qualified_column_uses_nearest_table_only: false,
         join_condition_reads_only_tables_since_comma: false,
         using_makes_new_column: false,
-        star_looks_up_names: true,
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,

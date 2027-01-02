@@ -3804,18 +3804,6 @@ fn bind_qualified(
     let normalized_table_name = rules.key(tbl.as_str());
     let normalized_id = rules.key(id.as_str());
 
-    if resolver
-        .facts()
-        .names
-        .qualified_column_uses_nearest_table_only
-        && nearest_table_name_is_ambiguous(referenced_tables, &normalized_table_name, scope)
-    {
-        return Err(resolver.catalog.dialect.refusal_error(
-            crate::dialect::Refusal::AmbiguousTable {
-                table: tbl.as_str(),
-            },
-        ));
-    }
     let qualified_match = resolve_qualified_name(
         referenced_tables,
         resolver,
@@ -4004,64 +3992,6 @@ fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
                 .iter()
                 .any(|column| column.source.matches_table(table.ident_rules(), None, name))
         })
-}
-
-/// Whether the nearest query that has a table `name` has more than one. Example: `a` in
-/// `SELECT a.x FROM s1.a, s2.a`.
-fn nearest_table_name_is_ambiguous(
-    tables: &TableReferences,
-    name: &str,
-    scope: &BindScope<'_>,
-) -> bool {
-    if joined_tables_named(tables, name, scope.hidden_tables)
-        .next()
-        .is_some()
-    {
-        let of_query = tables
-            .joined_tables()
-            .iter()
-            .filter(|table| !scope.hidden_tables.contains(&table.internal_id))
-            .map(|table| (table.identifier.as_str(), &table.table));
-        return name_several_tables(of_query, name);
-    }
-    let queries_named = scope.queries_named();
-    let outer = || {
-        tables
-            .outer_query_refs()
-            .iter()
-            .filter(|table| table.scope_depth < queries_named)
-    };
-    let nearest = outer()
-        .filter(|table| has_name_in_query(&table.identifier, &table.table, name))
-        .map(|table| table.scope_depth)
-        .min();
-    let of_nearest_query = outer()
-        .filter(|table| Some(table.scope_depth) == nearest)
-        .map(|table| (table.identifier.as_str(), &table.table));
-    name_several_tables(of_nearest_query, name)
-}
-
-/// Whether `name` is the name of more than one of `tables`, which are FROM items with their
-/// names. A join in parentheses counts each of its tables.
-pub(in crate::translate) fn name_several_tables<'t>(
-    tables: impl Iterator<Item = (&'t str, &'t Table)>,
-    name: &str,
-) -> bool {
-    let mut found = 0;
-    for (_, table) in
-        tables.filter(|(identifier, table)| has_name_in_query(identifier, table, name))
-    {
-        found += 1;
-        // Two tables of one join with the same name are in different namespaces.
-        let mut first = None;
-        for column in table.parenthesized_join_columns().unwrap_or_default() {
-            if column.source.matches_table(table.ident_rules(), None, name) {
-                let namespace = column.source.namespace();
-                found += usize::from(*first.get_or_insert(namespace) != namespace);
-            }
-        }
-    }
-    found > 1
 }
 
 /// What `table` reads. `namespace` is the namespace of a table that a database stores.
@@ -5482,7 +5412,7 @@ fn resolve_qualified_name(
                 table_name,
                 namespace.is_some(),
             ),
-            namespace_to_match(&joined_table.table, joined_table.namespace, namespace),
+            database_id_to_match(&joined_table.table, joined_table.namespace, namespace),
             table_name,
             column_name,
         )?;
@@ -5534,7 +5464,7 @@ fn resolve_qualified_name(
                 table_name,
                 namespace.is_some(),
             ),
-            namespace_to_match(&outer_ref.table, outer_ref.namespace, namespace),
+            database_id_to_match(&outer_ref.table, outer_ref.namespace, namespace),
             table_name,
             column_name,
         )?;
@@ -5611,16 +5541,18 @@ fn qualifier_names_table(
     }
 }
 
-/// A schema name that matches the table's own namespace is already satisfied,
+/// A schema name that matches the table's own database is already satisfied,
 /// so the table can then be matched by its alias.
-fn namespace_to_match(
+fn database_id_to_match(
     table: &Table,
     table_namespace: NamespaceRef,
     namespace: Option<NamespaceRef>,
-) -> Option<NamespaceRef> {
-    namespace.filter(|namespace| {
-        *namespace != table_namespace || !matches!(table, Table::BTree(_) | Table::Virtual(_))
-    })
+) -> Option<usize> {
+    if namespace == Some(table_namespace) && matches!(table, Table::BTree(_) | Table::Virtual(_)) {
+        None
+    } else {
+        namespace.map(|namespace| namespace.database_id)
+    }
 }
 
 /// Whether the join that added this outer table merged the column with USING.
@@ -5643,7 +5575,7 @@ fn match_qualified_name_in_table(
     table: &Table,
     table_id: TableInternalId,
     qualifier_names_table: bool,
-    namespace: Option<NamespaceRef>,
+    database_id: Option<usize>,
     table_name: &str,
     column_name: &str,
 ) -> Result<QualifiedTableMatch> {
@@ -5654,7 +5586,7 @@ fn match_qualified_name_in_table(
             .filter(|(_, join_column)| {
                 join_column
                     .source
-                    .matches_table(table.ident_rules(), namespace, table_name)
+                    .matches_table(table.ident_rules(), database_id, table_name)
             })
             .peekable();
         let table_found = table_columns.peek().is_some();
@@ -5677,7 +5609,7 @@ fn match_qualified_name_in_table(
         }
     }
 
-    if namespace.is_some() || !qualifier_names_table {
+    if database_id.is_some() || !qualifier_names_table {
         return Ok(QualifiedTableMatch::NoTable);
     }
     Ok(

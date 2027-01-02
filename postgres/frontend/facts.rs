@@ -13,7 +13,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         qualified_column_uses_nearest_table_only: true,
         join_condition_reads_only_tables_since_comma: true,
         using_makes_new_column: true,
-        star_looks_up_names: false,
         returning_uses_table_name: false,
         cte_body_sees_queries_around_its_use: false,
         plain_with_query_sees_itself_and_later_queries: false,
