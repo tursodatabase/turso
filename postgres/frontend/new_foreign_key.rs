@@ -5,13 +5,16 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use turso_core::ast::RefAct;
 use turso_core::dialect::DialectTyper;
 use turso_core::schema::{BTreeTable, Column, ForeignKey, RelationKind, Schema};
-use turso_core::{NamespaceId, Result};
+use turso_core::{LimboError, NamespaceId, Result};
 use turso_pg_parser::errcodes::{
-    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FOREIGN_KEY,
+    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
+use turso_pg_parser::translator::is_system_column;
 
 use crate::catalog::{
     catalog_indexes_of, is_catalog_relation_name, is_catalog_view_name, referenced_columns,
@@ -37,6 +40,7 @@ pub(crate) fn check_new_foreign_key(
         let keys = keys_of_existing_table(schema, fk.parent_namespace, &existing);
         (existing.as_ref(), keys)
     };
+    let child_columns = referencing_columns(table, fk)?;
     let columns = referenced_positions(parent, fk)?;
     let sorted = |key: &[usize]| {
         let mut key = key.to_vec();
@@ -61,7 +65,10 @@ pub(crate) fn check_new_foreign_key(
             .collect();
         check_privilege(&names)?;
     }
-    if columns.len() != fk.child_columns.len() {
+    if child_columns.iter().any(|column| column.is_generated()) {
+        refuse_actions_that_write_columns(fk)?;
+    }
+    if columns.len() != child_columns.len() {
         return Err(sqlstate_error(
             ERRCODE_INVALID_FOREIGN_KEY,
             "number of referencing and referenced columns for foreign key disagree",
@@ -73,10 +80,7 @@ pub(crate) fn check_new_foreign_key(
             "a foreign key that references the columns of a unique constraint of table \"{name}\" in another order than the constraint"
         )));
     }
-    for (child_column, parent_column) in fk.child_columns.iter().zip(columns) {
-        let (_, child_column) = table
-            .get_column(child_column)
-            .expect("core checks that the table has the columns of the foreign key");
+    for (child_column, parent_column) in child_columns.into_iter().zip(columns) {
         let parent_column = &parent.columns()[parent_column];
         let value_type = |column: &Column| {
             column
@@ -147,6 +151,47 @@ fn referenced_table(
     }
 }
 
+/// The columns of `table` that `fk` has, in the order of the foreign key.
+fn referencing_columns<'a>(table: &'a BTreeTable, fk: &ForeignKey) -> Result<Vec<&'a Column>> {
+    fk.child_columns
+        .iter()
+        .map(|name| match table.get_column(name) {
+            Some((_, column)) => Ok(column),
+            None => Err(missing_key_column(name)),
+        })
+        .collect()
+}
+
+/// The error for `name`, which is not a column of a user in the table.
+fn missing_key_column(name: &str) -> LimboError {
+    if is_system_column(name) {
+        return sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "system columns cannot be used in foreign keys",
+            None,
+        );
+    }
+    sqlstate_error(
+        ERRCODE_UNDEFINED_COLUMN,
+        format!("column \"{name}\" referenced in foreign key constraint does not exist"),
+        None,
+    )
+}
+
+/// Refuses the actions of `fk` that write its columns, because one of them is generated.
+fn refuse_actions_that_write_columns(fk: &ForeignKey) -> Result<()> {
+    let event = match (fk.on_update, fk.on_delete) {
+        (RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault, _) => "ON UPDATE",
+        (_, RefAct::SetNull | RefAct::SetDefault) => "ON DELETE",
+        _ => return Ok(()),
+    };
+    Err(sqlstate_error(
+        ERRCODE_SYNTAX_ERROR,
+        format!("invalid {event} action for foreign key constraint containing generated column"),
+        None,
+    ))
+}
+
 /// The columns that `fk` references, as positions in `parent`, in the order of the foreign key:
 /// the columns that it names, or the primary key of `parent`.
 fn referenced_positions(parent: &BTreeTable, fk: &ForeignKey) -> Result<Vec<usize>> {
@@ -165,11 +210,7 @@ fn referenced_positions(parent: &BTreeTable, fk: &ForeignKey) -> Result<Vec<usiz
         .into_iter()
         .map(|name| match parent.get_column(name) {
             Some((position, _)) => Ok(position),
-            None => Err(sqlstate_error(
-                ERRCODE_UNDEFINED_COLUMN,
-                format!("column \"{name}\" referenced in foreign key constraint does not exist"),
-                None,
-            )),
+            None => Err(missing_key_column(name)),
         })
         .collect::<Result<Vec<_>>>()?;
     if positions.iter().collect::<BTreeSet<_>>().len() < positions.len() {

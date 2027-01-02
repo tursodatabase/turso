@@ -1,7 +1,7 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnsCheck, ForeignKeyOrder,
     FrameOffsetEvaluation, LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
     WindowArgumentEvaluation,
 };
@@ -145,10 +145,11 @@ pub struct ForeignKeyFacts {
     /// `PRAGMA foreign_keys = ON`.
     pub enforced_by_default: bool,
 
-    /// When CREATE TABLE refuses a foreign key that has a different number of columns than the
-    /// column list after REFERENCES. Example: for `FOREIGN KEY (x) REFERENCES missing (a, b)`,
-    /// SQLite reports the number of columns. PostgreSQL reports that `missing` does not exist.
-    pub column_count_check: ForeignKeyColumnCountCheck,
+    /// When a statement refuses a new foreign key with a column that its own table does not have,
+    /// or with a different number of columns than the column list after REFERENCES. Example: for
+    /// `FOREIGN KEY (x) REFERENCES missing (a, b)`, SQLite reports the number of columns.
+    /// PostgreSQL reports that `missing` does not exist.
+    pub columns_check: ForeignKeyColumnsCheck,
 
     /// The order in which the foreign keys that reference a row apply to it when the row is
     /// deleted or its key changes. Example: a child row references the row through an older key
@@ -313,7 +314,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: false,
-        column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+        columns_check: ForeignKeyColumnsCheck::WhenParsed,
         order: ForeignKeyOrder::NewestFirst,
         checks_restrict_before_actions: false,
         table_removal_runs_actions: true,

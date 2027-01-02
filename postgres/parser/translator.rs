@@ -1549,7 +1549,6 @@ impl PostgreSQLTranslator {
             )));
         }
         reject_constraint_attributes(constraint)?;
-        let mut foreign_key_columns = Vec::new();
         let (table_constraint, columns, label) = match contype {
             ConstrType::ConstrUnique => {
                 let columns = extract_key_columns(&constraint.keys)?;
@@ -1561,13 +1560,9 @@ impl PostgreSQLTranslator {
             }
             ConstrType::ConstrForeign => {
                 let fk = extract_foreign_key(constraint)?;
-                foreign_key_columns = extract_key_columns(&constraint.fk_attrs)?;
-                let named = self.pg_fk_to_table_constraint(&fk, &foreign_key_columns);
-                (
-                    named.constraint,
-                    Some(foreign_key_columns.join("_")),
-                    "fkey",
-                )
+                let columns = extract_key_columns(&constraint.fk_attrs)?;
+                let named = self.pg_fk_to_table_constraint(&fk, &columns);
+                (named.constraint, Some(columns.join("_")), "fkey")
             }
             ConstrType::ConstrCheck => {
                 let raw_expr = constraint
@@ -1584,14 +1579,6 @@ impl PostgreSQLTranslator {
         };
         let name =
             self.added_constraint_name(relation, constraint, contype, columns.as_deref(), label)?;
-        // A foreign key action cannot write to a generated column, as in
-        // CREATE TABLE. PostgreSQL checks this after the name.
-        if foreign_key_columns
-            .iter()
-            .any(|column| self.existing_generated_columns.contains(column))
-        {
-            reject_foreign_key_actions_on_generated_column(constraint)?;
-        }
         if constraint.conname.is_empty() {
             self.chosen_constraint_names
                 .borrow_mut()
@@ -6876,7 +6863,6 @@ fn validate_generated_columns<'a>(
             .map(String::as_str)
             .collect(),
     };
-    let mut table_foreign_keys = Vec::new();
     for elt in table_elts {
         match &elt.node {
             Some(Node::ColumnDef(col)) => {
@@ -6885,11 +6871,7 @@ fn validate_generated_columns<'a>(
                     table.generated_columns.push(col.colname.as_str());
                 }
             }
-            Some(Node::Constraint(c)) => {
-                if ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrForeign) {
-                    table_foreign_keys.push(c.as_ref().clone());
-                }
-            }
+            Some(Node::Constraint(_)) => {}
             _ => table.has_all_columns = false,
         }
     }
@@ -6913,20 +6895,6 @@ fn validate_generated_columns<'a>(
         }
         if let Some(expr) = &generated.raw_expr {
             validate_generation_expression(expr, &table)?;
-        }
-        for constraint in &constraints {
-            if ConstrType::try_from(constraint.contype) == Ok(ConstrType::ConstrForeign) {
-                reject_foreign_key_actions_on_generated_column(constraint)?;
-            }
-        }
-    }
-    for fk in &table_foreign_keys {
-        let columns = extract_key_columns(&fk.fk_attrs)?;
-        if columns
-            .iter()
-            .any(|c| table.generated_columns.contains(&c.as_str()))
-        {
-            reject_foreign_key_actions_on_generated_column(fk)?;
         }
     }
     Ok(())
@@ -7109,27 +7077,6 @@ pub fn is_system_column(name: &str) -> bool {
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
     )
-}
-
-/// Reject the foreign key actions that would write to a generated column.
-fn reject_foreign_key_actions_on_generated_column(
-    constraint: &pg_query::protobuf::Constraint,
-) -> Result<(), ParseError> {
-    let error = |event: &str| {
-        ParseError::sqlstate(
-            ERRCODE_SYNTAX_ERROR,
-            format!(
-                "invalid {event} action for foreign key constraint containing generated column"
-            ),
-        )
-    };
-    if matches!(constraint.fk_upd_action.as_str(), "c" | "n" | "d") {
-        return Err(error("ON UPDATE"));
-    }
-    if matches!(constraint.fk_del_action.as_str(), "n" | "d") {
-        return Err(error("ON DELETE"));
-    }
-    Ok(())
 }
 
 /// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint with

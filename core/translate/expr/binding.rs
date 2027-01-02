@@ -2135,9 +2135,8 @@ fn bind_typed_call(
         ..*scope
     };
     // The direct arguments of a WITHIN GROUP call do not decide which query computes it.
-    let direct_reads = std::cell::RefCell::new(SubqueryOuterReads::default());
     let arguments_scope = BindScope {
-        outer_reads: Some(if within_group { &direct_reads } else { &reads }),
+        outer_reads: (!within_group).then_some(&reads),
         ..parts_scope
     };
     let subqueries_before = scope
