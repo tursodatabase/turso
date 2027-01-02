@@ -932,21 +932,69 @@ expect {
 }
 
 # PostgreSQL checks row 1 before the action of row 2, when no row has the key 2.
-# tursopg checks at the end of the statement, after the action gave row 1 the
-# key 12. The differential fuzzer's KnownGap TursopgRunsKeyActionsPerRow avoids
-# this.
-@compat-gap "syntax:foreign-key"
 test fk-self-reference-set-to-a-key-that-a-later-row-changes {
     CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
     INSERT INTO t VALUES (1, NULL), (2, NULL);
     UPDATE t SET id = id + 10, up = 2;
-    SELECT id, up FROM t ORDER BY id;
 }
 @sqlstate 23503
 expect error {
     insert or update on table "t" violates foreign key constraint "t_up_fkey"
 }
-expect @tursopg {
-    11|12
+
+test fk-self-reference-set-to-a-key-that-an-earlier-row-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, NULL);
+    UPDATE t SET id = id + 10, up = 1;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|11
+    12|11
+}
+
+# The action of row 1 changes `u` in row 1, so PostgreSQL checks the new version
+# of the row after all actions, when `v` is 12.
+test fk-self-reference-check-of-a-row-that-its-own-action-changes {
+    CREATE TABLE t (id int PRIMARY KEY, u int REFERENCES t (id) ON UPDATE CASCADE, v int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL, NULL), (2, NULL, NULL);
+    UPDATE t SET id = id + 10, u = 1, v = 2;
+    SELECT id, u, v FROM t ORDER BY id;
+}
+expect {
+    11|11|12
+    12|11|12
+}
+
+test fk-self-reference-of-an-inserted-row-to-a-key-that-a-later-conflict-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL);
+    INSERT INTO t VALUES (5, 1), (1, NULL) ON CONFLICT (id) DO UPDATE SET id = t.id + 10;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_up_fkey"
+}
+
+test fk-self-reference-of-an-inserted-row-to-a-key-that-an-earlier-conflict-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL);
+    INSERT INTO t VALUES (1, NULL), (5, 1) ON CONFLICT (id) DO UPDATE SET id = t.id + 10;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    5|11
+    11|
+}
+
+# The CASCADE of row 1 changes `up` after the statement read it.
+test fk-self-reference-set-from-its-old-value {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10, up = CASE WHEN up = 1 THEN 12 ELSE up END;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|
     12|12
 }

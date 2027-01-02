@@ -36,7 +36,7 @@ use crate::{
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
-            ChildRowWrite, ChildRowsSearch, FkStepQueue,
+            has_post_update_fk_steps, ChildRowWrite, ChildRowsSearch, FkStepQueue,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -1144,6 +1144,14 @@ pub(super) fn compile_insert(
     let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
     let has_after_triggers = !after_triggers.is_empty();
 
+    let upsert_queues_actions = has_fks
+        && upsert_actions
+            .iter()
+            .any(|(_, _, action)| matches!(action.do_clause, UpsertDo::Set { .. }))
+        && resolver.with_schema(namespace.database_id, |schema| {
+            let keys = schema.resolved_fks_referencing(namespace.id, btree_table.name.as_str())?;
+            Ok::<_, LimboError>(has_post_update_fk_steps(resolver, &keys))
+        })?;
     if has_fks {
         // The FK checks run before any writes (IdxInsert / Insert), in the
         // order of SQLite's sqlite3FkCheck: first the parent of the new row,
@@ -1167,6 +1175,18 @@ pub(super) fn compile_insert(
             namespace,
             &fk_layout,
         )?;
+        if upsert_queues_actions {
+            ctx.fk_steps.add_child_checks(
+                program,
+                resolver,
+                &btree_table,
+                insertion.first_col_register(),
+                insertion.key_register(),
+                &fk_layout,
+                None,
+                namespace,
+            )?;
+        }
         // The new row repairs the violations of the child rows that reference
         // its key. A violation of an immediate FK is only counted before this
         // point by a REPLACE delete, an earlier row, a trigger, or the

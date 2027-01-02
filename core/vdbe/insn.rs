@@ -2317,8 +2317,8 @@ pub enum Insn {
     FkCheck {
         deferred: bool,
     },
-    /// Keeps the first immediate RESTRICT foreign key violation of the
-    /// statement. The end of the statement reports it unless an earlier
+    /// Keeps the first violation that a foreign key check after the last row of
+    /// the statement finds: of a RESTRICT key, or a missing parent row. The end of the statement reports it unless an earlier
     /// violation is still open.
     FkRestrict {
         constraint_info: Box<ConstraintInfo>,

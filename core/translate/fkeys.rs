@@ -1405,6 +1405,8 @@ pub(super) enum ChildRowWrite {
         old_rowid_reg: usize,
         kept_key_counted_reg: Option<usize>,
     },
+    /// A row that the statement has written, at the turn of its [ChildCheck].
+    Queued { rowid_reg: usize },
 }
 
 /// Emits the check that the NEW child key of `fk_ref` in a row that the
@@ -1469,7 +1471,7 @@ pub(super) fn emit_fk_child_new_key_check(
             kept_key_counted_reg,
             ..
         } => kept_key_counted_reg,
-        ChildRowWrite::Insert { .. } => None,
+        ChildRowWrite::Insert { .. } | ChildRowWrite::Queued { .. } => None,
     };
     let done = program.allocate_label();
     let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
@@ -1510,8 +1512,25 @@ pub(super) fn emit_fk_child_new_key_check(
             .iter()
             .map(|column| new_reg(column.child_pos))
             .collect();
+        if let ChildRowWrite::Queued { rowid_reg } = write {
+            emit_skip_if_row_changed(
+                p,
+                &fk_ref.child_table,
+                rowid_reg,
+                new_start_reg,
+                done,
+                database_id,
+                resolver,
+            )?;
+        }
         let constraint_info = fk_constraint_info(p, resolver, child_tbl, &fk_ref.fk, regs)?;
         match write {
+            ChildRowWrite::Queued { .. } => {
+                p.emit_insn(Insn::FkRestrict {
+                    constraint_info: Box::new(constraint_info),
+                });
+                Ok(())
+            }
             ChildRowWrite::Insert {
                 parent_may_come_later: false,
             } => emit_fk_restrict_halt(p, Some(constraint_info)),
@@ -1575,7 +1594,9 @@ pub(super) fn emit_fk_child_new_key_check(
                 // parent value.
                 collation: match (write, &column.parent.collation) {
                     (_, collation @ CollationSeq::Dialect(_))
-                    | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
+                    | (ChildRowWrite::Update { .. } | ChildRowWrite::Queued { .. }, collation) => {
+                        collation.clone()
+                    }
                     (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
                         CollationSeq::for_internal_values()
                     }
@@ -1692,6 +1713,56 @@ pub(super) fn emit_fk_child_new_key_check(
     }
     program.preassign_label_to_next_insn(done);
     Ok(())
+}
+
+/// Jumps to `changed` if an action deleted the row in `rowid_reg` or changed one
+/// of its foreign key columns after the statement wrote the values that start at
+/// `row_start`. An action changes only such columns.
+fn emit_skip_if_row_changed(
+    program: &mut ProgramBuilder,
+    table: &Arc<BTreeTable>,
+    rowid_reg: usize,
+    row_start: usize,
+    changed: BranchOffset,
+    database_id: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let cursor = open_read_table(program, table, database_id);
+    program.emit_insn(Insn::NotExists {
+        cursor,
+        rowid_reg,
+        target_pc: changed,
+    });
+    let positions = foreign_key_positions(table);
+    let row = emit_columns_and_dependencies(
+        program,
+        table,
+        cursor,
+        rowid_reg,
+        positions.iter().copied(),
+        resolver,
+    )?;
+    for position in positions {
+        program.emit_insn(Insn::Ne {
+            lhs: row.to_column_reg(position),
+            rhs: row_start + position,
+            target_pc: changed,
+            flags: CmpInsFlags::default().null_eq(),
+            collation: CollationSeq::for_internal_values(),
+        });
+    }
+    Ok(())
+}
+
+/// The positions of the columns that are in a foreign key of `table`.
+fn foreign_key_positions(table: &BTreeTable) -> Vec<usize> {
+    let names = table.foreign_keys.iter().flat_map(|fk| &fk.child_columns);
+    let mut positions: Vec<usize> = names
+        .map(|name| table.get_column(name).expect("a key column exists").0)
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
+    positions
 }
 
 /// Fails the statement with NotSupported when the UPDATE keeps the child key
@@ -2253,6 +2324,39 @@ pub(super) struct FkStep {
     ctx: FkActionContext,
 }
 
+/// The check that a foreign key of a written row has a parent row. The count
+/// of violations checks this at the end of the statement too, but PostgreSQL
+/// checks a row before the actions of the later rows. In
+/// `up int REFERENCES t (id) ON UPDATE CASCADE`, with the rows 1 and 2,
+/// `UPDATE t SET id = id + 10, up = 2` fails at row 1, because no row has the
+/// key 2 until the action of row 2 changes `up` to 12.
+struct ChildCheck {
+    fk_ref: ResolvedFkRef,
+    rowid_reg: usize,
+    /// The start of a row of registers that holds the values of
+    /// [foreign_key_positions].
+    row_start: usize,
+}
+
+enum QueuedStep {
+    Action(FkStep),
+    ChildCheck(ChildCheck),
+}
+
+impl QueuedStep {
+    /// The registers that a record of the queue keeps.
+    fn registers(&self) -> Vec<usize> {
+        match self {
+            Self::Action(step) => step.ctx.key_registers().collect(),
+            Self::ChildCheck(check) => {
+                let positions = foreign_key_positions(&check.fk_ref.child_table);
+                let columns = positions.iter().map(|pos| check.row_start + pos);
+                std::iter::once(check.rowid_reg).chain(columns).collect()
+            }
+        }
+    }
+}
+
 impl FkStep {
     fn action(&self) -> RefAct {
         match self.ctx.parent_change() {
@@ -2320,10 +2424,10 @@ impl FkStep {
 #[derive(Default)]
 pub(super) struct FkStepQueue {
     /// An ephemeral table with one record for each step of each row: the
-    /// position in `steps`, and then the old and the new key. The first record
+    /// position in `steps`, and then the registers of the step. The first record
     /// opens it, and sets the register to 1. None until code adds a record.
     table: Option<(usize, usize)>,
-    steps: Vec<FkStep>,
+    steps: Vec<QueuedStep>,
 }
 
 impl FkStepQueue {
@@ -2338,14 +2442,94 @@ impl FkStepQueue {
         database_id: usize,
     ) -> Result<()> {
         if resolver.facts().foreign_keys.runs_actions_after_last_row {
-            self.add(step, program);
+            self.add(QueuedStep::Action(step), program);
             Ok(())
         } else {
             step.run(program, resolver, connection, database_id)
         }
     }
 
-    fn add(&mut self, step: FkStep, program: &mut ProgramBuilder) {
+    /// Adds the checks of the foreign keys of a row that the statement inserted,
+    /// or updated from the values in `old_row`. Without an action in the queue
+    /// that changes a key, the count of violations gives the same result.
+    ///
+    /// FIXME(pg-triggers): PostgreSQL also queues the checks of the rows that an
+    /// action changes, and the NO ACTION checks. Those are only counted here.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn add_child_checks(
+        &mut self,
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+        table: &BTreeTable,
+        new_start: usize,
+        new_rowid_reg: usize,
+        new_layout: &ColumnLayout,
+        old_row: Option<(usize, usize, &ColumnLayout)>,
+        namespace: NamespaceRef,
+    ) -> Result<()> {
+        if !resolver.facts().foreign_keys.runs_actions_after_last_row
+            || program.flags.is_subprogram()
+            || table.foreign_keys.is_empty()
+        {
+            return Ok(());
+        }
+        let row_start = program.alloc_registers(table.columns().len());
+        let rowid_reg = program.alloc_register();
+        let copy = |program: &mut ProgramBuilder, src_reg, dst_reg| {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg,
+                extra_amount: 0,
+            });
+        };
+        copy(program, new_rowid_reg, rowid_reg);
+        for pos in foreign_key_positions(table) {
+            let column = &table.columns()[pos];
+            let new_reg = new_layout.column_register(new_start, new_rowid_reg, pos, column);
+            copy(program, new_reg, row_start + pos);
+        }
+        let fks = resolver.with_schema(namespace.database_id, |schema| {
+            schema.resolved_fks_for_child(namespace.id, table.name.as_str(), None)
+        })?;
+        for fk_ref in fks {
+            if resolver.fk_counter(&fk_ref.fk) != FkCounterKind::Statement {
+                continue;
+            }
+            let unchanged = program.allocate_label();
+            if let Some((old_start, old_rowid_reg, old_layout)) = old_row {
+                let changed = program.allocate_label();
+                for key in fk_ref.columns.iter() {
+                    let column = &table.columns()[key.child_pos];
+                    program.emit_insn(Insn::Ne {
+                        lhs: old_layout.column_register(
+                            old_start,
+                            old_rowid_reg,
+                            key.child_pos,
+                            column,
+                        ),
+                        rhs: row_start + key.child_pos,
+                        target_pc: changed,
+                        flags: CmpInsFlags::default().null_eq(),
+                        collation: CollationSeq::for_internal_values(),
+                    });
+                }
+                program.emit_insn(Insn::Goto {
+                    target_pc: unchanged,
+                });
+                program.preassign_label_to_next_insn(changed);
+            }
+            let check = ChildCheck {
+                fk_ref,
+                rowid_reg,
+                row_start,
+            };
+            self.add(QueuedStep::ChildCheck(check), program);
+            program.preassign_label_to_next_insn(unchanged);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, step: QueuedStep, program: &mut ProgramBuilder) {
         let (cursor_id, is_open_reg) = *self.table.get_or_insert_with(|| {
             let table = Arc::new(BTreeTable::new(
                 program.ident_rules(),
@@ -2376,7 +2560,7 @@ impl FkStepQueue {
         });
         program.emit_int(1, is_open_reg);
         program.preassign_label_to_next_insn(is_open);
-        let keys: Vec<usize> = step.ctx.key_registers().collect();
+        let keys = step.registers();
         let record_start = program.alloc_registers(1 + keys.len());
         program.emit_int(self.steps.len() as i64, record_start);
         for (i, &key_reg) in keys.iter().enumerate() {
@@ -2460,10 +2644,15 @@ impl FkStepQueue {
                 flags: CmpInsFlags::default(),
                 collation: CollationSeq::for_internal_values(),
             });
-            for (i, key_reg) in step.ctx.key_registers().enumerate() {
-                read_column(program, 1 + i, key_reg);
+            for (i, reg) in step.registers().into_iter().enumerate() {
+                read_column(program, 1 + i, reg);
             }
-            step.run(program, resolver, connection, database_id)?;
+            match step {
+                QueuedStep::Action(step) => {
+                    step.run(program, resolver, connection, database_id)?;
+                }
+                QueuedStep::ChildCheck(check) => check.run(program, resolver, database_id)?,
+            }
             program.preassign_label_to_next_insn(other_step);
         }
         program.emit_insn(Insn::Next {
@@ -2474,6 +2663,36 @@ impl FkStepQueue {
         });
         program.preassign_label_to_next_insn(end);
         Ok(())
+    }
+}
+
+impl ChildCheck {
+    fn run(
+        &self,
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+        database_id: usize,
+    ) -> Result<()> {
+        let table = &self.fk_ref.child_table;
+        // The row is in the table now, so the search finds a row that is its own
+        // parent. A register that stays NULL leaves out the comparison with the
+        // key of the row that is being written.
+        let no_rowid_reg = program.alloc_register();
+        emit_fk_child_new_key_check(
+            program,
+            table,
+            &self.fk_ref,
+            self.row_start,
+            no_rowid_reg,
+            &ColumnLayout::Identity {
+                column_count: table.columns().len(),
+            },
+            ChildRowWrite::Queued {
+                rowid_reg: self.rowid_reg,
+            },
+            database_id,
+            resolver,
+        )
     }
 }
 
@@ -2813,7 +3032,16 @@ pub(super) fn fire_fk_update_actions(
         program.preassign_label_to_next_insn(skip_action);
     }
 
-    Ok(())
+    queue.add_child_checks(
+        program,
+        resolver,
+        &parent_bt,
+        new_values_start,
+        new_rowid_reg,
+        &new_image_layout,
+        Some((old_values_start, old_rowid_reg, old_image_layout)),
+        namespace,
+    )
 }
 
 /// Which comparison of SQLite a search of child rows copies. The two can

@@ -139,18 +139,13 @@ pub enum KnownGap {
     /// SET DEFAULT goes to a table whose DELETE can also delete rows of the
     /// child through CASCADE keys.
     TursopgChecksNoActionAtStatementEnd,
-    /// No issue yet, found by this fuzzer: PostgreSQL first writes all rows of
-    /// the statement, and then runs the foreign key actions and the checks as
-    /// RI triggers, row by row. tursopg runs the actions in the same way, but
-    /// it counts the rows without a parent and checks the count at the end of
-    /// the statement. In PostgreSQL, the check of a row can come before the
-    /// action of a later row that repairs it: `CREATE TABLE t (id int PRIMARY
-    /// KEY, p int REFERENCES t ON UPDATE CASCADE); INSERT INTO t VALUES (1,
-    /// NULL), (2, NULL); UPDATE t SET id = id + 10, p = 2;` fails with 23503 in
-    /// PostgreSQL. tursopg passes and gives both rows `p = 12`. The result
-    /// depends on the order in which the plan visits the rows (seed
-    /// 13700109510681127414). Avoided by giving ON UPDATE NO ACTION to every
-    /// key to the table itself.
+    /// No issue yet, found by this fuzzer: PostgreSQL puts the foreign key
+    /// actions of all rows and the steps that those actions cause in one queue.
+    /// tursopg runs the actions after the last row too, but it runs all that
+    /// an action causes before the action of the next row. So the result can
+    /// differ when one statement changes several keys of a table that refers to
+    /// itself through other tables (seed 13700109510681127414). Avoided by
+    /// giving ON UPDATE NO ACTION to every key to the table itself.
     TursopgRunsKeyActionsPerRow,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a
