@@ -4730,7 +4730,6 @@ impl TryClone for FromClauseSubquery {
             name: self.name.clone(),
             plan: self.plan.clone(),
             columns: self.columns.try_clone()?,
-            renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
@@ -4747,7 +4746,6 @@ impl TryClone for RecursiveCteInput {
         Ok(Self {
             name: self.name.clone(),
             columns: self.columns.try_clone()?,
-            renamed_columns: self.renamed_columns.clone(),
             rules: self.rules,
         })
     }
@@ -5148,56 +5146,25 @@ impl Table {
     }
 
     /// Whether a later column has the name of column `index`, so that the name is ambiguous, in
-    /// a function or a subquery in FROM. Example: both columns of `unnest(a, b)` are named
-    /// `unnest`. It is false for other tables. In a CSV table with two columns `a`, `a` is the
-    /// first one.
+    /// a function or a subquery in FROM. PostgreSQL has such columns: both columns of
+    /// `unnest(a, b)` are named `unnest`, and both of `(SELECT 1 AS a, 2 AS a)` are named `a`.
+    /// It is false in SQLite, where the second column of the subquery is `a:1`
+    /// ([crate::dialect::NameFacts::repeated_columns_get_new_names]). It is also false for other
+    /// tables. In a CSV table with two columns `a`, `a` is the first one.
     pub(crate) fn has_ambiguous_name(&self, index: usize) -> bool {
         let name = &self.columns()[index].name;
         let is_same = |other: &str| crate::schema::ident::same(self.ident_rules(), other, name);
-        match self {
+        let can_repeat_names = match self {
             Self::Virtual(table) => {
                 matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_))
-                    && table.columns[index + 1..]
-                        .iter()
-                        .any(|other| is_same(&other.name))
             }
-            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => self
-                .renamed_columns()
-                .iter()
-                .any(|renamed| renamed.is_ambiguous && is_same(&renamed.name_in_query)),
+            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => true,
             Self::BTree(_) => false,
-        }
-    }
-
-    /// The name that the query gave column `index`. It differs from the name
-    /// of the column when the column is one of two columns of a subquery with
-    /// the same name: the later one is renamed, to `a:1` for `a`. A column of a
-    /// parenthesized join has the name of its source column.
-    pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
-        if let Some(
-            ParenthesizedJoinColumnSource::Using { column_name }
-            | ParenthesizedJoinColumnSource::Table { column_name, .. },
-        ) = self
-            .parenthesized_join_columns()
-            .map(|join_columns| &join_columns[index].source)
-        {
-            return column_name;
-        }
-        self.renamed_columns()
-            .iter()
-            .find(|renamed| renamed.index == index)
-            .map_or_else(
-                || self.columns()[index].name.as_str(),
-                |renamed| renamed.name_in_query.as_str(),
-            )
-    }
-
-    fn renamed_columns(&self) -> &[RenamedColumn] {
-        match self {
-            Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
-            Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
-            Self::BTree(_) | Self::Virtual(_) => &[],
-        }
+        };
+        can_repeat_names
+            && self.columns()[index + 1..]
+                .iter()
+                .any(|other| is_same(&other.name))
     }
 
     /// Whether each row has a row id that a statement can read.
@@ -6180,10 +6147,6 @@ pub struct FromClauseSubquery {
     pub(crate) plan: Box<Plan>,
     /// The columns of the derived table.
     pub columns: Vec<Column>,
-    /// The columns whose name is not the name that the query gave them. It
-    /// is empty for a parenthesized join, whose `parenthesized_join_columns`
-    /// keep the names.
-    pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// Source names for a parenthesized join. SQLite stores these in
     /// `ExprList_item.zEName` when `selectExpander` handles `SF_NestedFrom`.
     ///
@@ -6300,24 +6263,8 @@ impl ParenthesizedJoinColumnSource {
 pub struct RecursiveCteInput {
     pub name: String,
     pub columns: Vec<Column>,
-    /// The columns whose name is not the name that the query gave them.
-    pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
-}
-
-/// A column of a subquery whose name is not the name that the query gave it.
-/// Of two columns with the same name, the later one gets a suffix: the second
-/// `a` is `a:1`.
-#[derive(Debug, Clone)]
-pub(crate) struct RenamedColumn {
-    /// The position of the column among the columns of the subquery.
-    pub(crate) index: usize,
-    /// The name that the query gave the column.
-    pub(crate) name_in_query: String,
-    /// Whether the dialect keeps `name_in_query` as the name, so that it is ambiguous when
-    /// another column has it too.
-    pub(crate) is_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

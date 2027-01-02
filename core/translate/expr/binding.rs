@@ -3977,7 +3977,7 @@ fn whole_row(
             column: index,
             is_rowid_alias: column.is_rowid_alias(),
         });
-        colnames.push(table.column_name_in_query(index).to_string());
+        colnames.push(column.name.clone());
         columns.push(index);
     }
     let source = row_source(table, namespace);

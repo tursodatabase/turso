@@ -678,6 +678,37 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
     }
 }
 
+/// `*` gives each column the name that its query gives it, also when two columns have one name.
+#[turso_macros::test(mvcc)]
+fn test_pg_star_keeps_repeated_column_names(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a integer)").unwrap();
+    for (sql, expected) in [
+        ("SELECT * FROM (SELECT 1 AS a, 2 AS a) s", ["a", "a"]),
+        ("SELECT s.* FROM (SELECT 1 AS a, 2 AS a) s", ["a", "a"]),
+        ("SELECT * FROM (SELECT * FROM t x, t y) s", ["a", "a"]),
+        ("SELECT * FROM (VALUES (1, 2)) s(a, a)", ["a", "a"]),
+        (
+            "WITH s AS (SELECT 1 AS a, 2 AS a) SELECT * FROM s",
+            ["a", "a"],
+        ),
+        (
+            "WITH RECURSIVE s(a, a) AS (SELECT 1, 2 UNION SELECT 1, 2 FROM s) SELECT * FROM s",
+            ["a", "a"],
+        ),
+        (
+            "SELECT * FROM (SELECT 1 AS \"a:1\", 2 AS a) s",
+            ["a:1", "a"],
+        ),
+    ] {
+        let statement = conn.prepare(sql).unwrap();
+        let names: Vec<_> = (0..statement.num_columns())
+            .map(|column| statement.get_column_name(column).into_owned())
+            .collect();
+        assert_eq!(names, expected, "{sql}");
+    }
+}
+
 /// `pg_get_expr` of `indexprs` names the columns of the given relation. PostgreSQL 18.7
 /// gives `lower(name)`, XX000 for a one-column table, and 42883 for the text form.
 #[turso_macros::test(mvcc)]

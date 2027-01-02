@@ -1769,8 +1769,6 @@ fn add_join_group_table(
             name: identifier,
             plan: Box::new(subplan),
             columns,
-            // The source columns of the join keep the names.
-            renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
             result_columns_start_reg: None,
             materialized_cursor_id: None,
@@ -1814,12 +1812,12 @@ fn parenthesized_join_output_columns(
             .unwrap_or_default();
 
         // The merged columns of `USING` come before the source columns. Outer
-            // PostgreSQL puts them before the first table of the join's left side.
         // unqualified names find them first.
         let merged_columns = if using_makes_new_column {
-            // SQLite puts them before the table on the left of `USING`.
+            // PostgreSQL puts them before the first table of the join's left side.
             resolver.typing.merged_using_columns_before(source_table)
         } else {
+            // SQLite puts them before the table on the left of `USING`.
             next_using
                 .iter()
                 .map(|name| {
@@ -1876,14 +1874,7 @@ fn parenthesized_join_output_columns(
                     source: ParenthesizedJoinColumnSource::Table {
                         database_id,
                         table_name: alias_or_stored_name(source_table).to_string(),
-                        // A subquery renames the second of two columns `k` to `k:1`. SQLite's
-                        // USING does not find it. PostgreSQL's finds both and refuses the name.
-                        column_name: if using_makes_new_column {
-                            source_table.table.column_name_in_query(column_index)
-                        } else {
-                            column_name
-                        }
-                        .to_string(),
+                        column_name: column_name.to_string(),
                     },
                     visibility: ParenthesizedJoinColumnVisibility::Visible,
                 },
@@ -1955,6 +1946,9 @@ fn parenthesized_join_output_columns(
             columns[column_index].set_hidden(true);
             continue;
         }
+        if !resolver.facts().names.repeated_columns_get_new_names {
+            continue;
+        }
         let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;
@@ -1962,13 +1956,13 @@ fn parenthesized_join_output_columns(
             .rsplit_once(':')
             .filter(|(_, suffix)| suffix.chars().all(|ch| ch.is_ascii_digit()))
             .map_or(original_name.as_str(), |(base, _)| base);
-            // PostgreSQL keeps an unrelated source column in `*`.
         while let Some(previous_index) = columns[..column_index].iter().position(|column| {
             crate::schema::ident::same(resolver.schema().ident_rules(), &column.name, &column_name)
         }) {
             // SQLite omits every later collision from `*`. It also hides a
             // repeated merged value from bare-name lookup. An unrelated source
             // column stays visible to lookup and makes the bare name ambiguous.
+            // PostgreSQL keeps an unrelated source column in `*`.
             if !using_makes_new_column && join_columns[previous_index].source.is_using() {
                 let join_column = &mut join_columns[column_index];
                 if join_column.source.is_using() {
@@ -3024,8 +3018,8 @@ fn names_of_star(tables: &[JoinedTable], resolver: &Resolver) -> Vec<ast::Name> 
     for (table_index, joined) in tables.iter().enumerate() {
         let merged_columns = resolver.typing.merged_using_columns_before(joined);
         names.extend(merged_columns.into_iter().map(|(name, _)| name));
-        for (column_index, _) in joined.columns_for_star() {
-            let name = joined.table.column_name_in_query(column_index);
+        for (_, column) in joined.columns_for_star() {
+            let name = column.name.as_str();
             if !resolver
                 .typing
                 .using_merges_table_column(tables, table_index, name)
@@ -3111,13 +3105,13 @@ fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Res
     for_each_outer_read(&subquery.plan, &mut |read| {
         read_table_ids.push(read.internal_id);
         Ok(())
-/// PostgreSQL mode uses the result only for a column that no earlier join merged.
     })?;
     Ok(tables_on_its_left
         .iter()
         .find(|table| read_table_ids.contains(&table.internal_id))
         .map(|table| table.identifier.as_str()))
 }
+/// PostgreSQL mode uses the result only for a column that no earlier join merged.
 
 /// Replaces each `*` and `table.*` in the result columns with one result
 /// column for each column that it selects. This function is not inlined, so
