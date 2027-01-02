@@ -4058,7 +4058,7 @@ fn truncate_of_a_view_of_information_schema_is_refused() {
         "TRUNCATE information_schema.tables",
         "TRUNCATE t, information_schema.tables",
     ] {
-        assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
+        assert_eq!(exec_err(&conn, sql).sqlstate, "42809", "{sql}");
     }
 }
 

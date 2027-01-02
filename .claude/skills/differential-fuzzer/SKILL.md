@@ -36,9 +36,10 @@ A run does not stop at the first failure. For each failure the fuzzer:
    of difference, the shape of the last statement (literals become `?int`,
    `?text`, ...) and the keywords of the setup. Two seeds that find the same
    bug give the same id.
-3. Continues. After a failed query it continues on the same databases. After
-   any other failure it starts again with empty databases, because the
-   states of the engines can differ.
+3. Continues. After a failed query, and after a statement that only one
+   engine refuses, it continues on the same databases. After any other
+   failure it starts again with empty databases, because the states of the
+   engines can differ.
 
 At the end the run prints one line per distinct failure:
 
@@ -84,6 +85,33 @@ is an ordinary finding.
    The proof is the third line: the results are equal when 0 is equal to
    0.0, and each row of Turso is a row that SQLite gives for the statement
    without DISTINCT, without GROUP BY, or with UNION ALL.
+
+A third kind has an id without the statement and needs no proof: one
+engine refuses to prepare the statement, and the other engine runs it
+(`only Turso refuses the statement (...)`). The id has the error message
+and the kinds of the statements of the shrunk setup. For the script below
+these are `ATTACH`, `CREATE TABLE` and `CREATE TEMP TRIGGER`. The refusals
+with one error message after a setup of the same kinds have one id.
+
+```sql
+ATTACH ':memory:' AS aux;
+CREATE TABLE aux.t(a);
+CREATE TABLE u(b);
+CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES (1); END;
+INSERT INTO aux.t VALUES (1);   -- Turso: no such table: aux.u   SQLite: inserts the row
+```
+
+The engine that accepts the statement runs it in a way that leaves its
+database as it was: SQLite runs a write in a savepoint and rolls it back,
+and Turso runs only a query. So the run continues on the same databases.
+The statement is skipped, with a warning in `test.sql`, when both engines
+refuse it, when only one refuses a write in an open transaction, and when
+SQLite needs more than a million steps of its bytecode to run it.
+
+The file of a known failure with such an id makes each statement known
+that the engine refuses with that message after a setup of the same kinds.
+Another bug with the same message and the same kinds of setup statements
+shows only after the file is gone.
 
 `--shrink-seconds` (60) limits the time to shrink one script, and
 `--shrink-seconds-total` (300) limits that time for the run. A script that

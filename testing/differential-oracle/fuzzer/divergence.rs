@@ -20,6 +20,22 @@ pub enum Divergence {
     /// The reference fails and Turso does not. Holds the class of the
     /// reference's error message.
     ReferenceError(String),
+    /// Turso refuses to prepare the statement, and the reference runs it.
+    /// Holds the class of Turso's error message. Neither database changes:
+    /// the reference runs the statement in a way that leaves its database
+    /// as it was (see `oracle::refusal_of_one_engine`).
+    ///
+    /// The message says what the engine refuses, and the same refusal shows
+    /// in many statements: Turso gives "ambiguous column name" for a join
+    /// with USING in a SELECT, in a WITH clause and in a subquery. So the
+    /// statement is not a part of the signature (see `Signature::of`): the
+    /// refusals with one message after a setup of the same kinds have one
+    /// id.
+    TursoRefusal(String),
+    /// The reference refuses to prepare the statement, and Turso runs it.
+    /// Holds the class of the reference's error message. See
+    /// [`Divergence::TursoRefusal`].
+    ReferenceRefusal(String),
     /// Both engines fail, with different error codes (PostgreSQL mode
     /// compares SQLSTATEs).
     ErrorCodes { turso: String, reference: String },
@@ -79,12 +95,25 @@ impl Divergence {
         }
     }
 
+    /// Whether one engine refused to prepare the statement, so that the
+    /// databases are as before the statement.
+    pub(crate) fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Divergence::TursoRefusal(_) | Divergence::ReferenceRefusal(_)
+        )
+    }
+
     /// The errors of a statement that fails on one engine only, or with
     /// different errors on the two engines: (Turso, reference).
     pub(crate) fn one_sided_errors(&self) -> Option<(Option<&str>, Option<&str>)> {
         match self {
-            Divergence::TursoError(turso) => Some((Some(turso), None)),
-            Divergence::ReferenceError(reference) => Some((None, Some(reference))),
+            Divergence::TursoError(turso) | Divergence::TursoRefusal(turso) => {
+                Some((Some(turso), None))
+            }
+            Divergence::ReferenceError(reference) | Divergence::ReferenceRefusal(reference) => {
+                Some((None, Some(reference)))
+            }
             Divergence::ErrorCodes { turso, reference } => Some((Some(turso), Some(reference))),
             Divergence::ResultKind
             | Divergence::Rows(_)
@@ -108,6 +137,12 @@ impl fmt::Display for Divergence {
         match self {
             Divergence::TursoError(class) => write!(f, "only Turso fails ({class})"),
             Divergence::ReferenceError(class) => write!(f, "only the reference fails ({class})"),
+            Divergence::TursoRefusal(class) => {
+                write!(f, "only Turso refuses the statement ({class})")
+            }
+            Divergence::ReferenceRefusal(class) => {
+                write!(f, "only the reference refuses the statement ({class})")
+            }
             Divergence::ErrorCodes { turso, reference } => {
                 write!(f, "error code {turso}, reference {reference}")
             }
@@ -137,6 +172,10 @@ impl fmt::Display for Divergence {
 pub struct Failure {
     pub(crate) divergence: Divergence,
     pub(crate) reason: String,
+    /// The error with which one engine refuses the statement, as the engine
+    /// wrote it: with the names of the run. `None` for a failure that is
+    /// not a refusal.
+    pub(crate) refusal: Option<String>,
 }
 
 impl Failure {
@@ -144,6 +183,17 @@ impl Failure {
         Self {
             divergence,
             reason: reason.into(),
+            refusal: None,
+        }
+    }
+
+    /// The failure of a statement that one engine refuses with `error`.
+    pub(crate) fn refusal(divergence: Divergence, error: &str, reason: impl Into<String>) -> Self {
+        assert!(divergence.is_refusal(), "{divergence} is not a refusal");
+        Self {
+            divergence,
+            reason: reason.into(),
+            refusal: Some(error.to_string()),
         }
     }
 }

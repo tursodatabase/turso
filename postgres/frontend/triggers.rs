@@ -355,7 +355,7 @@ fn check_create<'a>(ctx: &CmdContext<'a>, stmt: &PgCreateTriggerStmt) -> Result<
                 None,
             ));
         }
-        // A table of information_schema is not a system catalog, so
+        // A built-in table of information_schema is not a system catalog, so
         // PostgreSQL creates the trigger. The stored pg_class has no row for
         // the table, so tursopg cannot store a trigger on it.
         return Err(not_supported(format!(
@@ -620,13 +620,12 @@ fn find_table<'a>(
 /// these relations.
 fn builtin_relation((schema_name, name): &WrittenName) -> Option<&'static PgClass> {
     let namespace = match schema_name.as_deref() {
-        None | Some("pg_catalog") => PG_CATALOG_NAMESPACE,
-        Some("information_schema") => {
+        None => PG_CATALOG_NAMESPACE,
+        Some(schema_name) => {
             crate::catalog::builtin_schemas()
-                .find(|(_, schema_name)| *schema_name == "information_schema")?
+                .find(|(_, builtin)| *builtin == schema_name)?
                 .0
         }
-        Some(_) => return None,
     };
     turso_pg_catalog::PG_CLASS
         .iter()

@@ -237,11 +237,6 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             },
             None,
         ),
-        Refusal::MisplacedDefault => sqlstate_error(
-            ERRCODE_SYNTAX_ERROR,
-            "DEFAULT is not allowed in this context",
-            None,
-        ),
         Refusal::InsertIntoGeneratedColumn { column } => sqlstate_error(
             ERRCODE_GENERATED_ALWAYS,
             format!("cannot insert a non-DEFAULT value into column \"{column}\""),
