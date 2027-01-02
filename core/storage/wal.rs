@@ -5745,7 +5745,6 @@ impl WalFile {
                 // if at all possible, at the cost of some batching potential.
                 CheckpointState::Processing => {
                     // Gather I/O completions using a completion group
-                    let mut nr_completions = 0;
                     let mut group = CompletionGroup::new(|_| {});
                     let mut guard = self.ongoing_checkpoint.write();
                     let ongoing_chkpt = Self::checkpoint_state(&mut guard);
@@ -5771,62 +5770,14 @@ impl WalFile {
                     if ongoing_chkpt.process_inflight_writes() {
                         tracing::trace!("Completed a write batch");
                     }
-                    let epoch = self.coordination.checkpoint_epoch();
-                    // Issue reads until we hit limits
-                    'inner: while ongoing_chkpt.should_issue_reads() {
-                        let (page_id, target_frame) = {
-                            ongoing_chkpt.pages_to_checkpoint[ongoing_chkpt.current_page as usize]
-                        };
-                        if let Some(cached_page) =
-                            pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
-                        {
-                            let buffer = cached_page
-                                .get_contents()
-                                .buffer()
-                                .expect("buffer missing")
-                                .clone();
-                            {
-                                ongoing_chkpt
-                                    .pending_writes
-                                    .insert(page_id as usize, buffer);
-                                // signify that a cached page was used, so it can be unpinned
-                                let current = ongoing_chkpt.current_page as usize;
-                                ongoing_chkpt.pages_to_checkpoint[current] =
-                                    (page_id, target_frame);
-                                ongoing_chkpt.current_page += 1;
-                            }
-                            continue 'inner;
-                        }
-                        // Issue read if page wasn't found in the page cache or doesnt meet
-                        // the frame requirements
-                        let inflight = self.issue_wal_read_into_buffer(
-                            page_id as usize,
-                            target_frame,
-                            &mut group,
-                        )?;
-                        nr_completions += 1;
-                        ongoing_chkpt.inflight_reads.push(inflight);
-                        ongoing_chkpt.current_page += 1;
+                    if let Err(e) = self.issue_backfill_requests(pager, ongoing_chkpt, &mut group) {
+                        // The caller releases the checkpoint locks. The WAL can then be
+                        // truncated under a read that is still in flight, and a late write
+                        // can overwrite a page of the next checkpoint.
+                        self.io.drain_completions(group.completions())?;
+                        return Err(e.into());
                     }
-
-                    // Start a write if batch is ready and we're not at write limit
-                    let should_flush = ongoing_chkpt.inflight_writes.len() < MAX_INFLIGHT_WRITES
-                        && ongoing_chkpt.should_flush_batch();
-                    if should_flush {
-                        let batch_map = ongoing_chkpt.pending_writes.take();
-                        if !batch_map.is_empty() {
-                            let new_write = InflightWriteBatch::new();
-                            nr_completions += write_pages_vectored(
-                                pager,
-                                batch_map,
-                                new_write.done.clone(),
-                                new_write.err.clone(),
-                                &mut group,
-                            )?;
-                            ongoing_chkpt.inflight_writes.push(new_write);
-                        }
-                    }
-                    if nr_completions > 0 {
+                    if !group.is_empty() {
                         io_yield_one!(group.build());
                     } else if ongoing_chkpt.complete() {
                         ongoing_chkpt.state = CheckpointState::DetermineResult;
@@ -6137,6 +6088,66 @@ impl WalFile {
                 }
             };
             *self.checkpoint_guard.write() = Some(guard);
+        }
+        Ok(())
+    }
+
+    /// Submits the next WAL reads and database writes of the checkpoint. On an error, the
+    /// requests that are already in `group` can still be in flight.
+    fn issue_backfill_requests(
+        &self,
+        pager: &Pager,
+        ongoing_chkpt: &mut OngoingCheckpoint,
+        group: &mut CompletionGroup,
+    ) -> Result<()> {
+        let epoch = self.coordination.checkpoint_epoch();
+        // Issue reads until we hit limits
+        'inner: while ongoing_chkpt.should_issue_reads() {
+            let (page_id, target_frame) =
+                { ongoing_chkpt.pages_to_checkpoint[ongoing_chkpt.current_page as usize] };
+            if let Some(cached_page) =
+                pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
+            {
+                let buffer = cached_page
+                    .get_contents()
+                    .buffer()
+                    .expect("buffer missing")
+                    .clone();
+                {
+                    ongoing_chkpt
+                        .pending_writes
+                        .insert(page_id as usize, buffer);
+                    // signify that a cached page was used, so it can be unpinned
+                    let current = ongoing_chkpt.current_page as usize;
+                    ongoing_chkpt.pages_to_checkpoint[current] = (page_id, target_frame);
+                    ongoing_chkpt.current_page += 1;
+                }
+                continue 'inner;
+            }
+            // Issue read if page wasn't found in the page cache or doesnt meet
+            // the frame requirements
+            let inflight =
+                self.issue_wal_read_into_buffer(page_id as usize, target_frame, group)?;
+            ongoing_chkpt.inflight_reads.push(inflight);
+            ongoing_chkpt.current_page += 1;
+        }
+
+        // Start a write if batch is ready and we're not at write limit
+        let should_flush = ongoing_chkpt.inflight_writes.len() < MAX_INFLIGHT_WRITES
+            && ongoing_chkpt.should_flush_batch();
+        if should_flush {
+            let batch_map = ongoing_chkpt.pending_writes.take();
+            if !batch_map.is_empty() {
+                let new_write = InflightWriteBatch::new();
+                write_pages_vectored(
+                    pager,
+                    batch_map,
+                    new_write.done.clone(),
+                    new_write.err.clone(),
+                    group,
+                )?;
+                ongoing_chkpt.inflight_writes.push(new_write);
+            }
         }
         Ok(())
     }

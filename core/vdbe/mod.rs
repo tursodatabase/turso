@@ -890,9 +890,9 @@ impl ActiveOpStateSlot {
         matches!(self.state, ActiveOpState::None)
     }
 
-    fn cleanup_journal_mode_checkpoint(&mut self) -> Result<()> {
+    fn cleanup_journal_mode_checkpoint(&mut self, pager: &Pager) -> Result<()> {
         match &mut self.state {
-            ActiveOpState::JournalMode(state) => state.cleanup_checkpoint(),
+            ActiveOpState::JournalMode(state) => state.cleanup_checkpoint(pager),
             _ => Ok(()),
         }
     }
@@ -4317,23 +4317,29 @@ impl Program {
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
         state.registers.clear_native_aggregates();
-        state.explicit_checkpoint_guard = None;
-        // PRAGMA journal_mode owns its MVCC checkpoint in active_op_state rather
+        // PRAGMA journal_mode owns its checkpoint in active_op_state rather
         // than commit_state. Clean it before transaction abort logic inspects
         // pager checkpoint state or reset drops the opcode state.
-        if let Err(err) = state.active_op_state.cleanup_journal_mode_checkpoint() {
+        if let Err(err) = state.active_op_state.cleanup_journal_mode_checkpoint(pager) {
             capture_abort_error(
                 &mut abort_error,
                 err,
                 "Failed to clean up journal-mode checkpoint during abort",
             );
         }
+        // Releases the locks of an unfinished checkpoint, so the statements that the
+        // journal mode change runs must end first.
+        state.explicit_checkpoint_guard = None;
         // MVCC auto-checkpoint is owned by commit_state, not by normal_step().
         // If its yielded I/O fails, normal_step sees the error before
         // CommitStateMachine::Checkpoint gets another step, so the checkpoint
         // state machine cannot run its own error cleanup. abort() is the first
         // statement cleanup path that still owns that commit_state.
         state.commit_state.cleanup_mvcc_checkpoint_state();
+        // The same applies to the WAL auto-checkpoint, but its locks are released at
+        // the end: the code below must not roll back a commit that is in the WAL.
+        let aborts_wal_auto_checkpoint =
+            matches!(state.commit_state, CommitState::Committing) && pager.is_checkpointing();
         // If a CommitStateMachine was non-terminal when the program was
         // aborted — Statement dropped mid-IO yield, or `?` propagated a Busy
         // out of BeginCommitLogicalLog / SyncLogicalLog — release the locks
@@ -4727,6 +4733,9 @@ impl Program {
             state.uses_subjournal = false;
         }
         state.auto_txn_cleanup = TxnCleanup::None;
+        if aborts_wal_auto_checkpoint {
+            pager.cleanup_after_checkpoint_failure();
+        }
         if let Some(err) = abort_error {
             return Err(err);
         }

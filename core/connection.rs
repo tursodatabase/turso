@@ -2587,7 +2587,10 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pager = self.pager.load();
-        pager.io.block(|| pager.cacheflush())
+        pager
+            .io
+            .block(|| pager.cacheflush())
+            .inspect_err(|_| pager.reset_cacheflush_state())
     }
 
     pub fn checkpoint(self: &Arc<Self>, mode: CheckpointMode) -> Result<CheckpointResult> {
@@ -5276,9 +5279,12 @@ impl Connection {
         active_writers == 1
     }
 
-    pub(crate) fn start_root_statement(&self) -> Result<()> {
+    pub(crate) fn start_root_statement(&self, origin: StatementOrigin) -> Result<()> {
         let activity = self.statement_activity.lock();
-        if activity.explicit_checkpoint_active {
+        // PRAGMA journal_mode = 'mvcc' holds the checkpoint guard while it bootstraps the
+        // MV store, and the bootstrap runs statements of the engine.
+        let is_bootstrap_statement = origin.is_engine() && self.is_mvcc_bootstrap_connection();
+        if activity.explicit_checkpoint_active && !is_bootstrap_statement {
             return Err(LimboError::StatementsInProgress(
                 "cannot start a statement while a checkpoint is active",
             ));

@@ -18199,7 +18199,14 @@ pub struct OpJournalModeState {
 }
 
 impl OpJournalModeState {
-    pub(super) fn cleanup_checkpoint(&mut self) -> Result<()> {
+    pub(super) fn cleanup_checkpoint(&mut self, pager: &Pager) -> Result<()> {
+        if self.bootstrap_guard.is_some() {
+            pager.check_failed_commit_sync();
+            // The nested statements of the bootstrap must end before the guard removes
+            // the MV store and releases the locks.
+            self.bootstrap_state = BootstrapState::default();
+            self.bootstrap_guard = None;
+        }
         let Some(mut checkpoint_sm) = self.checkpoint_sm.take() else {
             return Ok(());
         };
@@ -18211,9 +18218,10 @@ impl OpJournalModeState {
     }
 }
 
-/// Restores in-memory MVCC state if a `PRAGMA journal_mode=mvcc` bootstrap is
-/// abandoned (statement reset/dropped) or errors after the connection has been
-/// demoted and the shared `MvStore` installed.
+/// Restores in-memory MVCC state and releases the locks of the bootstrap's
+/// checkpoint if a `PRAGMA journal_mode=mvcc` bootstrap is abandoned (statement
+/// reset/dropped) or errors after the connection has been demoted and the
+/// shared `MvStore` installed.
 ///
 /// Without this, `ProgramState::reset()` would clear `active_op_state` while
 /// leaving `is_mvcc_bootstrap_connection` set forever (silently bypassing MVCC)
@@ -18253,6 +18261,12 @@ impl Drop for MvccBootstrapGuard {
             self.connection.promote_to_regular_connection();
         }
         self.connection.db.mv_store.store(None);
+        // The bootstrap runs its checkpoint on the WAL, not through the pager, so
+        // `ExplicitCheckpointGuard` does not see it.
+        self.connection
+            .pager
+            .load()
+            .cleanup_after_checkpoint_failure();
     }
 }
 
@@ -18268,6 +18282,7 @@ pub(super) fn op_journal_mode(
             if !matches!(result, InsnFunctionStepResult::IO) {
                 // Reset state if we are done with this instruction
                 state.active_op_state.clear();
+                state.explicit_checkpoint_guard = None;
             }
             Ok(result)
         }
@@ -18406,6 +18421,13 @@ fn op_journal_mode_inner(
                     )
                     .into());
                 }
+
+                // The mode change runs checkpoints and clears the page cache. Another
+                // statement of this connection can use the same pager state, for example
+                // in an automatic checkpoint. SQLite also refuses the change while
+                // another statement is active.
+                state.explicit_checkpoint_guard =
+                    Some(connection.begin_explicit_checkpoint(pager.clone(), true)?);
 
                 state.active_op_state.journal_mode().new_mode = Some(new_mode);
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Checkpoint;

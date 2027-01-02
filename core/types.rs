@@ -4153,6 +4153,9 @@ pub struct IOCompletions(pub Completion);
 struct IOCompletionAsync<'a, I: ?Sized + IO> {
     io: &'a I,
     completion: Completion,
+    /// The first error of a step. Returned only after the completion finishes, for the
+    /// reason that [`IO::drain_completions`] gives.
+    step_error: Option<LimboError>,
 }
 
 impl<'a, I: ?Sized + IO> Future for IOCompletionAsync<'a, I> {
@@ -4165,10 +4168,23 @@ impl<'a, I: ?Sized + IO> Future for IOCompletionAsync<'a, I> {
         let completion = std::pin::pin!(&mut self.as_mut().completion);
         match completion.poll(cx) {
             Poll::Pending => {
-                self.io.step()?;
+                if let Err(err) = self.io.step() {
+                    if self.completion.is_wait() {
+                        // No request could still change a file.
+                        return Poll::Ready(Err(err));
+                    }
+                    if self.step_error.is_none() {
+                        tracing::error!("IO step failed while a request is in flight: {err}");
+                        self.step_error = Some(err);
+                    }
+                }
+                if self.step_error.is_some() {
+                    // A failed step wakes no task, but the request needs more steps.
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
-            res => res,
+            Poll::Ready(result) => Poll::Ready(self.step_error.take().map_or(result, Err)),
         }
     }
 }
@@ -4185,6 +4201,7 @@ impl IOCompletions {
         IOCompletionAsync {
             io,
             completion: self.0,
+            step_error: None,
         }
         .await
     }

@@ -422,10 +422,6 @@ impl IO for UnreliableIo {
         self.inner.cancel(completions)
     }
 
-    fn drain_completions(&self, completions: &[Completion]) -> turso_core::Result<()> {
-        self.inner.drain_completions(completions)
-    }
-
     fn file_id(&self, path: &str) -> turso_core::Result<turso_core::io::FileId> {
         self.inner.file_id(path)
     }

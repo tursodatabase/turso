@@ -1463,6 +1463,9 @@ impl TursoConnection {
     pub fn cacheflush(&self) -> Result<(), TursoError> {
         let completions = self.connection.cacheflush()?;
         let pager = self.connection.get_pager();
+        // An error of one write must not return while the other writes are in flight: the
+        // caller can then roll back, and another connection can write to the same frames.
+        pager.io.drain_completions(&completions)?;
         for c in completions {
             pager.io.wait_for_completion(c)?;
         }

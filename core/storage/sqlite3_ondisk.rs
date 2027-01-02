@@ -667,18 +667,19 @@ pub(crate) fn begin_write_btree_page(
 /// and submit each run as a `writev` call,
 /// for 3 total syscalls instead of 9.
 ///
-/// Each run's write is added to `group` before it is submitted. Returns
-/// the number of runs submitted.
+/// Each run's write is added to `group` before it is submitted. On an error,
+/// the writes of the earlier runs can still be in flight, and the caller must
+/// wait for `group` before it releases the checkpoint locks.
 pub(super) fn write_pages_vectored(
     pager: &Pager,
     batch: BTreeMap<usize, Arc<Buffer>>,
     done_flag: Arc<AtomicBool>,
     err: Arc<crate::sync::OnceLock<CompletionError>>,
     group: &mut CompletionGroup,
-) -> Result<usize> {
+) -> Result<()> {
     if batch.is_empty() {
         done_flag.store(true, Ordering::Release);
-        return Ok(0);
+        return Ok(());
     }
 
     let page_sz = pager.get_page_size_unchecked().get() as usize;
@@ -701,7 +702,6 @@ pub(super) fn write_pages_vectored(
     const EST_BUFF_CAPACITY: usize = 32;
     let mut run_bufs = Vec::with_capacity(EST_BUFF_CAPACITY);
     let mut run_start_id: Option<usize> = None;
-    let mut completions = Vec::with_capacity(run_count);
 
     let mut iter = batch.iter().peekable();
     while let Some((id, buffer)) = iter.next() {
@@ -746,23 +746,19 @@ pub(super) fn write_pages_vectored(
         });
         let io_ctx = pager.io_ctx.read();
         let bufs = std::mem::replace(&mut run_bufs, Vec::with_capacity(EST_BUFF_CAPACITY));
-        match start_in_group(Some(&mut *group), cmp, |c| {
+        let submitted = start_in_group(Some(&mut *group), cmp, |c| {
             pager
                 .db_file
                 .write_pages(start_id, page_sz, bufs, &io_ctx, c)
-        }) {
-            Ok(c) => completions.push(c),
-            Err(e) => {
-                // We failed to submit this run at all. Mark batch failed+done and cancel already-submitted.
-                let _ = err.set(CompletionError::Aborted);
-                done_flag.store(true, Ordering::Release);
-                pager.io.cancel(&completions)?;
-                pager.io.drain_completions(&completions)?;
-                return Err(e);
-            }
+        });
+        if let Err(e) = submitted {
+            // We failed to submit this run at all. Mark the batch failed and done.
+            let _ = err.set(CompletionError::Aborted);
+            done_flag.store(true, Ordering::Release);
+            return Err(e);
         }
     }
-    Ok(completions.len())
+    Ok(())
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]

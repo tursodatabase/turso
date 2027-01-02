@@ -658,7 +658,7 @@ impl Statement {
     #[inline(never)]
     fn prepare_step(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
         if !self.counted_as_active_root && self.origin.is_top_level() {
-            self.connection.start_root_statement()?;
+            self.connection.start_root_statement(self.origin)?;
             self.counted_as_active_root = true;
             // After the root count, so the checkpoint guard's subtraction
             // can only read stale-high (see release_active_root_if_counted).
@@ -1784,11 +1784,21 @@ impl Statement {
                             break;
                         }
                         Ok(vdbe::execute::InsnFunctionStepResult::IO) => {
-                            // halt() is re-entered until it finishes; the
-                            // IO loop runs once per attempt, as before the
-                            // completion was parked in the state.
-                            drop(self.state.take_suspended_io());
-                            if let Err(e) = self.pager.io.step() {
+                            // A yield has no request to wait for, but what it
+                            // waits for can need a step of the IO.
+                            let suspended = self.state.take_suspended_io();
+                            let waited = if suspended.is_explicit_yield() {
+                                self.pager.io.step()
+                            } else {
+                                suspended.wait(self.pager.io.as_ref())
+                            };
+                            if let Err(e) = waited {
+                                // The commit is durable before its checkpoint runs.
+                                let e = if self.pager.is_checkpointing() {
+                                    LimboError::CheckpointFailed(e.to_string())
+                                } else {
+                                    e
+                                };
                                 capture_reset_error(
                                     &mut reset_error,
                                     e,

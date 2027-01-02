@@ -8,6 +8,7 @@ mod assertions;
 mod attach;
 mod blob_io;
 mod checkpoint_crash_atomicity;
+mod checkpoint_failed_wait;
 mod checkpoint_read_failure;
 mod checkpoint_stale_page_size;
 mod checkpoint_write_failure;

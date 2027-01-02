@@ -1535,19 +1535,25 @@ impl CommitInfo {
         // A commit fsync that fails after it was submitted can end the
         // statement before the commit steps again. The statement reset waits
         // for the fsync before it rolls back, so the reset of the commit state
-        // is the first code that checks `data_sync_retry` for the failure.
-        if let Some(pending) = self.pending_sync.take() {
-            if let Some(err) = pending.completion.get_error() {
-                assert_sync_error_may_retry(
-                    pending.data_sync_retry,
-                    &LimboError::CompletionError(err),
-                );
-            }
-        }
+        // checks `data_sync_retry` for the failure.
+        self.take_failed_sync();
+        self.pending_sync = None;
         self.state = CommitState::PrepareWal;
         self.page_sources.clear();
         self.prepared_frames.clear();
         self.next_page_id = 0;
+    }
+
+    /// Removes the pending fsync if it failed. The process stops here if
+    /// `data_sync_retry` was off for its commit.
+    fn take_failed_sync(&mut self) {
+        let failed = self
+            .pending_sync
+            .take_if(|pending| pending.completion.get_error().is_some());
+        if let Some(pending) = failed {
+            let err = pending.completion.get_error().expect("the fsync failed");
+            assert_sync_error_may_retry(pending.data_sync_retry, &LimboError::CompletionError(err));
+        }
     }
 
     /// Start a batch, with space for `n` pages but at most `IOV_MAX`.
@@ -4249,6 +4255,12 @@ impl Pager {
         }
     }
 
+    /// Forgets a cache flush whose wait failed. The next flush must not continue it, because
+    /// its transaction can be over and another connection can hold the write lock.
+    pub(crate) fn reset_cacheflush_state(&self) {
+        *self.cacheflush_state.write() = CacheFlushState::Init;
+    }
+
     /// Executes one step of the cache flush state machine.
     #[inline]
     fn cacheflush_step(
@@ -4389,6 +4401,9 @@ impl Pager {
                 None => {
                     // Page evicted, need async read from WAL
                     trace!("cacheflush: page {} evicted, reading from WAL", page_id);
+                    // An error of the read ends the flush, and the caller can then release
+                    // the write lock. No earlier batch may be in flight at that time.
+                    self.io.drain_completions(&state.completions)?;
                     let (page, completion) =
                         self.read_page_no_cache(page_id as i64, None, false, None)?;
 
@@ -5160,6 +5175,12 @@ impl Pager {
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }
         }
+    }
+
+    /// Checks the fsync of an unfinished commit. Call it before a nested statement that
+    /// runs the commit is dropped: a drop catches the panic of `data_sync_retry` off.
+    pub(crate) fn check_failed_commit_sync(&self) {
+        self.commit_info.write().take_failed_sync();
     }
 
     /// True from the first step of a commit until it publishes its frames or fails.
