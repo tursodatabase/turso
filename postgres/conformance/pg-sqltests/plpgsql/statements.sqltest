@@ -2,9 +2,9 @@
 # IF, CASE, variables, SELECT INTO, PERFORM, the TG_ variables, and SQL
 # statements that change other rows.
 #
-# tursopg runs only trigger functions whose body assigns to columns of NEW,
-# runs IF and RAISE EXCEPTION, reads the TG_ variables, and returns NEW, OLD
-# or NULL.
+# tursopg runs only trigger functions whose body declares variables in
+# blocks, assigns to them and to columns of NEW, runs IF, CASE and RAISE
+# EXCEPTION, reads the TG_ variables, and returns NEW, OLD or NULL.
 # Each gap test has a `@compat-gap` label: its default `expect` block is the
 # answer of PostgreSQL 18, and its `expect @tursopg` block is the current
 # answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
@@ -1619,7 +1619,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a TG_ variable in a query in a PL/pgSQL function is not supported
+    a variable in a query in a PL/pgSQL function is not supported
 }
 
 # CASE
@@ -1976,7 +1976,6 @@ expect error {
 
 # Variables and blocks
 
-@compat-gap "syntax:plpgsql-declare"
 test declared-variable {
     CREATE TABLE t (a int);
     CREATE FUNCTION scale() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1994,9 +1993,6 @@ test declared-variable {
 expect {
     10
     20
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @compat-gap "syntax:plpgsql-declare"
@@ -2022,7 +2018,6 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:plpgsql-declare"
 test nested-block-hides-variable {
     CREATE TABLE t (a int, b text);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2045,11 +2040,7 @@ test nested-block-hides-variable {
 expect {
     inner outer
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-declare"
 test null-to-not-null-variable {
     CREATE TABLE t (a int);
     CREATE FUNCTION check_a() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2068,8 +2059,593 @@ test null-to-not-null-variable {
 expect error {
     null value cannot be assigned to variable "x" declared NOT NULL
 }
+
+# A default is written with :=, = or DEFAULT, and a variable without one is
+# NULL. A value is converted to the type of the variable as the value of an
+# assignment is.
+test variable-defaults {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x int := 1;
+        y int = 2;
+        z int DEFAULT 3;
+        w int;
+        v text := NEW.a * 10;
+        i int := 1.5;
+        b boolean := 1;
+        tx text := 1.50;
+    BEGIN
+        NEW.s := concat_ws(' ', x, y, z, w IS NULL, v, i, b, tx);
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (5);
+    SELECT s FROM t;
+}
+expect {
+    1 2 3 t 50 2 t 1.50
+}
+
+test variable-assignment {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        i int;
+    BEGIN
+        i := '12';
+        i = i + NEW.a;
+        NEW.s := i;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    13
+}
+
+test variable-types {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x int[] := ARRAY[1, 2];
+        d double precision := 1.5;
+        ts timestamp with time zone := '2000-01-01 00:00:00+00';
+    BEGIN
+        NEW.s := x[2] || ' ' || d || ' ' || (ts IS NOT NULL);
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (0);
+    SELECT s FROM t;
+}
+expect {
+    2 1.5 true
+}
+
+# A variable in a condition and in a parameter of RAISE.
+test variable-in-condition-and-raise {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION check_a() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        top int := 10;
+    BEGIN
+        IF NEW.a > top THEN
+            RAISE EXCEPTION 'too big: % > %', NEW.a, top;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION check_a();
+    INSERT INTO t VALUES (10);
+    INSERT INTO t VALUES (11);
+}
+@sqlstate P0001
+expect error {
+    too big: 11 > 10
+}
+
+# A label names the variable of an outer block that an inner block hides.
+test block-labels {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    <<lo>>
+    DECLARE
+        x text := 'outer';
+    BEGIN
+        <<li>>
+        DECLARE
+            x text := 'inner';
+        BEGIN
+            NEW.s := x || ' ' || lo.x || ' ' || li.x;
+            lo.x := 'changed';
+        END;
+        NEW.s := NEW.s || ' / ' || x;
+        RETURN NEW;
+    END lo
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    inner outer inner / changed
+}
+
+# A variable hides the TG_ variable of the same name. A default reads the
+# variables before it. A RETURN in a nested block ends the function.
+test variable-hides-trigger-variable {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        tg_op text := 'mine';
+        x int := 5;
+        y int := x * 2;
+    BEGIN
+        NEW.s := tg_op || ' ' || y;
+        BEGIN
+            RETURN NEW;
+        END;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    mine 10
+}
+
+test not-null-variable-with-null-default {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION check_a() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x int NOT NULL := NEW.a;
+    BEGIN
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION check_a();
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (NULL);
+}
+@sqlstate 22004
+expect error {
+    null value cannot be assigned to variable "x" declared NOT NULL
+}
+
+# The defaults of a block run only when the block starts.
+test block-in-branch-that-does-not-run {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a > 0 THEN
+            DECLARE
+                x int := 1 / 0;
+            BEGIN
+                NULL;
+            END;
+        END IF;
+        NEW.s := 'ok';
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (0);
+    SELECT s FROM t;
+}
+expect {
+    ok
+}
+
+# libpg_query keeps neither the modifier of a type, such as the 3 of
+# varchar(3) and the 1 of char, nor the collation of COLLATE, so its copy in
+# tursopg refuses them.
+@compat-gap "syntax:plpgsql-declare"
+test variable-with-type-modifier {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x varchar(3) := 'abcd'; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
 @sqlstate 0A000
 expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-of-type-char {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x char := 'ab'; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(1\)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-with-collate {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x text COLLATE "C" := 'b'; BEGIN NEW.s := x > 'B'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    true
+}
+@sqlstate 0A000
+expect @tursopg error {
+    COLLATE in a PL/pgSQL declaration is not supported
+}
+
+# ALIAS FOR makes no variable in the tree of libpg_query.
+@compat-gap "syntax:plpgsql-declare"
+test alias-for-new {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE n ALIAS FOR new; BEGIN NEW.s := n.a * 2; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (4);
+    SELECT s FROM t;
+}
+expect {
+    8
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALIAS FOR in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test record-variable {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN NEW.s := 'ok'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    ok
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a variable of a row type or of a type that is not built in in a PL/pgSQL function is not supported
+}
+
+# In a query, a name can be a variable or a column of a table of the query.
+# PostgreSQL fails with 42702 when it is both.
+@compat-gap "syntax:plpgsql-declare"
+test variable-in-query {
+    CREATE TABLE t (a int, s text);
+    INSERT INTO t VALUES (1, 'x');
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE k int := 1; BEGIN NEW.s := (SELECT count(*) FROM t WHERE a = k); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (2);
+    SELECT a, s FROM t ORDER BY a;
+}
+expect {
+    1|x
+    2|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a variable in a query in a PL/pgSQL function is not supported
+}
+
+# PostgreSQL finds the variable of a default only among the variables
+# before it, and fails when the default runs. tursopg refuses the function.
+@compat-gap "syntax:plpgsql-declare"
+test default-reads-later-variable {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y int := x * 2; x int := 5; BEGIN NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    column "x" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a read of the variable x in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-after-its-block {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DECLARE y int := 5; BEGIN NULL; END; NEW.s := y; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    column "y" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a read of the variable y in a PL/pgSQL function is not supported
+}
+
+# A dotted name such as new.a and RETURN NEW still read the row NEW when a
+# variable is named new, so tursopg refuses the name.
+@compat-gap "syntax:plpgsql-declare"
+test variable-named-new {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE new int := 5; BEGIN RETURN new; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42804
+expect error {
+    cannot return non-composite value from function returning composite type
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a variable named new in a PL/pgSQL function is not supported
+}
+
+# PL/pgSQL allows more DECLARE keywords in a DECLARE section.
+@compat-gap "syntax:plpgsql-declare"
+test variable-with-type-modifier-after-second-declare {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y int; DECLARE x varchar(3) := 'abcd'; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+# The word cursor makes a declaration a cursor only before the type.
+@compat-gap "syntax:plpgsql-declare"
+test variable-with-type-modifier-and-default-that-reads-cursor {
+    CREATE TABLE t (a int, cursor text, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x varchar(3) := NEW.cursor; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a, cursor) VALUES (1, 'abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-named-cursor-with-type-modifier {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE cursor varchar(3) := 'abcd'; BEGIN NEW.s := cursor; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+# DECLARE starts a DECLARE section only where a block can start. Here it is
+# the name of a column.
+test column-named-declare {
+    CREATE TABLE t (s text, declare text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; NEW.s := NEW.declare; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t VALUES ('a', 'b');
+    SELECT s, declare FROM t;
+}
+expect {
+    a|b
+}
+
+test column-named-declare-in-query-with-collate {
+    CREATE TABLE q (declare text, a text);
+    INSERT INTO q VALUES (1, 2);
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.s := (SELECT a FROM q ORDER BY declare, a COLLATE "C"); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t VALUES (5);
+    SELECT * FROM t;
+}
+expect {
+    5|2
+}
+
+# A word in a statement does not change how a declaration is read.
+@compat-gap "syntax:plpgsql-declare"
+test variable-named-collate-after-column-named-declare {
+    CREATE TABLE t (a int, s text, declare text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.s := NEW."declare"; NEW.s := NEW.declare collate "C"; BEGIN DECLARE collate varchar(3) := 'abcd'; BEGIN NULL; END; END; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-named-collate-after-condition-with-declare {
+    CREATE TABLE q (declare text);
+    INSERT INTO q VALUES ('x');
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF (SELECT CASE WHEN true THEN declare collate "C" || (7 % 3)::text END FROM q) <> '' THEN DECLARE collate varchar(3) := 'abcd'; BEGIN NULL; END; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-with-expression-in-type-modifier {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x numeric(7 % 4) := 1.5; BEGIN NEW.s := x; RETURN NEW; END $$;
+}
+@sqlstate 42601
+expect error {
+    type modifiers must be simple constants or identifiers
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a PL/pgSQL declaration is not supported
+}
+
+# ALIAS and FOR in a statement are not a declaration.
+test column-named-alias-before-for {
+    CREATE TABLE t (alias text, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.s := substring(NEW.alias FOR 2); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (alias) VALUES ('abcd');
+    SELECT s FROM t;
+}
+expect {
+    ab
+}
+
+test variable-conflict-option-before-declare {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ #variable_conflict use_variable
+    DECLARE x int := 5; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    5
+}
+
+# The name of a type finds the type on the search path, as in a cast.
+test variable-of-type-on-search-path {
+    CREATE SCHEMA zz;
+    CREATE DOMAIN zz.date AS text;
+    SET search_path = zz, pg_catalog;
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x date := '2020-1-2'; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    2020-1-2
+}
+
+# A key word such as int names the type of pg_catalog.
+test variable-of-key-word-type-with-schema-before-pg-catalog {
+    CREATE SCHEMA zz;
+    CREATE DOMAIN zz.int4 AS text;
+    SET search_path = zz, pg_catalog;
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x int := '007'; y int[] := '{08}'; BEGIN NEW.s := x || ' ' || y[1]; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    7 8
+}
+
+# PL/pgSQL computes a default as SELECT default, so an untyped literal is
+# text first, and the cast from text to regclass looks up a relation named 12.
+test variable-of-regclass-with-untyped-default {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x regclass := '12'; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42P01
+expect error {
+    relation "12" does not exist
+}
+
+test variable-of-regclass-with-unknown-default {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x regclass := '12'::unknown; BEGIN NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42P01
+expect error {
+    relation "12" does not exist
+}
+
+# An assignment converts an untyped literal to the type of the variable
+# directly, which reads 12 as an oid.
+test variable-of-regclass-with-untyped-assignment {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x regclass; BEGIN x := '12'; NEW.s := x; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    12
+}
+
+# PostgreSQL cuts a name to 63 bytes.
+test variable-with-name-longer-than-63-bytes {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE variable_with_a_name_that_is_longer_than_sixty_three_bytes_abcde int := 5; BEGIN NEW.s := variable_with_a_name_that_is_longer_than_sixty_three_bytes_abcde; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_s();
+    INSERT INTO t (a) VALUES (1);
+    SELECT s FROM t;
+}
+expect {
+    5
+}
+
+# A variable without a default is NULL each time its block starts.
+test variable-without-default-for-each-row {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x int;
+    BEGIN
+        NEW.b := x;
+        x := NEW.a;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t (a) VALUES (1), (2);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|
+    2|
 }
 
 # SELECT INTO, PERFORM and FOUND

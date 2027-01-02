@@ -1674,7 +1674,11 @@ build_datatype(HeapTuple typeTup, int32 typmod,
 	}
 	else*/
 	{
-		typ->origtypname = NULL;
+		/*
+		 * turso: the tree keeps the type name of a declaration, so that
+		 * tursopg finds the type on the search path, as PostgreSQL does.
+		 */
+		typ->origtypname = origtypname;
 		typ->tcache = NULL;
 		typ->tupdesc_id = 0;
 	}

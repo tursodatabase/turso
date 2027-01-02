@@ -96,6 +96,29 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   the SQLSTATE and the HINT, and `error_parts` in `error.rs` reads them.
   Thus tursopg reports the SQLSTATE and the HINT of PostgreSQL for SQL that
   the parser refuses.
+- The tree of the PL/pgSQL compiler keeps no type modifier, no alias and no
+  collation of a declaration, so a function that tursopg runs without them
+  could give another value than PostgreSQL. Three places in
+  `libpg_query/src/postgres/` refuse such a declaration with
+  `ERRCODE_FEATURE_NOT_SUPPORTED` and a fixed text. The SQLSTATE reaches
+  tursopg in `sqlerrcode`:
+  - `src_pl_plpgsql_src_pl_gram.c`, function `parse_datatype`: a type with a
+    modifier, such as `varchar(3)`, or `char`, which is `char(1)`.
+  - `src_pl_plpgsql_src_pl_gram.c`, the action of the rule
+    `decl_varname K_ALIAS K_FOR decl_aliasitem ';'` (case 25): `ALIAS FOR`.
+  - `src_backend_catalog_namespace.c`, the stub `get_collation_oid`, whose
+    only callers are the actions of `decl_collate` in
+    `src_pl_plpgsql_src_pl_gram.c`: `COLLATE`.
+
+  A comment that starts with `turso:` marks each change. A new copy of these
+  files must make the changes again.
+- `libpg_query/src/postgres/src_pl_plpgsql_src_pl_comp.c`, function
+  `build_datatype`: the type of a PL/pgSQL variable keeps `origtypname`, the
+  type name of its declaration, for every type and not only for a composite
+  type. The frontend reads the name, and finds the type on the search path,
+  as PostgreSQL does. The tree of libpg_query gives the built-in type of the
+  name, because its lookup does not read the search path. A comment that
+  starts with `turso:` marks the change.
 
 ## How to update the Rust files
 
