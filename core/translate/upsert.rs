@@ -15,7 +15,7 @@ use super::emitter::gencol::{
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::error::SQLITE_ERROR;
+use crate::error::ErrorAction;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
@@ -46,7 +46,6 @@ use crate::translate::update::{
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
-    error::SQLITE_CONSTRAINT_NOTNULL,
     schema::{Index, Table},
     translate::{
         emitter::{
@@ -69,7 +68,7 @@ use crate::{
     util::{exprs_are_equivalent_as_written, normalize_ident},
     vdbe::{
         builder::{DmlColumnContext, ProgramBuilder},
-        insn::{IdxInsertFlags, InsertFlags, Insn},
+        insn::{HaltError, IdxInsertFlags, InsertFlags, Insn},
     },
 };
 // The following comment is copied directly from SQLite source and should be used as a guiding light
@@ -573,22 +572,14 @@ pub(super) fn emit_upsert(
     // The messages and the instructions below have the lowercase name.
     let table_name = table.legacy_name();
 
-    if let Some(written_rowids_cursor_id) = ctx.written_rowids_cursor_id {
+    if let Some(written_rows) = &ctx.written_rows {
         let row_not_written = program.allocate_label();
         program.emit_insn(Insn::NotExists {
-            cursor: written_rowids_cursor_id,
+            cursor: written_rows.rowids_cursor_id,
             rowid_reg: ctx.conflict_rowid_reg,
             target_pc: row_not_written,
         });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: SQLITE_ERROR,
-            description: CompactString::const_new(
-                "ON CONFLICT DO UPDATE command cannot affect row a second time",
-            ),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(written_rows.error.clone());
         program.preassign_label_to_next_insn(row_not_written);
     }
     let num_cols = ctx.table.columns().len();
@@ -1237,13 +1228,10 @@ pub(super) fn emit_upsert(
                     &mut constraint_info,
                     &[],
                 )?;
-                let err_code = constraint_info.kind.sqlite_extended_result_code();
-                program.emit_insn(Insn::Halt {
-                    constraint_info: Some(Box::new(constraint_info)),
-                    err_code,
+                program.emit_halt_err(HaltError::Constraint {
+                    info: constraint_info,
                     description,
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
+                    action: ErrorAction::Abort,
                 });
                 program.preassign_label_to_next_insn(ok);
             }
@@ -1700,16 +1688,10 @@ fn emit_set_value_notnull_check(
     key_may_be_generated: bool,
 ) {
     if column.notnull() && (!column.is_rowid_alias() || !key_may_be_generated) {
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(
-                table.name(),
-                column.name.as_str(),
-            ))),
-            target_reg: set_value_reg,
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: compact_str::format_compact!("{}.{}", table.name(), column.name),
-            on_error: crate::error::ErrorAction::Abort,
-        });
+        program.emit_halt_err_if_null(
+            set_value_reg,
+            HaltError::not_null(table.name(), column.name.as_str(), ErrorAction::Abort),
+        );
     }
 }
 
@@ -1745,20 +1727,14 @@ fn emit_generated_column_notnull_checks(
         if !column.is_generated() || !column.notnull() {
             continue;
         }
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(
+        program.emit_halt_err_if_null(
+            layout.to_register(new_start, idx),
+            HaltError::not_null(
                 ctx.table.name.as_str(),
                 column.name.as_str(),
-            ))),
-            target_reg: layout.to_register(new_start, idx),
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: compact_str::format_compact!(
-                "{}.{}",
-                ctx.table.name.as_str(),
-                column.name.as_str()
+                ErrorAction::Abort,
             ),
-            on_error: crate::error::ErrorAction::Abort,
-        });
+        );
     }
 }
 

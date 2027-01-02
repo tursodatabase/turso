@@ -973,15 +973,9 @@ fn emit_group_aggregate_rows(
         target_pc: end_label,
     });
     program.preassign_label_to_next_insn(corrupt_label);
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: crate::error::SQLITE_ERROR,
-        description: compact_str::format_compact!(
-            "materialized view {view_name} state is corrupted"
-        ),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-    });
+    program.emit_halt_err(LimboError::SqlError(format!(
+        "materialized view {view_name} state is corrupted"
+    )));
     program.preassign_label_to_next_insn(end_label);
 
     // Batch semantics emit one row for a scalar aggregate even over empty

@@ -646,12 +646,10 @@ fn finish_row_value_subquery_plan(
         if !plan.aggregates.is_empty()
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
-    let row_count_reg = (resolver
-        .facts()
-        .queries
-        .rejects_scalar_subquery_with_several_rows
-        && !is_single_row_aggregate)
-        .then(|| program.alloc_register());
+    let checks = resolver.catalog.dialect.checks();
+    let counts_rows =
+        !is_single_row_aggregate && checks.check_second_row_of_scalar_subquery().is_err();
+    let row_count_reg = counts_rows.then(|| program.alloc_register());
     set_select_plan_destination(
         plan,
         &QueryDestination::RowValueSubqueryResult {

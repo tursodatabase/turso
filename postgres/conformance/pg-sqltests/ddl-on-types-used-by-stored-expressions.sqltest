@@ -756,7 +756,6 @@ expect error {
     invalid input value for enum e: "b"
 }
 
-@compat-gap "syntax:drop-type"
 test drop-type-cascade-of-enum-used-by-domain-check {
     CREATE TYPE e AS ENUM ('a', 'b', 'c');
     CREATE DOMAIN de AS e CHECK (VALUE <> 'c');
@@ -768,12 +767,7 @@ test drop-type-cascade-of-enum-used-by-domain-check {
 expect error {
     type "de" does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
-    DROP TYPE e of a type that other objects may depend on is not supported
-}
 
-@compat-gap "syntax:drop-type"
 test drop-type-cascade-of-enum-used-by-domain-check-then-cast {
     CREATE TYPE e AS ENUM ('a', 'b', 'c');
     CREATE DOMAIN de AS e CHECK (VALUE <> 'c');
@@ -783,10 +777,6 @@ test drop-type-cascade-of-enum-used-by-domain-check-then-cast {
 @sqlstate 42704
 expect error {
     type "de" does not exist
-}
-@sqlstate 0A000
-expect @tursopg error {
-    DROP TYPE e of a type that other objects may depend on is not supported
 }
 
 test add-enum-value-used-by-domain-check {
